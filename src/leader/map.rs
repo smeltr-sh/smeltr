@@ -28,8 +28,9 @@ use serde::Serialize;
 use crate::config_file::{self, LoadError};
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{DestId, SourceId};
+use crate::core::time::now_millis;
+use crate::io::settings::{DestinationConfig, SourceConfig};
 use crate::plan::config::OnException;
-use crate::plan::topology::{DestinationConfig, SourceConfig};
 
 use super::access::{Access, Level};
 use super::series::{RegistryStore, Tier};
@@ -75,51 +76,51 @@ pub enum System {
     Delta,
 }
 
-impl From<&crate::plan::topology::SourceKind> for System {
-    fn from(kind: &crate::plan::topology::SourceKind) -> Self {
-        use crate::plan::topology::SourceKind;
+impl From<&crate::io::settings::SourceKind> for System {
+    fn from(kind: &crate::io::settings::SourceKind) -> Self {
+        use crate::io::settings::SourceKind;
         match kind {
             SourceKind::Kafka(k) => match k.service {
-                crate::plan::topology::KafkaService::Kafka => System::Kafka,
-                crate::plan::topology::KafkaService::EventHubs => System::EventHubs,
+                crate::io::settings::KafkaService::Kafka => System::Kafka,
+                crate::io::settings::KafkaService::EventHubs => System::EventHubs,
             },
             SourceKind::Metrics(_) => System::Metrics,
             SourceKind::Logs(_) => System::Logs,
             SourceKind::Objects(o) => match o.queue {
-                crate::plan::topology::ObjectQueue::Sqs { .. } => System::S3Sqs,
-                crate::plan::topology::ObjectQueue::List { ref place, .. } => match place {
-                    crate::plan::topology::ListPlace::S3 { .. } => System::S3,
-                    crate::plan::topology::ListPlace::Gcs(_) => System::Gcs,
-                    crate::plan::topology::ListPlace::Azure(_) => System::AzureBlob,
-                    crate::plan::topology::ListPlace::Sftp(_) => System::Sftp,
+                crate::io::settings::ObjectQueue::Sqs { .. } => System::S3Sqs,
+                crate::io::settings::ObjectQueue::List { ref place, .. } => match place {
+                    crate::io::settings::ListPlace::S3 { .. } => System::S3,
+                    crate::io::settings::ListPlace::Gcs(_) => System::Gcs,
+                    crate::io::settings::ListPlace::Azure(_) => System::AzureBlob,
+                    crate::io::settings::ListPlace::Sftp(_) => System::Sftp,
                 },
-                crate::plan::topology::ObjectQueue::StorageQueue { .. } => System::AzureBlobQueue,
-                crate::plan::topology::ObjectQueue::PubSub { .. } => System::GcsPubSub,
+                crate::io::settings::ObjectQueue::StorageQueue { .. } => System::AzureBlobQueue,
+                crate::io::settings::ObjectQueue::PubSub { .. } => System::GcsPubSub,
             },
             SourceKind::Api(_) | SourceKind::Receiver(_) => System::Http,
             SourceKind::Sql(s) => match s.database {
-                crate::plan::topology::SqlDatabase::Postgres(_) => System::Postgres,
-                crate::plan::topology::SqlDatabase::MySql(_) => System::MySql,
+                crate::io::settings::SqlDatabase::Postgres(_) => System::Postgres,
+                crate::io::settings::SqlDatabase::MySql(_) => System::MySql,
             },
         }
     }
 }
 
-impl From<&crate::plan::topology::DestinationKind> for System {
-    fn from(kind: &crate::plan::topology::DestinationKind) -> Self {
-        use crate::plan::topology::DestinationKind;
+impl From<&crate::io::settings::DestinationKind> for System {
+    fn from(kind: &crate::io::settings::DestinationKind) -> Self {
+        use crate::io::settings::DestinationKind;
         match kind {
             DestinationKind::Kafka(k) => match k.service {
-                crate::plan::topology::KafkaService::Kafka => System::Kafka,
-                crate::plan::topology::KafkaService::EventHubs => System::EventHubs,
+                crate::io::settings::KafkaService::Kafka => System::Kafka,
+                crate::io::settings::KafkaService::EventHubs => System::EventHubs,
             },
             DestinationKind::Elasticsearch(_) => System::Elasticsearch,
             DestinationKind::SplunkHec(_) => System::SplunkHec,
             DestinationKind::Objects(o) => match o.cloud {
-                crate::plan::topology::Cloud::S3(_) => System::S3,
-                crate::plan::topology::Cloud::Gcs(_) => System::Gcs,
-                crate::plan::topology::Cloud::Azure(_) => System::AzureBlob,
-                crate::plan::topology::Cloud::Sftp(_) => System::Sftp,
+                crate::io::settings::Cloud::S3(_) => System::S3,
+                crate::io::settings::Cloud::Gcs(_) => System::Gcs,
+                crate::io::settings::Cloud::Azure(_) => System::AzureBlob,
+                crate::io::settings::Cloud::Sftp(_) => System::Sftp,
             },
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)
@@ -139,38 +140,39 @@ impl From<&crate::plan::topology::DestinationKind> for System {
 pub struct MapNode {
     /// Which group this instance runs in. An author id is unique only within one group plus `shared/`, never across
     /// the fleet, so this is part of the node's identity, not a label on top of it.
-    pub group: String,
-    pub author_id: String,
-    pub name: String,
-    pub kind: NodeKind,
+    group: String,
+    author_id: String,
+    name: String,
+    kind: NodeKind,
     /// The system behind a source or destination; `None` for a pipeline.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<System>,
-    /// A source's or destination's `type`, as its config names it; `None` for a pipeline. Its card is labeled by it,
-    /// as the Sources and Destinations pages label it. Several types share one `system`, so `system` alone cannot.
+    system: Option<System>,
+    /// A source's or destination's type, as the Sources and Destinations pages name it: the `type` its config names,
+    /// or `syslogReceiver` for a socket receiver that frames syslog. `None` for a pipeline. Its card is labeled by it.
+    /// Several types share one `system`, so `system` alone cannot label it.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub config_type: Option<String>,
+    config_type: Option<String>,
     /// Declared in `shared/` rather than in this group's own subtree -- still one running thing per group that
     /// merges it in, just not authored here.
-    pub shared: bool,
+    shared: bool,
     /// The warning catalog names this object in this group. Always `false` for a pipeline: no catalog entry has
     /// one as its subject.
-    pub warning: bool,
+    warning: bool,
 }
 
 /// A source→pipeline edge: one `RouteConfig`, inside one group.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteEdge {
-    pub group: String,
+    group: String,
     /// `RouteConfig::id`.
-    pub route: String,
+    route: String,
     /// `RouteConfig::name`.
-    pub name: String,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub condition: Option<String>,
-    pub source: String,
-    pub pipeline: String,
+    condition: Option<String>,
+    source: String,
+    pipeline: String,
 }
 
 /// A pipeline→destination edge: one destination out of one `DeliverRule` on one route, inside one group. A rule
@@ -179,13 +181,13 @@ pub struct RouteEdge {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliverEdge {
-    pub group: String,
+    group: String,
     /// The route this rule belongs to -- a rule has no id of its own.
-    pub route: String,
+    route: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub when: Option<String>,
-    pub pipeline: String,
-    pub destination: String,
+    when: Option<String>,
+    pipeline: String,
+    destination: String,
 }
 
 /// A source→destination edge: one of the deployment's unmatched destinations, for a source a row can fall through
@@ -196,9 +198,9 @@ pub struct DeliverEdge {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnmatchedEdge {
-    pub group: String,
-    pub source: String,
-    pub destination: String,
+    group: String,
+    source: String,
+    destination: String,
 }
 
 /// A node→destination edge: an exception answer delivering there. From a pipeline, for the kinds its route answers
@@ -208,16 +210,16 @@ pub struct UnmatchedEdge {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExceptionEdge {
-    pub group: String,
+    group: String,
     /// `pipeline` or `destination`: what kind of node the edge leaves.
-    pub from_kind: &'static str,
-    pub from: String,
+    from_kind: &'static str,
+    from: String,
     /// The route whose answer this is; absent for a destination's.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub route: Option<String>,
-    pub destination: String,
+    route: Option<String>,
+    destination: String,
     /// The kinds answered with deliver to `destination`, in `ExceptionKind::KINDS` order.
-    pub kinds: Vec<&'static str>,
+    kinds: Vec<&'static str>,
 }
 
 /// A source→destination edge: a batch nothing could process, and a destination the deployment's `unprocessable`
@@ -230,21 +232,21 @@ pub struct ExceptionEdge {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoisonEdge {
-    pub group: String,
-    pub source: String,
-    pub destination: String,
+    group: String,
+    source: String,
+    destination: String,
     /// Batches, not rows: nothing processed a poisoned batch, so it has none to count. Always present -- a reading
     /// is what draws this edge.
-    pub throughput: f64,
+    throughput: f64,
 }
 
-/// Why one group has no graph: it names the group and every problem `validate_at` or an unreadable file raised for
+/// Why one group has no graph: it names the group and every problem `validate` or an unreadable file raised for
 /// it, the same wording an all-in-one-scope bundle would have raised on its own (`config_file` load errors).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupError {
-    pub group: String,
-    pub errors: Vec<String>,
+    group: String,
+    errors: Vec<String>,
 }
 
 /// The fleet's map. Its envelope is not `ok` only for a problem that stopped every group from being read at all --
@@ -301,7 +303,7 @@ pub fn visible_groups(groups: Vec<String>, access: &Access) -> Vec<String> {
 /// The fleet's map for one branch: `shared` is that branch's `shared/` bundle exactly as `config_api::Reading::raw`
 /// reads it, `shared_at` is where it was read from; `groups` is every worker group the branch holds
 /// (`leader::tree::groups_at`), each with its own subtree read the same way. `warnings` is
-/// `leader::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
+/// `leader::warnings::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
 /// when this leader has one (`Registry::series`).
 pub fn build(
     shared: config_file::RawBundle,
@@ -332,7 +334,7 @@ pub fn build(
         let types = ConfigTypes::of(&file);
         let declared_at = merged_declared_at(&shared, shared_at, &group.raw, &group.at);
 
-        match config_file::validate_at(file, &declared_at) {
+        match config_file::validate(file, &declared_at) {
             Ok(system) if errors.is_empty() => build_group_graph(&system, &group.id, &shared.file, &types, &mut graph),
             Ok(_) => group_errors.push(GroupError {
                 group: group.id,
@@ -353,7 +355,7 @@ pub fn build(
 
     mark_warnings(&mut graph.nodes, warnings);
     if let Some(store) = series_store {
-        let since_ms = warnings::now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
+        let since_ms = now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
         draw_poison(&mut graph, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
     }
 
@@ -448,7 +450,11 @@ impl ConfigTypes {
     fn of(file: &config_file::FileConfig) -> ConfigTypes {
         // The tag serde writes is the `type` the config was read with.
         fn tag(kind: impl Serialize) -> Option<String> {
-            Some(serde_json::to_value(kind).ok()?["type"].as_str()?.to_string())
+            let kind = serde_json::to_value(kind).ok()?;
+            if kind["type"] == "socketReceiver" && kind["framing"] == "syslog" {
+                return Some("syslogReceiver".to_string());
+            }
+            Some(kind["type"].as_str()?.to_string())
         }
         ConfigTypes {
             sources: file
@@ -708,7 +714,6 @@ mod tests {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),
@@ -722,15 +727,18 @@ mod tests {
             kind: DestinationKindDto::Kafka(KafkaDestinationDto {
                 unknown: Default::default(),
                 schema_registry: None,
+                other_keys: None,
+                other_keys_column: None,
                 brokers: "kafka:9092".to_string(),
                 default_topic: "out".to_string(),
                 tls: Default::default(),
                 format: Default::default(),
                 field: None,
                 compression: Default::default(),
+                compression_level: None,
                 acks: Default::default(),
+                idempotent: false,
                 stall_after_secs: Default::default(),
-                buffer_bytes: Default::default(),
                 props: Default::default(),
             }),
             accepts: vec![],
@@ -798,10 +806,7 @@ mod tests {
     }
 
     fn raw(file: FileConfig) -> RawBundle {
-        RawBundle {
-            file,
-            unreadable: Vec::new(),
-        }
+        RawBundle::current(file)
     }
 
     fn empty_shared() -> (RawBundle, config_file::BundleAt) {
@@ -842,6 +847,36 @@ mod tests {
         let lake = map.nodes.iter().find(|n| n.author_id == "lake").unwrap();
         assert_eq!(lake.system, Some(System::Delta));
         assert_eq!(serde_json::to_value(System::Delta).unwrap(), "delta");
+    }
+
+    #[test]
+    fn a_socket_receiver_framing_syslog_is_drawn_as_a_syslog_receiver() {
+        let receiver = |id: &str, port: u16, framing: &str| -> SourceDto {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "type": "socketReceiver", "port": port, "framing": framing, "allowFrom": ["10.0.0.0/8"]}))
+            .unwrap()
+        };
+        let file = config(
+            vec![receiver("syslog", 6514, "syslog"), receiver("lines", 6515, "lines")],
+            vec![destination("es-prod")],
+            vec![
+                route("r1", "syslog", "normalize", &["es-prod"]),
+                route("r2", "lines", "normalize", &["es-prod"]),
+            ],
+            vec![pipeline("normalize", "Normalize", vec![])],
+        );
+        let map = build_fleet(vec![group_bundle("ingest-1", file)]);
+
+        let type_of = |id: &str| {
+            map.nodes
+                .iter()
+                .find(|n| n.author_id == id)
+                .unwrap()
+                .config_type
+                .clone()
+        };
+        assert_eq!(type_of("syslog").as_deref(), Some("syslogReceiver"));
+        assert_eq!(type_of("lines").as_deref(), Some("socketReceiver"));
     }
 
     /// A small bundle's edges, checked by the author ids on their two ends -- not by any positional id, since that
@@ -1197,7 +1232,7 @@ mod tests {
     #[test]
     fn a_poison_edge_is_drawn_only_where_a_batch_has_been_diverted() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = warnings::now_millis();
+        let now = now_millis();
         store
             .record_delta(
                 BATCHES_DLQ_METRIC,

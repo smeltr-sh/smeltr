@@ -10,9 +10,11 @@
 // runs `n`; `SMELTR_PIPELINE_MOVES=n` makes each seed's journey `n` moves long. `pipeline-fuzz-coverage.spec.ts` checks
 // that the seeds made every move.
 import { test, expect, settled } from '../fleet';
+import { pasted } from '../samples';
 import { Rng, seeds } from '../fuzz';
 import { THEMES, VIEWPORTS } from '../gui-fuzz';
 import {
+  ARRAY_CALLEE,
   CALLEES,
   ON,
   PIPELINE,
@@ -22,7 +24,9 @@ import {
   pauseOnScreen,
   strayCards,
   RAWS,
+  noteErrors,
   SAMPLE,
+  TABLE,
   newModel,
   nextMove,
   onScreenSteps,
@@ -48,13 +52,18 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         name: id,
         // An object, so a Remove step after the call lists a tree.
         steps: [
-          { type: 'eval', id: `${id}-set`, assignments: [{ target: `${id}.at`, expr: '1' }] },
+          {
+            type: 'eval',
+            id: `${id}-set`,
+            assignments: [{ target: `${id}.at`, expr: id === ARRAY_CALLEE ? '[1, 2]' : '1' }],
+          },
         ],
       });
+    await api.put(`/api/areas/shared/lookups${ON}`, [TABLE]);
     await api.put(`/api/areas/shared/samples/${encodeURIComponent(SAMPLE)}${ON}`, {
       id: SAMPLE,
       name: SAMPLE,
-      records: RAWS.map((_raw) => ({ _raw })),
+      ...pasted(RAWS.map((_raw) => ({ _raw }))),
     });
     await api.put(`/api/areas/shared/pipelines/${PIPELINE}${ON}`, {
       id: PIPELINE,
@@ -75,8 +84,13 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         const move = nextMove(rng, model);
         // Named before it runs, so a move that fails is the last one a replay lists.
         steps.push(move.name);
+        const before = JSON.stringify(model.editing);
         steps[steps.length - 1] = await move.run(journey);
+        noteErrors(model, move.name, before);
         made.add(move.name);
+        // Each type a step is added as is reached too.
+        const added = /^add (\w+) /.exec(steps[steps.length - 1]);
+        if (added) made.add(`add ${added[1]}`);
         await expect.poll(() => onScreenSteps(page), { timeout: 5_000 }).toEqual(expected(model));
         await expect.poll(() => strayCards(page), { timeout: 5_000 }).toEqual([]);
         await expect
@@ -86,16 +100,13 @@ for (const seed of seeds(PIPELINE_SEEDS)) {
         // the steps have glided to the places its answer gives them.
         await page.mouse.move(0, 0);
         await settled(page);
-        // Two frames on, since a glide starts on the frame after the change that moves it.
-        await page.waitForFunction(
-          () =>
-            new Promise((done) =>
-              requestAnimationFrame(() =>
-                requestAnimationFrame(() =>
-                  done(document.getAnimations().every((a) => a.playState !== 'running')),
-                ),
-              ),
-            ),
+        // Two frames on, since a glide starts on the frame after the change that moves it. The wait itself is plain:
+        // waitForFunction takes a promise the function answers for a truthy answer, not for the value it settles to.
+        await page.evaluate(
+          () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+        );
+        await page.waitForFunction(() =>
+          document.getAnimations().every((a) => a.playState !== 'running'),
         );
         problems.push(...(await onScreen(page, false)));
       }

@@ -1,7 +1,7 @@
 <!--
   Routes page: `routes.json`, read through `GET /api/areas/:area` and written
   with `PUT /api/areas/:area/routes`, plus the raw-JSON page. Routes are unordered: each
-  sees every row of its source (`plan::topology::route_masks`), so a row two
+  sees every row of its source (`topology::route_masks`), so a row two
   routes match runs both.
 
   The Exceptions at the foot are the group's `exceptions`, in its manifest, so saving them writes
@@ -9,6 +9,9 @@
   routes. A destination made from a route card is saved to `destinations.json` on Add.
 -->
 <script lang="ts">
+  import RowMenu from './RowMenu.svelte';
+  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import type { Area } from './areas';
   // A link can open a new route (`make`, from the map), and a pipeline made for one comes back to it (`chose`):
   //
   // ```mermaid
@@ -37,7 +40,7 @@
   import RoutePreview from './RoutePreview.svelte';
   import ExceptionMatrix from './ExceptionMatrix.svelte';
   import Locked from './Locked.svelte';
-  import { editable } from './access';
+  import { editable, holdsSomewhere } from './access';
   import NewDestination from './NewDestination.svelte';
   import NewSource from './NewSource.svelte';
   import ExceptionsFold from './ExceptionsFold.svelte';
@@ -52,7 +55,6 @@
     withCategories,
     type ExceptionsDto,
   } from './exceptions';
-  import CrossButton from './CrossButton.svelte';
   import {
     sharedConfig,
     currentScope,
@@ -75,7 +77,7 @@
     TAG_FIELD,
   } from './api';
   import { mintRouteId } from './ids';
-  import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type Relock } from './nav';
+  import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type OpenTest } from './nav';
   import SecondaryTabs from './SecondaryTabs.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
   import { provideValidation } from './validation.svelte';
@@ -89,7 +91,7 @@
     chose,
     group,
     back,
-    relock,
+    test,
   }: {
     showJson?: boolean;
     /** The Route a sample tab (`ROUTES_TABS`). */
@@ -103,8 +105,8 @@
     group?: string;
     /** Where Save returns to. */
     back?: string;
-    /** A test to lock again from the Route a sample tab. */
-    relock?: Relock;
+    /** A test to open on in the Route a sample tab. */
+    test?: OpenTest;
   } = $props();
   const narrowing = new Narrowing(() => only);
   const kept = (id: string) => narrowing.keeps(id);
@@ -191,7 +193,7 @@
     validation,
     onLoaded: async (config, res) => {
       loadedConfig = config;
-      await manifestEditor.adopt(res);
+      await manifestEditor.adoptRead(res);
       sourceIds = config.sources.map((s) => s.id);
       pipelineIds = config.pipelines.map((p) => p.id);
       pipelineNames = Object.fromEntries(config.pipelines.map((p) => [p.id, p.name]));
@@ -229,6 +231,9 @@
     return () => off.forEach((f) => f());
   });
   const readOnly = !editable();
+  /** The route being moved into another area (`MoveDialog`), by id. */
+  let moving = $state<MoveTarget | null>(null);
+  let areas: Area[] = $state([]);
   /** Destinations brought onto a card and not yet wired, per source (`RouteFlow`). Kept here because collapsing a
    * card unmounts its body. */
   const unwired = new SvelteMap<string, string[]>();
@@ -253,7 +258,7 @@
     manifestEditor.loading = false;
   }
   void load().then(arrive);
-  void fieldCatalogs().then((c) => ({ secrets, kafka } = c));
+  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
 
   /** A new route starts on a source no route reads yet, so it opens a card of its own; once every source has one, it
    * starts with no source. */
@@ -317,6 +322,16 @@
     if (i >= 0) routes.splice(i, 1);
   }
   /** What was brought onto a card goes with it, so a new route on the same source starts clean. */
+  /** Opens `MoveDialog` to move every route of `card` to another area, with the least they take. */
+  function moveToArea(card: Card) {
+    const [first, ...rest] = card.routes;
+    moving = {
+      part: 'route',
+      id: first.id,
+      name: card.routes.map((r) => routeNames.get(r.id) ?? r.id).join(', '),
+      also: rest.map((r) => ({ part: 'route', id: r.id })),
+    };
+  }
   function removeCard(card: Card) {
     card.routes.forEach(removeRoute);
     unwired.delete(card.source);
@@ -537,7 +552,7 @@
     {/if}
 
     {#if sampling}
-      <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {relock} />
+      <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {test} />
     {:else}
       {#if !readOnly}
         <div class="toolbar">
@@ -556,9 +571,10 @@
         <div class="band uppercase-label">from shared/ &mdash; every worker group runs these</div>
         {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
           <div class="rest fromshared">
-            <span class="rest-meta">{flow(route)}</span>
+            <span class="rest-meta"
+              ><span class="shared-dot" title="from shared/"></span>{flow(route)}</span
+            >
             <span class="rest-gap"></span>
-            <span class="shared-chip"><span class="shared-dot"></span>shared</span>
             <EditInShared hash="#/build/routes" />
           </div>
         {/each}
@@ -597,7 +613,16 @@
                   .length}
               />
               {#if !readOnly}
-                <CrossButton removes label="Remove" onclick={() => removeCard(card)} />
+                <RowMenu label="More actions for {card.source || 'this route'}">
+                  {#if areas.length > 1}
+                    <button type="button" class="pick" onclick={() => moveToArea(card)}
+                      >Move to&hellip;</button
+                    >
+                  {/if}
+                  <button type="button" class="pick remove" onclick={() => removeCard(card)}
+                    >Remove</button
+                  >
+                </RowMenu>
               {/if}
             {/snippet}
             <RouteFlow
@@ -680,6 +705,13 @@
       oncancel={() => (sourcing = null)}
     />
 
+    <MoveDialog
+      bind:moving
+      bind:areas
+      dirty={isDirty}
+      readAt={routesEditor.readAtCommit}
+      onmoved={() => void load()}
+    />
     <SaveBar
       dirty={isDirty}
       {saving}
@@ -719,35 +751,10 @@
   .rest.fromshared {
     background: none;
     border-style: dashed;
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .rest.fromshared .rest-meta {
     color: var(--dim);
-  }
-
-  .shared-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.28rem;
-    border: 1px solid
-      color-mix(
-        in oklch,
-        oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260)) 45%,
-        var(--border)
-      );
-    border-radius: 999px;
-    padding: 0.02rem 0.45rem;
-    font-size: var(--text-micro);
-    color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-    white-space: nowrap;
-  }
-
-  .shared-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .band {

@@ -8,6 +8,8 @@ import {
   newStep,
   parseInputFor,
   flatSteps,
+  moveStep,
+  stepAside,
   orderedStepErrors,
   parsePipelineDtoJson,
   stepSummary,
@@ -118,6 +120,60 @@ describe('flatSteps', () => {
     const [a, t, e, z] = [ev('a'), ev('t'), ev('e'), ev('z')];
     const branch = ifStep('check', 'cond', [t], [e]);
     expect(flatSteps([a, branch, z])).toEqual([a, branch, t, e, z]);
+  });
+});
+
+/** The pipeline as an outline: each step's id, an `if`'s branches in brackets. */
+function outline(steps: Step[]): string {
+  return steps
+    .map((s) => (s.type === 'if' ? `${s.id}[${outline(s.then)}|${outline(s.else)}]` : s.id))
+    .join(' ');
+}
+
+describe('stepAside', () => {
+  it('walks a step into an if, through both branches and out, and back', () => {
+    const m = ev('m');
+    const steps = [m, ifStep('i', 'c', [ev('t')], [ev('e')]), ev('z')];
+    const down = [];
+    while (stepAside(steps, m, 1)) down.push(outline(steps));
+    expect(down).toEqual([
+      'i[m t|e] z',
+      'i[t m|e] z',
+      'i[t|m e] z',
+      'i[t|e m] z',
+      'i[t|e] m z',
+      'i[t|e] z m',
+    ]);
+    const up = [];
+    while (stepAside(steps, m, -1)) up.push(outline(steps));
+    expect(up).toEqual([...down.slice(0, -1).reverse(), 'm i[t|e] z']);
+  });
+
+  it('enters an empty branch', () => {
+    const m = ev('m');
+    const steps = [m, ifStep('i', 'c', [], [])];
+    stepAside(steps, m, 1);
+    expect(outline(steps)).toBe('i[m|]');
+    stepAside(steps, m, 1);
+    expect(outline(steps)).toBe('i[|m]');
+  });
+});
+
+describe('moveStep', () => {
+  it('counts the index before the step leaves its list', () => {
+    const [a, b, c] = [ev('a'), ev('b'), ev('c')];
+    const steps = [a, b, c];
+    moveStep(steps, a, steps, 3);
+    expect(outline(steps)).toBe('b c a');
+  });
+
+  it('carries an if with its branches, and never into itself', () => {
+    const inner = ifStep('j', 'c', [], []);
+    const outer = ifStep('i', 'c', [inner], []);
+    const steps = [outer, ev('z')];
+    expect(moveStep(steps, outer, (inner as { then: Step[] }).then, 0)).toBe(false);
+    expect(moveStep(steps, outer, steps, 2)).toBe(true);
+    expect(outline(steps)).toBe('z i[j[|]|]');
   });
 });
 
@@ -590,77 +646,35 @@ describe('object declared types', () => {
   });
 });
 
-describe('lookup output types', () => {
-  function lookup(outputs: Extract<Step, { type: 'lookup' }>['outputs']): Step {
-    return {
-      type: 'lookup',
-      id: 'l1',
-      filter: '',
-      disabled: false,
-      input: 'app',
-      table: 'apps',
-      matchKind: 'exact',
-      multiplicity: 'first',
-      keyColumn: 'name',
-      outputs,
-    };
-  }
+describe('a lookup step', () => {
+  const lookup: Step = {
+    type: 'lookup',
+    id: 'l1',
+    filter: '',
+    disabled: false,
+    input: 'ip',
+    table: 'geo',
+    matchKind: 'cidr',
+    multiplicity: 'best',
+    keyColumn: '',
+    into: 'maxmind',
+    outputs: ['city.names.en', 'location.latitude'],
+  };
 
-  it("writes a type only when it is not str, in a declared field's spelling", () => {
-    const dto = stepToDto(
-      lookup([
-        { source: 'category', field: 'cat', default: '', ty: { kind: 'named', name: 'str' } },
-        { source: 'risk', field: 'risk', default: '0', ty: { kind: 'named', name: 'i64' } },
-        { source: 'seen', field: 'seen', default: '', ty: { kind: 'datetime', format: '' } },
-        { source: 'eol', field: 'eol', default: '', ty: { kind: 'datetime', format: '%Y-%m-%d' } },
-      ]),
-    ) as { outputs: Record<string, unknown>[] };
-    expect(dto.outputs.map((o) => o.type)).toEqual([
-      undefined,
-      'i64',
-      'datetime',
-      { type: 'datetime', format: '%Y-%m-%d' },
-    ]);
+  it('writes the object it writes into and each name it writes, and reads them back', () => {
+    expect(stepToDto(lookup)).toMatchObject({
+      into: 'maxmind',
+      outputs: ['city.names.en', 'location.latitude'],
+    });
+    expect(roundTrip(lookup)).toEqual(lookup);
   });
 
-  it('reads a missing type as str and every other back as written', () => {
-    const step = lookup([
-      { source: 'category', field: 'cat', default: '', ty: { kind: 'named', name: 'str' } },
-      { source: 'risk', field: 'risk', default: '0', ty: { kind: 'named', name: 'i64' } },
-      { source: 'eol', field: 'eol', default: '', ty: { kind: 'datetime', format: '%Y-%m-%d' } },
-    ]);
-    expect(roundTrip(step)).toEqual(step);
-  });
-
-  it('refuses an array type on an output', () => {
+  it('refuses an output that is not a name', () => {
     const text = JSON.stringify({
       name: 'p',
-      steps: [
-        {
-          ...(stepToDto(lookup([])) as object),
-          outputs: [{ source: 'a', field: 'a', type: { type: 'array', of: 'str' } }],
-        },
-      ],
+      steps: [{ ...(stepToDto(lookup) as object), outputs: [{ source: 'a', field: 'a' }] }],
     });
-    expect(() => parsePipelineDtoJson(text)).toThrow(/one value/);
-  });
-
-  it('refuses a datetime format with no specifier, and keeps one with', () => {
-    const read = (format: string) => () =>
-      parsePipelineDtoJson(
-        JSON.stringify({
-          name: 'p',
-          steps: [
-            {
-              ...(stepToDto(lookup([])) as object),
-              outputs: [{ source: 'a', field: 'a', type: { type: 'datetime', format } }],
-            },
-          ],
-        }),
-      );
-    for (const format of ['', 'no time here', '%%'])
-      expect(read(format)).toThrow(/bare "datetime"/);
-    expect(read('%Y 100%%')).not.toThrow();
+    expect(() => parsePipelineDtoJson(text)).toThrow(/"outputs" to be a string/);
   });
 });
 
@@ -733,7 +747,7 @@ describe('a parser’s splitDots', () => {
     for (const kind of [
       { type: 'json' as const, splitDots: false },
       { type: 'keyValue' as const, pairSep: '&', kvSep: '=', quote: '', splitDots: true },
-      { type: 'csv' as const, delimiter: ',', splitDots: false },
+      { type: 'csv' as const, delimiter: ',', splitDots: true },
     ]) {
       const dto = stepToDto(parser({ kind })) as { kind: Record<string, unknown> };
       expect('splitDots' in dto.kind).toBe(false);
@@ -812,5 +826,22 @@ describe('a Call step summary', () => {
     );
     expect(stepSummary(call('pipeline-hyijt4wh'), {})).toBe('pipeline-hyijt4wh');
     expect(stepSummary(call(''), {})).toBe('(no pipeline chosen)');
+  });
+});
+
+describe('a step summary', () => {
+  it('leads with the filter that limits the step to some records', () => {
+    const remove = (filter: string): Step => ({
+      type: 'remove',
+      id: 'r',
+      filter,
+      disabled: false,
+      fields: ['_raw'],
+    });
+    expect(stepSummary(remove(' event_type == "alert" '), {})).toBe(
+      'when event_type == "alert": 1 name: _raw',
+    );
+    expect(stepSummary(remove(' '), {})).toBe('1 name: _raw');
+    expect(stepSummary(remove(' true '), {})).toBe('1 name: _raw');
   });
 });

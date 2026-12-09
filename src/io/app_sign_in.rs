@@ -23,33 +23,28 @@ use std::time::Duration;
 
 use super::IoError;
 use super::api::{Answer, Authorize};
-use super::client_credentials::{ClientCredentials, LastSent, TokenAuth};
+use super::client_credentials::{Bearer, ClientCredentials, TokenAuth};
 use super::oauth::{AppKey, SignIn};
-use crate::plan::topology::TokenAt;
+use crate::io::settings::TokenAt;
 
 /// An app's sign-in, before and after its token endpoint is known.
-pub struct AppSignIn {
+pub(crate) struct AppSignIn {
     client_id: String,
     token_at: TokenAt,
     scope: Option<String>,
     /// How the app proves itself, until the sign-in it makes is held.
     proof: Option<Proof>,
-    held: Option<Held>,
+    held: Option<Box<dyn Authorize>>,
 }
 
 /// What an app proves itself with, its secret values read.
-pub enum Proof {
+pub(crate) enum Proof {
     Secret(String),
     Key(AppKey),
 }
 
-enum Held {
-    Secret { sign_in: ClientCredentials, last: LastSent },
-    Key(SignIn),
-}
-
 impl AppSignIn {
-    pub fn new(client_id: String, token_at: TokenAt, scope: Option<String>, proof: Proof) -> AppSignIn {
+    pub(crate) fn new(client_id: String, token_at: TokenAt, scope: Option<String>, proof: Proof) -> AppSignIn {
         AppSignIn {
             client_id,
             token_at,
@@ -60,7 +55,7 @@ impl AppSignIn {
     }
 
     /// The sign-in, made the first time it is needed.
-    fn held(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<&mut Held, IoError> {
+    fn held(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<&mut dyn Authorize, IoError> {
         if self.held.is_none() {
             let (token_url, discovered) = match &self.token_at {
                 TokenAt::Url(url) => (url.clone(), None),
@@ -82,7 +77,7 @@ impl AppSignIn {
                     "the sign-in could not be made, and its proof is gone",
                 ));
             };
-            let held = match proof {
+            let held: Box<dyn Authorize> = match proof {
                 Proof::Secret(secret) => {
                     let sign_in = ClientCredentials::new(
                         token_url,
@@ -93,12 +88,9 @@ impl AppSignIn {
                         timeout,
                     )
                     .sending_secret(auth);
-                    Held::Secret {
-                        sign_in,
-                        last: LastSent::default(),
-                    }
+                    Box::new(Bearer::sent_by(sign_in))
                 }
-                Proof::Key(key) => Held::Key(
+                Proof::Key(key) => Box::new(
                     SignIn::new(token_url, self.client_id.clone(), self.scope.clone(), key).map_err(|(e, key)| {
                         self.proof = Some(Proof::Key(key));
                         IoError::transient(e)
@@ -107,7 +99,7 @@ impl AppSignIn {
             };
             self.held = Some(held);
         }
-        Ok(self.held.as_mut().expect("just made"))
+        Ok(self.held.as_deref_mut().expect("just made"))
     }
 }
 
@@ -118,33 +110,16 @@ impl Authorize for AppSignIn {
         timeout: Duration,
         url: &str,
     ) -> Result<Vec<(String, String)>, IoError> {
-        match self.held(agent, timeout)? {
-            Held::Secret { sign_in, last } => {
-                let bearer = sign_in.bearer()?;
-                last.sent(&bearer);
-                Ok(vec![("Authorization".to_string(), bearer)])
-            }
-            Held::Key(sign_in) => sign_in.authorize(agent, timeout, url),
-        }
+        self.held(agent, timeout)?.authorize(agent, timeout, url)
     }
 
     fn refused(&mut self, answer: &Answer) -> bool {
-        match &mut self.held {
-            // Either way it is dropped, so the next poll signs in again rather than sending a token already refused.
-            Some(Held::Secret { sign_in, last }) => {
-                sign_in.forget();
-                last.worth_replacing()
-            }
-            Some(Held::Key(sign_in)) => sign_in.refused(answer),
-            None => false,
-        }
+        self.held.as_mut().is_some_and(|held| held.refused(answer))
     }
 
     fn used(&mut self, answer: &Answer) {
-        match &mut self.held {
-            Some(Held::Secret { last, .. }) => last.used(),
-            Some(Held::Key(sign_in)) => sign_in.used(answer),
-            None => {}
+        if let Some(held) = &mut self.held {
+            held.used(answer);
         }
     }
 }

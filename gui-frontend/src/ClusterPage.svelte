@@ -1,20 +1,21 @@
 <!--
-  Cluster status (`gui-design.md`, "Worker health status"), polled from
-  `/api/cluster` (`src/bin/smeltr/cluster.rs`), which the leader serves
-  in-process. Nothing here is edited.
+  Cluster status (`gui-design.md`, "Worker health status"), polled from the
+  roster (`/api/workers`), each worker with its status and threads, and the
+  groups the fleet runs (`/api/worker-groups`). Nothing here is edited.
 
   The Workers table is one row per worker with its threads folded away:
   a worker runs a reader per source, a transform pool sized by cores and
   an egress thread per destination, so a flat thread table stops reading
-  at a handful of workers. The rollup (`workers.ts`) is the union of the
-  credential roster and the live threads, so a worker that never
-  heartbeated, or was revoked, still gets a row.
+  at a handful of workers. The roster lists a worker that never
+  heartbeated, or was revoked, so it still gets a row (an administrator
+  sees every worker).
 
   Groups lead with transform threads: that is the count `thread_limit`
   sizes, and the only one an operator sets.
 
-  Rows in and out (E2) read the leader's own series (`GET /api/flow`,
-  `flow.ts`), so the window survives a reload; a gap in a subject's
+  Rows in and out (E2), the chart and the table under it, read the
+  leader's own series (`GET /api/series`, `flow.ts`), so the range
+  survives a reload; a gap in a subject's
   history breaks its line rather than dipping to zero. It is drawn from
   one baseline -- in above, out below (`FlowChart.svelte`) -- because the
   two usually agree, and laid over each other the second one drawn hid
@@ -23,16 +24,19 @@
   running total is not a rate. The ranked table
   compares each source and destination to its own mean at this local
   hour of day over the last thirty days, independent of the chart's own
-  window picker. Errors still chart this page's own rolling window: the
-  leader keeps no series for `smeltr_rows_errored_total`.
+  range picker. Exceptions read the leader's series too, over a range of
+  their own.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { store, storedJson } from './stored';
+  import { Polled } from './poll.svelte';
   import Locked from './Locked.svelte';
   import SectionShell from './SectionShell.svelte';
   import { ask } from './Confirm.svelte';
@@ -50,10 +54,13 @@
   import FoldAllButton from './FoldAllButton.svelte';
   import Chips from './Chips.svelte';
   import Segmented from './Segmented.svelte';
+  import RangePicker from './RangePicker.svelte';
+  import { chartRange, lastChartRange, rangeOfMinutes } from './map';
   import { TableSort } from './sort.svelte';
   import {
     errorText,
-    getClusterStatus,
+    listWorkers,
+    liveGroups,
     getFlow,
     getSeries,
     listWarnings,
@@ -61,10 +68,10 @@
     restartWorker,
     conditionLabel,
     MAIN_BRANCH,
-    type ClusterHealth,
-    type ClusterStatus,
+    type Workers,
+    type WorkerStatus,
+    type WorkerGroupDto,
     type FlowKind,
-    type FlowResponseDto,
     type SeriesAnswerDto,
     type WarningDto,
   } from './api';
@@ -73,35 +80,16 @@
     countWorkers,
     listensAt,
     filterWorkers,
-    rollupWorkers,
+    rowsOf,
     runningThreads,
-    workerHealth,
-    type WorkerHealth,
+    workerHealths,
     type WorkerRow,
-    type WorkerStatus,
     onCommit,
     rollout,
   } from './workers';
   import { isOver, workerMemory, type MemoryPart } from './memoryParts';
-  import {
-    addPoll,
-    formatFunction,
-    formatSample,
-    labelOf,
-    rowKey,
-    sampleKey,
-    sumMetric,
-    toRows,
-    type BreakdownTotals,
-  } from './metrics';
-  import {
-    DEFAULT_WINDOW_MINUTES,
-    FLOW_METRICS,
-    FLOW_WINDOWS,
-    denseAnswer,
-    furthestFromNormal,
-    lastClosedBucket,
-  } from './flow';
+  import { formatSample, sampleKey } from './metrics';
+  import { FLOW_METRICS, denseAnswer, furthestFromNormal, lastClosedBucket } from './flow';
   import { DEFAULT_VIEW, seriesQuery } from './metricsView';
   import { clockTime, count, shortCommit } from './time';
 
@@ -111,33 +99,28 @@
   // A panel is a region named by its heading.
   const uid = $props.id();
 
-  let status: ClusterStatus | null = $state(null);
-  let loading = $state(true);
-  // The status page begins live. Pausing stops every existing poll without changing their cadence.
+  /** The fleet as the last poll read it. A group list that could not be read is `null`, not empty: the error bar
+   * says why. */
+  type Fleet = {
+    workers: Workers;
+    workerGroups: WorkerGroupDto[] | null;
+  };
+  // The status page begins live. Pausing stops every poll below, but a change to what a poll reads still makes it read once.
   let autoRefresh = $state(true);
+  const POLL_MS = 2000;
+  const live = { every: POLL_MS, repeat: () => autoRefresh, apply: () => (now = Date.now()) };
+  const fleet = new Polled(async (): Promise<Fleet> => {
+    const [workers, workerGroups] = await Promise.all([
+      listWorkers(),
+      liveGroups().catch(() => null),
+    ]);
+    return { workers, workerGroups };
+  }, live);
+  let status = $derived(fleet.value ?? null);
+  let loading = $derived(fleet.value === undefined && fleet.error === undefined);
 
   // Keyed by worker id, not row index: the list changes between polls.
   let expanded: Record<string, boolean> = $state({});
-
-  const POLL_MS = 2000;
-
-  // Heartbeat counters are per-drain deltas (`Metrics::drain`), so each
-  // poll's raw value is already "activity since the last sample". Errors
-  // are the only rollup left on this page's own rolling window -- rows in
-  // and out now read the leader's own series (`flow.ts`), which survives
-  // a reload.
-  const MAX_HISTORY = 150; // ~5 minutes at POLL_MS
-  type HistoryPoint = { at: number; threads: ClusterHealth['threads'] };
-  let history: HistoryPoint[] = $state([]);
-
-  // Totals per label combination, accumulated over the same window as the
-  // chart: the sparkline shows the trend, this says which pipeline it
-  // belongs to.
-
-  function recordHistory(health: ClusterHealth) {
-    history.push({ at: Date.now(), threads: health.threads });
-    if (history.length > MAX_HISTORY) history.splice(0, history.length - MAX_HISTORY);
-  }
 
   let selectedGroupId = $state<string | null>(null);
   let selectedWorkerId = $state<string | null>(null);
@@ -150,78 +133,94 @@
         ? `group ${selectedGroupId}`
         : 'whole fleet',
   );
-  function flowMatchesSelection(series: { group: string; workerId?: string | null }) {
-    if (selectedWorkerId) return series.workerId === selectedWorkerId;
-    if (selectedGroupId) return series.group === selectedGroupId;
-    return true;
+  /** The selected worker or group, as the labels a series must hold. */
+  function selectionFilter(): [string, string][] {
+    if (selectedWorkerId) return [['worker', selectedWorkerId]];
+    if (selectedGroupId) return [['group', selectedGroupId]];
+    return [];
   }
-  function threadsForSelection(threads: ClusterHealth['threads']) {
-    if (selectedWorkerId) return threads.filter((thread) => thread.workerId === selectedWorkerId);
-    if (selectedGroupId) return threads.filter((thread) => thread.groupId === selectedGroupId);
-    return threads;
+
+  // -- exceptions: the leader's own series, over the panel's own range ----------
+
+  const EXCEPTIONS_METRIC = 'smeltr_rows_errored_total';
+
+  let exceptionsMinutes = $state(lastChartRange().minutes);
+  type ExceptionsRead = { at: number; total: SeriesAnswerDto; split: SeriesAnswerDto };
+
+  async function readExceptions(ask: string): Promise<ExceptionsRead> {
+    const by = new URLSearchParams(ask);
+    by.set('by', 'group,pipeline,function,kind');
+    const [total, split] = await Promise.all([getSeries(ask), getSeries(by.toString())]);
+    return { at: Date.now(), total, split };
   }
-  let scopedErroredBy = $derived.by(() =>
-    history.reduce(
-      (totals, point) =>
-        addPoll(totals, threadsForSelection(point.threads), 'smeltr_rows_errored_total', [
-          'pipeline',
-          'function',
-          'kind',
-        ]),
-      {} as BreakdownTotals,
+
+  let exceptionsAsk = $derived(
+    seriesQuery(
+      { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
+      EXCEPTIONS_METRIC,
+      0,
     ),
   );
-  let erroredRows = $derived(toRows(scopedErroredBy));
-  const erroredSort = new TableSort<'pipeline' | 'function' | 'kind' | 'rows'>();
-  let sortedErroredRows = $derived(
-    erroredSort.apply(erroredRows, {
-      pipeline: (r) => pipelineName(r.values[0]),
-      function: (r) => formatFunction(r.values[1]),
-      kind: (r) => r.values[2],
+  const exceptionsRead = new Polled(() => readExceptions(exceptionsAsk), {
+    ...live,
+    follow: () => exceptionsAsk,
+  });
+  let exceptions = $derived(exceptionsRead.value ?? null);
+
+  /** The exceptions' line, per second, up to the last complete point. */
+  let exceptionsTo = $derived(
+    exceptions ? lastClosedBucket(exceptions.total.pointMillis, exceptions.at) : 0,
+  );
+  let exceptionSeries = $derived(exceptions ? denseAnswer(exceptions.total, exceptionsTo) : []);
+  let exceptionTimes = $derived(
+    exceptions
+      ? exceptionSeries.map(
+          (_, i) => exceptions!.total.fromMillis + i * exceptions!.total.pointMillis,
+        )
+      : [],
+  );
+  /** The exceptions of each pipeline, function and kind over the range; a pipeline is shown by its name. */
+  let exceptionRows = $derived.by(() => {
+    if (!exceptions) return [];
+    const seconds = exceptions.split.pointMillis / 1000;
+    const rows = new Map<
+      string,
+      { pipeline: string; function: string; kind: string; total: number }
+    >();
+    for (const s of exceptions.split.series) {
+      const [group, pipeline, fn, kind] = s.values;
+      const name = names.of(MAIN_BRANCH, group, 'pipelines', pipeline);
+      const key = JSON.stringify([name, fn, kind]);
+      const row = rows.get(key) ?? { pipeline: name, function: fn, kind, total: 0 };
+      row.total += s.points.reduce((a, [, v]) => a + v, 0) * seconds;
+      rows.set(key, row);
+    }
+    return [...rows.values()].map((r) => ({ ...r, total: Math.round(r.total) }));
+  });
+  let totalExceptions = $derived(exceptionRows.reduce((a, r) => a + r.total, 0));
+  const exceptionSort = new TableSort<'pipeline' | 'function' | 'kind' | 'rows'>();
+  let sortedExceptionRows = $derived(
+    exceptionSort.apply(exceptionRows, {
+      pipeline: (r) => r.pipeline,
+      function: (r) => r.function,
+      kind: (r) => r.kind,
       rows: (r) => r.total,
     }),
   );
 
-  /** The groups whose threads reported errors for each pipeline id over the window. */
-  let erroredGroups = $derived.by(() => {
-    const groups = new Map<string, Set<string>>();
-    for (const point of history)
-      for (const thread of threadsForSelection(point.threads))
-        for (const m of thread.metrics) {
-          if (m.metric !== 'smeltr_rows_errored_total') continue;
-          const id = labelOf(m, 'pipeline');
-          groups.set(id, (groups.get(id) ?? new Set()).add(thread.groupId));
-        }
-    return groups;
-  });
-  /** A pipeline by the name a group that ran it gives it on `main`, which is what its workers run. */
-  function pipelineName(id: string): string {
-    const named = [...(erroredGroups.get(id) ?? [])].map((g) =>
-      names.of(MAIN_BRANCH, g, 'pipelines', id),
-    );
-    return named.find((n) => n !== id) ?? id;
-  }
   /** What a person calls a row's pipeline or route: its name in its group on `main`. */
   const nameOf = (r: { group: string; subjectId: string }) =>
     kind === 'route' || kind === 'pipeline'
       ? names.of(MAIN_BRANCH, r.group, `${kind}s`, r.subjectId)
       : r.subjectId;
 
-  let erroredSeries = $derived(
-    history.map((point) =>
-      sumMetric(threadsForSelection(point.threads), 'smeltr_rows_errored_total'),
-    ),
-  );
-  let totalErrored = $derived(erroredSeries.reduce((a, b) => a + b, 0));
-  // What the total actually spans: `history` is a rolling window, not the
-  // life of the page.
-  const HISTORY_MINUTES = Math.round((MAX_HISTORY * POLL_MS) / 60_000);
-
   // -- flow (E2): the window-picked chart --------------------------------
 
-  let windowMinutes = $state(DEFAULT_WINDOW_MINUTES);
-  /** The table's totals and the sources' normals. */
-  let flow: FlowResponseDto | null = $state(null);
+  let windowMinutes = $state(lastChartRange().minutes);
+  /** The sources' normals. */
+  // A failed read keeps the last normals rather than blanking a working panel over one bad poll.
+  const normalsRead = new Polled(getFlow, live);
+  let flow = $derived(normalsRead.value ?? null);
 
   /** What the chart and the table count. */
   let unit: 'rows' | 'bytes' = $state('rows');
@@ -230,63 +229,45 @@
   /** The table row the chart is narrowed to, or `null` for everything the selection holds. */
   let picked: { group: string; subjectId: string } | null = $state(null);
 
-  function fetchFlow() {
-    // Reads `windowMinutes`, so the effect below re-fetches the moment it changes rather than
-    // waiting for the next tick.
-    getFlow(windowMinutes)
-      .then((f) => (flow = f))
-      .catch(() => {
-        // Keep showing the last window rather than blanking a working table over one bad poll.
-      });
-  }
+  /** The labels a kind's table rows are told apart by: a route's also name its source and pipeline. */
+  const ROW_LABELS: Record<FlowKind, string> = {
+    source: 'group,source',
+    pipeline: 'group,pipeline',
+    route: 'group,route,source,pipeline',
+    destination: 'group,destination',
+  };
 
-  /** What the chart reads from `GET /api/series`: the picked row's in and out, or the fleet's,
-   * within the selected group or worker. */
-  let chartAsk = $derived.by(() => {
-    const selection: [string, string][] = selectedWorkerId
-      ? [['worker', selectedWorkerId]]
-      : selectedGroupId
-        ? [['group', selectedGroupId]]
-        : [];
-    const filter: [string, string][] = picked
-      ? [...selection, ['group', picked.group], [kind, picked.subjectId]]
-      : selection;
-    return { metrics: FLOW_METRICS[picked ? kind : 'fleet'], filter, selection, windowMinutes };
-  });
-  type FlowCharts = {
+  /** What the chart and the table read from `GET /api/series`, within the selected group or worker: the fleet's
+   * in and out, its sources told apart, and the shown kind's, its rows told apart. */
+  let flowAsk = $derived({ kind, filter: selectionFilter(), windowMinutes });
+  type FlowReads = {
     /** When they were read: the chart ends at the point before the one this falls in. */
     at: number;
-    rowsIn: SeriesAnswerDto;
-    rowsOut: SeriesAnswerDto;
-    bytesIn: SeriesAnswerDto;
-    bytesOut: SeriesAnswerDto;
-    /** The fleet's rows out within the selection, for the line at the top of the page. */
-    fleetOut: SeriesAnswerDto;
+    /** Rows in, rows out, bytes in and bytes out. */
+    fleet: SeriesAnswerDto[];
+    /** The same for `of`, the kind the table lists. */
+    kind: SeriesAnswerDto[];
+    of: FlowKind;
   };
-  let charts = $state<FlowCharts | null>(null);
-  /** The ask the newest fetch is for: an answer to an older one is for a chart no longer shown. */
-  let asked: typeof chartAsk | null = null;
-
-  function fetchCharts(ask: typeof chartAsk) {
-    asked = ask;
-    // On UTC's clock, as `/api/flow` totals the table, so a row's total is its chart's.
-    const read = (metric: string, filter: [string, string][]) =>
+  async function readFlow(ask: typeof flowAsk): Promise<FlowReads> {
+    const read = (metric: string, by: string) =>
       getSeries(
-        seriesQuery({ ...DEFAULT_VIEW, filter, windowMinutes: ask.windowMinutes }, metric, 0),
+        seriesQuery(
+          { ...DEFAULT_VIEW, filter: ask.filter, by, windowMinutes: ask.windowMinutes },
+          metric,
+          0,
+        ),
       );
-    Promise.all([
-      ...ask.metrics.map((metric) => read(metric, ask.filter)),
-      read(FLOW_METRICS.fleet[1], ask.selection),
-    ])
-      .then(([rowsIn, rowsOut, bytesIn, bytesOut, fleetOut]) => {
-        if (asked === ask)
-          charts = { at: Date.now(), rowsIn, rowsOut, bytesIn, bytesOut, fleetOut };
-      })
-      .catch(() => {});
+    const [fleet, kind] = await Promise.all([
+      Promise.all(FLOW_METRICS.fleet.map((m, i) => read(m, i === 0 ? ROW_LABELS.source : ''))),
+      Promise.all(FLOW_METRICS[ask.kind].map((m) => read(m, ROW_LABELS[ask.kind]))),
+    ]);
+    return { at: Date.now(), fleet, kind, of: ask.kind };
   }
 
-  // A new window, selection or pick reads the chart at once, paused or not.
-  $effect(() => fetchCharts(chartAsk));
+  // A new range, selection or kind reads at once, paused or not.
+  const flowRead = new Polled(() => readFlow(flowAsk), { ...live, follow: () => flowAsk });
+  let reads = $derived(flowRead.value ?? null);
 
   function pick(row: { group: string; subjectId: string } | null) {
     picked = row;
@@ -297,17 +278,15 @@
     pick(null);
   }
 
-  let pointMillis = $derived(charts?.rowsIn.pointMillis ?? 0);
-  let windowFrom = $derived(charts?.rowsIn.fromMillis ?? 0);
+  let pointMillis = $derived(reads?.fleet[0].pointMillis ?? 0);
+  let windowFrom = $derived(reads?.fleet[0].fromMillis ?? 0);
   /** Where the chart stops. The point covering now is still filling, so its total is only
    * what has landed so far -- drawn, it is a dip that fills itself in on the next poll. */
-  let windowTo = $derived(charts ? lastClosedBucket(pointMillis, charts.at) : 0);
+  let windowTo = $derived(reads ? lastClosedBucket(pointMillis, reads.at) : 0);
 
   /** The fleet line at the top of the page, which answers before the chart is reached: the
    * last point the chart draws. */
-  let nowOutRate = $derived(
-    charts ? (denseAnswer(charts.fleetOut, windowTo).at(-1) ?? null) : null,
-  );
+  let nowOutRate = $derived(reads ? (denseAnswer(reads.fleet[1], windowTo).at(-1) ?? null) : null);
   /** A rate, or `--` where the bucket that would carry it is missing. Not "0 rows/s": a
    * fleet nobody has heard from and a fleet moving nothing are different answers. A rate
    * under one takes two significant digits, the same count a grid step carries: rounding
@@ -322,10 +301,24 @@
 
   // Per second: the unit the rate line above the chart is in, and the only one that holds across
   // the picker -- a point is 10s at sixty minutes and six hours at thirty days.
-  const chartRates = (answer: SeriesAnswerDto | undefined) =>
-    answer ? denseAnswer(answer, windowTo) : [];
-  let chartIn = $derived(chartRates(unit === 'rows' ? charts?.rowsIn : charts?.bytesIn));
-  let chartOut = $derived(chartRates(unit === 'rows' ? charts?.rowsOut : charts?.bytesOut));
+  /** The picked row's series of `answer`, which the kind's labels tell apart by group then id. */
+  const pickedOf = (answer: SeriesAnswerDto) => ({
+    ...answer,
+    series: answer.series.filter(
+      (s) => s.values[0] === picked?.group && s.values[1] === picked.subjectId,
+    ),
+  });
+  /** The fleet's, or the picked row's, rows or bytes in (0) or out (1). */
+  const chartRates = (half: 0 | 1) => {
+    if (!reads) return [];
+    const at = (unit === 'rows' ? 0 : 2) + half;
+    return denseAnswer(
+      picked && reads.of === kind ? pickedOf(reads.kind[at]) : reads.fleet[at],
+      windowTo,
+    );
+  };
+  let chartIn = $derived(chartRates(0));
+  let chartOut = $derived(chartRates(1));
   let hasChartData = $derived(chartIn.some((v) => v !== null) || chartOut.some((v) => v !== null));
   /** Bytes are drawn in the unit the busiest bucket reads best in. */
   let chartScale = $derived(
@@ -346,7 +339,7 @@
     { value: 'route', label: 'Routes', one: 'route' },
     { value: 'destination', label: 'Destinations', one: 'destination' },
   ];
-  /** What each half counts, named for where it is counted (`leader::FlowKind::metrics`). The
+  /** What each half counts, named for where it is counted (`FLOW_METRICS`). The
    * fleet's out is what destinations delivered, which only a destination's own series carries. */
   const WORDS: Record<FlowKind, [string, string]> = {
     source: ['read', 'sent'],
@@ -364,19 +357,24 @@
     in: number;
     out: number;
   };
-  /** One row per object the selection holds, its workers' counts added. */
+  /** One row per object the selection holds, its workers' counts added: each point is a rate, so each is
+   * multiplied by the seconds it covers. */
   let tableRows = $derived.by(() => {
+    // Until the shown kind's answer lands, the last is another kind's.
+    if (!reads || reads.of !== kind) return [];
     const rows = new Map<string, TableRow>();
-    // An answer from before the leader totalled the window has none.
-    for (const t of flow?.totals ?? []) {
-      if (t.kind !== kind || !flowMatchesSelection(t)) continue;
-      const key = JSON.stringify([t.group, t.subjectId]);
-      const row = rows.get(key) ?? { group: t.group, subjectId: t.subjectId, in: 0, out: 0 };
-      row.source ??= t.source;
-      row.pipeline ??= t.pipeline;
-      row.in += unit === 'rows' ? t.rowsIn : t.bytesIn;
-      row.out += unit === 'rows' ? t.rowsOut : t.bytesOut;
-      rows.set(key, row);
+    for (const [half, answer] of [
+      [0, reads.kind[unit === 'rows' ? 0 : 2]],
+      [1, reads.kind[unit === 'rows' ? 1 : 3]],
+    ] as const) {
+      const seconds = answer.pointMillis / 1000;
+      for (const s of answer.series) {
+        const [group, subjectId, source, pipeline] = s.values;
+        const key = JSON.stringify([group, subjectId]);
+        const row = rows.get(key) ?? { group, subjectId, source, pipeline, in: 0, out: 0 };
+        row[half === 0 ? 'in' : 'out'] += s.points.reduce((a, [, v]) => a + v, 0) * seconds;
+        rows.set(key, row);
+      }
     }
     return [...rows.values()].sort((a, b) => b.in - a.in || b.out - a.out);
   });
@@ -414,22 +412,14 @@
   const readFrom = (dense: (number | null)[]) => (readSlot >= 0 ? (dense[readSlot] ?? null) : null);
 
   // -- furthest from normal (Main storyboard): each source's reading against the normal
-  // its warnings read, whatever window the chart shows. A source is in the selection when a
-  // total the selection holds counts it.
+  // its warnings read, whatever range the chart shows. A source is in the selection when the
+  // selection read rows from it.
 
   let normals = $derived.by(() => {
-    const read = flow;
-    return read === null
-      ? []
-      : read.normals.filter((n) =>
-          read.totals.some(
-            (t) =>
-              t.kind === 'source' &&
-              t.group === n.group &&
-              t.subjectId === n.subjectId &&
-              flowMatchesSelection(t),
-          ),
-        );
+    const read = reads?.fleet[0].series ?? [];
+    return (flow?.normals ?? []).filter((n) =>
+      read.some((s) => s.values[0] === n.group && s.values[1] === n.subjectId),
+    );
   });
   let ranked = $derived(furthestFromNormal(normals));
   const rankedSort = new TableSort<'name' | 'group' | 'now' | 'normal' | 'away'>();
@@ -448,7 +438,18 @@
 
   // Derived fresh by the leader on every request and cleared when its fact stops, so these
   // are replaced wholesale each poll and never merged with what was showing.
-  let warnings: WarningDto[] = $state([]);
+  const issues = new Polled(listWarnings, live);
+  // A warning read depends on the durable store, while cluster status can still answer from memory: a failed one
+  // shows no conditions the latest answer did not confirm, and fails nothing else. Failed first: the ribbon names
+  // only the first few, and a broken thing must never sit behind an advisory one just because the catalog derived
+  // it later.
+  let warnings: WarningDto[] = $derived(
+    issues.error === undefined
+      ? (issues.value ?? []).toSorted(
+          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
+        )
+      : [],
+  );
   // Stamped with the answer, so an age reads as of the poll that produced it rather than
   // creeping upward between polls -- the same discipline as `lastSeenMillisAgo`.
   let now = $state(Date.now());
@@ -459,53 +460,6 @@
     if (w.sinceMillis === null) return 'unknown';
     return formatAgo(Math.max(0, now - w.sinceMillis)).replace(' ago', '');
   }
-
-  function refresh() {
-    getClusterStatus()
-      .then((s) => {
-        status = s;
-        now = Date.now();
-        if (s.health) recordHistory(s.health);
-      })
-      .catch(reported)
-      .finally(() => {
-        loading = false;
-      });
-    listWarnings()
-      .then((w) => {
-        // Failed first: the ribbon names only the first few, and a broken thing must never sit
-        // behind an advisory one just because the catalog derived it later.
-        warnings = w.toSorted(
-          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
-        );
-        now = Date.now();
-      })
-      .catch(() => {
-        // A warning read depends on the durable store, while cluster status can still
-        // answer from memory. Do not turn this failure into a failed cluster poll or
-        // leave conditions on screen that the latest response did not confirm.
-        warnings = [];
-      });
-  }
-
-  $effect(() => {
-    if (!autoRefresh) return;
-    refresh();
-    const id = setInterval(refresh, POLL_MS);
-    return () => clearInterval(id);
-  });
-
-  // Reading `windowMinutes` inside `fetchFlow` makes this effect depend on it, so changing
-  // the picker re-fetches immediately rather than waiting for the next tick.
-  $effect(() => {
-    if (!autoRefresh) return;
-    fetchFlow();
-    const id = setInterval(() => {
-      fetchFlow();
-      fetchCharts(chartAsk);
-    }, POLL_MS);
-    return () => clearInterval(id);
-  });
 
   function formatAgo(ms: number): string {
     if (ms < 1000) return `${ms}ms ago`;
@@ -608,7 +562,7 @@
     worker: 'the worker itself',
   };
 
-  let silentSeconds = $derived.by(() => (status?.health?.silentAfterMs ?? 0) / 1000);
+  let silentSeconds = $derived.by(() => (status?.workers.silentAfterMs ?? 0) / 1000);
 
   const STATUS_LABEL: Record<WorkerStatus, string> = {
     revoked: 'Revoked',
@@ -620,13 +574,7 @@
 
   // `$derived.by`: in the expression form TypeScript narrows `status` to
   // its `null` initializer.
-  let workerRows = $derived.by(() =>
-    rollupWorkers(
-      status?.workers ?? null,
-      status?.health?.threads ?? [],
-      status?.health?.silentAfterMs ?? 0,
-    ),
-  );
+  let workerRows = $derived.by(() => rowsOf(status?.workers.workers ?? []));
   const EXPANDED_GROUPS_KEY = 'smeltr-status-expanded-groups';
   function loadExpandedGroups(): Record<string, boolean> {
     const saved = storedJson<unknown>(EXPANDED_GROUPS_KEY, {});
@@ -656,10 +604,7 @@
   // Null is All.
   let workerStatusFilter = $state<'attention' | 'online' | null>(null);
   let workerCounts = $derived.by(() => countWorkers(workerRows));
-  let healthOf = $derived.by(
-    () =>
-      new Map<string, WorkerHealth>(workerRows.map((w) => [w.workerId, workerHealth(w, warnings)])),
-  );
+  let healthOf = $derived(workerHealths(workerRows, warnings));
   /** A worker's sign: a failed or warning health, else online is ok and stopped is info. */
   function workerState(w: WorkerRow): State {
     const health = healthOf.get(w.workerId) ?? 'healthy';
@@ -684,14 +629,9 @@
     () => workerRows.find((w) => w.workerId === selectedWorkerId) ?? null,
   );
   let selectedMemory = $derived(selectedWorker ? workerMemory(selectedWorker.threads) : null);
-  let displayedGroups = $derived.by(() => {
-    const groups = new Map<string, typeof filteredWorkers>();
-    for (const worker of filteredWorkers) {
-      const key = worker.groupId ?? 'unassigned';
-      groups.set(key, [...(groups.get(key) ?? []), worker]);
-    }
-    return [...groups.entries()];
-  });
+  let displayedGroups = $derived([
+    ...Map.groupBy(filteredWorkers, (worker) => worker.groupId ?? 'unassigned'),
+  ]);
   let allGroupsOpen = $derived(
     displayedGroups.length > 0 && displayedGroups.every(([group]) => isExpanded(group)),
   );
@@ -759,7 +699,8 @@
     try {
       const res = await restartWorker(workerId);
       if (!res.ok) restartError = errorText(res.errors) || 'could not restart the worker';
-      refresh();
+      fleet.now();
+      issues.now();
     } catch (e) {
       restartError = unreported(e);
     } finally {
@@ -768,15 +709,11 @@
   }
 
   function refreshNow() {
-    refresh();
-    fetchFlow();
-    fetchCharts(chartAsk);
+    for (const p of [fleet, issues, normalsRead, flowRead, exceptionsRead]) p.now();
   }
 
   function chooseWindow(minutes: number) {
     windowMinutes = minutes;
-    // The live effect reacts to the new window. Paused pages need the explicit fetch.
-    if (!autoRefresh) fetchFlow();
   }
 </script>
 
@@ -799,7 +736,7 @@
         {#each warnings.slice(0, RIBBON_ISSUES) as w, i (i)}
           <span class="issue-row">
             <StateMark state={severityState(w.severity)} />
-            <span class="issue-teaser ellipsis">{w.subjectId}: {w.message}</span>
+            <span class="issue-teaser ellipsis">{w.subjectId}: <Ticked text={w.message} /></span>
           </span>
         {/each}
         {#if warnings.length > RIBBON_ISSUES}
@@ -870,12 +807,6 @@
       </div>
     {/if}
 
-    {#if status.error}
-      <InlineError>
-        Couldn't read the leader's store: {status.error}. The roster is unavailable.
-      </InlineError>
-    {/if}
-
     <section class="fleet-shell" class:has-detail={selectedWorker !== null}>
       <div class="fleet-matrix">
         <div class="matrix-tools">
@@ -894,14 +825,11 @@
             disabled={displayedGroups.length === 0 ? 'No worker groups are shown.' : ''}
             onclick={() => setAllGroups(!allGroupsOpen)}
           />
-          <label class="matrix-search"
-            ><span aria-hidden="true">⌕</span><input
-              type="search"
-              bind:value={workerQuery}
-              placeholder="Search workers, worker groups, commits…"
-              aria-label="Search workers"
-            /></label
-          >
+          <SearchBox
+            bind:query={workerQuery}
+            placeholder="Search workers, worker groups, commits…"
+            label="Search workers"
+          />
           <button title="Refresh now" aria-label="Refresh now" onclick={refreshNow}>↻</button>
         </div>
         <div class="matrix-columns">
@@ -1127,7 +1055,7 @@
                   <span>limit <b>{formatMemoryLimit(selectedWorker.resources)}</b></span>
                 </span>
               </summary>
-              <table class="part-table">
+              <table class="readings part-table">
                 <thead><tr><th>Part</th><th class="num">Now</th><th class="num">Max</th></tr></thead
                 >
                 <tbody>
@@ -1216,17 +1144,17 @@
             ]}
             bind:value={unit}
           />
-          <Segmented
-            label="Chart window"
-            options={FLOW_WINDOWS.map((w) => ({ value: String(w.minutes), label: w.label }))}
-            bind:value={() => String(windowMinutes), (v) => chooseWindow(Number(v))}
+          <span class="dim">Over the last {rangeOfMinutes(windowMinutes)?.spoken}</span>
+          <RangePicker
+            range={rangeOfMinutes(windowMinutes)?.range ?? ''}
+            onpick={(r) => chooseWindow(chartRange(r).minutes)}
           />
         </div>
       </div>
-      {#if charts === null}
+      {#if reads === null}
         <p class="empty">Loading…</p>
       {:else if !hasChartData}
-        <p class="empty">No rows recorded in this window yet.</p>
+        <p class="empty">No rows recorded in this range yet.</p>
       {:else}
         <p class="rate">
           <span class="at mono">{readAt}</span>
@@ -1253,7 +1181,7 @@
       </div>
       {#if tableRows.length > 0}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={totalsSort.aria('name')}
@@ -1289,21 +1217,26 @@
                       onclick={() => pick(isPicked(r) ? null : r)}>{nameOf(r)}</button
                     ></td
                   >
-                  <td>{r.group}</td>
-                  {#if kind === 'route'}<td class="mono">{r.source ?? ''}</td><td class="mono"
+                  <td data-label="Worker group">{r.group}</td>
+                  {#if kind === 'route'}<td class="mono" data-label="Source">{r.source ?? ''}</td
+                    ><td class="mono" data-label="Pipeline"
                       >{r.pipeline
                         ? names.of(MAIN_BRANCH, r.group, 'pipelines', r.pipeline)
                         : ''}</td
                     >{/if}
-                  <td class="num">{amount(r.in)}</td><td class="num">{amount(r.out)}</td>
+                  <td class="num" data-label="{unitWord} {WORDS[kind][0]}">{amount(r.in)}</td><td
+                    class="num"
+                    data-label="{unitWord} {WORDS[kind][1]}">{amount(r.out)}</td
+                  >
                 </tr>
               {/each}
             </tbody>
             {#if showsSum}
               <tfoot
                 ><tr
-                  ><td>Total</td><td></td><td class="num">{amount(sumIn)}</td><td class="num"
-                    >{amount(sumOut)}</td
+                  ><td>Total</td><td></td><td class="num" data-label="{unitWord} {WORDS[kind][0]}"
+                    >{amount(sumIn)}</td
+                  ><td class="num" data-label="{unitWord} {WORDS[kind][1]}">{amount(sumOut)}</td
                   ></tr
                 ></tfoot
               >
@@ -1311,7 +1244,7 @@
           </table>
         </div>
       {:else}
-        <p class="empty">No rows recorded in this window yet.</p>
+        <p class="empty">No rows recorded in this range yet.</p>
       {/if}
     </section>
 
@@ -1339,7 +1272,7 @@
         <p class="empty">Not enough history yet to say what any of these usually do.</p>
       {:else}
         <div class="table-wrap">
-          <table>
+          <table class="readings">
             <thead
               ><tr
                 ><th aria-sort={rankedSort.aria('name')}
@@ -1361,11 +1294,16 @@
               {#each sortedRanked as r (JSON.stringify([r.group, r.subjectId]))}
                 {@const away = Math.abs(r.awayPercent)}
                 <tr>
-                  <td class="mono">{r.subjectId}</td><td>{r.group}</td>
-                  <td class="num">{Math.round(r.now)}</td><td class="num dim"
-                    >{Math.round(r.low)}–{Math.round(r.high)}</td
+                  <td class="mono">{r.subjectId}</td><td data-label="Worker group">{r.group}</td>
+                  <td class="num" data-label="Now, rows/s">{Math.round(r.now)}</td><td
+                    class="num dim"
+                    data-label="Normally">{Math.round(r.low)}–{Math.round(r.high)}</td
                   >
-                  <td class="num away" class:big={away >= 50} class:mid={away >= 20 && away < 50}
+                  <td
+                    class="num away"
+                    data-label="Away by"
+                    class:big={away >= 50}
+                    class:mid={away >= 20 && away < 50}
                     >{r.awayPercent > 0 ? '+' : ''}{Math.round(r.awayPercent)}%</td
                   >
                 </tr>
@@ -1377,50 +1315,59 @@
     </section>
 
     <div class="lower-grid">
-      <section class="panel errors">
+      <section class="panel exceptions">
         <div class="panel-head">
           <div>
             <h2>
-              Errors — {selectionLabel}
-              <Help label="Errors"
-                >Rows that failed to parse, compile or run in a pipeline's function.</Help
+              Exceptions — {selectionLabel}
+              <Help label="Exceptions"
+                >Exceptions raised by a pipeline's functions, counted per pipeline, function and
+                kind.</Help
               >
             </h2>
-            <p class="note">{totalErrored} in the last {HISTORY_MINUTES} minutes.</p>
+            <p class="note">{count(totalExceptions, 'exception')}.</p>
+          </div>
+          <div class="controls">
+            <span class="dim">Over the last {rangeOfMinutes(exceptionsMinutes)?.spoken}</span>
+            <RangePicker
+              range={rangeOfMinutes(exceptionsMinutes)?.range ?? ''}
+              onpick={(r) => (exceptionsMinutes = chartRange(r).minutes)}
+            />
           </div>
         </div>
-        {#if history.length >= 2}
+        {#if exceptions}
           <Sparkline
-            series={[{ label: 'rows errored', color: 'var(--error)', points: erroredSeries }]}
-            times={history.map((p) => p.at)}
+            series={[{ label: 'exceptions', color: 'var(--error)', points: exceptionSeries }]}
+            times={exceptionTimes}
           />
-        {:else}<p class="empty">Collecting data…</p>{/if}
-        {#if erroredRows.length > 0}
+        {:else}<p class="empty">Loading…</p>{/if}
+        {#if exceptionRows.length > 0}
           <div class="table-wrap">
-            <table>
+            <table class="readings">
               <thead
                 ><tr
-                  ><th aria-sort={erroredSort.aria('pipeline')}
-                    ><SortButton sort={erroredSort} key="pipeline">Pipeline</SortButton></th
-                  ><th aria-sort={erroredSort.aria('function')}
-                    ><SortButton sort={erroredSort} key="function">Function</SortButton></th
-                  ><th aria-sort={erroredSort.aria('kind')}
-                    ><SortButton sort={erroredSort} key="kind">Kind</SortButton></th
-                  ><th class="num" aria-sort={erroredSort.aria('rows')}
-                    ><SortButton sort={erroredSort} key="rows">Rows</SortButton></th
+                  ><th aria-sort={exceptionSort.aria('pipeline')}
+                    ><SortButton sort={exceptionSort} key="pipeline">Pipeline</SortButton></th
+                  ><th aria-sort={exceptionSort.aria('function')}
+                    ><SortButton sort={exceptionSort} key="function">Function</SortButton></th
+                  ><th aria-sort={exceptionSort.aria('kind')}
+                    ><SortButton sort={exceptionSort} key="kind">Kind</SortButton></th
+                  ><th class="num" aria-sort={exceptionSort.aria('rows')}
+                    ><SortButton sort={exceptionSort} key="rows">Exceptions</SortButton></th
                   ></tr
                 ></thead
               >
               <tbody
-                >{#each sortedErroredRows as r (rowKey(r))}<tr
-                    ><td>{pipelineName(r.values[0])}</td><td
-                      ><code>{formatFunction(r.values[1])}</code></td
-                    ><td>{r.values[2]}</td><td class="num">{r.total}</td></tr
+                >{#each sortedExceptionRows as r (`${r.pipeline} ${r.function} ${r.kind}`)}<tr
+                    ><td>{r.pipeline}</td><td data-label="Function"><code>{r.function}</code></td
+                    ><td data-label="Kind">{r.kind}</td><td class="num" data-label="Exceptions"
+                      >{r.total.toLocaleString()}</td
+                    ></tr
                   >{/each}</tbody
               >
             </table>
           </div>
-        {:else}<p class="empty">No errors recorded.</p>{/if}
+        {:else}<p class="empty">No exceptions recorded.</p>{/if}
       </section>
     </div>
   {/if}
@@ -1551,26 +1498,6 @@
     gap: 0.75rem;
     padding: 0.7rem;
     border-bottom: 1px solid var(--border);
-  }
-  .matrix-search {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex: 1;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 0 0.7rem;
-    color: var(--dim);
-  }
-  .matrix-search input {
-    width: 100%;
-    border: 0;
-    outline: 0;
-    background: transparent;
-    color: var(--ink);
-    font: inherit;
-    /* The browser's own, which set this box's height before the shared field padding. */
-    padding: 1px 2px;
   }
   .matrix-columns,
   .worker-row {
@@ -1798,7 +1725,6 @@
     font-weight: normal;
   }
   .part-table {
-    width: 100%;
     margin-top: 0.65rem;
     font-size: var(--text-note);
   }
@@ -1993,34 +1919,18 @@
   }
   .table-wrap {
     margin-top: 0.8rem;
-    overflow-x: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-  th,
   td {
-    padding: 0.55rem 0.7rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
     white-space: nowrap;
-  }
-  th {
-    color: var(--dim);
-    font-size: var(--text-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   tbody tr:last-child td {
     border-bottom: 0;
   }
   .controls {
     display: flex;
+    align-items: center;
     gap: 0.5rem;
     flex-wrap: wrap;
   }
@@ -2059,10 +1969,6 @@
     all: unset;
     cursor: pointer;
     padding: 0 0.3rem;
-  }
-  .num {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
   }
   .away.mid {
     color: var(--warn);

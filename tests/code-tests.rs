@@ -40,7 +40,7 @@ fn json_split(fields: &str) -> String {
 }
 
 /// A JSON parser step over `_raw` declaring `declared`, for a name only a step's field spells.
-fn parse(id: FunctionId, declared: &[(&str, DataType)]) -> Step {
+fn parse(id: u32, declared: &[(&str, DataType)]) -> Step {
     let declared = declared
         .iter()
         .map(|(n, t)| DeclaredField {
@@ -61,7 +61,8 @@ fn parse(id: FunctionId, declared: &[(&str, DataType)]) -> Step {
     )
 }
 
-fn guarded(id: FunctionId, cond: &str, then: Step) -> Step {
+fn guarded(id: u32, cond: &str, then: Step) -> Step {
+    let id = FunctionId::new(id);
     Step::If {
         id,
         cond: cond.into(),
@@ -84,7 +85,7 @@ fn pairs() -> Step {
 /// holding a dot one key: a variant, a value whose shape only the row knows. It is null where `pairs` holds none. The
 /// object is written into an open object of variants by a key only the row knows, since a literal key would name a
 /// field of its own type, and read back out.
-fn build(id: FunctionId, name: &str) -> Step {
+fn build(id: u32, name: &str) -> Step {
     code(
         id,
         &format!("let held: {{...}} = {{}}; let key = \"v\"; held[key] = fromEntries(pairs); {name} = held.v;"),
@@ -114,7 +115,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
         id: 0,
         name: "test".into(),
         body,
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
@@ -122,7 +123,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
 }
 
 fn ok(body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
         panic!(
             "compile failed: {}",
             e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
@@ -131,7 +132,7 @@ fn ok(body: Vec<Step>) -> Plan {
 }
 
 fn err(body: Vec<Step>) -> String {
-    match compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA) {
+    match compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA) {
         Ok(_) => panic!("expected a compile error"),
         Err(e) => e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; "),
     }
@@ -210,7 +211,8 @@ fn counter(m: &Metrics, name: &str, labels: &[(&str, &str)]) -> Option<u64> {
     })
 }
 
-fn function_metric(m: &MetricsHandle, name: &str, function: FunctionId) -> u64 {
+fn function_metric(m: &MetricsHandle, name: &str, function: u32) -> u64 {
+    let function = FunctionId::new(function);
     let f = function.to_string();
     // `PipelineConfig::id`, which is what the label carries -- the worker resolves it to the author's own id on its
     // way to the leader, and nothing here is a worker.
@@ -218,12 +220,13 @@ fn function_metric(m: &MetricsHandle, name: &str, function: FunctionId) -> u64 {
         .unwrap_or_else(|| panic!("function {f} recorded no {name}"))
 }
 
-fn function_calls(plan: &Plan, docs: &[&str], function: FunctionId) -> u64 {
+fn function_calls(plan: &Plan, docs: &[&str], function: u32) -> u64 {
     function_metric(&run_with_metrics(plan, docs), "smeltr_function_calls_total", function)
 }
 
 /// `(body instructions, other top-level instructions)` of `function`'s one `Op::Loop`.
-fn foreach_shape(plan: &Plan, function: FunctionId) -> (usize, usize) {
+fn foreach_shape(plan: &Plan, function: u32) -> (usize, usize) {
+    let function = FunctionId::new(function);
     let body = plan
         .instrs
         .iter()
@@ -512,6 +515,49 @@ fn an_if_else_counts_a_failing_row_once() {
     ]);
     let m = run_with_metrics(&plan, &[r#"{"n":1}"#, r#"{"n":0}"#]);
     assert_eq!(function_metric(&m, "smeltr_rows_errored_total", 1), 1);
+}
+
+/// A `drop()` leaves the pipeline from an `if`, a `try`, a `catch` and a `finally` alike. Each step counts the rows
+/// it dropped, once each, and a row dropped already is not counted again.
+#[test]
+fn a_drop_in_any_block_counts_each_row_it_drops_once() {
+    let plan = ok(vec![
+        code(0, &json("s: str;")),
+        code(1, r#"if (s == "a") { drop(); } else { kept = true; }"#),
+        code(2, r#"try { if (s == "b") { drop(); } } catch (e) { }"#),
+        code(3, r#"try { if (s == "c") { n = parseInt(s); } } catch (e) { drop(); }"#),
+        code(4, r#"try { x = 1; } finally { if (s == "d") { drop(); } }"#),
+        code(5, r#"if (s == "a" || s == "e") { drop(); }"#),
+    ]);
+    let docs = [
+        r#"{"s":"a"}"#,
+        r#"{"s":"b"}"#,
+        r#"{"s":"c"}"#,
+        r#"{"s":"d"}"#,
+        r#"{"s":"e"}"#,
+        r#"{"s":"f"}"#,
+    ];
+    let m = run_with_metrics(&plan, &docs);
+    for step in 1..=5 {
+        assert_eq!(function_metric(&m, "smeltr_rows_dropped_total", step), 1, "step {step}");
+    }
+    assert_eq!(cols(&run(&plan, &docs), &["s", "kept"]), rows![["f", true]]);
+}
+
+/// A row a `drop()` takes inside a `try` leaves the `try` too, so its `catch` does not take it, even where a later
+/// statement of the body would have failed on it.
+#[test]
+fn a_catch_does_not_take_a_row_its_try_dropped() {
+    let plan = ok(vec![
+        code(0, &json("s: str;")),
+        code(
+            1,
+            r#"caught = false; try { if (s == "x") { drop(); } n = parseInt(s); } catch (e) { caught = true; }"#,
+        ),
+    ]);
+    let docs = [r#"{"s":"x"}"#, r#"{"s":"y"}"#];
+    assert_eq!(cols(&run(&plan, &docs), &["s", "caught"]), rows![["y", true]]);
+    assert_eq!(run_scoped_on(&plan, &docs, None).entries().len(), 0);
 }
 
 /// A dropped row takes no later step: neither a code step nor a parser after the drop raises on it, and the parser
@@ -3131,10 +3177,10 @@ fn a_tail_expression_is_the_value() {
             "function f(x: i64): i64 { if (x < 0) { return -1; } x + 1000 }",
             &[(-1, -1), (5, 1005)],
         ),
-        // Case 1 falls into `default`, so both hold a copy of its tail.
+        // The last case, which ends the switch, gives its tail as the value.
         (
-            "function f(x: i64): i64 { switch (x) { case 1: if (x > 0) { 10 } else { 20 } default: if (x > 5) { 30 } else { 40 } } }",
-            &[(1, 40), (7, 30), (2, 40)],
+            "function f(x: i64): i64 { switch (x) { case 1: return 10; default: if (x > 5) { 30 } else { 40 } } }",
+            &[(1, 10), (7, 30), (2, 40)],
         ),
     ];
     for (f, io) in cases {
@@ -3153,7 +3199,7 @@ fn a_tail_expression_is_the_value() {
 /// `let` of an arrow is a function too.
 #[test]
 fn a_function_cannot_take_a_builtin_name() {
-    for name in ["drop", "json", "length", "map", "keys", "rest"] {
+    for name in ["drop", "json", "length", "map", "keys", "declared", "undeclared"] {
         for body in [
             format!("function {name}(x: i64): i64 {{ x }} out = 1;"),
             format!("let {name} = (x) => x; out = 1;"),
@@ -5091,6 +5137,25 @@ fn a_dotted_key_in_brackets_on_a_dynamic_value_is_one_key() {
     assert_eq!(cols(&rows, &["out", "a", "one"]), rows![["7", "x", "1"]]);
 }
 
+/// A key read from unclaimed fields that a step took other keys out of reads the column as it is, with no merge. A key
+/// a step took out reads as null.
+#[test]
+fn a_key_read_after_others_are_taken_out_reads_the_column_as_it_is() {
+    let doc = r#"{"a": 1, "b": {"c": [2, 3]}, "d": "x"}"#;
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "move(a, eve.a); move(b, eve.b); delete(d); out = b; gone = d;"),
+    ]);
+    let merges = plan
+        .instrs
+        .iter()
+        .filter(|i| matches!(&i.op, Op::Eval { ir } if format!("{ir:?}").contains("Merge(")))
+        .count();
+    assert_eq!(merges, 0, "no read builds the unclaimed fields again");
+    let row = &run(&plan, &[doc])[0];
+    assert_eq!(row, &json!({"_raw": doc, "eve": {"a": 1, "b": {"c": [2, 3]}}}));
+}
+
 /// A string key in brackets on a name is that name's key, as `$["k"]` is: it is declared, written, read, deleted and
 /// moved as the one name.
 #[test]
@@ -5367,12 +5432,21 @@ fn a_write_under_a_variant_is_a_compile_error() {
         ]
     };
     let cases: Vec<(Vec<Step>, FunctionId)> = vec![
-        (vec![pairs(), build(1, "o"), code(2, "q = o; q.a = 9;")], 2),
-        (vec![pairs(), build(1, "o"), code(2, "q = o; q.a.b: i64 = null;")], 2),
-        (after_copy(code(3, "move(q.a, x);")), 3),
-        (after_copy(code(3, "move(q.a, q);")), 3),
-        (after_copy(code(3, "move(q.a, q.a.b); move(q.b, q.c);")), 3),
-        (after_copy(code(3, "move(r, q.a);")), 3),
+        (
+            vec![pairs(), build(1, "o"), code(2, "q = o; q.a = 9;")],
+            FunctionId::new(2),
+        ),
+        (
+            vec![pairs(), build(1, "o"), code(2, "q = o; q.a.b: i64 = null;")],
+            FunctionId::new(2),
+        ),
+        (after_copy(code(3, "move(q.a, x);")), FunctionId::new(3)),
+        (after_copy(code(3, "move(q.a, q);")), FunctionId::new(3)),
+        (
+            after_copy(code(3, "move(q.a, q.a.b); move(q.b, q.c);")),
+            FunctionId::new(3),
+        ),
+        (after_copy(code(3, "move(r, q.a);")), FunctionId::new(3)),
     ];
     for (steps, id) in cases {
         let label = format!("{steps:?}");
@@ -5757,8 +5831,7 @@ fn object_assign_spreads_its_sources_into_its_target() {
     assert_eq!(rows[0]["p"], json!({"a": 1, "k": 1, "b": 2}));
 }
 
-/// `Object.assign` keeps its target's type, under a guard too: the sources' keys convert to it on each row, and a
-/// plain write of the same spread is a compile error.
+/// `Object.assign` keeps its target's type, under a guard too: the sources' keys convert to that type on each row.
 #[test]
 fn object_assign_keeps_its_targets_type() {
     let decl = || code(0, &json("p: {a: i64, ...}; q: {b: i64, ...}; f: bool;"));
@@ -5772,8 +5845,6 @@ fn object_assign_keeps_its_targets_type() {
     );
     assert_eq!(rows[0]["p"], json!({"a": 7}));
     assert_eq!(rows[1]["p"], json!({"a": 1}));
-    let e = err(vec![decl(), code(1, "p = {...p, ...q};")]);
-    assert!(e.contains("not {a: i64, ...}"), "{e}");
 }
 
 /// A spread takes a name or an object literal, and only in an object literal a name is assigned.
@@ -5959,10 +6030,6 @@ fn a_write_to_a_bound_leaf_keeps_its_type() {
                 "to convert the value, write `2.5 as i64`",
                 "to change the type of `x`, write `x: f64 = 2.5`",
             ][..],
-        ),
-        (
-            "o = {a: 1}; o = {a: \"x\"};",
-            &["`{a: \"x\"}` is {a: str}, not {a: i64}"][..],
         ),
         (
             "x = [1]; x = [\"a\"];",
@@ -6468,31 +6535,22 @@ fn a_conversion_to_an_object_type_converts_each_variant_leaf() {
     );
 }
 
-/// A written value converts to the type held (O.3-O.7): an object literal of another shape is a compile error naming
-/// the typed assignment; a variant that does not fit leaves the object null on that row, marked; an open value
-/// over a closed object is a compile error naming both ways out; `as` converts the value and the name keeps its
-/// type; a converted value of another shape is still refused. `$ = e` is not built.
+/// An object written over an object replaces it, type and all (O.3-O.7). A variant is no object, so it converts to
+/// the type held; a variant that does not fit leaves the object null on that row, and the exception is recorded.
 #[test]
 fn an_object_keeps_its_type_and_as_converts_a_value() {
     let pairs = r#"let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}];"#;
-    for (body, want) in [
-        (
-            r#"o = {a: 1}; o = {b: "x"};"#,
-            r#"`{b: "x"}` is {b: str}, not {a: i64}; to change the type of `o`, write `o: {b: str} = {b: "x"}`"#,
+    let plan = ok(vec![
+        code(0, JSON),
+        code(
+            1,
+            &format!(r#"o = {{a: 1}}; o = {{b: "x"}}; {pairs} p = {{a: 1}}; p = fromEntries(pairs);"#),
         ),
-        (
-            &format!("o = {{a: 1}}; {pairs} o = fromEntries(pairs);"),
-            "`fromEntries(pairs)` is {...}, not {a: i64}; to convert the value, write `fromEntries(pairs) as \
-             {a: i64}`; to change the type of `o`, write `o: {...} = fromEntries(pairs)`",
-        ),
-        (
-            r#"o = {a: 1}; o = {b: "x"} as {b: str};"#,
-            r#"`{b: "x"} as {b: str}` is {b: str}, not {a: i64}; to change the type of `o`, write `o: {b: str} = {b: "x"}`"#,
-        ),
-    ] {
-        let e = err(vec![code(0, JSON), code(1, body)]);
-        assert!(e.contains(want), "{body}:\n  want {want}\n  got {e}");
-    }
+    ]);
+    assert_eq!(
+        cols(&run(&plan, &["{}"]), &["o", "p"]),
+        rows![[{"b": "x"}, {"a": "5", "z": "y"}]]
+    );
     let plan = ok(vec![
         code(0, JSON),
         code(
@@ -6717,8 +6775,8 @@ fn a_copy_of_an_unrolled_array_stays_whole() {
     assert_eq!(cols(&rows, &["items", "copy"]), rows![[1, [1, 2]], [2, [1, 2]]]);
 }
 
-/// A field a `let` hides is not dead to an unroll: the block's end puts it back, and every row the unroll makes keeps
-/// it.
+/// A field named like a `let` is a parent field like any other: an unroll that keeps parent fields keeps it on every
+/// row.
 #[test]
 fn a_field_a_let_hides_survives_an_unroll() {
     let plan = ok(vec![
@@ -6729,33 +6787,54 @@ fn a_field_a_let_hides_survives_an_unroll() {
     assert_eq!(cols(&rows, &["a", "y"]), rows![[1, 7], [2, 7]]);
 }
 
-/// An unroll that keeps no parent field releases a field a `let` hides as it releases the rest: the block's end puts
-/// the name back, empty.
+/// An unroll that keeps no parent field takes a field named like a `let` out of the record, as it takes the rest:
+/// a later step may bind the name at another type, and reading it is refused as not a field.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
-    let plan = ok(vec![
-        code(0, "y = 7; z = 8; a = [1, 2];"),
-        code(1, "let y = 0; unroll(a, false);"),
-    ]);
+    let made = code(0, "y = 7; z = 8; a = [1, 2];");
+    let unroll = code(1, "let y = 0; unroll(a, false);");
+    let plan = ok(vec![made.clone(), unroll.clone()]);
     let rows = run(&plan, &["{}"]);
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
+    let plan = ok(vec![made.clone(), unroll.clone(), code(2, r#"y = "s";"#)]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["y"]), rows![["s"], ["s"]]);
+    let e = err(vec![made, unroll, code(2, "r = y;")]);
+    assert!(e.contains("not a field"), "{e}");
 }
 
-/// A local named for one of smeltr's own fields is the step's own: an unroll and a `drop()` act on the record's field,
-/// which the unroll keeps.
+/// An unroll that keeps no parent field takes each one out of the record, the object over the unrolled field too: a
+/// later step may bind the name at another type and cannot read it.
 #[test]
-fn a_local_named_for_a_control_field_leaves_the_field_alone() {
+fn an_unroll_without_parent_fields_unbinds_them() {
+    let made = code(0, r#"region = "us"; o = {arr: [1, 2], b: 1};"#);
     let plan = ok(vec![
-        code(0, "a = [1, 2];"),
-        code(1, "let __live = false; unroll(a, false);"),
+        made.clone(),
+        code(1, "unroll(o.arr, false);"),
+        code(2, "region = 5; n = o.arr;"),
     ]);
-    let rows = run(&plan, &["{}"]);
-    assert_eq!(cols(&rows, &["a"]), rows![[1], [2]]);
-    for body in [
-        "let __live = true; drop();",
-        "a = 1; let __live = true; if (a == 1) { drop(); }",
+    assert_eq!(cols(&run(&plan, &["{}"]), &["region", "n"]), rows![[5, 1], [5, 2]]);
+    for read in ["r = region;", "r = o.b;"] {
+        let e = err(vec![made.clone(), code(1, "unroll(o.arr, false);"), code(2, read)]);
+        assert!(e.contains("not a field"), "{read}: {e}");
+    }
+    ok(vec![
+        made,
+        code(1, "unroll(o.arr, true);"),
+        code(2, "r: str = region; b: i64 = o.b;"),
+    ]);
+}
+
+/// `$ = …` replaces the record, a field named like a `let` included, on the rows it runs on.
+#[test]
+fn replacing_the_record_drops_a_field_a_let_hides() {
+    for (step, want) in [
+        ("let y = 0; $ = {z: 1};", rows![[null, 1], [null, 1]]),
+        ("let y = 0; $ = json(_raw);", rows![[null, 1], [null, 1]]),
+        ("if (c) { let y = 0; $ = {z: 1}; }", rows![[null, 1], [7, 1]]),
     ] {
-        assert!(run(&ok(vec![code(0, body)]), &["{}"]).is_empty(), "{body}");
+        let plan = ok(vec![code(0, &format!("{JSON} c: bool = $.c; y = 7;")), code(1, step)]);
+        let rows = run(&plan, &[r#"{"c": true, "z": 1}"#, r#"{"c": false, "z": 1}"#]);
+        assert_eq!(cols(&rows, &["y", "z"]), want, "{step}");
     }
 }
 
@@ -6848,7 +6927,10 @@ fn a_second_parse_lays_only_the_keys_it_found() {
 #[test]
 fn a_renamed_claim_keeps_the_records_key_gone() {
     let plan = ok(vec![code(0, JSON), code(1, "x = 1;"), code(2, "move(x, y);")]);
-    assert!(plan.instrs.iter().all(|i| i.function != 2), "the rename emits nothing");
+    assert!(
+        plan.instrs.iter().all(|i| i.function != FunctionId::new(2)),
+        "the rename emits nothing"
+    );
     let rows = run(&plan, &[r#"{"x":5,"k":1}"#]);
     assert_eq!(fields(&rows[0]), json!({"y": 1, "k": 1}));
 }
@@ -6878,8 +6960,14 @@ fn a_copy_and_a_spread_leave_out_a_key_a_rename_took_away() {
         code(3, "c = user;"),
         code(4, "s = {...user, extra: 2}; t = {id: 0, ...user};"),
     ]);
-    assert!(plan.instrs.iter().all(|i| i.function != 2), "the rename emits nothing");
-    assert!(plan.instrs.iter().all(|i| i.function != 3), "the copy emits nothing");
+    assert!(
+        plan.instrs.iter().all(|i| i.function != FunctionId::new(2)),
+        "the rename emits nothing"
+    );
+    assert!(
+        plan.instrs.iter().all(|i| i.function != FunctionId::new(3)),
+        "the copy emits nothing"
+    );
     let rows = run(&plan, &[r#"{"user":{"id":5,"name":"ann"}}"#]);
     assert_eq!(
         fields(&rows[0]),
@@ -7232,7 +7320,7 @@ fn a_first_write_in_a_construct_binds_the_name_at_the_top_level() {
     let plan = ok(vec![
         code(0, "c = _raw == \"T\";"),
         Step::If {
-            id: 3,
+            id: FunctionId::new(3),
             cond: "c".into(),
             then: vec![code(1, "x = 1;")],
             else_: vec![code(2, "x = \"1\";")],
@@ -7499,4 +7587,31 @@ fn a_float_divided_by_null_throws_nothing() {
         rows![[1.0, 0.75, null], [null, null, null]]
     );
     assert_eq!(run(&plan, &docs[1..]), all[1..]);
+}
+
+/// A local that holds a function is still a local: a field of its name survives the block.
+#[test]
+fn a_field_survives_a_local_named_like_it_that_holds_a_function() {
+    let plan = ok(vec![
+        code(0, "m = 7;"),
+        code(1, "function f(x) { return x + 1; } if (true) { let m = f; n = m(1); }"),
+    ]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["m", "n"]), rows![[7, 2]]);
+}
+
+/// A value cannot take the name of a function a `let` holds: one name is one thing.
+#[test]
+fn a_let_cannot_take_a_function_locals_name() {
+    let e = err(vec![code(0, "let f = x => x + 1; let f = 2; out = f(3);")]);
+    assert!(e.contains("`f` names a function"), "{e}");
+}
+
+/// `move` takes its value through a local of its own, which the record does not hold.
+#[test]
+fn a_move_leaves_nothing_in_the_record() {
+    let plan = ok(vec![code(0, "a = 1; move(a, b); snapshot = $;")]);
+    assert_eq!(
+        fields(&run(&plan, &["{}"])[0]),
+        json!({"b": 1, "snapshot": {"_raw": "{}", "b": 1}})
+    );
 }

@@ -6,10 +6,12 @@
 //! invisible to anything but the whole thing.
 
 use crate::harness::receiver::free_loopback;
+use crate::harness::routes;
+use smeltr::sync::Mutex;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 const ORIGIN_HOST: &str = "127.0.0.1";
 
@@ -30,6 +32,8 @@ struct Leader {
     pub origin: String,
     /// The one-time password its bootstrap printed.
     pub password: String,
+    /// Where it keeps what it stores.
+    data_dir: std::path::PathBuf,
 }
 
 impl Drop for Leader {
@@ -51,17 +55,17 @@ impl Drop for Leader {
 /// the whole class of failure.
 const CONCURRENT_STARTS: usize = 4;
 
-static STARTS_FREE: std::sync::Mutex<usize> = std::sync::Mutex::new(CONCURRENT_STARTS);
-static A_START_FINISHED: std::sync::Condvar = std::sync::Condvar::new();
+static STARTS_FREE: smeltr::sync::Mutex<usize> = smeltr::sync::Mutex::new(CONCURRENT_STARTS);
+static A_START_FINISHED: smeltr::sync::Condvar = smeltr::sync::Condvar::new();
 
 /// Held from spawning a leader until it answers. Dropping it lets the next one begin.
 struct StartPermit;
 
 impl StartPermit {
     fn acquire() -> StartPermit {
-        let mut free = STARTS_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = STARTS_FREE.lock();
         while *free == 0 {
-            free = A_START_FINISHED.wait(free).unwrap_or_else(|e| e.into_inner());
+            free = A_START_FINISHED.wait(free);
         }
         *free -= 1;
         StartPermit
@@ -70,7 +74,7 @@ impl StartPermit {
 
 impl Drop for StartPermit {
     fn drop(&mut self) {
-        *STARTS_FREE.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        *STARTS_FREE.lock() += 1;
         A_START_FINISHED.notify_one();
     }
 }
@@ -138,7 +142,7 @@ fn serve(dir: &std::path::Path, extra: &[(&str, &str)]) -> Result<Leader, String
     let pipe = child.stderr.take().unwrap();
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
-            let mut held = sink.lock().unwrap();
+            let mut held = sink.lock();
             held.push_str(&line);
             held.push('\n');
         }
@@ -152,6 +156,7 @@ fn serve(dir: &std::path::Path, extra: &[(&str, &str)]) -> Result<Leader, String
         base: format!("http://{ORIGIN_HOST}:{port}"),
         origin: format!("http://{ORIGIN_HOST}:{port}"),
         password: String::new(),
+        data_dir: dir.join("leader"),
     };
 
     // The console says it is listening just before it binds, so the log is not the readiness signal -- a
@@ -185,7 +190,30 @@ fn serve(dir: &std::path::Path, extra: &[(&str, &str)]) -> Result<Leader, String
 
 impl Leader {
     fn console(&self) -> String {
-        self.console.lock().unwrap().clone()
+        self.console.lock().clone()
+    }
+
+    /// Make every `statement` on `table` fail from now on, as a store that cannot be written would.
+    fn fail_writes(&self, statement: &str, table: &str) {
+        let db = rusqlite::Connection::open(self.data_dir.join("leader.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER failing_{table} BEFORE {statement} ON {table} BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+    }
+
+    /// Waits for the console to hold a line of the class and type `named` that says `message`.
+    fn said_eventually(&self, named: &str, message: &str) {
+        let found = crate::harness::wait_for(message, std::time::Duration::from_secs(15), || {
+            let console = self.console();
+            console
+                .lines()
+                .any(|line| line.contains(&format!(" {named} ")) && line.contains(&format!("): {message}")))
+                .then_some(())
+        });
+        if let Err(late) = found {
+            panic!("{late}. The console:\n{}", self.console());
+        }
     }
 
     /// Sign in and keep the cookie and the CSRF value, the way the GUI does.
@@ -237,8 +265,8 @@ fn status_of(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what
     }
 }
 
-/// Every operator route the leader serves, as a caller would name it. Read routes, so a refusal is the gate's
-/// doing rather than a missing body's.
+/// Operator routes as a caller would name them, for a signed-in person who holds no role. Read routes, so a refusal
+/// is the role check's doing rather than a missing body's.
 const OPERATOR_ROUTES: &[&str] = &[
     "/api/health",
     "/api/warnings",
@@ -248,7 +276,6 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/logs",
     "/api/workers",
     "/api/secrets",
-    "/api/cluster",
     "/api/map",
     "/api/map/measurements",
     "/api/areas/shared/stats",
@@ -262,32 +289,51 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/main/history",
     "/api/worker-groups",
     "/api/accounts",
-    "/api/security-events",
     "/api/areas/shared/pipeline-callers",
     "/api/areas/shared/pipelines/p1/connections",
     "/api/settings/oidc",
 ];
 
-/// The property the whole slice exists for.
+/// The property the whole slice exists for: every route the leader registers, but those [`routes::UNGATED`] names,
+/// refuses a caller with no session, whatever its method.
 #[test]
 fn every_operator_route_refuses_an_anonymous_caller() {
     let leader = start("anonymous");
-    for path in OPERATOR_ROUTES {
-        let status = anonymous_get(&leader.base, path);
-        assert_eq!(status, 401, "{path} answered {status} to a caller with no session");
-    }
+    let registered = routes::registered();
+    let open: Vec<_> = (registered.iter())
+        .filter(|(m, p)| !routes::UNGATED.contains(&(m.as_str(), p.as_str())))
+        .filter_map(|(method, path)| {
+            // A sample value for each parameter: the gate answers before any handler reads one.
+            let path: String = (path.split('/'))
+                .map(|part| if part.starts_with([':', '*']) { "x" } else { part })
+                .collect::<Vec<_>>()
+                .join("/");
+            let url = format!("{}{path}", leader.base);
+            let sent = match method.as_str() {
+                "GET" => ureq::get(&url).call(),
+                "DELETE" => ureq::delete(&url).call(),
+                "POST" => ureq::post(&url).send_empty(),
+                "PUT" => ureq::put(&url).send_empty(),
+                "PATCH" => ureq::patch(&url).send_empty(),
+                other => panic!("{other} {path}: a method the routes do not use"),
+            };
+            let status = status_of(sent, &path);
+            (status != 401).then(|| format!("{method} {path} answered {status}"))
+        })
+        .collect();
+    assert!(open.is_empty(), "answered a caller with no session: {open:#?}");
 }
 
 /// And answers with JSON, so a browser's `fetch` does not parse an HTML login page as its data.
 #[test]
 fn a_refusal_is_json_rather_than_the_apps_html() {
     let leader = start("json");
-    let response = ureq::get(format!("{}/api/health", leader.base)).call();
+    let response = ureq::get(format!("{}/api/accounts", leader.base)).call();
     let Err(ureq::Error::StatusCode(401)) = response else {
         panic!("expected a 401");
     };
     // Fetched again to read the body, since `StatusCode` does not carry one.
-    let response = ureq::get(format!("{}/api/health", leader.base))
+    let response = ureq::get(format!("{}/api/accounts", leader.base))
         .config()
         .http_status_as_error(false)
         .build()
@@ -298,8 +344,8 @@ fn a_refusal_is_json_rather_than_the_apps_html() {
     assert_eq!(body["ok"], serde_json::Value::Bool(false));
 }
 
-/// An API path nothing serves used to return `index.html` with a `200`, because the SPA fallback covered every
-/// unmatched path. A caller then parsed a web page as its data.
+/// An API path nothing serves is outside the SPA fallback, which answers every other unmatched path with
+/// `index.html` and a `200`: a caller would parse a web page as its data.
 #[test]
 fn an_unknown_api_path_is_a_json_404_rather_than_the_app() {
     let leader = start("unknown");
@@ -334,10 +380,10 @@ fn the_bootstrap_password_signs_in_and_must_be_changed_first() {
 
     // A session that must change its password reads its own status and nothing else.
     let status = status_of(
-        ureq::get(format!("{}/api/health", leader.base))
+        ureq::get(format!("{}/api/accounts", leader.base))
             .header("cookie", &session.cookie)
             .call(),
-        "health",
+        "accounts",
     );
     assert_eq!(status, 403, "a must-change session loaded the fleet");
 
@@ -351,6 +397,28 @@ fn the_bootstrap_password_signs_in_and_must_be_changed_first() {
     assert_eq!(body["authenticated"], serde_json::Value::Bool(true));
     assert_eq!(body["mustChangePassword"], serde_json::Value::Bool(true));
     assert_eq!(body["username"], "admin");
+}
+
+/// A session that must change its password can still sign out, so an operator who cannot choose a new password can
+/// leave.
+#[test]
+fn a_session_that_must_change_its_password_can_sign_out() {
+    let leader = start("must-change-logout");
+    let session = leader.sign_in("admin", &leader.password);
+    let status = status_of(
+        ureq::delete(format!("{}/api/auth/session", leader.base))
+            .header("origin", &leader.origin)
+            .header("cookie", &session.cookie)
+            .header("x-smeltr-csrf", &session.csrf)
+            .call(),
+        "logout",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        leader.get_as(&session, "/api/accounts").0,
+        401,
+        "the session outlived signing out"
+    );
 }
 
 /// The whole flow: sign in with the temporary password, choose one, sign in again, use the fleet.
@@ -382,7 +450,7 @@ fn choosing_a_password_opens_the_rest_of_the_api() {
     // still be a must-change one and answer 403, so 401 is the session gone.
     for (which, session) in [("the one that asked", &first), ("another", &elsewhere)] {
         assert_eq!(
-            leader.get_as(session, "/api/health").0,
+            leader.get_as(session, "/api/accounts").0,
             401,
             "{which} survived the change"
         );
@@ -390,10 +458,10 @@ fn choosing_a_password_opens_the_rest_of_the_api() {
 
     let second = leader.sign_in("admin", chosen);
     let status = status_of(
-        ureq::get(format!("{}/api/health", leader.base))
+        ureq::get(format!("{}/api/accounts", leader.base))
             .header("cookie", &second.cookie)
             .call(),
-        "health",
+        "accounts",
     );
     assert_eq!(status, 200, "a signed-in account could not read the fleet");
 }
@@ -572,10 +640,10 @@ fn a_human_cookie_does_not_open_a_worker_route() {
 fn a_bearer_token_is_not_a_session() {
     let leader = start("bearer");
     let status = status_of(
-        ureq::get(format!("{}/api/health", leader.base))
+        ureq::get(format!("{}/api/accounts", leader.base))
             .header("authorization", "Bearer whatever-it-used-to-be")
             .call(),
-        "health",
+        "accounts",
     );
     assert_eq!(status, 401);
 }
@@ -608,10 +676,10 @@ fn signing_out_ends_the_session() {
     );
     assert_eq!(status, 200);
     let after = status_of(
-        ureq::get(format!("{}/api/health", leader.base))
+        ureq::get(format!("{}/api/accounts", leader.base))
             .header("cookie", &session.cookie)
             .call(),
-        "health",
+        "accounts",
     );
     assert_eq!(after, 401);
 }
@@ -725,6 +793,51 @@ impl Leader {
         let parsed = response.into_body().read_json().unwrap_or(serde_json::Value::Null);
         (status, parsed)
     }
+
+    /// The security events this leader has logged, oldest first, each its fields by name, once `enough` holds of
+    /// them. A leader writes its own logs into its store about once a second, so this waits for them.
+    fn recorded(&self, session: &Session, enough: impl Fn(&[Recorded]) -> bool) -> Vec<Recorded> {
+        let read = || {
+            let (_, page) = self.get_as(session, "/api/logs?class=api&type=recorded&typeExact=true&limit=1000");
+            let mut events: Vec<Recorded> = page["rows"]
+                .as_array()
+                .map(|rows| rows.iter().map(recorded_fields).collect())
+                .unwrap_or_default();
+            events.reverse();
+            events
+        };
+        match crate::harness::wait_for("the security events", std::time::Duration::from_secs(15), || {
+            Some(read()).filter(|events| enough(events))
+        }) {
+            Ok(events) => events,
+            Err(late) => panic!("{late}: {:?}", read()),
+        }
+    }
+}
+
+/// One security event as the leader logged it: its fields by name.
+type Recorded = std::collections::BTreeMap<String, String>;
+
+/// A `recorded` log row's fields by name, its outcome, actor and subject among them.
+fn recorded_fields(row: &serde_json::Value) -> Recorded {
+    row["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let name = pair[0].as_str()?;
+            let value = &pair[1]["value"];
+            Some((
+                name.to_string(),
+                value.as_str().map_or_else(|| value.to_string(), str::to_string),
+            ))
+        })
+        .collect()
+}
+
+/// Whether `events` holds one whose `action` is `action`.
+fn has(events: &[Recorded], action: &str) -> bool {
+    events.iter().any(|e| e.get("action").is_some_and(|a| a == action))
 }
 
 /// What the framework refuses before a handler runs -- a body, query or path that cannot be read, a wrong method,
@@ -930,7 +1043,7 @@ fn an_administrator_creates_an_account_that_can_then_sign_in() {
 
     // The new account signs in, and has to choose a password before it can do anything.
     let theirs = leader.sign_in("dana", temporary);
-    let (status, _) = leader.get_as(&theirs, "/api/health");
+    let (status, _) = leader.get_as(&theirs, "/api/accounts");
     assert_eq!(
         status, 403,
         "a new account reached the fleet before choosing a password"
@@ -946,7 +1059,7 @@ fn an_administrator_creates_an_account_that_can_then_sign_in() {
 struct FakeModel {
     base: String,
     /// Each request the agent's turns sent.
-    asked: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    asked: std::sync::Arc<smeltr::sync::Mutex<Vec<serde_json::Value>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -966,7 +1079,7 @@ impl FakeModel {
             .block_on(tokio::net::TcpListener::bind((ORIGIN_HOST, 0)))
             .unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = std::sync::Arc::new(smeltr::sync::Mutex::new(Vec::new()));
         let kept = asked.clone();
         let app = axum::Router::new()
             .route(
@@ -997,7 +1110,7 @@ impl FakeModel {
                     move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| async move {
                         use axum::response::IntoResponse;
                         if body.get("tools").is_some() {
-                            kept.lock().unwrap().push(body.clone());
+                            kept.lock().push(body.clone());
                         }
                         if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(MODEL_KEY) {
                             return (
@@ -1215,11 +1328,7 @@ fn ai_agents_turn_on_only_with_an_endpoint_that_answers() {
     let (_, session) = leader.get_as(&op.session, "/api/auth/session");
     assert_eq!(session["agents"], false);
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    assert!(
-        events.to_string().contains("agents-change"),
-        "no agents-change row: {events}"
-    );
+    leader.recorded(&op.session, |events| has(events, "agents-change"));
 }
 
 /// A person reads their agent permissions, viewer until they say otherwise, and sets it.
@@ -1263,16 +1372,12 @@ fn a_person_sets_what_their_agent_may_use() {
 
 /// The conversation `id` once its turn has ended.
 fn turn_ended(leader: &Leader, op: &Operator, id: &str) -> serde_json::Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
+    crate::harness::wait_for("the agent's turn to end", std::time::Duration::from_secs(30), || {
         let (status, body) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
         assert_eq!(status, 200, "{body}");
-        if body["conversation"]["running"] == false {
-            return body["conversation"].clone();
-        }
-        assert!(std::time::Instant::now() < deadline, "the turn did not end: {body}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        (body["conversation"]["running"] == false).then(|| body["conversation"].clone())
+    })
+    .unwrap_or_else(|late| panic!("{late}"))
 }
 
 /// A person's agent calls the API through the gate as them, held to what they let it use, and its conversation
@@ -1346,7 +1451,7 @@ fn a_persons_agent_calls_the_api_as_them_within_what_they_let_it() {
     );
     assert_eq!(status, 202);
     turn_ended(&leader, &op, &id);
-    let last = model.asked.lock().unwrap().last().cloned().unwrap();
+    let last = model.asked.lock().last().cloned().unwrap();
     assert_eq!(
         (&last["model"], &last["output_config"]["effort"]),
         (&serde_json::json!("claude-haiku-5-5"), &serde_json::json!("low")),
@@ -1379,7 +1484,7 @@ fn a_persons_agent_calls_the_api_as_them_within_what_they_let_it() {
     );
     assert_eq!(status, 202);
     turn_ended(&leader, &op, &id);
-    let first = model.asked.lock().unwrap().last().cloned().unwrap()["messages"][0].clone();
+    let first = model.asked.lock().last().cloned().unwrap()["messages"][0].clone();
     assert_eq!(
         first["content"][0]["text"], "Summary of the conversation before this:\nThey read what runs in shared.",
         "{first}"
@@ -1460,8 +1565,26 @@ fn an_agent_reads_back_only_its_own_conversation() {
     assert_eq!(status, 400);
     // Naming no turns, the GUI reads the conversation whole, as before.
     let (_, whole) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}"));
-    assert!(whole["conversation"].get("turns").is_none(), "{whole}");
     assert!(whole["conversation"]["items"][0].get("turn").is_none(), "{whole}");
+    // `since` reads only the turns after those the GUI holds, and says how many there are.
+    let (_, all) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since=0"));
+    assert_eq!(all["conversation"]["items"], whole["conversation"]["items"], "{all}");
+    let held = all["conversation"]["turns"].as_u64().unwrap();
+    let (_, none) = leader.get_as(&op.session, &format!("/api/agent/conversations/{id}?since={held}"));
+    assert_eq!(none["conversation"]["items"], serde_json::json!([]), "{none}");
+    assert_eq!(none["conversation"]["turns"], held, "{none}");
+    let (_, last) = leader.get_as(
+        &op.session,
+        &format!("/api/agent/conversations/{id}?since={}", held - 1),
+    );
+    let (items, newest) = (
+        whole["conversation"]["items"].as_array().unwrap(),
+        last["conversation"]["items"].as_array().unwrap(),
+    );
+    assert!(
+        !newest.is_empty() && newest.len() < items.len() && items.ends_with(newest),
+        "{last}"
+    );
 
     // Past its summary, the agent reads how the conversation started.
     let read = say(&id, "read back /api/agent/conversations/this?to=1");
@@ -1578,7 +1701,7 @@ fn disabling_an_account_ends_its_session_at_once() {
     );
     let theirs = leader.sign_in("dana", chosen);
     assert_eq!(
-        leader.get_as(&theirs, "/api/health").0,
+        leader.get_as(&theirs, "/api/accounts").0,
         200,
         "they could not use the API"
     );
@@ -1589,7 +1712,7 @@ fn disabling_an_account_ends_its_session_at_once() {
         serde_json::json!({ "enabled": false }),
     );
     assert_eq!(
-        leader.get_as(&theirs, "/api/health").0,
+        leader.get_as(&theirs, "/api/accounts").0,
         401,
         "a disabled account kept its session"
     );
@@ -1600,7 +1723,11 @@ fn disabling_an_account_ends_its_session_at_once() {
         &format!("/api/accounts/{id}"),
         serde_json::json!({ "enabled": true }),
     );
-    assert_eq!(leader.get_as(&theirs, "/api/health").0, 401, "an old session came back");
+    assert_eq!(
+        leader.get_as(&theirs, "/api/accounts").0,
+        401,
+        "an old session came back"
+    );
 }
 
 /// Revoking ends every session an account holds without touching its password, so they sign in again with what
@@ -1619,7 +1746,7 @@ fn revoking_sessions_ends_them_and_leaves_the_password_alone() {
     );
     assert_eq!(status, 200);
     assert_eq!(
-        leader.get_as(&op.session, "/api/health").0,
+        leader.get_as(&op.session, "/api/accounts").0,
         401,
         "the revoked session still worked"
     );
@@ -1649,7 +1776,7 @@ fn resetting_a_password_ends_the_sessions_and_requires_a_new_choice() {
     assert_eq!(reset["username"], "dana");
     // A session that survived would still be a must-change one and answer 403, so 401 is the session gone.
     assert_eq!(
-        leader.get_as(&before, "/api/health").0,
+        leader.get_as(&before, "/api/accounts").0,
         401,
         "a session outlived the reset"
     );
@@ -1667,7 +1794,7 @@ fn resetting_a_password_ends_the_sessions_and_requires_a_new_choice() {
 fn every_answer_carries_the_browser_hardening_headers() {
     let leader = start("hardening");
     let op = operator(&leader);
-    for path in ["/", "/api/auth/session", "/api/health", "/api/no-such-route"] {
+    for path in ["/", "/api/auth/session", "/api/accounts", "/api/no-such-route"] {
         let response = ureq::get(format!("{}{path}", leader.base))
             .header("cookie", &op.session.cookie)
             .config()
@@ -1699,24 +1826,45 @@ fn account_changes_are_audited_without_their_passwords() {
         serde_json::json!({ "authSource": "local", "roles": ["administrator"], "username": "dana", "displayName": "Dana" }),
     );
 
-    let (status, events) = leader.get_as(&op.session, "/api/security-events");
-    assert_eq!(status, 200);
-    let rendered = events.to_string();
-    let actions: Vec<&str> = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["action"].as_str())
-        .collect();
-    for expected in ["bootstrap", "login", "password-change", "account-create"] {
-        assert!(actions.contains(&expected), "{expected} is not in {actions:?}");
-    }
-    assert!(!rendered.contains(SETTLED_PASSWORD), "an audit row carried a password");
+    let events = leader.recorded(&op.session, |events| {
+        ["bootstrap", "login", "password-change", "account-create"]
+            .iter()
+            .all(|action| has(events, action))
+    });
+    let rendered = format!("{events:?}");
+    assert!(
+        !rendered.contains(SETTLED_PASSWORD),
+        "a security event carried a password"
+    );
     assert!(
         !rendered.contains(&leader.password),
-        "an audit row carried the bootstrap password"
+        "a security event carried the bootstrap password"
     );
-    assert!(!rendered.contains("argon2"), "an audit row carried a verifier");
+    assert!(!rendered.contains("argon2"), "a security event carried a verifier");
+}
+
+/// Starting and deleting a branch each say who did it, and a delete that was refused says nothing.
+#[test]
+fn a_branch_s_start_and_end_are_audited() {
+    let leader = start("branch-audit");
+    let op = operator(&leader);
+    assert_ne!(leader.delete_as(&op, "/api/branches/main"), 200);
+    let (status, _) = leader.post_as(&op, "/api/branches", serde_json::json!({ "name": "parked" }));
+    assert_eq!(status, 200);
+    assert_eq!(leader.delete_as(&op, "/api/branches/parked"), 200);
+
+    let events = leader.recorded(&op.session, |events| {
+        has(events, "branch-create") && has(events, "branch-delete")
+    });
+    let subjects = |action: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.get("action").is_some_and(|a| a == action))
+            .filter_map(|e| e.get("subject").cloned())
+            .collect()
+    };
+    assert_eq!(subjects("branch-create"), ["parked"]);
+    assert_eq!(subjects("branch-delete"), ["parked"]);
 }
 
 /// A display name reaches a git author line, where a newline would end it and start whatever came next.
@@ -1880,14 +2028,14 @@ fn only_a_required_change_skips_the_current_password() {
     );
     assert_eq!(status, 422);
     assert_eq!(
-        leader.get_as(&session, "/api/health").0,
+        leader.get_as(&session, "/api/accounts").0,
         200,
         "the session was not kept"
     );
 }
 
 /// A username is whatever was sent, valid or not, and it reaches a throttle bucket. One whose bound falls inside a
-/// multibyte character used to panic the handler.
+/// multibyte character must not panic the handler.
 #[test]
 fn a_sign_in_with_an_awkward_username_is_answered_rather_than_dropped() {
     let leader = start("awkward-username");
@@ -1905,7 +2053,7 @@ fn a_sign_in_with_an_awkward_username_is_answered_rather_than_dropped() {
     }
 }
 
-/// An unauthenticated caller must not be able to write a body-sized audit row per attempt.
+/// An unauthenticated caller must not be able to make each attempt's security event as large as the body it sent.
 #[test]
 fn a_refused_sign_in_records_a_bounded_subject() {
     let leader = start("bounded-subject");
@@ -1923,19 +2071,19 @@ fn a_refused_sign_in_records_a_bounded_subject() {
             .send(&body);
     }
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let recorded = |sent: &str| {
+    let refusal_of = |events: &[Recorded], sent: &str| {
         let head = &sent[..4];
-        events["events"]
-            .as_array()
-            .unwrap()
+        events
             .iter()
-            .filter(|e| e["outcome"] == "refused")
-            .filter_map(|e| e["target"].as_str())
-            .find(|target| target.starts_with(head))
-            .unwrap_or_else(|| panic!("the refusal of {head}... was not recorded: {events}"))
-            .len()
+            .filter(|e| e.get("outcome").is_some_and(|o| o == "refused"))
+            .filter_map(|e| e.get("subject"))
+            .find(|subject| subject.starts_with(head))
+            .map(String::len)
     };
+    let events = leader.recorded(&op.session, |events| {
+        refusal_of(events, &long).is_some() && refusal_of(events, &longer).is_some()
+    });
+    let recorded = |sent: &str| refusal_of(&events, sent).unwrap();
     let (subject, subject_of_longer) = (recorded(&long), recorded(&longer));
     assert_eq!(
         subject, subject_of_longer,
@@ -2274,6 +2422,37 @@ fn a_key_scrapes_the_warnings_as_prometheus_reads_them() {
     );
 }
 
+/// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
+#[test]
+fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
+    let leader = start("key-last-use");
+    let op = operator(&leader);
+    let id = key_account(
+        &leader,
+        &op,
+        serde_json::json!({ "displayName": "prometheus", "roles": ["administrator"] }),
+    );
+    let (key, _) = key_for(&leader, &op, &id);
+    leader.fail_writes("UPDATE", "api_keys");
+    let (status, body) = with_key(&leader, &key, "GET", "/api/accounts", None);
+    assert_eq!(status, 200, "{body}");
+    leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
+}
+
+/// Deleting a role that is not there changes nothing, and its security event says it was refused.
+#[test]
+fn deleting_a_missing_role_is_recorded_as_refused() {
+    let leader = start("missing-role");
+    let op = operator(&leader);
+    assert_eq!(leader.delete_as(&op, "/api/roles/nobody"), 404);
+    let events = leader.recorded(&op.session, |events| has(events, "role-delete"));
+    let delete = events.iter().find(|e| e["action"] == "role-delete").unwrap();
+    assert_eq!(
+        (delete["subject"].as_str(), delete["outcome"].as_str()),
+        ("nobody", "refused")
+    );
+}
+
 /// A key holds what its account's roles give, and nothing it does not.
 #[test]
 fn a_key_calls_the_api_with_what_its_accounts_roles_give() {
@@ -2341,13 +2520,8 @@ fn an_administrators_key_changes_things_as_its_account() {
         Some(serde_json::json!({ "areas": { "shared": "editor" } })),
     );
     assert_eq!(status, 200, "{body}");
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let put = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["action"] == "role-put")
-        .expect("the role was audited");
+    let events = leader.recorded(&op.session, |events| has(events, "role-put"));
+    let put = events.iter().find(|e| e["action"] == "role-put").unwrap();
     assert_eq!(put["actor"], id.as_str());
 }
 
@@ -2365,7 +2539,7 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
     let (first, first_id) = key_for(&leader, &op, &id);
     let (second, _) = key_for(&leader, &op, &id);
 
-    let (status, _) = with_key(&leader, &"0".repeat(64), "GET", "/api/health", None);
+    let (status, _) = with_key(&leader, &"0".repeat(64), "GET", "/api/accounts", None);
     assert_eq!(status, 401, "a key never made");
 
     assert_eq!(
@@ -2376,9 +2550,9 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         leader.delete_as(&op, &format!("/api/accounts/{id}/keys/{first_id}")),
         404
     );
-    let (status, _) = with_key(&leader, &first, "GET", "/api/health", None);
+    let (status, _) = with_key(&leader, &first, "GET", "/api/accounts", None);
     assert_eq!(status, 403, "a revoked key");
-    let (status, _) = with_key(&leader, &second, "GET", "/api/health", None);
+    let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 200, "revoking one key revoked another");
 
     let (status, body) = leader.patch_as(
@@ -2387,7 +2561,7 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
         serde_json::json!({ "enabled": false }),
     );
     assert_eq!(status, 200, "{body}");
-    let (status, _) = with_key(&leader, &second, "GET", "/api/health", None);
+    let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 403, "a disabled account's key");
     let (status, body) = leader.patch_as(
         &op,
@@ -2396,26 +2570,24 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["keys"], serde_json::json!([]), "enabling brought keys back");
-    let (status, _) = with_key(&leader, &second, "GET", "/api/health", None);
+    let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 403, "enabling brought a key back");
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let actions: Vec<&str> = events["events"]
-        .as_array()
-        .unwrap()
+    let events = leader.recorded(&op.session, |events| {
+        [
+            "account-create",
+            "key-create",
+            "key-revoke",
+            "account-disable",
+            "account-enable",
+        ]
         .iter()
-        .filter_map(|e| e["action"].as_str())
-        .collect();
-    for expected in [
-        "account-create",
-        "key-create",
-        "key-revoke",
-        "account-disable",
-        "account-enable",
-    ] {
-        assert!(actions.contains(&expected), "{expected} is not in {actions:?}");
-    }
-    assert!(!events.to_string().contains(&second), "an audit row carried a key");
+        .all(|action| has(events, action))
+    });
+    assert!(
+        !format!("{events:?}").contains(&second),
+        "a security event carried a key"
+    );
 }
 
 /// A key is a sign-in like a password or a provider's: what it reaches is what its account holds, accounts and
@@ -2460,11 +2632,11 @@ fn a_key_and_a_session_together_are_refused() {
     let id = key_account(&leader, &op, serde_json::json!({ "displayName": "exporter" }));
     let (key, _) = key_for(&leader, &op, &id);
     let status = status_of(
-        ureq::get(format!("{}/api/health", leader.base))
+        ureq::get(format!("{}/api/accounts", leader.base))
             .header("cookie", &op.session.cookie)
             .header("authorization", format!("Bearer {key}"))
             .call(),
-        "health",
+        "accounts",
     );
     assert_eq!(status, 400);
 }
@@ -2611,7 +2783,7 @@ fn a_key_is_made_to_expire_in_days_and_only_for_a_key_account() {
         86_400_000
     );
     let key = created["key"].as_str().unwrap();
-    assert_eq!(with_key(&leader, key, "GET", "/api/health", None).0, 200);
+    assert_eq!(with_key(&leader, key, "GET", "/api/accounts", None).0, 200);
     let (_, roster) = leader.get_as(&op.session, "/api/accounts");
     assert_eq!(roster["accounts"][1]["keys"][0]["expiresAt"], created["expiresAt"]);
 
@@ -2663,16 +2835,15 @@ fn every_account_is_renamed_and_disabled_alike() {
             assert_eq!(status, 200, "{body}");
         }
     }
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let actions = |action: &str| {
-        events["events"]
-            .as_array()
-            .unwrap()
+    let count = |events: &[Recorded], action: &str| {
+        events
             .iter()
-            .filter(|e| e["action"] == action && (e["target"] == local.as_str() || e["target"] == key.as_str()))
+            .filter(|e| e["action"] == action && (e["subject"] == local.as_str() || e["subject"] == key.as_str()))
             .count()
     };
-    assert_eq!((actions("account-rename"), actions("account-disable")), (2, 2));
+    leader.recorded(&op.session, |events| {
+        (count(events, "account-rename"), count(events, "account-disable")) == (2, 2)
+    });
 }
 
 // -- OIDC sign-in --------------------------------------------------------------
@@ -2715,6 +2886,8 @@ struct ProviderState {
     codes: Mutex<std::collections::HashMap<String, Issued>>,
     /// The refresh tokens it will still take. Each is spent by one use and replaced by a new one.
     refresh_tokens: Mutex<std::collections::HashSet<String>>,
+    /// Set once the person's session here has ended: no refresh is taken after.
+    grants_withdrawn: std::sync::atomic::AtomicBool,
 }
 
 /// An OpenID provider in this process: discovery, its key, an authorize endpoint that signs in [`Person`] at once,
@@ -2748,6 +2921,7 @@ impl Provider {
             person: Mutex::new(person),
             codes: Mutex::new(std::collections::HashMap::new()),
             refresh_tokens: Mutex::new(std::collections::HashSet::new()),
+            grants_withdrawn: std::sync::atomic::AtomicBool::new(false),
         });
         let app = axum::Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -2764,12 +2938,13 @@ impl Provider {
     }
 
     fn becomes(&self, person: Person) {
-        *self.state.person.lock().unwrap() = person;
+        *self.state.person.lock() = person;
     }
 
-    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends.
+    /// Withdraw every refresh token handed out, as a provider does when the person's session there ends. A refresh
+    /// already past its check still hands out a new token, so a flag, not the set, refuses each refresh after.
     fn withdraws_grants(&self) {
-        self.state.refresh_tokens.lock().unwrap().clear();
+        (self.state.grants_withdrawn).store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2803,8 +2978,8 @@ async fn authorize(
     assert_eq!(q["client_id"], CLIENT_ID);
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["code_challenge_method"], "S256");
-    let code = format!("code-{}", p.codes.lock().unwrap().len());
-    p.codes.lock().unwrap().insert(
+    let code = format!("code-{}", p.codes.lock().len());
+    p.codes.lock().insert(
         code.clone(),
         Issued {
             nonce: q["nonce"].clone(),
@@ -2846,14 +3021,14 @@ async fn token(
     if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
         let spent = form
             .get("refresh_token")
-            .is_some_and(|t| p.refresh_tokens.lock().unwrap().remove(t));
-        if !spent {
+            .is_some_and(|t| p.refresh_tokens.lock().remove(t));
+        if !spent || p.grants_withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
             return refused("unknown refresh token");
         }
         // A refreshed ID token carries no nonce (OpenID Connect Core 12.2).
         return axum::Json(tokens_for(&p, None)).into_response();
     }
-    let Some(issued) = form.get("code").and_then(|c| p.codes.lock().unwrap().remove(c)) else {
+    let Some(issued) = form.get("code").and_then(|c| p.codes.lock().remove(c)) else {
         return refused("unknown code");
     };
     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
@@ -2867,7 +3042,7 @@ async fn token(
 /// The token endpoint's answer for whoever [`Person`] is now: an ID token carrying `nonce` if given, and a fresh
 /// refresh token.
 fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
-    let person = p.person.lock().unwrap().clone();
+    let person = p.person.lock().clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2889,7 +3064,7 @@ fn tokens_for(p: &ProviderState, nonce: Option<&str>) -> serde_json::Value {
     let mut random = [0u8; 16];
     aws_lc_rs::rand::fill(&mut random).unwrap();
     let refresh_token = b64url(&random);
-    p.refresh_tokens.lock().unwrap().insert(refresh_token.clone());
+    p.refresh_tokens.lock().insert(refresh_token.clone());
     serde_json::json!({
         "access_token": "a", "token_type": "Bearer", "id_token": id_token, "refresh_token": refresh_token,
     })
@@ -3014,7 +3189,7 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
         cookie: cookie.expect("a session cookie"),
         csrf: String::new(),
     };
-    assert_eq!(leader.get_as(&session, "/api/health").0, 200);
+    assert_eq!(leader.get_as(&session, "/api/accounts").0, 200);
     let (_, me) = leader.get_as(&session, "/api/auth/session");
     assert_eq!(me["authSource"], "oidc", "{me}");
     assert_eq!(me["displayName"], "Ada Lovelace", "{me}");
@@ -3064,7 +3239,7 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
         serde_json::json!({ "enabled": false }),
     );
     assert_eq!(status, 200, "{body}");
-    assert_eq!(leader.get_as(&session, "/api/health").0, 401);
+    assert_eq!(leader.get_as(&session, "/api/accounts").0, 401);
     assert_eq!(oidc_sign_in(&leader), ("/?oidc=refused".to_string(), None));
 
     // Enabled again, it signs in afresh, and the session disabling ended stays ended.
@@ -3077,27 +3252,38 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
     let (ended, again) = oidc_sign_in(&leader);
     assert_eq!(ended, "/");
     assert!(again.is_some());
-    assert_eq!(leader.get_as(&session, "/api/health").0, 401);
+    assert_eq!(leader.get_as(&session, "/api/accounts").0, 401);
 
     // Every refusal is on the record, and so is what the settings change touched.
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let rows = events["events"].as_array().unwrap();
-    let refused = rows
-        .iter()
-        .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
-        .count();
-    assert_eq!(refused, 2, "{events}");
-    let change = rows
-        .iter()
-        .find(|e| e["action"] == "oidc-change")
-        .expect("an oidc-change row");
+    let refused = |events: &[Recorded]| {
+        events
+            .iter()
+            .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
+            .count()
+    };
+    let events = leader.recorded(&op.session, |events| refused(events) >= 2 && has(events, "oidc-change"));
+    assert_eq!(refused(&events), 2, "{events:?}");
+    let change = events.iter().find(|e| e["action"] == "oidc-change").unwrap();
     assert_eq!(
-        change["target"], "turned on, issuer, client id, client secret",
-        "{events}"
+        change["subject"], "turned on, issuer, client id, client secret",
+        "{events:?}"
     );
 
     // And a password still signs in, whatever the provider does.
     leader.sign_in("admin", SETTLED_PASSWORD);
+}
+
+/// A sign-in the store cannot record is turned away, and the failure is logged under `accounts`, with the other sign-in lines.
+#[test]
+fn a_sign_in_that_cannot_be_recorded_logs_under_accounts() {
+    let leader = start("oidc-unrecorded");
+    let op = operator(&leader);
+    let provider = Provider::start(ada());
+    configure_oidc(&leader, &op, &provider, "smeltr-admins");
+    leader.fail_writes("INSERT", "oidc_identities");
+    let (_, session) = oidc_sign_in(&leader);
+    assert_eq!(session, None, "a sign-in the store did not record has a session");
+    leader.said_eventually("accounts identity_unavailable", "an OIDC sign-in could not be recorded");
 }
 
 /// A flow is finished only by the browser that started it, and only once: a link carrying somebody else's code and
@@ -3346,6 +3532,12 @@ fn an_editor_saves_in_their_group_and_does_not_deploy() {
     assert_eq!(body["ok"], true, "{body}");
     let (status, body) = leader.put_as(&editor, "/api/areas/east/sources?branch=dana", a_source());
     assert_eq!(status, 403, "saved in a group no role gives: {body}");
+    let (status, body) = leader.post_as(
+        &editor,
+        "/api/areas/west/moves?branch=dana",
+        serde_json::json!({ "part": "source", "id": "storefront", "to": "east" }),
+    );
+    assert_eq!(status, 403, "moved into a group no role gives: {body}");
 
     let (status, body) = leader.post_as(
         &editor,
@@ -3432,13 +3624,12 @@ fn a_deployer_approves_any_change_their_own_too() {
 /// Refreshes each OIDC session at the provider this often, so the tests below wait seconds rather than minutes.
 const QUICK_REFRESH: (&str, &str) = ("SMELTR_OIDC_REFRESH_INTERVAL_MS", "200");
 
+/// Long enough for a leader to have refreshed a session several times at [`QUICK_REFRESH`].
+const SEVERAL_REFRESHES: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Waits for `holds` to come true, a refresh or two at [`QUICK_REFRESH`].
-fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !holds() {
-        assert!(std::time::Instant::now() < deadline, "{what} never happened");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+fn eventually(what: &str, holds: impl FnMut() -> bool) {
+    crate::harness::wait_until(what, std::time::Duration::from_secs(15), holds);
 }
 
 /// Whether `session` still stands for somebody.
@@ -3474,11 +3665,61 @@ fn a_refused_refresh_ends_the_session() {
     let (leader, _op, provider) = with_west_roles_and("oidc-refresh-refused", &[QUICK_REFRESH]);
     let dana_now = provider_account(&leader, &provider, &["smeltr-west-view"]);
     // Refreshed at least once first, so the token spent is one the leader was handed on a refresh.
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::thread::sleep(SEVERAL_REFRESHES);
     assert!(signed_in(&leader, &dana_now.session));
 
     provider.withdraws_grants();
     eventually("the session ending", || !signed_in(&leader, &dana_now.session));
+}
+
+/// Signs a person in at a leader that refreshes quickly, then saves `settings` as the OIDC settings. Returns the
+/// leader, the person's session and the provider they signed in through.
+fn signed_in_then_saved(
+    label: &str,
+    settings: impl FnOnce(&Provider) -> serde_json::Value,
+) -> (Leader, Session, Provider) {
+    let (leader, op, provider) = with_west_roles_and(label, &[QUICK_REFRESH]);
+    let dana_now = provider_account(&leader, &provider, &["smeltr-west-view"]);
+    let (_, body) = leader.put_as(&op, "/api/settings/oidc", settings(&provider));
+    assert_eq!(body["ok"], true, "{body}");
+    (leader, dana_now.session, provider)
+}
+
+/// Saving the same provider and client a session was signed in through leaves it signed in.
+#[test]
+fn saving_the_same_provider_and_client_keeps_the_session() {
+    let (leader, session, _provider) = signed_in_then_saved(
+        "oidc-resaved",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    std::thread::sleep(SEVERAL_REFRESHES);
+    assert!(signed_in(&leader, &session));
+}
+
+/// A grant that can never be spent again ends its session: OIDC turned off, or another provider or client
+/// configured. The provider the person signed in through is gone, so the session must end without contacting it.
+#[test]
+fn a_session_ends_when_its_provider_or_client_is_no_longer_configured() {
+    fn ends_after(label: &str, settings: impl FnOnce(&Provider) -> serde_json::Value) {
+        let (leader, session, provider) = signed_in_then_saved(label, settings);
+        drop(provider);
+        eventually(&format!("{label}: the session ending"), || {
+            !signed_in(&leader, &session)
+        });
+    }
+    ends_after(
+        "oidc-off",
+        |p| serde_json::json!({ "enabled": false, "issuer": p.base, "clientId": CLIENT_ID }),
+    );
+    ends_after(
+        "oidc-other-client",
+        |p| serde_json::json!({ "enabled": true, "issuer": p.base, "clientId": "smeltr-2", "clientSecret": CLIENT_SECRET }),
+    );
+    let other = Provider::start(ada());
+    ends_after(
+        "oidc-other-issuer",
+        |_| serde_json::json!({ "enabled": true, "issuer": other.base, "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET }),
+    );
 }
 
 /// Leaving every group a role names ends a session as surely as never holding one, and leaving only some does not.
@@ -3490,7 +3731,7 @@ fn losing_every_group_a_role_names_ends_the_session() {
     let mut fewer = dana(&["smeltr-west-view"]);
     fewer.groups.retain(|g| g != SIGN_IN_GROUP);
     provider.becomes(fewer);
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    std::thread::sleep(SEVERAL_REFRESHES);
     assert!(
         signed_in(&leader, &dana_now.session),
         "a role's group was still held and the session ended"
@@ -3707,7 +3948,7 @@ fn live_keycloak_refreshes_and_ends_sessions() {
         }
     };
     let first = session(keycloak_sign_in(&leader, "cleo"));
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    std::thread::sleep(SEVERAL_REFRESHES);
     assert!(
         signed_in(&leader, &first),
         "a refresh through Keycloak ended the session"

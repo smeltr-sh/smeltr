@@ -1,35 +1,35 @@
 //! Whether what a deployment may hold in memory fits what its worker may use.
 //!
-//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's buffer, the columnar
+//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's queue, the columnar
 //! budget the transform threads share. A deployment whose ceilings add up to more than the worker's memory limit can
 //! be killed for memory under load. It is warned of, never refused: the ceilings are worst cases that rarely all fill
 //! at once. The warning is logged at deploy time and again every [`crate::logs::RELOG_EVERY`] while it holds,
 //! because the leader's warning for the site fades a while after the last log; a deploy that fits logs nothing, and
 //! its warning fades.
 //!
-//! A worker that knows its memory sizes each deployment to it ([`fit`]): what the bundle fixes is set aside, and the
-//! columnar budget, the fetch queues the bundle leaves out and the pool its destination queues borrow from share the
-//! rest.
+//! A worker sizes each deployment to its memory ([`fit`]): its processes, lanes and reserves are set aside, and the
+//! columnar budget, the fetches, and what the destination queues and the sources borrow share the rest.
 
 use std::cell::Cell;
 use std::time::Instant;
 
-use crate::config_file::{BufferBytes, FetchBytes};
 use crate::core::id::{DestId, SourceId};
-use crate::plan::topology::{
+use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
-    SourceConfig, SourceKind, StartPosition, TopologyConfig,
+    SourceConfig, SourceKind, StartPosition,
 };
+use crate::io::settings::{LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
+use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Part {
     /// What the warning calls it, naming its owner.
-    pub name: String,
+    name: String,
     /// What it is, the same for every owner: the `part` label of `smeltr_memory_part_bytes`.
-    pub part: &'static str,
-    pub owner: Owner,
-    pub bytes: u64,
+    pub(crate) part: &'static str,
+    pub(crate) owner: Owner,
+    pub(crate) bytes: u64,
 }
 
 /// Whose a part is.
@@ -71,151 +71,119 @@ impl Part {
     }
 }
 
-/// What `sources` hold beyond their lanes, at most: each source's own part, and each Kafka client once, however many
-/// of the sources share it (`io::kafka::Clients`).
+/// What `sources` hold beyond their lanes, at most: each source's own part, each Kafka source's queue in its client,
+/// and each Kafka client's fetches in flight once, however many sources share that client (`io::kafka::Clients`).
 pub(super) fn source_parts<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Vec<Part> {
     let mut parts = Vec::new();
-    let mut clients: Vec<&KafkaSourceConfig> = Vec::new();
+    let mut clients: Vec<&SourceConfig> = Vec::new();
     for source in sources {
         parts.extend(source_part(source));
-        if let SourceKind::Kafka(k) = &source.kind
-            && !clients.iter().any(|c| one_client(c, k))
-        {
-            clients.push(k);
-            parts.push(Part::source(
-                source,
-                "kafka client",
-                kafka_fetch_ceiling(k.fetch_bytes, &k.brokers),
-            ));
+        if let SourceKind::Kafka(k) = &source.kind {
+            let sizing = crate::io::kafka::ClientSizing::of(k);
+            parts.push(Part::source(source, "kafka queue", sizing.queue()));
+            if !clients.iter().any(|c| one_client(c, source)) {
+                clients.push(source);
+                parts.push(Part::source(source, "kafka client", sizing.in_flight()));
+            }
         }
     }
     parts
 }
 
-/// Whether two Kafka sources read through one client: the same brokers, group, TLS, properties, `fetchBytes`
-/// and fallback for a partition with no committed offset (`io::kafka::Clients`).
-fn one_client(a: &KafkaSourceConfig, b: &KafkaSourceConfig) -> bool {
+/// Whether two Kafka sources read through one client: the same brokers, group, TLS, properties and fallback for a
+/// partition with no committed offset (`io::kafka::Clients`).
+fn one_client(a: &SourceConfig, b: &SourceConfig) -> bool {
+    let (SourceKind::Kafka(ka), SourceKind::Kafka(kb)) = (&a.kind, &b.kind) else {
+        return false;
+    };
     let latest = |k: &KafkaSourceConfig| matches!(k.start, StartPosition::Latest);
-    a.brokers == b.brokers
-        && a.group_id == b.group_id
+    ka.brokers == kb.brokers
+        && ka.group_id == kb.group_id
         && a.tls == b.tls
-        && a.props == b.props
-        && a.fetch_bytes == b.fetch_bytes
-        && latest(a) == latest(b)
+        && ka.props == kb.props
+        && latest(ka) == latest(kb)
 }
 
 /// What `source` holds beyond its lane, at most, and beyond any client it shares. `None` for a kind that sets no bound
 /// of its own: what it reads goes straight to its lane.
 fn source_part(source: &SourceConfig) -> Option<Part> {
     match &source.kind {
-        // Its inbox, which pauses its partitions once it passes half a fetch, so the record that crosses it, as large
-        // as half a fetch, can take it to a whole one.
-        SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
-        SourceKind::Receiver(_) => Some(Part::source(source, "requests", crate::io::receiver::INBOX_BYTES)),
-        SourceKind::Objects(_) => Some(Part::source(
-            source,
-            "record",
-            crate::io::object_source::MAX_RECORD_BYTES as usize,
-        )),
-        // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
-        // more as it is handed out.
-        SourceKind::Api(_) => Some(Part::source(
-            source,
-            "answer",
-            2 * crate::io::api::MAX_ANSWER_BYTES as usize,
-        )),
-        SourceKind::Sql(_) => Some(Part::source(source, "result", crate::io::sql_source::MAX_RESULT_BYTES)),
-        SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+        // The objects fetched ahead of the one being read, in a bank of their own.
+        SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
+        // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
+        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
+        // What a Kafka source holds is its queue in its client (`source_parts`).
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
 }
 
-/// A Kafka client's queue, plus the fetch already asked of each broker, which still lands once the queue is full
-/// (`io::kafka`). The bootstrap list is the brokers it names; a cluster with more can hold more.
-fn kafka_fetch_ceiling(fetch_bytes: usize, brokers: &str) -> usize {
-    let named = brokers.split(',').filter(|b| !b.trim().is_empty()).count().max(1);
-    fetch_bytes + fetch_bytes / 2 * named
+/// The reserves of `kind`'s memory accounts in the sources' bank: what it can always hold, whatever the other sources
+/// hold. A source that remembers what it read has a second account, its ledger's. `None` for a kind that holds no
+/// account.
+pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
+    let ledger = if keeps_ledger(kind) {
+        crate::io::ledger::RESERVE
+    } else {
+        0
+    };
+    let reserve = match kind {
+        SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
+        // A reserve fits in `usize` wherever a record of it could be held.
+        SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
+        // The whole answer is held while it is framed into records, and a record as large as the answer is copied once
+        // more as it is handed over to the reader.
+        SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
+        SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+    };
+    reserve.map(|reserve| reserve.saturating_add(ledger))
 }
 
-/// What a receiver keeps for its turn whatever the others do (`io::receiver::reserve`). `None`
-/// for a source that is no receiver.
-pub(super) fn receiver_reserve(kind: &SourceKind) -> Option<usize> {
+/// Whether a source of `kind` keeps a ledger: a listing that keeps what it read, or a query comparing values.
+fn keeps_ledger(kind: &SourceKind) -> bool {
     match kind {
-        SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
-        _ => None,
+        SourceKind::Objects(o) => matches!(
+            &o.queue,
+            crate::io::settings::ObjectQueue::List { after_commit, .. } if after_commit.keeps_ledger()
+        ),
+        SourceKind::Sql(s) => s.source.mode.keeps_ledger(),
+        _ => false,
     }
 }
 
 /// What one sender of an HTTP-like destination holds whatever it sends: its thread, its connection, and what the
-/// allocator keeps of the requests it sent. Measured under load at about 6 MiB.
+/// allocator keeps of it. Measured at about 4 MiB, and 4.5 MiB gzipping; counted at 6 MiB for what the allocator keeps
+/// besides.
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
-/// What the senders of a destination hold: one per request it may have outstanding. 0 for a destination with none.
-pub(super) fn senders_bytes(kind: &DestinationKind) -> usize {
-    senders(kind).map_or(0, |s| s.most) * SENDER_BYTES
+/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
+/// of its queue's account (`io::http::HttpDestinationBuilder::with_senders_from`).
+pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
+    starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }
 
-/// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
-/// the traffic; each it spawns past them borrows its own from the pool (`egress::Egress::charging_senders`).
-pub(super) fn starting_senders_bytes(kind: &DestinationKind) -> usize {
-    senders(kind).map_or(0, |s| s.start) * SENDER_BYTES
-}
-
-/// The senders of a destination that sends requests: the most it may have outstanding and the count it starts with.
-/// `None` for a destination with none.
-struct Senders {
-    most: usize,
-    start: usize,
-}
-
-fn senders(kind: &DestinationKind) -> Option<Senders> {
-    let (most, start) = match kind {
-        DestinationKind::Elasticsearch(e) => (e.max_in_flight(), e.in_flight),
-        DestinationKind::SplunkHec(s) => (s.max_in_flight(), s.in_flight),
-        DestinationKind::Http(h) => (h.max_in_flight(), h.in_flight),
-        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-        | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => (http.max_in_flight(), http.in_flight),
-        // Prometheus sends from the destination's own thread, one request at a time.
+/// The senders a destination of `kind` starts with. `None` for a destination that sends no requests.
+fn starting_senders(kind: &DestinationKind) -> Option<usize> {
+    Some(match kind {
+        DestinationKind::Elasticsearch(e) => e.in_flight,
+        DestinationKind::SplunkHec(s) => s.in_flight,
+        DestinationKind::Http(h) => h.in_flight,
+        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => http.in_flight,
+        DestinationKind::Prometheus(p) => p.in_flight,
+        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.in_flight,
         DestinationKind::Kafka(_)
-        | DestinationKind::Prometheus(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
         | DestinationKind::Delta(_) => return None,
-    };
-    Some(Senders {
-        most,
-        start: start.clamp(1, most),
     })
-}
-
-/// What `destination` holds, at most: its buffer, its senders, and for a file destination (objects, a table) the
-/// files it has open.
-pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
-    let buffer = destination.kind.buffer_bytes();
-    let mut parts = vec![Part::destination(destination, "buffer", buffer)];
-    let senders = senders_bytes(&destination.kind);
-    if senders > 0 {
-        parts.push(Part::destination(destination, "senders", senders));
-    }
-    let in_flight = match &destination.kind {
-        DestinationKind::Objects(c) => Some(c.in_flight),
-        DestinationKind::Iceberg(c) => Some(c.in_flight),
-        DestinationKind::Delta(c) => Some(c.in_flight),
-        _ => None,
-    };
-    if let Some(in_flight) = in_flight {
-        // An open file and its upload hold rows its buffer holds until they commit, so all of them hold no more than
-        // the buffer.
-        parts.push(Part::destination(
-            destination,
-            "open files",
-            (crate::io::files::MAX_OPEN_FILES * crate::io::files::open_file_bytes(in_flight)).min(buffer),
-        ));
-    }
-    parts
 }
 
 /// What a worker process holds whatever it runs: its code, its allocator's slack and its threads' stacks.
 pub const BASELINE_BYTES: usize = 150 * 1024 * 1024;
+
+/// What the captures a runtime serves hold before they borrow from the sources' memory bank: one capture of the most
+/// a leader asks of a worker. The reserve of their account, so a capture's rows never wait on a source's payload.
+pub const CAPTURE_RESERVE: usize = crate::leader::capture::MAX_BYTES_CEILING;
 
 /// The least columnar budget a worker sized to its memory gives its transform threads, however little is left.
 pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
@@ -224,18 +192,22 @@ pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
 /// longer wait on the budget, so more memory serves the queues.
 pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 
+/// The most fetch memory a worker sized to its memory gives a Kafka source for each transform thread: a source's
+/// client splits it over one fill queue per thread, and past this a fill queue reads further ahead without reading
+/// faster.
+pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
+
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Fit {
+pub(crate) struct Fit {
     /// The columnar budget.
-    pub columnar: usize,
-    /// What the destination queues the bundle leaves unset may borrow above their reserves, together
-    /// (`egress::QueuePool`). 0 when there are none.
-    pub pool: usize,
-    /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
-    pub batch_bytes: usize,
-    /// What the receivers may hold above their reserves, together (`io::receiver::Holdings`). 0 when there are none.
-    pub receivers: usize,
+    pub(crate) columnar: usize,
+    /// What the destinations may borrow above their reserves, together. 0 when no destination is delivered to.
+    pub(crate) egress: usize,
+    /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
+    pub(crate) batch_bytes: usize,
+    /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
+    pub(crate) sources: usize,
 }
 
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
@@ -244,25 +216,24 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// Sizes `topology` to `memory`, the bytes its worker may use, and gives what to run it under.
 ///
 /// The parts held whatever the traffic are set aside first:
-/// - the worker's two processes, and the lanes (`lane_batches` batches);
-/// - the fetch queue and buffer of every source and destination that states one;
-/// - the reserve of each destination queue the bundle leaves out (`TopologyConfig::fitted`), one batch, and the
-///   senders each starts with;
-/// - each receiver's reserve, one request of the largest it reads.
+/// - the worker's two processes, the reserve of the captures it serves, and the lanes (`lane_batches` batches);
+/// - each destination's reserve, one batch, and the senders each starts with;
+/// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
+///   takes ([`crate::io::PAYLOAD_RESERVE`]).
 ///
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
-/// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the pool those destination queues
-/// borrow from above their reserves, and the pool the receivers borrow from above theirs. The columnar budget takes
-/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
-/// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
-/// another's; a receiver weighs as one default queue. A claim held at a bound gives the rest what its share would have
+/// The rest is shared: the columnar budget, the fetches, the egress bank every destination
+/// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
+/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A destination
+/// that writes files weighs four times another, since its files grow with what it holds; a source's account weighs as
+/// one destination that writes none. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
-/// The queue of a destination left out holds what raises its throughput (`egress::pacing`), borrowing from the pool
-/// as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver grows
-/// to `io::receiver::INBOX_BYTES`. Only `delivered` destinations are sized: the rest are never built.
+/// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
+/// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
+/// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -273,55 +244,37 @@ pub(super) fn fit(
     threads: usize,
     stated_columnar: Option<usize>,
 ) -> Fit {
-    let sources: Vec<usize> = (0..topology.sources.len())
-        .filter(|&i| topology.fitted.sources.contains(&topology.sources[i].id))
-        .collect();
-    let destinations: Vec<usize> = (0..topology.destinations.len())
-        .filter(|&i| {
-            let d = &topology.destinations[i];
-            delivered.contains(&d.id) && topology.fitted.destinations.contains(&d.id)
-        })
-        .collect();
-    let pooled = || destinations.iter().map(|&i| &topology.destinations[i].kind);
-    let batches = lane_batches + pooled().map(queue_charge).sum::<usize>();
+    let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
+    let batches = lane_batches + delivered_destinations().count();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
-        .clamp(LEAST_BATCH_BYTES, crate::worker::TICK_MAX_BYTES)
+        .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
         * LEAST_BATCH_BYTES;
     let reserves: Vec<usize> = topology
         .sources
         .iter()
-        .filter_map(|s| receiver_reserve(&s.kind))
+        .filter_map(|s| source_reserve(&s.kind))
         .collect();
-    // A worker is two processes, its supervisor and the runtime running the deployment.
-    let fixed = 2 * BASELINE_BYTES as u64
-        + source_parts(
-            topology
-                .sources
-                .iter()
-                .filter(|s| !topology.fitted.sources.contains(&s.id) && receiver_reserve(&s.kind).is_none()),
-        )
-        .iter()
-        .map(|p| p.bytes)
-        .sum::<u64>()
-        + reserves.iter().sum::<usize>() as u64
-        + (lane_batches * batch_bytes) as u64
-        + topology
-            .destinations
+    // A worker is two processes, its supervisor and the runtime running the deployment, which serves captures.
+    let fixed = (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
+        + source_parts(topology.sources.iter().filter(|s| !is_kafka(s)))
             .iter()
-            .filter(|d| delivered.contains(&d.id) && !topology.fitted.destinations.contains(&d.id))
-            .flat_map(destination_parts)
             .map(|p| p.bytes)
             .sum::<u64>()
-        + pooled()
-            .map(|k| (batch_bytes * queue_charge(k) + starting_senders_bytes(k)) as u64)
+        + reserves.iter().sum::<usize>() as u64
+        + (lane_batches * batch_bytes) as u64
+        + delivered_destinations()
+            .flat_map(|d| reserve_parts(d, batch_bytes))
+            .map(|p| p.bytes)
             .sum::<u64>();
-    let left = (memory as u64).saturating_sub(fixed) as usize;
+    let FetchClaims { mut claims, floor } = fetch_claims(topology.sources.iter().filter(|s| is_kafka(s)), threads);
+    let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
-    let mut claims: Vec<Claim> = fetch_claims(sources.iter().map(|&i| &topology.sources[i].kind));
-    // The pool weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
+    // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
     // bounds it above: a queue grows as far as its throughput asks and its share allows.
-    let buffers: u64 = pooled().map(|k| buffer_weight(k) * buffer_halves(k)).sum();
+    let buffers: u64 = delivered_destinations()
+        .map(|d| buffer_weight(&d.kind) * buffer_halves(&d.kind))
+        .sum();
     if buffers > 0 {
         claims.push(Claim {
             weight: buffers / 2,
@@ -330,13 +283,15 @@ pub(super) fn fit(
             most: usize::MAX,
         });
     }
-    // The receivers weigh as many default queues: each receiver holds about as much as one.
+    // The sources with memory accounts weigh as many default queues: each holds about as much as one. Nothing bounds
+    // them above: a source holds what it is sent or reads into the memory the worker has, as a destination's queue
+    // does.
     if !reserves.is_empty() {
         claims.push(Claim {
             weight: 2 * reserves.len() as u64,
             halves: 2,
             least: 0,
-            most: reserves.len() * crate::io::receiver::INBOX_BYTES,
+            most: usize::MAX,
         });
     }
     let left = match stated_columnar {
@@ -355,87 +310,95 @@ pub(super) fn fit(
         }
     };
     let mut sizes = share(&claims, left).into_iter();
-    for &i in &sources {
-        topology.sources[i]
-            .kind
-            .set_fetch_bytes(sizes.next().expect("one size per claim"));
+    for source in topology.sources.iter_mut().filter(|s| is_kafka(s)) {
+        source.kind.set_fetch_bytes(sizes.next().expect("one size per claim"));
     }
-    let pool = if buffers > 0 {
-        sizes.next().expect("the pool's size")
+    let egress = if buffers > 0 {
+        sizes.next().expect("the egress bank's size")
     } else {
         0
     };
-    let receivers = if reserves.is_empty() {
+    let sources = if reserves.is_empty() {
         0
     } else {
-        sizes.next().expect("the receivers' size")
+        sizes.next().expect("the sources' bank's size")
     };
     Fit {
         columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        pool,
+        egress,
         batch_bytes,
-        receivers,
+        sources,
     }
 }
 
-/// The bytes of memory each byte in a destination's egress queue stands for: twice for Kafka, whose producer holds a
-/// copy, and for an object store or table, whose open files encode what its buffer holds.
-pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    match kind {
-        DestinationKind::Kafka(_)
-        | DestinationKind::Objects(_)
-        | DestinationKind::Iceberg(_)
-        | DestinationKind::Delta(_) => 2,
-        _ => 1,
-    }
+fn is_kafka(source: &SourceConfig) -> bool {
+    matches!(source.kind, SourceKind::Kafka(_))
 }
 
-/// Each Kafka source's claim on its `fetchBytes`. A source holds all of it in its inbox; the first source of each
-/// client holds that client too, its queue once more and half of it again for each broker it names. Equal weights
-/// get equal sizes, so the sources of one client are sized alike and still share it.
-fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceKind>) -> Vec<Claim> {
-    let mut clients: Vec<&KafkaSourceConfig> = Vec::new();
-    sources
+/// What `destination` keeps for itself when it borrows from the egress bank: its reserve of one batch of
+/// `batch_bytes`, never borrowed by another, and the senders it starts with.
+pub(super) fn reserve_parts(destination: &DestinationConfig, batch_bytes: usize) -> Vec<Part> {
+    let mut parts = vec![Part::destination(destination, "reserve", batch_bytes)];
+    let senders = starting_senders_bytes(destination);
+    if senders > 0 {
+        parts.push(Part::destination(destination, "senders", senders));
+    }
+    parts
+}
+
+/// What the Kafka sources hold of their fetches, and what their clients hold however large their fetches are.
+struct FetchClaims {
+    /// Each source's claim, in the order given.
+    claims: Vec<Claim>,
+    /// What each client to many brokers can hold beyond its `fetch_bytes` (`io::kafka::ClientSizing::floor`), summed:
+    /// set aside before any claim is sized.
+    floor: u64,
+}
+
+/// Each Kafka source's claim on its `fetch_bytes`. A source holds half of it in its queue; the first source of each
+/// client holds that client's fetches in flight too: half of its `fetch_bytes` more, beyond the client's floor. Equal
+/// weights get equal sizes, so the sources of one client are sized alike and still share it. No claim is sized above
+/// [`FETCH_BYTES_PER_THREAD`] for each of the `threads` transform threads, nor above [`MOST_FETCH_BYTES`].
+fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads: usize) -> FetchClaims {
+    let mut clients: Vec<&SourceConfig> = Vec::new();
+    let mut floor = 0;
+    let claims = sources
         .into_iter()
-        .map(|kind| {
-            let client = match kind {
-                SourceKind::Kafka(k) if !clients.iter().any(|c| one_client(c, k)) => {
-                    clients.push(k);
-                    2 + k.brokers.split(',').filter(|b| !b.trim().is_empty()).count().max(1)
+        .map(|source| {
+            let client: u64 = match &source.kind {
+                SourceKind::Kafka(k) if !clients.iter().any(|c| one_client(c, source)) => {
+                    clients.push(source);
+                    floor += crate::io::kafka::ClientSizing::of(k).floor() as u64;
+                    1
                 }
                 _ => 0,
             };
             Claim {
                 weight: 2,
-                halves: 2 + client as u64,
-                least: FetchBytes::MIN,
-                most: FetchBytes::MAX,
+                halves: 1 + client,
+                least: LEAST_FETCH_BYTES,
+                most: (threads * FETCH_BYTES_PER_THREAD).clamp(LEAST_FETCH_BYTES, MOST_FETCH_BYTES),
             }
         })
-        .collect()
+        .collect();
+    FetchClaims { claims, floor }
 }
 
-/// How many halves of its `bufferBytes` a destination holds: an object store or table holds it twice, once more for
+/// How many halves of its queue budget a destination holds: an object store or table holds it twice, once more for
 /// the open files encoding it.
 fn buffer_halves(kind: &DestinationKind) -> u64 {
-    match kind {
-        DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => 4,
-        _ => 2,
-    }
+    if kind.writes_files() { 4 } else { 2 }
 }
 
-/// A destination's weight in sharing memory: its default, against a default buffer's 2.
+/// A destination's weight in sharing memory: 2, or four times that for a destination that writes files, whose files
+/// grow with what it holds.
 fn buffer_weight(kind: &DestinationKind) -> u64 {
-    match kind {
-        DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => {
-            2 * (BufferBytes::OBJECT_DEFAULT / BufferBytes::DEFAULT) as u64
-        }
-        _ => 2,
-    }
+    if kind.writes_files() { 8 } else { 2 }
 }
 
 /// One part's claim on what the fixed parts leave: its share, how many halves of its size it holds, and the least and
-/// most it may be. A queue at its default weighs 2, so the columnar budget can weigh half of all the queues exactly.
+/// most it may be. A destination that writes no files weighs 2, so the columnar budget can weigh half of all the queues
+/// exactly.
 struct Claim {
     weight: u64,
     halves: u64,
@@ -453,14 +416,14 @@ fn share(claims: &[Claim], bytes: usize) -> Vec<usize> {
             .zip(&sizes)
             .filter_map(|(c, s)| s.map(|s| c.halves * s as u64 / 2))
             .sum();
-        let pool = (bytes as u64).saturating_sub(settled);
+        let unsettled = (bytes as u64).saturating_sub(settled);
         let shares: u64 = claims
             .iter()
             .zip(&sizes)
             .filter(|(_, s)| s.is_none())
             .map(|(c, _)| c.weight * c.halves)
             .sum();
-        let size = |c: &Claim| (pool.saturating_mul(2 * c.weight) / shares.max(1)).min(usize::MAX as u64) as usize;
+        let size = |c: &Claim| (unsettled.saturating_mul(2 * c.weight) / shares.max(1)).min(usize::MAX as u64) as usize;
         // A claim below its least is settled first: raising it takes from the others. One above its most is settled
         // once none is below, as lowering it gives to them.
         let below: Vec<usize> = (0..claims.len())
@@ -503,7 +466,7 @@ fn describe(parts: &[Part]) -> String {
         .join(", ")
 }
 
-fn mib(bytes: u64) -> String {
+pub(crate) fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -562,19 +525,15 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
-    /// One Kafka source on one broker that states its 64 MiB `fetchBytes`; an Elasticsearch and an S3 destination that
-    /// leave `bufferBytes` out, and a Kafka one that states 8 MiB.
+    /// An Elasticsearch, an S3 and a Kafka destination.
     fn bundle() -> TopologyConfig {
         crate::config_file::load_str(
             r#"{
-              "version": 1,
-              "sources": [
-                { "id": "in", "type": "kafka", "brokers": "b1:9092", "topics": ["in"], "groupId": "g", "fetchBytes": 67108864 }
-              ],
+              "version": 5,
               "destinations": [
                 { "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" },
-                { "id": "lake", "type": "s3", "bucket": "b", "format": "parquet" },
-                { "id": "out", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "t", "bufferBytes": 8388608 }
+                { "id": "lake", "type": "s3", "bucket": "logs", "format": "parquet" },
+                { "id": "out", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "t" }
               ]
             }"#,
         )
@@ -582,95 +541,76 @@ mod tests {
         .topology
     }
 
-    fn buffer(topology: &TopologyConfig, name: &str) -> usize {
-        let d = topology.destinations.iter().find(|d| d.name == name).expect("named");
-        d.kind.buffer_bytes()
-    }
-
     fn every(topology: &TopologyConfig) -> Vec<DestId> {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
-    /// What the bundle fixes: the process, the source's client and inbox, and the stated buffer.
-    const FIXED: usize = 2 * BASELINE_BYTES + 64 * MIB + 32 * MIB + 64 * MIB + 8 * MIB;
+    /// The worker's two processes, and the reserve of the captures it serves.
+    const FIXED: usize = 2 * BASELINE_BYTES + CAPTURE_RESERVE;
 
     #[test]
-    fn open_files_hold_their_takes_and_uploads_up_to_their_buffer() {
-        let open_files = |extra: &str| {
-            let topology = crate::config_file::load_str(&format!(
-                r#"{{ "version": 1, "destinations": [
-                     {{ "id": "lake", "type": "s3", "bucket": "b", "format": "parquet"{extra} }} ] }}"#
-            ))
-            .expect("the bundle loads")
-            .topology;
-            let parts = destination_parts(&topology.destinations[0]);
-            parts.iter().find(|p| p.part == "open files").expect("open files").bytes
+    fn a_prometheus_destination_holds_the_senders_it_starts_with() {
+        let topology = crate::config_file::load_str(
+            r#"{ "version": 1, "destinations": [
+                 { "id": "prom", "type": "prometheus", "url": "http://prom:9090/api/v1/write" } ] }"#,
+        )
+        .expect("the bundle loads")
+        .topology;
+        let d = &topology.destinations[0];
+        let DestinationKind::Prometheus(p) = &d.kind else {
+            panic!("a Prometheus destination");
         };
-        assert_eq!(open_files(""), BufferBytes::OBJECT_DEFAULT as u64);
-        // Each of 64 files: a 32 MiB take, the part its upload fills and the 2 on their way.
-        let large = r#", "bufferBytes": 8589934592, "inFlight": 2"#;
-        assert_eq!(open_files(large), 64 * (32 + 3 * 8) * MIB as u64);
+        let parts = reserve_parts(d, 4 * MIB);
+        let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
+        assert_eq!(
+            senders,
+            (p.in_flight * SENDER_BYTES) as u64,
+            "the senders it starts with"
+        );
     }
 
-    #[test]
-    fn only_the_buffers_a_bundle_leaves_out_are_fitted() {
-        let topology = bundle();
-        let fitted: Vec<&str> = topology
-            .destinations
-            .iter()
-            .filter(|d| topology.fitted.destinations.contains(&d.id))
-            .map(|d| d.name.as_str())
-            .collect();
-        assert_eq!(fitted, ["es", "lake"]);
-    }
+    /// The destinations' reserves: one 4 MiB batch each, and Elasticsearch's senders.
+    const RESERVES: usize = 3 * 4 * MIB + SENDERS;
 
-    /// The reserves of the buffers the bundle leaves out: Elasticsearch's 4 MiB, and the object store's held twice.
-    const RESERVES: usize = 4 * MIB + 2 * 4 * MIB + SENDERS;
-
-    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the pool.
+    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the egress bank, and
+    /// its requests' copies are counted with their rows.
     const SENDERS: usize = 4 * SENDER_BYTES;
 
     #[test]
-    fn the_columnar_budget_and_the_pool_share_what_the_bundle_leaves_half_each() {
+    fn the_columnar_budget_and_the_egress_bank_share_what_the_bundle_leaves_half_each() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - FIXED - RESERVES;
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 32, None);
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(fitted.pool, left / 2);
-        assert_eq!(
-            buffer(&topology, "es"),
-            BufferBytes::DEFAULT,
-            "a buffer left out keeps its default, and so its senders"
-        );
-        assert_eq!(buffer(&topology, "out"), 8 * MIB, "a stated buffer is kept");
+        assert_eq!(fitted.egress, left / 2);
     }
 
     #[test]
-    fn the_columnar_budget_stops_at_128_mib_a_thread_and_the_pool_takes_the_rest() {
+    fn the_columnar_budget_stops_at_128_mib_a_thread_and_the_egress_bank_takes_the_rest() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - FIXED - RESERVES;
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 2, None);
         assert_eq!(fitted.columnar, 256 * MIB);
         assert_eq!(
-            fitted.pool,
+            fitted.egress,
             left - 256 * MIB,
             "a queue grows as far as its throughput asks"
         );
     }
 
     #[test]
-    fn a_stated_columnar_budget_leaves_the_rest_to_the_pool() {
+    fn a_stated_columnar_budget_leaves_the_rest_to_the_egress_bank() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, Some(256 * MIB));
         assert_eq!(fitted.columnar, 256 * MIB);
-        assert_eq!(fitted.pool, 1024 * MIB - FIXED - RESERVES - 256 * MIB);
+        assert_eq!(fitted.egress, 1024 * MIB - FIXED - RESERVES - 256 * MIB);
     }
 
     #[test]
-    fn an_unset_fetch_queue_takes_a_share_held_in_its_inbox_its_client_and_halves_per_broker() {
+    fn a_fetch_queue_takes_a_share_held_in_its_client() {
         let mut topology = crate::config_file::load_str(
             r#"{
               "version": 1,
@@ -685,20 +625,58 @@ mod tests {
         .expect("the bundle loads")
         .topology;
         let delivered = every(&topology);
-        let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS;
-        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        // `fetchBytes` is held three times over: once in the source's inbox, once in its client's queue, and half again
-        // per broker; the pool once; the columnar budget as much as both together.
+        let left = 1024 * MIB
+            - 2 * BASELINE_BYTES
+            - CAPTURE_RESERVE
+            - 4 * MIB
+            - SENDERS
+            - crate::io::kafka::ClientSizing::of(k).floor();
+        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        // `fetch_bytes` is held once, in its client's queue and fetches in flight, beyond the least request the client
+        // asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(k.fetch_bytes, left / 8);
-        assert_eq!(fitted.pool, left / 8);
+        assert_eq!(k.fetch_bytes, left / 4);
+        assert_eq!(fitted.egress, left / 4);
     }
 
-    /// Kafka sources that share a client hold it once, each with an inbox of its own; one in another group holds a
-    /// client of its own. Sized to memory, the sources of one client are sized alike, so they still share it.
+    /// A Kafka source sized to its memory takes no more fetch memory than its transform threads' share: what it leaves
+    /// goes to the egress bank.
+    #[test]
+    fn a_fitted_fetch_queue_holds_at_most_its_threads_share() {
+        let mut topology = crate::config_file::load_str(
+            r#"{
+              "version": 1,
+              "sources": [
+                { "id": "in", "type": "kafka", "brokers": "b1:9092,b2:9092", "topics": ["in"], "groupId": "g" }
+              ],
+              "destinations": [
+                { "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" }
+              ]
+            }"#,
+        )
+        .expect("the bundle loads")
+        .topology;
+        let delivered = every(&topology);
+        let fitted = fit(&mut topology, &delivered, 0, 32 * 1024 * MIB, 32, None);
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert_eq!(k.fetch_bytes, 32 * FETCH_BYTES_PER_THREAD);
+        assert!(
+            fitted.egress > 8 * k.fetch_bytes,
+            "the egress bank takes what the source leaves"
+        );
+    }
+
+    /// Kafka sources that share a client hold its fetches in flight once, each with a queue of its own; one
+    /// in another group holds a client of its own. Sized to memory, the sources of one client are sized alike, so they
+    /// still share it.
     #[test]
     fn sources_sharing_a_kafka_client_hold_it_once() {
         let mut topology = crate::config_file::load_str(
@@ -720,10 +698,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "source \"a\" inbox",
+                "source \"a\" kafka queue",
                 "source \"a\" kafka client",
-                "source \"b\" inbox",
-                "source \"c\" inbox",
+                "source \"b\" kafka queue",
+                "source \"c\" kafka queue",
                 "source \"c\" kafka client",
             ]
         );
@@ -750,8 +728,9 @@ mod tests {
         assert_eq!(fitted.columnar, (4096 * MIB - FIXED - RESERVES - 64 * MIB) / 2);
     }
 
+    /// Only a delivered destination reserves its batch and shares the egress bank.
     #[test]
-    fn with_no_buffer_left_out_the_columnar_budget_takes_its_threads_most() {
+    fn an_undelivered_destination_is_not_sized() {
         let mut topology = bundle();
         let delivered: Vec<DestId> = topology
             .destinations
@@ -761,21 +740,29 @@ mod tests {
             .collect();
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
         assert_eq!(fitted.columnar, 8 * COLUMNAR_BYTES_PER_THREAD);
-        assert_eq!(fitted.pool, 0);
         assert_eq!(
-            buffer(&topology, "es"),
-            BufferBytes::DEFAULT,
-            "an undelivered destination is not sized"
+            fitted.egress,
+            4096 * MIB - FIXED - 4 * MIB - fitted.columnar,
+            "the delivered destination's batch is set aside as its reserve, and the rest may be borrowed"
         );
     }
 
+    /// A destination's reserve is one batch, whatever its kind.
     #[test]
-    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_lend() {
+    fn a_destination_reserves_one_batch() {
+        let topology = bundle();
+        for d in &topology.destinations {
+            assert_eq!(reserve_parts(d, 4 * MIB)[0].bytes, 4 * MIB as u64, "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_borrow() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 256 * MIB, 8, None);
         assert_eq!(fitted.columnar, LEAST_COLUMNAR_BYTES);
-        assert_eq!(fitted.pool, 0, "each queue still holds its reserve");
+        assert_eq!(fitted.egress, 0, "each queue still holds its reserve");
     }
 
     fn part(name: &str, bytes: u64) -> Part {
@@ -802,21 +789,6 @@ mod tests {
     #[test]
     fn an_unread_limit_warns_of_nothing() {
         assert!(!warn_if_overcommitted(&[part("a", u64::MAX)], None));
-    }
-
-    #[test]
-    fn a_kafka_consumer_holds_its_queue_and_half_of_it_per_named_broker() {
-        let fetch = 64 * 1024 * 1024;
-        assert_eq!(kafka_fetch_ceiling(fetch, "b1:9092"), fetch + fetch / 2);
-        assert_eq!(
-            kafka_fetch_ceiling(fetch, "b1:9092,b2:9092, b3:9092"),
-            fetch + 3 * (fetch / 2)
-        );
-        assert_eq!(
-            kafka_fetch_ceiling(fetch, ""),
-            fetch + fetch / 2,
-            "it reaches one broker at least"
-        );
     }
 
     #[test]
@@ -856,14 +828,14 @@ mod tests {
     }
 
     /// A bundle of `sources` sources, Kafka on three brokers each or else HTTP receivers, and `destinations`
-    /// destinations taking turns Elasticsearch, S3 and Kafka, none stating `bufferBytes`.
+    /// destinations taking turns Elasticsearch, S3 and Kafka.
     fn mix(sources: usize, destinations: usize, receiving: bool) -> TopologyConfig {
         let sources: Vec<String> = (0..sources)
             .map(|i| match receiving {
                 false => format!(
                     r#"{{ "id": "in{i}", "type": "kafka", "brokers": "b1:9092,b2:9092,b3:9092", "topics": ["t{i}"], "groupId": "g" }}"#
                 ),
-                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "records": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
+                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "framing": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
             })
             .collect();
         let destinations: Vec<String> = (0..destinations)
@@ -871,7 +843,7 @@ mod tests {
                 0 => format!(
                     r#"{{ "id": "es{i}", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" }}"#
                 ),
-                1 => format!(r#"{{ "id": "lake{i}", "type": "s3", "bucket": "b", "format": "parquet" }}"#),
+                1 => format!(r#"{{ "id": "lake{i}", "type": "s3", "bucket": "logs", "format": "parquet" }}"#),
                 _ => format!(r#"{{ "id": "out{i}", "type": "kafka", "brokers": "b1:9092", "defaultTopic": "t" }}"#),
             })
             .collect();
@@ -884,27 +856,24 @@ mod tests {
         .topology
     }
 
-    /// Every part a deployment of `topology`, all of whose destinations the worker fitted, holds at most: the fixed
-    /// parts, each queue's reserve, the pool and the columnar budget.
+    /// Every part a deployment of `topology` holds at most: the fixed parts, each source's fetches, each queue's
+    /// reserve, the egress bank and the columnar budget.
     fn held(topology: &TopologyConfig, lane_batches: usize, fitted: Fit) -> u64 {
-        2 * BASELINE_BYTES as u64
+        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
             + topology
                 .sources
                 .iter()
-                .filter_map(|s| receiver_reserve(&s.kind))
+                .filter_map(|s| source_reserve(&s.kind))
                 .sum::<usize>() as u64
-            + source_parts(topology.sources.iter().filter(|s| receiver_reserve(&s.kind).is_none()))
-                .iter()
-                .map(|p| p.bytes)
-                .sum::<u64>()
-            + fitted.receivers as u64
+            + source_parts(&topology.sources).iter().map(|p| p.bytes).sum::<u64>()
+            + fitted.sources as u64
             + (lane_batches * fitted.batch_bytes) as u64
             + topology
                 .destinations
                 .iter()
-                .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(&d.kind)) as u64)
+                .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
-            + fitted.pool as u64
+            + fitted.egress as u64
             + fitted.columnar as u64
     }
 
@@ -913,7 +882,7 @@ mod tests {
     /// holds stays within its memory. Run with `--nocapture` for the table.
     #[test]
     fn every_likely_mix_fits_its_memory() {
-        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch pool receivers | held fits");
+        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch egress sources | held fits");
         let mixes = [1, 10, 100]
             .into_iter()
             .flat_map(|s| [1, 3, 20].map(|d| (s, d)))
@@ -925,33 +894,27 @@ mod tests {
                     let memory = gib * 1024 * MIB;
                     let mut topology = mix(sources, destinations, receiving);
                     let delivered = every(&topology);
-                    let lane_batches = sources * super::super::lane_depth(threads, sources);
+                    let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
                     let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
-                    let fixed = 2 * BASELINE_BYTES as u64 + (lane_batches * fitted.batch_bytes) as u64;
+                    let fixed =
+                        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology
                         .destinations
                         .iter()
-                        .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(&d.kind)) as u64)
+                        .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                         .sum::<u64>()
                         + topology
                             .sources
                             .iter()
-                            .filter_map(|s| receiver_reserve(&s.kind))
+                            .filter_map(|s| source_reserve(&s.kind))
                             .sum::<usize>() as u64;
                     let total = held(&topology, lane_batches, fitted);
+                    let fetch = fetch_claims(topology.sources.iter().filter(|s| is_kafka(s)), threads);
                     let least = fixed
                         + reserves
                         + LEAST_COLUMNAR_BYTES as u64
-                        + fetch_claims(
-                            topology
-                                .sources
-                                .iter()
-                                .filter(|s| topology.fitted.sources.contains(&s.id))
-                                .map(|s| &s.kind),
-                        )
-                        .iter()
-                        .map(|c| c.halves * c.least as u64 / 2)
-                        .sum::<u64>();
+                        + fetch.floor
+                        + fetch.claims.iter().map(|c| c.halves * c.least as u64 / 2).sum::<u64>();
                     println!(
                         "{sources:>6}{} {destinations:>5} {threads:>7} {gib:>4}GiB | {:>9} {:>5} {:>8} {:>8} {:>5} {:>5} {:>9} | {:>5} {}",
                         if receiving { "r" } else { "k" },
@@ -963,8 +926,8 @@ mod tests {
                             SourceKind::Kafka(k) => k.fetch_bytes / MIB,
                             _ => 0,
                         },
-                        fitted.pool / MIB,
-                        fitted.receivers / MIB,
+                        fitted.egress / MIB,
+                        fitted.sources / MIB,
                         total / MIB as u64,
                         total <= memory as u64,
                     );

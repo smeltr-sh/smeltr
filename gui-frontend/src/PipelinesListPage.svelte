@@ -15,9 +15,22 @@
   import SortButton from './SortButton.svelte';
   import { TableSort } from './sort.svelte';
   import { NOT_IN_DEMO, editable } from './access';
-  import { sharedConfig, listPipelines, deletePipeline, type PipelineDto } from './api';
+  import {
+    sharedConfig,
+    listPipelines,
+    listTests,
+    deletePipeline,
+    type PipelineDto,
+    type TestSummary,
+  } from './api';
+  import { narrowedHash } from './connections';
+  import { count } from './time';
+  import TestIcon from './TestIcon.svelte';
   import ExportDialog from './ExportDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
+  import RowMenu from './RowMenu.svelte';
+  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import type { Area } from './areas';
 
   // Carried from a sample row's "Run in a pipeline" link (`nav.ts`'s `for`
   // route). Not validated against the sample library here -- a stale link
@@ -50,12 +63,29 @@
   /** The pipeline being exported, or null. */
   let exporting = $state<{ id: string; name: string } | null>(null);
   let importing = $state(false);
+  /** The pipeline being moved into another area (`MoveDialog`). */
+  let moving = $state<MoveTarget | null>(null);
+  let areas: Area[] = $state([]);
+
+  // This area's tests, for the Tests column, which counts them and runs none: the list stays as quick with thousands
+  // of tests as with none, and the Tests tab it links to says how they stand. Loaded with the pipelines, so a delete
+  // or a move counts again. A failure to load them leaves the column without them.
+  let tests: TestSummary[] = $state([]);
+  async function loadTests() {
+    tests = await listTests()
+      .then((res) => res.tests)
+      .catch(() => []);
+  }
+
+  /** Pipeline `id`'s tests: each that runs it, its own and the end-to-end ones whose records it takes. */
+  const testIdsOf = (id: string) => tests.filter((t) => t.pipelines.includes(id)).map((t) => t.id);
 
   // One sort for both bands: each band sorts within itself, so the shared rows stay under their own heading.
-  const pipelineSort = new TableSort<'name' | 'steps'>();
+  const pipelineSort = new TableSort<'name' | 'steps' | 'tests'>();
   const pipelineColumns = {
     name: (p: PipelineDto) => p.name,
     steps: (p: PipelineDto) => p.steps.length,
+    tests: (p: PipelineDto) => testIdsOf(p.id).length,
   };
   const narrowing = new Narrowing(() => only);
   const kept = (p: PipelineDto) => narrowing.keeps(p.id);
@@ -65,6 +95,7 @@
   );
 
   async function load() {
+    void loadTests();
     loading = true;
     loadFailed = false;
     bundleProblems = [];
@@ -147,7 +178,7 @@
     {/if}
   {:else}
     <div class="table-wrap">
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th aria-sort={pipelineSort.aria('name')}
@@ -156,50 +187,70 @@
             <th aria-sort={pipelineSort.aria('steps')}
               ><SortButton sort={pipelineSort} key="steps">Steps</SortButton></th
             >
+            <th aria-sort={pipelineSort.aria('tests')}
+              ><SortButton sort={pipelineSort} key="tests">Tests</SortButton></th
+            >
             <th></th>
           </tr>
         </thead>
         <tbody>
           {#if sortedSharedPipelines.length > 0}
             <tr class="bandrow"
-              ><td colspan="3"
+              ><td class="whole" colspan="4"
                 >from shared/ &mdash; every worker group can call or route to these</td
               ></tr
             >
             {#each sortedSharedPipelines as p (p.id)}
               <tr class="fromshared">
-                <td
-                  >{p.name}
-                  <span class="shared-chip"><span class="shared-dot"></span>shared</span></td
-                >
-                <td class="dim">{p.steps.length}</td>
+                <td><span class="shared-dot" title="from shared/"></span>{p.name}</td>
+                <td class="dim" data-label="Steps">{p.steps.length}</td>
+                <td></td>
                 <td class="row-actions">
                   <EditInShared hash="#/build/pipelines" />
                 </td>
               </tr>
             {/each}
-            <tr class="bandrow"><td colspan="3">this worker group</td></tr>
+            <tr class="bandrow"><td class="whole" colspan="4">this worker group</td></tr>
           {/if}
           {#each sortedPipelines as p (p.id)}
+            {@const ids = testIdsOf(p.id)}
             <tr>
               <td><a href={pipelineHash(p.id)}>{p.name}</a></td>
-              <td class="dim">{p.steps.length}</td>
+              <td class="dim" data-label="Steps">{p.steps.length}</td>
+              <td data-label="Tests">
+                {#if ids.length === 0}
+                  <span class="dim">none</span>
+                {:else}
+                  <a class="glyphed" href={narrowedHash('#/build/tests', ids)}
+                    ><TestIcon />{count(ids.length, 'test')}</a
+                  >
+                {/if}
+              </td>
               <td class="row-actions">
-                <Button
-                  type="button"
-                  class="compact"
-                  onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
-                >
-                {#if !readOnly}
+                <RowMenu label="More actions for {p.name || p.id}">
                   <Button
                     type="button"
-                    class="compact"
-                    onclick={() => remove(p.id, p.name)}
-                    disabled={deletingId === p.id ? BUSY : ''}
+                    class="pick"
+                    disabled={NOT_IN_DEMO}
+                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
                   >
-                    {deletingId === p.id ? 'Deleting…' : 'Delete'}
-                  </Button>
-                {/if}
+                  {#if !readOnly && areas.length > 1}
+                    <button
+                      type="button"
+                      class="pick"
+                      onclick={() =>
+                        (moving = { part: 'pipeline', id: p.id, name: p.name || p.id })}
+                      >Move to&hellip;</button
+                    >
+                  {/if}
+                  {#if !readOnly}
+                    <Button
+                      class="pick remove"
+                      onclick={() => remove(p.id, p.name)}
+                      disabled={deletingId === p.id ? BUSY : ''}>Delete</Button
+                    >
+                  {/if}
+                </RowMenu>
               </td>
             </tr>
           {/each}
@@ -214,6 +265,7 @@
   name={exporting?.name ?? ''}
   oncancel={() => (exporting = null)}
 />
+<MoveDialog bind:moving bind:areas dirty={false} onmoved={() => void load()} />
 <ImportDialog
   open={importing}
   oncancel={() => (importing = false)}
@@ -225,42 +277,8 @@
 
 <style>
   /* What `shared/` gave this group: listed, because the group runs it, and not this page's to change. */
-  .bandrow td {
-    padding-top: 0.9rem;
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-    border-bottom: 1px solid var(--border);
-  }
-
   tr.fromshared td {
     color: var(--dim);
-  }
-
-  .shared-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.28rem;
-    border: 1px solid
-      color-mix(
-        in oklch,
-        oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260)) 45%,
-        var(--border)
-      );
-    border-radius: 999px;
-    padding: 0.02rem 0.45rem;
-    font-size: var(--text-micro);
-    color: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-    white-space: nowrap;
-  }
-
-  .shared-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .sample-banner {
@@ -271,35 +289,5 @@
 
   .toolbar {
     margin: 1.2rem 0;
-  }
-
-  .table-wrap {
-    overflow-x: auto;
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-body);
-  }
-
-  th {
-    text-align: left;
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-    border-bottom: 1px solid var(--border);
-    padding: 0.4rem 0.6rem;
-  }
-
-  td {
-    padding: 0.5rem 0.6rem;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .row-actions {
-    text-align: right;
   }
 </style>

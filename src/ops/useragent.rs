@@ -11,13 +11,14 @@ use std::sync::OnceLock;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 use super::stdfuncs::Field;
-use crate::core::column::{Column, DataType, StrBuilder, VarType};
+use super::webops::{ObjectBuilder, Value};
+use crate::core::column::{Column, DataType};
 use crate::core::ctx::Ctx;
 
 const REGEXES: &str = include_str!("useragent/regexes.yaml");
 
 /// What `parseUserAgent` returns.
-pub const USER_AGENT: &[(&str, Field)] = &[
+pub(crate) const USER_AGENT: &[(&str, Field)] = &[
     ("name", Field::Leaf(DataType::Str)),
     ("version", Field::Leaf(DataType::Str)),
     ("os", Field::Object(OS)),
@@ -34,17 +35,34 @@ const DEVICE: &[(&str, Field)] = &[("name", Field::Leaf(DataType::Str))];
 
 /// One header, read.
 #[derive(Clone, Debug, PartialEq, Default)]
-pub struct UserAgent {
-    pub name: String,
-    pub version: Option<String>,
-    pub os_name: Option<String>,
-    pub os_version: Option<String>,
-    pub device_name: String,
+struct UserAgent {
+    name: String,
+    version: Option<String>,
+    os_name: Option<String>,
+    os_version: Option<String>,
+    device_name: String,
 }
 
 impl UserAgent {
+    /// Returns the value of the field at `path`, as `USER_AGENT` names the field, or `None` when the user agent shows
+    /// no value there.
+    fn get(&self, path: &[&str]) -> Option<Value<'_>> {
+        fn s(v: &str) -> Option<Value<'_>> {
+            Some(Value::Str(v.into()))
+        }
+        match path {
+            ["name"] => s(&self.name),
+            ["version"] => s(self.version.as_deref()?),
+            ["os", "name"] => s(self.os_name.as_deref()?),
+            ["os", "version"] => s(self.os_version.as_deref()?),
+            ["os", "full"] => Some(Value::Str(self.os_full()?.into())),
+            ["device", "name"] => s(&self.device_name),
+            _ => None,
+        }
+    }
+
     /// `os.full`: the name, then the version where there is one.
-    pub fn os_full(&self) -> Option<String> {
+    fn os_full(&self) -> Option<String> {
         let name = self.os_name.as_ref()?;
         Some(match &self.os_version {
             Some(version) => format!("{name} {version}"),
@@ -54,81 +72,41 @@ impl UserAgent {
 }
 
 /// `parseUserAgent(text)`. A header met twice in a batch is read once.
-pub fn parse_user_agent(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn parse_user_agent(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
     let v = ins[0].var().unwrap();
     let rules = rules();
     let mut seen: HashMap<&[u8], UserAgent> = HashMap::new();
-    let mut name = StrBuilder::new(ctx.pool, VarType::Str, len);
-    let mut version = StrBuilder::new(ctx.pool, VarType::Str, len);
-    let mut os_name = StrBuilder::new(ctx.pool, VarType::Str, len);
-    let mut os_version = StrBuilder::new(ctx.pool, VarType::Str, len);
-    let mut os_full = StrBuilder::new(ctx.pool, VarType::Str, len);
-    let mut device = StrBuilder::new(ctx.pool, VarType::Str, len);
+    let mut b = ObjectBuilder::new(ctx, USER_AGENT, len);
     for i in 0..len {
         if !v.validity.is_valid(i) {
-            for b in [
-                &mut name,
-                &mut version,
-                &mut os_name,
-                &mut os_version,
-                &mut os_full,
-                &mut device,
-            ] {
-                b.push_null();
-            }
+            b.push(ctx, &|_| None);
             continue;
         }
         let text = v.get(i);
         let ua = seen
             .entry(text)
             .or_insert_with(|| rules.read(&String::from_utf8_lossy(text)));
-        let mut put = |b: &mut StrBuilder, s: Option<&str>| match s {
-            Some(s) => b.push_grow(ctx.pool, s.as_bytes()),
-            None => b.push_null(),
-        };
-        put(&mut name, Some(&ua.name));
-        put(&mut version, ua.version.as_deref());
-        put(&mut os_name, ua.os_name.as_deref());
-        put(&mut os_version, ua.os_version.as_deref());
-        put(&mut os_full, ua.os_full().as_deref());
-        put(&mut device, Some(&ua.device_name));
+        b.push(ctx, &|path| ua.get(path));
     }
-    let os = Column::struct_from_parts(
-        vec![
-            ("name".into(), os_name.finish()),
-            ("version".into(), os_version.finish()),
-            ("full".into(), os_full.finish()),
-        ],
-        len,
-    );
-    let device = Column::struct_from_parts(vec![("name".into(), device.finish())], len);
-    Column::struct_from_parts(
-        vec![
-            ("name".into(), name.finish()),
-            ("version".into(), version.finish()),
-            ("os".into(), os),
-            ("device".into(), device),
-        ],
-        len,
-    )
+    b.finish(ctx)
 }
 
 /// The three lists of rules, compiled once per process, the first time a row needs them: about a second in a release
 /// build.
-pub fn rules() -> &'static Rules {
+fn rules() -> &'static Rules {
     static RULES: OnceLock<Rules> = OnceLock::new();
     RULES.get_or_init(|| Rules::parse(REGEXES))
 }
 
-pub struct Rules {
+struct Rules {
     agents: RuleList,
     systems: RuleList,
     devices: RuleList,
 }
 
 impl Rules {
-    pub fn read(&self, text: &str) -> UserAgent {
+    fn read(&self, text: &str) -> UserAgent {
         let agent = self.agents.first(text);
         let system = self.systems.first(text);
         let device = self.devices.first(text);
@@ -314,4 +292,29 @@ fn substitute<'a>(template: &str, group: &dyn Fn(usize) -> Option<&'a str>) -> S
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header that names a browser and its version, and an operating system and its version, has a value at every
+    /// leaf `USER_AGENT` names, so `UserAgent::get` returns a value for each leaf's path.
+    #[test]
+    fn a_full_header_has_a_value_at_every_leaf() {
+        let ua = rules().read(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 \
+             Safari/537.36",
+        );
+        let mut paths = Vec::new();
+        for (name, field) in USER_AGENT {
+            match field {
+                Field::Leaf(_) => paths.push(vec![*name]),
+                Field::Object(inner) => paths.extend(inner.iter().map(|(leaf, _)| vec![*name, *leaf])),
+            }
+        }
+        for path in paths {
+            assert!(ua.get(&path).is_some(), "{path:?}");
+        }
+    }
 }

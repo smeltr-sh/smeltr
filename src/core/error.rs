@@ -9,7 +9,6 @@
 use super::id::{FunctionId, SlotId};
 use crate::core::column::{Column, DataType};
 use std::collections::HashMap;
-use std::ops::Range;
 
 /// The group a kind belongs to: an `exceptions` setting can answer a category as one.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -36,7 +35,7 @@ impl Category {
 
     /// Whether a `try` catches this category's kinds (Language): an encoding exception kept its value, and a
     /// delivery exception happens outside every pipeline.
-    pub fn caught(self) -> bool {
+    pub(crate) fn caught(self) -> bool {
         !matches!(self, Category::Encoding | Category::Delivery)
     }
 }
@@ -82,7 +81,7 @@ pub enum ExceptionKind {
 }
 
 impl ExceptionKind {
-    pub fn category(&self) -> Category {
+    fn category(&self) -> Category {
         Self::KINDS[self.index()].1
     }
 
@@ -136,36 +135,35 @@ impl ExceptionKind {
     }
 }
 
-/// Stamped on an exception from ingest, which no pipeline function can hold: decoding a record happens before any
-/// function runs. Visible as the `function` label of `smeltr_rows_errored_total`.
-pub const INGEST_FUNCTION: FunctionId = u32::MAX;
+/// The `function` label of `smeltr_rows_errored_total` for an exception raised while decoding, before any step runs.
+pub(crate) const DECODE_LABEL: &str = "decode";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Exception {
     pub row: u32,
-    /// Which pipeline function produced this.
-    pub function: FunctionId,
+    /// The step that raised it. `None` when the exception came from decoding, before any step runs.
+    pub(crate) function: Option<FunctionId>,
     /// The slot it is about, where it is about one.
     pub field: Option<SlotId>,
     pub kind: ExceptionKind,
     /// What the exception read: one per operand of the call that raised it, in order. Empty until its producer fills it.
-    pub read: Vec<Read>,
+    pub(crate) read: Vec<Read>,
     /// The operator, function or parser that raised it, as the pipeline spells it.
-    pub call: &'static str,
+    pub(crate) call: &'static str,
 }
 
 /// One value an exception read.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Read {
+pub(crate) struct Read {
     /// The slot read and the key path under its record, empty for the slot itself. `None` for a literal or computed
     /// value, which a message names by its value alone.
-    pub source: Option<(SlotId, String)>,
+    source: Option<(SlotId, String)>,
     /// The value as the pipeline language spells it, cut at 64 bytes with `…`.
-    pub value: Option<String>,
+    value: Option<String>,
 }
 
 impl Read {
-    pub fn new(source: Option<(SlotId, String)>, value: Option<String>) -> Read {
+    pub(crate) fn new(source: Option<(SlotId, String)>, value: Option<String>) -> Read {
         let value = value.map(|mut v| {
             if v.len() > 64 {
                 v.truncate(v.floor_char_boundary(64));
@@ -179,7 +177,7 @@ impl Read {
     }
 
     /// Row `row` of `col`, which `source` holds where it is a slot.
-    pub fn of(source: Option<SlotId>, col: &Column, row: usize) -> Read {
+    pub(crate) fn of(source: Option<SlotId>, col: &Column, row: usize) -> Read {
         let mut out = Vec::new();
         let value = match crate::format::json::write_value(col, &col.data_type(), row, &mut out) {
             true => String::from_utf8_lossy(&out).into_owned(),
@@ -275,10 +273,10 @@ impl ErrorSink {
     }
 
     /// The entry, for a producer to fill what it read.
-    pub fn raise(
+    pub(crate) fn raise(
         &mut self,
         row: usize,
-        function: FunctionId,
+        function: Option<FunctionId>,
         field: Option<SlotId>,
         kind: ExceptionKind,
     ) -> &mut Exception {
@@ -294,22 +292,23 @@ impl ErrorSink {
     }
 
     /// Give each entry from `start` on that has read nothing `call` and what `read` says its row read.
-    pub fn fill_from(&mut self, start: usize, call: &'static str, read: impl Fn(usize) -> Vec<Read>) {
+    pub(crate) fn fill_from(&mut self, start: usize, call: &'static str, read: impl Fn(usize) -> Vec<Read>) {
         for a in self.entries[start..].iter_mut().filter(|a| a.read.is_empty()) {
             (a.call, a.read) = (call, read(a.row as usize));
         }
     }
 
     /// Put back entries taken out of this sink, after every entry it holds.
-    pub fn extend(&mut self, entries: impl IntoIterator<Item = Exception>) {
+    pub(crate) fn extend(&mut self, entries: impl IntoIterator<Item = Exception>) {
         self.entries.extend(entries);
     }
 
     /// Raise an exception on every row in `rows`, for column-level events.
-    pub fn raise_range(
+    #[cfg(test)]
+    pub(crate) fn raise_range(
         &mut self,
-        rows: Range<usize>,
-        function: FunctionId,
+        rows: std::ops::Range<usize>,
+        function: Option<FunctionId>,
         field: Option<SlotId>,
         kind: ExceptionKind,
     ) {
@@ -322,7 +321,7 @@ impl ErrorSink {
     /// Replace every entry from `start` on: an entry at row `R` becomes one entry per row `expand(R)` returns. How
     /// `Op::Unroll` keeps this run's exceptions attributed after it renumbers rows; `start` is
     /// `Ctx::pipeline_error_start`.
-    pub fn remap_rows_from(&mut self, start: usize, expand: impl Fn(u32) -> Vec<u32>) {
+    pub(crate) fn remap_rows_from(&mut self, start: usize, expand: impl Fn(u32) -> Vec<u32>) {
         let tail = self.entries.split_off(start.min(self.entries.len()));
         for a in tail {
             for new_row in expand(a.row) {
@@ -337,14 +336,14 @@ impl ErrorSink {
     /// Drop every entry from `start` on whose row `taken` refuses. An exception belongs to a row only when the row
     /// takes the value it came from: a selection computes every branch on every row (design doc, Columnar data model),
     /// so the branch a row did not take is retracted here, after the fact, and never fails the row.
-    pub fn retract_from(&mut self, start: usize, taken: impl Fn(u32) -> bool) {
+    pub(crate) fn retract_from(&mut self, start: usize, taken: impl Fn(u32) -> bool) {
         let end = self.entries.len();
         self.retract_range(start, end, taken);
     }
 
     /// `retract_from` over the entries in `start..end` only; the rest stay where they are. Indices at or above `end`
     /// shift down by what was dropped, so a caller retracting two ranges takes the upper one first.
-    pub fn retract_range(&mut self, start: usize, end: usize, taken: impl Fn(u32) -> bool) {
+    pub(crate) fn retract_range(&mut self, start: usize, end: usize, taken: impl Fn(u32) -> bool) {
         let end = end.min(self.entries.len());
         if start >= end {
             return;
@@ -391,10 +390,10 @@ mod tests {
     #[test]
     fn raise_records_row_and_function() {
         let mut s = ErrorSink::new();
-        s.raise(5, 2, None, ExceptionKind::DivideByZero);
+        s.raise(5, Some(FunctionId::new(2)), None, ExceptionKind::DivideByZero);
         assert_eq!(s.len(), 1);
         assert_eq!(s.entries()[0].row, 5);
-        assert_eq!(s.entries()[0].function, 2);
+        assert_eq!(s.entries()[0].function, Some(FunctionId::new(2)));
     }
 
     #[test]
@@ -418,15 +417,16 @@ mod tests {
 
     /// `kind` on row 0 writing slot 9, which read `read`, in a message naming slots 1 `a`, 2 `b` and 9 `out`.
     fn message(kind: ExceptionKind, call: &'static str, read: Vec<Read>) -> String {
-        let names = HashMap::from([(1, "a".to_string()), (2, "b".to_string()), (9, "out".to_string())]);
+        let names =
+            HashMap::from([(1, "a"), (2, "b"), (9, "out")].map(|(slot, name)| (SlotId::new(slot), name.to_string())));
         let mut s = ErrorSink::new();
-        s.raise(0, 0, Some(9), kind);
+        s.raise(0, Some(FunctionId::new(0)), Some(SlotId::new(9)), kind);
         s.fill_from(0, call, |_| read.clone());
         s.entries()[0].message(&names)
     }
 
-    fn field(slot: SlotId, value: &str) -> Read {
-        Read::new(Some((slot, String::new())), Some(value.to_string()))
+    fn field(slot: u32, value: &str) -> Read {
+        Read::new(Some((SlotId::new(slot), String::new())), Some(value.to_string()))
     }
 
     #[test]
@@ -450,13 +450,13 @@ mod tests {
         );
         assert_eq!(refused, "\"many\", which could not convert to i64 in out");
         // A bracketed key joins its slot with no dot; a read with neither name nor value is `a value`.
-        let bracketed = Read::new(Some((1, "[\"a.b\"]".into())), Some("\"x\"".into()));
+        let bracketed = Read::new(Some((SlotId::new(1), "[\"a.b\"]".into())), Some("\"x\"".into()));
         let parse = ExceptionKind::UnparsableField { to: DataType::I64 };
         assert_eq!(
             message(parse, "", vec![bracketed]),
             "a[\"a.b\"] is \"x\", which could not parse as i64 in out"
         );
-        let unnamed = Read::new(Some((7, String::new())), None);
+        let unnamed = Read::new(Some((SlotId::new(7), String::new())), None);
         assert_eq!(
             message(ExceptionKind::InvalidUtf8, "", vec![unnamed]),
             "a value held bytes that are not UTF-8, replaced with U+FFFD"
@@ -468,17 +468,22 @@ mod tests {
     #[test]
     fn error_rows_excludes_note_only_rows_and_dedups() {
         let mut s = ErrorSink::new();
-        s.raise(1, 0, None, ExceptionKind::InvalidUtf8);
-        s.raise(9, 0, None, ExceptionKind::DivideByZero);
-        s.raise(3, 0, None, ExceptionKind::DivideByZero);
-        s.raise(9, 1, None, ExceptionKind::DivideByZero);
+        s.raise(1, Some(FunctionId::new(0)), None, ExceptionKind::InvalidUtf8);
+        s.raise(9, Some(FunctionId::new(0)), None, ExceptionKind::DivideByZero);
+        s.raise(3, Some(FunctionId::new(0)), None, ExceptionKind::DivideByZero);
+        s.raise(9, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
         assert_eq!(s.error_rows(), vec![3, 9]);
     }
 
     #[test]
     fn raise_range_covers_every_row() {
         let mut s = ErrorSink::new();
-        s.raise_range(0..4, 7, None, ExceptionKind::GuessedEncoding { encoding: "utf-8" });
+        s.raise_range(
+            0..4,
+            Some(FunctionId::new(7)),
+            None,
+            ExceptionKind::GuessedEncoding { encoding: "utf-8" },
+        );
         let rows: Vec<u32> = s.entries().iter().map(|a| a.row).collect();
         assert_eq!(rows, vec![0, 1, 2, 3]);
     }
@@ -486,25 +491,32 @@ mod tests {
     #[test]
     fn retract_from_leaves_entries_before_the_mark_alone() {
         let mut s = ErrorSink::new();
-        s.raise(0, 1, None, ExceptionKind::DivideByZero);
-        s.raise(1, 1, None, ExceptionKind::DivideByZero);
+        s.raise(0, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
+        s.raise(1, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
         let mark = s.len();
-        s.raise(0, 2, None, ExceptionKind::DivideByZero);
-        s.raise(1, 2, None, ExceptionKind::DivideByZero);
+        s.raise(0, Some(FunctionId::new(2)), None, ExceptionKind::DivideByZero);
+        s.raise(1, Some(FunctionId::new(2)), None, ExceptionKind::DivideByZero);
         s.retract_from(mark, |row| row == 1);
-        let kept: Vec<(u32, FunctionId)> = s.entries().iter().map(|a| (a.row, a.function)).collect();
-        assert_eq!(kept, vec![(0, 1), (1, 1), (1, 2)]);
+        let kept: Vec<(u32, FunctionId)> = s.entries().iter().map(|a| (a.row, a.function.unwrap())).collect();
+        assert_eq!(
+            kept,
+            vec![
+                (0, FunctionId::new(1)),
+                (1, FunctionId::new(1)),
+                (1, FunctionId::new(2))
+            ]
+        );
     }
 
     #[test]
     fn retract_range_leaves_entries_past_the_end_alone() {
         let mut s = ErrorSink::new();
-        s.raise(0, 1, None, ExceptionKind::DivideByZero);
-        s.raise(1, 1, None, ExceptionKind::DivideByZero);
-        s.raise(0, 2, None, ExceptionKind::DivideByZero);
+        s.raise(0, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
+        s.raise(1, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
+        s.raise(0, Some(FunctionId::new(2)), None, ExceptionKind::DivideByZero);
         s.retract_range(0, 2, |row| row == 1);
-        let kept: Vec<(u32, FunctionId)> = s.entries().iter().map(|a| (a.row, a.function)).collect();
-        assert_eq!(kept, vec![(1, 1), (0, 2)]);
+        let kept: Vec<(u32, FunctionId)> = s.entries().iter().map(|a| (a.row, a.function.unwrap())).collect();
+        assert_eq!(kept, vec![(1, FunctionId::new(1)), (0, FunctionId::new(2))]);
     }
 
     // The preview dedups a row's exceptions on `message`. A payload the text drops would fold two facts into one.
@@ -529,9 +541,9 @@ mod tests {
     #[test]
     fn remap_rows_from_touches_only_the_tail() {
         let mut s = ErrorSink::new();
-        s.raise(0, 0, None, ExceptionKind::DivideByZero); // an earlier route's
-        s.raise(1, 1, None, ExceptionKind::DivideByZero);
-        s.raise(2, 1, None, ExceptionKind::DivideByZero);
+        s.raise(0, Some(FunctionId::new(0)), None, ExceptionKind::DivideByZero); // an earlier route's
+        s.raise(1, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
+        s.raise(2, Some(FunctionId::new(1)), None, ExceptionKind::DivideByZero);
         s.remap_rows_from(1, |r| if r == 1 { vec![10, 11] } else { vec![] });
         let rows: Vec<u32> = s.entries().iter().map(|a| a.row).collect();
         assert_eq!(rows, vec![0, 10, 11]);

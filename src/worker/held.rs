@@ -20,26 +20,27 @@
 //! Progress the leader has not taken is bounded. Past [`BACKLOG_FULL`], here or in the supervisor, held sources
 //! read nothing new until it is back under [`BACKLOG_EASED`]; what they already read still commits and reports.
 
+use crate::sync::{Condvar, Mutex};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::heartbeat::{Hold, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress};
-use crate::io::{CommitMap, IoError, PartitionLag, Progress, Source, SourceRecord, TopicPartition};
+use crate::io::{BatchId, IoError, PartitionLag, Progress, Source, SourceRecord};
 
 /// One hold as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
 /// ledger it fetched for it. With no file, the source is only kept reading where it already is, never granted:
 /// granted without its ledger, it would read everything again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Holding {
-    pub hold: Hold,
-    pub ledger_file: Option<std::path::PathBuf>,
+pub(crate) struct Holding {
+    pub(crate) hold: Hold,
+    pub(crate) ledger_file: Option<std::path::PathBuf>,
 }
 
 impl Holding {
     /// Remove this hold's ledger file, if it has one, for a hold that will not be granted from it.
-    pub fn discard_ledger(&self) {
+    pub(crate) fn discard_ledger(&self) {
         if let Some(file) = &self.ledger_file {
             let _ = std::fs::remove_file(file);
         }
@@ -49,7 +50,7 @@ impl Holding {
 /// Whether one source is held now, shared between the frame thread that hears it and the reader thread that acts
 /// on it. Each grant and each revoke is a new generation, so a reader that missed both still sees the change.
 #[derive(Default)]
-pub struct Slot {
+struct Slot {
     grant: Mutex<Grant>,
     changed: Condvar,
 }
@@ -63,25 +64,25 @@ struct Grant {
 
 impl Slot {
     fn grant(&self, from: Progress) {
-        let mut grant = self.grant.lock().unwrap();
+        let mut grant = self.grant.lock();
         grant.generation += 1;
         grant.from = Some(from);
         self.changed.notify_all();
     }
 
     fn revoke(&self) {
-        let mut grant = self.grant.lock().unwrap();
+        let mut grant = self.grant.lock();
         grant.generation += 1;
         grant.from = None;
         self.changed.notify_all();
     }
 
     fn is_held(&self) -> bool {
-        self.grant.lock().unwrap().from.is_some()
+        self.grant.lock().from.is_some()
     }
 
     fn generation(&self) -> u64 {
-        self.grant.lock().unwrap().generation
+        self.grant.lock().generation
     }
 }
 
@@ -98,8 +99,8 @@ pub struct Held {
 
 impl Held {
     /// A source of this deployment read through a hold: `open` builds it each time it is granted.
-    pub fn source(&self, key: SourceKey, open: Opener) -> HeldSource {
-        let slot = self.slots.lock().unwrap().entry(key.clone()).or_default().clone();
+    pub(crate) fn source(&self, key: SourceKey, open: Opener) -> HeldSource {
+        let slot = self.slots.lock().entry(key.clone()).or_default().clone();
         HeldSource {
             key,
             slot,
@@ -107,8 +108,6 @@ impl Held {
             inner: None,
             seen: 0,
             resume_from: None,
-            touched: BTreeSet::new(),
-            revoked: Vec::new(),
             keep_headers: false,
             name: None,
             blocked: false,
@@ -117,19 +116,18 @@ impl Held {
     }
 
     /// Every single-worker source deployed here, for the leader to know which workers may hold it.
-    pub fn keys(&self) -> Vec<SourceKey> {
-        let mut keys: Vec<SourceKey> = self.slots.lock().unwrap().keys().cloned().collect();
+    pub(crate) fn keys(&self) -> Vec<SourceKey> {
+        let mut keys: Vec<SourceKey> = self.slots.lock().keys().cloned().collect();
         keys.sort();
         keys
     }
 
     /// Every single-worker source this runtime holds now. A source the supervisor named and this leaves out is
     /// one whose grant failed, once [`Held::applied`] has reached the frame that named it.
-    pub fn holding(&self) -> Vec<SourceKey> {
+    pub(crate) fn holding(&self) -> Vec<SourceKey> {
         let mut keys: Vec<SourceKey> = self
             .slots
             .lock()
-            .unwrap()
             .iter()
             .filter(|(_, slot)| slot.is_held())
             .map(|(key, _)| key.clone())
@@ -139,7 +137,7 @@ impl Held {
     }
 
     /// The sequence number of the last holds frame applied.
-    pub fn applied(&self) -> u64 {
+    pub(crate) fn applied(&self) -> u64 {
         self.applied.load(Ordering::Relaxed)
     }
 
@@ -150,8 +148,8 @@ impl Held {
     /// A ledger file is read and removed. A grant comes with its ledger file; one without it, or whose file cannot
     /// be read, is not made: the source stays unheld rather than reading everything again.
     /// The supervisor sees it missing from [`Held::holding`] and offers it again, with the ledger fetched afresh.
-    pub fn apply(&self, seq: u64, holdings: Vec<Holding>) {
-        let slots = self.slots.lock().unwrap();
+    pub(crate) fn apply(&self, seq: u64, holdings: Vec<Holding>) {
+        let slots = self.slots.lock();
         let named: BTreeSet<&SourceKey> = holdings.iter().map(|h| &h.hold.key).collect();
         for (key, slot) in slots.iter() {
             if slot.is_held() && !named.contains(key) {
@@ -184,18 +182,17 @@ impl Held {
         self.applied.fetch_max(seq, Ordering::Relaxed);
     }
 
-    /// What commits have yielded, oldest first, up to `entries` ledger entries and about `bytes` of JSON. See
-    /// [`take_ledger`].
-    pub fn take_progress(&self, entries: usize, bytes: usize) -> Vec<SourceProgress> {
-        take_ledger(&mut self.outbox.pending.lock().unwrap(), entries, bytes)
+    /// What commits have yielded, oldest first, while its JSON fits in `bytes`. See [`take_ledger`].
+    pub(crate) fn take_progress(&self, bytes: usize) -> Vec<SourceProgress> {
+        take_ledger(&mut self.outbox.pending.lock(), bytes)
     }
 
     /// Progress a report could not carry, ahead of whatever commits have yielded since.
-    pub fn untake_progress(&self, unsent: Vec<SourceProgress>) {
+    pub(crate) fn untake_progress(&self, unsent: Vec<SourceProgress>) {
         if unsent.is_empty() {
             return;
         }
-        let mut outbox = self.outbox.pending.lock().unwrap();
+        let mut outbox = self.outbox.pending.lock();
         let since = std::mem::take(&mut *outbox);
         *outbox = unsent;
         outbox.extend(since);
@@ -203,38 +200,53 @@ impl Held {
 
     /// Whether the supervisor's own backlog for the leader is past its bound. Held sources read nothing new while
     /// it is, as while this runtime's is.
-    pub fn set_upstream_backlogged(&self, backlogged: bool) {
+    pub(crate) fn set_upstream_backlogged(&self, backlogged: bool) {
         self.outbox.upstream.store(backlogged, Ordering::Relaxed);
     }
 
     /// Whether held sources are reading nothing new for the backlog.
-    pub fn paused(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn paused(&self) -> bool {
         self.outbox.paused()
     }
 }
 
-/// How much progress, in [`backlog`]'s weight, may wait for the leader before held sources stop reading: eight
-/// beats' worth. A leader briefly away, or a burst past one beat, costs nothing, and a long outage holds the
-/// worker to about 90 MB of ledger at its longest entries, here and in the supervisor each, rather than all it
-/// can read.
-pub const BACKLOG_FULL: usize = 8 * crate::heartbeat::LEDGER_PER_HEARTBEAT;
+/// How much progress, as [`backlog`] weighs it, may wait for the leader before held sources stop reading: four
+/// times the bytes a beat carries. A leader briefly away, or a burst past one beat, costs nothing, and a long outage
+/// holds the worker to this much memory of progress, here and in the supervisor each, rather than all it can read.
+pub(crate) const BACKLOG_FULL: usize = 4 * super::report::PROGRESS_BYTES_PER_HEARTBEAT;
 
 /// Where a full backlog has drained far enough for reading to resume: half the bound, so a backlog hovering at the
 /// bound does not stop and start the read on every report.
-pub const BACKLOG_EASED: usize = BACKLOG_FULL / 2;
+pub(crate) const BACKLOG_EASED: usize = BACKLOG_FULL / 2;
 
-/// How much `pending` weighs against [`BACKLOG_FULL`]: its ledger entries, and one for each progress, so a source
-/// that yields only cursors is bounded too.
-pub fn backlog(pending: &[SourceProgress]) -> usize {
+/// How much `pending` weighs against [`BACKLOG_FULL`]: an estimate of the bytes it holds in memory, so a source that
+/// yields only cursors is bounded too.
+pub(crate) fn backlog(pending: &[SourceProgress]) -> usize {
+    use std::mem::size_of;
     pending
         .iter()
-        .map(|p| 1 + p.progress.added.len() + p.progress.removed.len())
+        .map(|p| {
+            let added: usize = p
+                .progress
+                .added
+                .iter()
+                .map(|a| size_of::<LedgerEntry>() + a.item.len() + a.entry.len())
+                .sum();
+            let removed: usize = p.progress.removed.iter().map(|r| size_of::<String>() + r.len()).sum();
+            size_of::<SourceProgress>()
+                + p.key.source.len()
+                + p.key.place.len()
+                + p.progress.cursor.as_ref().map_or(0, String::len)
+                + added
+                + removed
+        })
         .sum()
 }
 
 /// Whether a backlog of `weight` is full, given whether it `was`: full from [`BACKLOG_FULL`], until it eases to
 /// [`BACKLOG_EASED`].
-pub fn backlogged(was: bool, weight: usize) -> bool {
+pub(crate) fn backlogged(was: bool, weight: usize) -> bool {
     if was {
         weight > BACKLOG_EASED
     } else {
@@ -254,7 +266,7 @@ struct Outbox {
 
 impl Outbox {
     fn paused(&self) -> bool {
-        let weight = backlog(&self.pending.lock().unwrap());
+        let weight = backlog(&self.pending.lock());
         let was = self.full.load(Ordering::Relaxed);
         let now = backlogged(was, weight);
         // Said once per change, by whichever reader saw it first.
@@ -312,27 +324,25 @@ fn read_ledger(file: &std::path::Path, into: &mut Vec<LedgerEntry>) -> std::io::
     }
 }
 
-/// Takes from the front of `pending` up to `entries` ledger entries, added and removed, and about `bytes` of their
-/// JSON. A progress that does not fit whole is split, and its cursor rides the remainder, since a cursor says
-/// everything before it was delivered. A cursor counts toward the bytes and not the entries. The first entry is
-/// always taken, whatever it weighs, so nothing in `pending` can hold back what is behind it.
-pub fn take_ledger(pending: &mut Vec<SourceProgress>, entries: usize, bytes: usize) -> Vec<SourceProgress> {
-    let mut entries_left = entries;
+/// Takes from the front of `pending` while its JSON fits in `bytes`, counting a fixed allowance for each progress's
+/// field names and punctuation. A progress that does not fit whole is split, and its cursor rides the remainder,
+/// since a cursor says everything before it was delivered. The first entry is always taken, whatever it weighs, so
+/// nothing in `pending` can hold back what is behind it.
+pub(crate) fn take_ledger(pending: &mut Vec<SourceProgress>, bytes: usize) -> Vec<SourceProgress> {
     let mut bytes_left = bytes;
     let mut whole = 0;
     let mut part = None;
     for p in pending.iter() {
         let taken_any = whole > 0;
-        let head = json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING;
+        let head = head_len(p);
         if head > bytes_left && taken_any {
             break;
         }
         bytes_left = bytes_left.saturating_sub(head);
         let mut fits = |weight: usize, first: bool| {
-            if entries_left == 0 || (weight > bytes_left && !first) {
+            if weight > bytes_left && !first {
                 return false;
             }
-            entries_left -= 1;
             bytes_left = bytes_left.saturating_sub(weight);
             true
         };
@@ -379,6 +389,11 @@ pub fn take_ledger(pending: &mut Vec<SourceProgress>, entries: usize, bytes: usi
 /// What one progress costs on the wire beyond its key, its cursor and its entries: field names and punctuation.
 const PROGRESS_FRAMING: usize = 64;
 
+/// Returns the bytes `p` takes on the wire before its entries: its key, its cursor and [`PROGRESS_FRAMING`].
+fn head_len(p: &SourceProgress) -> usize {
+    json_len(&p.key) + p.progress.cursor.as_ref().map_or(0, json_len) + PROGRESS_FRAMING
+}
+
 fn json_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value).map_or(0, |v| v.len())
 }
@@ -408,11 +423,11 @@ fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
 }
 
 /// Builds the source a hold reads, each time it is granted.
-pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
+type Opener = Box<dyn FnMut() -> Result<Box<dyn Source>, IoError> + Send>;
 
 /// A single-worker source, read only while its [`Slot`] says it is held. Unheld, a poll waits out its timeout and
 /// returns nothing, and a commit is ignored.
-pub struct HeldSource {
+pub(crate) struct HeldSource {
     key: SourceKey,
     slot: Arc<Slot>,
     open: Opener,
@@ -421,11 +436,6 @@ pub struct HeldSource {
     seen: u64,
     /// A grant not yet opened.
     resume_from: Option<Progress>,
-    /// Every partition the open source has handed a record from.
-    touched: BTreeSet<TopicPartition>,
-    /// Partitions of a source dropped since the reader last asked. Their batches must never commit, here or in the
-    /// source a regrant opens.
-    revoked: Vec<TopicPartition>,
     keep_headers: bool,
     blocked: bool,
     /// The id the author gave the source, handed to each source a grant opens.
@@ -436,22 +446,21 @@ pub struct HeldSource {
 impl HeldSource {
     /// Act on a grant or revoke the slot has had since the last call.
     fn follow(&mut self) {
-        let grant = self.slot.grant.lock().unwrap();
+        let grant = self.slot.grant.lock();
         if grant.generation == self.seen {
             return;
         }
         self.seen = grant.generation;
         self.resume_from = grant.from.clone();
         drop(grant);
-        if self.inner.take().is_some() {
-            self.revoked.extend(std::mem::take(&mut self.touched));
-        }
+        // Its batches still in flight never commit: the source a regrant opens did not read them, so it knows none of
+        // their ids.
+        self.inner = None;
     }
 
-    /// Open a grant, once the reader has taken what the last source revoked: a batch the reader still tracks from
-    /// it must not commit against a partition the new one reads.
+    /// Open a grant.
     fn open_granted(&mut self) -> Result<(), IoError> {
-        if self.inner.is_some() || !self.revoked.is_empty() {
+        if self.inner.is_some() {
             return Ok(());
         }
         let Some(from) = self.resume_from.clone() else {
@@ -479,7 +488,7 @@ impl HeldSource {
             return;
         };
         let progress = admitted(&self.key, progress);
-        self.outbox.pending.lock().unwrap().push(SourceProgress {
+        self.outbox.pending.lock().push(SourceProgress {
             key: self.key.clone(),
             progress,
         });
@@ -489,6 +498,7 @@ impl HeldSource {
 impl Source for HeldSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -498,26 +508,22 @@ impl Source for HeldSource {
         // Unheld, or held with the backlog full: read nothing, waking for a grant or a revoke rather than sleeping
         // through it. What was read already still commits.
         let Some(inner) = self.inner.as_mut().filter(|_| !self.outbox.paused()) else {
-            let grant = self.slot.grant.lock().unwrap();
+            let grant = self.slot.grant.lock();
             let seen = self.seen;
             let _ = self
                 .slot
                 .changed
-                .wait_timeout_while(grant, timeout, |g| g.generation == seen)
-                .unwrap();
+                .wait_timeout_while(grant, timeout, |g| g.generation == seen);
             return Ok(Vec::new());
         };
-        let records = inner.poll_batch(max_rows, max_bytes, timeout)?;
+        let records = inner.poll_batch(batch, max_rows, max_bytes, timeout)?;
         // A poll can make progress with nothing to commit: a listing's first, which marks where a start from new
         // begins, must reach the leader before a failover can lose it.
         self.hand_over_progress();
-        for r in &records {
-            self.touched.insert(TopicPartition::new(r.topic.clone(), r.partition));
-        }
         Ok(records)
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         // Read from a source since dropped: whoever holds it now reads these again.
         if self.slot.generation() != self.seen {
             return Ok(());
@@ -525,7 +531,7 @@ impl Source for HeldSource {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(());
         };
-        inner.commit(offsets)?;
+        inner.commit(done)?;
         self.hand_over_progress();
         Ok(())
     }
@@ -552,6 +558,10 @@ impl Source for HeldSource {
         self.inner.as_ref().is_some_and(|s| s.counts_messages())
     }
 
+    fn waiting(&self) -> usize {
+        self.inner.as_ref().map_or(0, |s| s.waiting())
+    }
+
     /// None of it while this worker does not hold the source.
     fn held_bytes(&self) -> Option<u64> {
         Some(self.inner.as_ref().and_then(|s| s.held_bytes()).unwrap_or(0))
@@ -575,15 +585,6 @@ impl Source for HeldSource {
         }
     }
 
-    fn take_revoked(&mut self) -> Vec<TopicPartition> {
-        self.follow();
-        let mut revoked = std::mem::take(&mut self.revoked);
-        if let Some(s) = self.inner.as_mut() {
-            revoked.extend(s.take_revoked());
-        }
-        revoked
-    }
-
     fn keep_membership(&mut self, timeout: Duration) -> Result<(), IoError> {
         self.inner.as_mut().map_or(Ok(()), |s| s.keep_membership(timeout))
     }
@@ -604,7 +605,8 @@ impl Source for HeldSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::fake::FakeSource;
+    use crate::fake::FakeSource;
+    use crate::worker::tests::progress_weighing;
 
     /// A fake that yields progress on commit and records where it was resumed from. Each open is a new one, as a
     /// real source would be, sharing what it was resumed from with the test.
@@ -615,12 +617,18 @@ mod tests {
     }
 
     impl Source for Ledgered {
-        fn poll_batch(&mut self, rows: usize, bytes: usize, timeout: Duration) -> Result<Vec<SourceRecord>, IoError> {
-            self.records.poll_batch(rows, bytes, timeout)
+        fn poll_batch(
+            &mut self,
+            batch: BatchId,
+            rows: usize,
+            bytes: usize,
+            timeout: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
+            self.records.poll_batch(batch, rows, bytes, timeout)
         }
 
-        fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-            self.records.commit(offsets)
+        fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+            self.records.commit(done)
         }
 
         fn take_progress(&mut self) -> Option<Progress> {
@@ -638,7 +646,7 @@ mod tests {
         }
 
         fn resume(&mut self, from: Progress) -> Result<(), IoError> {
-            self.resumed.lock().unwrap().push(from);
+            self.resumed.lock().push(from);
             Ok(())
         }
 
@@ -648,14 +656,7 @@ mod tests {
     }
 
     fn record(offset: i64) -> SourceRecord {
-        SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(format!("r{offset}").into_bytes()),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: Arc::from("listing"),
-            headers: None,
-        }
+        SourceRecord::of_topic(format!("r{offset}").into_bytes(), "listing", 0, offset)
     }
 
     fn key() -> SourceKey {
@@ -689,24 +690,27 @@ mod tests {
         let source = held.source(key(), {
             let (fake, opened) = (fake.clone(), opened.clone());
             Box::new(move || {
-                *opened.lock().unwrap() += 1;
+                *opened.lock() += 1;
                 Ok(Box::new(fake.clone()) as Box<dyn Source>)
             })
         });
         (source, opened)
     }
 
+    /// The batch id each poll in these tests is handed, so a test can commit what it polled.
+    const BATCH: BatchId = 1;
+
     fn poll(source: &mut HeldSource) -> Vec<i64> {
-        source
-            .poll_batch(10, 1 << 20, Duration::from_millis(5))
-            .expect("a poll")
-            .iter()
-            .map(|r| r.offset)
-            .collect()
+        poll_as(source, BATCH)
     }
 
-    fn offsets(offset: i64) -> CommitMap {
-        CommitMap::from([(TopicPartition::new(Arc::from("listing"), 0), offset)])
+    fn poll_as(source: &mut HeldSource, batch: BatchId) -> Vec<i64> {
+        source
+            .poll_batch(batch, 10, 1 << 20, Duration::from_millis(5))
+            .expect("a poll")
+            .iter()
+            .map(|r| r.int("__source.offset").unwrap())
+            .collect()
     }
 
     #[test]
@@ -714,10 +718,16 @@ mod tests {
         /// A source whose first poll makes progress and reads nothing, as a listing's first does.
         struct Marks(bool);
         impl Source for Marks {
-            fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+            fn poll_batch(
+                &mut self,
+                _batch: BatchId,
+                _: usize,
+                _: usize,
+                _: Duration,
+            ) -> Result<Vec<SourceRecord>, IoError> {
                 Ok(Vec::new())
             }
-            fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+            fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
                 Ok(())
             }
             fn take_progress(&mut self) -> Option<Progress> {
@@ -732,7 +742,7 @@ mod tests {
         held.apply(1, vec![hold(None)]);
 
         assert!(poll(&mut source).is_empty());
-        let sent = held.take_progress(usize::MAX, usize::MAX);
+        let sent = held.take_progress(usize::MAX);
         assert_eq!(
             sent.iter().map(|p| p.progress.cursor.as_deref()).collect::<Vec<_>>(),
             [Some("listed")],
@@ -750,8 +760,8 @@ mod tests {
         let (mut source, opened) = held_over(&held, &fake);
 
         assert!(poll(&mut source).is_empty(), "an unheld source was read");
-        source.commit(&offsets(1)).expect("an ignored commit");
-        assert_eq!(*opened.lock().unwrap(), 0, "an unheld source was opened");
+        source.commit(&[BATCH]).expect("an ignored commit");
+        assert_eq!(*opened.lock(), 0, "an unheld source was opened");
         assert!(fake.records.committed().is_empty());
         assert_eq!(
             held.keys(),
@@ -782,8 +792,8 @@ mod tests {
         held.apply(1, vec![grant]);
 
         assert_eq!(poll(&mut source), vec![1, 2]);
-        assert_eq!(*opened.lock().unwrap(), 1);
-        let resumed = fake.resumed.lock().unwrap().clone();
+        assert_eq!(*opened.lock(), 1);
+        let resumed = fake.resumed.lock().clone();
         assert_eq!(resumed.len(), 1, "{resumed:?}");
         assert_eq!(resumed[0].cursor.as_deref(), Some("c7"));
         let items: Vec<&str> = resumed[0].added.iter().map(|e| e.item.as_str()).collect();
@@ -813,19 +823,16 @@ mod tests {
         held.apply(1, vec![hold(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
-        source.commit(&offsets(1)).expect("a commit");
-        let sent = held.take_progress(usize::MAX, usize::MAX);
+        source.commit(&[BATCH]).expect("a commit");
+        let sent = held.take_progress(usize::MAX);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].key, key());
         assert_eq!(sent[0].progress.cursor.as_deref(), Some("1"));
-        assert!(
-            held.take_progress(usize::MAX, usize::MAX).is_empty(),
-            "progress was offered twice"
-        );
+        assert!(held.take_progress(usize::MAX).is_empty(), "progress was offered twice");
     }
 
-    /// A revoke drops the source with a batch in flight. That batch never commits -- whoever holds the source now
-    /// reads it again -- and the reader is told its partitions are gone.
+    /// A revoke drops the source with a batch in flight. That batch never commits: whoever holds the source now reads
+    /// it again.
     #[test]
     fn a_revoke_stops_the_read_and_ignores_what_was_in_flight() {
         let held = Held::default();
@@ -838,23 +845,17 @@ mod tests {
         assert_eq!(poll(&mut source), vec![1, 2]);
 
         held.apply(1, vec![]);
-        source.commit(&offsets(2)).expect("an ignored commit");
+        source.commit(&[BATCH]).expect("an ignored commit");
         assert!(
             fake.records.committed().is_empty(),
             "a batch read before the revoke committed"
         );
-        assert_eq!(
-            source.take_revoked(),
-            vec![TopicPartition::new(Arc::from("listing"), 0)],
-            "the reader was not told to forget what it still tracks"
-        );
         fake.records.requeue([record(3)]);
         assert!(poll(&mut source).is_empty(), "a revoked source was still read");
-        assert!(held.take_progress(usize::MAX, usize::MAX).is_empty());
+        assert!(held.take_progress(usize::MAX).is_empty());
     }
 
-    /// Held again, the source is opened afresh from the new grant -- but only once the reader has forgotten the
-    /// batches of the one it replaces, which read the same partitions.
+    /// Held again, the source is opened afresh from the new grant.
     #[test]
     fn a_regrant_reopens_from_the_new_grant() {
         let held = Held::default();
@@ -869,14 +870,9 @@ mod tests {
         held.apply(1, vec![]);
         held.apply(1, vec![hold(Some("second"))]);
         fake.records.requeue([record(2)]);
-        assert!(
-            poll(&mut source).is_empty(),
-            "a regrant opened before the reader forgot the dropped source's batches"
-        );
-        assert_eq!(source.take_revoked().len(), 1);
-        assert_eq!(poll(&mut source), vec![2]);
-        assert_eq!(*opened.lock().unwrap(), 2);
-        let cursors: Vec<Option<String>> = fake.resumed.lock().unwrap().iter().map(|p| p.cursor.clone()).collect();
+        assert_eq!(poll_as(&mut source, 2), vec![2]);
+        assert_eq!(*opened.lock(), 2);
+        let cursors: Vec<Option<String>> = fake.resumed.lock().iter().map(|p| p.cursor.clone()).collect();
         assert_eq!(cursors, [Some("first".to_string()), Some("second".to_string())]);
     }
 
@@ -895,7 +891,7 @@ mod tests {
         held.apply(1, vec![hold(Some("later"))]);
         fake.records.requeue([record(2)]);
         assert_eq!(poll(&mut source), vec![2]);
-        assert_eq!(*opened.lock().unwrap(), 1, "a hold named again was reopened");
+        assert_eq!(*opened.lock(), 1, "a hold named again was reopened");
     }
 
     fn progress(added: usize, removed: usize, cursor: Option<&str>) -> SourceProgress {
@@ -923,7 +919,11 @@ mod tests {
             progress(3, 2, Some("c2")),
             progress(1, 0, None),
         ];
-        let taken = take_ledger(&mut pending, 5, usize::MAX);
+        // Bytes for the first progress whole and three entries of the second.
+        let added = json_len(&pending[0].progress.added[0]) + 1;
+        let removed = json_len(&pending[1].progress.removed[0]) + 1;
+        let bytes = head_len(&pending[0]) + 2 * added + head_len(&pending[1]) + 2 * removed + added;
+        let taken = take_ledger(&mut pending, bytes);
         assert_eq!(taken.len(), 2, "{taken:?}");
         assert_eq!(taken[0], progress(2, 0, Some("c1")));
         assert_eq!(taken[1].progress.removed, ["r0", "r1"]);
@@ -935,13 +935,12 @@ mod tests {
         assert!(pending[0].progress.removed.is_empty());
         assert_eq!(pending[0].progress.cursor.as_deref(), Some("c2"));
 
-        // A cursor alone counts no entries, so a full beat still carries one.
+        // However small the cap, a cursor alone still goes.
         let mut cursors = vec![progress(0, 0, Some("c3"))];
-        assert_eq!(take_ledger(&mut cursors, 0, usize::MAX).len(), 1);
+        assert_eq!(take_ledger(&mut cursors, 0).len(), 1);
     }
 
-    /// Bytes bind as entries do. However small the cap, the first entry goes, so nothing in the queue can hold back
-    /// what is behind it.
+    /// However small the cap, the first entry goes, so nothing in the queue can hold back what is behind it.
     #[test]
     fn taking_the_ledger_stops_at_its_bytes_and_always_takes_one_entry() {
         let big = |n: usize| SourceProgress {
@@ -958,15 +957,24 @@ mod tests {
             },
         };
         let mut pending = vec![big(10)];
-        let taken = take_ledger(&mut pending, usize::MAX, 5_000);
+        let taken = take_ledger(&mut pending, 5_000);
         let carried: usize = taken.iter().map(|p| p.progress.added.len()).sum();
         assert!((1..10).contains(&carried), "{carried} entries of about 1.2 KB fit 5 KB");
         assert!(json_len(&taken) <= 5_000 + 1_300, "{} bytes", json_len(&taken));
         assert_eq!(pending[0].progress.added.len(), 10 - carried);
 
         let mut pending = vec![big(2)];
-        let taken = take_ledger(&mut pending, usize::MAX, 1);
+        let taken = take_ledger(&mut pending, 1);
         assert_eq!(taken.iter().map(|p| p.progress.added.len()).sum::<usize>(), 1);
+    }
+
+    /// Only bytes bind: short keys go as many at once as their bytes allow.
+    #[test]
+    fn taking_the_ledger_takes_as_many_short_entries_as_fit_its_bytes() {
+        let mut pending = vec![progress(20_000, 0, Some("c"))];
+        let taken = take_ledger(&mut pending, 4 * 1024 * 1024);
+        assert_eq!(taken, vec![progress(20_000, 0, Some("c"))]);
+        assert!(pending.is_empty());
     }
 
     /// What is over the leader's limits never leaves this runtime: a report stays inside its frame, and the
@@ -1030,7 +1038,7 @@ mod tests {
             "a source whose ledger could not be read was granted"
         );
         assert!(poll(&mut source).is_empty());
-        assert_eq!(*opened.lock().unwrap(), 0);
+        assert_eq!(*opened.lock(), 0);
 
         held.apply(6, vec![hold(None)]);
         assert_eq!(held.holding(), vec![key()]);
@@ -1099,30 +1107,19 @@ mod tests {
         held.apply(1, vec![hold(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
-        let weighing = |entries: usize| SourceProgress {
-            key: key(),
-            progress: Progress {
-                cursor: None,
-                added: (0..entries)
-                    .map(|i| LedgerEntry {
-                        item: i.to_string(),
-                        entry: String::new(),
-                    })
-                    .collect(),
-                removed: vec![],
-            },
-        };
-        held.untake_progress(vec![weighing(BACKLOG_FULL)]);
+        // Two progresses, one entry each: the first below the lower mark, the rest above it.
+        let first = progress_weighing("a", BACKLOG_FULL - BACKLOG_EASED - 10);
+        held.untake_progress(vec![first, progress_weighing("a", BACKLOG_EASED + 10)]);
         fake.records.requeue([record(2)]);
         assert!(poll(&mut source).is_empty(), "a full backlog still read");
         assert!(held.paused());
-        source.commit(&offsets(1)).expect("a commit");
+        source.commit(&[BATCH]).expect("a commit");
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
 
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.
-        let _ = held.take_progress(BACKLOG_FULL - BACKLOG_EASED - 10, usize::MAX);
+        assert_eq!(held.take_progress(1).len(), 1);
         assert!(poll(&mut source).is_empty(), "the read resumed above the lower mark");
-        let _ = held.take_progress(usize::MAX, usize::MAX);
+        let _ = held.take_progress(usize::MAX);
         assert_eq!(poll(&mut source), vec![2], "an eased backlog did not resume the read");
 
         held.set_upstream_backlogged(true);
@@ -1148,6 +1145,10 @@ mod tests {
             };
             3
         ];
-        assert_eq!(backlog(&cursors), 3, "progress that is only a cursor weighed nothing");
+        assert!(
+            backlog(&cursors[..1]) > 0,
+            "progress that is only a cursor weighed nothing"
+        );
+        assert_eq!(backlog(&cursors), 3 * backlog(&cursors[..1]));
     }
 }

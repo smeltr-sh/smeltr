@@ -60,7 +60,8 @@ offers it. Only remove reddens on hover: it is the one Save makes stick. `src/Di
 out of play. `src/ChevronIcon.svelte` is fold -- it points right while what it folds is
 closed and down while it is open; a button that is only the chevron is an `icon` control. `src/WidenIcon.svelte` is
 widen -- spread the map's panel across the page, and narrow it back. Renaming is not its own sign: it is the editor a worker group happens to
-have, having nothing else to change in place.
+have, having nothing else to change in place. `src/TestIcon.svelte` is a test, a clipboard
+with its check, and `src/SampleIcon.svelte` is a sample, a stack of records, wherever either is listed or chosen.
 
 A state has a sign, `src/StateMark.svelte`: a dot for info, a check for ok,
 a triangle for a warning, an octagon struck with an X for an error. Wherever
@@ -276,6 +277,10 @@ definition, not a page's own rule.
     `aria-label`: bare and dim until hovered, on a 24px target, with an
     accent ring on keyboard focus.
   - `large` -- a call to action on a page of the website.
+  - `link` -- a button that reads as part of the text it sits in,
+    underlined with dots: it opens something or jumps to it rather than
+    acting. It takes its text's color and the ink color while hovered;
+    `accent` draws it in the accent, hovered or not.
   - disabled -- any variant drawn dashed in `--dim`, with no fill, so it
     never reads as one to press.
 - **Text field.** Every text `input`, `select` and `textarea`: `--field`

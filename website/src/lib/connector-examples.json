@@ -91,8 +91,6 @@
     "type": "httpApi",
     "url": "https://api.example.com/v1/events?limit=500",
     "credentials": { "Authorization": "API_TOKEN" },
-    "records": "array",
-    "recordsAt": "/data",
     "followLinks": true,
     "sinceParam": "since"
   },
@@ -103,7 +101,7 @@
     "path": "/hooks/ci",
     "tokens": { "ci": "HOOK_TOKEN" },
     "certificate": "receiver-tls",
-    "records": "lines"
+    "framing": "lines"
   },
   "hecReceiverSource": {
     "id": "otel-logs",
@@ -140,7 +138,8 @@
   },
   "syslogReceiverSource": {
     "id": "network-syslog",
-    "type": "syslogReceiver",
+    "type": "socketReceiver",
+    "framing": "syslog",
     "port": 6514,
     "allowFrom": ["10.20.0.0/16", "192.168.1.20"],
     "certificate": "syslog-tls"

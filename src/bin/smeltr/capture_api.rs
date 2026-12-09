@@ -5,7 +5,7 @@
 //! other (`config_file::sample`), which is where capture and paste meet.
 
 use axum::Json;
-use axum::extract::{Extension, Path as AxPath, State};
+use axum::extract::{Extension, Path as AxPath, Query, State};
 use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file;
@@ -40,7 +40,7 @@ pub struct StartedCapture {
 /// by every worker separately -- the author is here to read the error, and the workers are not.
 ///
 /// The gate let in anyone who views somewhere; what is captured is the group's records, so it needs viewer there.
-/// Its audit row says what the workers were asked to read ([`captured`]), so a capture of a source the group does
+/// Its security event says what the workers were asked to read ([`captured`]), so a capture of a source the group does
 /// not run is on the record.
 pub async fn start_capture(
     State(state): State<AppState>,
@@ -66,18 +66,33 @@ pub async fn start_capture(
     .await
     .unwrap_or_else(|_| (None, captured(&state.data_dir, &request, None)));
     let store = state.store.clone();
-    let response = open_capture(state, request, actor.id.clone(), config)
-        .await
-        .into_response();
+    let dials = request
+        .source
+        .as_ref()
+        .map(config_file::SourceDto::dials)
+        .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
-    if response.status().is_success() {
-        accounts::record_async(store, &actor, "capture-start", &what, "ok").await;
-    }
-    response
+    let open = open_capture(state, request, actor.id.clone(), config);
+    let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
+        let what = with_lent(what, lent, &dials);
+        Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
+    };
+    let started = accounts::audited(store, open, event).await;
+    Envelope::from(started.map(|(started, _)| started)).into_response()
 }
 
-/// What a capture-start's audit row names: its group, then what its workers were asked to read. A destination, and a
-/// source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
+/// `what` with the leader-stored credentials a capture lent its workers, and where its source sends them. This is
+/// the one way a credential reaches a worker without a commit naming it, so its security event names it.
+fn with_lent(what: String, lent: &[String], dials: &[String]) -> String {
+    match (lent, dials) {
+        ([], _) => what,
+        (_, []) => format!("{what}; lent {}", lent.join(", ")),
+        _ => format!("{what}; lent {} to {}", lent.join(", "), dials.join(", ")),
+    }
+}
+
+/// What a capture-start's security event names: its group, then what its workers were asked to read. A destination, and
+/// a source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
 /// credentials by name as a bundle names them, so whoever reads the audit sees where it pointed.
 fn captured(data_dir: &std::path::Path, request: &CaptureRequest, deployed: Option<&str>) -> String {
     let group = &request.group;
@@ -111,28 +126,29 @@ fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_f
     })
 }
 
-/// `owner` holds the capture in place of any other they held (`Captures::open`).
+/// `owner` holds the capture in place of any other they held (`Captures::open`). Returns the capture and, beside
+/// it, the leader-stored credentials it lent its workers, as `name vN`, for its security event to name.
 async fn open_capture(
     state: AppState,
     request: CaptureRequest,
     owner: String,
     config: Option<String>,
-) -> Envelope<StartedCapture> {
+) -> Result<(StartedCapture, Vec<String>), Refusal> {
     if !takes_its_start(&request) {
-        return Envelope::refused(Refusal::invalid(
+        return Err(Refusal::invalid(
             "only a Kafka or Event Hubs source's capture takes a start",
         ));
     }
     if let Some(why) = not_as_sent(&request) {
-        return Envelope::refused(Refusal::invalid(why));
+        return Err(Refusal::invalid(why));
     }
     let source = match (&request.source, &request.destination) {
         (Some(source), None) => source.clone(),
         (None, Some(destination)) => {
             let destination = destination.clone();
-            return start_destination_capture(&state, request, owner, &destination, config);
+            return start_destination_capture(&state, request, owner, &destination, config).map(|s| (s, Vec::new()));
         }
-        _ => return Envelope::refused(Refusal::invalid("a capture names one source or one destination")),
+        _ => return Err(Refusal::invalid("a capture names one source or one destination")),
     };
     // The same check a save runs (`config_file::validate`), because this source travels to workers exactly as a
     // saved one does. Without it a credential written as a literal -- which `validate_kafka_props` refuses on the
@@ -151,7 +167,7 @@ async fn open_capture(
     };
     let mut invalid = config_file::validation_errors(one_source.clone());
     // Run reads an SQL source's query before its author has declared fields or chosen a mode: the worker declares
-    // every column the query returns and reads every poll (`worker::capture::run_sql_capture`).
+    // every column the query returns and reads every poll (`worker::capture::cold::run_sql_capture`).
     if source.kind.undeclared() {
         invalid.retain(|e| e.field != Some("fields"));
         // Nor does it refuse the query's own ORDER BY, which only orders the rows Run shows; a save still does.
@@ -162,7 +178,7 @@ async fn open_capture(
         }
     }
     if !invalid.is_empty() {
-        return Envelope::refused(Refusal::invalid(
+        return Err(Refusal::invalid(
             invalid.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "),
         ));
     }
@@ -175,10 +191,10 @@ async fn open_capture(
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         } else {
-            smeltr::worker::capture::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
+            smeltr::worker::capture::session::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
         };
         if let Err(e) = compiled {
-            return Envelope::refused(Refusal::invalid(e));
+            return Err(Refusal::invalid(e));
         }
     }
 
@@ -194,18 +210,9 @@ async fn open_capture(
     let store = state.store.clone();
     let granted = match blocking(move || lent(&store, &one_source)).await {
         Ok(v) => v,
-        Err(e) => return Envelope::refused(Refusal::internal(e)),
+        Err(e) => return Err(Refusal::internal(e)),
     };
-    if !granted.is_empty() {
-        let named: Vec<String> = granted.iter().map(|d| format!("{} v{}", d.name, d.version)).collect();
-        tracing::info!(
-            name: "secrets_granted", target: "captures",
-            subject = %session,
-            group = %request.group,
-            secrets = %named.join(", "),
-            "a capture carries credentials to its workers"
-        );
-    }
+    let lent = granted.iter().map(|d| format!("{} v{}", d.name, d.version)).collect();
     let invitation = state.captures.open(
         session.clone(),
         request,
@@ -214,12 +221,13 @@ async fn open_capture(
         granted,
         Opened { owner, config },
     );
-    Envelope::ok(StartedCapture {
+    let started = StartedCapture {
         session: Some(session),
         max_matches: Some(invitation.max_matches),
         max_bytes: Some(invitation.max_bytes),
         deadline_secs: Some(invitation.deadline_secs),
-    })
+    };
+    Ok((started, lent))
 }
 
 /// Open a capture at a deployed destination. It carries no configuration and no credentials: a worker reads only
@@ -231,16 +239,16 @@ fn start_destination_capture(
     owner: String,
     destination: &str,
     config: Option<String>,
-) -> Envelope<StartedCapture> {
+) -> Result<StartedCapture, Refusal> {
     if destination.is_empty() {
-        return Envelope::refused(Refusal::invalid("a capture at a destination names it"));
+        return Err(Refusal::invalid("a capture at a destination names it"));
     }
     // Only its syntax can be checked here: what it reads is each route's output, which the workers' deployment
     // compiles. A filter a route's output does not resolve ends the capture there, saying which route.
     if let Some(filter) = request.filter.as_deref()
         && let Err(e) = smeltr::plan::compile::parse(filter, None)
     {
-        return Envelope::refused(Refusal::invalid(e.to_string()));
+        return Err(Refusal::invalid(e.to_string()));
     }
     let (expected, holding) = waits_for(state, &request.group, None, Some(destination));
     let session = format!("{:016x}", rand_session());
@@ -252,7 +260,7 @@ fn start_destination_capture(
         Vec::new(),
         Opened { owner, config },
     );
-    Envelope::ok(StartedCapture {
+    Ok(StartedCapture {
         session: Some(session),
         max_matches: Some(invitation.max_matches),
         max_bytes: Some(invitation.max_bytes),
@@ -283,7 +291,7 @@ fn lent(
 /// Every leader-stored credential one source names, as the store addresses them. A worker-local one is a variable
 /// on the worker's own host and is nobody's to deliver.
 fn leader_stored_refs(one_source: &config_file::FileConfig) -> (Vec<(String, i64)>, Vec<String>) {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
     let Ok(json) = serde_json::to_string(one_source) else {
         return (Vec::new(), Vec::new());
     };
@@ -292,12 +300,16 @@ fn leader_stored_refs(one_source: &config_file::FileConfig) -> (Vec<(String, i64
             system.topology.named_secrets.into_iter().map(|s| s.reference).collect(),
             system.topology.named_certificates.into_iter().map(|c| c.name).collect(),
         ),
-        // An SQL source that declares no fields yet does not load, though Run reads it, so its credentials are read
-        // from its connection.
-        Err(_) => match one_source.sources.first().and_then(config_file::sql_connection) {
-            Some(database) => (
+        // An SQL source that declares no fields yet does not load, yet the editor's Run queries it to show what it
+        // returns. Its credentials are read from the connection and TLS it names, which need no loaded source.
+        Err(_) => match one_source
+            .sources
+            .first()
+            .and_then(|s| Some((config_file::sql_connection(s)?, s)))
+        {
+            Some((database, source)) => (
                 database.password().cloned().into_iter().collect(),
-                database.tls().and_then(|t| t.certificate.clone()).into_iter().collect(),
+                source.loaded_tls().and_then(|t| t.certificate).into_iter().collect(),
             ),
             None => (Vec::new(), Vec::new()),
         },
@@ -417,13 +429,11 @@ pub fn held_for_preview(
     if !status.done {
         return Err("this capture is still running. Stop it to use what it holds".to_string());
     }
-    let (columns, records) = held_records(captures, session, &status);
     Ok(config_file::SampleDto {
         id: session.to_string(),
         name: session.to_string(),
+        table: held_table(captures, session, &status),
         source: status.source,
-        columns,
-        records,
     })
 }
 
@@ -439,44 +449,40 @@ fn status_of(captures: &Captures, access: &Access, session: &str) -> Envelope<Fo
     Followed::found(followed_status(captures, access, session))
 }
 
-/// What a capture holds, read apart from its status, which only counts it: its records as a sample of it holds them
-/// (`held_records`), each with the worker that sent it.
-#[derive(Default, serde::Serialize)]
-pub struct HeldRecords {
-    columns: Vec<smeltr::heartbeat::CaptureColumn>,
-    records: Vec<HeldRecord>,
+/// The rows a reader of a capture already has: its first `after`, in the order it was last answered.
+#[derive(serde::Deserialize, Default)]
+pub struct Had {
+    #[serde(default)]
+    after: usize,
+    order: Option<u64>,
 }
 
-#[derive(serde::Serialize)]
-struct HeldRecord {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    worker: Option<String>,
-    record: smeltr::io::RecordObject,
+/// A capture's rows after those a reader has, under every column the capture holds.
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldRows {
+    #[serde(flatten)]
+    table: smeltr::heartbeat::CaptureBatch,
+    /// How many rows come before these: what the reader had, or 0 when these are all.
+    from: usize,
+    /// The order they are in, for the reader to send back.
+    order: u64,
 }
 
-/// What `session` holds so far, running or over. Worth reading again only once its status's `revision` moves.
+/// What `session` holds so far, running or over, after the rows the reader has. Worth reading again only once its
+/// status's `revision` moves.
 pub async fn capture_records(
     State(state): State<AppState>,
     Extension(access): Extension<Access>,
     AxPath(session): AxPath<String>,
-) -> Envelope<HeldRecords> {
-    records_of(&state.captures, &access, &session)
+    Query(had): Query<Had>,
+) -> Envelope<HeldRows> {
+    records_of(&state.captures, &access, &session, &had)
 }
 
-fn records_of(captures: &Captures, access: &Access, session: &str) -> Envelope<HeldRecords> {
+fn records_of(captures: &Captures, access: &Access, session: &str, had: &Had) -> Envelope<HeldRows> {
     match followed_status(captures, access, session) {
-        Some(status) => {
-            let (columns, records) = held_records(captures, session, &status);
-            let workers = status
-                .batches
-                .iter()
-                .flat_map(|b| b.rows.iter().map(|r| r.worker.clone()));
-            let records = workers
-                .zip(records)
-                .map(|(worker, record)| HeldRecord { worker, record })
-                .collect();
-            Envelope::ok(HeldRecords { columns, records })
-        }
+        Some(status) => Envelope::ok(held_rows(captures, session, &status, had)),
         None => Envelope::refused(Refusal::not_found(NO_CAPTURE)),
     }
 }
@@ -581,7 +587,7 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
             "this capture is still running{waiting}. Stop it first to save what it holds"
         )));
     }
-    if status.batches.iter().all(|b| b.rows.is_empty()) {
+    if status.records == 0 {
         return Err(Refusal::conflict(
             "this capture caught nothing, and a sample of no records would preview as an empty pipeline \
              rather than as the problem it is",
@@ -590,54 +596,25 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
     Ok(status)
 }
 
-/// What `status`, the capture `session`, holds, as a sample of it holds it: its columns, and its records with how it
-/// was taken on each, as its `__source` fields are. One record for each row of its batches, in their order.
-fn held_records(
-    captures: &Captures,
-    session: &str,
-    status: &CaptureStatus,
-) -> (Vec<smeltr::heartbeat::CaptureColumn>, Vec<smeltr::io::RecordObject>) {
-    let mut records: Vec<smeltr::io::RecordObject> =
-        status.batches.iter().flat_map(config_file::sample_records).collect();
-    if status.pasted {
-        return (Vec::new(), records);
-    }
-    let mut columns = config_file::sample_columns(&status.batches);
-    for (column, value) in captures.capture_fields(session) {
-        for record in &mut records {
-            config_file::put_path(record, &column.name, value.clone());
-        }
-        columns.push(column);
-    }
-    (columns, records)
+/// What `status`, the capture `session`, holds, as a sample of it holds it: one table of its batches' rows
+/// (`config_file::sample_table`), each naming the worker that sent it, with how the capture was taken in every row,
+/// as its `__source` fields are. Pasted records were not captured, so they say nothing of it.
+fn held_table(captures: &Captures, session: &str, status: &CaptureStatus) -> smeltr::heartbeat::CaptureBatch {
+    held_rows(captures, session, status, &Had::default()).table
 }
 
-/// A finished capture's records as a file to keep or send on: one JSON record a line, each as a sample of it holds
-/// it. The session stays, to be saved or discarded after.
-pub async fn download_capture(
-    State(state): State<AppState>,
-    Extension(access): Extension<Access>,
-    AxPath(session): AxPath<String>,
-) -> Response {
-    let status = match savable(&state.captures, &access, &session) {
-        Ok(status) => status,
-        Err(e) => return Envelope::<()>::refused(e).into_response(),
-    };
-    let (_, records) = held_records(&state.captures, &session, &status);
-    let mut body = Vec::new();
-    for record in &records {
-        serde_json::to_writer(&mut body, record).expect("a record object serializes");
-        body.push(b'\n');
+/// What `session` holds after the rows `had`, as one table, with how it was taken as its last columns.
+fn held_rows(captures: &Captures, session: &str, status: &CaptureStatus, had: &Had) -> HeldRows {
+    let after = captures.rows_after(session, had.after, had.order);
+    let (batches, from, order) = after.map_or((Vec::new(), 0, 0), |a| (a.batches, a.from, a.order));
+    let mut table = config_file::sample_table(&batches);
+    if !status.pasted {
+        for (column, value) in captures.capture_fields(session) {
+            table.columns.push(column);
+            table.rows.iter_mut().for_each(|row| row.values.push(value.clone()));
+        }
     }
-    let disposition = format!("attachment; filename=\"capture-{session}.ndjson\"");
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/x-ndjson".to_string()),
-            (axum::http::header::CONTENT_DISPOSITION, disposition),
-        ],
-        body,
-    )
-        .into_response()
+    HeldRows { table, from, order }
 }
 
 /// Save a finished capture as a sample, and forget the session.
@@ -658,15 +635,13 @@ pub async fn save_capture(
     };
 
     let source = status.source.clone().or(request.source.clone());
-    let (columns, records) = held_records(&state.captures, &session, &status);
     let sample = config_file::SampleDto {
         id: request.sample_id(),
         name: request.name,
         source,
-        columns,
-        records,
+        table: held_table(&state.captures, &session, &status),
     };
-    let records = sample.records.len();
+    let records = sample.table.rows.len();
 
     let saved = blocking(move || {
         let path = config_file::sample_path(&sample.id).map_err(|e| Refusal::invalid(e.to_string()))?;
@@ -796,7 +771,7 @@ mod tests {
     #[test]
     fn only_a_receiver_is_captured_as_sent_and_without_a_filter() {
         let ask = |json: serde_json::Value| -> CaptureRequest { serde_json::from_value(json).unwrap() };
-        let syslog = serde_json::json!({"id":"s","type":"syslogReceiver","port":1514,"allowFrom":["10.0.0.0/8"]});
+        let syslog = serde_json::json!({"id":"s","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"]});
         let metrics = serde_json::json!({"id":"s","type":"metrics","bucketSeconds":5});
 
         assert_eq!(
@@ -962,8 +937,8 @@ mod tests {
         assert!(held_for_preview(&captures, &own, &person("alice"), "c1").is_ok());
     }
 
-    /// A paste is held in place of its owner's capture and reads back as written: no columns of its own, no
-    /// `__capture` fields, and the source it was given.
+    /// A paste is held in place of its owner's capture and reads back as written, stamped with when it was held: no
+    /// columns of its own, and the source it was given.
     #[test]
     fn a_paste_replaces_its_owner_s_capture_and_runs_as_written() {
         let (captures, own, _) = payments_capture();
@@ -987,14 +962,12 @@ mod tests {
             "the paste replaced the capture"
         );
         let sample = held_for_preview(&captures, &own, &alice, "p1").unwrap();
-        assert!(sample.columns.is_empty(), "{:?}", sample.columns);
-        assert_eq!(sample.records, vec![record("a"), record("b")]);
+        let held = sample.table.instant().expect("a held paste says when it was taken");
+        let pasted = smeltr::heartbeat::CaptureBatch::pasted(vec![record("a"), record("b")]).stamped(held);
+        assert_eq!(sample.table, pasted);
         assert_eq!(sample.source.as_deref(), Some("orders"));
         // The records the GUI reads are those a sample holds; a paste was sent by no worker.
-        assert_eq!(
-            serde_json::to_value(records_of(&captures, &own, "p1").body).unwrap(),
-            serde_json::json!({"columns": [], "records": [{"record": {"_raw": "a"}}, {"record": {"_raw": "b"}}]})
-        );
+        assert_eq!(records_of(&captures, &own, "p1", &Had::default()).body.table, pasted);
 
         let too_many = vec![record("x"); config_file::MAX_SAMPLE_RECORDS + 1];
         assert!(
@@ -1047,10 +1020,10 @@ mod tests {
 
         assert_eq!(status_of(&captures, &other, "c1").to_json(), unknown);
         assert_eq!(
-            records_of(&captures, &other, "c1").to_json(),
-            records_of(&captures, &own, "no-such-id").to_json()
+            records_of(&captures, &other, "c1", &Had::default()).to_json(),
+            records_of(&captures, &own, "no-such-id", &Had::default()).to_json()
         );
-        assert!(records_of(&captures, &own, "c1").succeeded());
+        assert!(records_of(&captures, &own, "c1", &Had::default()).succeeded());
         assert_eq!(stop(&captures, &other, "c1").to_json(), unknown);
         assert!(
             !captures.status("c1").unwrap().stopped,
@@ -1145,5 +1118,51 @@ mod tests {
         let at = request_for(None, Some("search"));
         assert_eq!(captured(&data, &at, Some(&commit)), "payments: destination search");
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The security event names each credential a capture lent and every address its source connects out to, whatever
+    /// the source speaks, so a credential sent somewhere new is on the record beside who sent it.
+    #[test]
+    fn the_audit_says_what_a_capture_lent_and_where() {
+        let dials = |json: &str| serde_json::from_str::<config_file::SourceDto>(json).unwrap().dials();
+        let kafka = dials(
+            r#"{"id":"s","type":"kafka","brokers":"b1:9092,b2:9092","topics":["t"],"groupId":"g",
+                "credentials":{"sasl.password":{"secret":"kafka-cred","version":4}}}"#,
+        );
+        assert_eq!(kafka, ["b1:9092,b2:9092"]);
+        let hubs = dials(
+            r#"{"id":"s","type":"eventHubs","namespace":"acme","eventHubs":["l"],"consumerGroup":"g",
+                "connectionString":"C"}"#,
+        );
+        assert_eq!(hubs, ["acme.servicebus.windows.net:9093"]);
+        let postgres = dials(
+            r#"{"id":"s","type":"postgres","host":"db","database":"d","user":"u","query":"SELECT 1",
+                "mode":{"type":"everyPoll"},"fields":[]}"#,
+        );
+        assert_eq!(postgres, ["db:5432"], "the kind's own port where it names none");
+        let sftp = dials(r#"{"id":"s","type":"sftp","host":"h","hostKey":"k","username":"u","password":"P"}"#);
+        assert_eq!(sftp, ["h:22"]);
+        let azure = dials(r#"{"id":"s","type":"azureBlobList","account":"acct","container":"c"}"#);
+        assert_eq!(
+            azure,
+            [
+                "https://acct.blob.core.windows.net",
+                "https://acct.dfs.core.windows.net"
+            ],
+            "the account's own storage services, which the default endpoint leaves unnamed"
+        );
+        assert!(dials(r#"{"id":"s","type":"metrics","bucketSeconds":5}"#).is_empty());
+
+        let what = || "payments: source s as deployed".to_string();
+        let lent = ["kafka-cred v4".to_string(), "ca v2".to_string()];
+        assert_eq!(with_lent(what(), &[], &kafka), what(), "nothing lent, nothing added");
+        assert_eq!(
+            with_lent(what(), &lent, &kafka),
+            "payments: source s as deployed; lent kafka-cred v4, ca v2 to b1:9092,b2:9092"
+        );
+        assert_eq!(
+            with_lent(what(), &lent, &[]),
+            "payments: source s as deployed; lent kafka-cred v4, ca v2"
+        );
     }
 }

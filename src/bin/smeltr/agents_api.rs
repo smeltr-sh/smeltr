@@ -14,6 +14,7 @@ use smeltr::config_file::{SHARED_DIR, group_subtree};
 use smeltr::leader::access::{AgentPermissions, ByAgent};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::model::{self, Provider, Settings};
+use smeltr::leader::secrets::Secret;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, blocking};
 
@@ -148,8 +149,8 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
     answer(&auth, None).await
 }
 
-/// `PUT /api/settings/agent`. Recorded with who set it and what changed, in the transaction that sets it; the API
-/// key is sealed before it is stored.
+/// `PUT /api/settings/agent`. Recorded with who set it and what changed, once the transaction that sets it commits; the
+/// API key is sealed before it is stored.
 ///
 /// Turning AI agents on asks the endpoint for a short answer first, so a key, model or URL that cannot work is
 /// refused here rather than when an agent first thinks.
@@ -220,7 +221,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
     );
     let keep_days = request.keep_days.unwrap_or(was.keep_days);
     let mut context = request.context_tokens.unwrap_or(was.context);
-    let will_hold = key.held(was.api_key.as_deref()).map(str::to_string);
+    let will_hold = key.held(was.api_key.as_ref());
     if request.enabled {
         let missing: Vec<&str> = [
             (endpoint.is_empty(), "endpoint URL"),
@@ -244,7 +245,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
             provider: request.provider,
             url: endpoint.clone(),
             model: model_name.clone(),
-            api_key: will_hold.clone().unwrap_or_default(),
+            api_key: Secret::from(will_hold.unwrap_or_default().to_string()),
             context,
         };
         if let Some(said) = model::context_of(&asked).await {
@@ -255,23 +256,16 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
         }
     }
 
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (request.provider != was.provider, "provider"),
         (endpoint != was.endpoint, "endpoint"),
         (model_name != was.model, "model"),
-        (will_hold != was.api_key, "API key"),
+        (key.changes(was.api_key.as_ref()), "API key"),
         (keep_days != was.keep_days, "days conversations are kept"),
         (context != was.context, "context window"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(actor, "agents-change", &what, "ok");
     let store = auth.store.clone();
     let written = blocking(move || {

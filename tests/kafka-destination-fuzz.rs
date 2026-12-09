@@ -24,28 +24,31 @@ use rdkafka::Message;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
-use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Acks, DestinationConfig, DestinationKind, KafkaDelivery, KafkaDestinationConfig, KafkaService, SecretRef,
+};
+use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{Acks, DestinationKind, HeldSecrets, KafkaDestinationConfig, KafkaService, SecretRef};
 
-use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
-use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, Undelivered, set_tls, unknown_key_taken};
+use crate::harness::fuzz::Rng;
 use crate::live;
 
-const SEEDS: u64 = 300;
+const SEEDS: u64 = 500;
 const LIVE_SEEDS: u64 = 24;
 
 /// A worker-local credential no test sets, so a destination naming it cannot build.
 const UNSET_VARIABLE: &str = "SMELTR_FUZZ_NEVER_SET";
 
 const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
 
 /// Past the largest message the producer sends to the mock (librdkafka's default request ceiling) and to a broker
 /// left at its own default, so the producer refuses it before sending.
@@ -73,12 +76,12 @@ const OPTIONS: &[&str] = &[
     "compression.snappy",
     "compression.lz4",
     "compression.zstd",
+    "compressionLevel",
     "acks.all",
     "acks.one",
     "acks.none",
+    "idempotent",
     "stallAfterSecs",
-    "bufferBytes",
-    "bufferBytes.text",
     "tls.trustedAuthorities",
     "tls.certificate",
     "properties",
@@ -105,6 +108,8 @@ const OPTIONS: &[&str] = &[
     "broken.tls.material",
     "broken.tls.plaintext",
     "broken.properties.reserved",
+    "broken.properties.idempotence",
+    "broken.idempotent.acks",
     "broken.properties.credential",
     "broken.properties.pem",
     "broken.properties.unknown",
@@ -114,7 +119,7 @@ const OPTIONS: &[&str] = &[
     "broken.sasl.login",
     "broken.sasl.case",
     "broken.stallAfterSecs",
-    "broken.bufferBytes",
+    "broken.compressionLevel",
     "mangled",
 ];
 
@@ -210,6 +215,18 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach(format!("compression.{compression}"));
         d.insert("compression".into(), json!(compression));
     }
+    // librdkafka caps every level at 12, and its lz4 takes one too.
+    let levels = match compression {
+        "gzip" => Some(1..=9),
+        "zstd" => Some(1..=12),
+        "lz4" => Some(0..=12),
+        _ => None,
+    };
+    if let Some(levels) = levels.filter(|_| rng.chance(2)) {
+        cov.reach("compressionLevel");
+        let level = levels.start() + rng.below(usize::from(levels.end() - levels.start()) + 1) as u8;
+        d.insert("compressionLevel".into(), json!(level));
+    }
     let acks = *rng.pick(&["", "none", "one", "all"]);
     if acks.is_empty() {
         cov.reach("acks.all");
@@ -217,18 +234,14 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach(format!("acks.{acks}"));
         d.insert("acks".into(), json!(acks));
     }
+    // Idempotence takes `acks` all alone; a deliberate break gives it another.
+    if matches!(acks, "" | "all") && rng.chance(3) {
+        cov.reach("idempotent");
+        d.insert("idempotent".into(), json!(true));
+    }
     if rng.chance(2) {
         cov.reach("stallAfterSecs");
         d.insert("stallAfterSecs".into(), json!(rng.pick(&[1, 5, 30, 120])));
-    }
-    if rng.chance(2) {
-        if rng.chance(2) {
-            cov.reach("bufferBytes.text");
-            d.insert("bufferBytes".into(), json!(rng.pick(&["4 MiB", "16MiB", "1 GiB"])));
-        } else {
-            cov.reach("bufferBytes");
-            d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 64 * MIB, 1024 * MIB])));
-        }
     }
 
     let mut properties = Map::new();
@@ -339,6 +352,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "tls.material",
         "tls.plaintext",
         "properties.reserved",
+        "properties.idempotence",
+        "idempotent.acks",
         "properties.credential",
         "properties.pem",
         "properties.unknown",
@@ -348,7 +363,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "sasl.login",
         "sasl.case",
         "stallAfterSecs",
-        "bufferBytes",
+        "compressionLevel",
     ]);
     cov.reach(format!("broken.{what}"));
     let d = &mut draw.destination;
@@ -418,6 +433,29 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             object(d, "properties").insert(k.into(), json!(v));
             "properties"
         }
+        // A property librdkafka holds to idempotence, broken: past what an idempotent producer takes, or gap-less
+        // delivery on one that is not.
+        "properties.idempotence" => {
+            let idempotent = d.get("idempotent") == Some(&json!(true));
+            let (k, v) = match idempotent {
+                true => *rng.pick(&[
+                    ("max.in.flight", "6"),
+                    ("max.in.flight.requests.per.connection", "100"),
+                    ("retries", "0"),
+                    ("message.send.max.retries", "0"),
+                    ("queue.buffering.backpressure.threshold", "2"),
+                    ("queuing.strategy", "lifo"),
+                ]),
+                false => ("enable.gapless.guarantee", "true"),
+            };
+            object(d, "properties").insert(k.into(), json!(v));
+            "properties"
+        }
+        "idempotent.acks" => {
+            d.insert("idempotent".into(), json!(true));
+            d.insert("acks".into(), json!(rng.pick(&["none", "one"])));
+            "acks"
+        }
         "properties.credential" => {
             let k = *rng.pick(&["sasl.password", "ssl.key.password", "sasl.oauthbearer.client.secret"]);
             object(d, "properties").insert(k.into(), json!("hunter2"));
@@ -478,12 +516,18 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "properties"
         }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            "bufferBytes"
+        // Past the top of the codec's levels, or any level for a codec that takes none.
+        "compressionLevel" => {
+            let level = match d.get("compression").and_then(Value::as_str) {
+                Some("gzip") => 10,
+                Some("zstd" | "lz4") => 13,
+                _ => 1,
+            };
+            d.insert("compressionLevel".into(), json!(level));
+            "compressionLevel"
         }
         other => unreachable!("{other}"),
     }
@@ -520,17 +564,28 @@ fn secrets_held(draw: &Draw, pki: &Pki) -> HeldSecrets {
 // -- what the save says -------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<KafkaDestinationConfig, String> {
+fn loaded(json: &str) -> Result<DestinationConfig, String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Kafka(c) => Ok(c.clone()),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Kafka(_),
+            ..
+        } => Ok(d.clone()),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as a Kafka destination, as [`loaded`] has checked.
+fn kafka(d: &DestinationConfig) -> &KafkaDestinationConfig {
+    let DestinationKind::Kafka(c) = &d.kind else {
+        unreachable!("loaded only answers a Kafka destination")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<KafkaDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(
         json,
         draw.broken.map(|f| Broken::Field(Some(f))),
@@ -555,7 +610,8 @@ fn secret_ref(v: &Value) -> SecretRef {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &KafkaDestinationConfig) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
+    let c = kafka(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -569,30 +625,36 @@ fn check_loaded(draw: &Draw, c: &KafkaDestinationConfig) -> Result<(), String> {
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or_else(|| "_raw".into()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or_else(|| "__source.bytes".into()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or_else(|| "_raw".into())),
+        _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let compression = s("compression").unwrap_or_else(|| "none".into());
+    expect("compression", compression, c.compression.as_property().to_string());
+    let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
+    let default = (smeltr::io::settings::Compression::ALL.into_iter())
+        .find(|codec| codec.as_property() == c.compression.as_property())
+        .and_then(|codec| codec.level());
     expect(
-        "compression",
-        compression,
-        format!("{:?}", c.compression).to_lowercase(),
+        "compressionLevel",
+        format!("{:?}", level.or(default)),
+        format!("{:?}", c.compression.level()),
     );
     let acks = s("acks").unwrap_or_else(|| "all".into());
-    expect("acks", acks, format!("{:?}", c.acks).to_lowercase());
+    expect("acks", acks, format!("{:?}", c.delivery.acks()).to_lowercase());
+    let idempotent = d.get("idempotent") == Some(&json!(true));
+    expect(
+        "idempotent",
+        idempotent.to_string(),
+        (c.delivery == KafkaDelivery::Idempotent).to_string(),
+    );
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
-    let buffer = d.get("bufferBytes").map_or(64 * MIB, |v| match v {
-        Value::String(s) => smeltr::config_file::bytes::parse(s).unwrap(),
-        v => v.as_u64().unwrap() as usize,
-    });
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
-    let tls = c.tls.as_ref().map(|t| match t.certificate {
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
+    let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
     });
@@ -711,83 +773,101 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     let mut pending = Vec::new();
     for (batch, rows) in batches.iter().enumerate() {
         let owned: Vec<OwnedRecord> = rows.iter().map(|s| s.row.clone()).collect();
-        let (dispatched, now) = d.deliver(batch as u64, Cow::Owned(owned))?;
-        refused[batch].extend(now);
-        if dispatched == Dispatched::InFlight {
-            pending.push(batch as u64);
-        }
+        refused[batch].extend(crate::harness::fake::hand_over(d, batch as u64, &owned)?);
+        pending.push(batch as u64);
     }
     Ok((refused, pending))
 }
 
-/// Hands every batch to `d`, flushes, and waits for each to complete, sending again the rows a completion names
-/// undelivered, as egress does. Answers each batch's refused rows, by its own positions, and how many rows went again.
-fn write(
-    d: &mut dyn Destination,
-    batches: &[Vec<Sent>],
-    deadline: Duration,
-) -> Result<(Vec<Vec<Rejection>>, usize), String> {
-    let (mut refused, pending) = deliver(d, batches).map_err(|e| format!("not delivered: {e:?}"))?;
-    // Each batch in flight: the batch it carries rows of, and which, in its own order.
-    let mut pending: BTreeMap<u64, (usize, Vec<usize>)> = (pending.into_iter())
-        .map(|b| (b, (b as usize, (0..batches[b as usize].len()).collect())))
-        .collect();
-    let mut next = batches.len() as u64;
-    let mut sent_again = 0;
-    let until = Instant::now() + deadline;
-    // A flush that times out leaves its rows in flight, as the next tick's flush finds them.
-    let flush = |d: &mut dyn Destination| loop {
-        match d.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if Instant::now() > until => return Err(format!("not flushed: {e:?}")),
-            Err(_) => {}
-        }
-    };
-    flush(d)?;
-    while !pending.is_empty() {
-        for done in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
-            let Some((batch, rows)) = pending.remove(&done.batch) else {
-                return Err(format!("batch {} completed, and none was in flight", done.batch));
-            };
-            refused[batch].extend(done.rejections.into_iter().map(|r| Rejection { doc: rows[r.doc], ..r }));
-            let Some(u) = done.undelivered else { continue };
-            let again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
-            let owned: Vec<OwnedRecord> = again.iter().map(|&i| batches[batch][i].row.clone()).collect();
-            sent_again += again.len();
-            let (dispatched, now) = (d.deliver(next, Cow::Owned(owned)))
-                .map_err(|e| format!("rows {again:?} of batch {batch} not sent again: {e:?}"))?;
-            refused[batch].extend(now.into_iter().map(|r| Rejection { doc: again[r.doc], ..r }));
-            if dispatched == Dispatched::InFlight {
-                pending.insert(next, (batch, again));
-            }
-            next += 1;
-            flush(d)?;
-        }
-        if Instant::now() > until {
-            return Err(format!(
-                "batches {:?} never completed",
-                pending.keys().collect::<Vec<_>>()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    Ok((refused, sent_again))
+/// The rows of each of `batches`, as the destination was handed them.
+fn rows_of(batches: &[Vec<Sent>]) -> Vec<Vec<OwnedRecord>> {
+    batches
+        .iter()
+        .map(|rows| rows.iter().map(|s| s.row.clone()).collect())
+        .collect()
 }
 
 /// One message read back: its topic, key and value.
 type Read = (String, Option<Vec<u8>>, Vec<u8>);
 
-/// Reads every partition of `topics` from the start to its end. Answers each message carrying `marker`.
-fn read_back(brokers: &str, topics: &[&str], marker: &str) -> Result<Vec<Read>, String> {
+/// Reads every partition of `topics` from the start to its end. Returns each record carrying `marker`. With `expect`,
+/// reads on until that many have arrived: a producer that waits for no acknowledgment answers once its rows are sent,
+/// which can be before the broker has written them.
+fn read_back(brokers: &str, topics: &[&str], marker: &str, expect: Option<usize>) -> Result<Vec<Read>, String> {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "smeltr-fuzz-read")
         .set("enable.auto.commit", "false")
         .create()
         .map_err(|e| format!("a reader: {e}"))?;
-    // Every partition's end, as the flush left it: the next offset to read on each until it is reached.
     let mut assignment = TopicPartitionList::new();
-    let mut left: BTreeMap<(String, i32), (i64, i64)> = BTreeMap::new();
+    // The next offset to read on each partition.
+    let mut next: BTreeMap<Partition, i64> = BTreeMap::new();
+    for ((topic, p), (low, _)) in ends(&consumer, topics)? {
+        assignment
+            .add_partition_offset(&topic, p, Offset::Beginning)
+            .map_err(|e| e.to_string())?;
+        next.insert((topic, p), low);
+    }
+    consumer.assign(&assignment).map_err(|e| format!("assigning: {e}"))?;
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // Every partition's end as it is now: the offset to read on each until it is reached.
+        let left: BTreeMap<Partition, i64> = (ends(&consumer, topics)?.into_iter())
+            .filter(|(at, (_, high))| next.get(at).is_some_and(|n| n < high))
+            .map(|(at, (_, high))| (at, high))
+            .collect();
+        if left.is_empty() {
+            if expect.is_none_or(|n| seen.len() >= n) {
+                return Ok(seen);
+            }
+            // The broker has not written them all yet: wait until a partition has more to read.
+            let within = deadline.saturating_duration_since(Instant::now());
+            crate::harness::wait_for(&format!("{expect:?} rows, having read {}", seen.len()), within, || {
+                let ends = ends(&consumer, topics).ok()?;
+                ends.iter()
+                    .any(|(at, (_, high))| next.get(at).is_some_and(|n| n < high))
+                    .then_some(())
+            })?;
+            continue;
+        }
+        let mut left = left;
+        while !left.is_empty() {
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "never read to the end of {:?}",
+                    left.keys().collect::<Vec<_>>()
+                ));
+            }
+            match consumer.poll(Duration::from_millis(100)) {
+                Some(Ok(m)) => {
+                    let v = m.payload().unwrap_or_default().to_vec();
+                    if v.starts_with(marker.as_bytes()) {
+                        seen.push((m.topic().to_string(), m.key().map(<[u8]>::to_vec), v));
+                    }
+                    let at = (m.topic().to_string(), m.partition());
+                    next.insert(at.clone(), m.offset() + 1);
+                    if left.get(&at).is_some_and(|high| m.offset() + 1 >= *high) {
+                        left.remove(&at);
+                    }
+                }
+                Some(Err(e)) => return Err(format!("reading: {e}")),
+                None => {}
+            }
+        }
+    }
+}
+
+/// A topic and one of its partitions.
+type Partition = (String, i32);
+
+/// Partitions, each with its first offset and the next one to be written.
+type Ends = Vec<(Partition, (i64, i64))>;
+
+/// Every partition of `topics`, with its first offset and the next one to be written.
+fn ends(consumer: &BaseConsumer, topics: &[&str]) -> Result<Ends, String> {
+    let mut ends = Vec::new();
     for topic in topics {
         let md = consumer
             .fetch_metadata(Some(topic), Duration::from_secs(10))
@@ -801,43 +881,22 @@ fn read_back(brokers: &str, topics: &[&str], marker: &str) -> Result<Vec<Read>, 
             return Err(format!("{topic} has no partitions"));
         }
         for p in partitions {
-            let (low, high) = consumer
-                .fetch_watermarks(topic, p, Duration::from_secs(10))
-                .map_err(|e| format!("the end of {topic}/{p}: {e}"))?;
-            if high > low {
-                left.insert((topic.to_string(), p), (low, high));
-            }
-            assignment
-                .add_partition_offset(topic, p, Offset::Beginning)
-                .map_err(|e| e.to_string())?;
+            let watermarks = crate::harness::wait_for(
+                &format!("{topic}/{p} to have a leader"),
+                Duration::from_secs(10),
+                || match consumer.fetch_watermarks(topic, p, Duration::from_secs(10)) {
+                    // A topic the producer only just created may have no leader yet.
+                    Err(KafkaError::MetadataFetch(
+                        RDKafkaErrorCode::NotLeaderForPartition | RDKafkaErrorCode::LeaderNotAvailable,
+                    )) => None,
+                    r => Some(r),
+                },
+            )?
+            .map_err(|e| format!("the end of {topic}/{p}: {e}"))?;
+            ends.push(((topic.to_string(), p), watermarks));
         }
     }
-    consumer.assign(&assignment).map_err(|e| format!("assigning: {e}"))?;
-    let mut seen = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !left.is_empty() {
-        if Instant::now() > deadline {
-            return Err(format!(
-                "never read to the end of {:?}",
-                left.keys().collect::<Vec<_>>()
-            ));
-        }
-        match consumer.poll(Duration::from_millis(100)) {
-            Some(Ok(m)) => {
-                let v = m.payload().unwrap_or_default().to_vec();
-                if v.starts_with(marker.as_bytes()) {
-                    seen.push((m.topic().to_string(), m.key().map(<[u8]>::to_vec), v));
-                }
-                let at = (m.topic().to_string(), m.partition());
-                if left.get(&at).is_some_and(|(_, high)| m.offset() + 1 >= *high) {
-                    left.remove(&at);
-                }
-            }
-            Some(Err(e)) => return Err(format!("reading: {e}")),
-            None => {}
-        }
-    }
-    Ok(seen)
+    Ok(ends)
 }
 
 /// Checks that the topics hold each row `sent` took, once, with its key, on its topic, and nothing else. A `lossy`
@@ -890,38 +949,9 @@ const WORKERS: usize = 32;
 #[test]
 fn kafka_destination_fuzz() {
     let pki = pki();
-    let seeds: Vec<u64> = fuzz::seeds(0..SEEDS).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(BTreeMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
-            scope.spawn(|| {
-                while let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let mut reached = Reached::default();
-                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        offline_seed(seed, &mut reached, &pki)
-                    }))
-                    .unwrap_or_else(|panic| {
-                        let why = (panic.downcast_ref::<String>().cloned())
-                            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                            .unwrap_or_default();
-                        Err(format!("panicked: {why}"))
-                    });
-                    done.lock().unwrap().insert(seed, (checked, reached));
-                }
-            });
-        }
+    destination::run_on(WORKERS, 0..SEEDS, OPTIONS.iter().copied(), |seed, reached| {
+        offline_seed(seed, reached, &pki)
     });
-    let mut done = done.into_inner().unwrap();
-    let mut cov = Coverage::new(OPTIONS.iter().copied());
-    fuzz::run(0..SEEDS, |seed| {
-        let (checked, reached) = done.remove(&seed).expect("every seed was checked");
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
-    });
-    cov.assert_complete();
 }
 
 fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), String> {
@@ -956,14 +986,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = kafka(&config);
 
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(&DestinationKind::Kafka(c.clone()), 0, "d", metrics, &secrets, None)
+        smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1000,28 +1031,37 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
 
     let mut d = build().map_err(|e| format!("does not build: {e:?}\n{json}"))?;
     let marker = format!("{seed}:");
-    let sent = batches(&mut rng, reached, &c, &marker, OTHER_TOPIC);
+    let sent = batches(&mut rng, reached, c, &marker, OTHER_TOPIC);
     let taken = sent.iter().flatten().filter(|s| s.topic.is_some()).count();
-    if c.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
-        // Every broker gone: the batches cannot land. A queue too small for them stops taking rows once the stall runs
-        // out; otherwise the flush says so once it does.
+    if config.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
+        // Every broker gone: the batches cannot be delivered. A queue too small for them stops taking rows once the
+        // stall runs out; otherwise none is acknowledged, however long it waits, and egress sees the stall.
         for id in 1..=brokers {
             mock.broker_down(id).map_err(|e| e.to_string())?;
         }
         let started = Instant::now();
-        let failed = match deliver(d.as_mut(), &sent) {
-            Err(e) if e.message.contains("not draining") => Ok(()),
-            Err(e) => Err(format!("with every broker down, not delivered: {e:?}")),
-            Ok(_) => match d.flush() {
-                Ok(()) => Err("flushed with every broker down".to_string()),
-                Err(e) if e.message.to_ascii_lowercase().contains("timed out") => Ok(()),
-                Err(e) => Err(format!("with every broker down, not flushed: {e:?}")),
-            },
-        };
-        let took = started.elapsed();
-        failed.map_err(|e| format!("{e}\n{json}"))?;
-        if took < c.stall_after || took > c.stall_after + Duration::from_secs(5) {
-            return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+        match deliver(d.as_mut(), &sent) {
+            Err(e) if e.message.contains("not draining") => {
+                let took = started.elapsed();
+                if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
+                    return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+                }
+            }
+            Err(e) => return Err(format!("with every broker down, not delivered: {e:?}\n{json}")),
+            Ok(_) => {
+                while started.elapsed() < config.stall_after {
+                    let done = d
+                        .poll_completions()
+                        .map_err(|e| format!("with every broker down: {e:?}\n{json}"))?;
+                    if let Some(c) = done.iter().find(|c| c.undelivered.is_none()) {
+                        return Err(format!(
+                            "with every broker down, batch {} acknowledged\n{json}",
+                            c.batch
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         }
         // Nothing but the fault was checked: no row was read back.
         reached.keep_only(&["fault.brokersDown"]);
@@ -1048,7 +1088,13 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         mock.request_errors(RDKafkaApiKey::Produce, &[error]);
     }
     let fail = |e: String| format!("{e}\n{json}");
-    let (refused, sent_again) = write(d.as_mut(), &sent, Duration::from_secs(30)).map_err(fail)?;
+    let (refused, sent_again) = destination::write_again(
+        d.as_mut(),
+        &rows_of(&sent),
+        Duration::from_secs(30),
+        Undelivered::GoesAgain,
+    )
+    .map_err(fail)?;
     drop(d);
     // A row the failed request refused is held nowhere.
     let mut held = sent;
@@ -1067,17 +1113,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
     }
     destination::check_refused(&held, &refused, |s| s.topic.is_none()).map_err(fail)?;
-    if failed == Some(false) && sent_again == 0 && c.acks != Acks::None {
+    if failed == Some(false) && sent_again == 0 && c.delivery.acks() != Acks::None {
         return Err(fail("a produce request failed, and no row was sent again".to_string()));
     }
-    let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker).map_err(fail)?;
-    check_held(
-        &held,
-        &read,
-        (retried || failed.is_some()) && c.acks == Acks::None,
-        retried,
-    )
-    .map_err(fail)?;
+    let lossy = (retried || failed.is_some()) && c.delivery.acks() == Acks::None;
+    let expect = (!lossy).then(|| held.iter().flatten().filter(|s| s.topic.is_some()).count());
+    let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker, expect).map_err(fail)?;
+    // An idempotent producer's own retries write each row once.
+    let repeats = retried && c.delivery != KafkaDelivery::Idempotent;
+    check_held(&held, &read, lossy, repeats).map_err(fail)?;
     if retried {
         reached.reach("fault.produceRetried");
     }
@@ -1179,9 +1223,10 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let mut draw = draw(&mut rng, reached, Target::Live(brokers));
     draw.destination.insert("defaultTopic".into(), json!(default_topic));
     let json = bundle(&draw, pki).to_string();
-    let c = check_save(&draw, &json)
+    let config = check_save(&draw, &json)
         .map_err(|e| format!("{e}\n{json}"))?
         .expect("a live draw is never broken");
+    let c = kafka(&config);
     let _made = Topics {
         admin: make_topics(brokers, &topics)?,
         topics: &topics,
@@ -1189,15 +1234,20 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(&DestinationKind::Kafka(c.clone()), 0, "d", metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
-        let sent = batches(&mut rng, reached, &c, &marker, &other_topic);
-        let (refused, _) = write(d.as_mut(), &sent, Duration::from_secs(60))?;
+        let sent = batches(&mut rng, reached, c, &marker, &other_topic);
+        let (refused, _) = destination::write_again(
+            d.as_mut(),
+            &rows_of(&sent),
+            Duration::from_secs(60),
+            Undelivered::GoesAgain,
+        )?;
         drop(d);
         destination::check_refused(&sent, &refused, |s| s.topic.is_none())?;
-        let read = read_back(brokers, &[&default_topic, &other_topic], &marker)?;
-        check_held(&sent, &read, c.acks == Acks::None, false)
+        let read = read_back(brokers, &[&default_topic, &other_topic], &marker, None)?;
+        check_held(&sent, &read, c.delivery.acks() == Acks::None, false)
     })();
     checked.map_err(|e| format!("{e}\n{json}"))
 }

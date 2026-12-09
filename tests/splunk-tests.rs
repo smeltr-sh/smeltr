@@ -1,17 +1,20 @@
 //! The Splunk HEC protocol (`io::splunk`) over the HTTP core: the envelope each row goes in, how an answer is read,
 //! and indexer acknowledgement, against a transport that answers by path.
 
-use std::borrow::Cow;
+use smeltr::core::id::DestId;
+use smeltr::sync::Mutex;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::http::{HttpDestination, Response, Transport, agent_config};
+use crate::harness::destination::send_and_wait;
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Acknowledgement, Address, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::splunk::{Collector, Hec, transport, write_epoch_seconds};
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{Acknowledgement, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig};
 
 const EVENT: &str = "/services/collector/event";
 const ACK: &str = "/services/collector/ack";
@@ -20,8 +23,7 @@ const SUCCESS: &str = r#"{"text":"Success","code":0}"#;
 fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationConfig {
     SplunkHecDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         token: SecretRef::LeaderStored {
             name: "hec-token".to_string(),
             version: 1,
@@ -32,11 +34,9 @@ fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationCo
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
-        tls: None,
+        gzip: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
@@ -55,7 +55,7 @@ struct ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn post(&mut self, path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push(Sent {
+        self.sent.lock().push(Sent {
             path: path.to_string(),
             body: String::from_utf8_lossy(body).into_owned(),
         });
@@ -88,12 +88,32 @@ fn scripted(events: Vec<Response>, acks: Vec<Response>) -> (ScriptedTransport, A
     (t, sent)
 }
 
-fn destination(t: ScriptedTransport, acknowledgement: Acknowledgement) -> HttpDestination<Hec, ScriptedTransport> {
-    HttpDestination::new(t, Hec::new(&config("http://unused", acknowledgement)))
+fn builder(acknowledgement: Acknowledgement) -> HttpDestinationBuilder<Hec> {
+    HttpDestinationBuilder::new(Hec::new(&config("http://unused", acknowledgement)))
         .with_stall_after(Duration::from_secs(5))
 }
 
-fn row(value: &[u8]) -> OwnedRecord {
+fn destination(t: ScriptedTransport, acknowledgement: Acknowledgement) -> HttpDestination<Hec, ScriptedTransport> {
+    builder(acknowledgement).with_senders(vec![t], 1)
+}
+
+/// The event transform writes of the record `document` is, for [`config`]'s destination.
+fn row(document: &[u8]) -> OwnedRecord {
+    let payload = config("http://unused", Acknowledgement::Receipt).sent_payload();
+    crate::harness::written(&payload, std::str::from_utf8(document).unwrap())
+}
+
+/// The event transform writes of the text `value`, for [`config`]'s destination writing text.
+fn text(value: &[u8]) -> OwnedRecord {
+    let c = SplunkHecDestinationConfig {
+        payload: Payload::text("_raw"),
+        ..config("http://unused", Acknowledgement::Receipt)
+    };
+    crate::harness::wrapped(&c.sent_payload(), value)
+}
+
+/// `value` as it is, as transform hands it to the raw endpoint.
+fn line(value: &[u8]) -> OwnedRecord {
     OwnedRecord {
         value: value.to_vec(),
         payload: Payload::Record,
@@ -101,22 +121,13 @@ fn row(value: &[u8]) -> OwnedRecord {
     }
 }
 
-fn text(value: &[u8]) -> OwnedRecord {
-    OwnedRecord {
-        payload: Payload::Text { field: "_raw".into() },
-        ..row(value)
-    }
-}
-
 fn numbered(n: usize) -> Vec<OwnedRecord> {
     (0..n).map(|i| row(format!(r#"{{"n":{i}}}"#).as_bytes())).collect()
 }
 
-/// Hands `rows` over as one batch. With no senders the batch is answered before `deliver` returns.
+/// Hands `rows` over as one batch, and waits for its answer.
 fn deliver<T: Transport>(d: &mut HttpDestination<Hec, T>, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, refused) = d.deliver(0, Cow::Owned(rows))?;
-    assert_eq!(dispatched, Dispatched::Complete);
-    Ok(refused)
+    send_and_wait(d, 0, rows)
 }
 
 // --- the envelope --------------------------------------------------------
@@ -133,10 +144,11 @@ fn a_time_is_unix_seconds_with_six_decimals() {
     assert_eq!(text(-1_500_000), "-1.500000", "before the epoch, not -2.5");
 }
 
-/// The row is the `event`, as it is. Its `_time`, `host`, `source` and `sourcetype` sit beside it in the envelope,
-/// where HEC files it under them, the destination's own standing in for any it lacks; `__destination.index` picks the index.
+/// Each row is one envelope. Its `_time`, `host`, `source` and `sourcetype` sit at the envelope's top, where HEC files
+/// the event under them, the destination's own standing in for any it lacks; `__destination.index` picks the index.
+/// Text is the event as it is.
 #[test]
-fn each_row_is_the_event_of_one_envelope() {
+fn each_row_is_one_envelope() {
     let (t, sent) = scripted(vec![answer(200, SUCCESS)], vec![]);
     let mut d = destination(t, Acknowledgement::Receipt);
     let timed = row(br#"{"_time":"2026-08-25T12:00:00.250000Z","host":"fw01","a":1}"#);
@@ -157,14 +169,14 @@ fn each_row_is_the_event_of_one_envelope() {
     .unwrap();
     assert!(refused.is_empty());
 
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 1, "receipt asks nothing more");
     assert_eq!(sent[0].path, EVENT);
     let events: Vec<serde_json::Value> = sent[0].body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(
         events[0],
         serde_json::json!({"time":1787659200.25,"index":"main","sourcetype":"smeltr:json","host":"fw01",
-            "event":{"_time":"2026-08-25T12:00:00.250000Z","host":"fw01","a":1}})
+            "fields":{"a":1},"event":{}})
     );
     assert_eq!(events[1]["time"], 1787659200.5, "a number is seconds as it stands");
     assert_eq!(events[1]["index"], "audit");
@@ -179,6 +191,39 @@ fn each_row_is_the_event_of_one_envelope() {
     ] {
         assert_eq!(events[i]["event"], line, "text goes as a string event");
     }
+}
+
+/// A document's `_raw` is the event, and every other member an indexed field: an object's members under dotted names
+/// and an array's elements each under `name{}`, since HEC takes neither in `fields`. With no `_raw`, or a blank one,
+/// the event is `{}`, since Splunk drops a blank event that carries fields.
+#[test]
+fn raw_is_the_event_and_every_other_member_an_indexed_field() {
+    let (t, sent) = scripted(vec![answer(200, SUCCESS)], vec![]);
+    let mut d = destination(t, Acknowledgement::Receipt);
+    let rows = [
+        &br#"{"_raw":"user bob logged in","host":"web1","event":{"kind":"auth","tags":["a",2]},"gone":null}"#[..],
+        br#"{"items":[{"k":1},{"k":"two","deep":[[true]]}],"empty":{},"none":[]}"#,
+        br#"{"_raw":" 
+","a.b":"dotted"}"#,
+        br#"{"_raw":null}"#,
+    ];
+    let refused = deliver(&mut d, rows.iter().map(|r| row(r)).collect()).unwrap();
+    assert!(refused.is_empty());
+    let sent = sent.lock();
+    let lines: Vec<&str> = sent[0].body.lines().collect();
+    assert_eq!(
+        lines[0],
+        r#"{"index":"main","sourcetype":"smeltr:json","host":"web1","fields":{"event.kind":"auth","event.tags{}":"a","event.tags{}":2},"event":"user bob logged in"}"#
+    );
+    assert_eq!(
+        lines[1],
+        r#"{"index":"main","sourcetype":"smeltr:json","fields":{"items{}.k":1,"items{}.k":"two","items{}.deep{}{}":true},"event":{}}"#
+    );
+    assert_eq!(
+        lines[2],
+        r#"{"index":"main","sourcetype":"smeltr:json","fields":{"a.b":"dotted"},"event":{}}"#
+    );
+    assert_eq!(lines[3], r#"{"index":"main","sourcetype":"smeltr:json","event":{}}"#);
 }
 
 /// The raw endpoint takes each document as a line, filed under the destination's own index, host, source and
@@ -197,23 +242,26 @@ fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
         answers: vec![(path, vec![answer(200, SUCCESS)].into())],
         sent: Arc::clone(&sent),
     };
-    let mut d = HttpDestination::new(t, Hec::new(&c));
+    let mut d = HttpDestinationBuilder::new(Hec::new(&c)).with_senders(vec![t], 1);
     // A row naming the destination's own index goes as any other; one naming another is refused alone, since the
     // request's index is the destination's.
-    let mut r = row(br#"{"_time":1,"a":1}"#);
+    let mut r = line(br#"{"_time":1,"a":1}"#);
     r.placement = Some("main".to_string());
-    let mut elsewhere = row(b"elsewhere");
+    let mut elsewhere = line(b"elsewhere");
     elsewhere.placement = Some("audit".to_string());
-    let refused = deliver(&mut d, vec![r, elsewhere, row(b"[12:00] ERROR")]).unwrap();
+    let refused = deliver(&mut d, vec![r, elsewhere, line(b"[12:00] ERROR")]).unwrap();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].reason.contains("\"audit\""), "{refused:?}");
-    assert_eq!(sent.lock().unwrap()[0].body, "{\"_time\":1,\"a\":1}\n[12:00] ERROR\n");
+    assert_eq!(sent.lock()[0].body, "{\"_time\":1,\"a\":1}\n[12:00] ERROR\n");
 
     // Receipt asks `/ack` first too, since this channel would collect acknowledgements; acknowledgement off is the
     // answer it wants.
     let (url, served) = collector(1, "");
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let c = SplunkHecDestinationConfig { url, ..c };
+    let c = SplunkHecDestinationConfig {
+        address: Address::new(url),
+        ..c
+    };
     let mut t = transport(&c, "t", &agent);
     let e = t.post(path, b"x", Duration::from_secs(5)).unwrap_err();
     assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");
@@ -228,7 +276,7 @@ fn an_index_is_escaped_not_interpolated() {
     let mut r = row(b"{}");
     r.placement = Some(r#"a","event":"forged"#.to_string());
     deliver(&mut d, vec![r]).unwrap();
-    let event: serde_json::Value = serde_json::from_str(sent.lock().unwrap()[0].body.trim_end()).unwrap();
+    let event: serde_json::Value = serde_json::from_str(sent.lock()[0].body.trim_end()).unwrap();
     assert_eq!(event["index"], r#"a","event":"forged"#);
     assert_eq!(event["event"], serde_json::json!({}));
 }
@@ -257,10 +305,10 @@ fn an_invalid_event_is_refused_alone_and_the_rest_go_again() {
         refused[0].reason
     );
 
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 2);
-    assert!(sent[1].body.contains(r#"{"n":0}"#) && sent[1].body.contains(r#"{"n":2}"#));
-    assert!(!sent[1].body.contains(r#"{"n":1}"#));
+    assert!(sent[1].body.contains(r#""n":0"#) && sent[1].body.contains(r#""n":2"#));
+    assert!(!sent[1].body.contains(r#""n":1"#));
 }
 
 /// Several bad events in one request cost one round trip each, and each is refused under its own row.
@@ -274,7 +322,7 @@ fn several_invalid_events_are_each_refused() {
     let mut docs: Vec<usize> = refused.iter().map(|r| r.doc).collect();
     docs.sort_unstable();
     assert_eq!(docs, [1, 3, 5]);
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 4);
     assert_eq!(sent[3].body.lines().count(), 3, "{:?}", sent[3]);
 }
@@ -293,7 +341,7 @@ fn a_bare_refusal_is_split_down_to_the_event_at_fault() {
         "{}",
         refused[0].reason
     );
-    assert_eq!(sent.lock().unwrap().len(), 3);
+    assert_eq!(sent.lock().len(), 3);
 }
 
 /// A request past the collector's `max_content_length` is split, not sent again whole.
@@ -303,23 +351,43 @@ fn a_request_too_large_is_split() {
     let (t, sent) = scripted(vec![too_large, answer(200, SUCCESS), answer(200, SUCCESS)], vec![]);
     let mut d = destination(t, Acknowledgement::Receipt);
     assert!(deliver(&mut d, vec![row(b"{}"), row(b"{}")]).unwrap().is_empty());
-    assert_eq!(sent.lock().unwrap().len(), 3);
+    assert_eq!(sent.lock().len(), 3);
 }
 
-/// A token Splunk refuses gets fixed, so the request fails rather than refusing its rows, and the reason reaches the
-/// operator.
+/// The rows of a request refused whole: each refused, for one reason that says `why`, after the one request.
+fn refused_whole(answers: Vec<Response>, acks: Vec<Response>, acknowledgement: Acknowledgement, why: &str) {
+    let (t, sent) = scripted(answers, acks);
+    let mut d = destination(t, acknowledgement);
+    let refused = deliver(&mut d, numbered(2)).unwrap();
+    let docs: Vec<usize> = refused.iter().map(|r| r.doc).collect();
+    assert_eq!(docs, [0, 1], "every row of the request is refused");
+    for r in &refused {
+        assert!(r.reason.contains(why), "{}", r.reason);
+    }
+    assert!(
+        sent.lock().iter().filter(|s| s.path != ACK).count() <= 1,
+        "it is not sent again, nor split"
+    );
+}
+
+/// A token Splunk refuses stays refused until someone changes it, so every row of the request is refused, with the
+/// reason.
 #[test]
-fn a_refused_token_fails_the_request() {
-    let (t, _) = scripted(vec![answer(403, r#"{"text":"Invalid token","code":4}"#)], vec![]);
-    let mut d = destination(t, Acknowledgement::Receipt);
-    let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("Invalid token (code 4)"), "{e}");
+fn a_refused_token_refuses_every_row() {
+    for status in [401, 403] {
+        let refused = answer(status, r#"{"text":"Invalid token","code":4}"#);
+        refused_whole(
+            vec![refused],
+            vec![],
+            Acknowledgement::Receipt,
+            "Invalid token (code 4)",
+        );
+    }
 }
 
 /// A busy collector is throttling: the request goes again, whole.
 #[test]
-fn a_busy_collector_is_retried() {
+fn a_busy_collector_gets_the_request_again() {
     let (t, sent) = scripted(
         vec![
             answer(503, r#"{"text":"Server is busy","code":9}"#),
@@ -328,8 +396,11 @@ fn a_busy_collector_is_retried() {
         vec![],
     );
     let mut d = destination(t, Acknowledgement::Receipt);
+    let busy = deliver(&mut d, numbered(2)).unwrap_err();
+    assert!(busy.throttled_wait().is_some(), "{busy}");
+    // Egress sends the rows again, as it does after any throttle.
     assert!(deliver(&mut d, numbered(2)).unwrap().is_empty());
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].body, sent[1].body);
 }
@@ -344,40 +415,35 @@ fn an_unexpected_status_fails_the_request_and_quotes_it() {
 }
 
 /// Only HEC's own success lands a request. A 2xx from something else in front of it, such as a login page, took
-/// nothing, so it fails the request and says so.
+/// nothing, and will take nothing until someone changes the URL, so every row is refused and the reason says so.
 #[test]
-fn a_success_that_is_not_hecs_fails_the_request() {
-    let (t, _) = scripted(vec![answer(200, "<html>Sign in</html>")], vec![]);
-    let mut d = destination(t, Acknowledgement::Receipt);
-    let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("without HEC's success"), "{e}");
+fn a_success_that_is_not_hecs_refuses_every_row() {
+    let page = answer(200, "<html>Sign in</html>");
+    refused_whole(vec![page], vec![], Acknowledgement::Receipt, "without HEC's success");
 }
 
-/// A token that has acknowledgement on asks for a channel, which receipt does not send. That stops at the first
-/// request with what to change.
+/// A token that has acknowledgement on asks for a channel, which receipt does not send. Every row is refused, with
+/// what to change.
 #[test]
 fn receipt_names_a_token_that_wants_a_channel() {
-    let (t, _) = scripted(
-        vec![answer(400, r#"{"text":"Data channel is missing","code":10}"#)],
+    let missing = answer(400, r#"{"text":"Data channel is missing","code":10}"#);
+    refused_whole(
+        vec![missing],
         vec![],
+        Acknowledgement::Receipt,
+        "indexer acknowledgement on",
     );
-    let mut d = destination(t, Acknowledgement::Receipt);
-    let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");
 }
 
 #[test]
-fn a_refused_channel_fails_the_request() {
-    let (t, _) = scripted(
-        vec![answer(400, r#"{"text":"Invalid data channel","code":11}"#)],
+fn a_refused_channel_refuses_every_row() {
+    let invalid = answer(400, r#"{"text":"Invalid data channel","code":11}"#);
+    refused_whole(
+        vec![invalid],
         vec![],
+        Acknowledgement::Indexer,
+        "refused the request channel",
     );
-    let mut d = destination(t, Acknowledgement::Indexer);
-    let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-    assert!(!e.is_rejection(), "{e}");
-    assert!(e.to_string().contains("refused the request channel"), "{e}");
 }
 
 // --- indexer acknowledgement ---------------------------------------------
@@ -395,7 +461,7 @@ fn a_batch_is_delivered_once_the_indexer_acknowledges_it() {
     let mut d = destination(t, Acknowledgement::Indexer);
     assert!(deliver(&mut d, vec![row(b"{}")]).unwrap().is_empty());
 
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 3, "the events, then the ack asked until it is true");
     assert_eq!(sent[1].path, ACK);
     assert_eq!(sent[1].body, r#"{"acks":[7]}"#);
@@ -415,8 +481,12 @@ fn a_busy_ack_endpoint_counts_as_throttled() {
             answer(200, r#"{"acks":{"7":true}}"#),
         ],
     );
-    let mut d = destination(t, Acknowledgement::Indexer)
-        .with_metrics(smeltr::metrics::MetricsHandle::new(registry.clone(), "egress-2"), 2);
+    let mut d = builder(Acknowledgement::Indexer)
+        .with_metrics(
+            smeltr::metrics::MetricsHandle::new(registry.clone(), "egress-2"),
+            DestId::new(2),
+        )
+        .with_senders(vec![t], 1);
     assert!(deliver(&mut d, vec![row(b"{}")]).unwrap().is_empty());
     let throttled = registry
         .snapshot()
@@ -437,20 +507,23 @@ fn an_ack_that_never_comes_fails_the_batch() {
         vec![answer(200, r#"{"text":"Success","code":0,"ackId":1}"#)],
         (0..50).map(|_| answer(200, r#"{"acks":{"1":false}}"#)).collect(),
     );
-    let mut d = destination(t, Acknowledgement::Indexer).with_stall_after(Duration::from_millis(600));
+    let mut d = builder(Acknowledgement::Indexer)
+        .with_stall_after(Duration::from_millis(600))
+        .with_senders(vec![t], 1);
     let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
     assert!(e.to_string().contains("did not acknowledge"), "{e}");
 }
 
-/// A token with acknowledgement off answers with no ackId. Under `indexer` that is a failure that says what to
+/// A token with acknowledgement off answers with no ackId. Under `indexer` every row is refused, saying what to
 /// change, never a receipt quietly taken as delivery.
 #[test]
-fn a_token_without_acknowledgement_fails_and_says_why() {
-    let (t, _) = scripted(vec![answer(200, SUCCESS)], vec![]);
-    let mut d = destination(t, Acknowledgement::Indexer);
-    let e = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-    assert!(!e.is_rejection());
-    assert!(e.to_string().contains("indexer acknowledgement off"), "{e}");
+fn a_token_without_acknowledgement_refuses_every_row_and_says_why() {
+    refused_whole(
+        vec![answer(200, SUCCESS)],
+        vec![],
+        Acknowledgement::Indexer,
+        "indexer acknowledgement off",
+    );
 }
 
 /// Under `indexer`, a token with acknowledgement off is found out before any event is sent, so none is indexed and
@@ -462,7 +535,7 @@ fn a_collector_asks_once_whether_the_token_acknowledges() {
     let mut t = Collector::new(t, Acknowledgement::Indexer, Endpoint::Event);
     let e = t.post(EVENT, b"{}", Duration::from_secs(5)).unwrap_err();
     assert!(e.to_string().contains("indexer acknowledgement off"), "{e}");
-    assert!(sent.lock().unwrap().iter().all(|s| s.path == ACK));
+    assert!(sent.lock().iter().all(|s| s.path == ACK));
 
     let (t, sent) = scripted(
         vec![answer(200, SUCCESS), answer(200, SUCCESS)],
@@ -472,7 +545,7 @@ fn a_collector_asks_once_whether_the_token_acknowledges() {
     for _ in 0..2 {
         assert_eq!(t.post(EVENT, b"{}", Duration::from_secs(5)).unwrap().status, 200);
     }
-    let paths: Vec<String> = sent.lock().unwrap().iter().map(|s| s.path.clone()).collect();
+    let paths: Vec<String> = sent.lock().iter().map(|s| s.path.clone()).collect();
     assert_eq!(paths, [ACK, EVENT, EVENT]);
 }
 
@@ -486,13 +559,13 @@ fn raw_receipt_asks_once_that_the_token_does_not_acknowledge() {
         .post(EVENT, b"{}", Duration::from_secs(5))
         .unwrap_err();
     assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");
-    assert_eq!(sent.lock().unwrap().len(), 1, "nothing sent past the ask");
+    assert_eq!(sent.lock().len(), 1, "nothing sent past the ask");
 
     let off = answer(400, r#"{"text":"ACK is disabled","code":14}"#);
     let (t, sent) = scripted(vec![answer(200, SUCCESS)], vec![off]);
     let mut t = Collector::new(t, Acknowledgement::Receipt, Endpoint::Raw);
     assert_eq!(t.post(EVENT, b"{}", Duration::from_secs(5)).unwrap().status, 200);
-    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert_eq!(sent.lock().len(), 2);
 }
 
 /// A refusal answers nothing, so there is nothing to wait on.
@@ -501,7 +574,7 @@ fn a_request_refused_whole_polls_no_ack() {
     let (t, sent) = scripted(vec![bad_at(0)], vec![]);
     let mut d = destination(t, Acknowledgement::Indexer);
     assert_eq!(deliver(&mut d, vec![row(b"{}")]).unwrap().len(), 1);
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(sent.lock().len(), 1);
 }
 
 // --- the transport -------------------------------------------------------
@@ -556,7 +629,7 @@ fn each_transport_carries_the_token_and_a_channel_of_its_own() {
     let (url, served) = collector(1, "");
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let c = config(&url, Acknowledgement::Receipt);
-    let mut d = HttpDestination::new(transport(&c, "0000-1111", &agent), Hec::new(&c));
+    let mut d = HttpDestinationBuilder::new(Hec::new(&c)).with_senders(vec![transport(&c, "0000-1111", &agent)], 1);
     assert!(deliver(&mut d, vec![row(b"{}")]).unwrap().is_empty());
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with(&format!("post {EVENT} ")), "{}", heads[0]);

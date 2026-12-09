@@ -21,7 +21,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
         id: 0,
         name: "test".into(),
         body,
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
@@ -29,7 +29,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
 }
 
 fn ok(body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
         panic!(
             "compile failed: {}",
             e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
@@ -39,13 +39,14 @@ fn ok(body: Vec<Step>) -> Plan {
 
 /// The errors a config that must not compile produces.
 fn err(body: Vec<Step>) -> Vec<smeltr::plan::config::CompileError> {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA)
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA)
         .err()
         .unwrap_or_else(|| panic!("expected a compile error"))
 }
 
 /// Count instructions attributed to a given function.
-fn instrs_for(p: &Plan, f: FunctionId) -> usize {
+fn instrs_for(p: &Plan, f: u32) -> usize {
+    let f = FunctionId::new(f);
     p.instrs.iter().filter(|i| i.function == f).count()
 }
 
@@ -171,13 +172,13 @@ fn guarded_assignment_desugars_to_ternary_retain() {
     let p = ok(vec![
         json("flag: bool; x: i64;"),
         Step::If {
-            id: 2,
+            id: FunctionId::new(2),
             cond: "flag".into(),
             then: vec![code(1, "x = 999;")],
             else_: vec![],
         },
     ]);
-    let assign = p.instrs.iter().find(|i| i.function == 1).unwrap();
+    let assign = p.instrs.iter().find(|i| i.function == FunctionId::new(1)).unwrap();
     match &assign.op {
         // `x = flag ? 999 : x` — the blend the ternary already required.
         Op::Eval { ir } => assert!(
@@ -197,7 +198,7 @@ fn a_parser_carrying_a_filter_compiles() {
     }
     let plan = compile(
         &pipeline(vec![json("flag: bool; body: str;"), parser]),
-        &smeltr::plan::topology::SourceMeta::KAFKA,
+        &smeltr::plan::fields::SourceMeta::KAFKA,
     )
     .unwrap();
     assert!(plan.instrs.iter().any(|i| matches!(i.op, Op::Call { .. })));
@@ -212,16 +213,15 @@ fn a_second_parser_declaring_a_bound_field_blends_it_by_presence() {
     ]);
     let a = p.tree.leaf("a");
     let blend = p.instrs.iter().find(|i| Some(i.out) == a).expect("`a` is written");
-    assert_eq!(blend.function, 1);
+    assert_eq!(blend.function, FunctionId::new(1));
     assert!(matches!(&blend.op, Op::Eval { .. }), "{:?}", blend.op);
 }
 
-/// A bare `null` assigned inside a guarded region used to silently retype the field: `resolve_typed` has to
-/// concretize an untyped null literal to *some* `DataType` before it reaches here, and it defaults to `I64`,
-/// regardless of what the field is everywhere else the guard does not run. A field
-/// reassigned to `null` from inside an `if` -- exactly the "clear this out" pattern a guarded region is for -- kept
-/// its real type only by accident of whichever slot a later read happened to resolve against. `guarded_value` now
-/// recognizes the literal null token and adopts the field's prior type instead of unifying the placeholder.
+/// A bare `null` assigned inside a guarded region keeps the field's type. `resolve_typed` has to concretize an
+/// untyped null literal to *some* `DataType` before it reaches here, and it defaults to `I64`, regardless of what
+/// the field is everywhere else the guard does not run. So `guarded_value` recognizes the literal null token and
+/// adopts the field's prior type instead of unifying the placeholder: a field reassigned to `null` from inside an
+/// `if` is exactly the "clear this out" pattern a guarded region is for.
 #[test]
 fn a_bare_null_inside_a_guard_keeps_the_fields_prior_type() {
     let p = ok(vec![json("flag: bool; s: str;"), code(1, "if (flag) { s = null; }")]);
@@ -229,7 +229,7 @@ fn a_bare_null_inside_a_guard_keeps_the_fields_prior_type() {
     assert_eq!(s.ty, DataType::Str);
 }
 
-/// The other side of the same fix: a guarded reassignment to a genuinely incompatible type is a compile error
+/// The other side of the same rule: a guarded reassignment to a genuinely incompatible type is a compile error
 /// naming the field, not a silent retype discovered later at some unrelated read.
 #[test]
 fn a_type_mismatch_inside_a_guard_is_a_compile_error() {
@@ -278,8 +278,8 @@ fn unroll_inside_a_conditional_is_a_compile_error() {
     ] {
         let e = err(vec![parser(), guarded]);
         assert!(
-            e.iter()
-                .any(|e| e.function == Some(1) && e.message.contains("Unroll cannot appear inside a conditional")),
+            e.iter().any(|e| e.function == Some(FunctionId::new(1))
+                && e.message.contains("Unroll cannot appear inside a conditional")),
             "{e:?}"
         );
     }
@@ -298,7 +298,7 @@ fn an_unknown_field_is_a_compile_error_unless_the_root_is_open() {
     let e = err(vec![code(1, "x = whatever.key;")]);
     assert!(
         e.iter()
-            .any(|e| e.function == Some(1) && e.message.contains("`whatever.key` is not a field")),
+            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`whatever.key` is not a field")),
         "{e:?}"
     );
 
@@ -315,7 +315,7 @@ fn an_unknown_field_is_a_compile_error_unless_the_root_is_open() {
 #[test]
 fn type_error_reports_the_function() {
     let e = err(vec![json("s: str; n: i64;"), code(1, "x = s + n;")]);
-    assert_eq!(e[0].function, Some(1));
+    assert_eq!(e[0].function, Some(FunctionId::new(1)));
 }
 
 /// A rename is `b = a`, then `a` is gone: it replaces what `b` held.
@@ -340,7 +340,7 @@ fn a_write_under_a_scalar_is_a_compile_error() {
     let e = err(vec![code(0, r#"source = "x"; source.ip = "192.168.1.1";"#)]);
     assert!(
         e.iter()
-            .any(|e| e.function == Some(0) && e.message.contains("`source` is str and has no fields")),
+            .any(|e| e.function == Some(FunctionId::new(0)) && e.message.contains("`source` is str and has no fields")),
         "{e:?}"
     );
 }
@@ -371,7 +371,7 @@ fn a_rename_under_a_scalar_is_a_compile_error() {
     let e = err(vec![code(0, r#"source = "x"; y = 1;"#), code(1, "move(y, source.ip);")]);
     assert!(
         e.iter()
-            .any(|e| e.function == Some(1) && e.message.contains("`source` is str and has no fields")),
+            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`source` is str and has no fields")),
         "{e:?}"
     );
 }
@@ -382,7 +382,7 @@ fn parse_error_is_attributed() {
     let e = err(vec![json("a: i64;"), code(1, "x = a +;")]);
     assert!(
         e.iter()
-            .any(|x| x.message.contains("parse error") && x.function == Some(1)),
+            .any(|x| x.message.contains("parse error") && x.function == Some(FunctionId::new(1))),
         "{e:?}"
     );
 }
@@ -398,22 +398,22 @@ fn declared_types_survive_into_the_slot_layout() {
     assert_eq!(port.ty, DataType::I64);
 }
 
-/// Ingest writes the reserved slots and the source's fields by position, so the plan must bind each name where ingest
+/// Ingest writes the prefix and the source's fields by position, so the plan must bind each name where ingest
 /// writes it: source field `i` at `RAW_SLOTS + i`.
 #[test]
-fn reserved_slots_come_first_then_the_sources_own_fields() {
+fn the_prefix_comes_first_then_the_sources_own_fields() {
     use smeltr::core::batch::{RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
     let p = ok(vec![json("")]);
-    assert_eq!(p.provenance[SLOT_LIVE].name, "__live");
+    assert_eq!(p.provenance[SLOT_LIVE].name, "<live>");
     assert_eq!(p.provenance[SLOT_RAW].name, "_raw");
-    assert_eq!(p.slot_layout[..RAW_SLOTS], raw_layout()[..]);
-    for (i, (name, ty)) in smeltr::plan::topology::SourceMeta::KAFKA
+    assert_eq!(p.slot_layout.as_slice()[..RAW_SLOTS], raw_layout()[..]);
+    for (i, (name, ty)) in smeltr::plan::fields::SourceMeta::KAFKA
         .source_fields()
         .iter()
         .enumerate()
     {
-        assert_eq!(p.provenance[RAW_SLOTS + i].name, *name, "source field {i}");
-        assert_eq!(p.slot_layout[RAW_SLOTS + i], *ty, "source field {i}");
+        assert_eq!(p.provenance.as_slice()[RAW_SLOTS + i].name, *name, "source field {i}");
+        assert_eq!(p.slot_layout.as_slice()[RAW_SLOTS + i], *ty, "source field {i}");
     }
 }
 
@@ -448,7 +448,7 @@ fn a_key_the_object_does_not_have_is_a_compile_error_unless_the_object_is_open()
         let e = err(vec![code(0, r#"geo = {city: "x", country: "y"};"#), read.clone()]);
         assert!(
             e.iter()
-                .any(|e| e.function == Some(1) && e.message.contains("`geo.nosuch` is not a field")),
+                .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("`geo.nosuch` is not a field")),
             "{expr}: {e:?}"
         );
 
@@ -488,7 +488,7 @@ fn assigning_a_scalar_over_a_declared_object_is_a_compile_error() {
     let e = err(vec![json("source.ip: str;"), code(1, r#"source = "x";"#)]);
     assert!(
         e.iter()
-            .any(|e| e.function == Some(1) && e.message.contains("is str, not {ip: str, ...}")),
+            .any(|e| e.function == Some(FunctionId::new(1)) && e.message.contains("is str, not {ip: str, ...}")),
         "{e:?}"
     );
 }
@@ -504,7 +504,7 @@ fn a_path_under_a_declared_scalar_is_a_compile_error() {
     ]);
     assert!(
         e.iter()
-            .any(|e| e.function == Some(2) && e.message.contains("`host` is str and has no fields")),
+            .any(|e| e.function == Some(FunctionId::new(2)) && e.message.contains("`host` is str and has no fields")),
         "{e:?}"
     );
 }
@@ -590,7 +590,12 @@ fn a_realistic_pipeline_compiles() {
     // splits it into an object that keeps the key's other keys (rule 3): that split is the rename's one instruction.
     // The name it leaves costs nothing (rule 6).
     let source = p.tree.object("source").and_then(|o| o.unclaimed);
-    let split: Vec<_> = p.instrs.iter().filter(|i| i.function == 1).map(|i| i.out).collect();
+    let split: Vec<_> = p
+        .instrs
+        .iter()
+        .filter(|i| i.function == FunctionId::new(1))
+        .map(|i| i.out)
+        .collect();
     assert_eq!(
         split,
         source.into_iter().collect::<Vec<_>>(),
@@ -613,7 +618,7 @@ fn an_undeclared_field_is_refused_where_it_is_read() {
         (2, "if (flag) { y = 1; }", "condition is a variant"),
     ] {
         let e = err(vec![json(""), code(step, read)]);
-        assert_eq!(e[0].function, Some(step), "{e:?}");
+        assert_eq!(e[0].function, Some(FunctionId::new(step)), "{e:?}");
         assert!(e[0].message.contains(want), "{e:?}");
         assert!(e[0].message.contains("give it a type first"), "{e:?}");
     }
@@ -637,7 +642,7 @@ fn a_variant_is_refused_where_it_is_read() {
             ),
             code(step, read),
         ]);
-        assert_eq!(e[0].function, Some(step), "{e:?}");
+        assert_eq!(e[0].function, Some(FunctionId::new(step)), "{e:?}");
         assert!(e[0].message.contains(name), "{e:?}");
         assert!(e[0].message.contains("give it a type first"), "{e:?}");
     }
@@ -691,7 +696,7 @@ fn unroll_on_a_non_array_field_is_a_compile_error() {
 // ---------------------------------------------------------------------------
 
 /// A csv parser step, for the tests of the step itself.
-fn csv(id: FunctionId, headers: &[&str], declared: &[(&str, DataType)]) -> Step {
+fn csv(id: u32, headers: &[&str], declared: &[(&str, DataType)]) -> Step {
     func(
         id,
         FunctionKind::Parser {
@@ -765,6 +770,85 @@ fn a_csv_step_column_is_one_key_unless_it_splits_dots() {
     }
 }
 
+/// A CSV step over `_raw` whose columns are `names`, each a `str`, with dots in a name splitting it into a path.
+fn csv_step(names: &[&str]) -> Step {
+    func(
+        0,
+        FunctionKind::Parser {
+            input: "_raw".into(),
+            into: "$".into(),
+            kind: ParserKind::Csv(smeltr::plan::config::CsvConfig {
+                headers: names.iter().map(|n| Some(n.to_string())).collect(),
+                split_dots: true,
+                ..Default::default()
+            }),
+            declared: names
+                .iter()
+                .map(|n| DeclaredField {
+                    name: n.to_string(),
+                    ty: DataType::Str,
+                    time_source: None,
+                })
+                .collect(),
+        },
+    )
+}
+
+/// A parser writes a `__` field the engine does not use, as an Eval may, and a later step reads it.
+#[test]
+fn a_csv_column_writes_an_internal_field_the_engine_does_not_use() {
+    let plan = ok(vec![csv_step(&["id", "__version"]), code(1, "v = __version;")]);
+    let mut env = Env::new();
+    let mut b = raw_batch(&plan, &["7,2.1"], &mut env.pool);
+    let mut rows = env.run_json(&plan, &mut b);
+    rows[0].as_object_mut().expect("an object").remove("_raw");
+    assert_eq!(rows[0], serde_json::json!({"id": "7", "v": "2.1"}));
+    b.reclaim(&mut env.pool);
+}
+
+/// A parser inside a function writes a local, which the compiler renames with a temporary's prefix; the reserved-name
+/// check must not refuse it.
+#[test]
+fn a_csv_parse_into_a_local_of_a_function_compiles() {
+    ok(vec![code(
+        0,
+        r#"function f(s: str): str { let o = {}; Object.assign(o, csv(s, ["a"])); return o.a; } v = f(_raw);"#,
+    )]);
+}
+
+/// A step may not take the names code may not: the prefixes of the compiler's temporaries are reserved, for a
+/// parser's column and a Rename's target alike. `__live` is a name like any other.
+#[test]
+fn a_step_cannot_take_a_name_code_cannot() {
+    for name in ["__inl1", "__loc_x"] {
+        let errs = err(vec![csv_step(&["id", name])]);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("reserves for its own temporaries")),
+            "{name}: {errs:?}"
+        );
+    }
+    ok(vec![csv_step(&["id", "__live"])]);
+    let rename = func(
+        0,
+        FunctionKind::Rename {
+            pairs: vec![("_raw".into(), "__loc_x".into())],
+        },
+    );
+    let errs = err(vec![rename]);
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("reserves for its own temporaries")),
+        "{errs:?}"
+    );
+}
+
+/// A parser may write a source's metadata, as an Eval may.
+#[test]
+fn a_csv_column_writes_a_source_field() {
+    ok(vec![csv_step(&["id", "__source.topic"])]);
+}
+
 /// A header nothing declares is still a column the parse writes: it is a `str` field, read like any other.
 #[test]
 fn a_csv_column_nobody_declared_is_a_str_field() {
@@ -801,7 +885,7 @@ fn a_parser_that_names_fields_from_the_record_declares_whatever_it_likes() {
             },
         );
         assert!(
-            compile(&pipeline(vec![step]), &smeltr::plan::topology::SourceMeta::KAFKA).is_ok(),
+            compile(&pipeline(vec![step]), &smeltr::plan::fields::SourceMeta::KAFKA).is_ok(),
             "{kind:?} names fields from the record, so it must accept this"
         );
     }

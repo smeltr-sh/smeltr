@@ -88,7 +88,7 @@
     "name": "smeltr_source_poll_failures_total",
     "kind": "counter",
     "labels": ["source"],
-    "what": "Reads of the source that failed. The source is read again after a wait, and what it has not delivered stays uncommitted there."
+    "what": "Reads of the source that failed. The source is read again after a wait, and what is not yet delivered stays uncommitted there."
   },
   {
     "group": "Sources",
@@ -371,6 +371,13 @@
     "what": "Mean round trip to the brokers in seconds. Kafka only."
   },
   {
+    "group": "Destinations",
+    "name": "smeltr_destination_client_full_total",
+    "kind": "counter",
+    "labels": ["destination"],
+    "what": "Hand-overs the Kafka client's queue was too full to take, each sent again after a backoff. Stays 0 while the destination's queue holds no more than its share of the worker's memory. Kafka only."
+  },
+  {
     "group": "Memory",
     "name": "smeltr_memory_budget_bytes",
     "kind": "gauge",
@@ -400,24 +407,24 @@
   },
   {
     "group": "Memory",
-    "name": "smeltr_destination_pool_bytes",
+    "name": "smeltr_destination_shared_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes the destination queues sized to the worker's memory have borrowed above their reserves. At smeltr_destination_pool_budget_bytes, memory is what holds them back."
+    "what": "Bytes the destination queues sized to the worker's memory have borrowed above their reserves. At smeltr_destination_shared_memory_budget_bytes, they can borrow no more."
   },
   {
     "group": "Memory",
-    "name": "smeltr_destination_pool_budget_bytes",
+    "name": "smeltr_destination_shared_memory_budget_bytes",
     "kind": "gauge",
     "labels": [],
     "what": "The most the destination queues sized to the worker's memory may borrow above their reserves, together."
   },
   {
     "group": "Memory",
-    "name": "smeltr_receiver_pool_bytes",
+    "name": "smeltr_source_shared_memory_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "Bytes the receivers sized to the worker's memory have borrowed from the pool they share. At smeltr_receiver_pool_budget_bytes, memory is what holds them back."
+    "what": "Bytes the sources sized to the worker's memory have borrowed from the memory they share, above their reserves. At smeltr_source_shared_memory_budget_bytes, they can borrow no more."
   },
   {
     "group": "Memory",
@@ -428,10 +435,10 @@
   },
   {
     "group": "Memory",
-    "name": "smeltr_receiver_pool_budget_bytes",
+    "name": "smeltr_source_shared_memory_budget_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "The most the receivers sized to the worker's memory may borrow above their reserves, together."
+    "what": "The most the sources sized to the worker's memory may borrow above their reserves, together."
   },
   {
     "group": "Memory",

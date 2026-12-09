@@ -38,8 +38,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::outbound;
+use super::secrets::Secret;
 use super::store::{Store, StoreError};
-use crate::io::discovery::{check_url, said};
+use crate::io::discovery::check_url;
+use crate::io::http::said;
 
 pub const ENABLED_KEY: &str = "agents.enabled";
 pub const PROVIDER_KEY: &str = "agents.provider";
@@ -50,7 +52,7 @@ pub const KEEP_DAYS_KEY: &str = "agents.keep_days";
 pub const CONTEXT_KEY: &str = "agents.context_tokens";
 
 /// How many days a conversation nobody adds to is kept, unless an administrator sets otherwise.
-pub const DEFAULT_KEEP_DAYS: u32 = 90;
+const DEFAULT_KEEP_DAYS: u32 = 90;
 
 /// How long one answer may take. A model writing a long answer whole, not streamed, takes minutes.
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -69,7 +71,7 @@ const ANTHROPIC_COMPACTION: &str = "compact-2026-01-12";
 
 /// The tokens a model's context holds, unless an administrator sets otherwise or Anthropic says: what every
 /// current model holds at least.
-pub const DEFAULT_CONTEXT: u64 = 200_000;
+const DEFAULT_CONTEXT: u64 = 200_000;
 
 /// The fewest and most tokens a context may be set to.
 pub const CONTEXT_RANGE: std::ops::RangeInclusive<u64> = 4_096..=10_000_000;
@@ -108,7 +110,7 @@ impl Provider {
         }
     }
 
-    pub fn parse(text: &str) -> Option<Provider> {
+    fn parse(text: &str) -> Option<Provider> {
         [Provider::Anthropic, Provider::OpenAi, Provider::OpenAiCompatible]
             .into_iter()
             .find(|p| p.as_str() == text)
@@ -116,31 +118,17 @@ impl Provider {
 }
 
 /// What an administrator set under Admin › System › AI agents.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub provider: Provider,
     pub endpoint: String,
     pub model: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<Secret>,
     /// How many days a conversation nobody adds to is kept.
     pub keep_days: u32,
     /// The tokens the model's context holds.
     pub context: u64,
-}
-
-impl std::fmt::Debug for Settings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Settings")
-            .field("enabled", &self.enabled)
-            .field("provider", &self.provider)
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
-            .field("api_key_set", &self.api_key.is_some())
-            .field("keep_days", &self.keep_days)
-            .field("context", &self.context)
-            .finish()
-    }
 }
 
 impl Settings {
@@ -154,7 +142,7 @@ impl Settings {
             provider: provider.as_deref().and_then(Provider::parse).unwrap_or_default(),
             endpoint: store.setting(ENDPOINT_KEY)?.unwrap_or_default(),
             model: store.setting(MODEL_KEY)?.unwrap_or_default(),
-            api_key: store.opened_setting(API_KEY_KEY)?.filter(|k| !k.is_empty()),
+            api_key: store.opened_setting(API_KEY_KEY)?,
             keep_days: store
                 .setting(KEEP_DAYS_KEY)?
                 .and_then(|d| d.parse().ok())
@@ -187,34 +175,23 @@ pub fn on(store: &Store) -> Result<bool, StoreError> {
 }
 
 /// One model at one endpoint, and the key it is asked with.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Endpoint {
     pub provider: Provider,
     pub url: String,
     pub model: String,
-    pub api_key: String,
+    pub api_key: Secret,
     /// The tokens the model's context holds.
     pub context: u64,
 }
 
-impl std::fmt::Debug for Endpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Endpoint")
-            .field("provider", &self.provider)
-            .field("url", &self.url)
-            .field("model", &self.model)
-            .field("context", &self.context)
-            .finish_non_exhaustive()
-    }
-}
-
 /// A tool the model may call.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Tool {
-    pub name: String,
-    pub description: String,
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) description: String,
     /// JSON Schema for the tool's input object.
-    pub input_schema: Value,
+    pub(crate) input_schema: Value,
 }
 
 /// A tool call the model made.
@@ -222,7 +199,7 @@ pub struct Tool {
 pub struct Call {
     /// What the result is sent back under.
     pub id: String,
-    pub name: String,
+    pub(crate) name: String,
     pub input: Value,
 }
 
@@ -287,7 +264,7 @@ fn readable(turns: &[Turn]) -> std::borrow::Cow<'_, [Turn]> {
 
 /// Why the model stopped.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Stop {
+pub(crate) enum Stop {
     /// It said what it had to say.
     Done,
     /// It waits on the results of its calls.
@@ -322,9 +299,9 @@ pub enum Effort {
 }
 
 impl Effort {
-    pub const ALL: [Effort; 5] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max];
+    const ALL: [Effort; 5] = [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh, Effort::Max];
 
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Effort::Low => "low",
             Effort::Medium => "medium",
@@ -340,7 +317,7 @@ impl Effort {
 pub struct Reply {
     pub text: String,
     pub calls: Vec<Call>,
-    pub stop: Stop,
+    pub(crate) stop: Stop,
     pub usage: Usage,
     /// The answer as the provider wrote it, sent back unchanged in a later [`Turn::Answered`].
     native: Value,
@@ -371,28 +348,28 @@ impl Reply {
 /// What the model is asked.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
-    pub system: &'a str,
-    pub turns: &'a [Turn],
-    pub tools: &'a [Tool],
+    pub(crate) system: &'a str,
+    pub(crate) turns: &'a [Turn],
+    pub(crate) tools: &'a [Tool],
     /// The most the answer may spend, thinking included.
-    pub max_tokens: u32,
+    pub(crate) max_tokens: u32,
     /// Whether the model may think before it answers, where the provider lets it be asked.
-    pub think: bool,
+    pub(crate) think: bool,
     /// Whether the older turns may be summarized once a request passes three quarters of the model's context. A
     /// model that refuses to is asked again without.
-    pub compact: bool,
-    pub effort: Option<Effort>,
+    pub(crate) compact: bool,
+    pub(crate) effort: Option<Effort>,
     /// What OpenAI keeps one conversation's requests together in its cache by: the conversation's id.
-    pub cache_key: Option<&'a str>,
+    pub(crate) cache_key: Option<&'a str>,
     /// Who is asking, as a hash OpenAI tells people apart by for abuse without learning who they are.
-    pub person: Option<&'a str>,
+    pub(crate) person: Option<&'a str>,
     /// Where the answer's text goes as the model writes it. The provider is asked for a stream when there is one.
-    pub heard: Option<Heard<'a>>,
+    pub(crate) heard: Option<Heard<'a>>,
 }
 
 /// What hears an answer's text as it is written, a piece at a time.
 #[derive(Clone, Copy)]
-pub struct Heard<'a>(pub &'a (dyn Fn(&str) + Send + Sync));
+pub(crate) struct Heard<'a>(pub(crate) &'a (dyn Fn(&str) + Send + Sync));
 
 impl std::fmt::Debug for Heard<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -450,7 +427,7 @@ impl Model for Client {
         // A model too old for compaction, or a provider's endpoint that does not offer it, is asked again without,
         // and the leader writes its summaries from then on.
         let answer = match self.send(request).await {
-            Err(why) if request.compact && refused_compaction(&why) => {
+            Err(failed) if request.compact && failed.refused_compaction() => {
                 self.refused.store(true, Ordering::Relaxed);
                 self.send(Request {
                     compact: false,
@@ -483,7 +460,7 @@ impl Model for Client {
 
 /// The ask for a summary of the conversation, to carry on from in place of it. The last answer and what followed
 /// it are still read after the summary ([`readable`]).
-pub const SUMMARIZE: &str = "Summarize the conversation so far for yourself, to carry on from in place of it. You \
+pub(crate) const SUMMARIZE: &str = "Summarize the conversation so far for yourself, to carry on from in place of it. You \
     will still read your last answer and what followed it. Write these sections, each under its name as a \
     heading:\n\
     1. Request: what the person asked for, and why.\n\
@@ -496,7 +473,7 @@ pub const SUMMARIZE: &str = "Summarize the conversation so far for yourself, to 
     Write the summary only, and call no tool.";
 
 /// The most a summary may spend.
-pub const SUMMARY_TOKENS: u32 = 8_000;
+pub(crate) const SUMMARY_TOKENS: u32 = 8_000;
 
 impl Client {
     /// `reply`, saying what made it.
@@ -521,7 +498,7 @@ impl Client {
     }
 
     /// `request` in the provider's terms, and what it answered.
-    async fn send(&self, request: Request<'_>) -> Result<Value, String> {
+    async fn send(&self, request: Request<'_>) -> Result<Value, EndpointError> {
         let Endpoint {
             provider,
             model,
@@ -535,7 +512,7 @@ impl Client {
                 let mut call = self
                     .client
                     .post(&url)
-                    .header("x-api-key", api_key)
+                    .header("x-api-key", api_key.expose())
                     .header("anthropic-version", ANTHROPIC_VERSION);
                 // A summary already in the conversation is read only under the beta it was written under.
                 let summarized = request
@@ -555,7 +532,7 @@ impl Client {
             }
             Provider::OpenAi => {
                 let url = format!("{}/v1/responses", self.base);
-                let call = self.client.post(&url).bearer_auth(api_key);
+                let call = self.client.post(&url).bearer_auth(api_key.expose());
                 self.answered(
                     call,
                     &url,
@@ -566,7 +543,7 @@ impl Client {
             }
             Provider::OpenAiCompatible => {
                 let url = format!("{}/chat/completions", self.base);
-                let call = self.client.post(&url).bearer_auth(api_key);
+                let call = self.client.post(&url).bearer_auth(api_key.expose());
                 self.answered(call, &url, compatible_body(model, request), request.heard)
                     .await
             }
@@ -581,7 +558,7 @@ impl Client {
         url: &str,
         mut body: Value,
         heard: Option<Heard<'_>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, EndpointError> {
         let Some(heard) = heard else {
             return post(call, url, &body).await;
         };
@@ -592,7 +569,7 @@ impl Client {
         let response = sent(json_body(call, &body), url).await?;
         let mut folded = Folded::new(self.endpoint.provider);
         events(response, url, |data| folded.add(data, heard)).await?;
-        folded.answer()
+        Ok(folded.answer()?)
     }
 }
 
@@ -685,8 +662,10 @@ impl Folded {
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => self.answer = event["message"].clone(),
             "content_block_start" => {
-                let blocks = self.answer["content"]
-                    .as_array_mut()
+                let blocks = self
+                    .answer
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
                     .ok_or("the endpoint streamed a block before its message")?;
                 if blocks.len() != at {
                     return Err("the endpoint streamed its blocks out of order".to_string());
@@ -703,32 +682,39 @@ impl Folded {
                 if delta["type"] == "text_delta" {
                     (heard.0)(delta["text"].as_str().unwrap_or_default());
                 }
-                let block = self.answer["content"]
-                    .get_mut(at)
-                    .ok_or("the endpoint streamed into a block it never started")?;
+                let block = self.block(at)?;
                 // Text, thinking, a signature, a summary: each piece adds to the block's field of the same name.
                 for (field, piece) in delta.as_object().into_iter().flatten().filter(|(k, _)| *k != "type") {
                     match piece.as_str() {
-                        Some(piece) => append(&mut block[field], piece),
-                        None => block[field] = piece.clone(),
+                        Some(piece) => append(block.entry(field.clone()).or_insert(Value::Null), piece),
+                        None => _ = block.insert(field.clone(), piece.clone()),
                     }
                 }
             }
             "content_block_stop" => {
                 if let Some(input) = self.input.remove(&at) {
-                    self.answer["content"][at]["input"] = match input.trim() {
+                    let input = match input.trim() {
                         "" => json!({}),
                         input => serde_json::from_str(input)
                             .map_err(|e| format!("the endpoint streamed a tool input that is not JSON: {e}"))?,
                     };
+                    self.block(at)?.insert("input".to_string(), input);
                 }
             }
             "message_delta" => {
+                let answer = self
+                    .answer
+                    .as_object_mut()
+                    .ok_or("the endpoint streamed the end of a message it never started")?;
                 for (field, value) in event["delta"].as_object().into_iter().flatten() {
-                    self.answer[field] = value.clone();
+                    answer.insert(field.clone(), value.clone());
                 }
-                for (field, value) in event["usage"].as_object().into_iter().flatten() {
-                    self.answer["usage"][field] = value.clone();
+                if let Some(more) = event["usage"].as_object() {
+                    match answer.entry("usage").or_insert(Value::Null) {
+                        Value::Object(usage) => usage.extend(more.clone()),
+                        usage @ Value::Null => *usage = Value::Object(more.clone()),
+                        _ => return Err("the endpoint streamed usage that is not an object".to_string()),
+                    }
                 }
             }
             "message_stop" => self.done = true,
@@ -736,6 +722,16 @@ impl Folded {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Block `at` of the answer. The stream must have started it: a block it never started is an error that ends the
+    /// turn.
+    fn block(&mut self, at: usize) -> Result<&mut serde_json::Map<String, Value>, String> {
+        self.answer
+            .get_mut("content")
+            .and_then(|blocks| blocks.get_mut(at))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| "the endpoint streamed into a block it never started".to_string())
     }
 
     /// OpenAI's last event carries the whole response.
@@ -778,7 +774,11 @@ impl Folded {
                 message["tool_calls"] = json!([]);
             }
             let calls = message["tool_calls"].as_array_mut().expect("set just above");
-            while calls.len() <= at {
+            // An index is a call already started or the next one, so no index can make the list longer by more than one.
+            if at > calls.len() {
+                return Err("the endpoint streamed its tool calls out of order".to_string());
+            }
+            if at == calls.len() {
                 calls.push(json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
             }
             let kept = &mut calls[at];
@@ -817,10 +817,39 @@ fn streamed_error(error: &Value) -> String {
     }
 }
 
-/// Whether `why`, what [`post`] said, is an endpoint refusing the request for its compaction.
-fn refused_compaction(why: &str) -> bool {
-    let why = why.to_ascii_lowercase();
-    why.contains(" answered 400") && (why.contains("compact") || why.contains("context_management"))
+/// Why asking an endpoint failed. Each holds what a person is told.
+#[derive(Debug)]
+enum EndpointError {
+    /// The endpoint answered with this status, which is not a success.
+    Answered(reqwest::StatusCode, String),
+    /// It was not reached, or its answer could not be read.
+    Unread(String),
+}
+
+impl EndpointError {
+    /// Whether the endpoint answered 400 because of the compaction setting the request carried, which the caller then
+    /// asks again without. Only the answer's own text says so: it names `compact` or `context_management`.
+    fn refused_compaction(&self) -> bool {
+        let EndpointError::Answered(reqwest::StatusCode::BAD_REQUEST, why) = self else {
+            return false;
+        };
+        let why = why.to_ascii_lowercase();
+        why.contains("compact") || why.contains("context_management")
+    }
+}
+
+impl From<String> for EndpointError {
+    fn from(why: String) -> Self {
+        EndpointError::Unread(why)
+    }
+}
+
+impl From<EndpointError> for String {
+    fn from(failed: EndpointError) -> Self {
+        match failed {
+            EndpointError::Answered(_, why) | EndpointError::Unread(why) => why,
+        }
+    }
 }
 
 /// Ask `endpoint` for a short answer, so a setting whose key, model or URL cannot work is found when it is saved.
@@ -865,11 +894,11 @@ pub async fn context_of(endpoint: &Endpoint) -> Option<u64> {
 #[serde(rename_all = "camelCase")]
 pub struct Listed {
     pub id: String,
-    pub name: String,
+    pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_tokens: Option<u64>,
+    context_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub efforts: Option<Vec<Effort>>,
+    efforts: Option<Vec<Effort>>,
 }
 
 /// The most pages of Anthropic's model list read: far more models than it has.
@@ -938,11 +967,11 @@ async fn models_get(endpoint: &Endpoint, path: &str) -> Result<Value, String> {
     let call = match endpoint.provider {
         Provider::Anthropic => client
             .get(&url)
-            .header("x-api-key", &endpoint.api_key)
+            .header("x-api-key", endpoint.api_key.expose())
             .header("anthropic-version", ANTHROPIC_VERSION),
-        Provider::OpenAi | Provider::OpenAiCompatible => client.get(&url).bearer_auth(&endpoint.api_key),
+        Provider::OpenAi | Provider::OpenAiCompatible => client.get(&url).bearer_auth(endpoint.api_key.expose()),
     };
-    send_json(call, &url).await
+    Ok(send_json(call, &url).await?)
 }
 
 /// Whether `url` may name a model endpoint: the rule an OIDC issuer follows, https unless it is on this host.
@@ -951,7 +980,7 @@ pub fn check_endpoint(url: &str) -> Result<(), String> {
 }
 
 /// POST `body` to `url` and read the answer, to [`MAX_ANSWER`].
-async fn post(request: reqwest::RequestBuilder, url: &str, body: &Value) -> Result<Value, String> {
+async fn post(request: reqwest::RequestBuilder, url: &str, body: &Value) -> Result<Value, EndpointError> {
     send_json(json_body(request, body), url).await
 }
 
@@ -962,15 +991,15 @@ fn json_body(request: reqwest::RequestBuilder, body: &Value) -> reqwest::Request
 }
 
 /// Send `request` to `url` and read the answer, to [`MAX_ANSWER`].
-async fn send_json(request: reqwest::RequestBuilder, url: &str) -> Result<Value, String> {
+async fn send_json(request: reqwest::RequestBuilder, url: &str) -> Result<Value, EndpointError> {
     let answer = outbound::read(sent(request, url).await?, MAX_ANSWER)
         .await
         .map_err(|e| format!("{url}: {e}"))?;
-    serde_json::from_slice(&answer).map_err(|e| format!("{url} answered something that is not JSON: {e}"))
+    Ok(serde_json::from_slice(&answer).map_err(|e| format!("{url} answered something that is not JSON: {e}"))?)
 }
 
 /// Send `request` to `url`, and its answer unread when it succeeded, or what its refusal says.
-async fn sent(request: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Response, String> {
+async fn sent(request: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Response, EndpointError> {
     let response = request
         .send()
         .await
@@ -982,7 +1011,7 @@ async fn sent(request: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Re
     let answer = outbound::read(response, MAX_ANSWER)
         .await
         .map_err(|e| format!("{url}: {e}"))?;
-    Err(refusal(url, status, &answer))
+    Err(EndpointError::Answered(status, refusal(url, status, &answer)))
 }
 
 /// What `url` refusing with `status` and `answer` says. The provider's own sentence says what is wrong: a bad key,
@@ -1339,7 +1368,8 @@ fn compatible_reply(answer: Value) -> Result<Reply, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use crate::sync::Mutex;
+    use std::sync::Arc;
 
     use super::*;
 
@@ -1357,8 +1387,8 @@ mod tests {
                 move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
                     let (kept, answers) = (kept.clone(), answers.clone());
                     async move {
-                        kept.lock().unwrap().push((headers, body));
-                        let next = answers.lock().unwrap().next().expect("an answer for each request");
+                        kept.lock().push((headers, body));
+                        let next = answers.lock().next().expect("an answer for each request");
                         match next.get("status_code").and_then(Value::as_u64) {
                             Some(code) => (
                                 axum::http::StatusCode::from_u16(code as u16).unwrap(),
@@ -1381,7 +1411,7 @@ mod tests {
             provider,
             url: url.to_string(),
             model: "m-1".to_string(),
-            api_key: "k-1".to_string(),
+            api_key: Secret::from("k-1".to_string()),
             context: DEFAULT_CONTEXT,
         }
     }
@@ -1466,7 +1496,7 @@ mod tests {
         assert_eq!(second.text, "orders runs in shared.");
         assert_eq!(second.stop, Stop::Done);
 
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         let (headers, body) = &seen[1];
         assert_eq!(headers["x-api-key"], "k-1");
         assert_eq!(headers["anthropic-version"], ANTHROPIC_VERSION);
@@ -1528,7 +1558,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let messages = seen.lock().unwrap()[0].1["messages"].clone();
+        let messages = seen.lock()[0].1["messages"].clone();
         assert_eq!(messages.as_array().unwrap().len(), 2);
         assert_eq!(messages[0]["content"][0], summary);
     }
@@ -1546,6 +1576,14 @@ mod tests {
             person: None,
             heard: None,
         }
+    }
+
+    #[test]
+    fn an_endpoint_prints_no_part_of_its_key() {
+        let mut asked = endpoint(Provider::Anthropic, "https://api.example.com");
+        asked.api_key = Secret::from("sk-s3cret".to_string());
+        let printed = format!("{asked:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]
@@ -1607,7 +1645,7 @@ mod tests {
         assert_eq!(reply.stop, Stop::Compacted);
         assert_eq!(reply.text, "They asked about shared.");
         assert_eq!(reply.usage.output, 40);
-        let edit = seen.lock().unwrap()[0].1["context_management"]["edits"][0].clone();
+        let edit = seen.lock()[0].1["context_management"]["edits"][0].clone();
         assert_eq!(edit["pause_after_compaction"], true);
         assert_eq!(edit["instructions"], SUMMARIZE);
 
@@ -1653,7 +1691,7 @@ mod tests {
         ];
         let model = model(endpoint(Provider::OpenAi, &base)).unwrap();
         model.ask(short(&turns)).await.unwrap();
-        let input = seen.lock().unwrap()[0].1["input"].clone();
+        let input = seen.lock()[0].1["input"].clone();
         assert_eq!(input, json!([summary, {"role": "user", "content": "And else?"}]));
     }
 
@@ -1754,8 +1792,8 @@ mod tests {
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                 let (kept, streams) = (kept.clone(), streams.clone());
                 async move {
-                    kept.lock().unwrap().push(body);
-                    let events = streams.lock().unwrap().next().expect("a stream for each request");
+                    kept.lock().push(body);
+                    let events = streams.lock().next().expect("a stream for each request");
                     let text: String = events
                         .iter()
                         .map(|e| match e.as_str() {
@@ -1776,7 +1814,7 @@ mod tests {
     /// `model` asked "Hi" with a tool, the answer it gave, and the text it was heard writing.
     async fn streamed(model: &dyn Model) -> (Result<Reply, String>, String) {
         let heard = Mutex::new(String::new());
-        let ear = |text: &str| heard.lock().unwrap().push_str(text);
+        let ear = |text: &str| heard.lock().push_str(text);
         let turns = [Turn::Asked(vec![Said::Text("Hi".to_string())])];
         let reply = model
             .ask(Request {
@@ -1792,7 +1830,7 @@ mod tests {
                 heard: Some(Heard(&ear)),
             })
             .await;
-        let heard = heard.lock().unwrap().clone();
+        let heard = heard.lock().clone();
         (reply, heard)
     }
 
@@ -1844,7 +1882,7 @@ mod tests {
         };
         assert_eq!(reply.unwrap(), expected);
         assert_eq!(heard, "Let me look.");
-        assert_eq!(seen.lock().unwrap()[0]["stream"], true);
+        assert_eq!(seen.lock()[0]["stream"], true);
         // A stream cut off part way is no answer.
         let (cut, _) = streamed(model.as_ref()).await;
         assert!(cut.unwrap_err().contains("ended before its answer did"));
@@ -1913,10 +1951,91 @@ mod tests {
             ..compatible_reply(whole).unwrap()
         };
         assert_eq!((reply.unwrap(), heard.as_str()), (expected, "Looking."));
-        assert_eq!(
-            seen.lock().unwrap()[0]["stream_options"],
-            json!({"include_usage": true})
-        );
+        assert_eq!(seen.lock()[0]["stream_options"], json!({"include_usage": true}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compatible_service_that_skips_a_call_index_is_refused() {
+        let call = json!({"index": 4_000_000_000_u64, "id": "call_1", "function": {"name": "list_pipelines"}});
+        let stream = vec![
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": null}]}),
+            json!("[DONE]"),
+        ];
+        let (base, _) = serve_events("/compat/v1/chat/completions", vec![stream]).await;
+        let model = model(endpoint(Provider::OpenAiCompatible, &format!("{base}/compat/v1"))).unwrap();
+        let (reply, _) = streamed(model.as_ref()).await;
+        assert_eq!(reply.unwrap_err(), "the endpoint streamed its tool calls out of order");
+    }
+
+    /// The error of the first event an Anthropic stream of `events` refuses, if it refuses one.
+    fn fold_anthropic(events: &[Value]) -> Result<(), String> {
+        let mut folded = Folded::new(Provider::Anthropic);
+        events
+            .iter()
+            .try_for_each(|event| folded.add(&event.to_string(), Heard(&|_: &str| {})))
+    }
+
+    #[test]
+    fn a_malformed_anthropic_stream_is_refused() {
+        let started = json!({"type": "message_start", "message": {"content": [], "usage": {"input_tokens": 1}}});
+        let cases = [
+            (
+                "a tool input for a block never started",
+                vec![
+                    started.clone(),
+                    json!({"type": "content_block_delta", "index": 5, "delta": {"type": "input_json_delta", "partial_json": "{}"}}),
+                    json!({"type": "content_block_stop", "index": 5}),
+                ],
+                "the endpoint streamed into a block it never started",
+            ),
+            (
+                "a block that is not an object",
+                vec![
+                    started.clone(),
+                    json!({"type": "content_block_start", "index": 0, "content_block": "text"}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}}),
+                ],
+                "the endpoint streamed into a block it never started",
+            ),
+            (
+                "a message that is not an object",
+                vec![
+                    json!({"type": "message_start", "message": "msg_1"}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+                ],
+                "the endpoint streamed the end of a message it never started",
+            ),
+            (
+                "a message's end before its start",
+                vec![json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})],
+                "the endpoint streamed the end of a message it never started",
+            ),
+            (
+                "usage that is not an object",
+                vec![
+                    json!({"type": "message_start", "message": {"content": [], "usage": 3}}),
+                    json!({"type": "message_delta", "usage": {"output_tokens": 2}}),
+                ],
+                "the endpoint streamed usage that is not an object",
+            ),
+        ];
+        for (case, events, refused) in cases {
+            assert_eq!(fold_anthropic(&events), Err(refused.to_string()), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_anthropic_message_with_null_usage_takes_the_usage_its_end_sends() {
+        let mut folded = Folded::new(Provider::Anthropic);
+        let events = [
+            json!({"type": "message_start", "message": {"content": [], "usage": null}}),
+            json!({"type": "message_delta", "usage": {"output_tokens": 2}}),
+            json!({"type": "message_stop"}),
+        ];
+        for event in events {
+            folded.add(&event.to_string(), Heard(&|_: &str| {})).unwrap();
+        }
+        assert_eq!(folded.answer().unwrap()["usage"], json!({"output_tokens": 2}));
     }
 
     #[test]
@@ -2001,7 +2120,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         // A summary keeps the last answer before it.
         assert_eq!(
             seen[0].1["messages"],
@@ -2071,7 +2190,7 @@ mod tests {
             (reply.model.as_deref(), reply.context),
             (Some("m-1"), Some(DEFAULT_CONTEXT))
         );
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(seen[0].1["context_management"]["edits"][0]["type"], "compact_20260112");
         assert!(seen[1].1.get("context_management").is_none());
         assert!(seen[1].0.get("anthropic-beta").is_none());
@@ -2102,7 +2221,7 @@ mod tests {
         assert_eq!(second.text, "orders runs in shared.");
         assert_eq!(second.stop, Stop::Done);
 
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         let (headers, body) = &seen[1];
         assert_eq!(headers["authorization"], "Bearer k-1");
         assert_eq!(body["store"], false);
@@ -2139,7 +2258,7 @@ mod tests {
         assert_eq!(first.usage, Usage { input: 11, output: 6 });
         assert_eq!(second.text, "orders runs in shared.");
 
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         let (headers, body) = &seen[1];
         assert_eq!(headers["authorization"], "Bearer k-1");
         assert_eq!(body["messages"][0], json!({"role": "system", "content": "Be brief."}));

@@ -10,13 +10,13 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # RUSTSEC advisories are denied by default; list an id here, with the reason
 # and the date, only when the fix is not yet available.
 ignore = [
-    # 2026-10-09: the Marvin timing attack on `rsa`, through russh's RSA host and user keys for SFTP. No fixed
-    # release exists. Recovering a key needs many timed decryptions; an SSH client only signs, once per sign-in.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; SFTP's RSA keys need it" },
     # 2026-11-17: chrono is unmaintained, and humantime with it. Neither has a bug filed, and smeltr uses neither
     # itself: arrow, parquet, object_store and russh-sftp bring them. Each entry leaves once those move off chrono.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; arrow, parquet, object_store and russh-sftp need it" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained with chrono; object_store needs it" },
+    # 2026-12-05: paste is unmaintained. Only parquet 58, through iceberg in the tests, brings it; it leaves when
+    # iceberg moves to parquet 60.
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; parquet 58, through iceberg in the tests, needs it" },
 ]
 
 [licenses]
@@ -30,7 +30,7 @@ ignore = [
 # a reproduced notice; SSLeay's clause 3 asks that an acknowledgment
 # accompany any advertising of the features it provides.
 allow = [
-    "0BSD", "Apache-2.0", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
     "ISC", "MIT", "MPL-2.0", "OpenSSL", "Unicode-3.0", "Unlicense", "Zlib",
 ]
 confidence-threshold = 0.9
@@ -48,7 +48,6 @@ skip = [
     { crate = "base64@0.22.1", reason = "gix-transport" },
     { crate = "digest@0.10.7", reason = "crc-fast, through object_store" },
     { crate = "crypto-common@0.1.7", reason = "digest 0.10, through crc-fast" },
-    { crate = "generic-array@0.14.7", reason = "crypto-common 0.1, through crc-fast" },
     { crate = "block-buffer@0.10.4", reason = "digest 0.10, through crc-fast and mysql_common" },
     { crate = "sha1@0.10.7", reason = "mysql_common 0.37, through mysql_async" },
     { crate = "nom@7.1.3", reason = "asn1-rs, through x509-parser" },
@@ -57,16 +56,17 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "ahash, through arrow" },
     { crate = "hashbrown@0.14.5", reason = "dashmap, through gix-tempfile" },
     { crate = "hashbrown@0.16.1", reason = "clru through gix-pack, and rsqlite-vfs through rusqlite" },
-    { crate = "itertools@0.13.0", reason = "prost-derive" },
     { crate = "heck@0.4.1", reason = "ouroboros_macro, through apache-avro" },
-    { crate = "zstd@0.13.4", reason = "apache-avro's zstandard, in the tests" },
-    { crate = "zstd-safe@7.4.0", reason = "zstd 0.13, through apache-avro in the tests" },
+    { crate = "zstd@0.13.5", reason = "apache-avro's zstandard, in the tests" },
+    { crate = "zstd-safe@7.4.1", reason = "zstd 0.13, through apache-avro in the tests" },
     { crate = "synstructure@0.13.2", reason = "asn1-rs-derive, through x509-parser" },
     { crate = "syn@2.0.119", reason = "gix-macros, tracing-attributes and other proc macros not yet on syn 3" },
     { crate = "num-bigint@0.4.8", reason = "der-parser, through x509-parser" },
     { crate = "spin@0.9.9", reason = "multer, through axum" },
     { crate = "untrusted@0.7.1", reason = "aws-lc-rs" },
     { crate = "fallible-iterator@0.2.0", reason = "postgres-protocol, through tokio-postgres" },
+    { crate = "getrandom@0.2.17", reason = "rand_core 0.6, through aes-gcm and iceberg in the tests" },
+    { crate = "rand_core@0.6.4", reason = "crypto-common 0.1, through aes-gcm and iceberg in the tests" },
 ]
 wildcards = "deny"
 # One cryptographic provider, and this is what holds it to one. `ring` is an
@@ -75,7 +75,12 @@ wildcards = "deny"
 # that depends on them -- reaches it without a line here changing. Denied
 # rather than asserted: a second provider is otherwise found by reading a
 # lockfile, and a lockfile lists what is optional beside what is built.
-deny = [{ crate = "ring", reason = "smeltr's one provider is AWS-LC; see the design document's Cryptography section" }]
+deny = [
+    # Allowed only where parquet brings it, for its encryption, which only iceberg turns on: iceberg is a
+    # dev-dependency, and a dev-dependency's features reach no build but the tests'.
+    { crate = "ring", wrappers = ["parquet"], reason = "smeltr's one provider is AWS-LC; see the design document's Cryptography section" },
+    { crate = "openssl-src", reason = "librdkafka builds against AWS-LC (openssl-sys's aws-lc-fips); see the same section" },
+]
 
 [sources]
 # crates.io only. A git dependency is how a supply chain acquires an
@@ -83,3 +88,5 @@ deny = [{ crate = "ring", reason = "smeltr's one provider is AWS-LC; see the des
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# One exception, pinned to a commit in Cargo.toml: rdkafka-sys with one build.rs change, until a release has it.
+allow-git = ["https://github.com/smeltr-sh/rust-rdkafka"]

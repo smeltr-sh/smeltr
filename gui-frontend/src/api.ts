@@ -4,6 +4,8 @@
 // is a framework rejection (a request body the handler could not deserialize).
 // Both surface as a thrown error.
 
+import type { ByteSpan } from './errorMarks';
+
 export interface ApiError {
   /** The pipeline this came from, by its id, where one is known. */
   pipeline: string | null;
@@ -25,6 +27,8 @@ export interface ApiError {
   /** The route's delivery rule `field` is a setting of, by its position in
    * the route's `deliver`. */
   rule: number | null;
+  /** The part of `field`'s text at fault, where the compiler places it. */
+  span: ByteSpan | null;
   message: string;
 }
 
@@ -49,9 +53,10 @@ export interface MutationResult {
 }
 
 import { editedBy, suggestBranchName } from './branchNames';
-import { store, stored, storedJson } from './stored';
+import { store, stored } from './stored';
 import { csrf, recheck, session, signedOut, type AccessDto, type AccessLevel } from './session';
 import { bareError, errors, Reported, type Call, type Weight } from './errors.svelte';
+import { heldTable, tableRecords } from './capture';
 
 export function errorText(errors: ApiError[]): string {
   return errors.map((e) => e.message).join('; ');
@@ -103,8 +108,8 @@ export type TlsDto = {
  * credential-valued property in the first map.
  *
  * Properties smeltr sets itself (`brokers`, `groupId`, `compression`,
- * `fetchBytes`, `bufferBytes`, `start`) are refused in both maps, and so are the fetch sizes the worker
- * derives from `fetchBytes` at deployment. */
+ * `start`) are refused in both maps, and so are the fetch and queue sizes the worker
+ * sizes to its memory. */
 export type KafkaProps = {
   properties?: Record<string, string>;
   credentials?: Record<string, SecretRef>;
@@ -153,7 +158,6 @@ export type SourceDto =
       start?: StartPosition;
       /** Where it ends, exclusive. Absent keeps reading. */
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       /** `auto` (absent) detects each record's encoding; anything else is a
        * WHATWG label the save validates. */
       encoding?: string;
@@ -171,7 +175,6 @@ export type SourceDto =
       /** As a Kafka source's. */
       start?: StartPosition;
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       encoding?: string;
     } & StreamReadFormat)
   | (TlsDto &
@@ -238,42 +241,41 @@ export type SourceDto =
         /** Absolute, or under the user's home directory. Absent is the home directory. */
         directory?: string;
       })
-  | (ApiSettings & {
-      id: string;
-      type: 'httpApi';
-      /** The whole address asked, with any fixed query parameters. */
-      url: string;
-      /** Absent is `GET`. */
-      method?: 'GET' | 'POST';
-      /** The JSON every POST carries. Absent is a POST of nothing. */
-      body?: unknown;
-      /** Header name to its value, committed to the config repository. */
-      headers?: Record<string, string>;
-      /** Header name to where its value lives. */
-      credentials?: Record<string, SecretRef>;
-      /** Absent is `body`. */
-      records?: ApiRecords;
-      /** The JSON pointer to the array `array` reads. Absent is an answer that is the array. */
-      recordsAt?: string;
-      /** Whether a poll follows each answer's `Link: rel="next"`. Absent is not. */
-      followLinks?: boolean;
-      /** The query parameter that asks for what happened since a time. Absent reads everything every poll. */
-      sinceParam?: string;
-      /** Seconds before the last poll's start `sinceParam` asks from. Absent is 0. */
-      sinceOverlapSecs?: number;
-      /** The OAuth client it signs in as, with `clientSecret` or `privateKey`. Absent sends only its headers. */
-      clientId?: string;
-      clientSecret?: SecretRef;
-      /** An RSA key as PEM PKCS#8, in place of `clientSecret`. */
-      privateKey?: SecretRef;
-      /** Which of the client's keys `privateKey` is, for a client with several. */
-      keyId?: string;
-      /** Where the token is obtained. A sign-in names `tokenUrl` or `issuer`, never both. */
-      tokenUrl?: string;
-      /** The OpenID issuer whose discovery document names the token endpoint. */
-      issuer?: string;
-      scope?: string;
-    })
+  | (ApiSettings &
+      FramingSettings & {
+        id: string;
+        type: 'httpApi';
+        /** The whole address asked, with any fixed query parameters. */
+        url: string;
+        /** Absent is `GET`. */
+        method?: 'GET' | 'POST';
+        /** The JSON every POST carries. Absent is a POST of nothing. */
+        body?: unknown;
+        /** Header name to its value, committed to the config repository. */
+        headers?: Record<string, string>;
+        /** Header name to where its value lives. */
+        credentials?: Record<string, SecretRef>;
+        /** Whether a poll follows each answer's `Link: rel="next"`. Absent is not. */
+        followLinks?: boolean;
+        /** The query parameter that asks for what happened since a time. Absent reads everything every poll. */
+        sinceParam?: string;
+        /** Seconds before the last poll's start `sinceParam` asks from. Absent is 0. */
+        sinceOverlapSecs?: number;
+        /** The OAuth client it signs in as, with `clientSecret` or `privateKey`. Absent sends only its headers. */
+        clientId?: string;
+        clientSecret?: SecretRef;
+        /** An RSA key as PEM PKCS#8, in place of `clientSecret`. */
+        privateKey?: SecretRef;
+        /** Which of the client's keys `privateKey` is, for a client with several. */
+        keyId?: string;
+        /** Where the token is obtained. A sign-in names `tokenUrl` or `issuer`, never both. */
+        tokenUrl?: string;
+        /** The OpenID issuer whose discovery document names the token endpoint. */
+        issuer?: string;
+        scope?: string;
+        /** As a Kafka source's. */
+        encoding?: string;
+      })
   | (ApiSettings & {
       id: string;
       type: 'oktaLogs';
@@ -288,17 +290,16 @@ export type SourceDto =
       keyId?: string;
     })
   | (ReceiverSettings &
-      ConnectionLimits & {
+      ConnectionLimits &
+      FramingSettings & {
         id: string;
         type: 'httpReceiver';
         /** The path senders POST to. Absent is `/`. */
         path?: string;
         /** Token name to the credential holding a token a sender presents as `Authorization: Bearer`. */
         tokens?: Record<string, SecretRef>;
-        /** Absent is `body`. */
-        records?: ApiRecords;
-        /** The JSON pointer to the array `array` reads. Absent is a body that is the array. */
-        recordsAt?: string;
+        /** As a Kafka source's. */
+        encoding?: string;
       })
   | (ReceiverSettings &
       ConnectionLimits & {
@@ -344,32 +345,19 @@ export type SourceDto =
         sourcetypes?: Record<string, Sourcetype>;
       })
   | (ReceiverSettings &
-      ConnectionLimits & {
-        id: string;
-        type: 'syslogReceiver';
-        /** The networks a sender may connect from, as CIDR blocks such as `10.0.0.0/8`. Syslog carries no token,
-         * so this admits a sender, unless the receiver names authorities a sender's certificate must chain to. */
-        allowFrom?: string[];
-        /** As a Kafka source's. */
-        encoding?: string;
-        /** What senders send over. Absent is `tcp`. Over `udp` each datagram is a message, served without TLS, so it
-         * takes no certificate or authorities and only `allowFrom` admits a sender. */
-        transport?: 'tcp' | 'udp';
-        /** Where a message over TCP ends, as an object source's `lineBreaker`. Absent, at a newline. A message that
-         * starts with a digit 1 to 9 is framed by octet counting, whatever this says. */
-        lineBreaker?: string;
-      })
-  | (ReceiverSettings &
       ConnectionLimits &
       FramingSettings & {
         id: string;
         type: 'socketReceiver';
-        /** As a syslog receiver's: nothing it receives carries a token. */
+        /** The networks a sender may connect from, as CIDR blocks such as `10.0.0.0/8`. Nothing it receives carries a
+         * token, so the receiver needs these, authorities a sender's certificate must chain to, fingerprints it must
+         * match, or a combination; with networks and a certificate check, a sender must connect from a listed network
+         * and present a certificate that passes. */
         allowFrom?: string[];
         /** As a Kafka source's. */
         encoding?: string;
-        /** What senders send over. Absent is `tcp`. Over `udp` each datagram is a record, served without TLS
-         * and cut by no framing. */
+        /** The transport senders use. Absent is `tcp`. Over `udp` each datagram is a record, served without TLS, and
+         * takes no framing but `syslog`. */
         transport?: 'tcp' | 'udp';
       })
   | (SqlConnection & { type: 'postgres' })
@@ -493,7 +481,7 @@ export function sqlStatement(source: SourceDto): Promise<SqlStatementsResult> {
 }
 
 /** Which of OpenTelemetry's signals an OTLP receiver takes or an OTLP destination sends, mirroring
- * `plan::topology::Signal`. */
+ * `plan::fields::Signal`. */
 export type OtlpSignal = 'logs' | 'metrics' | 'traces';
 
 /** The bulk action an Elasticsearch destination writes each document with: what a second document with the same
@@ -511,17 +499,48 @@ export type HttpCompression = Extract<Compression, 'none' | 'gzip'>;
 export type HttpBody = 'lines' | 'jsonArray' | 'single';
 export const COMPRESSIONS: Compression[] = ['none', 'gzip', 'snappy', 'lz4', 'zstd'];
 
+/** Whose code compresses a destination's output, mirroring `config_file::dto::Compressor`. */
+export type Compressor = 'smeltr' | 'librdkafka' | 'parquet';
+
+/** The levels `codec` takes where `by` compresses (`LIMITS`), or undefined for a codec that takes none there. */
+export function compressionLevels(
+  codec: Compression,
+  by: Compressor,
+): { min: number; max: number; default: number } | undefined {
+  if (codec === 'gzip') {
+    if (by === 'librdkafka') return LIMITS.kafkaGzipLevel;
+    if (by === 'parquet') return LIMITS.parquetGzipLevel;
+    return LIMITS.gzipLevel;
+  }
+  if (codec === 'zstd') {
+    if (by === 'librdkafka') return LIMITS.kafkaZstdLevel;
+    if (by === 'parquet') return LIMITS.parquetZstdLevel;
+    return LIMITS.zstdLevel;
+  }
+  if (codec === 'lz4' && by === 'librdkafka') return LIMITS.kafkaLz4Level;
+  return undefined;
+}
+
 /** How many replicas hold a Kafka batch before it counts as delivered, mirroring `config_file::dto::AcksDto`. */
 export const ACKS = ['none', 'one', 'all'] as const;
 export type Acks = (typeof ACKS)[number];
 
 /** Bounds and defaults of the numeric delivery settings, mirroring the
- * newtypes in `config_file::dto` (`BulkBytes`, `FetchBytes`, ...). The Rust
+ * newtypes in `config_file::dto` (`BulkBytes`, `ObjectBytes`, ...). The Rust
  * side is the authority, and `config_file::load`'s
  * `the_gui_offers_the_bounds_a_save_enforces` keeps these equal to it, so the
  * inputs never offer a value the save would reject. */
 export const LIMITS = {
   inFlight: { min: 1, max: 64, default: 4 },
+  /** The levels each codec takes where smeltr, librdkafka or the parquet writer compresses, as
+   * `CompressionDto::levels` gives them. */
+  gzipLevel: { min: 0, max: 3, default: 1 },
+  zstdLevel: { min: 1, max: 22, default: 3 },
+  kafkaGzipLevel: { min: 1, max: 9, default: 6 },
+  kafkaZstdLevel: { min: 1, max: 12, default: 3 },
+  kafkaLz4Level: { min: 0, max: 12, default: 0 },
+  parquetGzipLevel: { min: 1, max: 9, default: 6 },
+  parquetZstdLevel: { min: 1, max: 22, default: 3 },
   maxBulkBytes: { min: 64 * 1024, max: 100 * 1024 * 1024, default: 5 * 1024 * 1024 },
   maxRequestBytes: { min: 4 * 1024, max: 100 * 1024 * 1024, default: 1024 * 1024 },
   /** An HTTP destination's `maxRequestBytes` (`HttpRequestBytes`): one whole batch by default. */
@@ -529,39 +548,33 @@ export const LIMITS = {
   /** A Log Analytics destination's `maxRequestBytes`: at most what the Logs Ingestion API takes in one call. */
   logAnalyticsRequestBytes: { min: 4 * 1024, max: 1024 * 1024, default: 1024 * 1024 },
   /** A receiver's `maxRequestBytes` (`MaxRequestBytes`): at most what one request may hold of its inbox. */
-  receiverRequestBytes: { min: 2048, max: 64 * 1024 * 1024, default: 10 * 1024 * 1024 },
+  receiverRequestBytes: { min: 2048, default: 64 * 1024 * 1024 },
   /** A receiver's `maxConnections` (`ConnectionLimits::MOST`), on each worker. Absent, the worker's budget. */
   maxConnections: { min: 1, max: 1_000_000 },
-  maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
-  stallAfterSecs: { min: 1, max: 120, default: 30 },
-  bufferBytes: { min: 4 * 1024 * 1024, max: 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
+  maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 512 * 1024 * 1024 },
+  stallAfterSecs: { min: 1, max: 3600, default: 30 },
   /** An object store or table destination's `fileIntervalSecs` (`FileInterval`). */
   fileIntervalSecs: { min: 5, max: 3600, default: 300 },
-  /** An object store destination's `bufferBytes`: it sizes the files (`BufferBytes::OBJECT_DEFAULT`). */
-  objectBufferBytes: {
-    min: 4 * 1024 * 1024,
-    max: 32 * 1024 * 1024 * 1024 * 1024,
-    default: 256 * 1024 * 1024,
-  },
-  fetchBytes: { min: 4 * 1024 * 1024, max: 512 * 1024 * 1024, default: 64 * 1024 * 1024 },
   visibilitySecs: { min: 1, max: 43_200, default: 60 },
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
   maxDeliveries: { min: 1, max: 1000, default: 5 },
-  /** The load bounds it only from below. */
-  pollIntervalSecs: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 60 },
+  pollIntervalSecs: { min: 1, default: 60 },
+  sqlBatch: { min: 1, max: 100_000, default: 5000 },
 } as const;
 
 /** What the HTTP, Prometheus and OTLP destinations share: each POSTs to its url over the HTTP destination core. */
 type HttpRequestsDto = TlsDto & {
   id: string;
   exceptions?: ExceptionsDto;
+  /** Zone to the address a worker in that zone sends to instead of `url`. */
+  zoneUrls?: Record<string, string>;
   /** Header name to its value, committed to the config repository. */
   headers?: Record<string, string>;
   /** Header name to where its value lives. */
   credentials?: Record<string, SecretRef>;
+  inFlight?: number;
   maxRequestBytes?: ByteCount;
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
 };
 
@@ -586,13 +599,15 @@ export type DestinationDto = {
        * `bytes`. */
       field?: string;
       compression?: Compression;
+      compressionLevel?: number;
       /** Absent is `all`. */
       acks?: Acks;
+      idempotent?: boolean;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       /** Where `format` is `avro`: the registry each route's record is registered with. */
       schemaRegistry?: SchemaRegistry;
-    } & KafkaProps)
+    } & OtherKeys &
+      KafkaProps)
   | (EventHubsSignIn & {
       id: string;
       type: 'eventHubs';
@@ -607,10 +622,10 @@ export type DestinationDto = {
       field?: string;
       /** Event Hubs takes no other codec. */
       compression?: 'none' | 'gzip';
+      compressionLevel?: number;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       schemaRegistry?: SchemaRegistry;
-    })
+    } & OtherKeys)
   | (TlsDto & {
       id: string;
       type: 'elasticsearch';
@@ -626,9 +641,11 @@ export type DestinationDto = {
       action?: BulkAction;
       /** The row field each document's id is read from. Absent is `__destination.id`. */
       idField?: string;
+      /** Absent is `none`. */
+      compression?: HttpCompression;
+      compressionLevel?: number;
       inFlight?: number;
       maxBulkBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
       /** Whether a worker learns the cluster's nodes from `url` and spreads its requests across them. */
       sniff?: boolean;
@@ -655,17 +672,17 @@ export type DestinationDto = {
        * `bytes`. */
       field?: string;
       acknowledgement?: SplunkAcknowledgement;
+      /** Absent is `none`. */
+      compression?: HttpCompression;
+      compressionLevel?: number;
       inFlight?: number;
       maxRequestBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
     })
   | (HttpRequestsDto & {
       type: 'http';
       /** The whole address each request is POSTed to. */
       url: string;
-      /** Zone to the address a worker in that zone sends to instead of `url`. */
-      zoneUrls?: Record<string, string>;
       /** How a batch goes into requests. Absent is `lines`. */
       body?: HttpBody;
       /** How each record is written. Absent is `json`. A JSON array holds only `json`; `bytes` goes only
@@ -674,9 +691,11 @@ export type DestinationDto = {
       /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
        * `bytes`. */
       field?: string;
+      /** What `text` in `lines` does with a row that holds a line break, and only that. Absent is `escape`. */
+      newlines?: Newlines;
       /** Absent is `none`. */
       compression?: HttpCompression;
-      inFlight?: number;
+      compressionLevel?: number;
     })
   | (HttpRequestsDto & {
       type: 'prometheus';
@@ -694,7 +713,7 @@ export type DestinationDto = {
       signal?: OtlpSignal;
       /** Absent is `none`. */
       compression?: HttpCompression;
-      inFlight?: number;
+      compressionLevel?: number;
     })
   | (TlsDto &
       EntraSignIn & {
@@ -709,7 +728,6 @@ export type DestinationDto = {
         stream: string;
         inFlight?: number;
         maxRequestBytes?: ByteCount;
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
       })
   | (ObjectSettings &
@@ -772,15 +790,15 @@ export type DestinationDto = {
         signingName?: string;
         /** How each Parquet file compresses its columns. Absent is `zstd`. */
         compression?: Compression;
+        compressionLevel?: number;
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      })
+      } & OtherKeys &
+      TableChanges)
   | (TlsDto &
       S3Access & {
         id: string;
@@ -794,16 +812,31 @@ export type DestinationDto = {
         partitionBy?: string[];
         /** How each Parquet file compresses its columns. Absent is `zstd`. */
         compression?: Compression;
+        compressionLevel?: number;
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      })
+      } & OtherKeys &
+      TableChanges)
 );
+
+/** Whether a table destination creates its missing table, and adds the record's new fields to it as columns. Absent
+ * is on: the config names one only to turn it off. */
+export interface TableChanges {
+  autoCreate?: boolean;
+  evolveSchema?: boolean;
+}
+
+/** What a destination that writes the route's record type writes of an object's other keys, the keys an open
+ * struct holds that none of its fields declares. Absent `otherKeys` is `column`: all of them in one column, named
+ * by `otherKeysColumn`, or `rest` when that is absent. `each` writes each key in a column of its own. */
+export interface OtherKeys {
+  otherKeys?: 'column' | 'drop' | 'each';
+  otherKeysColumn?: string;
+}
 
 /** A Databricks Unity Catalog table, signed in to as a service principal with OAuth client credentials. */
 export interface UnityCatalog {
@@ -869,14 +902,21 @@ export interface S3Access {
   region?: string;
   /** An S3-compatible service's address. Absent is AWS. */
   endpoint?: string;
-  /** Where credentials for assuming `roleArn` are obtained. Absent is the region's own. */
+  /** Where `roleArn` is assumed: STS, or IAM Roles Anywhere. Absent means the region's STS, or Roles Anywhere in
+   * the trust anchor's region. */
   authEndpoint?: string;
   /** Both or neither. Neither takes the host's credentials. */
   accessKeyId?: SecretRef;
   secretAccessKey?: SecretRef;
   /** A role to assume, for a bucket in another account. */
   roleArn?: string;
+  /** What the role's trust policy asks the caller to quote. Only STS reads it. */
   externalId?: string;
+  /** All three or none: the certificate, from Admin -> Certificates, that signs in to assume `roleArn` through IAM
+   * Roles Anywhere in place of an access key, and the trust anchor and the profile that admit it. */
+  rolesAnywhereCertificate?: string;
+  trustAnchorArn?: string;
+  profileArn?: string;
 }
 
 /** Where an SFTP server is reached, which server it must be, and how this side signs in, as the SFTP source and
@@ -905,13 +945,13 @@ export const SFTP_MIN_STALL_AFTER = 15;
  * needs `afterCommit` `keep`, whose ledger records the first listing as read. */
 export type ListStart = 'everything' | 'new';
 
+/** When a listing source reads an object it lists: as soon as a listing shows it, once two listings in a row find it
+ * unchanged, or once the poll interval has passed since its last write. */
+export type ReadWhen = 'immediately' | 'unchanged' | 'settled';
+
 /** What a listing source does with an object once every record of it is committed: leaves it and records it in
  * its ledger, deletes it, or moves it under `movePrefix`. */
 export type AfterCommit = 'keep' | 'delete' | 'move';
-
-/** Where an API's answer holds its records: the whole answer, a record per line, or a record per element of a JSON
- * array. */
-export type ApiRecords = 'body' | 'lines' | 'array';
 
 /** What every receiver takes, mirroring `config_file::dto::ReceiverSettingsDto`: where it listens, the TLS it serves
  * and how large a request it reads. Every worker of the group listens on `port`, at the address its own startup
@@ -944,10 +984,6 @@ export type HecToken = {
   acknowledgement?: boolean;
 };
 
-/** Every destination's `bufferBytes` help, in the reference too (`connector-reference.json`). */
-export const BUFFER_HELP =
-  'Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput.';
-
 /** How an S2S receiver breaks one sourcetype's stream into events, mirroring `config_file::dto::SourcetypeDto`. */
 export type Sourcetype = {
   /** A pattern whose first capture group is where an event ends, the group dropped, as Splunk's `LINE_BREAKER`. */
@@ -977,18 +1013,24 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   afterCommit?: AfterCommit;
   /** Where `move` puts an object, in place of `prefix`. Named with `move` and only then. */
   movePrefix?: string;
+  /** Absent is the kind's default, `LISTED`'s `readWhen`. */
+  readWhen?: ReadWhen;
 }
 
-/** How a stream's bytes become records, an object source's objects or what a socket receiver's senders send over
- * TCP: one per line, the whole stream as one, one per line unescaped as a `bytes` object destination wrote it, one
- * per message or record that says its own length, or one per so many bytes. `lines` alone takes the source's
- * `lineBreaker`, a regex whose first capture group is where a record ends, the group dropped, as Splunk's
- * `LINE_BREAKER`; absent, a record ends at a line end. */
-export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed';
+/** What a row written as one line does when it holds a line break. */
+export type Newlines = 'escape' | 'refuse';
+
+/** How a stream's bytes become records, an object source's objects, what a socket receiver's senders send over
+ * TCP, an HTTP receiver's request bodies or an HTTP API's answers: one per line, the whole stream as one, one per
+ * line, its escapes read back as a smeltr destination wrote them, one per message or record that says its own
+ * length, one per so many bytes, or one per syslog message (RFC 6587).
+ * `lines` and `syslog` take the source's `lineBreaker`, a regex whose first capture group is where a record ends,
+ * the group dropped, as Splunk's `LINE_BREAKER`; absent, a record ends at a line end. */
+export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog';
 
 /** Mirrors `config_file::dto::FramingSettingsDto`. */
 export interface FramingSettings {
-  /** Absent is `lines`. */
+  /** Absent is the kind's own: `object` for the two HTTP kinds, `lines` for the rest. */
   framing?: Framing;
   lineBreaker?: string;
   /** `lengthPrefix` only, and required there. */
@@ -1017,7 +1059,7 @@ export type ObjectStore = CloudStore | 'sftp';
 export type CloudStore = 's3' | 'gcs' | 'azureBlob';
 
 /** What every object store destination writes, and how much at once. */
-export interface ObjectSettings {
+export interface ObjectSettings extends OtherKeys {
   /** What every object key starts with, for a row with no `__destination.prefix`. `%Y %m %d %H %M` are the
    * write time, UTC. Absent is `OBJECT_PREFIX`. */
   prefix?: string;
@@ -1027,16 +1069,15 @@ export interface ObjectSettings {
   /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
    * `bytes`. */
   field?: string;
-  /** What `bytes` does with a row that holds a line break. Absent is `escape`. */
-  newlines?: 'escape' | 'refuse';
+  /** What `text` or `bytes` does with a row that holds a line break. Absent is `escape`. */
+  newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
   /** Absent is `gzip`. */
   compression?: Compression;
+  compressionLevel?: number;
   inFlight?: number;
   maxObjectBytes?: ByteCount;
-  /** Unset is 512 MiB. */
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
   /** Seconds a file stays open, taking batch after batch, before it is finished. */
   fileIntervalSecs?: number;
@@ -1107,27 +1148,28 @@ export interface PipelineDto {
   produces?: string[];
 }
 
-/** A shared lookup table, referenced by id from any `lookup` step. `headers`
- * on `csv` is a GUI-only hint for the column pickers; the compiler reads
- * the file itself.
+/** A shared lookup table, referenced by id from any `lookup` step. A file's
+ * columns are read from the file itself (`getLookupColumns`).
  *
  * `path` is relative to the bundle declaring the table (`lookups/<name>`,
  * which is what the upload hands back), so the same commit resolves on the
  * leader and on every worker. An absolute path is for a file a deployment
  * mounts rather than commits. */
-export type LookupTableDto =
+/** A lookup table, and the type of each column or MMDB path it names in `fields`: one it does not name reads as a
+ * `variant`. A type is in a declared field's spelling. */
+export type LookupTableDto = { fields?: { name: string; type: unknown }[] } & (
   | {
       id: string;
       type: 'csv';
       path: string;
       delimiter: string;
-      headers: string[];
-      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` and
-       * `headers` from it. Sent only for a table whose rows were edited. */
+      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` to
+       * it. Sent only for a table whose rows were edited. */
       contents?: string;
     }
   | { id: string; type: 'inline'; headers: string[]; rows: string[][] }
-  | { id: string; type: 'mmdb'; path: string };
+  | { id: string; type: 'mmdb'; path: string }
+);
 
 /** A named grok pattern, declared once for a bundle and named as `%{id}` from any grok in its group. */
 export interface GrokPatternDto {
@@ -1456,6 +1498,11 @@ function loadScope(): string {
 
 let scope = loadScope();
 
+/** Whether this browser has a scope stored, rather than starting on `shared`. */
+export function scopeStored(): boolean {
+  return Boolean(stored(SCOPE_KEY));
+}
+
 export function currentScope(): string {
   return scope;
 }
@@ -1749,12 +1796,10 @@ export interface UploadLookupResult {
   errors: ApiError[];
   /** The path a lookup table should name, relative to its bundle. */
   path?: string;
-  /** The header row of a CSV; absent for an MMDB. */
-  headers?: string[];
   commit?: string;
 }
 
-/** `delimiter` is a CSV table's own, which the leader splits the header row on. `base` is the
+/** `delimiter` is a CSV table's own, which the leader reads the file with. `base` is the
  * commit the caller read, as `putLookupTables` takes it. */
 export function uploadLookupFile(
   file: File,
@@ -1801,6 +1846,30 @@ export interface LookupMmdbResult {
   networks: number;
   record?: unknown;
   commit?: string;
+}
+
+export interface LookupColumnsResult {
+  ok: boolean;
+  errors: ApiError[];
+  columns?: string[];
+  /** Each column with the type its values are guessed to have, as a table's `fields` types it. */
+  guessed?: { name: string; type: string }[];
+  commit?: string;
+}
+
+/** The columns a lookup step can read from a table's file: a CSV's header row, or every path an
+ * MMDB file's records give a value at. `area` is the area that declares the table; when absent,
+ * the open area. */
+export function getLookupColumns(
+  table: Extract<LookupTableDto, { type: 'csv' | 'mmdb' }>,
+  area?: string,
+): Promise<LookupColumnsResult> {
+  const q = new URLSearchParams({ path: table.path, type: table.type });
+  if (table.type === 'csv') q.set('delimiter', table.delimiter);
+  return configJson(inArea(`/lookups/columns?${q}`, area), undefined, {
+    adopt: false,
+    weight: 'quiet',
+  });
 }
 
 export function getLookupMmdb(path: string, ip?: string): Promise<LookupMmdbResult> {
@@ -2038,12 +2107,60 @@ export function importExport(
   const body = new FormData();
   body.append('file', file);
   if (answers) body.append('answers', JSON.stringify(answers));
-  return configJson(inArea('/imports', into), { method: 'POST', body }, { base: at ?? null });
+  const path = answers ? '/imports' : '/preview/imports';
+  return configJson(inArea(path, into), { method: 'POST', body }, { base: at ?? null });
+}
+
+/** What a person calls each kind of object, capitalized, as a list of them shows it. */
+export const PART_NAMES: Record<ImportPart, string> = {
+  pipeline: 'Pipeline',
+  lookupTable: 'Lookup table',
+  grokPattern: 'Grok pattern',
+  schema: 'Schema',
+  sample: 'Sample',
+  test: 'Test',
+  route: 'Route',
+  source: 'Source',
+  destination: 'Destination',
+};
+
+/** One object a move lists: how it stands where it goes, whether it goes, and whether the move needs it. */
+export interface MoveRow extends ImportListed {
+  ticked: boolean;
+  needed: boolean;
+}
+
+/** What a move answers: each object it lists, why the ticks cannot move as they are, the commit both areas were read
+ * at, and once written, the commit the move made. */
+export type MoveResult = MutationResult & {
+  rows?: MoveRow[];
+  exceptions?: string[];
+  at?: string;
+};
+
+/** What a mover asks: the object, where it goes, and what goes with it (absent, the least the move takes). What goes
+ * replaces whatever the other area holds under its id. */
+export interface MoveAsk {
+  part: ImportPart;
+  id: string;
+  to: string;
+  also?: { part: ImportPart; id: string }[];
+  ticked?: { part: ImportPart; id: string }[];
+}
+
+/** What moving `ask` from the chip's area would do. Writes nothing. */
+export function previewMove(ask: MoveAsk, base?: string | null): Promise<MoveResult> {
+  return configJson(inArea('/preview/moves'), json('POST', ask), { base });
+}
+
+/** `ask` from the chip's area, written in one commit against `base`. */
+export function moveObjects(ask: MoveAsk, base?: string | null): Promise<MoveResult> {
+  return configJson(inArea('/moves'), json('POST', ask), { base });
 }
 
 // -- samples ----------------------------------------------------------------
 //
-// Records under a name, saved beside the config they are authored against
+// A capture's table under a name, saved beside the config it is authored against
 // (`config_file::sample`). A paste and an uploaded file both land here, so a
 // preview always runs over a saved sample rather than over whatever was in a
 // text box.
@@ -2052,9 +2169,7 @@ export function importExport(
  * under `__source` every field its source set. A byte source's record is
  * `{ _raw: text }`. A pasted record was read from nowhere and has no
  * `__source`. One captured at a destination also has the `__destination`
- * fields it was sent with. A value that failed its type is kept as the
- * source spelled it, its field listed under `__capture.mistyped`, and fails
- * again when the sample is read. */
+ * fields it was sent with. */
 export type SampleRecordDto = Record<string, unknown>;
 
 /** Whether the root key of `path`, a field's path, is internal: smeltr's own, starting `__`, as
@@ -2085,17 +2200,14 @@ export function recordLine(record: Record<string, unknown>): string {
   return JSON.stringify(record);
 }
 
-export interface SampleDto {
+/** A sample is its capture's table under a name. */
+export interface SampleDto extends CaptureBatchDto {
   /** Stable across renames; the filename is its slug. */
   id: string;
   name: string;
   /** The source these records stand for. Routing selects on a source, so a
    * sample naming none can be run through a pipeline but not through a route. */
   source?: string;
-  /** The columns a captured sample was taken under, each named and typed once.
-   * A pasted sample has none. */
-  columns?: { name: string; type: string }[];
-  records: SampleRecordDto[];
 }
 
 /** When `sample` was captured, in unix milliseconds, if it was. */
@@ -2162,9 +2274,8 @@ export function deleteSample(id: string): Promise<MutationResult> {
 // -- pipeline preview ---------------------------------------------------
 //
 // Runs one pipeline over a saved sample in memory (`leader::preview::run_preview`).
-// Nothing is saved. `atMicros` is what `now()` and a reference-less
-// `parseTime` read; a fresh one is an ordinary preview, a locked one is
-// how a test re-runs against the instant it was captured at.
+// Nothing is saved. `now()` reads the instant the sample was taken, so a
+// preview and a test over one sample read the same instant.
 
 export interface PreviewRequest {
   /** A whole `FileConfigDto` bundle, serialized. */
@@ -2175,8 +2286,6 @@ export interface PreviewRequest {
   sample?: string;
   /** Show `__`-prefixed control variables in the output. */
   showInternal?: boolean;
-  /** Unix microseconds. Omitted reads the wall clock. */
-  atMicros?: number;
   /** A Bool over the pipeline's output: only the rows it is true for come back.
    * One that does not parse fails at the `filterParse` stage, and one that parses but does not compile at the
    * `filter` stage. */
@@ -2184,13 +2293,16 @@ export interface PreviewRequest {
   /** Say which steps changed each row's fields and dropped it. The leader
    * runs the pipeline once more per step for it. */
   attribution?: boolean;
-  /** Also return the rows as a sample holds them (`PreviewResult.as_sample`), to save as one. */
-  asSample?: boolean;
+  /** Also return these fields and rows of the output as a sample holds them (`PreviewResult.as_sample`), to save as
+   * one. */
+  asSample?: { rows: number[]; fields?: string[] };
   /** Asks what may follow a `.` instead of running the sample. */
   afterDot?: { text: string; dot: number; at: DotAt };
   /** A capture filter at a destination to check against each route delivering there. Asked, the preview answers it
    * instead of running a sample. */
   captureFilter?: { text: string; destination: string };
+  /** A test of this pipeline over this sample, by id: the rows are compared with it (`PreviewResult.verdict`). */
+  test?: string;
 }
 
 /** Where an expression sits, which decides what its names read: at the start
@@ -2275,6 +2387,8 @@ export interface PreviewResult {
   after_dot?: DotAnswer;
   /** The answer to `PreviewRequest.captureFilter`. */
   capture_filter?: CaptureFilterCheck;
+  /** What these rows make of `PreviewRequest.test`. Absent over another sample than the test's. */
+  verdict?: Verdict;
   /** What compiles but is likely a mistake, each placed at its step as an error is. */
   warnings?: ApiError[];
   /** How many of `warnings` are where the rows break the schemas the pipeline produces. */
@@ -2282,14 +2396,7 @@ export interface PreviewResult {
   /** The fields the schemas the pipeline produces require or recommend and its rows lack. */
   missing?: MissingField[];
   /** Answers `PreviewRequest.asSample`. */
-  as_sample?: AsSample;
-}
-
-/** A sample's columns and records, without its name, and each record's `PreviewRow.row`. */
-export interface AsSample {
-  columns: { name: string; type: string }[];
-  records: SampleRecordDto[];
-  rows: number[];
+  as_sample?: CaptureBatchDto;
 }
 
 /** A field a schema requires or recommends that a pipeline's rows lack (`schema::Missing`). */
@@ -2341,13 +2448,13 @@ export function previewPipeline(req: PreviewRequest): Promise<PreviewResult> {
       sample: (!capture && req.sample) || null,
       capture: capture || null,
       show_internal: req.showInternal ?? false,
-      at_micros: req.atMicros ?? null,
       filter: req.filter ?? null,
       attribution: req.attribution ?? false,
-      as_sample: req.asSample ?? false,
+      as_sample: req.asSample ?? null,
       dictionary: true,
       after_dot: req.afterDot ?? null,
       capture_filter: req.captureFilter ?? null,
+      test: req.test ?? null,
     },
     'quiet',
   );
@@ -2500,16 +2607,47 @@ export type TestDto = {
    * preview, which needs `SampleDto.source`. */
   pipeline?: string;
   sample: string;
-  /** The instant the test was first locked, in unix microseconds: what `now()`
-   * reads on every run, and on every lock again. */
-  lockedAt: number;
   /** Records the sample held when this was locked. */
   rowsIn: number;
-  /** The fields checked, named as the records grid names its columns. */
-  fields: string[];
-  /** What the run made of each checked row, in the order it made them. */
-  rows: Outcome[];
+  /** The rows checked, under the fields checked, each field named as the records grid names its column and
+   * typed as the run typed it. A field a row lacks is null, and so is every field of a row that made none. */
+  table: CaptureBatchDto;
+  /** Each row of `table`, in its order. */
+  shown: Shown[];
 };
+
+/** Which row of a run a test's table row is, and how it was made. Mirrors `config_file::Shown`. */
+export type Shown = {
+  row: number;
+  /** The row made no document: a pipeline dropped it, or no route kept it. */
+  dropped?: boolean;
+  /** End-to-end only: where the document went. */
+  sent?: Sent;
+};
+
+/** The fields `test` checks. */
+export function testFields(test: TestDto): string[] {
+  return test.table.columns.map((c) => c.name);
+}
+
+/** What `test` checks of each row, as a run's documents are cut down to its fields: `TestDto::outcomes`. */
+export function testOutcomes(test: TestDto): Outcome[] {
+  const { columns, rows } = heldTable(test.table);
+  return test.shown.map((shown, i) => ({
+    row: shown.row,
+    ...(shown.dropped
+      ? {}
+      : {
+          values: Object.fromEntries(
+            columns.flatMap((c, j) => {
+              const value = rows[i]?.values[j];
+              return value == null ? [] : [[c.name, value]];
+            }),
+          ),
+        }),
+    ...(shown.sent ? { sent: shown.sent } : {}),
+  }));
+}
 
 /** What locking a test asks for: a `TestDto` without what the run made. The leader makes that itself from
  * the same run a test run compares, so a test passes the moment it is locked. Mirrors `config_file::Lock`. */
@@ -2518,51 +2656,43 @@ export type Lock = {
   /** Absent routes the sample by its source, as `TestDto.pipeline`. */
   pipeline?: string;
   sample: string;
-  lockedAt: number;
   /** Absent checks every field the run made. */
   fields?: string[];
   /** Absent checks every row the run made. */
   rows?: number[];
 };
 
-/** What a lock holds of a run: a `TestDto`'s `rowsIn`, `fields` and `rows`. Mirrors `config_file::Locked`. */
-export type Locked = { rowsIn: number; fields: string[]; rows: Outcome[] };
+/** What a lock holds of a run: a `TestDto`'s `rowsIn`, `table` and `shown`. Mirrors `config_file::Locked`. */
+export type Locked = { rowsIn: number; table: CaptureBatchDto; shown: Shown[] };
 
 export type LockedResult = Partial<Locked> & { ok: boolean; errors: ApiError[] };
 
-/** What Lock this as a test locks: the fields and rows on screen when it was pressed. */
-export type LockChoice = { fields: string[]; rows: number[] };
-
-const LOCK_CHOICE_KEY = 'smeltr-lock-choice';
-
-/** Hands `choice` to the lock page at `hash` and opens it. The choice is kept in this tab, so a reload of that page
- * still has it, and only for that page, so another lock page opened later by its address locks everything. A field
- * under `__` is never delivered, so no test checks one. */
-export function chooseLock(choice: LockChoice, hash: string): void {
-  const fields = choice.fields.filter((f) => !isInternal(f));
-  const rows = [...new Set(choice.rows)];
-  store(LOCK_CHOICE_KEY, JSON.stringify({ fields, rows, hash }), 'session');
-  location.hash = hash;
-}
-
-/** What `chooseLock` handed this page, or null when it handed nothing here. */
-export function lockChoice(): LockChoice | null {
-  const kept = storedJson<(LockChoice & { hash: string }) | null>(LOCK_CHOICE_KEY, null, 'session');
-  return kept && kept.hash === location.hash ? { fields: kept.fields, rows: kept.rows } : null;
-}
+/** The fields and rows on screen, `__` fields shown included: what Lock locks and Save output as sample saves. */
+export type ShownCut = { fields: string[]; rows: number[] };
 
 /** Where a run first stopped matching what a test locks, on one checked row: what the test expects there and
  * what the run made, one document at a time. Either side is absent past its own end. */
 export type Difference = {
   row: number;
+  /** Which of the row's documents, counted from 0 in the order they were made. */
+  document: number;
   expected?: Outcome;
   actual?: Outcome;
+  /** The values that differ, where both sides made a document. */
+  fields?: FieldDifference[];
 };
 
-/** What a run made of a test: whether it passed, and where it first did not. */
+/** A field a run types otherwise than the test locked it: its values may read the same and still differ, as `10`
+ * and `10.0` do. */
+export type Retyped = { field: string; locked: string; now: string };
+
+/** What a run made of a test: whether it passed, and where it did not. */
 export type Verdict = {
   passed: boolean;
-  firstDifference?: Difference;
+  /** Every document that differs, row by checked row, each row's documents in the order they were made. */
+  differences?: Difference[];
+  /** Each field the run types otherwise than the test locked it. */
+  retyped?: Retyped[];
   /** Present when the sample no longer holds the records it held at lock: a
    * changed input, which fails the test whatever the output says. */
   rowsIn?: { locked: number; now: number };
@@ -2669,12 +2799,12 @@ export function testAt(
   return apiJson(`${inArea(`/tests/${encodeURIComponent(id)}`, inScope)}?${q}`);
 }
 
-/** What locking `lock` would hold on this branch, written nowhere. */
-export function previewLock(lock: Lock): Promise<LockedResult> {
-  return post(branched(inArea('/preview/test-lock')), lock, 'quiet');
-}
+/** A value that differs from what a test locked, by its path; an array names each element that differs. `locked` is
+ * absent where the test locked no value, and `made` says whether the run made one. */
+export type FieldDifference = { path: string; locked?: unknown; made: boolean };
 
-/** Lock test `id`, or replace the one under that id, holding what a run of it makes now on this branch. */
+/** Lock test `id`, or replace the one under that id, holding the fields and rows of the preview on screen. Locking
+ * needs the pipeline saved, so the branch runs what the preview ran. */
 export function putTest(id: string, lock: Lock): Promise<MutationResult> {
   return configJson(inArea(`/tests/${encodeURIComponent(id)}`), json('PUT', lock));
 }
@@ -2700,7 +2830,7 @@ export function runTests(
 //
 // Where a sample's records would go: which routes match, what each matched
 // pipeline produces, and which destinations the delivery rules choose
-// (`runtime::preview_routes`). Distinct from `preview/pipeline`, which runs one
+// (`runtime::preview::preview_routes`). Distinct from `preview/pipeline`, which runs one
 // pipeline over a sample and answers rows in, rows out.
 
 /** One document a route produced, and where it would go. */
@@ -2741,6 +2871,8 @@ export interface RoutePreviewRow {
 export interface RoutePreviewResult {
   ok: boolean;
   errors: ApiError[];
+  /** What this run made of the request's test (`routePreview`'s `test`). */
+  verdict?: Verdict;
   /** The pipeline each route dispatches to, by route index. */
   route_pipelines: string[];
   /** The id of the pipeline each route dispatches to, position-parallel to
@@ -2756,22 +2888,17 @@ export interface RoutePreviewResult {
   /** What happens to a row no route matched, with the destination by its author's id. */
   unmatched: Answer;
   rows: RoutePreviewRow[];
-  /** How the columns the sample was captured under differ from what its source
-   * declares now. */
-  warnings?: string[];
 }
 
 /** Routes `sample`, a saved sample's id or a held capture's choice (`heldChoice`), through `config`.
  *
  * `config` is the whole bundle as the editor has it, so unsaved route edits
- * are what gets previewed. `atMicros` pins `now()` and a reference-less
- * `parseTime`, the way a locked test re-runs against the instant it locked
- * at; an ordinary preview omits it and reads the wall clock. `source` is the
- * source the records stand for where the sample names none. */
+ * are what gets previewed. `source` is the source the records stand for where
+ * the sample names none. */
 export function routePreview(
   config: string,
   sample: string,
-  { atMicros, source }: { atMicros?: number; source?: string } = {},
+  { source, test }: { source?: string; test?: string } = {},
 ): Promise<RoutePreviewResult> {
   const capture = heldSession(sample);
   return post(
@@ -2781,7 +2908,7 @@ export function routePreview(
       sample: capture ? null : sample,
       capture: capture ?? null,
       source: source ?? null,
-      at_micros: atMicros ?? null,
+      test: test ?? null,
     },
     'quiet',
   );
@@ -2906,7 +3033,7 @@ export function conditionLabel(condition: WarningCondition): string {
     case 'sourceWaiting':
       return 'Waiting on destination';
     case 'sourceUnreachable':
-      return 'Source unreachable';
+      return 'Source error';
     case 'destinationRefusing':
       return 'Refusing writes';
     case 'destinationUnreachable':
@@ -3005,12 +3132,12 @@ export interface CaptureBatchDto {
   rows: CapturedRowDto[];
 }
 
-/** A record a capture holds, as a sample of it holds it (`config_file::sample_records`), and the worker that sent
- * it. A value that failed its type is kept as its source spelled it, its field listed under `__capture.mistyped`;
- * a record a block holds says why under `__exception.message`. */
+/** A record a capture holds, to show, and the worker that sent it. A value that failed its type is as its source
+ * spelled it, its column named in `failed`; a record a block holds says why under `__exception.message`. */
 export interface HeldRecord {
   worker?: string;
   record: SampleRecordDto;
+  failed?: string[];
 }
 
 /** One worker in a capture, and where it stands. */
@@ -3075,6 +3202,8 @@ export interface AvroField {
 export interface CaptureStatus extends Omit<CaptureStatusDto, 'records'> {
   columns: { name: string; type: string }[];
   records: HeldRecord[];
+  /** The order its records are in, as the leader last said: sent back to read only the records after these. */
+  order?: number;
 }
 
 export interface StartCaptureResult {
@@ -3093,30 +3222,47 @@ export interface CaptureStatusResult {
   capture?: CaptureStatus;
 }
 
-/** `res`'s capture with what it holds: `prior`'s records while its revision stands, read again once it moves. */
+type Held = Pick<CaptureStatus, 'columns' | 'records' | 'order'>;
+
+/** `res`'s capture with what it holds: `prior`'s records while its revision stands, and once it moves, `prior`'s
+ * records with the ones after them. */
 async function withRecords(
   res: Promise<Omit<CaptureStatusResult, 'capture'> & { capture?: CaptureStatusDto }>,
   prior?: CaptureStatus | null,
 ): Promise<CaptureStatusResult> {
   const { capture, ...rest } = await res;
   if (!capture) return rest;
-  const same = prior?.session === capture.session && prior.revision === capture.revision;
-  const held = same
-    ? { columns: prior.columns, records: prior.records }
-    : await heldRecords(capture.session);
+  const had = prior?.session === capture.session ? prior : undefined;
+  const held: Held =
+    had?.revision === capture.revision
+      ? { columns: had.columns, records: had.records, order: had.order }
+      : await heldRecords(capture.session, had);
   return { ...rest, capture: { ...capture, ...held } };
 }
 
-/** What `session` holds so far, running or over. */
-async function heldRecords(session: string): Promise<Pick<CaptureStatus, 'columns' | 'records'>> {
+/** What `session` holds so far, running or over: as many of `had`'s records as the leader says still stand (its
+ * `from`), with the ones after them. When their order moved, that is none, and these are all of them. */
+async function heldRecords(session: string, had?: Held): Promise<Held> {
+  const after = had?.order === undefined ? '' : `?after=${had.records.length}&order=${had.order}`;
   const res: {
     ok: boolean;
     errors: ApiError[];
-    columns?: CaptureStatus['columns'];
-    records?: HeldRecord[];
-  } = await apiJson(`/api/captures/${encodeURIComponent(session)}/records`, undefined, 'quiet');
+    from?: number;
+    order?: number;
+  } & Partial<CaptureBatchDto> = await apiJson(
+    `/api/captures/${encodeURIComponent(session)}/records${after}`,
+    undefined,
+    'quiet',
+  );
   if (!res.ok) throw new Error(errorText(res.errors) || "the capture's records could not be read");
-  return { columns: res.columns ?? [], records: res.records ?? [] };
+  const table = { columns: res.columns ?? [], rows: res.rows ?? [] };
+  const records = tableRecords(table);
+  const from = res.from ?? 0;
+  return {
+    columns: table.columns,
+    records: had && from > 0 ? [...had.records.slice(0, from), ...records] : records,
+    order: res.order,
+  };
 }
 
 export interface SaveCaptureResult {
@@ -3186,15 +3332,9 @@ export function holdPaste(
   return withRecords(post('/api/captures/paste', { group: scope, source, records }, 'quiet'));
 }
 
-/** A finished capture's records, as a sample holds them. */
+/** A capture's records. */
 export async function capturedRecords(session: string): Promise<SampleRecordDto[]> {
-  const res = await fetch(captureDownloadUrl(session));
-  if (!res.ok) throw new Error(`the capture's records could not be read (${res.status})`);
-  const text = await res.text();
-  return text
-    .split('\n')
-    .filter((line) => line.trim() !== '')
-    .map((line) => JSON.parse(line) as SampleRecordDto);
+  return (await heldRecords(session)).records.map((held) => held.record);
 }
 
 /** Where `session` stands. Its records are read again only when they changed
@@ -3249,12 +3389,6 @@ export function saveCapture(
   );
 }
 
-/** A finished capture's records as NDJSON. A plain link rather than a fetch: the browser names the file and puts it
- * where downloads go. */
-export function captureDownloadUrl(session: string): string {
-  return `/api/captures/${encodeURIComponent(session)}/download`;
-}
-
 export function discardCapture(session: string): Promise<{ ok: boolean }> {
   return apiJson(`/api/captures/${encodeURIComponent(session)}`, { method: 'DELETE' }, 'quiet');
 }
@@ -3304,7 +3438,7 @@ export function pastedElements(text: string): unknown[] | null {
   }
 }
 
-// -- Cluster status (`src/bin/smeltr/cluster.rs`, served by the leader) ----
+// -- the fleet's workers (`src/leader/mod.rs`, served by the leader) --------
 
 export type PartitionRef = { topic: string; partition: number };
 
@@ -3399,20 +3533,13 @@ export type ThreadHealth = {
   metrics: MetricSampleDto[];
 };
 
-export type GroupHealth = {
-  groupId: string;
-  /** The pool: what `thread_limit` sizes, and the only one an operator sets. */
-  transformThreads: number;
-  readers: number;
-  egressThreads: number;
-};
-
-export type ClusterHealth = {
-  threads: ThreadHealth[];
-  groups: GroupHealth[];
-  /** How long a worker may go without a heartbeat before it is silent: the leader's own `workerSilent` window. */
-  silentAfterMs: number;
-};
+/** The groups the fleet runs that the person views. */
+export async function liveGroups(): Promise<WorkerGroupDto[]> {
+  const { groups } = await readJson<{ groups: WorkerGroupDto[] }>(
+    '/api/worker-groups?deployed=true',
+  );
+  return groups;
+}
 
 /** A worker group as the repository holds it (`worker_groups_api::WorkerGroupOut`):
  * exists whether or not any thread reports into it. What it runs is not
@@ -3440,33 +3567,22 @@ export type WorkerKind = 'permanent' | 'ephemeral';
 /** What an operator can ask of a worker, which it takes on its next heartbeat. */
 export type DirectiveAction = 'restart' | 'shutdown';
 
-export type WorkerCredentialDto = {
+/** Where a worker stands, by the leader's own rule, the one `workerSilent` is raised on. */
+export type WorkerStatus = 'revoked' | 'online' | 'silent' | 'neverHeartbeated' | 'stopped';
+
+export type WorkerDto = {
   workerId: string;
   revoked: boolean;
   /** Absent only where the roster has no entry for a worker that is heartbeating. */
   kind?: WorkerKind;
-  /** What it does when asked, as of its last heartbeat to this leader. Absent from a worker older than
-   * directives, and from one this leader has not heard from since it started. */
+  status: WorkerStatus;
+  /** Its threads in the groups the person views, by thread id. */
+  threads: ThreadHealth[];
+  /** What it can be asked now; absent unless the worker is online and takes directives. */
   accepts?: DirectiveAction[];
   /** What it has been asked and has not yet taken. */
   asked?: DirectiveAction;
 };
-
-export type ClusterStatus = {
-  /** Set when the leader's store could not be read. `health` is in-memory
-   * and still present; `workerGroups`/`workers` are `null`, never `[]`, so
-   * an unreadable roster does not render as an empty one. */
-  error: string | null;
-  health: ClusterHealth | null;
-  /** The commit every group runs. */
-  deployedCommit: string | null;
-  workerGroups: WorkerGroupDto[] | null;
-  workers: WorkerCredentialDto[] | null;
-};
-
-export function getClusterStatus(): Promise<ClusterStatus> {
-  return readJson('/api/cluster');
-}
 
 // -- fleet management (`src/leader/mod.rs`, worker groups via
 //    `src/bin/smeltr/worker_groups_api.rs`) --------------------------------
@@ -3629,8 +3745,14 @@ export function withdrawEnrollmentCode(id: string, weight?: Weight): Promise<Adm
   return apiJson(`/api/enrollment-codes/${encodeURIComponent(id)}`, { method: 'DELETE' }, weight);
 }
 
-export async function listWorkers(): Promise<WorkerCredentialDto[]> {
-  return (await readJson<{ workers: WorkerCredentialDto[] }>('/api/workers')).workers;
+export type Workers = {
+  workers: WorkerDto[];
+  /** How long a worker may go without a heartbeat before it is silent. */
+  silentAfterMs: number;
+};
+
+export function listWorkers(): Promise<Workers> {
+  return readJson('/api/workers');
 }
 
 /** How long an ephemeral worker may be silent before the leader forgets it.
@@ -3711,6 +3833,11 @@ export function getUpdateSettings(): Promise<UpdateSettingsResult> {
 
 export function putUpdateSettings(check: boolean): Promise<UpdateSettingsResult> {
   return apiJson('/api/settings/updates', json('PUT', { check }));
+}
+
+/** Looks for a newer release now, answering once the look is recorded. */
+export function checkForRelease(): Promise<UpdateSettingsResult> {
+  return apiJson('/api/settings/updates/check', { method: 'POST' });
 }
 
 /** Why the last sync did not leave `main` at the remote's head. */
@@ -4035,6 +4162,8 @@ export type CertificateDto = {
   forServers: boolean;
   /** Whether the newest version can be presented by a connector connecting out. */
   forClients: boolean;
+  /** Whether the newest version's key may sign, which IAM Roles Anywhere requires. */
+  forSigning: boolean;
   /** How this leader keeps it up to date, where it renews it. */
   kept?: 'issued' | 'acme';
 };
@@ -4129,30 +4258,12 @@ export function regenerateEncryptionKey(): Promise<
 /** The Status page's table over the window: its chart reads the same counters from `getSeries`
  * (`flow.ts`, `FLOW_METRICS`). */
 export type FlowResponseDto = {
-  /** Every source's reading against its normal, whatever window the response is for. */
+  /** Every source's reading against its normal. */
   normals: FlowNormalDto[];
-  /** Every object's counts over the window, per worker, in the points the chart draws. */
-  totals: FlowTotalDto[];
 };
 
-/** What the Status page totals by (`leader::FlowKind`). */
+/** What the Status page's flow table lists. */
 export type FlowKind = 'source' | 'pipeline' | 'route' | 'destination';
-
-/** One object's counts over the window, on one worker. Out is what was handed to destinations,
- * a row sent to two counting twice; a destination's own out is what it delivered. */
-export type FlowTotalDto = {
-  kind: FlowKind;
-  group: string;
-  workerId?: string | null;
-  subjectId: string;
-  /** A route's source and pipeline. */
-  source?: string | null;
-  pipeline?: string | null;
-  rowsIn: number;
-  rowsOut: number;
-  bytesIn: number;
-  bytesOut: number;
-};
 
 /** One source's reading against its normal at the width it is shown at (`throughput::Reading::shown`), in rows
  * per second: its normal holds `low` to `high`. */
@@ -4206,15 +4317,16 @@ export function getLogs(query: string): Promise<LogsResponseDto> {
   return readJson(`/api/logs?${query}`);
 }
 
-export function getFlow(windowMinutes: number): Promise<FlowResponseDto> {
-  return readJson(`/api/flow?windowMinutes=${windowMinutes}`);
+export function getFlow(): Promise<FlowResponseDto> {
+  return readJson('/api/flow');
 }
 
 /** How a counter is drawn: its rate, or what each minute, hour or day added up to (`leader::query::Draw`). */
 export type SeriesDraw = 'perSecond' | 'totals';
 
-/** One series of `GET /api/series`: the subjects whose split label holds `name`, added together. */
-export type SeriesSplitDto = { name: string; points: [number, number][] };
+/** One series of `GET /api/series`: the subjects whose split labels hold `values`, added together
+ * (`leader::query::Split`). */
+export type SeriesSplitDto = { name: string; values: string[]; points: [number, number][] };
 
 /** `GET /api/series` (`leader::query::SeriesAnswer`). */
 export type SeriesAnswerDto = {
@@ -4248,7 +4360,14 @@ export type PastSpan = {
   learned: boolean;
   holds?: boolean;
   markedBy?: string;
+  reason?: WarningReason;
 };
+
+/** Why a below normal warning began (`throughput::Reason`): its rows per second over the width
+ * that warned against that width's range then, or a quiet spell longer than the source may make. */
+export type WarningReason =
+  | { kind: 'width'; windowMillis: number; perSecond: number; low: number; high: number }
+  | { kind: 'gap'; silenceMillis: number; edgeMillis: number };
 
 /** One value of one field of a source's records that sends it rows (`senders::Sender`). */
 export type Sender = { field: string; value: string };
@@ -4315,15 +4434,21 @@ export type SourceChartResponse = {
   expected: ExpectedPointDto[];
 };
 
-/** `group`'s `source`'s chart from `fromMillis` until `toMillis`, or its `sender`'s. */
+/** `group`'s `source`'s chart from `fromMillis` until `toMillis`, or its `sender`'s; at
+ * `windowMillis`, the rate over that width against that width's range. */
 export function getSourceChart(
   group: string,
   source: string,
   fromMillis: number,
   toMillis: number,
   sender?: Sender,
+  windowMillis?: number,
 ): Promise<SourceChartResponse> {
-  const span = { fromMillis: String(fromMillis), toMillis: String(toMillis) };
+  const span = {
+    fromMillis: String(fromMillis),
+    toMillis: String(toMillis),
+    ...(windowMillis ? { windowMillis: String(windowMillis) } : {}),
+  };
   return apiJson(inArea(subjectPath(source, sender, 'chart', span), group));
 }
 
@@ -4693,11 +4818,13 @@ export type ParserShapeDto = {
 
 type StreamsDto = { parsers: ParserShapeDto[]; unmatched: UnmatchedStreamsDto[] };
 
-/** `GET /api/streams` at the groups that run `scope`: its own group, or every group for `shared`. */
-function streamsAt(scope: string): Promise<StreamsDto> {
+/** `GET /api/streams` at the groups that run `scope`: its own group, or every group for `shared`. A Parser's counts
+ * are those of the last `windowMinutes`, or of every bucket the leader keeps when it is absent. */
+function streamsAt(scope: string, windowMinutes?: number): Promise<StreamsDto> {
   const at = (g: { groupId: string }) => scope === SHARED_SCOPE || g.groupId === scope;
+  const query = windowMinutes === undefined ? '' : `?windowMinutes=${windowMinutes}`;
   // Best-effort everywhere it is read: what production saw is offered, never needed.
-  return apiJson<StreamsDto>('/api/streams', undefined, 'quiet').then((r) => ({
+  return apiJson<StreamsDto>(`/api/streams${query}`, undefined, 'quiet').then((r) => ({
     parsers: r.parsers.filter(at),
     unmatched: r.unmatched.filter(at),
   }));
@@ -4708,9 +4835,10 @@ export function streamsIn(scope: string): Promise<UnmatchedStreamsDto[]> {
   return streamsAt(scope).then((r) => r.unmatched);
 }
 
-/** What the Parser steps of `scope`'s pipelines produced in production, at the groups that run `scope`. */
-export function parsersIn(scope: string): Promise<ParserShapeDto[]> {
-  return streamsAt(scope).then((r) => r.parsers);
+/** What the Parser steps of `scope`'s pipelines produced in production over the last `windowMinutes`, at the groups
+ * that run `scope`. */
+export function parsersIn(scope: string, windowMinutes: number): Promise<ParserShapeDto[]> {
+  return streamsAt(scope, windowMinutes).then((r) => r.parsers);
 }
 
 // -- object stats (design doc "The map": the focus view) -------------------
@@ -4877,6 +5005,7 @@ export type WarningSpanDto = {
   severity: WarningSeverity;
   startedMillis: number;
   endedMillis?: number;
+  reason?: WarningReason;
 };
 
 export function getStats(
@@ -5587,13 +5716,15 @@ export interface KafkaFacts {
   tlsProps: Set<string>;
 }
 
-/** What a source's or destination's form picks from: the secret catalog, so a credential can be pointed at one
- * the leader holds, and what this leader's build can do with a Kafka client. A failure offers none rather than
- * failing the form: a variable can still be named, no mechanism is offered that the save would refuse, and a
- * property the form lets through is still refused by the save. */
-export async function fieldCatalogs(): Promise<{ secrets: SecretDto[]; kafka: KafkaFacts }> {
+/** What a source's or destination's form picks from: the secret catalog when `withSecrets`, so a credential can be
+ * pointed at one the leader holds, and what this leader's build can do with a Kafka client. A failure offers none
+ * rather than failing the form: a variable can still be named, no mechanism is offered that the save would refuse,
+ * and a property the form lets through is still refused by the save. */
+export async function fieldCatalogs(
+  withSecrets: boolean,
+): Promise<{ secrets: SecretDto[]; kafka: KafkaFacts }> {
   const [secrets, kafka] = await Promise.all([
-    listSecrets('quiet').catch((): SecretDto[] => []),
+    withSecrets ? listSecrets('quiet').catch((): SecretDto[] => []) : [],
     getSystemInfo()
       .then((info) => ({
         mechanisms: info.saslMechanisms ?? [],
@@ -5812,25 +5943,28 @@ export function beginRotation(
 }
 
 /** Signs under the incoming authority now. A worker that has not yet taken it
- * stops being able to verify this leader. */
-export function cutOverRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/cutover', {
-    method: 'POST',
-  });
+ * stops being able to verify this leader. `incoming` is the fingerprint of the
+ * incoming root the page showed: the leader refuses unless that rotation is the open one. */
+export function cutOverRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation/cutover', json('POST', { incoming }));
 }
 
-/** Moves when the open rotation cuts over without the fleet. */
+/** Moves when the open rotation cuts over without the fleet. `incoming` as for
+ * `cutOverRotation`. */
 export function setRotationDeadline(
+  incoming: string,
   deadlineMillis: number,
 ): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/deadline', json('PUT', { deadlineMillis }));
+  return accountCall(
+    '/api/settings/tls/rotation/deadline',
+    json('PUT', { incoming, deadlineMillis }),
+  );
 }
 
-/** Drops the incoming authority. This leader keeps serving what it serves today. */
-export function abandonRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation', {
-    method: 'DELETE',
-  });
+/** Drops the incoming authority. This leader keeps serving what it serves today.
+ * `incoming` as for `cutOverRotation`. */
+export function abandonRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation', json('DELETE', { incoming }));
 }
 
 /** The ACME settings, and what the last order left. */
@@ -5952,6 +6086,8 @@ export interface ConversationDto extends ConversationSummaryDto {
   context?: { used: number; window: number };
   /** While a turn runs, the answer its model is writing, so far. */
   writing?: string;
+  /** How many turns the conversation holds. */
+  turns: number;
 }
 
 /** How hard the model works at an answer. Unset, the provider's default. */
@@ -5990,10 +6126,12 @@ export function listConversations(): Promise<
   return accountCall('/api/agent/conversations', { method: 'GET' });
 }
 
+/** The conversation with the items of its turns after the first `since`, and how many turns it holds. */
 export function getConversation(
   id: string,
+  since: number,
 ): Promise<{ conversation: ConversationDto } | AccountRefusal> {
-  return accountCall(conversationPath(id), { method: 'GET' });
+  return accountCall(conversationPath(id, `?since=${since}`), { method: 'GET' });
 }
 
 export function startConversation(

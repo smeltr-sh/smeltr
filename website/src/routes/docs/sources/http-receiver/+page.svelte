@@ -29,8 +29,8 @@
 >
   <h1>HTTP receiver</h1>
   <p class="lede">
-    Takes what senders POST to a path on its port, and answers each request once every destination
-    has its records.
+    Takes what senders POST to a path on its port, and answers each request as soon as it is
+    received.
   </p>
   <p>
     A webhook, a log shipper or a script sends to it. Every worker of the group listens on the
@@ -48,8 +48,8 @@
   <ProductScreenshot
     source="http-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 486, width: 1664, height: 1028 }}
-    alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, records one per line, no tokens yet."
+    crop={{ x: 608, y: 292, width: 1664, height: 1416 }}
+    alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, framing one per line, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />
   <p>A sender posts a file of lines like this:</p>
@@ -80,8 +80,10 @@
 
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
-    Each record holds its text exactly as the sender wrote it. <code>__source.remote</code> holds the
-    IP address the request came from: the balancer's, when one is in front of the workers.
+    Each record's <code>__source.bytes</code> is what the sender sent for it, and its
+    <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the IP address the
+    request came from: the balancer's, when one is in front of the workers.
   </p>
   <FieldsTable names={kind(SOURCES, 'httpReceiver').fields ?? []} />
 
@@ -109,12 +111,16 @@
 
   <h2 id="answers">What it answers</h2>
   <p>
-    The receiver answers 200 only once every destination has the request's records, so a sender that
-    retries an unanswered request loses nothing.
+    The receiver answers 200 as soon as a request is received, so the sender never waits on a
+    destination. If the worker crashes before its records are delivered, they are lost. With
+    <code>answerAfterDelivery</code> on, it answers 200 only once every destination has the request's
+    records, so a sender that retries an unanswered request loses nothing.
   </p>
   <dl>
     <dt><strong>200</strong></dt>
-    <dd>Every destination has the request's records.</dd>
+    <dd>
+      The request is received. With <code>answerAfterDelivery</code> on, every destination has its records.
+    </dd>
     <dt><strong>503</strong> with <code>Retry-After</code></dt>
     <dd>
       The receiver is full, <a href="/docs/delivery#hold">blocked</a>, or stopping. It answers a new
@@ -125,8 +131,8 @@
     <dd>The request presents none of the receiver's tokens.</dd>
     <dt><strong>400</strong></dt>
     <dd>
-      The body does not read as <code>records</code> says, such as one with no array at
-      <code>recordsAt</code>. It is refused whole: none of its records is taken.
+      The body does not read as <code>framing</code> says, such as one that ends partway through a record.
+      It is refused whole: none of its records is kept.
     </dd>
     <dt><strong>413</strong></dt>
     <dd>The body, or what it inflates to, is larger than <code>maxRequestBytes</code>.</dd>
@@ -169,7 +175,7 @@
   <h2 id="verify">Verify</h2>
   <p>
     POST a record you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    200 once every destination has it. Find it at the destination.
+    200 once it has received it. Find it at the destination.
   </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>

@@ -17,6 +17,18 @@ export const ON = '?branch=work';
 /** The sample the editor previews on, arranged beside the pipeline: a record for each `_raw` a condition can name. */
 export const SAMPLE = 'rows';
 export const RAWS = ['1', '2', '3'];
+/** The callee whose field is an array, which an Unroll step unrolls. */
+export const ARRAY_CALLEE = 'callee-b';
+const ARRAY = `${ARRAY_CALLEE}.at`;
+/** The callee whose field a Rename takes. */
+const RENAMED = CALLEES[0];
+/** A lookup table arranged beside the pipeline, keyed by `_raw`. */
+export const TABLE = {
+  id: 'codes',
+  type: 'inline',
+  headers: ['key', 'value'],
+  rows: [['1', 'one']],
+};
 
 export type StepModel =
   | { type: 'comment'; id: string; text: string }
@@ -25,9 +37,27 @@ export type StepModel =
   // Under a filter of its own, so a step after it still reads what it removes.
   | { type: 'remove'; id: string; filter: string; fields: string[]; disabled: boolean }
   | { type: 'call'; id: string; pipeline: string; disabled: boolean }
-  | { type: 'if'; id: string; condition: string; then: StepModel[]; else: StepModel[] };
+  | { type: 'if'; id: string; condition: string; then: StepModel[]; else: StepModel[] }
+  | { type: 'code'; id: string; body: string; disabled: boolean }
+  // From the field a Call of `RENAMED` makes, which no Unroll reads.
+  | { type: 'rename'; id: string; from: string; to: string; disabled: boolean }
+  // Keeping the parent's fields, so the steps after it still read them.
+  | { type: 'unroll'; id: string; field: string; keep: boolean; disabled: boolean }
+  // `_raw` looked up in `TABLE`, its value column written under `into`.
+  | { type: 'lookup'; id: string; input: string; table: string; into: string; disabled: boolean };
 export type StepType = StepModel['type'];
-export const TYPES: readonly StepType[] = ['comment', 'eval', 'drop', 'remove', 'call', 'if'];
+export const TYPES: readonly StepType[] = [
+  'comment',
+  'eval',
+  'drop',
+  'remove',
+  'call',
+  'if',
+  'code',
+  'rename',
+  'unroll',
+  'lookup',
+];
 const LABELS: Record<StepType, string> = {
   comment: 'Comment',
   eval: 'Eval',
@@ -35,6 +65,10 @@ const LABELS: Record<StepType, string> = {
   remove: 'Remove',
   call: 'Call',
   if: 'If',
+  code: 'Code',
+  rename: 'Rename',
+  unroll: 'Unroll',
+  lookup: 'Lookup',
 };
 
 /** A branch of an if step, as the index of the step in its list and which of its two lists. */
@@ -47,8 +81,13 @@ export type Model = {
   editing: StepModel[];
   /** What the leader holds. */
   saved: StepModel[];
-  /** Whether each step's card is open, by id. An if card is always open. */
+  /** Whether each step's card is open, by id, as the editor remembers it. An if card is always open. */
   open: Map<string, boolean>;
+  /** The steps whose card a compile error opened: the editor keeps it open, whatever it remembers, until the card is
+   * shown anew or shut. */
+  erred: Set<string>;
+  /** The steps a refused save named, whose errors the editor shows in place of the preview's until the next save. */
+  refused: string[] | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -68,7 +107,16 @@ export type Move = {
 };
 
 export function newModel(): Model {
-  return { editing: [], saved: [], open: new Map(), made: 0, sampled: false, paused: null };
+  return {
+    editing: [],
+    saved: [],
+    open: new Map(),
+    erred: new Set(),
+    refused: null,
+    made: 0,
+    sampled: false,
+    paused: null,
+  };
 }
 
 const clone = (steps: StepModel[]): StepModel[] => structuredClone(steps);
@@ -132,8 +180,10 @@ async function control(
 
 /** Opens a closed card, by the start of its head: on a narrow page the controls cover its middle. */
 async function openCard(j: Journey, card: Locator, step: StepModel) {
-  if (step.type === 'if' || j.model.open.get(step.id)) return;
-  await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
+  // Read from the card, since one a compile error opened is open whatever the model remembers.
+  const expander = card.locator(':scope > .card-head > .expander');
+  if (step.type === 'if' || (await expander.getAttribute('aria-expanded')) === 'true') return;
+  await expander.click({ position: { x: 8, y: 8 } });
   j.model.open.set(step.id, true);
 }
 
@@ -170,7 +220,22 @@ async function fill(j: Journey, card: Locator, step: StepModel) {
         .getByPlaceholder('condition, e.g. status >= 400')
         .fill(step.condition);
       break;
+    case 'code':
+      step.body = `let n = ${n};`;
+      await card.getByRole('textbox', { name: 'body' }).fill(step.body);
+      break;
+    case 'rename':
+      step.to = `g${n}`;
+      await card.getByPlaceholder('to', { exact: true }).fill(step.to);
+      break;
+    case 'lookup':
+      // The table's one value, written under an object of its own.
+      step.into = `l${n}`;
+      await card.getByRole('textbox', { name: 'write into' }).fill(step.into);
+      await card.getByRole('checkbox', { name: 'value', exact: true }).check();
+      break;
     case 'call':
+    case 'unroll':
       return;
   }
   // Done typing, as a person is, which closes what the field suggests.
@@ -191,7 +256,7 @@ async function pickFields(j: Journey, card: Locator, step: StepModel & { type: '
     })),
   );
   const paths = rows.map((r) => r.path);
-  const given = paths.filter((f) => !/^f\d+$/.test(f));
+  const given = paths.filter((f) => !/^[fgl]\d+(\.|$)/.test(f));
   const under = (f: string, a: string) => f.startsWith(`${a}.`);
   // A removed object takes what is under it, so a name under one leaves the list.
   const settle = (names: Set<string>) =>
@@ -287,6 +352,26 @@ const add: Move = {
       case 'if':
         step = { type, id, condition: 'true', then: [], else: [] };
         break;
+      case 'code':
+        step = { type, id, body: '', disabled: false };
+        break;
+      case 'rename':
+        step = { type, id, from: RENAMED, to: '', disabled: false };
+        await card.getByPlaceholder('from', { exact: true }).fill(step.from);
+        break;
+      case 'unroll':
+        step = { type, id, field: ARRAY, keep: true, disabled: false };
+        await card.getByRole('textbox', { name: 'array field to unroll' }).fill(step.field);
+        await card
+          .getByRole('switch', { name: "keep the parent record's fields on every element" })
+          .click();
+        break;
+      case 'lookup':
+        step = { type, id, input: '_raw', table: TABLE.id, into: '', disabled: false };
+        await card.getByRole('textbox', { name: 'input field' }).fill(step.input);
+        await card.getByRole('combobox', { name: 'lookup table' }).selectOption(step.table);
+        await card.getByRole('combobox', { name: 'key / match column' }).selectOption('key');
+        break;
     }
     list.steps.splice(at, 0, step);
     // A step just added opens to be filled in.
@@ -309,6 +394,41 @@ const remove: Move = {
   },
 };
 
+/** The steps an `if` holds, itself among them. */
+const within = (step: StepModel): StepModel[] =>
+  step.type === 'if' ? [step, ...flat(step.then), ...flat(step.else)] : [step];
+
+/** Moves `step` to `index` of `to`, as `index` counts before it leaves its place. */
+function relocate(steps: StepModel[], step: StepModel, to: StepModel[], index: number) {
+  const from = lists(steps).find((l) => l.steps.includes(step))!.steps;
+  const at = from.indexOf(step);
+  from.splice(at, 1);
+  to.splice(from === to && at < index ? index - 1 : index, 0, step);
+}
+
+/** Where ↑ (-1) or ↓ (1) takes the step at `at` of `list`, as an outline: into an if it meets, through its then and
+ * else, and out past the if at either end. Null at the pipeline's first or last place. */
+function aside(
+  steps: StepModel[],
+  list: List,
+  at: number,
+  by: -1 | 1,
+): { to: StepModel[]; index: number } | null {
+  const next = list.steps[at + by];
+  if (next?.type === 'if')
+    return by === 1 ? { to: next.then, index: 0 } : { to: next.else, index: next.else.length };
+  if (next) return { to: list.steps, index: by === 1 ? at + 2 : at - 1 };
+  const hop = list.path[list.path.length - 1];
+  if (!hop) return null;
+  const outer = lists(steps).find(
+    (l) => l.path.length === list.path.length - 1 && l.path.every((h, k) => h === list.path[k]),
+  )!;
+  const owner = outer.steps[hop.at] as StepModel & { type: 'if' };
+  if (by === 1 && hop.branch === 'then') return { to: owner.else, index: 0 };
+  if (by === -1 && hop.branch === 'else') return { to: owner.then, index: owner.then.length };
+  return { to: outer.steps, index: by === 1 ? hop.at + 1 : hop.at };
+}
+
 function mover(name: 'move-up' | 'move-down', label: 'Move up' | 'Move down', by: -1 | 1): Move {
   return {
     name,
@@ -317,16 +437,66 @@ function mover(name: 'move-up' | 'move-down', label: 'Move up' | 'Move down', by
       const { page, rng, model } = j;
       const { list, at, step } = rng.pick(placed(model.editing));
       await control(j, cardOn(page, list, at), label);
-      // At the end of its list it stays where it is.
-      const to = at + by;
-      if (to >= 0 && to < list.steps.length) {
-        const [s] = list.steps.splice(at, 1);
-        list.steps.splice(to, 0, s);
-      }
+      // At the pipeline's first or last place it stays where it is.
+      const where = aside(model.editing, list, at, by);
+      if (where) relocate(model.editing, step, where.to, where.index);
       return `${label.toLowerCase()} ${step.type} ${step.id}, ${describe(list, at)}`;
     },
   };
 }
+
+/** A step held on its badge until it is picked up, then dragged to any gap of any list but its own branches and
+ * dropped. */
+const drag: Move = {
+  name: 'drag',
+  weight: (m) => (count(m.editing) > 1 ? 3 : 0),
+  run: async (j) => {
+    const { page, rng, model } = j;
+    const { list, at, step } = rng.pick(placed(model.editing));
+    const inside = within(step);
+    const target = rng.pick(
+      lists(model.editing).filter(
+        (l) =>
+          l.path.length < 3 &&
+          !inside.some((s) => s.type === 'if' && (s.then === l.steps || s.else === l.steps)),
+      ),
+    );
+    const index = rng.below(target.steps.length + 1);
+    const badge = cardOn(page, list, at).locator(':scope > .card-head .type-badge');
+    await badge.scrollIntoViewIfNeeded();
+    const from = (await badge.boundingBox())!;
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await expect(page.locator('.carried-chip').first()).toBeVisible();
+    // Over the top edge of the step the gap is before, or the + step row at the end.
+    const on = listOn(page, target.path);
+    const gap =
+      index >= target.steps.length
+        ? on.locator(':scope > .add-row')
+        : target.steps[index] === step
+          ? // The dragged step's card is lifted out, and its empty slot stands where it was.
+            slot(on, index)
+          : slot(on, index).locator(':scope > [id^="step-"]');
+    // Brought into sight at once: a smooth scroll still under way would move the gap from under the pointer.
+    await gap.evaluate((el) => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    // Over it again until it holds still: the gap that opens under the pointer can move the rest of the list.
+    let aimed: string | undefined;
+    for (let tries = 0; ; tries++) {
+      if (tries === 10) throw new Error('the gap never held still');
+      const box = (await gap.boundingBox())!;
+      const y = index < target.steps.length ? box.y + 3 : box.y + box.height / 2;
+      if (aimed === `${box.x},${y}`) break;
+      aimed = `${box.x},${y}`;
+      await page.mouse.move(box.x + 12, y);
+      await page.evaluate(
+        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+      );
+    }
+    await page.mouse.up();
+    relocate(model.editing, step, target.steps, index);
+    return `drag ${step.type} ${step.id}, ${describe(list, at)}, to ${describe(target, index)}`;
+  },
+};
 
 const disable: Move = {
   name: 'disable',
@@ -342,15 +512,15 @@ const disable: Move = {
   },
 };
 
+/** A step `fill` edits: Call, Remove and Unroll keep what they were added with. */
+const edited = (step: StepModel) => !['call', 'remove', 'unroll'].includes(step.type);
+
 const edit: Move = {
   name: 'edit',
-  weight: (m) =>
-    placed(m.editing).some(({ step }) => step.type !== 'call' && step.type !== 'remove') ? 3 : 0,
+  weight: (m) => (placed(m.editing).some(({ step }) => edited(step)) ? 3 : 0),
   run: async (j) => {
     const { page, rng, model } = j;
-    const { list, at, step } = rng.pick(
-      placed(model.editing).filter(({ step }) => step.type !== 'call' && step.type !== 'remove'),
-    );
+    const { list, at, step } = rng.pick(placed(model.editing).filter(({ step }) => edited(step)));
     const card = cardOn(page, list, at);
     await openCard(j, card, step);
     await fill(j, card, step);
@@ -358,14 +528,21 @@ const edit: Move = {
   },
 };
 
+/** The Remove steps whose list shows the fields before them: no step before them fails to compile. */
+const listed = (m: Model) => {
+  const broken = brokenStep(m);
+  return placed(m.editing).filter(
+    ({ step }) =>
+      step.type === 'remove' && !(broken && ranBy(m.editing, step.id, false)!.has(broken)),
+  );
+};
+
 const fields: Move = {
   name: 'remove-fields',
-  weight: (m) => (placed(m.editing).some(({ step }) => step.type === 'remove') ? 3 : 0),
+  weight: (m) => (listed(m).length ? 3 : 0),
   run: async (j) => {
     const { page, rng, model } = j;
-    const { list, at, step } = rng.pick(
-      placed(model.editing).filter(({ step }) => step.type === 'remove'),
-    );
+    const { list, at, step } = rng.pick(listed(model));
     if (step.type !== 'remove') throw new Error('drawn from the Remove steps');
     const card = cardOn(page, list, at);
     await openCard(j, card, step);
@@ -382,10 +559,11 @@ const fold: Move = {
     const { list, at, step } = rng.pick(
       placed(model.editing).filter(({ step }) => step.type !== 'if'),
     );
-    await cardOn(page, list, at)
-      .locator(':scope > .card-head > .expander')
-      .click({ position: { x: 8, y: 8 } });
-    model.open.set(step.id, !model.open.get(step.id));
+    const expander = cardOn(page, list, at).locator(':scope > .card-head > .expander');
+    const open = (await expander.getAttribute('aria-expanded')) !== 'true';
+    await expander.click({ position: { x: 8, y: 8 } });
+    model.open.set(step.id, open);
+    model.erred.delete(step.id);
     return `${model.open.get(step.id) ? 'open' : 'close'} ${step.type} ${step.id}`;
   },
 };
@@ -405,10 +583,12 @@ const save: Move = {
       await expect(alert).toBeVisible();
       await alert.locator('..').getByRole('button', { name: 'Dismiss' }).click();
       await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
+      model.refused = brokenSteps(model);
       return `save, refused for ${broken}, which does not compile`;
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
+    model.refused = null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
     return 'save';
   },
@@ -432,10 +612,12 @@ const reload: Move = {
   weight: () => 1,
   run: async (j) => {
     await j.page.reload();
-    // Unsaved edits are held for the tab's life (`edits.ts`), which a reload ends.
+    // Unsaved edits are held for the tab's life (`edits.ts`), which a reload ends. The sample is remembered in the
+    // browser, and the editor opens on it again.
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
-    j.model.sampled = false;
+    j.model.erred.clear();
+    j.model.refused = null;
     return 'reload';
   },
 };
@@ -447,9 +629,10 @@ const leaveAndReturn: Move = {
     const { page } = j;
     await page.getByRole('link', { name: 'Pipelines' }).first().click();
     await page.getByRole('link', { name: PIPELINE, exact: true }).click();
-    // The editor mounts anew, on no sample, and its pause was its own.
+    // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
-    j.model.sampled = false;
+    j.model.erred.clear();
+    j.model.refused = null;
     return 'leave the editor and come back';
   },
 };
@@ -505,6 +688,7 @@ export const MOVES: readonly Move[] = [
   remove,
   mover('move-up', 'Move up', -1),
   mover('move-down', 'Move down', 1),
+  drag,
   disable,
   edit,
   fields,
@@ -542,6 +726,13 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
     assignments?: { target: string; expr: string }[];
     then?: Dto[];
     else?: Dto[];
+    body?: string;
+    pairs?: { from: string; to: string }[];
+    field?: string;
+    keepParentFields?: boolean;
+    input?: string;
+    table?: string;
+    into?: string;
   };
   const of = (d: Dto): StepModel => {
     switch (d.type) {
@@ -575,6 +766,33 @@ export async function savedSteps(api: Api): Promise<StepModel[]> {
           then: d.then!.map(of),
           else: d.else!.map(of),
         };
+      case 'code':
+        return { type: 'code', id: d.id, body: d.body!, disabled: d.disabled! };
+      case 'rename':
+        return {
+          type: 'rename',
+          id: d.id,
+          from: d.pairs![0].from,
+          to: d.pairs![0].to,
+          disabled: d.disabled!,
+        };
+      case 'unroll':
+        return {
+          type: 'unroll',
+          id: d.id,
+          field: d.field!,
+          keep: d.keepParentFields!,
+          disabled: d.disabled!,
+        };
+      case 'lookup':
+        return {
+          type: 'lookup',
+          id: d.id,
+          input: d.input!,
+          table: d.table!,
+          into: d.into!,
+          disabled: d.disabled!,
+        };
     }
   };
   const res = await api.get(`/api/areas/shared/pipelines/${PIPELINE}${ON}`);
@@ -594,12 +812,13 @@ export type Shown =
     };
 
 /** The steps that have run by the time the records reach step `id`, by id, as the editor's `stepsRun` counts them:
- * those before it in each list that leads to it, and the ifs holding it. Null where no step is `id`. */
+ * those before it in each list that leads to it, and the ifs holding it; `including`, it too, with all of an if's
+ * steps. Null where no step is `id`. */
 function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> | null {
   const ran = new Set<string>();
   for (const s of steps) {
     if (s.id === id) {
-      if (including) ran.add(s.id);
+      if (including) for (const t of flat([s])) ran.add(t.id);
       return ran;
     }
     ran.add(s.id);
@@ -612,21 +831,57 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
   return null;
 }
 
-/** The first step that does not compile, by id: a Remove that names a field nothing before it makes. The fields it can
- * name are `_raw` and those a Call before it makes; the model counts none of an Eval's, because `pickFields` never names
- * one. */
-function brokenStep(model: Model): string | null {
-  for (const s of flat(model.editing)) {
-    if (s.type !== 'remove' || s.disabled) continue;
+/** The steps that do not compile, by id, in the editor's order:
+ * - a Remove or a Rename that names a field nothing before it makes. The fields it can name are `_raw` and those a
+ *   Call before it makes, unless a Rename at the top has taken them since (one inside an if clears them on its rows
+ *   and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's, because `pickFields` never names
+ *   one;
+ * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
+ *   last Unroll of it at the top, which leaves an element there. */
+function brokenSteps(model: Model): string[] {
+  const all = flat(model.editing);
+  const top = new Set(model.editing.map((s) => s.id));
+  const broken: string[] = [];
+  for (const s of all) {
+    if (!(s.type === 'remove' || s.type === 'unroll' || s.type === 'rename') || s.disabled)
+      continue;
     const ran = ranBy(model.editing, s.id, false)!;
-    const calls = flat(model.editing).filter(
-      (c) => c.type === 'call' && !c.disabled && ran.has(c.id),
-    ) as (StepModel & { type: 'call' })[];
-    const made = (f: string) =>
-      f === '_raw' || calls.some((c) => f === c.pipeline || f.startsWith(`${c.pipeline}.`));
-    if (!s.fields.every(made)) return s.id;
+    const before = all.filter((c) => 'disabled' in c && !c.disabled && ran.has(c.id));
+    if (s.type === 'unroll') {
+      const last = before.findLast(
+        (c) =>
+          (c.type === 'call' && c.pipeline === ARRAY_CALLEE) ||
+          (c.type === 'unroll' && top.has(c.id)),
+      );
+      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) broken.push(s.id);
+      continue;
+    }
+    const made = (f: string) => {
+      const root = f.split('.')[0];
+      const last = before.findLast(
+        (c) =>
+          (c.type === 'call' && c.pipeline === root) ||
+          (c.type === 'rename' && c.from === root && top.has(c.id)),
+      );
+      return f === '_raw' || last?.type === 'call';
+    };
+    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) broken.push(s.id);
   }
-  return null;
+  return broken;
+}
+
+const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
+
+/** The moves that bring the steps' errors anew without changing the steps. */
+const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-sample']);
+
+/** Notes the cards errors open: each step a standing refused save named, or else each that does not compile, whose
+ * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
+ * `before`, and after one that brings the preview's answer anew, which a refused save's stand in for. */
+export function noteErrors(model: Model, move: string, before: string) {
+  const changed = JSON.stringify(model.editing) !== before;
+  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.refused))) return;
+  for (const id of model.refused ?? brokenSteps(model)) model.erred.add(id);
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and
@@ -664,18 +919,25 @@ export function expected(model: Model, steps = model.editing): Shown[] {
       drop: () => ('condition' in s ? `drop where ${s.condition || '…'}` : ''),
       remove: () =>
         'fields' in s
-          ? s.fields.length
-            ? `${s.fields.length} ${s.fields.length === 1 ? 'name' : 'names'}: ${s.fields.join(', ')}`
-            : '(no names)'
+          ? `${['', 'true'].includes(s.filter.trim()) ? '' : `when ${s.filter.trim()}: `}${
+              s.fields.length
+                ? `${s.fields.length} ${s.fields.length === 1 ? 'name' : 'names'}: ${s.fields.join(', ')}`
+                : '(no names)'
+            }`
           : '',
       call: () => ('pipeline' in s ? s.pipeline : ''),
+      code: () =>
+        'body' in s ? `${s.body.split('\n').filter((l) => l.trim()).length} line(s) of code` : '',
+      rename: () => ('to' in s ? `${s.from} → ${s.to || '…'}` : ''),
+      unroll: () => ('keep' in s ? `${s.field}${s.keep ? ' (keeps parent fields)' : ''}` : ''),
+      lookup: () => ('into' in s ? `${s.table}  ${s.input} → ${s.into}.value` : ''),
     }[s.type]();
     return {
       type: LABELS[s.type],
       id: s.id,
       summary,
       disabled: 'disabled' in s && s.disabled,
-      open: !!model.open.get(s.id),
+      open: model.erred.has(s.id) || !!model.open.get(s.id),
       paused,
     };
   });

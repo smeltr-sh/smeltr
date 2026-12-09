@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -6,41 +6,36 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct EventHubsSourceDto {
     /// The namespace: its name in Azure's public cloud, its host name in another cloud, or `host:port`.
-    pub namespace: String,
+    pub(crate) namespace: String,
     /// The event hubs it reads, each a Kafka topic.
-    pub event_hubs: Vec<String>,
-    pub consumer_group: String,
+    pub(crate) event_hubs: Vec<String>,
+    pub(crate) consumer_group: String,
     /// The namespace's or an event hub's connection string. At most one of it, `clientSecret` and
     /// `managedIdentityClientId`; none signs in as the host's managed identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_string: Option<SecretRefDto>,
+    connection_string: Option<SecretRefDto>,
     #[serde(flatten)]
-    pub sign_in: EntraSignInDto,
+    pub(crate) sign_in: EntraSignInDto,
     #[serde(default, skip_serializing_if = "StartPositionDto::is_default")]
-    pub start: StartPositionDto,
+    pub(crate) start: StartPositionDto,
     /// `None` is an unbounded streaming source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop: Option<StopPositionDto>,
-    /// Unset means the worker sizes it to its memory (`worker::memory::fit`), `FetchBytes::DEFAULT` without a memory
-    /// figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetch_bytes: Option<FetchBytes>,
+    pub(crate) stop: Option<StopPositionDto>,
     /// How this source's record bytes become text. See [`EncodingLabel`].
     #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
-    pub encoding: EncodingLabel,
+    encoding: EncodingLabel,
     /// Where its payloads are Avro: the registry holding each writer's schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_registry: Option<SchemaRegistryDto>,
+    schema_registry: Option<SchemaRegistryDto>,
     #[serde(default, flatten)]
-    pub read: ReadFormatDto,
+    read: ReadFormatDto,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl SourceSpec for EventHubsSourceDto {
     fn check(&self, s: &SourceDto, errors: &mut ItemErrors<'_>) {
         check_encoding(&self.encoding, &s.id, errors);
-        check_fetch_bytes(self.fetch_bytes, &s.id, errors);
         check_event_hubs_namespace(&self.namespace, &format!("source {:?}", s.id), errors);
         check_event_hubs_sign_in(
             self.connection_string.as_ref(),
@@ -68,7 +63,7 @@ impl SourceSpec for EventHubsSourceDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             namespace,
@@ -78,17 +73,13 @@ impl SourceSpec for EventHubsSourceDto {
             sign_in,
             start,
             stop,
-            fetch_bytes,
-            encoding,
+            encoding: _,
             schema_registry: _,
             read: _,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         SourceKind::Kafka(KafkaSourceConfig {
-            tls: None,
-            fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
-            // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
-            encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
+            fetch_bytes: crate::io::settings::DEFAULT_FETCH_BYTES,
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             topics: event_hubs.clone(),
@@ -139,6 +130,12 @@ impl SourceSpec for EventHubsSourceDto {
             .collect()
     }
 
+    fn dials(&self) -> Vec<String> {
+        std::iter::once(event_hubs_brokers(&self.namespace))
+            .chain(self.urls().into_iter().map(|(_, url)| url.to_string()))
+            .collect()
+    }
+
     fn tls(&self) -> Option<TlsDto> {
         None
     }
@@ -156,6 +153,6 @@ impl SourceSpec for EventHubsSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 }

@@ -5,11 +5,24 @@
 
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Once, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::harness::wait_for;
+use smeltr::core::time::now_millis;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
+
+/// Long enough for a worker that was going to enroll to have done so.
+const ENROLLED: Duration = Duration::from_secs(6);
+
+/// Longer than a leader waits before it counts a worker as silent: three of its own heartbeat intervals, 4.5 s at the
+/// default.
+#[cfg(unix)]
+const SILENT: Duration = Duration::from_secs(6);
+
+/// Long enough for a worker to have started and said whether it will run.
+const STARTED: Duration = Duration::from_secs(4);
 
 /// These tests run one at a time.
 ///
@@ -17,11 +30,11 @@ use smeltr::leader::{AppState, router};
 /// the same reason: a box saturated by one test file makes another miss a readiness deadline for no reason but
 /// the load. That limiter cannot see this file, so this one keeps this file from being what starves it. Bounding
 /// only the worker processes was measured still failing a full run; bounding the whole test is not.
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ALONE: smeltr::sync::Mutex<()> = smeltr::sync::Mutex::new(());
 
 /// Held for a whole test. The first line of each, so nothing here overlaps anything else here.
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+fn alone() -> smeltr::sync::MutexGuard<'static, ()> {
+    ALONE.lock()
 }
 
 /// What a leader says once its socket has loaded what is on disk.
@@ -67,7 +80,7 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
     let tls_dir = smeltr::leader::tls::dir_of(&data_dir);
     // The list a served certificate is an entry of, as `main` opens it before anything is served.
     let store = crate::harness::leader_tls::listing(&tls_dir);
-    LISTS.lock().unwrap().push((tls_dir.clone(), store.clone()));
+    LISTS.lock().push((tls_dir.clone(), store.clone()));
     let materials = smeltr::leader::tls::ensure(
         &tls_dir,
         vec!["localhost".to_string(), "127.0.0.1".to_string()],
@@ -133,13 +146,12 @@ fn serve_again(dir: &std::path::Path, names: &[String]) {
 }
 
 /// The certificate lists of these leaders, by their TLS directory.
-static LISTS: std::sync::Mutex<Vec<(std::path::PathBuf, Arc<Store>)>> = std::sync::Mutex::new(Vec::new());
+static LISTS: smeltr::sync::Mutex<Vec<(std::path::PathBuf, Arc<Store>)>> = smeltr::sync::Mutex::new(Vec::new());
 
 /// `chain` and `key` as the newest version of the entry `theirs` in the list of the leader serving from `dir`.
 fn listed(dir: &std::path::Path, chain: &[u8], key: &[u8], ca: &[u8]) -> smeltr::leader::tls::Entry {
     let list = LISTS
         .lock()
-        .unwrap()
         .iter()
         .find(|(d, _)| d == dir)
         .map(|(_, list)| list.clone())
@@ -160,23 +172,17 @@ fn listed(dir: &std::path::Path, chain: &[u8], key: &[u8], ca: &[u8]) -> smeltr:
 }
 
 /// The sockets these leaders serve, by their TLS directory, so a replacement on disk reaches the one presenting it.
-static SOCKETS: std::sync::Mutex<Vec<(std::path::PathBuf, axum_server::tls_rustls::RustlsConfig)>> =
-    std::sync::Mutex::new(Vec::new());
+static SOCKETS: smeltr::sync::Mutex<Vec<(std::path::PathBuf, axum_server::tls_rustls::RustlsConfig)>> =
+    smeltr::sync::Mutex::new(Vec::new());
 
 /// Makes `config` take what `dir` holds whenever a path replaces it, as `main` does for the one leader it runs: a
 /// cutover a heartbeat decides changes what is served, and what this socket presents has to follow.
 fn follow_disk(dir: &std::path::Path, config: axum_server::tls_rustls::RustlsConfig) {
-    SOCKETS.lock().unwrap().push((dir.to_path_buf(), config));
+    SOCKETS.lock().push((dir.to_path_buf(), config));
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| {
         smeltr::leader::tls::on_reload(|dir| {
-            let Some(config) = SOCKETS
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(d, _)| d == dir)
-                .map(|(_, c)| c.clone())
-            else {
+            let Some(config) = SOCKETS.lock().iter().find(|(d, _)| d == dir).map(|(_, c)| c.clone()) else {
                 return;
             };
             // Off this thread: the replacement holds the lock `to_serve` takes.
@@ -223,30 +229,22 @@ fn holds_only(state_dir: &std::path::Path, fingerprint: &str, within: Duration) 
 
 fn kept_roots_become(state_dir: &std::path::Path, within: Duration, what: impl Fn(&[&str]) -> bool) -> bool {
     let kept = state_dir.join("pinned-ca.pem");
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if std::fs::read(&kept)
+    wait_for("the roots the worker keeps to change", within, || {
+        std::fs::read(&kept)
             .ok()
             .and_then(|pem| smeltr::leader::tls::describe_each(&pem, "kept").ok())
             .is_some_and(|roots| what(&roots.iter().map(|r| r.fingerprint.as_str()).collect::<Vec<_>>()))
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    false
+            .then_some(())
+    })
+    .is_ok()
 }
 
 /// Waits until no rotation is open.
 fn finished(dir: &std::path::Path, within: Duration) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if smeltr::leader::tls::rotation(dir).unwrap().is_none() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    false
+    wait_for("the rotation to finish", within, || {
+        smeltr::leader::tls::rotation(dir).unwrap().is_none().then_some(())
+    })
+    .is_ok()
 }
 
 fn mint(base: &str, ca_pem: &[u8], body: serde_json::Value) -> serde_json::Value {
@@ -285,22 +283,20 @@ fn spawn_worker(base: &str, code: &str, state_dir: &std::path::Path) -> std::pro
 /// `/api/health` is built from heartbeats received, so an entry there is a request this worker made, over TLS it
 /// verified, that the leader accepted. `/api/workers` is the wrong question: it lists every worker that ever
 /// enrolled, heartbeating or not, so it reads as success for a worker whose every heartbeat is failing the
-/// handshake -- which is exactly the bug that shipped past an earlier version of this helper.
+/// handshake.
 fn heartbeating(base: &str, ca_pem: &[u8], within: Duration) -> bool {
     let agent = smeltr::heartbeat::agent_trusting(Some(ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
+    wait_for("the leader to hear a heartbeat", within, || {
         let health = agent
             .get(format!("{base}/api/health"))
             .call()
             .ok()
             .and_then(|mut response| response.body_mut().read_json::<serde_json::Value>().ok());
-        if health.is_some_and(|h| h["threads"].as_array().is_some_and(|t| !t.is_empty())) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    false
+        health
+            .is_some_and(|h| h["threads"].as_array().is_some_and(|t| !t.is_empty()))
+            .then_some(())
+    })
+    .is_ok()
 }
 
 /// Stops the worker and hands back everything it said.
@@ -321,17 +317,17 @@ fn stop(mut child: std::process::Child) -> String {
 /// until somebody noticed, reporting the same line for a fault only an operator can clear.
 fn gives_up(base: &str, code: &str, state_dir: &std::path::Path, within: Duration) -> String {
     let mut child = spawn_worker(base, code, state_dir);
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            let mut said = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                use std::io::Read;
-                let _ = stderr.read_to_string(&mut said);
-            }
-            return said;
+    if wait_for("the worker to give up enrolling", within, || {
+        child.try_wait().ok().flatten()
+    })
+    .is_ok()
+    {
+        let mut said = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut said);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        return said;
     }
     let said = stop(child);
     panic!("it was still retrying after {within:?}:\n{said}");
@@ -340,8 +336,7 @@ fn gives_up(base: &str, code: &str, state_dir: &std::path::Path, within: Duratio
 /// Runs a worker that is expected not to enroll, and gives back what it complained about.
 fn refused(base: &str, code: &str, state_dir: &std::path::Path) -> String {
     let child = spawn_worker(base, code, state_dir);
-    // Long enough for a worker that was going to enroll to have done so.
-    std::thread::sleep(Duration::from_secs(6));
+    std::thread::sleep(ENROLLED);
     stop(child)
 }
 
@@ -396,34 +391,21 @@ fn a_worker_that_says_it_is_stopping_is_not_reported_silent() {
     let killed = spawn_worker(&base, value, &killed_dir);
 
     let outcome = (|| {
-        let deadline = Instant::now() + Duration::from_secs(40);
         let id_of = |dir: &std::path::Path| std::fs::read_to_string(dir.join("worker_id")).ok();
-        let (told_id, killed_id) = loop {
-            if let (Some(told_id), Some(killed_id)) = (id_of(&told_dir), id_of(&killed_dir)) {
-                let threads = heard_from(&agent, &base);
-                let beating = |id: &str| threads.iter().any(|t| t["workerId"] == id);
-                if beating(&told_id) && beating(&killed_id) {
-                    break (told_id, killed_id);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err("the two workers were never both heartbeating".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        };
+        let (told_id, killed_id) = wait_for("both workers to heartbeat", Duration::from_secs(40), || {
+            let (told_id, killed_id) = (id_of(&told_dir)?, id_of(&killed_dir)?);
+            let threads = heard_from(&agent, &base);
+            let beating = |id: &str| threads.iter().any(|t| t["workerId"] == id);
+            (beating(&told_id) && beating(&killed_id)).then_some((told_id, killed_id))
+        })?;
 
+        // SAFETY: `kill` takes two numbers and reads no memory of this process's.
         unsafe { libc::kill(killed.id() as libc::pid_t, libc::SIGKILL) };
+        // SAFETY: `kill` takes two numbers and reads no memory of this process's.
         unsafe { libc::kill(told.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            if let Some(status) = told.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                return Err("the signaled worker did not exit within a minute".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let status = wait_for("the signaled worker to exit", Duration::from_secs(60), || {
+            told.try_wait().ok().flatten()
+        })?;
         if !status.success() {
             return Err(format!("the signaled worker exited {status}"));
         }
@@ -438,8 +420,7 @@ fn a_worker_that_says_it_is_stopping_is_not_reported_silent() {
             ));
         }
 
-        // Past what this leader counts as silent: three of its own heartbeat intervals, at the default.
-        std::thread::sleep(Duration::from_secs(6));
+        std::thread::sleep(SILENT);
         let listed: serde_json::Value = agent
             .get(format!("{base}/api/warnings"))
             .call()
@@ -473,16 +454,7 @@ fn a_worker_that_says_it_is_stopping_is_not_reported_silent() {
 /// Waits for `child` to exit, and answers its exit code.
 #[cfg(unix)]
 fn exit_code(child: &mut std::process::Child, within: Duration) -> Result<Option<i32>, String> {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Ok(status.code());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("it did not exit within {within:?}"));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for("the worker to exit", within, || child.try_wait().ok().flatten()).map(|status| status.code())
 }
 
 /// What a container restarted in its pod finds: the state the pod kept. The leader forgot the ephemeral worker that
@@ -514,29 +486,23 @@ fn a_forgotten_ephemeral_worker_enrolls_again_as_a_new_one() {
             .collect()
     };
     let beating = |worker_id: &str, within: Duration| {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if heard_from(&agent, &base).iter().any(|t| t["workerId"] == worker_id) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        false
+        wait_for("the leader to hear the worker's heartbeat", within, || {
+            heard_from(&agent, &base)
+                .iter()
+                .any(|t| t["workerId"] == worker_id)
+                .then_some(())
+        })
+        .is_ok()
     };
 
     let mut worker = spawn_worker(&base, value, &state);
     let outcome = (|| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let first = loop {
-            if let Some(first) = id().filter(|first| beating(first, Duration::from_millis(200))) {
-                break first;
-            }
-            if Instant::now() >= deadline {
-                return Err("the worker never heartbeated".to_string());
-            }
-        };
+        let first = wait_for("the worker to heartbeat", Duration::from_secs(30), || {
+            id().filter(|first| beating(first, Duration::from_millis(200)))
+        })?;
 
         // Stopped on a signal, it says so, and the leader forgets it at once.
+        // SAFETY: `kill` takes two numbers and reads no memory of this process's.
         unsafe { libc::kill(worker.id() as libc::pid_t, libc::SIGTERM) };
         if exit_code(&mut worker, Duration::from_secs(60))? != Some(0) {
             return Err("the signaled worker did not exit cleanly".to_string());
@@ -700,7 +666,7 @@ fn a_second_worker_cannot_spend_an_enrollment_code_minted_for_one() {
 }
 
 /// A leader that answers is a leader that is up. Waiting out its answer is waiting for an address to change
-/// itself, which is what a first boot against a mistyped URL used to do.
+/// itself, as on a first boot against a mistyped URL.
 #[test]
 fn a_worker_pointed_at_the_wrong_address_stops_rather_than_waiting() {
     let _alone = alone();
@@ -730,12 +696,11 @@ fn an_enrollment_code_minted_for_several_workers_brings_in_that_many() {
         let dir = temp_dir(label);
         let credential = dir.join("credential.token");
         let child = spawn_worker(&base, value, &dir);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !credential.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        let enrolled = wait_for("the worker to enroll", Duration::from_secs(60), || {
+            credential.exists().then_some(())
+        });
         let said = stop(child);
-        assert!(credential.exists(), "{label} never enrolled:\n{said}");
+        assert!(enrolled.is_ok(), "{label} never enrolled:\n{said}");
     }
     let said = refused(&base, value, &temp_dir("fleet-3"));
     assert!(said.contains("already brought in every worker"), "{said}");
@@ -759,47 +724,21 @@ fn a_worker_takes_a_rotated_authority_without_being_restarted() {
     let child = spawn_worker(&base, code["value"].as_str().unwrap(), &state_dir);
     assert!(heartbeating(&base, &ca_pem, Duration::from_secs(20)), "never enrolled");
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     // A deadline far enough out that nothing here can pass it: what ends this rotation has to be the worker
     // reporting the incoming root, not the clock running out.
     let state =
         smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now_ms + 60 * 60 * 1000, now_ms)
             .expect("a rotation");
 
-    let kept = state_dir.join("pinned-ca.pem");
-    let took_it = |within: Duration| {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if std::fs::read(&kept)
-                .ok()
-                .and_then(|pem| smeltr::leader::tls::describe_each(&pem, "kept").ok())
-                .is_some_and(|roots| roots.iter().any(|r| r.fingerprint == state.incoming))
-            {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        false
-    };
     assert!(
-        took_it(Duration::from_secs(20)),
+        kept_roots_become(&state_dir, Duration::from_secs(20), |roots| roots
+            .contains(&state.incoming.as_str())),
         "the worker never took the incoming authority"
     );
 
-    let cut_over = {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if smeltr::leader::tls::rotation(&dir).unwrap().is_none() {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    };
     assert!(
-        cut_over,
+        finished(&dir, Duration::from_secs(20)),
         "the fleet held the incoming root and the leader never signed under it"
     );
 
@@ -834,22 +773,13 @@ fn a_rotation_cuts_over_at_its_deadline_without_a_beat() {
     // Enrolled and silent: the fleet never holds the incoming root, so only the deadline can end the rotation.
     stop(child);
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now_ms - 1000, now_ms).expect("a rotation");
 
-    let cut_over = {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if smeltr::leader::tls::rotation(&dir).unwrap().is_none() {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
-    assert!(cut_over, "a deadline already past did not end the rotation");
+    assert!(
+        finished(&dir, Duration::from_secs(20)),
+        "a deadline already past did not end the rotation"
+    );
 }
 
 /// The authority is public, and a worker holding an enrollment code has no session to prove anything with.
@@ -1005,7 +935,7 @@ fn an_enrolled_worker_starts_with_an_enrollment_code_it_can_no_longer_read() {
 
     // What a secrets tool leaves behind, which parses as nothing.
     let worker = spawn_worker(&base, "REDACTED", &state_dir);
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(STARTED);
     let said = stop(worker);
     assert!(
         !said.contains("refusing to start"),
@@ -1033,11 +963,11 @@ fn an_enrollment_code_naming_the_platforms_roots_puts_aside_a_kept_private_autho
     std::fs::remove_file(state_dir.join("credential.token")).unwrap();
     let system_code = smeltr::enrollment_code::EnrollmentCode {
         authority: smeltr::enrollment_code::Authority::System,
-        secret: "b".repeat(64),
+        secret: smeltr::leader::secrets::Secret::from("b".repeat(64)),
     }
     .to_string();
     let worker = spawn_worker(&base, &system_code, &state_dir);
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(STARTED);
     let said = stop(worker);
 
     assert!(
@@ -1066,7 +996,7 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
     smeltr::leader::tls::ensure(&dir, names.clone(), a_year, &[]).expect("an authority");
     socket_caught_up(&dir);
 
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let deadline = now_ms + 60 * 1000;
     let rotation = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms).expect("a rotation");
 
@@ -1076,7 +1006,7 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
     let refused = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms);
     // The lock is what makes the answer binding: a caller can check, a reload can fail underneath it, and the
     // cutover still has to refuse when it gets there.
-    let pressed = smeltr::leader::tls::cut_over(&dir, names.clone(), a_year);
+    let pressed = smeltr::leader::tls::cut_over(&dir, &rotation.incoming, names.clone(), a_year);
     let preflight = smeltr::leader::tls::cut_over_is_possible(&dir);
     // Put back before asserting: two numbers for the whole process, shared with every test in this file.
     socket_caught_up(&dir);
@@ -1166,7 +1096,7 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
     );
 
     let tls_dir = smeltr::leader::tls::dir_of(&data_dir);
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     smeltr::leader::tls::begin_rotation(&tls_dir, Duration::from_secs(60 * 60), now_ms, now_ms).expect("a rotation");
 
     // What the Enrollment codes page says about it during the overlap. The outgoing root still verifies this leader, so
@@ -1216,7 +1146,7 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
 
     let own = smeltr::leader::tls::served(&dir).unwrap().expect("the leader's own");
     let (chain, key, theirs) = external_pki("follows-theirs");
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let entry = listed(&dir, &chain, &key, &theirs);
     let state = smeltr::leader::tls::begin_supplied_rotation(&dir, &entry, &names, &[], now_ms).expect("a switch");
     assert!(
@@ -1240,7 +1170,7 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
     );
 
     // And back to the leader's own.
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let back = smeltr::leader::tls::begin_supplied_rotation(&dir, &own, &names, &[], now_ms).expect("a switch back");
     assert!(
         holds(&state_dir, &back.incoming, Duration::from_secs(20)),

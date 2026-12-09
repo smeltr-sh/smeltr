@@ -12,11 +12,11 @@
 //!
 //! The table's schema is the route's record: a missing table is created from it, a field the table lacks is added as
 //! an optional column, and a type the table holds otherwise is refused (`schema`). The table's partition spec is
-//! followed (`transform`). Only format version 2 is written.
+//! followed (`transform`). Tables of format versions 2 and 3 are written, and a missing table is created at version 2.
 
 pub mod catalog;
 pub mod manifest;
 pub mod metadata;
-pub mod schema;
-pub mod table;
+pub(crate) mod schema;
+pub(crate) mod table;
 pub mod transform;

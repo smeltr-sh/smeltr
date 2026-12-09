@@ -19,17 +19,18 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use crate::io::IoError;
+use crate::io::api::{Answer, Authorize};
 use crate::io::http::percent_encode;
 
 /// How long before it expires a token is replaced, so one never expires on the way.
-pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(60);
+const RENEW_BEFORE: Duration = Duration::from_secs(60);
 
 /// The most a token endpoint's answer may hold.
 const MAX_TOKEN_ANSWER: u64 = 64 * 1024;
 
 /// How the client secret is sent to the token endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TokenAuth {
+pub(crate) enum TokenAuth {
     /// `client_secret_basic`: in the Authorization header.
     Basic,
     /// `client_secret_post`: in the form.
@@ -38,14 +39,14 @@ pub enum TokenAuth {
 
 /// `client_secret_basic`: id and secret are each form-encoded before they are joined (RFC 6749 2.3.1), so a colon in
 /// either cannot move where one ends.
-pub fn basic(client_id: &str, client_secret: &str) -> String {
+pub(crate) fn basic(client_id: &str, client_secret: &str) -> String {
     let pair = format!("{}:{}", percent_encode(client_id), percent_encode(client_secret));
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))
 }
 
 /// An app's client credentials, and the token they were last traded for. Every sign-in is blocking, on the caller's
 /// agent, and bounded by one timeout.
-pub struct ClientCredentials {
+pub(crate) struct ClientCredentials {
     token_url: String,
     client_id: String,
     client_secret: String,
@@ -60,14 +61,14 @@ pub struct ClientCredentials {
 
 /// A token a token endpoint gave, signed in for by a secret here or by a key (`io::oauth`).
 pub(crate) struct Token {
-    pub value: String,
+    pub(crate) value: String,
     /// `None` when the endpoint named no lifetime: kept until a call is refused.
-    pub renew_at: Option<Instant>,
+    pub(crate) renew_at: Option<Instant>,
 }
 
 impl Token {
     /// Whether it is about to expire, so the next call signs in first.
-    pub fn due(&self) -> bool {
+    pub(crate) fn due(&self) -> bool {
         self.renew_at.is_some_and(|at| Instant::now() >= at)
     }
 }
@@ -75,42 +76,118 @@ impl Token {
 /// The longest one sign-in may take. Fixed rather than taken from what asked for the token: a token outlives the
 /// request that asked for it, and a Kafka client's sign-in runs on the thread polling it, which reads nothing while
 /// it waits.
-pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The `Authorization` value a sign-in last sent, and whether it was new then. A new token refused is a refusal to
 /// show; one used before may have been revoked or expired early, and is worth replacing.
+#[derive(Default)]
 pub(crate) struct LastSent {
     bearer: Option<String>,
-    fresh: bool,
-}
-
-impl Default for LastSent {
-    fn default() -> LastSent {
-        LastSent {
-            bearer: None,
-            fresh: true,
-        }
-    }
+    used: bool,
 }
 
 impl LastSent {
     /// Takes `bearer` as sent: new, unless it is the one last sent.
-    pub fn sent(&mut self, bearer: &str) {
+    pub(crate) fn sent(&mut self, bearer: &str) {
         if self.bearer.as_deref() != Some(bearer) {
-            self.fresh = true;
+            self.used = false;
             self.bearer = Some(bearer.to_string());
         }
     }
 
     /// The service let the last sent through.
-    pub fn used(&mut self) {
-        self.fresh = false;
+    pub(crate) fn used(&mut self) {
+        self.used = true;
     }
 
     /// Whether a refusal of the last sent is worth signing in again for.
-    pub fn worth_replacing(&self) -> bool {
-        !self.fresh
+    pub(crate) fn worth_replacing(&self) -> bool {
+        self.used
     }
+}
+
+/// A sign-in that holds one bearer token at a time.
+pub(crate) trait HoldsToken: Send {
+    /// The `Authorization` header's value, `Bearer {token}`. It signs in first, over `agent` and bounded by `timeout`,
+    /// when no token is held or the one held expires within [`RENEW_BEFORE`].
+    fn bearer(&mut self, agent: &ureq::Agent, timeout: Duration) -> Result<String, IoError>;
+
+    /// Drops the token held, so the next [`HoldsToken::bearer`] signs in again.
+    fn forget(&mut self);
+}
+
+/// Sends the bearer token `sign_in` holds on every request, and notes whether the one last sent was new.
+pub(crate) struct Bearer<S> {
+    sign_in: S,
+    last: LastSent,
+}
+
+impl<S> Bearer<S> {
+    pub(crate) fn sent_by(sign_in: S) -> Bearer<S> {
+        Bearer {
+            sign_in,
+            last: LastSent::default(),
+        }
+    }
+}
+
+impl<S: HoldsToken> Authorize for Bearer<S> {
+    fn authorize(
+        &mut self,
+        agent: &ureq::Agent,
+        timeout: Duration,
+        _url: &str,
+    ) -> Result<Vec<(String, String)>, IoError> {
+        let bearer = self.sign_in.bearer(agent, timeout)?;
+        self.last.sent(&bearer);
+        Ok(vec![("Authorization".to_string(), bearer)])
+    }
+
+    /// Either way the token is dropped, so the next request signs in again rather than sending a token already
+    /// refused.
+    fn refused(&mut self, _answer: &Answer) -> bool {
+        self.sign_in.forget();
+        self.last.worth_replacing()
+    }
+
+    fn used(&mut self, _answer: &Answer) {
+        self.last.used();
+    }
+}
+
+impl HoldsToken for ClientCredentials {
+    fn bearer(&mut self, _agent: &ureq::Agent, _timeout: Duration) -> Result<String, IoError> {
+        ClientCredentials::bearer(self)
+    }
+
+    fn forget(&mut self) {
+        self.token = None;
+    }
+}
+
+/// Posts `form` to the token endpoint at `url` with `header`, when given, beside `Accept`: one sign-in's request,
+/// bounded by `timeout`; the caller reads its status.
+pub(crate) fn ask_token(
+    agent: &ureq::Agent,
+    timeout: Duration,
+    url: &str,
+    header: Option<(&str, String)>,
+    form: Vec<(&str, &str)>,
+) -> Result<ureq::http::Response<ureq::Body>, IoError> {
+    let mut request = agent
+        .post(url)
+        .config()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .header("Accept", "application/json");
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    request
+        .send_form(form)
+        .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))
 }
 
 /// A token endpoint's answer: its status, its body, and the body's fields when it is JSON.
@@ -129,11 +206,16 @@ pub(crate) fn read_answer(
     Ok((status, body, answer))
 }
 
+/// A token endpoint at `url` refused the sign-in with `status`, for `why`.
+pub(crate) fn sign_in_refused(url: &str, status: u16, why: &str) -> IoError {
+    IoError::of_status(status, format!("{url} refused the sign-in ({status}): {why}"))
+}
+
 /// Why a token endpoint refused: its `error` and `error_description`, else the start of what it said.
 pub(crate) fn why_refused(body: &[u8], answer: &Value) -> String {
     let text = |field: &str| answer.get(field).and_then(|v| v.as_str()).unwrap_or_default();
     match text("error") {
-        "" => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+        "" => crate::io::http::said(body),
         error => format!("{error}: {}", text("error_description")),
     }
 }
@@ -160,7 +242,7 @@ pub(crate) fn granted(url: &str, answer: &Value) -> Result<Token, IoError> {
 impl ClientCredentials {
     /// Signs in at `token_url`, sending the secret in the form. `scope` is sent only when given. `timeout` bounds each
     /// sign-in. Nothing is asked until the first [`ClientCredentials::bearer`].
-    pub fn new(
+    pub(crate) fn new(
         token_url: String,
         client_id: String,
         client_secret: String,
@@ -182,26 +264,26 @@ impl ClientCredentials {
     }
 
     /// Sends the secret as `auth` says.
-    pub fn sending_secret(mut self, auth: TokenAuth) -> ClientCredentials {
+    pub(crate) fn sending_secret(mut self, auth: TokenAuth) -> ClientCredentials {
         self.auth = auth;
         self
     }
 
     /// Proves the client with the assertion in `path` in place of its secret (RFC 7523 2.2): a workload's token from
     /// its platform. The file is read at every sign-in, because the platform replaces it before it expires.
-    pub fn proven_by_assertion_file(mut self, path: PathBuf) -> ClientCredentials {
+    pub(crate) fn proven_by_assertion_file(mut self, path: PathBuf) -> ClientCredentials {
         self.assertion_file = Some(path);
         self
     }
 
     /// Signs in at `token_url` from now on. The token held is kept until it is due for renewal or refused.
-    pub fn sign_in_at(&mut self, token_url: String) {
+    pub(crate) fn sign_in_at(&mut self, token_url: String) {
         self.token_url = token_url;
     }
 
     /// The `Authorization` header's value, `Bearer {token}`, signing in first when no token is held or the one held is
     /// about to expire. An error never holds the secret.
-    pub fn bearer(&mut self) -> Result<String, IoError> {
+    pub(crate) fn bearer(&mut self) -> Result<String, IoError> {
         Ok(format!("Bearer {}", self.token()?.value))
     }
 
@@ -211,11 +293,6 @@ impl ClientCredentials {
             self.token = Some(self.sign_in()?);
         }
         Ok(self.token.as_ref().expect("signed in above"))
-    }
-
-    /// Drops the token held, for one a call was refused with: the next [`ClientCredentials::bearer`] signs in again.
-    pub fn forget(&mut self) {
-        self.token = None;
     }
 
     /// Trades the client's credentials for a token.
@@ -241,27 +318,12 @@ impl ClientCredentials {
         if let Some(scope) = &self.scope {
             form.push(("scope", scope.as_str()));
         }
-        let mut request = self
-            .agent
-            .post(url)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .header("Accept", "application/json");
-        if assertion.is_none() && self.auth == TokenAuth::Basic {
-            request = request.header("Authorization", basic(&self.client_id, &self.client_secret));
-        }
-        let mut response = request
-            .send_form(form)
-            .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))?;
+        let authorization = (assertion.is_none() && self.auth == TokenAuth::Basic)
+            .then(|| ("Authorization", basic(&self.client_id, &self.client_secret)));
+        let mut response = ask_token(&self.agent, self.timeout, url, authorization, form)?;
         let (status, body, answer) = read_answer(url, &mut response)?;
         if !(200..300).contains(&status) {
-            return Err(IoError::transient(format!(
-                "{url} refused the sign-in ({status}): {}",
-                why_refused(&body, &answer)
-            )));
+            return Err(sign_in_refused(url, status, &why_refused(&body, &answer)));
         }
         granted(url, &answer)
     }
@@ -280,9 +342,10 @@ fn read_assertion(path: &std::path::Path) -> Result<String, IoError> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::sync::Mutex;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use serde_json::json;
 
@@ -304,23 +367,41 @@ pub(crate) mod tests {
     /// One request a test server read.
     pub(crate) struct Asked {
         /// The request line's target, such as `/token?a=b`.
-        pub target: String,
+        pub(crate) target: String,
         /// Each header, its name lowercased.
-        pub headers: Vec<(String, String)>,
-        pub body: String,
+        headers: Vec<(String, String)>,
+        body: String,
     }
 
     impl Asked {
-        pub fn header(&self, name: &str) -> Option<&str> {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
             self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// What a test server answers one request with.
+    pub(crate) struct Answer {
+        pub(crate) status: u16,
+        /// Headers beside the content type, content length and close that the server always sends.
+        pub(crate) headers: Vec<(&'static str, String)>,
+        pub(crate) body: String,
+    }
+
+    impl From<(u16, String)> for Answer {
+        fn from((status, body): (u16, String)) -> Answer {
+            Answer {
+                status,
+                headers: Vec::new(),
+                body,
+            }
         }
     }
 
     /// A server on 127.0.0.1 at `path` that answers each connection with the next of `answers`, in order, as JSON,
     /// and keeps what `keep` takes of each request.
-    pub(crate) fn serve_keeping<T: Send + 'static>(
+    pub(crate) fn serve_keeping<T: Send + 'static, A: Into<Answer> + Send + 'static>(
         path: &str,
-        answers: Vec<(u16, String)>,
+        answers: Vec<A>,
         keep: fn(Asked) -> T,
     ) -> (String, Arc<Mutex<Vec<T>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -328,7 +409,12 @@ pub(crate) mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for answer in answers {
+                let Answer {
+                    status,
+                    headers: extra,
+                    body,
+                } = answer.into();
                 let (conn, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(conn);
                 let mut request = String::new();
@@ -351,12 +437,16 @@ pub(crate) mod tests {
                     headers,
                     body: String::from_utf8(form).unwrap(),
                 };
-                log.lock().unwrap().push(keep(asked));
+                log.lock().push(keep(asked));
                 let mut conn = reader.into_inner();
+                let extra: String = extra
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
                 write!(
                     conn,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{body}",
+                     {extra}Connection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -393,7 +483,7 @@ pub(crate) mod tests {
         assert_eq!(credentials.bearer().unwrap(), "Bearer one");
         credentials.forget();
         assert_eq!(credentials.bearer().unwrap(), "Bearer two");
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(seen.len(), 2);
         assert_eq!(
             seen[0],
@@ -407,7 +497,7 @@ pub(crate) mod tests {
         let mut credentials = credentials(&url, None);
         assert_eq!(credentials.bearer().unwrap(), "Bearer one");
         assert_eq!(credentials.bearer().unwrap(), "Bearer two");
-        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().len(), 2);
     }
 
     #[test]
@@ -421,13 +511,31 @@ pub(crate) mod tests {
         assert!(!error.contains("s3cr"), "{error}");
     }
 
+    /// A sign-in the endpoint refuses stays refused until someone changes the credential; one it cannot answer now
+    /// clears on its own.
+    #[test]
+    fn a_refused_sign_in_is_a_rejection_and_an_endpoint_that_is_down_is_not() {
+        for (status, refused) in [
+            (400, true),
+            (401, true),
+            (403, true),
+            (429, false),
+            (500, false),
+            (503, false),
+        ] {
+            let (url, _) = serve(vec![(status, json!({"error": "e"}).to_string())]);
+            let error = credentials(&url, None).bearer().unwrap_err();
+            assert_eq!(error.is_rejection(), refused, "{status}: {error}");
+        }
+    }
+
     #[test]
     fn a_basic_secret_goes_in_the_header_and_not_the_form() {
         let (url, seen) = serve_seeing(vec![token("one", 3600)]);
         let mut credentials = credentials(&url, Some("all-apis")).sending_secret(TokenAuth::Basic);
         assert_eq!(credentials.bearer().unwrap(), "Bearer one");
         assert_eq!(
-            seen.lock().unwrap()[0],
+            seen.lock()[0],
             format!(
                 "{}|grant_type=client_credentials&scope=all-apis",
                 basic("app", "s3cr&t")
@@ -442,7 +550,7 @@ pub(crate) mod tests {
         assert_eq!(credentials.bearer().unwrap(), "Bearer one");
         credentials.sign_in_at("http://127.0.0.1:1/token".into());
         assert_eq!(credentials.bearer().unwrap(), "Bearer one");
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().len(), 1);
     }
 
     #[test]
@@ -461,7 +569,7 @@ pub(crate) mod tests {
         credentials.forget();
         let err = credentials.bearer().unwrap_err().to_string();
         assert!(err.contains(&file.display().to_string()), "{err}");
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         let form = |jwt: &str| {
             format!(
                 "grant_type=client_credentials&client_id=app\

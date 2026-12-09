@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -13,14 +13,14 @@ impl SourceSpec for MetricsSourceDto {
         let Self { bucket_seconds } = self;
         if *bucket_seconds == 0 {
             errors.at("bucketSeconds").push(format!(
-                "source {:?} drains its bucket every 0 seconds; bucketSeconds is at least 1, since \
+                "source {:?} drains its bucket every 0 seconds; `bucket seconds` is at least 1, since \
                      waiting out the bucket is what paces its reader",
                 s.id
             ));
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self { bucket_seconds } = self;
         SourceKind::Metrics(MetricsSourceConfig {
             bucket: Duration::from_secs(*bucket_seconds),

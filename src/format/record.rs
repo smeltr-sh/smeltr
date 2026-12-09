@@ -4,10 +4,11 @@
 
 use std::borrow::Cow;
 
-use crate::core::column::{Column, DataType, Fixed, VarLen};
+use crate::core::column::{Column, DataType, Fixed, Validity, VarLen, VariantRows};
 use crate::core::id::SlotId;
 use crate::core::keys::Keys;
 use crate::core::variant;
+use crate::core::variant::Encoded;
 use crate::format::json::write_json_string;
 use crate::plan::tree::{self, Node};
 
@@ -22,13 +23,13 @@ pub struct RecordView<'a> {
 /// One object of the tree: its fields, and where its unclaimed fields come from.
 pub(crate) struct Object<'a> {
     pub(crate) fields: Vec<(Key, Field<'a>)>,
-    pub(crate) unclaimed: Unclaimed<'a>,
+    unclaimed: Unclaimed<'a>,
     /// Keys of the unclaimed fields that are gone, though their column still holds them (`plan::tree::Object::removed`).
     pub(crate) removed: Vec<String>,
     /// Whether this is the record's own object, whose `__` keys are the engine's and never written.
-    pub(crate) hide_internal: bool,
+    hide_internal: bool,
     /// The fields' keys, made at the first `claims`.
-    pub(crate) keys: std::cell::OnceCell<Keys<String, ()>>,
+    keys: std::cell::OnceCell<Keys<String, ()>>,
 }
 
 pub(crate) enum Field<'a> {
@@ -39,10 +40,10 @@ pub(crate) enum Field<'a> {
 }
 
 /// Where an object's unclaimed fields come from on a row.
-pub(crate) enum Unclaimed<'a> {
+enum Unclaimed<'a> {
     None,
     /// A slot's column: a variant object per row.
-    Slot(VarLen<'a>),
+    Slot(VariantRows<'a>),
     /// The value the parent's unclaimed fields hold at this object's key: an object `with_field` made on the way to
     /// its name, over a key the record may hold already.
     Inherit,
@@ -57,7 +58,8 @@ pub(crate) struct Leaf<'a> {
 /// A column's rows, resolved when the tree is built. The two common scalar shapes are written from here; anything else
 /// goes through `write_value`, which resolves per cell.
 pub(crate) enum View<'a> {
-    Str(VarLen<'a>),
+    /// A string column and whether no row of it holds a byte JSON escapes, found the first time a program writes it.
+    Str(VarLen<'a>, std::cell::OnceCell<bool>),
     I64(Fixed<'a, i64>),
     Other,
 }
@@ -69,7 +71,10 @@ impl<'a> Leaf<'a> {
             View::Other
         } else {
             match ty {
-                DataType::Str => col.var().map(View::Str).unwrap_or(View::Other),
+                DataType::Str => col
+                    .var()
+                    .map(|v| View::Str(v, std::cell::OnceCell::new()))
+                    .unwrap_or(View::Other),
                 DataType::I64 => col.i64().map(View::I64).unwrap_or(View::Other),
                 _ => View::Other,
             }
@@ -86,6 +91,29 @@ impl<'a> Object<'a> {
             removed: Vec::new(),
             hide_internal: false,
             keys: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether this object's unclaimed fields can hold a value on `row`. `inherited` says whether its parent's can; an
+    /// object that inherits its unclaimed fields takes that answer.
+    pub(crate) fn may_hold_unclaimed(&self, row: usize, inherited: bool) -> bool {
+        match &self.unclaimed {
+            Unclaimed::None => false,
+            Unclaimed::Slot(v) => v.validity.is_valid(row),
+            Unclaimed::Inherit => inherited,
+        }
+    }
+
+    /// The rows on which this object's own unclaimed fields hold a value; `None` if it has none of its own.
+    /// Whether this object's unclaimed fields are what its parent's hold at its key.
+    pub(crate) fn inherits(&self) -> bool {
+        matches!(self.unclaimed, Unclaimed::Inherit)
+    }
+
+    pub(crate) fn unclaimed_validity(&self) -> Option<&Validity> {
+        match &self.unclaimed {
+            Unclaimed::Slot(v) => Some(v.validity),
+            Unclaimed::None | Unclaimed::Inherit => None,
         }
     }
 
@@ -107,13 +135,13 @@ impl<'a> Object<'a> {
 
     /// What `own`, this object's unclaimed fields on a row, hold at `key`: the value the object under `key` inherits.
     /// None where a rename took the key away.
-    pub(crate) fn member<'r>(&self, own: Option<&'r [u8]>, key: &str) -> Option<&'r [u8]> {
+    pub(crate) fn member<'r>(&self, own: Option<Encoded<'r>>, key: &str) -> Option<Encoded<'r>> {
         own.filter(|_| !self.removed.iter().any(|k| k == key))
             .and_then(|v| variant::member(v, key))
     }
 
     /// The unclaimed fields' value on `row`, where `inherited` is what the parent's hold at this object's key.
-    pub(crate) fn unclaimed_at<'r>(&'r self, row: usize, inherited: Option<&'r [u8]>) -> Option<&'r [u8]> {
+    pub(crate) fn unclaimed_at<'r>(&'r self, row: usize, inherited: Option<Encoded<'r>>) -> Option<Encoded<'r>> {
         match &self.unclaimed {
             Unclaimed::None => None,
             Unclaimed::Slot(v) => v.validity.is_valid(row).then(|| v.get(row)),
@@ -122,31 +150,45 @@ impl<'a> Object<'a> {
     }
 
     /// Put `col` at the path `segs`, in place of what is there. A new field goes first among its object's fields
-    /// where `first`, else last. An object made on the way inherits its key of the parent's unclaimed fields.
+    /// where `first`, else last.
     fn put(&mut self, segs: &[&str], col: &'a Column, leaves: &mut Vec<Leaf<'a>>, first: bool) {
-        let (head, rest) = segs.split_first().expect("a name has a segment");
+        let (last, path) = segs.split_last().expect("a name has a segment");
+        let o = self.object_at(path, first);
+        o.keys = std::cell::OnceCell::new();
+        leaves.push(Leaf::of(col));
+        let leaf = Field::Leaf(col, leaves.len() - 1);
+        match o.fields.iter().position(|(k, _)| k.raw == *last) {
+            Some(at) => o.fields[at].1 = leaf,
+            None => {
+                let at = if first { 0 } else { o.fields.len() };
+                o.fields.insert(at, (Key::new(last), leaf));
+            }
+        }
+    }
+
+    /// The object at `path`, made where there is none: each object made on the way inherits its key of its parent's
+    /// unclaimed fields, and goes first among its parent's fields where `first`, else last.
+    fn object_at(&mut self, path: &[&str], first: bool) -> &mut Object<'a> {
+        let Some((head, rest)) = path.split_first() else {
+            return self;
+        };
         self.keys = std::cell::OnceCell::new();
         let at = match self.fields.iter().position(|(k, _)| k.raw == *head) {
             Some(i) => i,
             None => {
                 let at = if first { 0 } else { self.fields.len() };
-                let placeholder = Field::Object(Object::new(Unclaimed::Inherit));
-                self.fields.insert(at, (Key::new(head), placeholder));
+                let made = Field::Object(Object::new(Unclaimed::Inherit));
+                self.fields.insert(at, (Key::new(head), made));
                 at
             }
         };
-        if rest.is_empty() {
-            leaves.push(Leaf::of(col));
-            self.fields[at].1 = Field::Leaf(col, leaves.len() - 1);
-            return;
-        }
         if let Field::Leaf(..) = self.fields[at].1 {
             self.fields[at].1 = Field::Object(Object::new(Unclaimed::Inherit));
         }
         let Field::Object(o) = &mut self.fields[at].1 else {
             unreachable!("made an object above")
         };
-        o.put(rest, col, leaves, first);
+        o.object_at(rest, first)
     }
 }
 
@@ -159,26 +201,36 @@ impl<'a> RecordView<'a> {
 
     /// Like `new`, but also serializes `__`-prefixed control variables. For the GUI preview only; a real destination
     /// must never see one.
-    pub fn new_with_internal(tree: &tree::Object, column: impl Fn(SlotId) -> &'a Column) -> Self {
+    pub(crate) fn new_with_internal(tree: &tree::Object, column: impl Fn(SlotId) -> &'a Column) -> Self {
         Self::build(tree, &column, true)
     }
 
-    /// A record of `fields`, each at its dotted name, its unclaimed fields the one named `tree::UNCLAIMED`, if any.
+    /// A record of `fields`, each at its dotted name.
     pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
+        Self::from_places(
+            fields
+                .into_iter()
+                .map(|(name, col)| (tree::Place::Leaf(name.to_string()), col)),
+        )
+    }
+
+    /// A record of the column at each place: a field at its dotted name, or the unclaimed fields of the object named.
+    pub(crate) fn from_places(places: impl IntoIterator<Item = (tree::Place, &'a Column)>) -> Self {
         let mut s = RecordView {
             root: Object::new(Unclaimed::None),
             leaves: Vec::new(),
         };
-        for (name, col) in fields {
-            if name == tree::UNCLAIMED {
-                if let Ok(v) = col.variant() {
-                    s.root.unclaimed = Unclaimed::Slot(v);
-                }
-                continue;
-            }
-            let segs: Vec<Cow<str>> = tree::segments(name).collect();
+        for (place, col) in places {
+            let segs: Vec<Cow<str>> = tree::object_keys(place.name()).collect();
             let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
-            s.root.put(&segs, col, &mut s.leaves, false);
+            match place {
+                tree::Place::Unclaimed(_) => {
+                    if let Ok(v) = col.variant() {
+                        s.root.object_at(&segs, false).unclaimed = Unclaimed::Slot(v);
+                    }
+                }
+                tree::Place::Leaf(_) => s.root.put(&segs, col, &mut s.leaves, false),
+            }
         }
         s
     }
@@ -221,7 +273,7 @@ impl<'a> RecordView<'a> {
 
     /// `self` with `col` written at `name` as well, ahead of the record's own fields at its level: the exception tag.
     /// The name claims its key, and an object made on the way to it holds the record's own key there beneath it.
-    pub fn with_field(mut self, name: &str, col: &'a Column) -> Self {
+    pub(crate) fn with_field(mut self, name: &str, col: &'a Column) -> Self {
         let segs: Vec<Cow<str>> = tree::segments(name).collect();
         let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
         self.root.put(&segs, col, &mut self.leaves, true);
@@ -233,7 +285,7 @@ impl<'a> RecordView<'a> {
         let segs: Vec<Cow<str>> = tree::segments(name).collect();
         let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
         let mut at = &self.root;
-        let mut inherited: Option<&[u8]> = None;
+        let mut inherited: Option<Encoded> = None;
         for (i, seg) in segs.iter().enumerate() {
             let own = at.unclaimed_at(row, inherited);
             match at.field(seg) {
@@ -260,7 +312,7 @@ impl<'a> RecordView<'a> {
 /// What `RecordView::at` found.
 pub(crate) enum At<'r> {
     Leaf(&'r Column),
-    Unclaimed(&'r [u8]),
+    Unclaimed(Encoded<'r>),
 }
 
 // ---------------------------------------------------------------------------

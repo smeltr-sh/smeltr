@@ -2,8 +2,9 @@
 //! `Plan` type.
 //!
 //! Conditionals are predication, not control flow. A guard is a Bool column; an `Eval` of `x` under it compiles to `x'
-//! = guard ? f(y) : x`, a `Drop` to `live' = live && !(c && guard)`, and a `Parser`'s declared fields the same way an
-//! `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's prior value.
+//! = guard ? f(y) : x`, a `drop()` to a `Leave` of the rows where `c && guard` holds, and a `Parser`'s declared fields
+//! the same way an `Eval` assignment's are -- parsed unconditionally into fresh slots, then blended into each name's
+//! prior value.
 //! `Unroll` is a compile error inside a conditional: it changes how many rows there are, and a row the guard does not
 //! take has no element.
 
@@ -12,26 +13,37 @@ use std::collections::{HashMap, HashSet};
 use crate::core::batch::SLOT_LIVE;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
-use crate::core::id::{FunctionId, SlotId};
+use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
+use crate::expr::inline::typed_null;
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
 use crate::ops::BinOp;
 use crate::plan::binding::{self, Source};
 use crate::plan::config::{
-    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, MatchKind, Multiplicity,
-    ParserKind, PipelineConfig, Step, TimeSource,
+    CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, LookupTable, MatchKind,
+    Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
+use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
-    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, bind_element, binop_result, blend, coerce_ir, coercible,
-    describe_expr, fits, holds_null, is_condition, lay_key, member_ir, object_key, refuse_variant, resolve, source_ir,
-    split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
+    Origin, ResourceBuilder, Scope, SlotOrigin, SymbolTable, Unnamed, bind_element, binop_result, blend, coerce_ir,
+    coercible, describe_expr, fits_with, holds_null, is_condition, lay_key, member_ir, object_key, path_under,
+    refuse_variant, resolve, source_ir, split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
-use crate::plan::topology::{Placement, SourceMeta};
 use crate::plan::tree::{self, Node, Object, Place};
+
+/// The setting of a step of `kind` that holds the code the author wrote, by its name in the file.
+fn text_field(kind: &FunctionKind) -> Option<&'static str> {
+    match kind {
+        FunctionKind::Code { .. } => Some("body"),
+        FunctionKind::Eval { .. } => Some("expr"),
+        FunctionKind::Drop { .. } => Some("condition"),
+        _ => None,
+    }
+}
 
 /// The error for a declaration of `name`, a local.
 fn local_declared(name: &str) -> String {
@@ -41,29 +53,24 @@ fn local_declared(name: &str) -> String {
 /// Parse an expression's source, the error naming the step it belongs to.
 pub fn parse(src: &str, fid: Option<FunctionId>) -> Result<Expr, CompileError> {
     crate::expr::parse::parse_expr(src)
-        .map_err(|e| CompileError::new(fid, format!("parse error in `{src}`: {}", e.message)))
+        .map_err(|e| CompileError::new(fid, format!("parse error in `{src}`: {}", e.message)).at(Some(e.span)))
 }
 
-/// The names the runtime fills, in slot order: `core::batch`'s prefix, the record's fields, then the source's
+/// The places the runtime fills, in slot order: `core::batch`'s prefix, the record's entries, then the source's
 /// `__source` fields.
-pub fn ingest_fields(meta: &SourceMeta) -> Vec<(&str, DataType)> {
-    let mut fields: Vec<(&str, DataType)> = prefix_names().collect();
-    fields.extend(meta.record_fields());
-    fields.extend(meta.source_fields().iter().map(|(n, t)| (*n, t.clone())));
+pub(crate) fn ingest_fields(meta: &SourceMeta) -> Vec<(Place, DataType)> {
+    let leaf = |(name, ty): (&str, DataType)| (Place::Leaf(name.to_string()), ty);
+    let mut fields: Vec<(Place, DataType)> = prefix_names().map(leaf).collect();
+    fields.extend(meta.record().iter().map(|(entry, ty)| (entry.place(), ty.clone())));
+    fields.extend(meta.source_fields().iter().map(|(n, t)| leaf((n, t.clone()))));
     fields
 }
 
 /// `core::batch`'s prefix names, in slot order. The array length is `PREFIX_SLOTS`, so the prefix and its layout
 /// cannot drift.
 fn prefix_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["__live"];
+    const NAMES: [&str; crate::core::batch::PREFIX_SLOTS] = ["<live>"];
     NAMES.into_iter().zip(crate::core::batch::prefix_layout())
-}
-
-/// The reserved names, each with its layout's type. The runtime reads each back after the run at that type, so each
-/// stays bound, and at that type, to the end of a pipeline.
-fn reserved_names() -> impl Iterator<Item = (&'static str, DataType)> {
-    prefix_names().take(crate::core::batch::RESERVED_SLOTS)
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +82,7 @@ pub struct Instr {
     /// on every row and has its guard compiled into a blend, and what it notes on a masked row is retracted after
     /// it (`plan::exec::retract_masked`). Set on a row barrier and on an instruction lifted ahead of the guarded
     /// expression that reads it; only that expression reads it, so where the guard takes no row it is not computed.
-    pub guard: Option<SlotId>,
+    pub(crate) guard: Option<SlotId>,
     /// Filled by liveness: this slot is dead, so reuse its buffers.
     pub reuse: Option<SlotId>,
     /// Filled by liveness: no instruction reads this instruction's output, so a bare literal may stay a constant
@@ -84,17 +91,25 @@ pub struct Instr {
     /// reader set `reuse` rests on; a slot liveness did not see read is already a slot it would hand away.
     pub constant_ok: bool,
     pub function: FunctionId,
-    /// The `__live` binding in force as the instruction runs. A row dropped before it takes no step, so a kernel
-    /// visits only the rows this keeps, and what the instruction raises on any other row is retracted
-    /// (`plan::exec::retract_masked`). `None` in a loop's body, whose rows are its wave's.
-    pub live: Option<SlotId>,
 }
 
 impl Instr {
+    fn new(op: Op, out: SlotId, out_ty: DataType, guard: Option<SlotId>, function: FunctionId) -> Instr {
+        Instr {
+            op,
+            out,
+            out_ty,
+            guard,
+            reuse: None,
+            constant_ok: false,
+            function,
+        }
+    }
+
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
-    pub fn reads(&self, f: &mut impl FnMut(SlotId)) {
-        self.guard.iter().chain(&self.live).copied().for_each(&mut *f);
+    fn reads(&self, f: &mut impl FnMut(SlotId)) {
+        self.guard.iter().copied().for_each(&mut *f);
         match &self.op {
             Op::Eval { ir } => walk_slots(ir, f),
             Op::Call { input, guard, call, .. } => {
@@ -119,10 +134,7 @@ impl Instr {
                 l.element_reads().into_iter().for_each(f);
             }
             // `clear` slots are released here, not read.
-            Op::Unroll { array, live, .. } => {
-                f(*array);
-                f(*live);
-            }
+            Op::Unroll { array, .. } => f(*array),
             Op::Try(TryStep::Throw { caught, rows, .. }) => {
                 f(*caught);
                 rows.iter().copied().for_each(f);
@@ -134,7 +146,7 @@ impl Instr {
 
 impl Loop {
     /// What a trip's wave takes from the loop's batch besides the element and the accumulators.
-    pub fn wave_reads(&self) -> Vec<SlotId> {
+    pub(crate) fn wave_reads(&self) -> Vec<SlotId> {
         let own = |s: SlotId| {
             self.array.is_some_and(|(_, element)| s == element) || self.accumulators.iter().any(|(r, _)| *r == Some(s))
         };
@@ -159,12 +171,12 @@ fn reads_of(instrs: &[Instr], own: impl Fn(SlotId) -> bool) -> Vec<SlotId> {
 #[derive(Clone, Debug)]
 pub struct Output {
     /// What the call knows it by: a parse's key under its target, a lookup's column or record path.
-    pub name: String,
-    pub slot: SlotId,
+    pub(crate) name: String,
+    pub(crate) slot: SlotId,
     /// The declared type. A lookup under `Multiplicity::All` holds an array of it.
-    pub ty: DataType,
+    pub(crate) ty: DataType,
     /// `Some` only for a declared `datetime`: how its text reads.
-    pub time_source: Option<TimeSource>,
+    pub(crate) time_source: Option<TimeSource>,
 }
 
 /// An object a dynamic parser lays the keys it does not declare into. Each key goes to the deepest object at its
@@ -172,17 +184,17 @@ pub struct Output {
 #[derive(Clone, Debug)]
 pub struct ParseObject {
     /// The object's name, `""` for the record.
-    pub name: String,
+    pub(crate) name: String,
     /// Its unclaimed fields before the parse, which the keys it finds are laid over. `None` where the object has none,
     /// or the parse declares it new and so replaces it.
-    pub under: Option<SlotId>,
+    pub(crate) under: Option<SlotId>,
     /// Where its unclaimed fields after the parse go.
-    pub out: SlotId,
+    pub(crate) out: SlotId,
     /// Whether it is declared closed: a key under it that no field takes is dropped.
-    pub closed: bool,
+    pub(crate) closed: bool,
     /// The record's or the target's, where a schema the pipeline produces types keys under it: the keys a dynamic
     /// parse converts as it lays them.
-    pub schema: Option<std::sync::Arc<crate::format::spread::SchemaKeys>>,
+    pub(crate) schema: Option<std::sync::Arc<crate::format::spread::SchemaKeys>>,
 }
 
 /// What an `Op::Call` runs.
@@ -217,11 +229,10 @@ pub enum Op {
     Loop(Loop),
     /// A `for` whose trips do not depend on one another, vectorized.
     ArrayFold(ArrayFold),
-    /// Replace the batch with one row per element of `array`. `live` is the `__live` binding at this point; `clear`
-    /// names the user-visible slots released instead of duplicated (`keep_parent_fields: false`).
+    /// Replace the batch's live rows with one row per element of `array`. `clear` names the user-visible slots
+    /// released instead of duplicated (`keep_parent_fields: false`).
     Unroll {
         array: SlotId,
-        live: SlotId,
         clear: Vec<SlotId>,
     },
     /// Opens a region on the rows `mask` selects, every row without one, and writes its mask: the guard of what the
@@ -246,34 +257,34 @@ pub enum Op {
 /// Each `(read_slot, write_slot)` is one accumulator: a name the body binds outside the loop variable. `read_slot` is
 /// its slot before the loop (`None` if never bound); `write_slot` is where the body's last assignment lands, fed back as
 /// the next trip's `read_slot` and holding the row's final value.
-pub type Accumulator = (Option<SlotId>, SlotId);
+type Accumulator = (Option<SlotId>, SlotId);
 
 #[derive(Clone, Debug)]
 pub struct Loop {
     /// The array a `for` walks and its element's slot. A `while` has none: its body leaves at its condition.
-    pub array: Option<(SlotId, SlotId)>,
-    pub accumulators: Vec<Accumulator>,
+    pub(crate) array: Option<(SlotId, SlotId)>,
+    pub(crate) accumulators: Vec<Accumulator>,
     pub body: Vec<Instr>,
     /// The mask of the loop's region, in the wave, where its body can leave it: a row whose bit a trip cleared is
     /// done.
-    pub stay: Option<SlotId>,
+    pub(crate) stay: Option<SlotId>,
     /// How long a loop with no array may run. One with an array ends with it.
-    pub budget: Option<std::time::Duration>,
+    pub(crate) budget: Option<std::time::Duration>,
 }
 
 /// A `for` whose trips do not depend on one another (`independent`): `body` runs once over every element of every row,
 /// in one batch of them, then each of `folds` folds its row's elements.
 #[derive(Clone, Debug)]
 pub struct ArrayFold {
-    pub array: SlotId,
-    pub element_slot: SlotId,
-    pub body: Vec<Instr>,
-    pub folds: Vec<Fold>,
+    pub(crate) array: SlotId,
+    pub(crate) element_slot: SlotId,
+    pub(crate) body: Vec<Instr>,
+    pub(crate) folds: Vec<Fold>,
 }
 
 impl ArrayFold {
     /// What the elements' batch takes from the loop's besides the element.
-    pub fn element_reads(&self) -> Vec<SlotId> {
+    pub(crate) fn element_reads(&self) -> Vec<SlotId> {
         reads_of(&self.body, |s| s == self.element_slot)
     }
 }
@@ -281,12 +292,12 @@ impl ArrayFold {
 /// One accumulator `Op::ArrayFold` writes: the values `value` holds on the elements `ran` selects, every element
 /// without it, folded with `op` onto `seed`, its slot before the loop, into `out`.
 #[derive(Clone, Debug)]
-pub struct Fold {
-    pub op: FoldOp,
-    pub seed: SlotId,
-    pub value: SlotId,
-    pub ran: Option<SlotId>,
-    pub out: SlotId,
+pub(crate) struct Fold {
+    pub(crate) op: FoldOp,
+    pub(crate) seed: SlotId,
+    pub(crate) value: SlotId,
+    pub(crate) ran: Option<SlotId>,
+    pub(crate) out: SlotId,
 }
 
 /// The steps a `try` with a `catch` runs after its body, inside its region.
@@ -317,7 +328,7 @@ pub enum TryStep {
 /// The operators `Op::ArrayFold` accepts: associative and commutative, so the fold order is free. `Last` is a plain
 /// overwrite, and `Push` appends each element's value, in order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FoldOp {
+pub(crate) enum FoldOp {
     Add,
     Mul,
     And,
@@ -331,27 +342,26 @@ pub struct Plan {
     /// `PipelineConfig::id`: this pipeline's position in the bundle, and the `pipeline` label on every metric about
     /// it. Positional here and resolved to the author's own id at the wire, the same as a source or a destination --
     /// the executor works in integers, and the position does not survive a config edit that reorders or deletes an
-    /// unrelated pipeline (`worker::resolve_subject_labels`).
-    pub id: usize,
+    /// unrelated pipeline (`worker::report::resolve_subject_labels`).
+    pub(crate) id: usize,
     /// `PipelineConfig::name`: what a person reading a block reason knows this pipeline by.
-    pub name: String,
+    pub(crate) name: String,
     /// `PipelineConfig::step_ids`, indexed by `FunctionId`: the step an exception came from, as its author named it.
-    pub step_ids: Vec<String>,
+    pub(crate) step_ids: ById<FunctionId, String>,
     /// `id` rendered, because it is written as a metric label on every batch and building it there would allocate
     /// per batch on every transform thread. Compiled once, like everything else here.
-    pub id_label: String,
-    pub slot_layout: Vec<DataType>,
+    pub(crate) id_label: String,
+    pub slot_layout: Slots<DataType>,
     pub instrs: Vec<Instr>,
     /// Where each slot came from, indexed by slot: entry `s` describes slot `s`, one entry for every slot in
     /// `slot_layout`. Keeps every binding the compiler made, superseded ones and compiler temporaries alike.
     ///
     /// A compiler temporary is bound to no name. Config cannot reach it, and it is never a leaf of `tree`, so the
     /// serializer never writes it. The name it shows here is for reading the plan.
-    pub provenance: Vec<SlotOrigin>,
+    pub provenance: Slots<SlotOrigin>,
     /// Each copy that shares its value's slot under another name, which `provenance` does not see: the slot, the name,
     /// how many slots there were when it was made, and the step that made it.
-    pub aliases: Vec<(SlotId, String, usize, FunctionId)>,
-    pub patterns: Vec<crate::expr::ast::PatternSrc>,
+    pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
     pub warnings: Vec<CompileError>,
     /// Instruction indices that are row barriers. Declared by the function, never discovered from the data: finding
     /// one at runtime would cost roughly a thousandfold over the vectorized path while looking identical in the config.
@@ -359,35 +369,34 @@ pub struct Plan {
     /// The name tree at the end of compilation (`plan::tree`): the record the serializer writes. Ingest names and
     /// `__`-prefixed control fields are in it; the serializer hides them.
     pub tree: Object,
-    /// `__live`'s final slot.
-    pub live_slot: SlotId,
     /// Each `Placement`'s final slot, in `Placement::ALL` order, if the pipeline binds it.
     pub placement_slots: [Option<SlotId>; Placement::ALL.len()],
     /// `__destination.id`'s final slot, if the pipeline binds it.
     pub id_out_slot: Option<SlotId>,
     /// Whether any instruction reads the source's metadata field `i`; the runtime skips building that column otherwise.
     /// Indices line up with the `SourceMeta` this plan was compiled against.
-    pub reads_meta: Vec<bool>,
+    pub(crate) reads_meta: Vec<bool>,
     /// How many slots the runtime fills before the first instruction (`ingest_fields`): the prefix, the record and
     /// the `__source` fields.
-    pub ingest_slots: usize,
+    ingest_slots: usize,
     /// `patterns`, compiled. Indices line up with `patterns`.
-    pub compiled_patterns: Vec<crate::core::ctx::CompiledPattern>,
+    pub(crate) compiled_patterns: ById<PatternId, crate::core::ctx::CompiledPattern>,
 }
 
 impl Plan {
     /// `slot_layout` with the tag's column and the origin's appended: the layout the runtime builds its batch with.
     /// No instruction reads or writes them.
-    pub fn delivery_layout(&self) -> Vec<DataType> {
+    pub fn delivery_layout(&self) -> Slots<DataType> {
         let mut layout = self.slot_layout.clone();
-        layout.extend([DataType::Variant, DataType::I64]);
+        layout.push(DataType::Variant);
+        layout.push(DataType::I64);
         layout
     }
 
     /// Each row's record, by its index in the batch the run began with. Written before the first step, so an
     /// `Unroll` carries it to every row it makes.
-    pub fn origin_slot(&self) -> SlotId {
-        self.slot_layout.len() + 1
+    pub(crate) fn origin_slot(&self) -> SlotId {
+        SlotId::at(self.slot_layout.len() + 1)
     }
 
     /// Each slot a field holds, by the name a row's exception cites. A copy shares its source's slot, so a slot may
@@ -417,8 +426,8 @@ impl Plan {
 
     /// The tag field's column: what a route's `when` reads and the serializer writes, under the route's tag field,
     /// beside the pipeline's own fields.
-    pub fn tag_slot(&self) -> SlotId {
-        self.slot_layout.len()
+    pub(crate) fn tag_slot(&self) -> SlotId {
+        self.slot_layout.next_id()
     }
 }
 
@@ -442,7 +451,7 @@ struct Here {
 #[derive(Clone)]
 struct Compiler<'p> {
     /// The bundle's lookup tables, by id (`PipelineConfig::lookup_tables`).
-    tables: &'p HashMap<String, Result<LookupSource, String>>,
+    tables: &'p HashMap<String, Result<LookupTable, String>>,
     /// The bundle's grok patterns (`PipelineConfig::grok_patterns`).
     grok_patterns: &'p GrokPatterns,
     /// The schemas the pipeline produces (`PipelineConfig::produces`).
@@ -472,7 +481,8 @@ struct Compiler<'p> {
     ingest: Vec<String>,
     /// How many `try` bodies are being compiled: an `unroll` inside one would renumber the rows its exceptions are on.
     tries: usize,
-    /// The regions open where the compiler is, innermost last: what a `break`, a `continue` or a `return` can leave.
+    /// The regions open where the compiler is, innermost last: what a `drop()`, a `break`, a `continue` or a `return`
+    /// can leave.
     regions: Vec<Region>,
     /// The step's names first written `null` or `[]`, while `settle` compiles it.
     untyped: Option<Untyped>,
@@ -553,7 +563,7 @@ enum Resolved {
 /// `let`s bound; where the cut body does not compile that far, where the step begins. `None` where it does not
 /// resolve, or `step` is not one the pipeline reaches. The pipeline need not compile: an error elsewhere, the
 /// half-typed expression the question is about among them, leaves the names before `step` bound.
-pub fn type_at(
+pub(crate) fn type_at(
     p: &PipelineConfig,
     meta: &SourceMeta,
     step: FunctionId,
@@ -583,14 +593,14 @@ struct Probe {
 }
 
 impl<'p> Compiler<'p> {
-    fn new(p: &'p PipelineConfig, ingest: &[(&str, DataType)], probe: Option<std::rc::Rc<Probe>>) -> Compiler<'p> {
+    fn new(p: &'p PipelineConfig, ingest: &[(Place, DataType)], probe: Option<std::rc::Rc<Probe>>) -> Compiler<'p> {
         Compiler {
             tables: &p.lookup_tables,
             grok_patterns: &p.grok_patterns,
             produces: &p.produces,
             ingest: ingest.iter().map(|(n, _)| n.to_string()).collect(),
             tries: 0,
-            regions: Vec::new(),
+            regions: vec![Region::Pipeline],
             untyped: None,
             folding: Vec::new(),
             syms: SymbolTable::new(ingest),
@@ -611,7 +621,7 @@ impl<'p> Compiler<'p> {
     /// Answer the probe, where `step` is the one it asks about.
     fn answer_probe(&self, step: FunctionId) {
         if let Some(probe) = self.probe.as_ref().filter(|p| p.step == step) {
-            self.answer(probe);
+            self.answer(probe, &probe.expr);
         }
     }
 
@@ -624,14 +634,18 @@ impl<'p> Compiler<'p> {
     /// Answer the probe again, where `e`, in step `step`, is the statement its cut put there.
     fn answer_cut(&self, e: &Expr, step: FunctionId) {
         let probe = self.probe.as_ref().filter(|p| p.step == step);
-        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start)) {
-            self.answer(probe);
+        // The statement reads what the dot follows, with the step's locals renamed as the step's own code is.
+        if let Some(probe) = probe.filter(|p| p.cut.as_ref().is_some_and(|c| c.at == e.span.start))
+            && let ExprKind::Call { args, .. } = &e.kind
+            && let Some(arg) = args.first()
+        {
+            self.answer(probe, arg);
         }
     }
 
-    fn answer(&self, probe: &Probe) {
+    fn answer(&self, probe: &Probe, expr: &Expr) {
         let mut syms = self.syms.clone();
-        let ty = resolve(&probe.expr, &mut syms, &mut ResourceBuilder::default())
+        let ty = resolve(expr, &mut syms, &mut ResourceBuilder::default())
             .ok()
             .map(|ir| ir.ty);
         *probe.found.borrow_mut() = ty;
@@ -653,19 +667,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     c.block(&p.body, None);
 
-    // Whatever removed or rebound one on the way -- a `delete`, a Rename, a `move` -- the runtime reads it here.
-    for (name, held) in reserved_names() {
-        let kept = c.syms.lookup(name).is_some_and(|slot| *c.syms.type_of(slot) == held);
-        if !kept {
-            c.errors.push(CompileError::new(
-                None,
-                format!(
-                    "`{name}` is smeltr's own and must stay {} to the end of the pipeline",
-                    held.spell()
-                ),
-            ));
-        }
-    }
     if !c.errors.is_empty() {
         tracing::trace!(name: "compile_failed", target: "pipelines", errors = c.errors.len(), "a pipeline did not compile");
         return Err(c.errors);
@@ -673,7 +674,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     let tree = c.syms.root().clone();
     let leaves: Vec<(String, SlotId)> = tree.leaves();
-    let live_slot = c.syms.lookup("__live").expect("a reserved name is bound to the end");
     let compiled_patterns = match compile_patterns(&c.res.patterns) {
         Ok(p) => p,
         Err(e) => return Err(vec![e]),
@@ -704,16 +704,14 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         step_ids: p.step_ids.clone(),
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
-        id_out_slot: c.syms.lookup(crate::plan::topology::DOC_ID),
+        id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
         slot_layout: c.syms.layout,
         instrs: c.instrs,
         provenance: c.syms.origins,
         aliases: c.syms.aliases,
-        patterns: c.res.patterns,
         warnings: c.syms.warnings,
         barriers,
         tree,
-        live_slot,
         reads_meta,
         ingest_slots: ingest.len(),
         compiled_patterns,
@@ -739,21 +737,8 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     // them comes twice.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
-    stamp_live(&mut plan);
     liveness(&mut plan);
     Ok(plan)
-}
-
-/// Each top-level instruction's `Instr::live`: the `__live` binding before it. A `Drop` step's instruction is the
-/// one whose output is named `__live`.
-fn stamp_live(plan: &mut Plan) {
-    let mut live = SLOT_LIVE;
-    for instr in &mut plan.instrs {
-        instr.live = Some(live);
-        if plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live") {
-            live = instr.out;
-        }
-    }
 }
 
 /// What a `while`'s condition is called where it is not a `bool`.
@@ -830,7 +815,10 @@ fn unread_writes(
         .chain(plan.tree.unclaimed_slots())
         .map(|(_, s)| s)
         .collect();
-    let spelled = |n: &str| !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(n) && !n.contains('*');
+    let spelled = |n: &str| {
+        let n = crate::expr::inline::user_names(n);
+        !n.is_empty() && !n.starts_with(['<', '#']) && !tree::is_internal(&n) && !n.contains('*')
+    };
     let mut written = Vec::new();
     every_eval(&plan.instrs, &mut |s| written.push(s));
     let mut out: Vec<CompileError> = Vec::new();
@@ -846,7 +834,7 @@ fn unread_writes(
             continue;
         }
         // Each name the value was put at, from the slot after which a write of that name replaces it.
-        let names: Vec<(&str, usize)> = std::iter::once((o.name.as_str(), slot + 1))
+        let names: Vec<(&str, usize)> = std::iter::once((o.name.as_str(), slot.index() + 1))
             .chain(
                 aliases
                     .iter()
@@ -859,6 +847,7 @@ fn unread_writes(
             .filter_map(|&(name, from)| {
                 let again = plan
                     .provenance
+                    .as_slice()
                     .get(from..)?
                     .iter()
                     .position(|later| later.name == name)?;
@@ -961,8 +950,8 @@ fn name_tries(instrs: &mut [Instr], names: &mut impl FnMut() -> std::sync::Arc<H
 /// Compile every interned regex once. `i`/`m`/`s` map onto the `regex` crate; `g` is carried on `CompiledPattern` for
 /// `replace`; the other JS flags are accepted and ignored.
 pub(crate) fn compile_patterns(
-    patterns: &[crate::expr::ast::PatternSrc],
-) -> Result<Vec<crate::core::ctx::CompiledPattern>, CompileError> {
+    patterns: &ById<PatternId, crate::expr::ast::PatternSrc>,
+) -> Result<ById<PatternId, crate::core::ctx::CompiledPattern>, CompileError> {
     patterns
         .iter()
         .map(|p| {
@@ -1013,7 +1002,7 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
         for stmt in stmts {
             let local = |n: &str, scope: &[&str]| scope.contains(&tree::head(n));
             match stmt {
-                Stmt::Let { name, value } => {
+                Stmt::Let { name, value, .. } => {
                     read(value, w);
                     scope.push(name);
                     w.locals.push(name);
@@ -1023,11 +1012,14 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                     target,
                     value,
                     typed: false,
+                    ..
                 } if !nested => {
                     read(fold_shape(target, value)?.1, w);
                     w.accs.push(target);
                 }
-                Stmt::IndexAssign { target, index, value } if local(target, scope) => {
+                Stmt::IndexAssign {
+                    target, index, value, ..
+                } if local(target, scope) => {
                     read(index, w);
                     read(value, w);
                 }
@@ -1043,7 +1035,9 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                     to: Region::Loop | Region::Trip,
                     ..
                 } if nested => {}
-                Stmt::For { var, iterable, body } => {
+                Stmt::For {
+                    var, iterable, body, ..
+                } => {
                     read(iterable, w);
                     scope.push(var);
                     w.locals.push(var);
@@ -1166,26 +1160,10 @@ fn keep_ir(target: &str, value: &Expr, ir: Ir, to: &DataType) -> Result<Ir, Stri
     if from == *to {
         return Ok(ir);
     }
-    if !keeps(&from, to) {
+    if !fits_with(&from, to, Unnamed::JoinsUnclaimed) {
         return Err(type_kept(target, value, &from, to));
     }
     coerce_ir(ir, to, value.span).map_err(|_| type_kept(target, value, &from, to))
-}
-
-/// Whether a value of `from` may be written to a name that keeps `to`: as `fits` checks a declaration, except that a
-/// field an open object has no name for joins its unclaimed fields.
-fn keeps(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Array(f), DataType::Array(t)) => keeps(f, t),
-        (DataType::Struct(have, open), DataType::Struct(want, wanted)) => {
-            (!*open || *wanted)
-                && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => keeps(f, t),
-                    None => *wanted,
-                })
-        }
-        _ => fits(from, to),
-    }
 }
 
 /// The places `laid`, an object `lay_key` built, writes under `name`, each with what fills it.
@@ -1298,6 +1276,13 @@ impl Compiler<'_> {
         }
     }
 
+    /// Gives `field` as the setting of every error recorded since `before` that names none yet.
+    fn in_field(&mut self, before: usize, field: &'static str) {
+        for e in &mut self.errors[before..] {
+            e.field.get_or_insert(field);
+        }
+    }
+
     /// Bind the leaf `name` to a fresh slot, as `SymbolTable::bind` does, making each object on the way to it.
     fn bind(&mut self, name: &str, ty: DataType, origin: Origin, id: FunctionId) -> SlotId {
         self.open_path(name, id);
@@ -1366,16 +1351,7 @@ impl Compiler<'_> {
 
     /// Evaluate `ir` into `out` ahead of the loop at `depth`, on every row.
     fn emit_ahead(&mut self, depth: usize, out: SlotId, ir: Ir, id: FunctionId) {
-        self.outer[depth].push(Instr {
-            op: Op::Eval { ir },
-            out,
-            out_ty: DataType::Variant,
-            guard: None,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+        self.outer[depth].push(Instr::new(Op::Eval { ir }, out, DataType::Variant, None, id));
         self.hoisted.insert(out, depth);
     }
 
@@ -1407,10 +1383,7 @@ impl Compiler<'_> {
         let Some(slot) = self.syms.slot_of(place) else {
             return;
         };
-        // A slot a local hides is shared too: the block's end puts it back.
-        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place)
-            && !self.syms.hidden_slots().contains(&slot)
-        {
+        if !self.syms.root().places().iter().any(|(p, s)| *s == slot && p != place) {
             return;
         }
         let ty = self.syms.type_of(slot).clone();
@@ -1474,7 +1447,7 @@ impl Compiler<'_> {
             leaves.iter().any(|d| binding::at_or_under(n, &d.name)) || new.iter().any(|o| binding::at_or_under(n, o))
         };
         // The parse lays its keys over each object's column, so a key taken out of one is gone from it first.
-        let within = |n: &str| target.is_empty() || binding::at_or_under(n, target);
+        let within = |n: &str| binding::at_or_under(n, target);
         let kept: Vec<String> = std::iter::once(String::new())
             .chain(self.syms.root().objects().into_iter().map(|(name, _)| name))
             .filter(|name| within(name) && (!target.is_empty() || !self.syms.is_local(name)) && !replaced(name))
@@ -1550,18 +1523,8 @@ impl Compiler<'_> {
 
 /// The member of the unclaimed fields in `u` at `path`: a key, and a key under it at each dot.
 fn member(u: SlotId, path: &str, span: Span) -> Ir {
-    let base = Ir::new(DataType::Variant, span, IrKind::Field(u));
-    tree::segments(path).fold(base, |base, key| {
-        let index = Ir::new(DataType::Str, span, IrKind::Literal(Value::Str(key.to_string())));
-        Ir::new(
-            DataType::Variant,
-            span,
-            IrKind::Index {
-                base: Box::new(base),
-                index: Box::new(index),
-            },
-        )
-    })
+    let unclaimed = Ir::new(DataType::Variant, span, IrKind::Field(u));
+    path_under(unclaimed, "", tree::segments(path), span).expect("a variant has a member at every key")
 }
 
 /// `declared` with each object type lowered to its leaves, and the objects, parents before children, each with whether
@@ -1596,7 +1559,7 @@ fn assigned(body: &[Stmt], out: &mut Vec<String>) {
             Stmt::Assign { target: name, .. } | Stmt::IndexAssign { target: name, .. } | Stmt::Declare { name, .. } => {
                 out.push(name.clone())
             }
-            Stmt::Delete { names, .. } => out.extend(names.iter().cloned()),
+            Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| n.clone())),
             _ => {}
         }
         None
@@ -1616,16 +1579,7 @@ fn name_hint<'a>(names: impl Iterator<Item = &'a str>) -> String {
 
 impl Compiler<'_> {
     fn emit(&mut self, op: Op, out: SlotId, out_ty: DataType, function: FunctionId) {
-        self.instrs.push(Instr {
-            op,
-            out,
-            out_ty,
-            guard: None,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function,
-        });
+        self.instrs.push(Instr::new(op, out, out_ty, None, function));
     }
 
     fn expr(&mut self, src: &str, f: FunctionId) -> Option<Ir> {
@@ -1662,11 +1616,14 @@ impl Compiler<'_> {
             return None;
         }
         let DataType::Array(element_ty) = iterable_ir.ty.clone() else {
-            self.err(
-                Some(id),
-                "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
-                 of a declared `Array` type — this is neither (a dynamically-typed \
-                 field included: declare its type on the parser that produces it)",
+            self.errors.push(
+                CompileError::new(
+                    Some(id),
+                    "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
+                     of a declared `Array` type — this is neither (a dynamically-typed \
+                     field included: declare its type on the parser that produces it)",
+                )
+                .at(Some(iterable.span)),
             );
             return None;
         };
@@ -1684,16 +1641,7 @@ impl Compiler<'_> {
     /// `emit`, for an instruction computed ahead of the guarded expression that reads it: it runs on every row, and
     /// what it notes on a row outside `reach` is retracted after it (`plan::exec::retract_masked`).
     fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
-        self.instrs.push(Instr {
-            op,
-            out,
-            out_ty,
-            guard: reach,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: f,
-        });
+        self.instrs.push(Instr::new(op, out, out_ty, reach, f));
     }
 
     /// What the record holds at `name`, which no step bound: the unclaimed fields of the deepest object on its path,
@@ -1703,10 +1651,13 @@ impl Compiler<'_> {
         let key = tree::segments(rest).next().unwrap_or_default();
         let u = object.unclaimed.filter(|u| !self.syms.is_null(*u))?;
         // A local's own object holds keys; the record's unclaimed fields hold none of a local's.
-        let held = !name.starts_with("__")
-            && (!at.is_empty() || !self.syms.is_local(name))
-            && self.syms.leaf_above(name).is_none()
-            && !object.removed.iter().any(|k| *k == key);
+        let local = self.syms.is_local(name);
+        let keyed = if local {
+            !at.is_empty()
+        } else {
+            !tree::is_internal(name)
+        };
+        let held = keyed && self.syms.leaf_above(name).is_none() && !object.removed.iter().any(|k| *k == key);
         held.then(|| (u, member(u, rest, span)))
     }
 
@@ -1730,15 +1681,6 @@ impl Compiler<'_> {
     /// other name is a record key, which its parser declares. So a declaration in code is a compile error until a
     /// spread in code fills what it declares.
     fn declare(&mut self, name: &str, to: &DataType, id: FunctionId) {
-        // `path` under an object, as the object type that holds it.
-        let nest = |path: &str, open: bool| match path {
-            "" => to.clone(),
-            _ => tree::segments(path)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .fold(to.clone(), |t, k| DataType::Struct(vec![(k.to_string(), t)], open)),
-        };
         let message = if self.syms.is_local(name) {
             local_declared(name)
         } else if name == tree::ROOT {
@@ -1752,7 +1694,11 @@ impl Compiler<'_> {
         } else if let Some((above, slot)) = self.syms.leaf_above(name) {
             match self.syms.type_of(slot) {
                 // `q.a: str` names `q: {a: str, ...}`.
-                DataType::Variant => self.already(above, DataType::Variant, &nest(&name[above.len() + 1..], true)),
+                DataType::Variant => self.already(
+                    above,
+                    DataType::Variant,
+                    &tree::nested(tree::object_keys(&name[above.len() + 1..]), to.clone(), true),
+                ),
                 t => format!("`{above}` is {} and has no fields", t.spell()),
             }
         } else {
@@ -1768,16 +1714,7 @@ impl Compiler<'_> {
                 }
                 (_, "", _) => {
                     // Nothing holds the name yet: it is null, of its type, until a value is assigned.
-                    let null = Expr {
-                        span: Span::default(),
-                        kind: ExprKind::Coerce {
-                            ty: to.clone(),
-                            value: Box::new(Expr {
-                                span: Span::default(),
-                                kind: ExprKind::Literal(Value::Null),
-                            }),
-                        },
-                    };
+                    let null = typed_null(to, Span::default());
                     self.assign(name, &null, false, true, Here { guard: None, id });
                     return;
                 }
@@ -1789,7 +1726,10 @@ impl Compiler<'_> {
                     };
                     let key = tree::segments(rest).next().unwrap_or_default();
                     let below = tree::key_under(tree::head(rest), rest);
-                    fields.push((key.to_string(), nest(below, false)));
+                    fields.push((
+                        key.to_string(),
+                        tree::nested(tree::object_keys(below), to.clone(), false),
+                    ));
                     self.already(at, held, &DataType::Struct(fields, open))
                 }
             }
@@ -2014,7 +1954,7 @@ impl Compiler<'_> {
         }
         // `move`'s write replaces what `to` held, whatever its type, as a Rename does.
         if let ExprKind::Field(from) = &value.kind
-            && from.starts_with(crate::expr::parse::MOVE_TEMP)
+            && crate::expr::inline::user_names(from).starts_with(crate::expr::parse::MOVE_TEMP)
             && guard.is_none()
             && !self.in_loop()
             && self.syms.node(target).is_some()
@@ -2038,7 +1978,6 @@ impl Compiler<'_> {
         if let Pass::Typing(typing) = &self.pass
             && !declares
             && (guard.is_some() || self.in_loop())
-            && !self.syms.is_local(target)
             && !tree::is_internal(target)
         {
             let tracked = typing.iter().position(|(n, _)| n == target);
@@ -2057,31 +1996,7 @@ impl Compiler<'_> {
                     .node(target)
                     .map(|n| node_type(&self.syms, n))
                     .unwrap_or(DataType::Null);
-                let Pass::Typing(typing) = &mut self.pass else {
-                    unreachable!("a typing pass")
-                };
-                let first = match tracked {
-                    Some(i) => &mut typing[i].1,
-                    None => {
-                        typing.push((
-                            target.to_string(),
-                            FirstWrite {
-                                ty: DataType::Null,
-                                declared: 0,
-                            },
-                        ));
-                        &mut typing.last_mut().expect("just pushed").1
-                    }
-                };
-                match stated {
-                    Some(ty) => {
-                        first.ty = ty;
-                        first.declared += 1;
-                    }
-                    None if first.declared == 0 => first.ty = first.ty.unify(&now).unwrap_or(DataType::Variant),
-                    None => {}
-                }
-                return;
+                return self.note_write(target, stated, now);
             }
         }
         // A declaration types every row (Language): inside an `if` or a loop it declares a name of the
@@ -2096,21 +2011,6 @@ impl Compiler<'_> {
                 format!(
                     "`{target}: {to}` is inside an `if` or a loop, and a declaration types every row; write \
                      `{target}: {to} = {target} as {to};` before it, and `{target} = …` here"
-                ),
-            );
-        }
-        // A `let` binds a local, which leaves the reserved slot as it was.
-        if typed
-            && !declares
-            && let Some((_, held)) = reserved_names().find(|(n, _)| *n == target)
-            && let Some(to) = stated.as_ref().filter(|to| **to != held)
-        {
-            return self.err(
-                Some(id),
-                format!(
-                    "`{target}` is smeltr's own and stays {}; it cannot be declared {}",
-                    held.spell(),
-                    to.spell()
                 ),
             );
         }
@@ -2195,7 +2095,14 @@ impl Compiler<'_> {
             }
             return;
         }
+        // An object written over an object replaces it, type and all, where the write reaches every row.
+        let object = match writes.as_slice() {
+            [(Place::Leaf(n), r)] if n == target => matches!(self.resolved_ty(r), DataType::Struct(..)),
+            _ => true,
+        };
+        let replaces = object && guard.is_none() && !self.in_loop();
         let writes = match (typed, self.syms.node(target)) {
+            (false, Some(Node::Object(_))) if replaces => writes,
             (false, Some(node)) => {
                 let held = node_type(&self.syms, node);
                 match self.keep_type(target, &held, writes, value, id) {
@@ -2343,40 +2250,70 @@ impl Compiler<'_> {
             _ => None,
         };
         let Some(keys) = keys else {
-            return self.err(
-                Some(id),
-                format!(
-                    "`{}` may hold keys nothing names, which would reach the rows the `if` or loop skips; write each \
-                     key, `key = …`, or merge it outside the `if` or loop",
-                    describe_expr(source)
-                ),
-            );
+            return self.unnamed_keys(source, id);
         };
         for (key, value) in keys {
             self.assign(&key, &value, false, false, here);
         }
     }
 
-    /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay.
+    /// Refuses a write of `source` into the record under a guard or in a loop: `source` may hold keys nothing names.
+    fn unnamed_keys(&mut self, source: &Expr, id: FunctionId) {
+        self.err(
+            Some(id),
+            format!(
+                "`{e}` may hold keys nothing names, and they would reach the rows that skip this `if`, loop or \
+                 `try`; write each key as `key = …`, or merge `{e}` outside it",
+                e = describe_expr(source)
+            ),
+        );
+    }
+
+    /// In a construct's typing pass, notes a write of `target` to a value of type `now`, or a declaration of the type
+    /// `stated`. The construct declares the name with the stated type if there is one, else the type its writes blend
+    /// to.
+    fn note_write(&mut self, target: &str, stated: Option<DataType>, now: DataType) {
+        let Pass::Typing(typing) = &mut self.pass else {
+            unreachable!("a typing pass")
+        };
+        let first = match typing.iter().position(|(n, _)| n == target) {
+            Some(i) => &mut typing[i].1,
+            None => {
+                typing.push((
+                    target.to_string(),
+                    FirstWrite {
+                        ty: DataType::Null,
+                        declared: 0,
+                    },
+                ));
+                &mut typing.last_mut().expect("just pushed").1
+            }
+        };
+        match stated {
+            Some(ty) => {
+                first.ty = ty;
+                first.declared += 1;
+            }
+            None if first.declared == 0 => first.ty = first.ty.unify(&now).unwrap_or(DataType::Variant),
+            None => {}
+        }
+    }
+
+    /// `$ = value`: `value` replaces the record. The engine's own `__` fields and the locals stay. Under a guard or in a
+    /// loop it replaces the record on the rows it runs on, as any write does, and so it takes only a value whose keys
+    /// are all known (`assign_keys`).
     fn assign_root(&mut self, value: &Expr, here: Here) {
         let Here { guard, id } = here;
-        if guard.is_some() || self.in_loop() {
-            return self.err(
-                Some(id),
-                "`$ = …` replaces the record on every row; write it outside the `if` or the loop".to_string(),
-            );
-        }
-        let kept = |c: &Self, p: &Place| tree::is_internal(tree::head(p.name())) || c.syms.is_local(p.name());
-        let held = |c: &Self| -> Vec<Place> {
-            let places = c.syms.root().places().into_iter().map(|(p, _)| p);
-            places.filter(|p| !kept(c, p)).collect()
-        };
+        let blended = guard.is_some() || self.in_loop();
         // `$ = f(text)`: the text is read, the record goes, and the parse writes a new one.
         if let Some(call) = ParseCall::of(value) {
+            if blended {
+                return self.unnamed_keys(value, id);
+            }
             let Some(input) = self.input_slot(call.input, Here { guard: None, ..here }) else {
                 return;
             };
-            self.replace(held(self), Here { guard: None, ..here });
+            self.replace(self.places_at(""), Here { guard: None, ..here });
             return self.parse_call(
                 &call,
                 Some(input),
@@ -2391,6 +2328,15 @@ impl Compiler<'_> {
         let Some(writes) = self.resolve_writes("", value, id) else {
             return;
         };
+        let writes = self.split_objects(writes, here);
+        // A literal has no keys nothing names, so it passes; it lays null over the record's unclaimed fields.
+        let unnamed = |(p, r): &(Place, Resolved)| {
+            *p == Place::Unclaimed(String::new())
+                && !matches!(r, Resolved::Ir(ir) if matches!(ir.kind, IrKind::Literal(Value::Null)))
+        };
+        if blended && writes.iter().any(unnamed) {
+            return self.unnamed_keys(value, id);
+        }
         if let [(Place::Leaf(n), r)] = writes.as_slice()
             && n.is_empty()
         {
@@ -2401,7 +2347,7 @@ impl Compiler<'_> {
             );
         }
         // A local and a field of the record cannot share a name.
-        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.is_local(p.name())) {
+        if let Some((p, _)) = writes.iter().find(|(p, _)| self.syms.names_a_local(p.name())) {
             let local = tree::head(p.name());
             return self.err(
                 Some(id),
@@ -2414,14 +2360,19 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|(p, _)| !tree::is_internal(tree::head(p.name())))
             .collect();
-        let old: Vec<Place> = held(self)
-            .into_iter()
-            .filter(|p| writes.iter().all(|(w, _)| w != p))
-            .collect();
-        self.replace(old, Here { guard: None, ..here });
-        for (place, r) in writes {
-            self.bind_resolved(&place, r, Here { guard: None, ..here });
+        // In a construct's typing pass, a field the record first takes here is noted, as any first write is, so the
+        // construct declares it ahead, from the record's key, and a row that skips the write keeps the value it had.
+        if matches!(self.pass, Pass::Typing(_)) && blended {
+            for (place, r) in &writes {
+                let Place::Leaf(name) = place else { continue };
+                let tracked = matches!(&self.pass, Pass::Typing(t) if t.iter().any(|(n, _)| n == name));
+                if tracked || self.syms.node(name).is_none() {
+                    let ty = self.resolved_ty(r);
+                    self.note_write(name, None, ty);
+                }
+            }
         }
+        self.bind_writes("", writes, false, here);
     }
 
     /// Whether `name` is bound outside the construct being compiled: a bound name is, unless it is a local the block
@@ -2604,20 +2555,7 @@ impl Compiler<'_> {
                 .map(|(p, slot)| (p.under(target), null(self.syms.type_of(slot))))
                 .collect();
         }
-        // In a `try`, a value that fails leaves its row before anything is written there.
-        if self.tries > 0 {
-            writes = (writes.into_iter())
-                .map(|(place, r)| match r {
-                    Resolved::Ir(ir) if !matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) => {
-                        let (span, ty) = (ir.span, ir.ty.clone());
-                        let slot = self.syms.alloc(place.name().to_string(), ty.clone(), Origin::Temp);
-                        self.emit_under(guard, Op::Eval { ir }, slot, ty.clone(), id);
-                        (place, Resolved::Ir(Ir::new(ty, span, IrKind::Field(slot))))
-                    }
-                    r => (place, r),
-                })
-                .collect();
-        }
+        let writes = self.staged(writes, here);
         if declares {
             self.syms.unbind(target);
         } else if !self.check_shape(target, &writes, blended, id) {
@@ -2656,6 +2594,20 @@ impl Compiler<'_> {
                 continue;
             };
             let pieces = match r {
+                // An object built of its pieces binds each piece where it goes: a piece that reads a slot shares that
+                // slot, as a copy does, and no row builds the whole object.
+                Resolved::Ir(ir) if matches!(ir.kind, IrKind::Object { .. }) => {
+                    let mut laid = Vec::new();
+                    laid_pieces(name, ir, &mut laid);
+                    let laid = (laid.into_iter())
+                        .map(|(place, ir)| match ir.kind {
+                            IrKind::Field(s) => (place, Resolved::Slot(s)),
+                            _ => (place, Resolved::Ir(ir)),
+                        })
+                        .collect();
+                    out.extend(self.split_objects(laid, here));
+                    continue;
+                }
                 Resolved::Slot(s) => split_struct(name, &Ir::new(ty, Span::default(), IrKind::Field(s))),
                 Resolved::Ir(ir) if matches!(ir.kind, IrKind::Field(_)) => split_struct(name, &ir),
                 Resolved::Unclaimed(..) => unreachable!("unclaimed fields are a variant, matched above"),
@@ -2677,12 +2629,32 @@ impl Compiler<'_> {
         out
     }
 
+    /// Returns `writes` with each value that may fail computed into a slot first, where a `try` is open, so a row whose
+    /// value fails leaves the `try`'s body before anything is written there.
+    fn staged(&mut self, writes: Vec<(Place, Resolved)>, here: Here) -> Vec<(Place, Resolved)> {
+        let Here { guard, id } = here;
+        if self.tries == 0 {
+            return writes;
+        }
+        (writes.into_iter())
+            .map(|(place, r)| match r {
+                Resolved::Ir(ir) if !matches!(ir.kind, IrKind::Field(_) | IrKind::Literal(_)) => {
+                    let (span, ty) = (ir.span, ir.ty.clone());
+                    let slot = self.syms.alloc(place.name().to_string(), ty.clone(), Origin::Temp);
+                    self.emit_under(guard, Op::Eval { ir }, slot, ty.clone(), id);
+                    (place, Resolved::Ir(Ir::new(ty, span, IrKind::Field(slot))))
+                }
+                r => (place, r),
+            })
+            .collect()
+    }
+
     /// Every place at or under `name` the tree holds.
     fn places_at(&self, name: &str) -> Vec<Place> {
-        match self.syms.node(name) {
-            Some(Node::Leaf(_)) => vec![Place::Leaf(name.to_string())],
-            Some(Node::Object(o)) => o.places().into_iter().map(|(p, _)| p.under(name)).collect(),
-            None => Vec::new(),
+        match self.syms.named(name) {
+            (name, Some(Node::Leaf(_))) => vec![Place::Leaf(name.to_string())],
+            (name, Some(Node::Object(o))) => o.places().into_iter().map(|(p, _)| p.under(name)).collect(),
+            (_, None) => Vec::new(),
         }
     }
 
@@ -2783,9 +2755,11 @@ impl Compiler<'_> {
                 self.syms.unbind_place(&place);
                 continue;
             }
+            // A cleared leaf keeps its type and holds null on these rows, so a loop's accumulator keeps one type across
+            // its trips.
             let ty = match place {
                 Place::Unclaimed(_) => DataType::Variant,
-                Place::Leaf(_) => DataType::Null,
+                Place::Leaf(_) => (self.syms.slot_of(&place)).map_or(DataType::Null, |s| self.syms.type_of(s).clone()),
             };
             let null = Ir::new(ty, Span::default(), IrKind::Literal(Value::Null));
             self.bind_resolved(&place, Resolved::Ir(null), here);
@@ -2832,12 +2806,6 @@ impl Compiler<'_> {
             }
         }
         let keys = matcher_keys(&kind, &matcher);
-        if let Some((k, _)) = keys.iter().flatten().find(|(k, _)| tree::is_internal(tree::head(k))) {
-            return self.err(
-                Some(id),
-                format!("`{k}` is the engine's own field; give the capture or column another name"),
-            );
-        }
         for name in chosen {
             if !keys.iter().flatten().any(|(k, _)| *k == name) {
                 self.warn(
@@ -2963,11 +2931,18 @@ impl Compiler<'_> {
             id,
         );
 
-        // Each object the parse laid keys into holds them now. A new one is a write of the object: its
-        // unclaimed fields and those of each object under it.
+        // Each object the parse laid keys into holds them now, on the rows the parse succeeds on. Binding an object
+        // for the first time writes it: its unclaimed fields and those of each object under it.
         let named: Vec<(String, &ParseObject)> = objects.iter().map(|o| (tree::join(target, &o.name), o)).collect();
         for (name, o) in named.iter().filter(|(n, _)| !new.contains(&n)) {
-            self.syms.set_unclaimed(name, Some(o.out));
+            // The parse runs before a row it fails on leaves the `try`'s guard, so that row has laid its keys in the
+            // object by then: they go back to what the object held before, as a write whose value fails does not
+            // happen. Outside a `try` the guard is the step's own, and the parser keeps the object as it was on the rows
+            // the guard leaves out.
+            match self.tries > 0 {
+                true => self.bind_resolved(&Place::Unclaimed(name.clone()), Resolved::Slot(o.out), here),
+                false => self.syms.set_unclaimed(name, Some(o.out)),
+            }
         }
         for name in new.iter().filter(|o| !new.iter().any(|p| binding::is_under(o, p))) {
             let write = named
@@ -3090,7 +3065,7 @@ impl Compiler<'_> {
             // an exception.
             let took = guard.filter(|_| typed).map(|g| self.copy_guard(g, id));
             let mask = self.begin(Region::Block, guard, Some(taken), id);
-            let scope = var.as_deref().map(|v| {
+            let scope = var.as_ref().map(|(v, _)| {
                 self.catch_scopes.push(self.syms.local_count());
                 let scope = self.syms.open_scope(v);
                 self.syms.put_place(&Place::Leaf(format!("{v}.kind")), kind);
@@ -3198,8 +3173,8 @@ impl Compiler<'_> {
         self.end(mask, id);
     }
 
-    /// `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to the
-    /// nearest `to`.
+    /// `drop()`, `break`, `continue` or an inlined `return`: the rows `here`'s guard selects leave every region out to
+    /// the nearest `to`.
     fn leave(&mut self, to: Region, here: Here) {
         let Here { guard, id } = here;
         match guard {
@@ -3315,7 +3290,7 @@ impl Compiler<'_> {
     }
 
     /// `lookup(table, key, {…})` into `dest`, as `parse_call` writes a parse: each output a field of the target, at its
-    /// declared type or the type the field holds, else `str`.
+    /// declared type or the type the field holds, else the type its table gives the column, else `variant`.
     fn lookup_call(&mut self, call: &ParseCall, in_slot: SlotId, dest: Dest, here: Here) {
         let Here { id, .. } = here;
         let Dest { target, ty, merge } = dest;
@@ -3324,8 +3299,8 @@ impl Compiler<'_> {
             Err(message) => return self.err(Some(id), message),
         };
         let tables = self.tables;
-        let source = match tables.get(&args.table) {
-            Some(Ok(source)) => source,
+        let table = match tables.get(&args.table) {
+            Some(Ok(table)) => table,
             Some(Err(e)) => return self.err(Some(id), format!("lookup table `{}`: {e}", args.table)),
             None => {
                 let mut names: Vec<&str> = tables.keys().map(String::as_str).collect();
@@ -3348,16 +3323,18 @@ impl Compiler<'_> {
             .into_iter()
             .map(|(out, column, default)| {
                 let field = tree::join(target, &out);
-                let ty = match self.held_type(target, &field, ty) {
-                    Some(DataType::Array(t)) => *t,
-                    Some(DataType::Null | DataType::Variant) | None => DataType::Str,
-                    Some(t) => t,
+                let declared = table.fields.iter().find(|f| f.name == column);
+                let (ty, time_source) = match (self.held_type(target, &field, ty), declared) {
+                    (Some(DataType::Array(t)), _) => (*t, None),
+                    (Some(DataType::Null) | None, Some(d)) => (d.ty.clone(), d.time_source.clone()),
+                    (Some(DataType::Null) | None, None) => (DataType::Variant, None),
+                    (Some(t), _) => (t, None),
                 };
                 LookupOutput {
                     source: column,
                     field,
                     default,
-                    time_source: auto_time(&ty),
+                    time_source: time_source.or_else(|| auto_time(&ty)),
                     ty,
                 }
             })
@@ -3369,7 +3346,7 @@ impl Compiler<'_> {
             return self.err(Some(id), message);
         }
         let spec = LookupSpec {
-            source,
+            source: &table.source,
             match_kind: args.match_kind,
             multiplicity: args.multiplicity,
             key_column: &args.key_column,
@@ -3385,7 +3362,7 @@ impl Compiler<'_> {
         if !target.is_empty() {
             return false;
         }
-        let local = keys.into_iter().find(|k| self.syms.is_local(k));
+        let local = keys.into_iter().find(|k| self.syms.names_a_local(k));
         if let Some(name) = &local {
             self.err(Some(id), local_declared(name));
         }
@@ -3480,7 +3457,7 @@ impl Compiler<'_> {
             .into_iter()
             .filter(|(name, _)| {
                 let head = tree::head(name);
-                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head) && !self.syms.is_local(name)
+                !tree::is_internal(head) && !self.ingest.iter().any(|n| n == head)
             })
             .map(|(name, slot)| (name, self.syms.type_of(slot).clone()))
             .filter(|(_, ty)| *ty != DataType::Null)
@@ -3601,13 +3578,13 @@ impl Compiler<'_> {
         for o in spec.outputs.iter() {
             let scalar = matches!(
                 o.ty,
-                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime
+                DataType::Str | DataType::I64 | DataType::F64 | DataType::Bool | DataType::DateTime | DataType::Variant
             );
             if !scalar || (o.time_source.is_some() != (o.ty == DataType::DateTime)) {
                 self.err(
                     Some(id),
                     format!(
-                        "lookup output `{}` is {}, but an output is one value: str, i64, f64, bool or datetime",
+                        "lookup output `{}` is {}, but an output is one value: str, i64, f64, bool, datetime or variant",
                         o.field, o.ty
                     ),
                 );
@@ -3702,27 +3679,22 @@ impl Compiler<'_> {
     }
 
     /// `slot`, a call's output, written for `name` under `here`'s guard, over `prior` on the rows it holds null:
-    /// `slot ?? prior`. The call leaves a row the guard masks null, so over a prior the blend keeps the prior there
-    /// already and the guard is not needed. `false` means an error was recorded.
+    /// `slot ?? prior`. A row the call fails on inside a `try` may still hold a value from the call, and the guard no
+    /// longer takes that row, so the write stays under the guard whether or not there is a prior. `false` means an
+    /// error was recorded.
     fn write_over(&mut self, name: &str, slot: SlotId, prior: Option<Ir>, here: Here) -> bool {
-        let Here { guard, .. } = here;
         let blends = prior.is_some();
-        let (value, guard) = match prior {
-            None => (Resolved::Slot(slot), guard),
+        let value = match prior {
+            None => Resolved::Slot(slot),
             Some(prior) => {
                 let raw = Ir::new(self.syms.type_of(slot).clone(), prior.span, IrKind::Field(slot));
                 let Some(ir) = self.blended(blend(None, raw, prior)) else {
                     return false;
                 };
-                (Resolved::Ir(ir), None)
+                Resolved::Ir(ir)
             }
         };
-        self.bind_writes(
-            name,
-            vec![(Place::Leaf(name.to_string()), value)],
-            false,
-            Here { guard, ..here },
-        );
+        self.bind_writes(name, vec![(Place::Leaf(name.to_string()), value)], false, here);
         if blends {
             self.syms.blends.extend(self.syms.lookup(name));
         }
@@ -3732,23 +3704,6 @@ impl Compiler<'_> {
     /// `ir` flattened, or `None` with its error recorded.
     fn blended(&mut self, ir: Result<Ir, CompileError>) -> Option<Ir> {
         ir.map(flatten).map_err(|e| self.errors.push(e)).ok()
-    }
-
-    /// `__live` false on the rows `dropped` is true on.
-    fn drop_where(&mut self, dropped: Ir, id: FunctionId) {
-        let span = dropped.span;
-        let live = self.syms.field_lookup("__live").unwrap();
-        let ir = Ir::new(
-            DataType::Bool,
-            span,
-            IrKind::Binary {
-                op: BinOp::And,
-                lhs: Box::new(Ir::new(DataType::Bool, span, IrKind::Field(live))),
-                rhs: Box::new(negate(dropped)),
-            },
-        );
-        let out = self.syms.field_bind("__live", DataType::Bool, Origin::Function(id));
-        self.emit(Op::Eval { ir: flatten(ir) }, out, DataType::Bool, id);
     }
 
     /// `unroll(field, keep_parent_fields)`: one row per element of `field`, which is rebound to the element.
@@ -3762,82 +3717,69 @@ impl Compiler<'_> {
             );
         }
         if guard.is_some() || self.in_loop() {
-            self.err(
+            return self.err(
                 Some(id),
                 "Unroll cannot appear inside a conditional or a loop: it changes how many rows there are, and a \
                  row the condition does not take would have no value for the field it unrolls. Unroll first, \
                  then filter or drop the rows",
             );
-            return;
         }
         let Some(array_slot) = self.syms.lookup(field) else {
-            self.err(Some(id), format!("unroll field `{field}` is not bound"));
-            return;
+            return self.err(Some(id), format!("unroll field `{field}` is not bound"));
         };
         let array_ty = self.syms.layout[array_slot].clone();
         let DataType::Array(element_ty) = array_ty else {
-            self.err(
+            return self.err(
                 Some(id),
                 format!("unroll field `{field}` has type {array_ty:?}, expected Array(_)"),
             );
-            return;
         };
         let element_ty = *element_ty;
 
         let out_slot = self
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
-        let live_slot = self.syms.field_lookup("__live").unwrap();
 
-        // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
-        // local hides is one, though the block's end puts the name back.
-        let syms = &self.syms;
-        let kept = |p: &Place| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name());
-        let places = syms.root().places();
-        let parent: Vec<SlotId> = match keep_parent_fields {
-            true => Vec::new(),
-            false => places
-                .iter()
-                .filter(|(p, _)| !kept(p))
-                .map(|(_, s)| *s)
-                .chain(syms.hidden_field_slots())
-                .collect(),
-        };
-        let kept: Vec<Place> = places.iter().filter(|(p, _)| kept(p)).map(|(p, _)| p.clone()).collect();
+        // A `__`-prefixed name is control state, or a local of the step: neither is a parent field.
+        let places = self.syms.root().places();
+        let (kept, leaving): (Vec<_>, Vec<_>) = places
+            .iter()
+            .cloned()
+            .partition(|(p, _)| keep_parent_fields || tree::is_internal(p.name()));
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
         // it consumes, or a parent field it clears.
-        let emptied: HashSet<SlotId> = parent.iter().copied().chain([array_slot]).collect();
-        for (place, slot) in &places {
-            if kept.contains(place) && emptied.contains(slot) && *place != Place::Leaf(field.to_string()) {
+        for (place, slot) in &kept {
+            let emptied = *slot == array_slot || leaving.iter().any(|(_, s)| s == slot);
+            if emptied && *place != Place::Leaf(field.to_string()) {
                 self.unshare(place, id);
             }
         }
-        let mut clear: Vec<SlotId> = Vec::new();
-        for slot in parent {
-            if !clear.contains(&slot) {
-                clear.push(slot);
-            }
-        }
-        // A slot no name holds, nor a local hides, is dead, so no row copies it: a staging slot a parse wrote, a
+        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).collect();
+        clear.sort();
+        clear.dedup();
+        // A slot past the prefix that no name holds is dead, so no row copies it: a staging slot a parse wrote, a
         // temporary.
-        let live: HashSet<SlotId> = places
-            .iter()
-            .map(|(_, s)| *s)
-            .chain(self.syms.hidden_slots())
-            .chain(clear.iter().copied())
-            .collect();
-        clear.extend((0..out_slot).filter(|s| !live.contains(s)));
+        let held: HashSet<SlotId> = places.iter().map(|(_, s)| *s).collect();
+        let past_prefix = crate::core::batch::PREFIX_SLOTS..out_slot.index();
+        clear.extend(past_prefix.map(SlotId::at).filter(|s| !held.contains(s)));
         self.emit(
             Op::Unroll {
                 array: array_slot,
-                live: live_slot,
                 clear,
             },
             out_slot,
             element_ty,
             id,
         );
-        // `field` is rebound to the element.
+        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh. The record's
+        // own unclaimed fields, at `""`, stay open, emptied: a key a row does not hold reads null.
+        for head in leaving
+            .iter()
+            .map(|(p, _)| tree::head(p.name()))
+            .filter(|h| !h.is_empty())
+        {
+            self.syms.unbind(head);
+        }
         let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
         self.bind_writes(field, write, false, Here { guard: None, ..here });
     }
@@ -3850,10 +3792,12 @@ impl Compiler<'_> {
         // By the name the user wrote: two `let`s of one name are two locals once the inliner renames them.
         let mut names: Vec<std::borrow::Cow<str>> = Vec::new();
         for stmt in stmts {
-            if let Stmt::Let { name, .. } = stmt {
+            if let Stmt::Let { name, name_span, .. } = stmt {
                 let name = crate::expr::inline::user_names(name);
                 if names.contains(&name) {
-                    self.err(Some(id), format!("`{name}` is already declared in this code block"));
+                    let message = format!("`{name}` is already declared in this code block");
+                    self.errors
+                        .push(CompileError::new(Some(id), message).at(Some(*name_span)));
                     return;
                 }
                 names.push(name);
@@ -3863,8 +3807,9 @@ impl Compiler<'_> {
         let mut scopes: Vec<Scope> = Vec::new();
         for stmt in stmts {
             if let Stmt::Let { name, .. } = stmt {
-                if !self.syms.is_local(name) && self.syms.node(name).is_some() {
-                    self.warn(id, format!("the local `{name}` hides the field `{name}`"));
+                let field = crate::expr::inline::user_names(name);
+                if self.syms.node(&field).is_some() {
+                    self.warn(id, format!("the local `{field}` hides the field `{field}`"));
                 }
                 scopes.push(self.syms.open_scope(name));
             }
@@ -3876,15 +3821,25 @@ impl Compiler<'_> {
         self.scope_marks.pop();
     }
 
-    /// Compile one statement under `here`'s guard.
+    /// Compile one statement under `here`'s guard. An error with no place of its own takes the statement's.
     fn statement(&mut self, stmt: &Stmt, here: Here) {
+        let before = self.errors.len();
+        self.statement_parts(stmt, here);
+        if let Some(head) = stmt.head_span() {
+            for e in self.errors[before..].iter_mut().filter(|e| e.span.is_none()) {
+                e.span = Some(head);
+            }
+        }
+    }
+
+    fn statement_parts(&mut self, stmt: &Stmt, here: Here) {
         let Here { guard, id } = here;
         // A caught exception is read, never written: `throw` gives back what its `catch` took.
         let written: Vec<&String> = match stmt {
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
                 vec![target]
             }
-            Stmt::Delete { names, .. } => names.iter().collect(),
+            Stmt::Delete { names, .. } => names.iter().map(|(n, _)| n).collect(),
             _ => Vec::new(),
         };
         let caught = |n: &&String| (self.syms.local_index(n)).is_some_and(|i| self.catch_scopes.contains(&i));
@@ -3926,7 +3881,7 @@ impl Compiler<'_> {
                     let first_writes = spreads.is_some()
                         || names
                             .iter()
-                            .any(|n| self.syms.node(n).is_none() && !self.syms.is_local(n) && !tree::is_internal(n));
+                            .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
                     match first_writes {
                         true => self.construct(here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
@@ -3934,12 +3889,14 @@ impl Compiler<'_> {
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
-                Stmt::Let { name, value } => self.assign(name, value, true, true, here),
+                Stmt::Let { name, value, .. } => self.assign(name, value, true, true, here),
                 Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
                     self.fold_write(target, value, here)
                 }
-                Stmt::Assign { target, value, typed } => self.assign(target, value, false, *typed, here),
-                Stmt::Declare { name, ty } => self.declare(name, ty, id),
+                Stmt::Assign {
+                    target, value, typed, ..
+                } => self.assign(target, value, false, *typed, here),
+                Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
                 // Checked, then discarded: there are no side effects.
                 Stmt::Expr(e) => {
                     self.answer_cut(e, id);
@@ -3947,7 +3904,9 @@ impl Compiler<'_> {
                 }
                 // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
                 // parser folds into the target.
-                Stmt::IndexAssign { target, index, value } => {
+                Stmt::IndexAssign {
+                    target, index, value, ..
+                } => {
                     if self.holds_array(target) {
                         let write = ExprKind::SetElement {
                             array: Box::new(Expr::new(index.span, ExprKind::Field(target.clone()))),
@@ -3960,11 +3919,11 @@ impl Compiler<'_> {
                     }
                 }
                 Stmt::Delete { names, clears, .. } => {
-                    for name in names {
+                    for (name, _) in names {
                         self.delete(name, *clears, here);
                     }
                 }
-                Stmt::Drop(span) => {
+                Stmt::Drop(_) => {
                     if self.in_loop() {
                         return self.err(
                             Some(id),
@@ -3972,11 +3931,9 @@ impl Compiler<'_> {
                              in the loop and `if (flag) drop()` after it",
                         );
                     }
-                    let dropped = match guard {
-                        Some(g) => Ir::new(DataType::Bool, *span, IrKind::Field(g)),
-                        None => Ir::new(DataType::Bool, *span, IrKind::Literal(Value::Bool(true))),
-                    };
-                    self.drop_where(dropped, id);
+                    // Unguarded, every row still in the pipeline leaves it.
+                    let rows = guard.unwrap_or(SLOT_LIVE);
+                    self.leave(Region::Pipeline, Here { guard: Some(rows), id });
                 }
                 Stmt::Unroll { field, keep, .. } => self.unroll(field, *keep, here),
                 Stmt::Throw(e) => self.throw(e, here),
@@ -3995,13 +3952,13 @@ impl Compiler<'_> {
         if !matches!(self.pass, Pass::Outside) {
             return f(self);
         }
-        let saved = self.clone();
+        let saved = self.snapshot();
         self.pass = Pass::Typing(Vec::new());
         f(self);
         let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
             unreachable!("the typing pass just ran")
         };
-        *self = saved;
+        self.restore(saved);
         let mut names = Vec::new();
         for (name, first) in found {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
@@ -4051,7 +4008,7 @@ impl Compiler<'_> {
         self.unshare_assigned(body, None, id);
         self.unshare_assigned(next, None, id);
         let before = self.syms.bindings();
-        let first = self.syms.slot_count();
+        let first = self.syms.next_slot();
         let mut stay = None;
         let body_instrs = self.compile_isolated(|c| stay = c.trip(Some((cond, next)), body, id));
         let (acc_names, accumulators) = self.accumulators(&before, first, self.outer.len(), None);
@@ -4075,8 +4032,8 @@ impl Compiler<'_> {
             Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
-        self.instrs.push(Instr {
-            op: Op::Loop(Loop {
+        self.instrs.push(Instr::new(
+            Op::Loop(Loop {
                 array: None,
                 accumulators,
                 body: body_instrs,
@@ -4086,11 +4043,8 @@ impl Compiler<'_> {
             out,
             out_ty,
             guard,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+            id,
+        ));
     }
 
     /// Compile an `if` or a loop statement under `here`'s guard.
@@ -4119,7 +4073,9 @@ impl Compiler<'_> {
             }
             Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
             Stmt::Body(body) => self.region(Region::Body, guard, None, body, id),
-            Stmt::For { var, iterable, body } => {
+            Stmt::For {
+                var, iterable, body, ..
+            } => {
                 let Some((array_slot, element_ty)) = self.resolve_array_iterable(iterable, here) else {
                     return;
                 };
@@ -4146,7 +4102,7 @@ impl Compiler<'_> {
                 // element's leaves from it first.
                 self.unshare_assigned(body, Some(var), id);
                 let before = self.syms.bindings();
-                let first = self.syms.slot_count();
+                let first = self.syms.next_slot();
                 let mut stay = None;
                 let body_instrs = self.compile_isolated(|c| {
                     for (slot, ir) in leaves {
@@ -4167,8 +4123,8 @@ impl Compiler<'_> {
                     Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
                     None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
                 };
-                self.instrs.push(Instr {
-                    op: Op::Loop(Loop {
+                self.instrs.push(Instr::new(
+                    Op::Loop(Loop {
                         array: Some((array_slot, element_slot)),
                         accumulators,
                         body: body_instrs,
@@ -4178,11 +4134,8 @@ impl Compiler<'_> {
                     out,
                     out_ty,
                     guard,
-                    reuse: None,
-                    constant_ok: false,
-                    live: None,
-                    function: id,
-                });
+                    id,
+                ));
             }
             Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
             _ => unreachable!("only an `if`, a `try` or a loop is a construct"),
@@ -4226,8 +4179,8 @@ impl Compiler<'_> {
             folds.push(fold);
         }
         let (out, out_ty) = first.unwrap_or_else(|| (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool));
-        self.instrs.push(Instr {
-            op: Op::ArrayFold(ArrayFold {
+        self.instrs.push(Instr::new(
+            Op::ArrayFold(ArrayFold {
                 array,
                 element_slot,
                 body,
@@ -4236,11 +4189,8 @@ impl Compiler<'_> {
             out,
             out_ty,
             guard,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+            id,
+        ));
         true
     }
 
@@ -4340,9 +4290,41 @@ impl Compiler<'_> {
             .push((target.to_string(), fold, ty));
     }
 
+    /// The compiler as it stands, for `restore` to return to. The instructions and the slots are only ever appended,
+    /// and a slot changes type only if it was made after the snapshot, so the snapshot keeps how many there are of
+    /// each, not copies.
+    fn snapshot(&mut self) -> (Self, Vec<usize>, SlotId) {
+        let (instrs, outer) = (std::mem::take(&mut self.instrs), std::mem::take(&mut self.outer));
+        let (layout, origins) = (
+            std::mem::take(&mut self.syms.layout),
+            std::mem::take(&mut self.syms.origins),
+        );
+        let compiler = self.clone();
+        let lens = outer.iter().chain([&instrs]).map(Vec::len).collect();
+        let slots = layout.next_id();
+        (self.instrs, self.outer, self.syms.layout, self.syms.origins) = (instrs, outer, layout, origins);
+        (compiler, lens, slots)
+    }
+
+    fn restore(&mut self, (compiler, lens, slots): (Self, Vec<usize>, SlotId)) {
+        let mut current = std::mem::replace(self, compiler);
+        debug_assert_eq!(
+            lens.len(),
+            current.outer.len() + 1,
+            "a level was entered or left between the two"
+        );
+        for (list, len) in current.outer.iter_mut().chain([&mut current.instrs]).zip(lens) {
+            list.truncate(len);
+        }
+        current.syms.layout.truncate(slots);
+        current.syms.origins.truncate(slots);
+        (self.instrs, self.outer, self.syms.layout, self.syms.origins) =
+            (current.instrs, current.outer, current.syms.layout, current.syms.origins);
+    }
+
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
         self.outer.push(std::mem::take(&mut self.instrs));
-        self.loop_firsts.push(self.syms.slot_count());
+        self.loop_firsts.push(self.syms.next_slot());
         f(self);
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
@@ -4364,6 +4346,8 @@ impl Compiler<'_> {
             // A variant is compatible with any type, and a `null` meets any. A row that runs no trip keeps a variant
             // it held before, so the result is a variant.
             if *self.syms.type_of(*r) == DataType::Variant {
+                // Safe to retype: the loop made `write_slot` after any open snapshot, and a restore drops every slot
+                // made after its snapshot.
                 self.syms.layout[*write_slot] = DataType::Variant;
                 continue;
             }
@@ -4457,10 +4441,10 @@ impl Compiler<'_> {
             });
             match step {
                 Step::If { id, cond, then, else_ } => {
-                    let Some(cond_ir) = self.expr(cond, *id) else {
-                        continue;
-                    };
-                    let Some(cond_ir) = self.condition(cond_ir, "an `if` condition", *id) else {
+                    let before = self.errors.len();
+                    let cond_ir = (self.expr(cond, *id)).and_then(|ir| self.condition(ir, "an `if` condition", *id));
+                    self.in_field(before, "condition");
+                    let Some(cond_ir) = cond_ir else {
                         continue;
                     };
                     self.note_constant(&cond_ir, cond, *id);
@@ -4480,9 +4464,17 @@ impl Compiler<'_> {
                         continue;
                     }
                     let mut every_row = f.filter.is_none();
-                    let effective = match &f.filter {
+                    let before = self.errors.len();
+                    let filter = (f.filter.as_ref()).map(|src| {
+                        (
+                            src,
+                            self.expr(src, f.id).and_then(|ir| self.condition(ir, "a filter", f.id)),
+                        )
+                    });
+                    self.in_field(before, "filter");
+                    let effective = match filter {
                         None => guard,
-                        Some(src) => match self.expr(src, f.id).and_then(|ir| self.condition(ir, "a filter", f.id)) {
+                        Some((src, filter)) => match filter {
                             // A filter of `true` is the field's own placeholder: every row, as no filter is.
                             Some(ir) if matches!(ir.kind, IrKind::Literal(Value::Bool(true))) => {
                                 every_row = true;
@@ -4497,6 +4489,7 @@ impl Compiler<'_> {
                     };
                     // A filter is an `if` around the step, so a name the step first writes is declared ahead of it
                     // from the record's key, and the rows the filter skips keep the key.
+                    let before = self.errors.len();
                     if every_row {
                         self.function(
                             &f.kind,
@@ -4517,6 +4510,9 @@ impl Compiler<'_> {
                                 guard,
                             )
                         });
+                    }
+                    if let Some(field) = text_field(&f.kind) {
+                        self.in_field(before, field);
                     }
                 }
             }
@@ -4539,12 +4535,19 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     match parse(src, Some(id)) {
                         Ok(value) => {
+                            // The target is a setting of its own, with no place in `expr`, so it is given an empty
+                            // span that no part of `expr` has; an error at that span is the target's.
+                            let at_target = Span::default();
                             let assign = Stmt::Assign {
                                 target: target.clone(),
+                                target_span: at_target,
                                 value,
                                 typed: false,
                             };
                             self.code(&[assign], here);
+                            for e in self.errors[before..].iter_mut().filter(|e| e.span == Some(at_target)) {
+                                (e.field, e.span) = (Some("target"), None);
+                            }
                         }
                         Err(e) => self.errors.push(e),
                     }
@@ -4560,20 +4563,20 @@ impl Compiler<'_> {
                         for ender in shape.unreachable {
                             self.warn(id, format!("nothing after `{ender}` in this block runs"));
                         }
-                        for label in shape.fall_throughs {
-                            let label = label.slice(body).trim();
-                            self.warn(id, format!("{label} has no `break`, so the next case runs too"));
-                        }
                         self.code(&stmts, here)
                     }
-                    Err(e) => self.err(Some(id), format!("parse error in code block: {}", e.message)),
+                    Err(e) => (self.errors).push(
+                        CompileError::new(Some(id), format!("parse error in code block: {}", e.message))
+                            .at(Some(e.span)),
+                    ),
                 }
                 return;
             }
             FunctionKind::Drop { cond } => {
                 let cond = match cond.trim() {
                     "" => None,
-                    src => match parse(src, Some(id)) {
+                    // Parsed as written, so its spans are places in the author's text.
+                    _ => match parse(cond, Some(id)) {
                         Ok(e) => Some(e),
                         Err(e) => return self.errors.push(e),
                     },
@@ -4593,16 +4596,31 @@ impl Compiler<'_> {
                 }
                 lower::parser(input, into, kind, declared, |n| self.held(n))
             }
-            FunctionKind::Lookup {
-                input,
-                table,
-                match_kind,
-                multiplicity,
-                key_column,
-                outputs,
-            } => lower::lookup(table, input, *match_kind, *multiplicity, key_column, outputs, |n| {
-                self.held(n)
-            }),
+            FunctionKind::Lookup(step) => {
+                // A Lookup step declares its outputs, and the object they go in, before the lookup runs, as a parser
+                // does, so this arm types them. `lookup_call` then takes each output's type from the declaration this
+                // arm made, as the type its name holds, so the two agree.
+                let fields = match self.tables.get(&step.table) {
+                    Some(Ok(t)) => t.fields.as_slice(),
+                    _ => &[],
+                };
+                let mut typed = Vec::with_capacity(step.outputs.len());
+                for path in &step.outputs {
+                    let field = match tree::parse_name(path) {
+                        Ok(field) => field,
+                        Err(message) => return self.err(Some(id), message),
+                    };
+                    let declared = fields.iter().find(|f| f.name == *path);
+                    typed.push(LookupOutput {
+                        source: path.clone(),
+                        field,
+                        default: None,
+                        ty: declared.map_or(DataType::Variant, |d| d.ty.clone()),
+                        time_source: declared.and_then(|d| d.time_source.clone()),
+                    });
+                }
+                lower::lookup(step, &typed, |n| self.held(n))
+            }
             FunctionKind::Unroll {
                 field,
                 keep_parent_fields,
@@ -4612,9 +4630,16 @@ impl Compiler<'_> {
                 span: Span::default(),
             }]),
         };
+        // A step is the code it lowers to, compiled as code is.
+        let expanded = (crate::expr::inline::expand(&lowered.body))
+            .and_then(|body| Ok((body, crate::expr::inline::expand(&lowered.after)?)));
+        let (body, after) = match expanded {
+            Ok(both) => both,
+            Err(e) => return self.err(Some(id), e.message),
+        };
         self.settle(|c| {
-            c.code_block(&lowered.body, here);
-            c.code_block(&lowered.after, Here { guard: outer, ..here });
+            c.code_block(&body, here);
+            c.code_block(&after, Here { guard: outer, ..here });
         });
         self.chosen.clear();
     }
@@ -4624,7 +4649,9 @@ impl Compiler<'_> {
         let Here { id, .. } = here;
         match crate::expr::inline::expand(stmts) {
             Ok(stmts) => self.settle(|c| c.code_block(&stmts, here)),
-            Err(e) => self.err(Some(id), e.message),
+            Err(e) => self
+                .errors
+                .push(CompileError::new(Some(id), e.message).at(Some(e.span))),
         }
     }
 
@@ -4637,14 +4664,14 @@ impl Compiler<'_> {
         let outer = self.untyped.take();
         let mut untyped = Untyped::default();
         for round in 1.. {
-            let saved = self.clone();
+            let saved = self.snapshot();
             self.untyped = Some(untyped.clone());
             f(self);
             let found = std::mem::take(&mut self.untyped.as_mut().expect("set above").found);
             if found.is_empty() || untyped.last {
                 break;
             }
-            *self = saved;
+            self.restore(saved);
             let changed = found.iter().any(|(at, _, _, t)| untyped.settled.get(at) != Some(t));
             untyped.settled.extend(found.into_iter().map(|(at, _, _, t)| (at, t)));
             // A round types at least one more first write, or changes nothing.
@@ -4682,7 +4709,7 @@ impl Compiler<'_> {
 /// offered.
 fn liveness(plan: &mut Plan) {
     let n = plan.instrs.len();
-    let mut last_read = vec![usize::MAX; plan.slot_layout.len()];
+    let mut last_read: Slots<usize> = plan.slot_layout.iter().map(|_| usize::MAX).collect();
 
     // A loop body's own slots live on the wave's batch, not this one. What the body reads from the outer batch is
     // gathered into the wave, so it is read here and is marked here.
@@ -4691,26 +4718,26 @@ fn liveness(plan: &mut Plan) {
     }
 
     // A literal may stay one value only where the serializer is the last reader, because the serializer is the one
-    // reader that takes the value instead of the rows. Two things have to hold.
-    //
-    // No instruction reads the slot, a loop body included: `usize::MAX` still means that here, before the forced
-    // entries below. `reuse` never offers an unread slot, so it survives a reader it did not see. This does not: an
-    // unread slot is the permission. Every reader of the outer batch must mark here.
-    //
-    // And the slot is not `__live`, the one the runtime reads on its own, outside the instruction stream and outside
-    // `tree`: it becomes a bitmap walked a word at a time, through an accessor that refuses an unexpanded constant.
-    // The text slots it reads, each `Placement` and `__destination.id`, take a constant as the value in every row.
-    for i in 0..n {
-        let out = plan.instrs[i].out;
-        plan.instrs[i].constant_ok = last_read[out] == usize::MAX && out != plan.live_slot;
+    // reader that takes the value instead of the rows: no instruction reads the slot, a loop body included.
+    // `usize::MAX` still means that here, before the forced entries below. `reuse` never offers an unread slot, so it
+    // survives a reader it did not see. This does not: an unread slot is the permission. Every reader of the outer
+    // batch must mark here. The text slots the runtime reads, each `Placement` and `__destination.id`, take a
+    // constant as the value in every row.
+    for instr in &mut plan.instrs {
+        instr.constant_ok = last_read[instr.out] == usize::MAX;
     }
 
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
     // came from, so it is held only while a step reads it: an unroll copies none of it into the rows it makes, and a
     // preview or a capture shows none on them.
-    let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES);
+    let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES);
     let runtime_filled = plan.ingest_slots;
-    for slot in plan.tree.slots().into_iter().chain(0..runtime_filled) {
+    for slot in plan
+        .tree
+        .slots()
+        .into_iter()
+        .chain(plan.slot_layout.ids().take(runtime_filled))
+    {
         if Some(slot) != payload {
             last_read[slot] = n;
         }
@@ -4720,31 +4747,31 @@ fn liveness(plan: &mut Plan) {
     // rest of the step leaves alone is not copied.
     for (i, instr) in plan.instrs.iter_mut().enumerate().take(n) {
         let out = instr.out;
-        if let Op::Unroll { clear, live, .. } = &mut instr.op {
-            let live = *live;
-            for (s, &lr) in last_read.iter().enumerate().take(out) {
-                if (lr <= i || lr == usize::MAX) && s != live && !clear.contains(&s) {
+        if let Op::Unroll { clear, .. } = &mut instr.op {
+            for (s, &lr) in last_read.entries().take_while(|(s, _)| *s < out) {
+                if (lr <= i || lr == usize::MAX) && !clear.contains(&s) {
                     clear.push(s);
                 }
             }
         }
     }
 
+    let mut last_reads: Vec<Vec<SlotId>> = vec![Vec::new(); n];
+    for (s, &lr) in last_read.entries().skip(runtime_filled) {
+        if let Some(at) = last_reads.get_mut(lr) {
+            at.push(s);
+        }
+    }
     let mut available: Vec<SlotId> = Vec::new();
-    for i in 0..n {
-        let out_ty = plan.instrs[i].out_ty.clone();
+    for (i, last) in last_reads.into_iter().enumerate() {
+        let out_ty = &plan.instrs[i].out_ty;
         if let Some(pos) = available
             .iter()
-            .position(|&d| plan.slot_layout[d].same_storage_shape(&out_ty) && last_read[d] < i)
+            .position(|&d| plan.slot_layout[d].same_storage_shape(out_ty))
         {
-            let dead = available.remove(pos);
-            plan.instrs[i].reuse = Some(dead);
+            plan.instrs[i].reuse = Some(available.remove(pos));
         }
-        for (s, &lr) in last_read.iter().enumerate() {
-            if lr == i && !available.contains(&s) && s >= runtime_filled {
-                available.push(s);
-            }
-        }
+        available.extend(last);
     }
 }
 
@@ -4801,14 +4828,14 @@ mod tests {
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{FunctionConfig, PipelineConfig};
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
 
     fn eval_pipeline(assignments: &[(&str, &str)]) -> PipelineConfig {
         PipelineConfig {
             id: 0,
             name: "p".into(),
             body: vec![Step::Function(FunctionConfig::new(
-                0,
+                FunctionId::new(0),
                 FunctionKind::Eval {
                     assignments: assignments
                         .iter()
@@ -4816,7 +4843,7 @@ mod tests {
                         .collect(),
                 },
             ))],
-            step_ids: vec!["eval-1".into()],
+            step_ids: vec!["eval-1".into()].into(),
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces: Vec::new(),
@@ -4859,7 +4886,7 @@ mod tests {
     fn code_pipeline(body: &str) -> PipelineConfig {
         let mut p = eval_pipeline(&[]);
         p.body = vec![Step::Function(FunctionConfig::new(
-            0,
+            FunctionId::new(0),
             FunctionKind::Code { body: body.into() },
         ))];
         p
@@ -4870,7 +4897,7 @@ mod tests {
     #[test]
     fn a_name_the_source_does_not_declare_is_said_so() {
         let meta = SourceMeta::KAFKA
-            .declaring_open(vec![("f".into(), DataType::Str)])
+            .decoding_avro(vec![("f".into(), DataType::Str)])
             .unwrap();
         let error = |body: &str| compile(&code_pipeline(body), &meta).expect_err(body)[0].message.clone();
         assert_eq!(
@@ -4879,6 +4906,22 @@ mod tests {
              from the record's other fields -- `_raw: str = _raw;`"
         );
         assert!(error("Object.assign($, json(f)); x = z.trim()").starts_with("`z` is a variant"));
+    }
+
+    /// The tag field is typed where the record writer puts it: a quoted key is one key, dots and all.
+    #[test]
+    fn the_tag_field_is_typed_at_the_keys_its_name_spells() {
+        let plan = compile(&code_pipeline("x = 1"), &SourceMeta::NONE).unwrap();
+        let tag = crate::plan::output::tag_type();
+        let at = |name: &str| {
+            let DataType::Struct(fields, _) = crate::plan::dictionary::record_type(&plan, name) else {
+                unreachable!("a record is a struct")
+            };
+            fields.into_iter().find(|(k, _)| k == "a").map(|(_, ty)| ty)
+        };
+        let st = |key: &str, ty| DataType::Struct(vec![(key.to_string(), ty)], false);
+        assert_eq!(at(r#"a["b.c"]"#), Some(st("b.c", tag.clone())));
+        assert_eq!(at("a.b.c"), Some(st("b", st("c", tag))));
     }
 
     /// A filter of `true` runs the step on every row, as no filter does: what it deletes leaves the record, and it
@@ -4910,7 +4953,7 @@ mod tests {
         let compiled = |fields: &[&str], filter: Option<&str>| {
             let mut p = code_pipeline("Object.assign($, json(_raw)); x = when; y = 1; o = {a: 1, b: 2}");
             let mut remove = FunctionConfig::new(
-                1,
+                FunctionId::new(1),
                 FunctionKind::Remove {
                     fields: fields.iter().map(|f| f.to_string()).collect(),
                 },
@@ -5021,7 +5064,7 @@ mod tests {
         };
         p.body = vec![
             Step::Function(FunctionConfig::new(
-                0,
+                FunctionId::new(0),
                 FunctionKind::Parser {
                     input: "_raw".into(),
                     into: tree::ROOT.to_string(),
@@ -5030,13 +5073,13 @@ mod tests {
                 },
             )),
             Step::Function(FunctionConfig::new(
-                1,
+                FunctionId::new(1),
                 FunctionKind::Drop {
                     cond: r#"service == "NTP""#.into(),
                 },
             )),
         ];
-        p.step_ids = vec!["parse-1".into(), "drop-1".into()];
+        p.step_ids = vec!["parse-1".into(), "drop-1".into()].into();
         let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
         assert_eq!(plan.warnings, Vec::new());
     }
@@ -5079,6 +5122,40 @@ mod tests {
         }
     }
 
+    /// A restore drops the slots made since its snapshot and keeps the ones made before.
+    #[test]
+    fn a_restore_drops_the_slots_made_since_its_snapshot() {
+        let p = code_pipeline("");
+        let mut c = Compiler::new(&p, &ingest_fields(&SourceMeta::KAFKA), None);
+        let kept = c.syms.temp(DataType::Bool, Origin::Temp);
+        let next = c.syms.next_slot();
+        let saved = c.snapshot();
+        c.syms.temp(DataType::Str, Origin::Temp);
+        c.restore(saved);
+        assert_eq!(c.syms.next_slot(), next);
+        assert_eq!(c.syms.origins.next_id(), next);
+        assert_eq!(*c.syms.type_of(kept), DataType::Bool);
+        assert_eq!(c.syms.origins[kept].slot, kept);
+    }
+
+    /// A slot is offered for reuse only after its last reader has run, and every slot that dies is offered then.
+    #[test]
+    fn a_dead_slot_is_offered_after_its_last_read() {
+        let body: String = (0..50)
+            .map(|i| format!("let t{i} = parseInt(_raw) + {i}; x{i} = t{i} * 2; "))
+            .collect();
+        let plan = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap();
+        let mut offered = 0;
+        for (i, instr) in plan.instrs.iter().enumerate() {
+            let Some(dead) = instr.reuse else { continue };
+            offered += 1;
+            for later in &plan.instrs[i..] {
+                later.reads(&mut |s| assert_ne!(s, dead, "instruction {i} reuses a slot read later"));
+            }
+        }
+        assert!(offered > 0, "no slot was offered");
+    }
+
     /// A local named as a field hides it from the code after it.
     #[test]
     fn a_local_hiding_a_field_is_a_warning() {
@@ -5087,62 +5164,6 @@ mod tests {
             ["the local `x` hides the field `x`"]
         );
         assert_eq!(warnings("let x = 2; y = x + 1"), Vec::<String>::new());
-    }
-
-    /// A case with statements of its own and no `break` runs the next case too; labels that share a body do not.
-    #[test]
-    fn a_case_running_on_is_a_warning() {
-        let body = |cases: &str| format!("let c = _raw; switch (c) {{ {cases} }}");
-        assert_eq!(
-            warnings(&body(r#"case "a": x = 1; case "b": x = 2; break; default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        // A branch that drops does not end the case while the other runs on.
-        assert_eq!(
-            warnings(&body(r#"case "a": if (c == "z") { drop(); } default: x = 3;"#)),
-            [r#"case "a" has no `break`, so the next case runs too"#]
-        );
-        for cases in [
-            r#"case "a": case "b": x = 2; break; default: x = 3;"#,
-            r#"case "a": x = 1; break; default: x = 3;"#,
-            r#"case "a": drop(); default: x = 3;"#,
-            r#"case "a": if (c == "z") { drop(); } else { drop(); } default: x = 3;"#,
-        ] {
-            assert_eq!(warnings(&body(cases)), Vec::<String>::new(), "{cases}");
-        }
-    }
-
-    /// The runtime reads each reserved slot back at its layout's type, so a pipeline that ends with one removed or
-    /// at another type is refused, however it got there, for every reserved slot there is.
-    #[test]
-    fn a_reserved_slot_stays_at_its_type() {
-        for (name, held) in reserved_names() {
-            let (other, value) = match held {
-                DataType::I64 => ("str", r#""x""#),
-                _ => ("i64", "1"),
-            };
-            for body in [
-                format!("{name}: {other} = {value}"),
-                format!("delete({name})"),
-                format!("delete({name}); {name} = {value}"),
-                format!("move({name}, x)"),
-                format!("x = {value}; move(x, {name})"),
-            ] {
-                let errors = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap_err();
-                assert!(
-                    errors
-                        .iter()
-                        .any(|e| e.message.contains(&format!("`{name}` is smeltr's own"))),
-                    "{body}: {errors:?}"
-                );
-            }
-            for body in [
-                format!("{name}: {} = {name}", held.spell()),
-                format!("let {name}: {other} = {value}"),
-            ] {
-                assert!(compile(&code_pipeline(&body), &SourceMeta::KAFKA).is_ok(), "{body}");
-            }
-        }
     }
 
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not
@@ -5159,13 +5180,17 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let below = |ty: &DataType| (0..out).filter(|&s| plan.slot_layout[s] == *ty).collect::<Vec<_>>();
+        let below = |ty: &DataType| {
+            (plan.slot_layout.ids())
+                .filter(|&s| s < out && plan.slot_layout[s] == *ty)
+                .collect::<Vec<_>>()
+        };
         assert!(!below(&DataType::Duration).is_empty());
         assert!(
             below(&DataType::Duration).iter().all(|s| clear.contains(s)),
             "{clear:?}"
         );
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(clear.contains(&payload), "{clear:?}");
     }
 
@@ -5182,7 +5207,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(!clear.contains(&payload), "{clear:?}");
     }
 
@@ -5194,23 +5219,39 @@ mod tests {
         }
     }
 
-    /// `__live` is read by the runtime itself as a bitmap, through an accessor that refuses an unexpanded constant. No
-    /// instruction reads it, so a literal assigned to it must still be rows. The serializer reads `__live` as a bitmap
-    /// too, so `run_rows` itself fails if `__live` kept its constant.
+    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, so it drops no row,
+    /// keeps a literal as its value, and is not there to read until a step writes it.
     #[test]
-    fn the_live_slot_never_keeps_a_constant() {
-        let p = eval_pipeline(&[("__live", "true"), ("kept", r#""x""#)]);
-        let plan = compile(&p, &SourceMeta::KAFKA).unwrap();
+    fn a_pipelines_own_live_is_an_ordinary_field() {
+        for body in [
+            "__live = false",
+            "__live: i64 = 1",
+            "__live = false; delete(__live)",
+            "x = false; move(x, __live)",
+            "__live = false; move(__live, x)",
+            "let __live = false; x = __live",
+            r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#,
+        ] {
+            let plan = compile(&code_pipeline(body), &SourceMeta::KAFKA).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            assert!(!plan.warnings.iter().any(|w| w.message.contains("__live")), "{body}");
+            let mut pool = BufferPool::new();
+            let (_, batch) = run_rows(&plan, 2, &mut pool);
+            let live = batch.peek(SLOT_LIVE).bool().expect("the mask is a bitmap");
+            assert_eq!(crate::core::bits::popcount(live.values), 2, "{body}: every row stays");
+            batch.reclaim(&mut pool);
+        }
+        let unbound = compile(&code_pipeline("if (!__live) { drop(); }"), &SourceMeta::KAFKA).unwrap_err();
+        assert!(
+            unbound.iter().any(|e| e.message == "`__live` is not a field"),
+            "{unbound:?}"
+        );
+        let plan = compile(&code_pipeline("__live = true"), &SourceMeta::KAFKA).unwrap();
         let mut pool = BufferPool::new();
         let (_, batch) = run_rows(&plan, 2, &mut pool);
+        let own = plan.tree.leaf("__live").unwrap();
         assert!(
-            batch.peek(plan.live_slot).bool().is_ok(),
-            "`__live` is read as a bitmap"
-        );
-        let kept = plan.tree.leaf("kept").unwrap();
-        assert!(
-            batch.peek(kept).constant_value().is_some(),
-            "an ordinary output field still keeps its value"
+            batch.peek(own).constant_value().is_some(),
+            "an ordinary field keeps its literal"
         );
         batch.reclaim(&mut pool);
     }
@@ -5224,8 +5265,11 @@ mod tests {
             .unwrap();
         let plan = compile(&code_pipeline("next = id + 1;"), &meta).unwrap();
         let first = crate::core::batch::PREFIX_SLOTS;
-        assert_eq!(plan.slot_layout[first..first + 2], [DataType::I64, DataType::Str]);
-        assert_eq!(plan.provenance[first].name, "id");
+        assert_eq!(
+            plan.slot_layout.as_slice()[first..first + 2],
+            [DataType::I64, DataType::Str]
+        );
+        assert_eq!(plan.provenance.as_slice()[first].name, "id");
         assert_eq!(plan.provenance[meta.source_slot(0)].name, "__source.name");
 
         let errs = compile(&code_pipeline("t = _raw;"), &meta).unwrap_err();
@@ -5241,6 +5285,103 @@ mod tests {
         let errs = compile(&p, &SourceMeta::NONE).unwrap_err();
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert_eq!(errs[0].assignment_index, Some(1));
+    }
+
+    /// A parse error names the setting its text is in and the part of that text at fault, so the editor can
+    /// underline it.
+    #[test]
+    fn a_parse_error_names_its_setting_and_the_text_at_fault() {
+        let only = |p: &PipelineConfig| {
+            let errs = compile(p, &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let e = errs[0].clone();
+            (e.field, e.span.map(|s| (s.start, s.end)))
+        };
+        let body = "x = 1;\ny = (2;";
+        let (field, span) = only(&code_pipeline(body));
+        assert_eq!(field, Some("body"));
+        let (start, end) = span.expect("a parse error has a span");
+        assert!(start >= 7 && end as usize <= body.len(), "{start}..{end} in {body:?}");
+
+        let drop = |cond: &str| {
+            let mut p = eval_pipeline(&[]);
+            p.body = vec![Step::Function(FunctionConfig::new(
+                FunctionId::new(0),
+                FunctionKind::Drop { cond: cond.into() },
+            ))];
+            only(&p)
+        };
+        assert_eq!(drop("  x >)"), (Some("condition"), Some((5, 6))));
+
+        let (field, span) = only(&eval_pipeline(&[("good", "1"), ("bad", "1 +")]));
+        assert_eq!(field, Some("expr"));
+        assert!(span.is_some_and(|(_, end)| end <= 3), "{span:?}");
+
+        let mut filtered = code_pipeline("x = 1;");
+        let Step::Function(f) = &mut filtered.body[0] else {
+            unreachable!("code_pipeline holds one function")
+        };
+        f.filter = Some("x ==".into());
+        assert_eq!(only(&filtered).0, Some("filter"));
+    }
+
+    /// A type error underlines the innermost expression that raised it, not the whole text.
+    #[test]
+    fn a_type_error_underlines_the_expression_at_fault() {
+        let at_fault = |p: &PipelineConfig, text: &str| {
+            let errs = compile(p, &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            text[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = 1 + nope(2);", "nope(2)"),
+            ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
+            ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),
+            ("function f(a) { return a - \"x\"; }\ny = f(1);", "a - \"x\""),
+        ] {
+            assert_eq!(at_fault(&code_pipeline(body), body), fault, "{body}");
+        }
+        assert_eq!(
+            at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"),
+            "nope(2)"
+        );
+    }
+
+    /// An error about a statement, rather than one of its expressions, underlines the name it writes or the
+    /// condition it tests.
+    #[test]
+    fn a_statement_error_underlines_its_name_or_condition() {
+        let at_fault = |body: &str| {
+            let errs = compile(&code_pipeline(body), &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            body[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = null;", "x"),
+            ("y = 1;\ny = \"s\";", "y"),
+            ("let a = 1;\nlet a = 2;", "a"),
+            ("if (1) { y = 1; }", "1"),
+            ("for (let v of 3) { y = v; }", "3"),
+            ("unroll(nope, false);", "unroll(nope, false)"),
+        ] {
+            assert_eq!(at_fault(body), fault, "{body}");
+        }
+    }
+
+    /// An error about an assignment's target is the target setting's, not the expression's.
+    #[test]
+    fn an_error_about_an_eval_target_is_the_targets() {
+        let errs = compile(&eval_pipeline(&[("__inlx", "1 + 2")]), &SourceMeta::NONE).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(
+            (errs[0].field, errs[0].span),
+            (Some("target"), None),
+            "{}",
+            errs[0].message
+        );
     }
 
     /// Two assignments can share a target -- `Eval` clobbers-always, so a reassignment is ordinary -- and only one

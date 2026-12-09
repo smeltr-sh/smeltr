@@ -88,10 +88,13 @@ export class Api {
       headers: method === 'GET' ? {} : { 'x-smeltr-csrf': this.csrf },
     });
     const text = await res.text();
-    expect(res.ok(), `${method} ${url} -> ${res.status()}: ${text}`).toBe(true);
+    // Playwright titles a report step with its message, so the body joins it only on a failure.
+    expect(res.ok(), `${method} ${url} -> ${res.status()}${res.ok() ? '' : `: ${text}`}`).toBe(
+      true,
+    );
     const body = text ? JSON.parse(text) : undefined;
     // The status alone says a refusal (docs/architecture/api.md); this catches a route that answers one at 200.
-    expect(body?.ok, `${method} ${url}: ${text}`).not.toBe(false);
+    expect(body?.ok, `${method} ${url}${body?.ok === false ? `: ${text}` : ''}`).not.toBe(false);
     return body as T;
   }
   get = <T = any>(url: string) => this.call<T>('GET', url);
@@ -428,7 +431,8 @@ export function watchRequests(page: Page) {
 }
 
 /** Waits until `page` has had everything it asked the leader for answered, and asked nothing new for half a
- * second: what its page shows has come. A poll, asking again for what was answered, is not waited on. The page
+ * second: what its page shows has come. A poll, asking again for what was answered during this wait, is not waited
+ * on; what was answered before it is asked for anew, so a page re-reading after an action is waited for. The page
  * must be watched (`watchRequests`). */
 export async function settled(page: Page) {
   const s = watched.get(page)!;
@@ -443,6 +447,7 @@ export async function settled(page: Page) {
       { timeout: 15_000 },
     )
     .toBe(true);
+  s.answered.clear();
 }
 
 /** The administrator of a fresh `leader`, signed in over the API. The one-time password is spent here, swapped for

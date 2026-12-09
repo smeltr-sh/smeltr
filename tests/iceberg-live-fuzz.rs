@@ -16,26 +16,28 @@
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::iceberg_read_back;
 use crate::live;
+use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, StructArray};
+use iceberg::spec::PrimitiveLiteral;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
-use smeltr::io::iceberg::manifest::{Status, read_manifest, read_manifest_list};
-use smeltr::io::iceberg::metadata::{Literal, NestedField, TableMetadata, Type};
-use smeltr::io::iceberg::transform::{apply, partition_name, partition_term};
+use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use smeltr::plan::topology::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, HeldSecrets, IcebergDestinationConfig, S3Access, SecretRef,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    TableChanges,
 };
+use smeltr::io::{Destination, OwnedRecord};
+use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
@@ -58,9 +60,9 @@ const COLUMNS: &[(&str, &str)] = &[
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
-    (Compression::Gzip, "gzip"),
-    (Compression::Lz4, "lz4"),
-    (Compression::Zstd, "zstd"),
+    (Compression::Gzip(GzipLevel::Zlib(6)), "gzip"),
+    (Compression::Lz4(0), "lz4"),
+    (Compression::Zstd(3), "zstd"),
 ];
 
 /// Table and namespace names that a path or a URL escapes.
@@ -99,15 +101,14 @@ enum Val {
 }
 
 impl Val {
-    /// The value as a partition source holds it: a time is `timestamptz`.
-    fn literal(&self) -> Option<Literal> {
+    /// The value as a partition source holds it, in `iceberg`'s representation: a time is held as microseconds.
+    fn literal(&self) -> Option<PrimitiveLiteral> {
         Some(match self {
             Val::Null => return None,
-            Val::Bool(b) => Literal::Boolean(*b),
-            Val::Long(v) => Literal::Long(*v),
-            Val::Double(bits) => Literal::Double(f64::from_bits(*bits)),
-            Val::Micros(us) => Literal::Micros(*us),
-            Val::Str(s) => Literal::String(s.clone()),
+            Val::Bool(b) => PrimitiveLiteral::Boolean(*b),
+            Val::Long(v) | Val::Micros(v) => PrimitiveLiteral::Long(*v),
+            Val::Double(bits) => PrimitiveLiteral::Double(f64::from_bits(*bits).into()),
+            Val::Str(s) => PrimitiveLiteral::String(s.clone()),
         })
     }
 
@@ -204,7 +205,6 @@ struct Batch {
     id: u64,
     /// Each row's values by leaf, `id` among them.
     rows: Vec<BTreeMap<String, Val>>,
-    flush: bool,
 }
 
 struct Case {
@@ -217,7 +217,11 @@ struct Case {
     compression: Compression,
     in_flight: usize,
     max_object_bytes: usize,
-    buffer_bytes: usize,
+    /// Short, so a writer commits while its batches are still coming.
+    file_interval: Duration,
+    /// Off only where nothing needs it, so the writers build; a missing table is first opened with auto-create off,
+    /// which is refused.
+    changes: TableChanges,
     writers: Vec<Vec<Batch>>,
 }
 
@@ -225,15 +229,11 @@ impl Case {
     /// The case without its rows, for a failure's message.
     fn summary(&self) -> String {
         let writers: Vec<Vec<String>> = (self.writers.iter())
-            .map(|w| {
-                w.iter()
-                    .map(|b| format!("{}x{} flush {}", b.id, b.rows.len(), b.flush))
-                    .collect()
-            })
+            .map(|w| w.iter().map(|b| format!("{}x{}", b.id, b.rows.len())).collect())
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
-             maxObjectBytes {}, bufferBytes {}, batches {writers:?}",
+             maxObjectBytes {}, batches {writers:?}",
             self.columns,
             self.partition_by,
             self.namespace,
@@ -241,8 +241,7 @@ impl Case {
             self.earlier.as_ref().map(|(c, _)| c),
             self.compression,
             self.in_flight,
-            self.max_object_bytes,
-            self.buffer_bytes
+            self.max_object_bytes
         )
     }
 }
@@ -270,7 +269,21 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         earlier
     });
     if earlier.is_none() {
+        // `run` opens it first with auto-create off.
         coverage.reach("new table");
+        coverage.reach("auto-create refused");
+    }
+    let changes = TableChanges {
+        auto_create: earlier.is_none() || rng.chance(2),
+        evolve_schema: earlier.as_ref().is_some_and(|e| e.len() < columns.len()) || rng.chance(2),
+    };
+    for (off, name) in [
+        (changes.auto_create, "auto-create off"),
+        (changes.evolve_schema, "evolve schema off"),
+    ] {
+        if !off {
+            coverage.reach(name);
+        }
     }
     let mut partition_by = Vec::new();
     let mut names = Vec::new();
@@ -305,6 +318,19 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
     coverage.reach(format!("table {table}"));
     let (compression, codec) = *rng.pick(&COMPRESSIONS);
     coverage.reach(format!("compression {codec}"));
+    let compression = match compression.level() {
+        Some(_) if codec != "lz4" && rng.chance(2) => {
+            coverage.reach("compression level");
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
+        }
+        _ => compression,
+    };
     let in_flight = 1 + rng.below(4);
     coverage.reach(if in_flight == 1 {
         "inFlight 1"
@@ -342,14 +368,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         let rows = (0..1 + rng.below(20))
             .map(|_| row(rng, &self::leaves(&earlier)))
             .collect();
-        (
-            earlier,
-            Batch {
-                id: batch_id,
-                rows,
-                flush: false,
-            },
-        )
+        (earlier, Batch { id: batch_id, rows })
     });
     let writer_count = 1 + rng.below(2);
     coverage.reach(format!("writers {writer_count}"));
@@ -362,19 +381,20 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
             (0..count)
                 .map(|_| {
                     batch_id += 1;
-                    let flush = rng.chance(3);
-                    if flush {
-                        coverage.reach("flush between");
-                    }
                     Batch {
                         id: batch_id,
                         rows: (0..1 + rng.below(40)).map(|_| row(rng, &leaves)).collect(),
-                        flush,
                     }
                 })
                 .collect()
         })
         .collect();
+    let file_interval = if rng.chance(3) {
+        coverage.reach("file interval short");
+        Duration::from_millis(20)
+    } else {
+        Duration::from_secs(60)
+    };
     Case {
         columns,
         partition_by,
@@ -384,7 +404,8 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         compression,
         in_flight,
         max_object_bytes,
-        buffer_bytes: (4 << 20) + rng.below(4 << 20),
+        file_interval,
+        changes,
         writers,
     }
 }
@@ -412,6 +433,7 @@ fn live_generated_tables_hold_every_row_once() {
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
+    expected.push("compression level".into());
     expected.extend(
         [
             "partition identity",
@@ -427,6 +449,9 @@ fn live_generated_tables_hold_every_row_once() {
             "new table",
             "existing table",
             "existing table evolved",
+            "auto-create off",
+            "auto-create refused",
+            "evolve schema off",
             "namespace nested",
             "inFlight 1",
             "inFlight several",
@@ -435,7 +460,7 @@ fn live_generated_tables_hold_every_row_once() {
             "writers 1",
             "writers 2",
             "batches several",
-            "flush between",
+            "file interval short",
         ]
         .map(String::from),
     );
@@ -495,6 +520,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     }
 
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
         catalog: catalog.to_string(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -506,19 +532,16 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
         compression: case.compression,
-        tls: None,
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
-        buffer_bytes: case.buffer_bytes,
-        stall_after: Duration::from_secs(30),
-        file_interval: Duration::from_secs(60),
+        file_interval: case.file_interval,
+        changes: case.changes,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -528,23 +551,46 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records = smeltr::plan::topology::Records::from([(None, harness::record(&plan))]);
-        let d = smeltr::io::build_destination(
-            &DestinationKind::Iceberg(config.clone()),
-            0,
-            "d",
+        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
+        let destination = smeltr::io::build_destination(
+            &crate::harness::destination(DestinationKind::Iceberg(config.clone())),
+            &crate::harness::queue_account(),
             metrics.clone(),
             &secrets,
             Some(&records),
         )
         .expect("built");
-        (d, plan)
+        (destination, plan)
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
+    if case.earlier.is_none() {
+        let records = smeltr::io::settings::Records::from([(
+            smeltr::io::RecordOf::Route(0),
+            harness::record(&plan(&case.columns)),
+        )]);
+        let uncreated = IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create: false,
+                ..case.changes
+            },
+            ..config.clone()
+        };
+        let refused = smeltr::io::build_destination(
+            &crate::harness::destination(DestinationKind::Iceberg(uncreated)),
+            &crate::harness::queue_account(),
+            metrics.clone(),
+            &secrets,
+            Some(&records),
+        )
+        .err()
+        .expect("a missing table is refused with auto-create off");
+        assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+    }
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            changes: TableChanges::ALL,
             ..config.clone()
         };
         let (mut d, plan) = build(&unpartitioned, columns);
@@ -608,6 +654,10 @@ fn row_json(row: &BTreeMap<String, Val>, tags: bool) -> String {
     Value::Object(object).to_string()
 }
 
+/// How long a batch handed over may take to find room, and how long the batches handed over may take to reach the
+/// destination.
+const REACH_DESTINATION: Duration = Duration::from_secs(120);
+
 /// Hands `batches` over as egress would, and waits until every one has landed.
 fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool, batches: &[Batch]) {
     let mut waiting = HashSet::new();
@@ -617,7 +667,6 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
             assert!(waiting.remove(&c.batch), "batch {} completed unasked", c.batch);
         }
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
     for batch in batches {
         let texts: Vec<String> = batch.rows.iter().map(|r| row_json(r, tags)).collect();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
@@ -632,56 +681,17 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
                 ..OwnedRecord::default()
             })
             .collect();
-        loop {
-            let (dispatched, refused) = d.deliver(batch.id, Cow::Borrowed(&rows)).expect("delivered");
-            assert!(refused.is_empty(), "{refused:?}");
-            match dispatched {
-                Dispatched::InFlight => {
-                    waiting.insert(batch.id);
-                    break;
-                }
-                Dispatched::Complete => break,
-                Dispatched::NoRoom { .. } => {
-                    assert!(Instant::now() < deadline, "batch {} never found room", batch.id);
-                    take(d, &mut waiting);
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-        if batch.flush {
-            d.flush().expect("flushed");
-        }
+        let refused = d.send(batch.id, &rows).expect("delivered");
+        assert!(refused.is_empty(), "{refused:?}");
+        waiting.insert(batch.id);
         take(d, &mut waiting);
     }
-    d.flush().expect("flushed");
-    while !waiting.is_empty() {
+    d.finish();
+    harness::wait_for("every batch to reach the destination", REACH_DESTINATION, || {
         take(d, &mut waiting);
-        assert!(Instant::now() < deadline, "batches {waiting:?} never landed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The field at `path` among `fields`.
-fn field_at<'a>(fields: &'a [NestedField], path: &[&str]) -> Option<&'a NestedField> {
-    let field = fields.iter().find(|f| f.name == path[0])?;
-    match (&field.field_type, path.len()) {
-        (_, 1) => Some(field),
-        (Type::Struct(s), _) => field_at(&s.fields, &path[1..]),
-        _ => None,
-    }
-}
-
-/// The dotted path of the field `id` among `fields`.
-fn path_of(fields: &[NestedField], id: i32) -> Option<String> {
-    fields.iter().find_map(|f| {
-        if f.id == id {
-            return Some(f.name.clone());
-        }
-        match &f.field_type {
-            Type::Struct(s) => path_of(&s.fields, id).map(|p| format!("{}.{p}", f.name)),
-            _ => None,
-        }
+        waiting.is_empty().then_some(())
     })
+    .unwrap_or_else(|late| panic!("{late}: batches {waiting:?} have not"));
 }
 
 /// The value at `path` of `row` in a Parquet file's batch. A column the file has not is null.
@@ -728,17 +738,23 @@ fn verify(
     .body_mut()
     .read_json()
     .unwrap();
-    let table: TableMetadata = serde_json::from_value(answer["metadata"].clone()).expect("the table's metadata");
-    let schema = table.schema().expect("a current schema");
+    let location = answer["metadata"]["location"].as_str().expect("the table's location");
+    let location = location.trim_end_matches('/').to_string();
+    let prefix = format!("s3://{BUCKET}/");
+    let key_of = |uri: &str| {
+        uri.strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{uri} is outside the bucket"))
+            .to_string()
+    };
+    let objects =
+        (keys(s3, &format!("{}/", key_of(&location))).into_iter()).map(|key| (format!("{prefix}{key}"), get(s3, &key)));
+    let read = iceberg_read_back::read(&answer["metadata"], objects).expect("the table read back");
+    let schema = read.metadata.current_schema();
     let leaves = leaves(&case.columns);
     for (leaf, _) in &leaves {
-        let path: Vec<&str> = leaf.split('.').collect();
-        assert!(
-            field_at(&schema.fields, &path).is_some(),
-            "the schema has no column {leaf}"
-        );
+        assert!(schema.field_by_name(leaf).is_some(), "the schema has no column {leaf}");
     }
-    let spec = table.spec().expect("a partition spec");
+    let spec = read.metadata.default_partition_spec();
     let drawn: Vec<(String, String)> = if case.earlier.is_some() {
         Vec::new()
     } else {
@@ -749,84 +765,77 @@ fn verify(
             })
             .collect()
     };
-    let held: Vec<(String, String)> = (spec.fields.iter())
+    let held: Vec<(String, String)> = (spec.fields().iter())
         .map(|f| (f.name.clone(), f.transform.to_string()))
         .collect();
     assert_eq!(held, drawn, "the table's partitioning");
 
-    let snapshot = table.current_snapshot().expect("a current snapshot");
-    let total = snapshot.summary.get("total-records").cloned().unwrap_or_default();
+    let snapshot = read.metadata.current_snapshot().expect("a current snapshot");
+    let total = snapshot
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(total, sent.len().to_string(), "the snapshot's total-records");
-    let location = table.location.trim_end_matches('/');
-    let prefix = format!("s3://{BUCKET}/");
-    let key_of = |uri: &str| {
-        uri.strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{uri} is outside the bucket"))
-            .to_string()
-    };
     let mut found: BTreeMap<i64, usize> = BTreeMap::new();
     let mut live = BTreeSet::new();
     let mut partitions = BTreeSet::new();
-    for m in read_manifest_list(&get(s3, &key_of(&snapshot.manifest_list))).unwrap() {
-        for entry in read_manifest(&get(s3, &key_of(&m.manifest_path)), &m).unwrap() {
-            if entry.status == Status::Deleted {
-                continue;
-            }
-            let path = &entry.file_path;
-            assert!(
-                path.starts_with(&format!("{location}/data/")),
-                "{path} is outside the table's data"
-            );
-            assert!(live.insert(key_of(path)), "{path} is live twice");
-            seen.shortened |= path.contains("/partition-");
-            let mut count = 0;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(get(s3, &key_of(path))))
-                .expect("a Parquet file")
-                .build()
-                .unwrap();
-            for batch in reader {
-                let columns = StructArray::from(batch.expect("a readable row group"));
-                for row in 0..columns.len() {
-                    count += 1;
-                    let Val::Long(id) = read_cell(&columns, "id", "i64", row) else {
-                        panic!("{path} has a row with no id");
-                    };
-                    *found.entry(id).or_default() += 1;
-                    let want = sent
-                        .get(&id)
-                        .unwrap_or_else(|| panic!("{path} holds row {id}, never sent"));
-                    for (leaf, kind) in &leaves {
-                        let got = read_cell(&columns, leaf, kind, row);
-                        let expected = want.get(leaf).cloned().unwrap_or(Val::Null);
-                        assert_eq!(got, expected, "row {id}'s {leaf} in {path}");
-                    }
-                    for (i, field) in spec.fields.iter().enumerate() {
-                        let source = path_of(&schema.fields, field.source_id).expect("a partition source");
-                        let value = want.get(&source).cloned().unwrap_or(Val::Null);
-                        let expected = value.literal().and_then(|l| apply(&field.transform, &l));
-                        seen.null_partition |= expected.is_none();
-                        let got = entry.partition.get(i).cloned().flatten();
-                        assert_eq!(
-                            format!("{got:?}"),
-                            format!("{expected:?}"),
-                            "row {id} is in {path}, whose {} is not its own",
-                            field.name
-                        );
-                    }
+    for entry in &read.files {
+        let path = &entry.path;
+        assert!(
+            path.starts_with(&format!("{location}/data/")),
+            "{path} is outside the table's data"
+        );
+        assert!(live.insert(key_of(path)), "{path} is live twice");
+        seen.shortened |= path.contains("/partition-");
+        let mut count = 0;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(get(s3, &key_of(path))))
+            .expect("a Parquet file")
+            .build()
+            .unwrap();
+        for batch in reader {
+            let columns = StructArray::from(batch.expect("a readable row group"));
+            for row in 0..columns.len() {
+                count += 1;
+                let Val::Long(id) = read_cell(&columns, "id", "i64", row) else {
+                    panic!("{path} has a row with no id");
+                };
+                *found.entry(id).or_default() += 1;
+                let want = sent
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("{path} holds row {id}, never sent"));
+                for (leaf, kind) in &leaves {
+                    let got = read_cell(&columns, leaf, kind, row);
+                    let expected = want.get(leaf).cloned().unwrap_or(Val::Null);
+                    assert_eq!(got, expected, "row {id}'s {leaf} in {path}");
+                }
+                for (i, field) in spec.fields().iter().enumerate() {
+                    let source = schema.name_by_field_id(field.source_id).expect("a partition source");
+                    let value = want.get(source).cloned().unwrap_or(Val::Null);
+                    let (expected, _) = iceberg_read_back::partition_value(&read.metadata, i, value.literal()).unwrap();
+                    seen.null_partition |= expected.is_none();
+                    let got = entry.partition.get(i).cloned().flatten();
+                    // A float's literal is ordered, so NaN equals itself.
+                    assert_eq!(
+                        got, expected,
+                        "row {id} is in {path}, whose {} is not its own",
+                        field.name
+                    );
                 }
             }
-            assert_eq!(entry.record_count, count, "{path}'s record_count");
-            // Two files of one partition from one commit: the first rolled at its size.
-            if !partitions.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
-                seen.rolled = true;
-            }
+        }
+        assert_eq!(entry.record_count, count, "{path}'s record_count");
+        // Two files of one partition from one commit: the first rolled at its size.
+        if !partitions.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
+            seen.rolled = true;
         }
     }
     let twice: Vec<_> = found.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "rows in more than one file: {twice:?}");
     let missing: Vec<_> = sent.keys().filter(|id| !found.contains_key(id)).collect();
     assert!(missing.is_empty(), "rows sent and in no live file: {missing:?}");
-    let data = keys(s3, &format!("{}/data/", key_of(location)));
+    let data = keys(s3, &format!("{}/data/", key_of(&location)));
     assert_eq!(data, live, "the bucket's data files and the table's live files differ");
     seen
 }

@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
-use crate::core::batch::Batch;
+use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Bits, Column, DataType, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, Exception};
-use crate::core::id::SlotId;
+use crate::core::id::{ById, FunctionId, PatternId, SlotId};
 use crate::core::variant;
 use crate::format::record::RecordView;
 use crate::plan::compile::Plan;
@@ -21,7 +21,7 @@ pub fn run_to_json<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) -> 
     // `peek`, not `get`: a source's metadata field is live whether or not an instruction reads it, and the runtime
     // builds a column only for one something reads (`Plan::reads_meta`).
     let serializer = RecordView::new(&plan.tree, |slot| batch.peek(slot));
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
 
     let mut out = Vec::new();
     for row in 0..batch.rows() {
@@ -32,12 +32,33 @@ pub fn run_to_json<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) -> 
     out
 }
 
+/// Run `plan`, then encode every row still live, in row order, as `payload`, a format with its own fields, as
+/// transform encodes a row for a destination of that format: its payload, or why the format cannot hold it.
+pub fn run_to_payloads<'a>(
+    plan: &'a Plan,
+    batch: &mut Batch,
+    ctx: &mut Ctx<'a>,
+    payload: &crate::plan::config::Payload,
+) -> Vec<Result<Vec<u8>, String>> {
+    run(plan, batch, ctx);
+    // A record type Avro or CSV cannot write refuses every row.
+    let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
+    let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
+    let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
+    let mut forms = crate::io::forms::Forms::new(&view, batch.rows(), Some(&schemas), 0);
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
+    (0..batch.rows())
+        .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
+        .map(|row| forms.write(payload, row).expect("a payload a record is written as"))
+        .collect()
+}
+
 /// One row's fate: its JSON if it survived, and every exception against it. Exceptions are already in final row
 /// numbering, `Unroll` included.
 pub struct PreviewRow {
-    pub row: u32,
+    pub(crate) row: u32,
     /// Whether the preview's filter is true for the row. Every row matches when there is no filter.
-    pub matched: bool,
+    pub(crate) matched: bool,
     pub json: Option<Vec<u8>>,
     /// Each exception's message, with the answer its kind takes and the step that raised it, by its own id. No step
     /// for one raised reading the record, before any step.
@@ -45,7 +66,7 @@ pub struct PreviewRow {
 }
 
 /// One exception on a preview's row: the answer its kind takes, its message, and the step that raised it.
-pub type RaisedOn = (&'static str, String, Option<String>);
+type RaisedOn = (&'static str, String, Option<String>);
 
 /// `run_to_json` for every row, with exceptions and the tag `on_exception` names: the GUI's preview. A row is shown as
 /// its answer leaves it: tagged, as it is, or absent under `Drop` and `Deliver`; under `Block` it is shown tagged,
@@ -67,7 +88,7 @@ pub fn run_to_json_marked<'a>(
     // Same map `runtime` resolves `row_exceptions`' field names from.
     let slot_names = plan.slot_names();
 
-    let live = batch.peek(plan.live_slot).bool().unwrap();
+    let live = batch.peek(SLOT_LIVE).bool().unwrap();
     let (answers, raised) = answer_rows(
         ctx.errors.entries(),
         on_exception,
@@ -93,7 +114,7 @@ pub fn run_to_json_marked<'a>(
     // The filter's own exceptions are not the pipeline's: a row it cannot decide on is left out, and marks nothing.
     let kept = filter.map(|f| {
         let mut errors = ErrorSink::new();
-        let mut fctx = Ctx::at(ctx.pool, &mut errors, ctx.now_micros);
+        let mut fctx = Ctx::at(ctx.pool, &mut errors, ctx.now);
         fctx.patterns = &f.patterns;
         let mask = crate::expr::eval::eval(&f.ir, batch, &mut fctx);
         let kept: Vec<bool> = (0..rows)
@@ -123,7 +144,7 @@ pub fn run_to_json_marked<'a>(
         let messages = by_row.entry(a.row).or_default();
         // Two different coercions on one row are two different facts; dedup on the message, not the kind.
         if !messages.iter().any(|(_, m, _)| *m == message) {
-            let step = plan.step_ids.get(a.function as usize).cloned();
+            let step = a.function.and_then(|f| plan.step_ids.get(f)).cloned();
             messages.push((on_exception.answer(&a.kind).label(), message, step));
         }
     }
@@ -140,20 +161,20 @@ pub fn run_to_json_marked<'a>(
 
 /// A Bool over a pipeline's finished record (`topology::output_condition`): the rows a preview shows.
 pub struct RowFilter {
-    pub ir: crate::expr::ir::Ir,
-    pub patterns: Vec<crate::core::ctx::CompiledPattern>,
+    pub(crate) ir: crate::expr::ir::Ir,
+    pub(crate) patterns: ById<PatternId, crate::core::ctx::CompiledPattern>,
 }
 
 /// Each row's answer: its exceptions' answers joined (`Answer::join`), `Ignore` on a row nothing marked or the pipeline
 /// dropped. With it, each row's exceptions (`row_exceptions`): every exception on it that is not ignored. A row with any
 /// carries the tag, whatever its answer; under drop and block it is not sent.
-pub fn answer_rows(
+pub(crate) fn answer_rows(
     entries: &[Exception],
     on_exception: &OnException,
     live: &Bits,
     rows: usize,
     slot_names: &HashMap<SlotId, String>,
-    step_ids: &[String],
+    step_ids: &ById<FunctionId, String>,
 ) -> (Vec<Answer>, HashMap<u32, Vec<RowException>>) {
     let mut answers = vec![Answer::Ignore; rows];
     for a in entries {
@@ -177,25 +198,25 @@ pub fn answer_rows(
 
 /// One exception on a row, as its tag lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowException {
+pub(crate) struct RowException {
     /// The step that raised it, by its own id. `None` for one raised reading the record, before any step.
-    pub step: Option<String>,
+    pub(crate) step: Option<String>,
     /// `ExceptionKind::label`.
-    pub kind: &'static str,
-    pub message: String,
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
 }
 
 /// Where a row's exceptions happened, laid beside them in its tag. `None` where nothing names it: a pipeline previewed
 /// on its own has no route.
 #[derive(Clone, Copy, Debug)]
-pub struct RaisedIn<'a> {
+pub(crate) struct RaisedIn<'a> {
     /// The route's id and its name.
-    pub route: Option<(&'a str, &'a str)>,
-    pub pipeline: &'a str,
+    pub(crate) route: Option<(&'a str, &'a str)>,
+    pub(crate) pipeline: &'a str,
 }
 
 /// The tag's type: what `tag_column` writes on a row with exceptions.
-pub fn tag_type() -> DataType {
+pub(crate) fn tag_type() -> DataType {
     let exception = DataType::Struct(
         vec![
             ("step".to_string(), DataType::Str),
@@ -217,7 +238,7 @@ pub fn tag_type() -> DataType {
 
 /// The tag's column, a variant of `tag_type`: on a row with exceptions, where they happened and each one in the
 /// order it happened. Null on every other row.
-pub fn tag_column(
+pub(crate) fn tag_column(
     raised: &HashMap<u32, Vec<RowException>>,
     at: RaisedIn<'_>,
     rows: usize,
@@ -264,7 +285,7 @@ fn put(value: &mut Vec<u8>, key: &str, text: &str) {
 
 /// The serializer for `row`: the tagged one where the row has exceptions, else the record as the pipeline left it, so a
 /// healthy row keeps whatever it holds at the tag field.
-pub fn tag_or_not<'s, 'a>(
+pub(crate) fn tag_or_not<'s, 'a>(
     tagged: &'s RecordView<'a>,
     plain: &'s RecordView<'a>,
     raised: &HashMap<u32, Vec<RowException>>,
@@ -279,15 +300,15 @@ pub fn tag_or_not<'s, 'a>(
 
 /// Row -> each exception on it, deduped, in first-seen order: what its tag lists. `step_ids` names each step by the
 /// `FunctionId` that raised it.
-pub fn row_exceptions<'a>(
+pub(crate) fn row_exceptions<'a>(
     entries: impl IntoIterator<Item = &'a Exception>,
     slot_names: &HashMap<SlotId, String>,
-    step_ids: &[String],
+    step_ids: &ById<FunctionId, String>,
 ) -> HashMap<u32, Vec<RowException>> {
     let mut out: HashMap<u32, Vec<RowException>> = HashMap::new();
     for a in entries {
         let exception = RowException {
-            step: step_ids.get(a.function as usize).cloned(),
+            step: a.function.and_then(|f| step_ids.get(f)).cloned(),
             kind: a.kind.label(),
             message: a.message(slot_names),
         };

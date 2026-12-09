@@ -48,7 +48,7 @@ macro_rules! binops {
         }
 
         #[cfg(test)]
-        pub fn all_rows() -> Vec<(BinOp, DataType, DataType, DataType)> {
+        fn all_rows() -> Vec<(BinOp, DataType, DataType, DataType)> {
             vec![
                 $((BinOp::$op, DataType::$lhs, DataType::$rhs, DataType::$res),)*
             ]
@@ -145,25 +145,11 @@ binops! {
     Shr,    I64, I64 => I64, arith::shr_i64;
 }
 
-/// Whether the kernel for `(op, lhs, rhs)` reads a constant operand as one value. The others read rows through an
-/// accessor that refuses a constant, so the dispatcher gives them rows. The set is the kernels that read a constant
-/// as one value: those built on `helpers::side`, and the n-ary kernels.
-pub fn takes_constant(op: BinOp, lhs: &DataType, rhs: &DataType) -> bool {
-    use DataType::*;
-    let fixed = |t: &DataType| matches!(t, I64 | F64 | DateTime | Duration);
-    match op {
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            (fixed(lhs) && fixed(rhs)) || matches!((lhs, rhs), (Str | Bytes, Str | Bytes))
-        }
-        BinOp::Add => (fixed(lhs) && fixed(rhs)) || matches!((lhs, rhs), (Str, Str)),
-        BinOp::Sub | BinOp::Mul | BinOp::Mod | BinOp::Pow => fixed(lhs) && fixed(rhs),
-        BinOp::And | BinOp::Or => matches!((lhs, rhs), (Bool, Bool)),
-        // `??` has no table row: `apply_binary` runs `coalesce_n`, which takes a constant of any type.
-        BinOp::Coalesce => true,
-        // `div_like`. `div_f64_f64` reads F64 through a slice.
-        BinOp::Div => matches!((lhs, rhs), (I64, I64) | (Duration, Duration | I64 | F64)),
-        _ => false,
-    }
+/// Returns whether the kernel for `(op, lhs, rhs)` reads a constant operand as one value. Every kernel does, through
+/// `helpers::side` or as an n-ary kernel, except array concatenation, which reads rows, so the dispatcher gives it
+/// rows.
+pub(crate) fn takes_constant(op: BinOp, lhs: &DataType, rhs: &DataType) -> bool {
+    array_add(op, lhs, rhs).is_none()
 }
 
 pub fn unop_result(op: UnOp, operand: &DataType) -> Option<DataType> {
@@ -192,7 +178,7 @@ pub fn unop_kernel(op: UnOp, operand: &DataType) -> Option<OpKernel> {
 mod tests {
     use super::*;
     use crate::core::buffer::BufferPool;
-    use crate::core::column::Column;
+    use crate::core::column::{Column, Scalar};
     use crate::ops::testing::{one_of, rows_of, run};
     use DataType::*;
 
@@ -231,6 +217,32 @@ mod tests {
             for c in [lrows, rrows, lone, rone, lfill, rfill] {
                 c.reclaim(&mut p);
             }
+        }
+    }
+
+    /// A `Bool` constant reads as a word whose 64 bits all hold its value, so `==` and `!=` against a constant are
+    /// right past the first 64 rows.
+    #[test]
+    fn a_bool_constant_holds_past_the_first_word() {
+        let mut p = BufferPool::new();
+        let len = 70;
+        let mut rows = Column::alloc(&mut p, &Bool, len);
+        let b = rows.bool_mut().unwrap();
+        for i in 0..len {
+            crate::core::bits::set_row(b.values, i, i % 3 == 0);
+        }
+        let (one, fill) = (
+            Column::constant(Scalar::Bool(true), len),
+            Column::filled(&mut p, &Scalar::Bool(true), len),
+        );
+        for k in [cmp::eq_bool_bool as OpKernel, cmp::ne_bool_bool] {
+            let (got, _, _) = run(&mut p, k, &[&rows, &one]);
+            assert_eq!(got.len(), len);
+            assert_eq!((got.clone(), Bool, vec![]), run(&mut p, k, &[&rows, &fill]));
+            assert_eq!(got, run(&mut p, k, &[&one, &rows]).0);
+        }
+        for c in [rows, one, fill] {
+            c.reclaim(&mut p);
         }
     }
 

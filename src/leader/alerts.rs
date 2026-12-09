@@ -6,8 +6,10 @@
 //! (`alerts_told` in the store). A row is written only once the channel took the send, so a send that failed is
 //! made again on the next look, and a restarted leader neither repeats nor drops one.
 
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
+use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::Json;
@@ -15,6 +17,7 @@ use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
 use super::envelope::{Envelope, Refusal};
+use super::secrets::Secret;
 use super::store::{Actor, AlertTold, SecretSave, Store, StoreError};
 use super::warnings::{Condition, Section, Warning};
 use super::{AppState, run_store};
@@ -26,15 +29,15 @@ const EVERY: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The setting the channels are kept in, as JSON.
-pub const CHANNELS_KEY: &str = "alerts.channels";
+const CHANNELS_KEY: &str = "alerts.channels";
 
 /// The setting a webhook's secret header value is sealed under.
-pub fn secret_key(channel: &str) -> String {
+pub(crate) fn secret_key(channel: &str) -> String {
     format!("alerts.channel.{channel}.secret")
 }
 
 /// What a webhook's sealed secret is called on the page: PagerDuty's is its routing key.
-pub fn secret_name(format: Format) -> &'static str {
+fn secret_name(format: Format) -> &'static str {
     match format {
         Format::PagerDuty => "routing key",
         _ => "secret header value",
@@ -42,7 +45,7 @@ pub fn secret_name(format: Format) -> &'static str {
 }
 
 /// The channel's sealed secret, as the page names it: `<channel>: <secret_name>`. `None` for an email channel.
-pub fn secret_label(channel: &Channel) -> Option<String> {
+pub(crate) fn secret_label(channel: &Channel) -> Option<String> {
     match &channel.kind {
         Kind::Webhook { format, .. } => Some(format!("{}: {}", channel.name, secret_name(*format))),
         Kind::Email { .. } => None,
@@ -50,30 +53,30 @@ pub fn secret_label(channel: &Channel) -> Option<String> {
 }
 
 /// The setting the mail server is kept in, as JSON.
-pub const MAIL_KEY: &str = "alerts.mail";
+const MAIL_KEY: &str = "alerts.mail";
 
 /// The setting the mail server's password is sealed under.
-pub const MAIL_PASSWORD_KEY: &str = "alerts.mail.password";
+pub(crate) const MAIL_PASSWORD_KEY: &str = "alerts.mail.password";
 
 /// The one mail server every email channel sends through.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Mail {
+struct Mail {
     /// Off, no email is sent, and what email channels would be told waits until it is on.
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub encryption: Encryption,
-    pub from: String,
+    enabled: bool,
+    host: String,
+    port: u16,
+    encryption: Encryption,
+    from: String,
     /// Who to sign in as. `None` sends without signing in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
+    username: Option<String>,
 }
 
 /// How the connection to the mail server is encrypted. Always encrypted: the password and what is sent cross it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Encryption {
+enum Encryption {
     /// Plain at first, then upgraded; refused if the server cannot upgrade. Usually port 587.
     StartTls,
     /// TLS from the first byte. Usually port 465.
@@ -81,7 +84,7 @@ pub enum Encryption {
 }
 
 /// The mail server as stored, when one is and it is on.
-pub fn mail(store: &Store) -> Result<Option<Mail>, StoreError> {
+fn mail(store: &Store) -> Result<Option<Mail>, StoreError> {
     let Some(text) = store.setting(MAIL_KEY)? else {
         return Ok(None);
     };
@@ -92,30 +95,30 @@ pub fn mail(store: &Store) -> Result<Option<Mail>, StoreError> {
 /// One place warnings are sent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Channel {
+pub(crate) struct Channel {
     /// Names the channel in the store and in its sealed secret. Its name can change; this cannot.
-    pub id: String,
-    pub name: String,
-    pub kind: Kind,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) kind: Kind,
     /// The groups whose warnings it takes. `None` takes every group's, and the warnings about the leader itself,
     /// which name no group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<String>>,
+    pub(crate) groups: Option<Vec<String>>,
     /// Whether it is sent a warning's message, which can quote a source's or destination's error and so a
     /// record's values.
     #[serde(default)]
-    pub include_message: bool,
+    pub(crate) include_message: bool,
     /// The catalog entries it takes.
     #[serde(default)]
-    pub conditions: Vec<Condition>,
+    pub(crate) conditions: Vec<Condition>,
     /// Epoch milliseconds until which it is sent nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub muted_until: Option<i64>,
+    pub(crate) muted_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum Kind {
+pub(crate) enum Kind {
     #[serde(rename_all = "camelCase")]
     Webhook {
         url: String,
@@ -133,7 +136,7 @@ pub enum Kind {
 /// What a webhook's body looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Format {
+pub(crate) enum Format {
     /// Each warning as a JSON object, its fields as the catalog names them.
     GenericJson,
     /// A Slack incoming webhook's message.
@@ -148,14 +151,14 @@ pub enum Format {
 /// A send that failed, kept until the channel takes one, for the channel's own warning and the page.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Failing {
+pub(crate) struct Failing {
     /// The channel's name when it failed.
-    pub channel: String,
+    pub(crate) channel: String,
     /// When the first send in this run of failures failed.
-    pub since: i64,
+    pub(crate) since: i64,
     /// When the last one did.
-    pub last: i64,
-    pub message: crate::logs::Noted,
+    last: i64,
+    pub(crate) message: crate::logs::Noted,
 }
 
 /// What the leader holds about its alerts between looks.
@@ -163,16 +166,16 @@ pub struct Failing {
 pub struct Alerts {
     failing: Mutex<HashMap<String, Failing>>,
     /// Wakes the timer when the channels change, so a new channel is told at once.
-    pub settings_changed: tokio::sync::Notify,
+    settings_changed: tokio::sync::Notify,
 }
 
 impl Alerts {
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Failing>> {
-        self.failing.lock().unwrap_or_else(|e| e.into_inner())
+    fn held(&self) -> crate::sync::MutexGuard<'_, HashMap<String, Failing>> {
+        self.failing.lock()
     }
 
     /// Each channel whose last send failed, by id.
-    pub fn failing(&self) -> BTreeMap<String, Failing> {
+    pub(crate) fn failing(&self) -> BTreeMap<String, Failing> {
         self.held().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
@@ -212,7 +215,7 @@ impl Alerts {
 }
 
 /// The channels as stored. None stored is none at all.
-pub fn channels(store: &Store) -> Result<Vec<Channel>, StoreError> {
+pub(crate) fn channels(store: &Store) -> Result<Vec<Channel>, StoreError> {
     match store.setting(CHANNELS_KEY)? {
         None => Ok(Vec::new()),
         Some(text) => serde_json::from_str(&text).map_err(|e| StoreError::failed(format!("{CHANNELS_KEY}: {e}"))),
@@ -223,7 +226,7 @@ pub fn channels(store: &Store) -> Result<Vec<Channel>, StoreError> {
 /// warning whose message changes is the same warning. Two parts are added only where they apply: the log line the
 /// warning is about, and, for a warning one subject can raise more than once at a time (senders crossing at different
 /// readings), when it crossed. A key made before those parts existed is therefore unchanged.
-pub fn key(w: &Warning) -> String {
+fn key(w: &Warning) -> String {
     let line = w.r#type.as_ref().map(|kind| (&w.class, kind));
     let mut key = serde_json::json!([w.condition, w.subject_kind, w.group, w.subject_id, line]);
     if let (Some(crossed), Some(parts)) = (w.crossed_millis, key.as_array_mut()) {
@@ -255,18 +258,18 @@ fn body(channel: &Channel, w: &Warning) -> serde_json::Value {
 
 /// What one look must tell one channel.
 #[derive(Debug, Default, PartialEq)]
-pub struct Changes {
+struct Changes {
     /// Warnings it takes and has not been told of, as rows to write once it takes them.
-    pub raised: Vec<AlertTold>,
+    raised: Vec<AlertTold>,
     /// Warnings it was told of that no longer hold.
-    pub cleared: Vec<AlertTold>,
+    cleared: Vec<AlertTold>,
     /// Warnings it was told of that cleared while it is muted: forgotten without telling it.
-    pub dropped: Vec<AlertTold>,
+    dropped: Vec<AlertTold>,
 }
 
 /// What `channel` must be told at `now`, given the warnings that hold and what every channel was told. A muted
 /// channel is told nothing: what clears meanwhile is forgotten, and once the mute ends, what then holds is told.
-pub fn changes(channel: &Channel, now: i64, warnings: &[Warning], told: &[AlertTold]) -> Changes {
+fn changes(channel: &Channel, now: i64, warnings: &[Warning], told: &[AlertTold]) -> Changes {
     let muted = channel.muted_until.is_some_and(|until| until > now);
     let told: HashMap<&str, &AlertTold> = told
         .iter()
@@ -315,7 +318,7 @@ pub fn changes(channel: &Channel, now: i64, warnings: &[Warning], told: &[AlertT
 /// Whether a send says a warning was raised or has cleared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Status {
+enum Status {
     Raised,
     Cleared,
     /// Sent from the page to check a channel. About no warning.
@@ -324,7 +327,7 @@ pub enum Status {
 
 /// One line that says what changed, for a reader rather than a program: the issue as the Issues page names it, its
 /// subject and group, and the message where the channel takes it.
-pub fn summary(status: Status, body: &serde_json::Value) -> String {
+fn summary(status: Status, body: &serde_json::Value) -> String {
     let label = serde_json::from_value::<Condition>(body["condition"].clone()).map_or("Issue", Condition::label);
     let mut line = match status {
         Status::Raised => format!("{label}: {}", body["subjectId"].as_str().unwrap_or_default()),
@@ -341,7 +344,7 @@ pub fn summary(status: Status, body: &serde_json::Value) -> String {
 }
 
 /// A webhook's body for one change, in `format`. `routing_key` is a PagerDuty channel's secret.
-pub fn webhook_body(format: Format, status: Status, told: &AlertTold, routing_key: Option<&str>) -> serde_json::Value {
+fn webhook_body(format: Format, status: Status, told: &AlertTold, routing_key: Option<&str>) -> serde_json::Value {
     let mut value: serde_json::Value = serde_json::from_str(&told.body).unwrap_or_default();
     match format {
         Format::GenericJson => {
@@ -366,7 +369,7 @@ pub fn webhook_body(format: Format, status: Status, told: &AlertTold, routing_ke
         }),
         Format::PagerDuty => {
             let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, told.warning.as_bytes());
-            let dedup_key = super::auth::hex_encode(digest.as_ref());
+            let dedup_key = BytesForm::Hex.text(digest.as_ref());
             let severity = match value["severity"].as_str() {
                 Some("failed") => "critical",
                 Some("info") => "info",
@@ -420,20 +423,20 @@ impl From<Unsent> for String {
 }
 
 /// How a webhook carries its channel's sealed secret.
-#[derive(Debug, Clone, Copy)]
-enum Secret<'a> {
+#[derive(Clone, Copy)]
+enum Carried<'a> {
     /// In the named header.
     Header(&'a str, &'a str),
     /// As PagerDuty's routing key.
     RoutingKey(&'a str),
 }
 
-impl<'a> Secret<'a> {
+impl<'a> Carried<'a> {
     /// `value` as the webhook carries it; `None` where it carries no secret.
-    fn of(format: Format, secret_header: Option<&'a str>, value: &'a str) -> Option<Secret<'a>> {
+    fn of(format: Format, secret_header: Option<&'a str>, value: &'a str) -> Option<Carried<'a>> {
         match format {
-            Format::PagerDuty => Some(Secret::RoutingKey(value)),
-            _ => secret_header.map(|name| Secret::Header(name, value)),
+            Format::PagerDuty => Some(Carried::RoutingKey(value)),
+            _ => secret_header.map(|name| Carried::Header(name, value)),
         }
     }
 
@@ -447,7 +450,7 @@ impl<'a> Secret<'a> {
 async fn post(
     url: &str,
     format: Format,
-    secret: Option<Secret<'_>>,
+    secret: Option<Carried<'_>>,
     status: Status,
     told: &AlertTold,
 ) -> Result<u16, Unsent> {
@@ -462,14 +465,14 @@ async fn post(
         reqwest::redirect::Policy::none(),
     )?;
     let routing_key = match secret {
-        Some(Secret::RoutingKey(key)) => Some(key),
+        Some(Carried::RoutingKey(key)) => Some(key),
         _ => None,
     };
     let mut request = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(webhook_body(format, status, told, routing_key).to_string());
-    if let Some(Secret::Header(name, value)) = secret {
+    if let Some(Carried::Header(name, value)) = secret {
         request = request.header(name, value);
     }
     let response = request
@@ -486,7 +489,7 @@ async fn post(
 }
 
 /// The mail server's password, when it signs in: refused rather than sent empty when it cannot be opened.
-async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<String>, String> {
+async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<Secret>, String> {
     if mail.username.is_none() {
         return Ok(None);
     }
@@ -494,13 +497,13 @@ async fn mail_password(state: &AppState, mail: &Mail) -> Result<Option<String>, 
         .await
         .map_err(|e| e.message)?;
     match password {
-        Some(password) if !password.is_empty() => Ok(Some(password)),
-        _ => Err("Enter the mail server's password again".to_string()),
+        Some(password) => Ok(Some(password)),
+        None => Err("Enter the mail server's password again".to_string()),
     }
 }
 
 /// One email that tells of every change in `changes`: its subject and its body.
-pub fn email(changes: &Changes) -> (String, String) {
+fn email(changes: &Changes) -> (String, String) {
     let lines: Vec<String> = changes
         .raised
         .iter()
@@ -522,7 +525,7 @@ pub fn email(changes: &Changes) -> (String, String) {
 /// Send one email through `mail` to `to`.
 async fn send_mail(
     mail: &Mail,
-    password: Option<String>,
+    password: Option<Secret>,
     to: &[String],
     subject: String,
     body: String,
@@ -558,7 +561,10 @@ async fn send_mail(
             Encryption::Tls => Tls::Wrapper(tls),
         });
     if let Some(username) = &mail.username {
-        transport = transport.credentials(Credentials::new(username.clone(), password.unwrap_or_default()));
+        transport = transport.credentials(Credentials::new(
+            username.clone(),
+            password.map(|p| p.expose().to_string()).unwrap_or_default(),
+        ));
     }
     transport
         .build()
@@ -577,21 +583,20 @@ async fn tell(state: &AppState, channel: &Channel, mail: Option<&Mail>, changes:
             format,
             secret_header,
         } => {
-            let value = match Secret::carried(*format, secret_header.as_deref()) {
+            let value = match Carried::carried(*format, secret_header.as_deref()) {
                 true => {
                     let key = secret_key(&channel.id);
                     let value = run_store(state.store.clone(), move |s| s.opened_setting(&key))
                         .await
                         .map_err(|e| e.message)?
-                        .filter(|v| !v.is_empty())
                         .ok_or_else(|| format!("{}: enter the {} again", channel.name, secret_name(*format)))?;
                     Some(value)
                 }
                 false => None,
             };
             let secret = value
-                .as_deref()
-                .and_then(|v| Secret::of(*format, secret_header.as_deref(), v));
+                .as_ref()
+                .and_then(|v| Carried::of(*format, secret_header.as_deref(), v.expose()));
             for told in changes.raised {
                 post(url, *format, secret, Status::Raised, &told).await?;
                 record(state, vec![told], Vec::new()).await?;
@@ -621,9 +626,9 @@ async fn record(state: &AppState, told: Vec<AlertTold>, cleared: Vec<(String, St
 }
 
 /// One look: tell every channel what has changed since it was last told.
-pub async fn look(state: &AppState) -> Result<(), StoreError> {
+async fn look(state: &AppState) -> Result<(), StoreError> {
     let _pass = tracing::trace_span!(target: "alerts", "a background pass", task = "check alerts");
-    let now = super::warnings::now_millis();
+    let now = now_millis();
     let (channels, mail, told) =
         run_store(state.store.clone(), |s| Ok((channels(s)?, mail(s)?, s.alerts_told()?))).await?;
     let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
@@ -634,7 +639,7 @@ pub async fn look(state: &AppState) -> Result<(), StoreError> {
     if channels.is_empty() {
         return Ok(());
     }
-    let warnings = super::catalog(state).await?;
+    let warnings = super::warnings::catalog(state).await?;
     for channel in &channels {
         // What an email channel would be told waits for the mail server, which the page says is off.
         if matches!(channel.kind, Kind::Email { .. }) && mail.is_none() {
@@ -724,7 +729,7 @@ pub async fn run(state: AppState) {
 /// The mail server as the page reads it. The password itself is never sent back.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MailDto {
+struct MailDto {
     #[serde(flatten)]
     mail: Mail,
     password_set: bool,
@@ -733,7 +738,7 @@ pub struct MailDto {
 /// A channel as the page reads it: its secret only as whether one is stored, and its last failure while it fails.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ChannelDto {
+struct ChannelDto {
     #[serde(flatten)]
     channel: Channel,
     secret_set: bool,
@@ -742,13 +747,13 @@ pub struct ChannelDto {
 }
 
 #[derive(Debug, Default, Serialize)]
-pub struct AlertSettings {
+pub(crate) struct AlertSettings {
     settings: Option<AlertSettingsDto>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AlertSettingsDto {
+struct AlertSettingsDto {
     /// `None` until a mail server is saved.
     mail: Option<MailDto>,
     channels: Vec<ChannelDto>,
@@ -758,7 +763,7 @@ pub struct AlertSettingsDto {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SectionDto {
+struct SectionDto {
     section: Section,
     conditions: Vec<Condition>,
 }
@@ -815,7 +820,7 @@ fn answer(read: Result<AlertSettingsDto, Refusal>) -> Envelope<AlertSettings> {
 }
 
 /// `GET /api/settings/alerts`.
-pub async fn get_settings(State(state): State<AppState>) -> Envelope<AlertSettings> {
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<AlertSettings> {
     let alerts = state.alerts.clone();
     answer(
         run_store(state.store.clone(), move |s| read_settings(s, &alerts))
@@ -825,9 +830,9 @@ pub async fn get_settings(State(state): State<AppState>) -> Envelope<AlertSettin
 }
 
 /// `PUT /api/settings/alerts/mail`'s body: the mail server, and its password when it changes.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PutMail {
+pub(crate) struct PutMail {
     #[serde(flatten)]
     mail: Mail,
     /// Absent keeps the stored one, empty forgets it.
@@ -854,7 +859,7 @@ fn check_mail(mail: &Mail) -> Result<(), String> {
 
 /// `PUT /api/settings/alerts/mail`. Recorded with who set it, in the transaction that sets it. The password is
 /// sealed, and is for the server it was saved with: another host forgets it unless a new one is given.
-pub async fn put_mail(
+pub(crate) async fn put_mail(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutMail>,
@@ -887,9 +892,9 @@ pub async fn put_mail(
 }
 
 /// One channel as the page saves it: the channel, and its secret when that changes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PutChannel {
+pub(crate) struct PutChannel {
     #[serde(flatten)]
     channel: Channel,
     /// A webhook's secret header value, or a PagerDuty channel's routing key. Absent keeps the stored one, empty
@@ -898,8 +903,8 @@ pub struct PutChannel {
     secret: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct PutChannels {
+#[derive(Deserialize)]
+pub(crate) struct PutChannels {
     channels: Vec<PutChannel>,
 }
 
@@ -969,7 +974,7 @@ fn tidy(mut channel: Channel) -> Channel {
 /// them all. Recorded with who saved it, in the transaction that saves it. A webhook's secret is sealed, and is for
 /// the URL it was saved with: another URL forgets it unless a new one is given. A channel left out is removed, with
 /// its secret and what it was told.
-pub async fn put_channels(
+pub(crate) async fn put_channels(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannels>,
@@ -1003,14 +1008,14 @@ pub async fn put_channels(
             let key = secret_key(&put.channel.id);
             let moved = was.get(&put.channel.id).is_none_or(|w| url(w) != url(&put.channel));
             let save = SecretSave::sent(put.secret.clone(), moved);
-            let held = s.setting(&key)?.filter(|v| !v.is_empty());
+            let held = s.opened_setting(&key)?;
             if matches!(
                 &put.channel.kind,
                 Kind::Webhook {
                     format: Format::PagerDuty,
                     ..
                 }
-            ) && save.held(held.as_deref()).is_none()
+            ) && save.held(held.as_ref()).is_none()
             {
                 return Ok(Err(format!("{}: give the routing key", put.channel.name)));
             }
@@ -1039,7 +1044,7 @@ pub async fn put_channels(
 /// What a test send found.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Tested {
+pub(crate) struct Tested {
     /// The host that took it.
     host: String,
     /// What a webhook answered. Absent for email, whose server answers in its own terms.
@@ -1049,7 +1054,7 @@ pub struct Tested {
 
 /// `POST /api/settings/alerts/test`: send one test to the channel as the page holds it, saved or not. A secret not
 /// sent is the one stored for the channel. PagerDuty is sent a test incident and its resolution at once.
-pub async fn post_test(
+pub(crate) async fn post_test(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannel>,
@@ -1058,13 +1063,13 @@ pub async fn post_test(
     if let Err(e) = check_channel(&channel) {
         return Envelope::refused(Refusal::invalid(e));
     }
-    match test(&state, &channel, request.secret).await {
-        Ok(tested) => {
-            // A message left the leader, so who sent it is recorded.
-            let actor = actor.map_or_else(Actor::system, |a| a.0);
-            super::accounts::record_async(state.store.clone(), &actor, "alerts-test", &channel.name, "ok").await;
-            Envelope::ok(tested)
-        }
+    // A message left the leader, so who sent it is recorded.
+    let actor = actor.map_or_else(Actor::system, |a| a.0);
+    let event = super::accounts::event_for(&actor, "alerts-test", &channel.name, "ok");
+    let (sending, sent) = (state.clone(), channel.clone());
+    let send = async move { test(&sending, &sent, request.secret).await };
+    match super::accounts::audited(state.store.clone(), send, move |_| Some(event)).await {
+        Ok(tested) => Envelope::ok(tested),
         Err(why) => {
             tracing::warn!(name: "test_failed", target: "alerts", channel = %channel.name, "the test send to the alert channel failed: {why}");
             Envelope::refused(Refusal::invalid(why))
@@ -1076,7 +1081,7 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
     let told = AlertTold {
         channel: channel.id.clone(),
         warning: format!("smeltr-test-{}", channel.id),
-        told_at: super::warnings::now_millis(),
+        told_at: now_millis(),
         body: "{}".into(),
     };
     match &channel.kind {
@@ -1092,14 +1097,13 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
             })
             .await
             .map_err(|e| e.message)?;
-            let stored = stored.filter(|s| !s.is_empty());
             let moved = saved.is_none_or(|c| !matches!(&c.kind, Kind::Webhook { url: saved, .. } if saved == url));
             if secret.is_none() && moved && stored.is_some() {
                 return Err(format!("{}: enter the {} again", channel.name, secret_name(*format)));
             }
             let save = SecretSave::sent(secret, moved);
-            let secret = save.held(stored.as_deref());
-            let secret = secret.and_then(|v| Secret::of(*format, secret_header.as_deref(), v));
+            let secret = save.held(stored.as_ref());
+            let secret = secret.and_then(|v| Carried::of(*format, secret_header.as_deref(), v));
             let status = post(url, *format, secret, Status::Test, &told)
                 .await
                 .map_err(String::from)?;
@@ -1141,16 +1145,16 @@ mod tests {
     /// A PagerDuty channel always carries its secret, as the routing key; another only in a header it names.
     #[test]
     fn a_secret_is_carried_as_the_format_carries_it() {
-        assert!(Secret::carried(Format::PagerDuty, None));
+        assert!(Carried::carried(Format::PagerDuty, None));
         assert!(matches!(
-            Secret::of(Format::PagerDuty, None, "rk"),
-            Some(Secret::RoutingKey("rk"))
+            Carried::of(Format::PagerDuty, None, "rk"),
+            Some(Carried::RoutingKey("rk"))
         ));
-        assert!(!Secret::carried(Format::Slack, None));
-        assert!(Secret::of(Format::Slack, None, "s").is_none());
+        assert!(!Carried::carried(Format::Slack, None));
+        assert!(Carried::of(Format::Slack, None, "s").is_none());
         assert!(matches!(
-            Secret::of(Format::GenericJson, Some("X-Hook"), "s"),
-            Some(Secret::Header("X-Hook", "s"))
+            Carried::of(Format::GenericJson, Some("X-Hook"), "s"),
+            Some(Carried::Header("X-Hook", "s"))
         ));
     }
 
@@ -1334,7 +1338,7 @@ mod tests {
             &[],
         )
         .raised;
-        let line = "Source unreachable: orders in worker group payments. orders: connection refused for row 42";
+        let line = "Source error: orders in worker group payments. orders: connection refused for row 42";
         assert_eq!(
             webhook_body(Format::Slack, Status::Raised, &told[0], None),
             serde_json::json!({ "text": line })
@@ -1365,7 +1369,7 @@ mod tests {
         assert_eq!(open["dedup_key"], close["dedup_key"]);
         assert_eq!(open["dedup_key"].as_str().unwrap().len(), 64);
         assert_eq!(open["payload"]["severity"], "critical");
-        assert_eq!(open["payload"]["summary"], "Source unreachable: orders");
+        assert_eq!(open["payload"]["summary"], "Source error: orders");
     }
 
     /// Info is ticked like any issue, and PagerDuty is told it is one rather than paged for it.
@@ -1392,10 +1396,10 @@ mod tests {
         assert_eq!(subject, "Smeltr: 2 raised, 0 cleared");
         assert_eq!(
             body,
-            "Source unreachable: orders in worker group payments\nSource unreachable: clicks\n"
+            "Source error: orders in worker group payments\nSource error: clicks\n"
         );
         let one = changes(&c, 6, &ws[..1], &both.raised);
-        assert_eq!(email(&one).0, "Smeltr: Cleared: Source unreachable: clicks");
+        assert_eq!(email(&one).0, "Smeltr: Cleared: Source error: clicks");
     }
 
     #[test]

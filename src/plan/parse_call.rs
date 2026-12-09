@@ -26,7 +26,7 @@ use crate::plan::config::{CsvConfig, GrokConfig, GrokPatterns, KvConfig, MatchKi
 use crate::plan::tree;
 
 /// The parse functions, each a call `ParseCall::of` reads.
-pub const PARSE_FNS: [&str; 6] = ["json", "kv", "cef", "csv", "grok", "lookup"];
+pub(crate) const PARSE_FNS: [&str; 6] = ["json", "kv", "cef", "csv", "grok", "lookup"];
 
 /// The options each parse function's options literal may name.
 pub const OPTIONS: [(&str, &[&str]); 6] = [
@@ -65,17 +65,17 @@ fn known_options(name: &str) -> &'static [&'static str] {
     OPTIONS.iter().find(|(n, _)| *n == name).map_or(&[], |(_, known)| known)
 }
 
-/// Whether the parse function `name` splits a key at its dots when its call does not say: only where dots are the
-/// format's way to nest (kv), or the key is written in code (a grok capture).
-pub fn split_dots_default(name: &str) -> bool {
-    matches!(name, "kv" | "grok")
+/// Whether the parse function `name` splits a key at its dots when its call does not say: where dots are the format's
+/// way to nest (kv), or the author writes the key (a grok capture, a CSV column).
+pub(crate) fn split_dots_default(name: &str) -> bool {
+    matches!(name, "kv" | "grok" | "csv")
 }
 
 /// A call of a parse function.
-pub struct ParseCall<'e> {
-    pub name: &'e str,
+pub(crate) struct ParseCall<'e> {
+    pub(crate) name: &'e str,
     /// The text it parses; a lookup's key.
-    pub input: &'e Expr,
+    pub(crate) input: &'e Expr,
     /// A lookup's table.
     table: Option<&'e Expr>,
     /// What follows the text.
@@ -83,18 +83,18 @@ pub struct ParseCall<'e> {
 }
 
 /// What a `lookup` call reads, and how.
-pub struct LookupArgs {
-    pub table: String,
-    pub match_kind: MatchKind,
-    pub multiplicity: Multiplicity,
-    pub key_column: String,
+pub(crate) struct LookupArgs {
+    pub(crate) table: String,
+    pub(crate) match_kind: MatchKind,
+    pub(crate) multiplicity: Multiplicity,
+    pub(crate) key_column: String,
     /// Each output, its column and its default.
-    pub fields: Vec<(String, String, Option<String>)>,
+    pub(crate) fields: Vec<(String, String, Option<String>)>,
 }
 
 impl<'e> ParseCall<'e> {
     /// `e` as a parse function's call, where it is one.
-    pub fn of(e: &'e Expr) -> Option<ParseCall<'e>> {
+    pub(crate) fn of(e: &'e Expr) -> Option<ParseCall<'e>> {
         let ExprKind::Call { name, args } = &e.kind else {
             return None;
         };
@@ -113,7 +113,7 @@ impl<'e> ParseCall<'e> {
     }
 
     /// A spread of `input`, a variant: its keys on each row are the object it gives.
-    pub fn variant(input: &'e Expr) -> ParseCall<'e> {
+    pub(crate) fn variant(input: &'e Expr) -> ParseCall<'e> {
         ParseCall {
             name: "spread",
             input,
@@ -123,7 +123,7 @@ impl<'e> ParseCall<'e> {
     }
 
     /// The table and the options of a `lookup` call. `Err` says which argument is wrong.
-    pub fn lookup(&self) -> Result<LookupArgs, String> {
+    pub(crate) fn lookup(&self) -> Result<LookupArgs, String> {
         const SHAPE: &str = "`lookup` is called as `lookup(table, key, {match, column, first, all, fields, formats})`";
         let (Some(table), [literal]) = (self.table, self.args) else {
             return Err(SHAPE.to_string());
@@ -156,8 +156,9 @@ impl<'e> ParseCall<'e> {
             Some(ExprKind::Literal(Value::Str(c))) => c.clone(),
             Some(_) => return Err("`lookup`'s `column` is the key column's name, written as a string".to_string()),
         };
-        const FIELDS: &str = "`lookup`'s `fields` maps each output to its column, `\"column\"`, or to its column and its \
-                              default, `[\"column\", \"default\"]`";
+        const FIELDS: &str = "`lookup`'s `fields` maps each output to its column, `\"column\"`, or to its column \
+                              and its default, `[\"column\", \"default\"]`; an output can sit in an object, \
+                              `{geo: {city: \"column\"}}`, which writes `geo.city`";
         let Some(ExprKind::Object(entries)) = get("fields") else {
             return Err(FIELDS.to_string());
         };
@@ -165,25 +166,32 @@ impl<'e> ParseCall<'e> {
             ExprKind::Literal(Value::Str(s)) => Some(s.clone()),
             _ => None,
         };
-        let fields = entries
-            .iter()
-            .map(|(out, e)| {
-                let out = out.clone().ok_or(FIELDS)?;
-                match &e.kind {
-                    ExprKind::Literal(Value::Str(c)) => Ok((out, c.clone(), None)),
+        // An entry that is an object holds outputs, written under that entry's name.
+        let mut fields = Vec::new();
+        let mut objects = vec![(String::new(), entries)];
+        while let Some((under, entries)) = objects.pop() {
+            for (key, e) in entries {
+                let mut out = under.clone();
+                crate::plan::tree::push_key(&mut out, key.as_deref().ok_or(FIELDS)?);
+                let (column, default) = match &e.kind {
+                    ExprKind::Object(inner) => {
+                        objects.push((out, inner));
+                        continue;
+                    }
+                    ExprKind::Literal(Value::Str(c)) => (c.clone(), None),
                     ExprKind::Array(pair) => match pair.as_slice() {
                         [c, d] => match (text(c), &d.kind) {
-                            (Some(c), ExprKind::Literal(Value::Null)) => Ok((out, c, None)),
-                            (Some(c), _) => Ok((out, c, Some(text(d).ok_or(FIELDS)?))),
-                            _ => Err(FIELDS),
+                            (Some(c), ExprKind::Literal(Value::Null)) => (c, None),
+                            (Some(c), _) => (c, Some(text(d).ok_or(FIELDS)?)),
+                            _ => return Err(FIELDS.to_string()),
                         },
-                        _ => Err(FIELDS),
+                        _ => return Err(FIELDS.to_string()),
                     },
-                    _ => Err(FIELDS),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_string)?;
+                    _ => return Err(FIELDS.to_string()),
+                };
+                fields.push((out, column, default));
+            }
+        }
         if fields.is_empty() {
             return Err(FIELDS.to_string());
         }
@@ -198,7 +206,7 @@ impl<'e> ParseCall<'e> {
 
     /// The parser this call runs, and its compiled grok matcher, which may name the bundle's `grok_patterns`. `Err`
     /// says which argument is wrong.
-    pub fn kind(&self, grok_patterns: &GrokPatterns) -> Result<(ParserKind, Option<Arc<Matcher>>), String> {
+    pub(crate) fn kind(&self, grok_patterns: &GrokPatterns) -> Result<(ParserKind, Option<Arc<Matcher>>), String> {
         let name = self.name;
         if name == "spread" {
             return Ok((ParserKind::Variant, None));
@@ -322,7 +330,7 @@ impl<'e> ParseCall<'e> {
 
     /// The `formats` option: each key, under what the call writes, with the format its text is read in. Read after
     /// `kind` or `lookup`, which check the options around it.
-    pub fn formats(&self) -> Result<Vec<(String, String)>, String> {
+    pub(crate) fn formats(&self) -> Result<Vec<(String, String)>, String> {
         const FORMATS: &str = "`formats` maps each `datetime` field to its format, written as a string";
         let literal = match self.name {
             "lookup" | "json" | "kv" | "cef" => self.args.first(),
@@ -350,7 +358,7 @@ impl<'e> ParseCall<'e> {
 
 /// The keys a parse finds, where its configuration fixes them, each with what it holds: a CSV's headers, text; a grok
 /// pattern's captures, what their patterns hold (`Matcher::holds`). `None` where the record names them.
-pub fn matcher_keys(kind: &ParserKind, matcher: &Option<Arc<Matcher>>) -> Option<Vec<(String, Holds)>> {
+pub(crate) fn matcher_keys(kind: &ParserKind, matcher: &Option<Arc<Matcher>>) -> Option<Vec<(String, Holds)>> {
     match kind {
         ParserKind::Csv(c) => Some(
             c.headers

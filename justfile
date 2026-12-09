@@ -14,6 +14,23 @@ set shell := ["cmd.exe", "/c"]
 # which works only in a POSIX shell. `[env]` reaches a recipe's commands
 # from just 1.56.0.
 
+# The vendored C (krb5, SASL, librdkafka, AWS-LC) is written for C17, and GCC 15 defaults to C23. krb5 also promotes
+# warnings to errors, and a newer glibc raises one of them; WARN_CFLAGS stops the promotion. Linux only: Windows
+# builds with MSVC, and macOS's clang defaults to C17. The Dockerfile's builder sets the same two.
+export CFLAGS := env("CFLAGS", if os() == "linux" { "-std=gnu17" } else { "" })
+export WARN_CFLAGS := env("WARN_CFLAGS", if os() == "linux" { "-Wall" } else { "" })
+
+# ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
+# as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
+# finds it set and does not enter it again. Elsewhere each of PATH, INCLUDE, LIB, LIBPATH and VSCMD_ARG_TGT_ARCH keeps
+# its value, or is empty where it had none.
+msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
+export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
+export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
+export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
+export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
+export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
+
 [private]
 default:
     @just --list
@@ -46,6 +63,22 @@ need-node: (need "node" node_hint) (need "npm" node_hint)
 
 node_hint := if os_family() == "windows" { "Install Node 26 or later: winget install OpenJS.NodeJS.LTS" } else { "Install Node 26 or later from https://nodejs.org" }
 
+# Tests leave what they make in the temp directory, a few hundred directories each run, which over days of checks
+# fill the disk. Each recipe that runs tests gives them its own temp directory under `target/`, emptied as it starts
+# but for `smeltr-gui-runs`, whose records the GUI tests' setup reads to stop what an interrupted run left running.
+# Unix reads `TMPDIR`; Windows reads `TMP` and `TEMP`, Rust and Node in opposite order.
+check_tmp := justfile_directory() / "target" / "check-tmp"
+
+[private]
+[unix]
+fresh-tmp name:
+    @mkdir -p "{{check_tmp / name}}" && find "{{check_tmp / name}}" -mindepth 1 -maxdepth 1 ! -name smeltr-gui-runs -exec rm -rf {} +
+
+[private]
+[windows]
+fresh-tmp name:
+    @powershell -NoProfile -Command "New-Item -ItemType Directory -Force '{{check_tmp / name}}' | Out-Null; Get-ChildItem '{{check_tmp / name}}' -Exclude smeltr-gui-runs | Remove-Item -Recurse -Force"
+
 [private]
 need-nextest: (need "cargo-nextest" "Run: cargo install cargo-nextest --locked")
 
@@ -58,7 +91,7 @@ need-docker: (need "docker" "Install Docker from https://docs.docker.com/get-doc
 # Frontends, then an optimized binary embedding them. Quick to rebuild; `dist` builds what you ship.
 [group("dev")]
 build: need-rust frontends
-    cargo build --release --bin smeltr
+    cargo build --profile optimized --bin smeltr
 
 # What the GUI tests and screenshots run: the frontends, the demo site and unoptimized binaries embedding them. They
 # share `target/debug` with the Rust tests, so the dependencies build once, and a GUI edit rebuilds in less than half
@@ -85,7 +118,7 @@ fips-dll: need-rust
 # gui-frontend/dist-demo, and the preview service it asks.
 [group("dev")]
 demo: need-rust (frontends "gui" "docs" "demo")
-    cargo build --release --bin smeltr-demo
+    cargo build --profile optimized --bin smeltr-demo
 
 # Builds the frontends `tools/frontends.json` names, or each one the binary embeds when none is named, each only when
 # stale -- what to run when build.rs says one is stale.
@@ -127,7 +160,8 @@ handoff: need-docker
 
 # A release, from a commit with nothing uncommitted, so its version names a commit anyone can check out:
 # the handoff tarball (binary, license, notices) as `smeltr-linux.tar.gz`, the image built from it as
-# `smeltr-image.tar.gz`, and SHA256SUMS over both. Any branch builds one; the release workflow holds a published
+# `smeltr-image-linux.tar.gz`, and SHA256SUMS over both. An arm64 machine names them `smeltr-linux-arm64.tar.gz` and
+# `smeltr-image-linux-arm64.tar.gz`. Any branch builds one; the release workflow holds a published
 # release to `main`. On Windows, `smeltr-windows.zip` of the binary, the license and the notices, and SHA256SUMS
 # over it. The file names carry no version, so a link to the newest release's file never changes; the release
 # they are attached to, the binary and the image's tags carry it. On a commit tagged `v1.2.0` the image is
@@ -140,36 +174,64 @@ dist: need-docker committed handoff
       && r=$(git tag --points-at HEAD --list 'v[0-9]*') \
       && { test "$(echo "$r" | wc -w)" -le 1 || { echo "more than one v* tag on this commit: $r" >&2; exit 1; }; } \
       && n=${r#v} && n=${n:-$v} \
-      && mv "smeltr-$v.tar.gz" smeltr-linux.tar.gz \
+      && case $(uname -m) in x86_64) a= ;; aarch64) a=-arm64 ;; *) echo "no release for $(uname -m)" >&2; exit 1 ;; esac \
+      && mv "smeltr-$v.tar.gz" "smeltr-linux$a.tar.gz" \
       && docker build --build-arg VERSION="$n" -t smeltr:latest -t "smeltr:$(echo "$n" | tr + -)" handoff \
-      && docker save -o smeltr-image.tar smeltr:latest "smeltr:$(echo "$n" | tr + -)" \
-      && gzip -f smeltr-image.tar \
-      && sha256sum smeltr-linux.tar.gz smeltr-image.tar.gz | tee SHA256SUMS
+      && docker save -o "smeltr-image-linux$a.tar" smeltr:latest "smeltr:$(echo "$n" | tr + -)" \
+      && gzip -f "smeltr-image-linux$a.tar" \
+      && sha256sum "smeltr-linux$a.tar.gz" "smeltr-image-linux$a.tar.gz" | tee SHA256SUMS
 
-# The RHEL 9 STIG, scanned against an image: `stig/report.html` and the rule-by-rule `stig/results.txt`. A
+# DISA's GPOS SRG (Chainguard's profile for Wolfi), scanned against an image: `stig/report.html` and the rule-by-rule `stig/results.txt`. A
 # report, not a gate. `dist` tags the image it builds `smeltr:latest`.
 [unix]
 stig image="smeltr:latest": need-docker
     docker build --build-arg IMAGE={{image}} --output type=local,dest=stig - < tools/stig.Dockerfile
 
-# Known vulnerabilities in an image's OS packages and in the binary's crates, which `cargo auditable` records in it:
-# `cves/report.txt`, and `cves/report.json` for tools. A report, not a gate.
+# Known vulnerabilities in an image's OS packages and its binary's crates, or in the crates of the executables in a
+# folder: `cves/report.txt`, and `cves/report.json` for tools. A report, not a gate.
 [unix]
-cves image="smeltr:latest": need-docker
-    mkdir -p cves && docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/cves:/out" \
-      aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
-      image --scanners vuln --format json --output /out/report.json {{image}}
+cves target="smeltr:latest": (trivy target "cves" "--scanners vuln --format json --output /out/report.json")
     docker run --rm -v "$PWD/cves:/out" \
       aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
-      convert --format table --output /out/report.txt /out/report.json
+      convert --scanners vuln --format table --output /out/report.txt /out/report.json
 
-# An image's packages and the binary's crates as a CycloneDX SBOM: `sbom/sbom.cdx.json`. The release attests it on
-# the pushed image.
+# A CycloneDX SBOM, `sbom/sbom.cdx.json`, of an image (its packages and its binary's crates) or of a folder (the
+# crates of the executables in it). The recipe fails if the SBOM lists no crates: its binary carries no record from
+# `cargo auditable`. The release attests an image's SBOM on the pushed image.
 [unix]
-sbom image="smeltr:latest": need-docker
-    mkdir -p sbom && docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/sbom:/out" \
-      aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
-      image --format cyclonedx --output /out/sbom.cdx.json {{image}}
+sbom target="smeltr:latest": (trivy target "sbom" "--format cyclonedx --output /out/sbom.cdx.json")
+    grep -q '"pkg:cargo/' sbom/sbom.cdx.json \
+      || { echo "sbom/sbom.cdx.json lists no crates: {{target}} carries no record from cargo auditable; build it with \`cargo auditable build\`" >&2; exit 1; }
+
+# Trivy on an image, or on a folder (it reads only the files there marked executable), writing into `out/`.
+[private]
+[unix]
+trivy target out +args: need-docker
+    mkdir -p {{out}} && if [ -d '{{target}}' ]; then \
+        kind=rootfs scan=/scan mount="$(realpath '{{target}}'):/scan:ro"; \
+      else kind=image scan='{{target}}' mount=/var/run/docker.sock:/var/run/docker.sock; fi \
+      && docker run --rm -v "$mount" -v "$PWD/{{out}}:/out" \
+        aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
+        "$kind" {{args}} "$scan"
+
+# The integration tests, run in an image's own root, so code that needs something the image lacks fails here and
+# not at a site. They are built in the image's builder (`Dockerfile`'s `tests` stage), so they link the glibc the
+# image carries, and nextest starts each test process in a container of the image (`tools/image-test-runner.sh`).
+# The whole suite runs first, its live tests skipping; then the Kerberos and Kafka TLS tests run again against
+# brokers started here, on the host, and must not skip; their scripts write the client's key and keytab for their own
+# user alone, so the image's user reads copies. `dist` tags the image it builds `smeltr:latest`.
+[unix]
+image-tests image="smeltr:latest": need-docker kerberos-up tls-up
+    rm -rf target/image-tests /tmp/krb/kinit-ran && mkdir -p target/image-tests/archive
+    docker build --target tests-archive --output type=local,dest=target/image-tests .
+    cp -r /tmp/krb /tmp/smeltr-tls target/image-tests/ && chmod -R a+rX target/image-tests/krb target/image-tests/smeltr-tls
+    export SMELTR_TEST_IMAGE={{image}} SMELTR_TEST_SOURCE="$PWD" SMELTR_TEST_DIR="$PWD/target/image-tests" \
+        "CARGO_TARGET_$(uname -m | tr a-z A-Z)_UNKNOWN_LINUX_GNU_RUNNER=$PWD/tools/image-test-runner.sh" \
+      && run="cargo nextest run --archive-file target/image-tests/tests.tar.zst --workspace-remap . --extract-to target/image-tests/archive --extract-overwrite" \
+      && $run \
+      && set -a && . /tmp/krb/env && . /tmp/smeltr-tls/env && set +a \
+      && KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required \
+        $run -E 'test(/^kerberos_tests::/) | test(/^kafka_tls_tests::/)'
 
 [doc("Release archives from a committed branch, and SHA256SUMS.")]
 [windows]
@@ -221,7 +283,7 @@ check: need-checks
 need-checks: need-rust need-nextest need-node need-deny
 
 # Kerberos is not in it, since it needs a KDC: after a change to `Cargo.toml`, `Cargo.lock` or the Kerberos tests,
-# run `just check-kerberos`. `just check-live` adds the live services. Windows is checked nowhere.
+# run `just check-kerberos`. `just check-live` adds the live services. GitHub checks Windows nightly.
 #
 # The five share nothing but `stable`, so `[parallel]` runs them at once: 25s
 # of work in 12s. Two costs. Their output interleaves -- run one by name
@@ -255,7 +317,10 @@ fmt-check: need-rust
 [private]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-check-tests filter: need-nextest stable fips-dll
+[env("TMPDIR", check_tmp / "check-tests")]
+[env("TMP", check_tmp / "check-tests")]
+[env("TEMP", check_tmp / "check-tests")]
+check-tests filter: need-nextest stable fips-dll (fresh-tmp "check-tests")
     cargo nextest run --workspace -j {{test_threads}} --no-tests=pass -E "not test(/fuzz/) & ({{filter}})"
 
 # The store steps since the last release that stop an older build opening the store, printed last so a person sees them.
@@ -330,7 +395,7 @@ test_threads := if os_family() == "windows" { `set /a %NUMBER_OF_PROCESSORS% * 2
 
 # The profiling suites `Cargo.toml` marks `test = false`: `measure` runs
 # them, so the check builds none of them, but clippy still reads them.
-profiling := "--test flush-cost --test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile"
+profiling := "--test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile"
 
 # Clippy builds into a `target/` of its own, inside the one every checkout shares, so it runs
 # beside the test build rather than queue on that build's lock: a minute off `check-all`, for
@@ -350,7 +415,10 @@ clippy: stable
 [private]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-check-rust: need-nextest stable fips-dll
+[env("TMPDIR", check_tmp / "check-rust")]
+[env("TMP", check_tmp / "check-rust")]
+[env("TEMP", check_tmp / "check-rust")]
+check-rust: need-nextest stable fips-dll (fresh-tmp "check-rust")
     cargo fmt --all --check
     cargo nextest run --workspace -j {{test_threads}} -E "not test(/fuzz/)"
     -cargo test --test integration language_tests:: -- --ignored
@@ -360,14 +428,20 @@ check-rust: need-nextest stable fips-dll
 [doc("Every offline fuzzer.")]
 [env("SMELTR_NO_GUI", "1")]
 [env("SMELTR_WORKER_LISTEN_ADDRESS", "127.0.0.1")]
-check-fuzz: need-nextest fips-dll && fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
+[env("TMPDIR", check_tmp / "check-fuzz")]
+[env("TMP", check_tmp / "check-fuzz")]
+[env("TEMP", check_tmp / "check-fuzz")]
+check-fuzz: need-nextest fips-dll (fresh-tmp "check-fuzz") && fuzz-gui fuzz-journey fuzz-pipeline fuzz-demo
     cargo nextest run --workspace -j {{test_threads}} -E "test(/fuzz/)"
 
 # The GUI fuzzer, `tests/gui/specs/gui-fuzz.spec.ts`, over more seeds than
 # `check-gui` gives it: 64. `SMELTR_FUZZ_SEED=n` replays one.
 [doc("The GUI fuzzer, over many seeds.")]
 [env("SMELTR_FUZZ_SEEDS", "64")]
-fuzz-gui: build-dev
+[env("TMPDIR", check_tmp / "fuzz-gui")]
+[env("TMP", check_tmp / "fuzz-gui")]
+[env("TEMP", check_tmp / "fuzz-gui")]
+fuzz-gui: build-dev (fresh-tmp "fuzz-gui")
     npm --prefix tests/gui install
     cd tests/gui && npx playwright test --project fuzz-coverage
 
@@ -377,7 +451,10 @@ fuzz-gui: build-dev
 [doc("The admin journey fuzzer, over many seeds.")]
 [env("SMELTR_FUZZ_SEEDS", "16")]
 [env("SMELTR_JOURNEY_MOVES", "104")]
-fuzz-journey: build-dev
+[env("TMPDIR", check_tmp / "fuzz-journey")]
+[env("TMP", check_tmp / "fuzz-journey")]
+[env("TEMP", check_tmp / "fuzz-journey")]
+fuzz-journey: build-dev (fresh-tmp "fuzz-journey")
     npm --prefix tests/gui install
     cd tests/gui && npx playwright test --project journey-coverage
 
@@ -387,7 +464,10 @@ fuzz-journey: build-dev
 [doc("The pipeline journey fuzzer, over many seeds.")]
 [env("SMELTR_FUZZ_SEEDS", "16")]
 [env("SMELTR_PIPELINE_MOVES", "100")]
-fuzz-pipeline: build-dev
+[env("TMPDIR", check_tmp / "fuzz-pipeline")]
+[env("TMP", check_tmp / "fuzz-pipeline")]
+[env("TEMP", check_tmp / "fuzz-pipeline")]
+fuzz-pipeline: build-dev (fresh-tmp "fuzz-pipeline")
     npm --prefix tests/gui install
     cd tests/gui && npx playwright test --project pipeline-coverage
 
@@ -395,7 +475,10 @@ fuzz-pipeline: build-dev
 # against its recording: `tests/gui/specs/demo-fuzz.spec.ts`.
 [doc("Everything a visitor can reach in the website demo, against its recording.")]
 [env("SMELTR_FUZZ_DEMO", "1")]
-fuzz-demo: build-dev
+[env("TMPDIR", check_tmp / "fuzz-demo")]
+[env("TMP", check_tmp / "fuzz-demo")]
+[env("TEMP", check_tmp / "fuzz-demo")]
+fuzz-demo: build-dev (fresh-tmp "fuzz-demo")
     npm --prefix tests/gui install
     cd tests/gui && npx playwright test --project demo
 
@@ -406,7 +489,8 @@ fuzz-demo: build-dev
 # `package.json`, and it never writes one. It empties `node_modules` first, so
 # a dev server running from it breaks.
 
-# prettier, svelte-check/tsc, the production build and the frontend tests.
+# prettier, svelte-check/tsc, the production build and the frontend tests, then
+# tsc and prettier over the GUI's Playwright tests, whose types reach the GUI's.
 [private]
 check-frontend: need-node
     npm --prefix gui-frontend ci
@@ -414,6 +498,8 @@ check-frontend: need-node
     npm --prefix gui-frontend run check
     npm --prefix gui-frontend run build -- --outDir ../target/gui-check --emptyOutDir
     npm --prefix gui-frontend test
+    npm --prefix tests/gui ci
+    npm --prefix tests/gui run check
 
 # Needs cargo-deny, and the network for the advisory database. A new advisory
 # fails this with no change here.
@@ -429,7 +515,7 @@ uap-refresh:
     curl -fsSL https://raw.githubusercontent.com/ua-parser/uap-core/master/regexes.yaml -o src/ops/useragent/regexes.yaml
 
 # The ECS and OCSF releases the Add schema dialog offers built in (`schema::standard`), as
-# `just schemas-refresh 9.5.0 1.9.0 1.3.0`: ECS's fields.csv at that tag, and each OCSF release compiled and cut.
+# `just schemas-refresh 9.5.0 1.10.0 1.3.0`: ECS's fields.csv at that tag, and each OCSF release compiled and cut.
 [private]
 schemas-refresh ecs +ocsf:
     tools/schema-standards/refresh {{ecs}} {{ocsf}}
@@ -485,13 +571,17 @@ live-up: need-docker
     docker compose -f tests/live/compose.live.yaml exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --create --if-not-exists --topic budget-b --partitions 4 --replication-factor 1
     docker compose -f tests/live/compose.live.yaml exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --create --if-not-exists --topic budget-c --partitions 4 --replication-factor 1
 
+# `check-all`, then every live test that asserts behavior.
+[group("dev")]
+check-live: check-all live-tests
+
 # `SMELTR_LIVE_TESTS=required`: without it a missing service makes the
 # live tests skip, and a skipped test reports `ok`. Only the suites that
 # assert behavior; the measurement suites assert on timings. The tests
 # share one broker, hence `--test-threads` and one suite at a time.
 # Services stay up afterward; `just down` clears them.
 
-# `check-all`, plus every live test that asserts behavior.
+# Every live test that asserts behavior, without `check-all`. The nightly check runs the two on separate runners.
 [group("dev")]
 [env("KAFKA_TEST_BROKERS", "localhost:19092")]
 [env("ES_TEST_URL", "http://localhost:9200")]
@@ -529,50 +619,53 @@ live-up: need-docker
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:d0a9e379c0c588befb0e427db17ca9731751d281f32c6cb1a90a1277b680bdad")]
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
 [env("SMELTR_LIVE_TESTS", "required")]
-check-live: live-up check-all
-    cargo test --test integration kafka_tests:: -- --test-threads=4
-    cargo test --test integration kafka_fuzz::
-    cargo test --test integration kafka_destination_fuzz::live_
-    cargo test --test integration kafka_avro_fuzz::live_
-    cargo test --test integration worker_tests:: -- --test-threads=4
-    cargo test --test integration elastic_live_tests:: -- --test-threads=4
-    cargo test --test integration splunk_live_tests:: -- --test-threads=4
-    cargo test --test integration elastic_fuzz::live_
-    cargo test --test integration splunk_fuzz::live_
-    cargo test --test integration http_fuzz::live_
-    cargo test --test integration s2s_live_tests::
-    cargo test --test integration s2s_receiver_fuzz::live_
-    cargo test --test integration objects_live_tests:: -- --test-threads=4
-    cargo test --test integration objects_fuzz::live_ -- --test-threads=4
-    cargo test --test integration object_source_fuzz::live_ -- --test-threads=7
-    cargo test --test integration iceberg_live_tests::
-    cargo test --test integration iceberg_live_fuzz::
-    cargo test --test integration delta_live_tests::
-    cargo test --test integration delta_live_fuzz::
-    cargo test --test integration event_hubs_live_fuzz::
-    cargo test --lib io::sftp::tests::live_ -- --test-threads=4
-    cargo test --test integration git_remote_live_tests:: -- --test-threads=4
-    cargo test --test integration postgres_live_tests:: -- --test-threads=4
-    cargo test --test integration mysql_live_tests:: -- --test-threads=4
-    cargo test --test integration sql_live_fuzz::
-    cargo test --test integration receiver_tests::an_opentelemetry_
-    cargo test --test integration otlp_receiver_fuzz::live_
-    cargo test --test integration otlp_destination_fuzz::live_
-    cargo test --test integration receiver_tests::prometheus_
-    cargo test --test integration remote_write_tests::prometheus_
-    cargo test --test integration prometheus_receiver_fuzz::live_
-    cargo test --test integration remote_write_fuzz::prometheus_
-    cargo test --test integration hec_receiver_fuzz::live_
-    cargo test --test integration http_receiver_fuzz::live_
-    cargo test --test integration receiver_tests::elastic_
-    cargo test --test integration elastic_receiver_fuzz::live_
-    cargo test --test integration syslog_receiver_tests::a_real_
-    cargo test --test integration syslog_receiver_fuzz::live_
-    cargo test --test integration socket_receiver_fuzz::live_
-    cargo test --test integration okta_live_tests:: -- --ignored
-    cargo test --test integration log_analytics_fuzz::live_ -- --ignored
-    cargo test --test integration gate_tests::live_ -- --test-threads=4
-    cargo test --test integration acme_live_tests:: -- --test-threads=1
+live-tests: live-up
+    #!/usr/bin/env bash
+    # Every line runs, whichever failed before it, so one failure hides no other; the recipe fails at the end.
+    failed=()
+    t() { "$@" || failed+=("$*"); }
+    t cargo test --test integration kafka_tests:: -- --test-threads=4
+    t cargo test --test integration kafka_fuzz::
+    t cargo test --test integration kafka_destination_fuzz::live_
+    t cargo test --test integration kafka_avro_fuzz::live_
+    t cargo test --test integration worker_tests:: -- --test-threads=4
+    t cargo test --test integration elastic_live_tests:: -- --test-threads=4
+    t cargo test --test integration splunk_live_tests:: -- --test-threads=4
+    t cargo test --test integration elastic_fuzz::live_
+    t cargo test --test integration splunk_fuzz::live_
+    t cargo test --test integration http_fuzz::live_
+    t cargo test --test integration s2s_live_tests::
+    t cargo test --test integration s2s_receiver_fuzz::live_
+    t cargo test --test integration objects_live_tests:: -- --test-threads=4
+    t cargo test --test integration objects_fuzz::live_ -- --test-threads=4
+    t cargo test --test integration object_source_fuzz::live_ -- --test-threads=7
+    t cargo test --test integration iceberg_live_tests::
+    t cargo test --test integration iceberg_live_fuzz::
+    t cargo test --test integration delta_live_tests::
+    t cargo test --test integration delta_live_fuzz::
+    t cargo test --test integration event_hubs_live_fuzz::
+    t cargo test --lib io::sftp::tests::live_ -- --test-threads=4
+    t cargo test --test integration git_remote_live_tests:: -- --test-threads=4
+    t cargo test --test integration postgres_live_tests:: -- --test-threads=4
+    t cargo test --test integration mysql_live_tests:: -- --test-threads=4
+    t cargo test --test integration sql_live_fuzz::
+    t cargo test --test integration receiver_tests::an_opentelemetry_
+    t cargo test --test integration otlp_receiver_fuzz::live_
+    t cargo test --test integration otlp_destination_fuzz::live_
+    t cargo test --test integration receiver_tests::prometheus_
+    t cargo test --test integration remote_write_tests::prometheus_
+    t cargo test --test integration prometheus_receiver_fuzz::live_
+    t cargo test --test integration remote_write_fuzz::prometheus_
+    t cargo test --test integration hec_receiver_fuzz::live_
+    t cargo test --test integration http_receiver_fuzz::live_
+    t cargo test --test integration receiver_tests::elastic_
+    t cargo test --test integration elastic_receiver_fuzz::live_
+    t cargo test --test integration syslog_receiver_tests::a_real_
+    t cargo test --test integration syslog_receiver_fuzz::live_
+    t cargo test --test integration socket_receiver_fuzz::live_
+    t cargo test --test integration gate_tests::live_ -- --test-threads=4
+    t cargo test --test integration acme_live_tests:: -- --test-threads=1
+    [ ${#failed[@]} = 0 ] || { printf 'failed: %s\n' "${failed[@]}"; exit 1; }
 
 # A KDC and a broker that demands GSSAPI, for the Kerberos tests. Needs
 # `krb5-kdc krb5-admin-server krb5-user` and a JRE; the scripts say what
@@ -583,14 +676,16 @@ check-live: live-up check-all
 kerberos-up:
     ./tests/kerberos/up.sh
 
-# The Kerberos tests, against a KDC and broker started fresh.
+# The Kerberos tests, against a KDC and broker started fresh. A `kinit` that only records it ran comes first on PATH,
+# and the credential cache is the in-memory one `main` sets, so the ticket the tests sign in with is one smeltr got
+# itself.
 [group("dev")]
 check-kerberos: kerberos-up
-    set -a && . /tmp/krb/env && set +a && SMELTR_LIVE_TESTS=required cargo test --test integration kerberos_tests::
+    rm -f /tmp/krb/kinit-ran
+    set -a && . /tmp/krb/env && set +a && PATH="$PWD/tests/kerberos/no-kinit:$PATH" KRB5CCNAME=MEMORY:smeltr SMELTR_KINIT_RAN=/tmp/krb/kinit-ran SMELTR_LIVE_TESTS=required cargo test --test integration kerberos_tests::
 
 # Reads a real Okta org's System Log, by API token and as a service app with
-# DPoP: the one check of what Okta itself takes. `check-live` runs it too;
-# `check` never does. Needs OKTA_ORG, OKTA_TOKEN, OKTA_CLIENT_ID and
+# DPoP: the one check of what Okta itself takes. No other check runs it. Needs OKTA_ORG, OKTA_TOKEN, OKTA_CLIENT_ID and
 # OKTA_PRIVATE_KEY (PEM, or that PEM in base64 on one line), from an Okta org
 # with an API Services app granted okta.logs.read and the Read-only
 # Administrator role. OKTA_KEY_ID names its key when it holds several.
@@ -598,8 +693,7 @@ check-okta:
     SMELTR_LIVE_TESTS=required cargo test --test integration okta_live_tests:: -- --ignored
 
 # What a real Log Analytics workspace takes from smeltr: rows
-# sent to a data collection rule, queried back. `check-live` runs it too;
-# `check` never does. Needs LOG_ANALYTICS_TEST_ENDPOINT (the rule's logs ingestion
+# sent to a data collection rule, queried back. No other check runs it. Needs LOG_ANALYTICS_TEST_ENDPOINT (the rule's logs ingestion
 # endpoint), LOG_ANALYTICS_TEST_RULE_ID, LOG_ANALYTICS_TEST_STREAM, LOG_ANALYTICS_TEST_TABLE
 # (a table with TimeGenerated, Tag and Message columns, which the stream fills
 # as it is), LOG_ANALYTICS_TEST_WORKSPACE (the workspace's id), and
@@ -626,7 +720,7 @@ check-tls: tls-up
 
 # Every profiling suite, with its numbers. One at a time, since they time a
 # thread against a whole machine. The suites that need no services run first,
-# so their numbers print before Kafka is started. tick-profile and flush-cost measure the
+# so their numbers print before Kafka is started. tick-profile measures the
 # Kafka hop. panos-ecs-profile is the reference workload, PAN-OS syslog
 # normalized to ECS, stage by stage and against thread count. logs-cost is what
 # a call site pays to raise a log, and memory-budget-cost what the memory
@@ -640,9 +734,17 @@ check-tls: tls-up
 [env("ES_TEST_URL", "http://localhost:9200")]
 [env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
 measure:
-    cargo test --profile dist --test panos-ecs-profile --test logs-cost --test memory-budget-cost --test record-cost --test guard-cost -- --ignored --nocapture --test-threads=1
+    cargo test --profile optimized --test panos-ecs-profile --test logs-cost --test memory-budget-cost --test record-cost --test guard-cost -- --ignored --nocapture --test-threads=1
     just live-up
-    cargo test --profile dist --test tick-profile --test flush-cost -- --test-threads=1 --nocapture
+    cargo test --profile optimized --test tick-profile -- --test-threads=1 --nocapture
+
+# The transform's work alone at each count of threads in `BENCH_THREADS` (1,2,4 when unset), each a copy of a
+# reference pipeline: whether this host's hyperthreads add throughput. Needs no services.
+[doc("The transform's work alone at each thread count in BENCH_THREADS.")]
+[group("dev")]
+[env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
+thread-scaling:
+    cargo test --profile optimized --test thread-scaling -- --ignored --exact thread_scaling --nocapture
 
 # A row per reference pipeline in the log `BENCH_LOG` names, HEAD against the
 # pinned reference, and the ratio chart beside it as an .svg. Run daily.
@@ -654,9 +756,11 @@ bench-log:
 
 # Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated, over
 # the link bench/network describes and over none. Needs a kernel with sch_netem; the services' containers are shaped
-# and kept off the transform cores. `CONNECTOR` picks the rows whose name holds it, `CONNECTOR_ROWS` (1,000,000) sets
-# their size, `CONNECTOR_LINK=bare` runs only the bare link, and `CONNECTOR_THREADS=1,2,4` runs each row at each
-# count of transform threads (1 when unset).
+# and kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, `CONNECTOR_ROWS` (1,000,000) sets
+# their size, `CONNECTOR_LINK=bare` runs only the bare link, `CONNECTOR_THREADS=1,2,4` runs each row on each
+# count of cores, a transform thread for each (1 when unset), `CONNECTOR_GZIP` gzips the files the object sources
+# read, `CONNECTOR_PIN=thread` keeps each transform thread alone on its core, and `CONNECTOR_PIN=off` pins nothing,
+# so every thread and service shares every core.
 [doc("Each source and destination timed alone through the worker, over a shaped link and a bare one.")]
 [group("dev")]
 [env("KAFKA_TEST_BROKERS", "localhost:19092")]
@@ -667,6 +771,7 @@ bench-log:
 [env("SPLUNK_TEST_API", "http://localhost:8089")]
 [env("SPLUNK_TEST_AUTH", "admin:smeltr-live-1")]
 [env("S3_TEST_ENDPOINT", "http://localhost:4566")]
+[env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
 [env("ICEBERG_TEST_CATALOG", "http://localhost:8181")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
 [env("AZURE_TEST_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1")]
@@ -679,7 +784,23 @@ bench-log:
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
 connector-speed: live-up
-    cargo test --profile dist --test connector-speed -- --ignored --exact speed --nocapture
+    cargo test --profile optimized --test connector-speed -- --ignored --exact speed --nocapture
+
+# Smeltr beside Logstash, Vector and NiFi: each engine in a container on the same cores and memory, fed the same
+# records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and
+# `ENGINE_TRANSPORTS` (http, kafka) pick by name,
+# `ENGINE_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (2,000,000) is how
+# many records the harness's Kafka ceiling and the S3 bucket each hold (each run times what its engine delivered in 30 seconds at its last run), `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
+# memory.
+[doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
+[group("dev")]
+engine-speed:
+    cargo test --profile optimized --test connector-speed -- --ignored --exact engines::speed --nocapture
+
+# Build the benchmarks: they are `test = false` targets, which no check builds.
+[doc("Build every benchmark.")]
+build-benches: need-rust (need "jq" "Install jq: it lists the benchmarks.")
+    cargo build $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "smeltr") | .targets[] | select(.kind == ["test"] and .test == false) | "--test " + .name')
 
 # Stop the live services and the Kerberos and TLS brokers, and discard their
 # data. A line that fails, for a rig that is not up or a Docker that is not
@@ -707,14 +828,14 @@ run-dev: build-dev
 # Frontends, then an optimized binary, started.
 [unix]
 run: frontends
-    cargo run --release --bin smeltr
+    cargo run --profile optimized --bin smeltr
 
 # Windows loads the AWS-LC FIPS module from a DLL beside the binary (`tools/fips-dll.ps1`).
 [windows]
 run: frontends
-    cargo build --release --bin smeltr
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools/fips-dll.ps1 "{{ env('CARGO_TARGET_DIR', 'target') }}/release"
-    cargo run --release --bin smeltr
+    cargo build --profile optimized --bin smeltr
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/fips-dll.ps1 "{{ env('CARGO_TARGET_DIR', 'target') }}/optimized"
+    cargo run --profile optimized --bin smeltr
 
 # Each test starts its own leader and workers from empty data directories, so
 # they run side by side. Arguments go to Playwright: a file, `-g <title>`,
@@ -723,7 +844,10 @@ run: frontends
 [group("dev")]
 [unix]
 [positional-arguments]
-check-gui *args: build-dev
+[env("TMPDIR", check_tmp / "check-gui")]
+[env("TMP", check_tmp / "check-gui")]
+[env("TEMP", check_tmp / "check-gui")]
+check-gui *args: build-dev (fresh-tmp "check-gui")
     npm --prefix tests/gui install
     npm --prefix tests/gui run format:check
     cd tests/gui && npx playwright test "$@"

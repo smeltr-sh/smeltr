@@ -23,8 +23,9 @@ use crate::core::error::{ExceptionKind, Read};
 use crate::core::id::SlotId;
 use crate::core::keys::Keys;
 use crate::core::tally::FieldSeen;
-use crate::core::variant::{self, Value};
+use crate::core::variant::{self, Encoded, Value};
 use crate::format::json::MAX_NESTING;
+use crate::format::json_scan;
 use crate::format::tag::{self, Suggestion, Tag};
 use crate::format::typed::{self, Cell, Slot, TypedBuilder};
 use crate::plan::compile::{Output, ParseObject};
@@ -49,14 +50,14 @@ pub enum Step {
 /// The keys the schemas a pipeline produces type, under a dynamic parse's target, as a tree of names: a key the parse
 /// lays into the unclaimed fields at one of them is converted to its type as it is laid.
 #[derive(Debug, Default)]
-pub struct SchemaKeys {
+pub(crate) struct SchemaKeys {
     /// Each name's keys, and its type where a schema types it. The first is the target's.
     nodes: Vec<(std::collections::HashMap<String, usize>, Option<DataType>)>,
 }
 
 impl SchemaKeys {
     /// The tree of `typed`, each a name under the target and its type. `None` where `typed` is empty.
-    pub fn new(typed: impl IntoIterator<Item = (String, DataType)>) -> Option<SchemaKeys> {
+    pub(crate) fn new(typed: impl IntoIterator<Item = (String, DataType)>) -> Option<SchemaKeys> {
         let mut keys = SchemaKeys {
             nodes: vec![Default::default()],
         };
@@ -82,6 +83,10 @@ impl SchemaKeys {
 #[derive(Default)]
 struct Node {
     children: Keys<String, usize>,
+    /// Indexed by the last key entered (0 for none, `i + 1` for the child at `i`): the position among `children` of
+    /// the key that came next that last time. It is checked first: when records hold their keys in one order, it finds
+    /// each with one comparison.
+    follows: Vec<usize>,
     /// The declared field at this name.
     leaf: Option<usize>,
     /// The object at this name that takes the keys under it no node names.
@@ -102,6 +107,8 @@ struct Frame {
     tally_only: bool,
     /// The name in `Spread::schema` the walk is at, where it names one.
     schema: Option<usize>,
+    /// The position among its node's children of the last key entered under it, plus one; 0 before any.
+    last: usize,
 }
 
 /// An object the parse lays keys into.
@@ -135,15 +142,15 @@ impl Discovered {
     }
 
     /// Each leaf of the encoded value `b`, at `name` and the names under it.
-    fn saw_all(&mut self, name: String, b: &[u8]) {
-        match variant::read(b) {
+    fn saw_all(&mut self, name: String, v: Encoded) {
+        match variant::read(v) {
             Value::Object(entries) => {
                 for (k, v) in entries {
                     self.saw_all(tree::child(&name, k), v);
                 }
             }
             _ => {
-                if let Some(tag) = tag::decode(b) {
+                if let Some(tag) = tag::decode(v) {
                     self.saw(name, &tag);
                 }
             }
@@ -153,7 +160,7 @@ impl Discovered {
 
 /// One batch's walk. `'d` is the batch's lifetime: a staged key or value may borrow straight from a row's bytes or
 /// from an object's prior unclaimed fields, so `collapse` must run before that borrow ends.
-pub struct Spread<'d> {
+pub(crate) struct Spread<'d> {
     nodes: Vec<Node>,
     fields: Vec<(SlotId, DataType, String, TypedBuilder)>,
     objects: Vec<Unclaimed<'d>>,
@@ -184,7 +191,7 @@ pub struct Spread<'d> {
     /// parse's exception.
     converts: bool,
     /// What the row just scanned lost, which `parse_batch` marks.
-    pub lost: Lost,
+    pub(crate) lost: Lost,
     /// The keys a produced schema types: a value laid at one of them is converted to its type.
     schema: Option<std::sync::Arc<SchemaKeys>>,
     /// Rows where a value laid at a key `schema` types did not fit its type, with the key, the value and the type.
@@ -197,17 +204,17 @@ pub struct Spread<'d> {
 
 /// What a row's read lost. Each is a warning on the row.
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
-pub struct Lost {
+pub(crate) struct Lost {
     /// Text that names no character became U+FFFD.
-    pub replaced: bool,
+    pub(crate) replaced: bool,
     /// A number an f64 cannot hold became no value.
-    pub non_finite: bool,
+    pub(crate) non_finite: bool,
 }
 
 impl<'d> Spread<'d> {
     /// `objects` take the keys `fields` does not name; each one's `under` is read from `batch`. Where `ctx` tallies
     /// fields, for a preview, it also keeps what each unclaimed key held.
-    pub fn new(
+    fn new(
         rows: usize,
         fields: &[Output],
         objects: &[ParseObject],
@@ -240,12 +247,12 @@ impl<'d> Spread<'d> {
                 .and_then(|o| o.schema.clone()),
             misfits: Vec::new(),
             hint: 0,
-            now: ctx.now_micros,
+            now: ctx.now.as_micros(),
         };
         for (i, f) in fields.iter().enumerate() {
             let n = s.node_at(&f.name);
             s.nodes[n].leaf = Some(i);
-            let builder = TypedBuilder::new(&f.ty, f.time_source.as_ref(), ctx.now_micros);
+            let builder = TypedBuilder::new(&f.ty, f.time_source.as_ref(), ctx.now.as_micros(), rows, ctx.pool);
             s.fields.push((f.slot, f.ty.clone(), f.name.clone(), builder));
         }
         for (i, o) in objects.iter().enumerate() {
@@ -272,7 +279,7 @@ impl<'d> Spread<'d> {
             return n;
         }
         for key in tree::segments(name) {
-            n = match self.child(n, &key) {
+            n = match self.nodes[n].children.get(&key).copied() {
                 Some(c) => c,
                 None => {
                     let c = self.nodes.len();
@@ -285,8 +292,23 @@ impl<'d> Spread<'d> {
         n
     }
 
-    fn child(&self, n: usize, key: &str) -> Option<usize> {
-        self.nodes[n].children.get(key).copied()
+    /// The child of `n` at `key`, and its position. The key that followed the child `last` names (`Frame::last`) the
+    /// last time is tried first.
+    fn child_after(&mut self, n: usize, last: usize, key: &str) -> Option<(usize, usize)> {
+        let node = &mut self.nodes[n];
+        let predicted = node.follows.get(last).copied().unwrap_or(usize::MAX);
+        let at = match node.children.at(predicted) {
+            Some((k, _)) if k == key => predicted,
+            _ => {
+                let at = node.children.find(key)?;
+                if node.follows.len() <= last {
+                    node.follows.resize(last + 1, usize::MAX);
+                }
+                node.follows[last] = at;
+                at
+            }
+        };
+        node.children.at(at).map(|&(_, c)| (c, at))
     }
 
     /// The walk at the root, with no key entered.
@@ -301,11 +323,12 @@ impl<'d> Spread<'d> {
             home_depth: 0,
             tally_only: false,
             schema: self.schema.as_ref().map(|_| 0),
+            last: 0,
         });
     }
 
     /// Start walking row `row`, a row after the last one walked. A source calls it before the row's first key.
-    pub fn row(&mut self, row: usize, pool: &mut BufferPool) {
+    pub(crate) fn row(&mut self, row: usize, pool: &mut BufferPool) {
         while self.row < row {
             self.flush(pool);
             self.row += 1;
@@ -316,7 +339,7 @@ impl<'d> Spread<'d> {
 
     /// Enter `key` of the object the walk is at. `object` says the value is an object, which the walk can go into.
     /// Each `enter` is followed by the value the step asks for and then `leave`.
-    pub fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
+    pub(crate) fn enter(&mut self, key: Cow<'d, str>, object: bool) -> Step {
         let mut n = 1;
         if self.split_dots && key.contains('.') {
             n = 0;
@@ -338,7 +361,7 @@ impl<'d> Spread<'d> {
     }
 
     /// Leave the key `enter` entered last.
-    pub fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         let n = self.groups.pop().expect("a key was entered");
         self.keys.truncate(self.keys.len() - n);
         self.frames.truncate(self.frames.len() - n);
@@ -348,10 +371,14 @@ impl<'d> Spread<'d> {
         let parent = *self.frames.last().expect("the root's frame");
         let depth = self.keys.len();
         // Past the nesting bound the rest of a name is one key, which no node names.
-        let node = match depth + 1 < MAX_NESTING {
-            true => parent.node.and_then(|n| self.child(n, &key)),
+        let found = match depth + 1 < MAX_NESTING {
+            true => parent.node.and_then(|n| self.child_after(n, parent.last, &key)),
             false => None,
         };
+        if let Some((_, at)) = found {
+            self.frames.last_mut().expect("the root's frame").last = at + 1;
+        }
+        let node = found.map(|(c, _)| c);
         let (home, home_depth) = match node.and_then(|n| self.nodes[n].object) {
             Some(o) => (Some(o), depth + 1),
             None => (parent.home, parent.home_depth),
@@ -366,6 +393,7 @@ impl<'d> Spread<'d> {
             home_depth,
             tally_only: parent.tally_only,
             schema,
+            last: 0,
         });
         self.keys.push(key);
         check();
@@ -409,13 +437,13 @@ impl<'d> Spread<'d> {
     }
 
     /// Where a declared leaf's value is written, whole.
-    pub fn whole<'s>(&'s mut self, pool: &'s mut BufferPool) -> Slot<'s> {
+    pub(crate) fn whole<'s>(&'s mut self, pool: &'s mut BufferPool) -> Slot<'s> {
         let i = self.stamped();
         Slot::new(&mut self.fields[i].3, self.row, pool)
     }
 
     /// Write a declared leaf's scalar value.
-    pub fn whole_scalar(&mut self, tag: &Tag<'_>, pool: &mut BufferPool) {
+    pub(crate) fn whole_scalar(&mut self, tag: &Tag<'_>, pool: &mut BufferPool) {
         let i = self.stamped();
         self.fields[i].3.set(self.row, Cell::Tag(tag), pool);
     }
@@ -430,7 +458,7 @@ impl<'d> Spread<'d> {
     }
 
     /// A key repeats at `path` inside the value at the walk's key: a contradiction, where the parse keeps that key.
-    pub fn repeated(&mut self, path: &[Cow<'_, str>]) {
+    pub(crate) fn repeated(&mut self, path: &[Cow<'_, str>]) {
         let f = *self.frames.last().expect("a key was entered");
         let leaf = f.node.and_then(|n| self.nodes[n].leaf);
         if f.tally_only || leaf.is_some_and(|i| !keeps(&self.fields[i].1, path)) {
@@ -443,7 +471,7 @@ impl<'d> Spread<'d> {
     }
 
     /// A declared leaf's value, as text: straight into its builder.
-    pub fn text(&mut self, text: &str, quoted: bool, pool: &mut BufferPool) {
+    pub(crate) fn text(&mut self, text: &str, quoted: bool, pool: &mut BufferPool) {
         let i = self.leaf();
         if self.stamp() {
             self.contradicted();
@@ -458,29 +486,29 @@ impl<'d> Spread<'d> {
 
     /// Stage text for field `index` of the `fields` `new` was given, on the row being walked: for a parser whose
     /// names its configuration fixes, which resolves each once.
-    pub fn set_text_at(&mut self, index: usize, text: &str, quoted: bool, pool: &mut BufferPool) {
+    pub(crate) fn set_text_at(&mut self, index: usize, text: &str, quoted: bool, pool: &mut BufferPool) {
         self.fields[index].3.set(self.row, Cell::Text { text, quoted }, pool);
     }
 
     /// The buffer a `Copy` value's encoding is written into, how many keys deep it sits (an object the value holds
     /// has its keys at that depth), and whether a key under it splits at its dots.
-    pub fn copy(&mut self) -> (&mut Vec<u8>, usize, bool) {
+    pub(crate) fn copy(&mut self) -> (&mut Vec<u8>, usize, bool) {
         self.copy_start = self.arena.len();
         (&mut self.arena, self.keys.len(), self.split_dots)
     }
 
     /// The value written since `copy` is not kept: it was null, or the source walks it instead.
-    pub fn uncopy(&mut self) {
+    pub(crate) fn uncopy(&mut self) {
         self.arena.truncate(self.copy_start);
     }
 
     /// Lay the value written since `copy`.
-    pub fn copied(&mut self) {
+    pub(crate) fn copied(&mut self) {
         self.lay(None);
     }
 
     /// A `Copy` value that is text.
-    pub fn copy_text(&mut self, text: &str, quoted: bool) {
+    pub(crate) fn copy_text(&mut self, text: &str, quoted: bool) {
         let guess = self.discovered.is_some().then(|| text_tag(text, quoted));
         variant::put_str(self.copy().0, text);
         self.lay(guess);
@@ -495,7 +523,7 @@ impl<'d> Spread<'d> {
             let name = spelled(&self.keys);
             match &guess {
                 Some(g) => discovered.saw(name, g),
-                None => discovered.saw_all(name, &self.arena[range.clone()]),
+                None => discovered.saw_all(name, Encoded::check(&self.arena[range.clone()])),
             }
         }
         if f.tally_only {
@@ -519,7 +547,7 @@ impl<'d> Spread<'d> {
     /// Converts the value at `range` of the arena in place to `to`, the schema's type for the walk's key. A value that
     /// does not fit becomes null and is a misfit on the row. A value already of type `to` is left as it is.
     fn convert(&mut self, range: Range<usize>, to: &DataType) -> Range<usize> {
-        let Some(tag) = tag::decode(&self.arena[range.clone()]) else {
+        let Some(tag) = tag::decode(Encoded::check(&self.arena[range.clone()])) else {
             return range;
         };
         let already = matches!(
@@ -535,7 +563,7 @@ impl<'d> Spread<'d> {
         }
         let mut out = Vec::new();
         if !typed::encode_as(&tag, to, &mut self.hint, self.now, &mut out) {
-            let value = tag::json_text(&self.arena[range.clone()]);
+            let value = tag::json_text(Encoded::check(&self.arena[range.clone()]));
             self.misfits.push((self.row, spelled(&self.keys), value, to.clone()));
         }
         self.arena.truncate(range.start);
@@ -580,10 +608,10 @@ impl<'d> Spread<'d> {
                 }
                 Step::Whole => tag::emit(v, &mut self.whole(pool)),
                 Step::Copy => {
-                    self.copy().0.extend_from_slice(v);
+                    self.copy().0.extend_from_slice(v.bytes());
                     self.copied();
                 }
-                Step::Refused => self.refused(|out| out.extend_from_slice(v)),
+                Step::Refused => self.refused(v),
                 Step::Skip => {}
             }
             self.leave();
@@ -611,11 +639,10 @@ impl<'d> Spread<'d> {
         hit
     }
 
-    /// The value of the key `enter` just refused, which `encode` writes encoded.
-    pub fn refused(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
-        let mut bytes = Vec::new();
-        encode(&mut bytes);
-        self.not_objects.last_mut().expect("a refused key").3 = Some(tag::json_text(&bytes));
+    /// The value that arrived at the key `enter` just refused, where the schema declares an object: kept so the row's
+    /// mark can show it.
+    pub(crate) fn refused(&mut self, value: Encoded) {
+        self.not_objects.last_mut().expect("a refused key").3 = Some(tag::json_text(value));
     }
 
     fn contradicted(&mut self) {
@@ -654,13 +681,15 @@ impl<'d> Spread<'d> {
             if o.seeded && o.stage.keys.len() > 0 {
                 self.out.clear();
                 if o.stage.write(&self.arena, &mut self.out) > 0 {
-                    o.builder.push_grow(pool, &self.out);
+                    // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                    let written = unsafe { Encoded::unchecked(&self.out) };
+                    o.builder.push_encoded(pool, written);
                 } else {
                     o.builder.push_null();
                 }
             } else {
                 match o.prior.and_then(|p| p.variant().ok()) {
-                    Some(v) if v.validity.is_valid(self.row) => o.builder.push_grow(pool, v.get(self.row)),
+                    Some(v) if v.validity.is_valid(self.row) => o.builder.push_encoded(pool, v.get(self.row)),
                     _ => o.builder.push_null(),
                 }
             }
@@ -674,7 +703,7 @@ impl<'d> Spread<'d> {
     /// `UnparsableField` on that row, and each row whose keys contradict as a `KeyContradiction`. Each object's
     /// unclaimed fields are last: one object per row of the keys laid there, null where a row has none.
     /// Each exception names what it read under `input`.
-    pub fn collapse(mut self, ctx: &mut Ctx, input: SlotId) -> Vec<(SlotId, Column)> {
+    fn collapse(mut self, ctx: &mut Ctx, input: SlotId) -> Vec<(SlotId, Column)> {
         while self.row < self.rows {
             self.flush(ctx.pool);
             self.row += 1;
@@ -682,7 +711,7 @@ impl<'d> Spread<'d> {
         for (row, key) in std::mem::take(&mut self.contradictions) {
             let read = vec![Read::new(Some((input, key.clone())), None)];
             ctx.errors
-                .raise(row, ctx.function, None, ExceptionKind::KeyContradiction { key })
+                .raise(row, Some(ctx.function), None, ExceptionKind::KeyContradiction { key })
                 .read = read;
         }
         for (row, n, key, value) in std::mem::take(&mut self.not_objects) {
@@ -753,7 +782,7 @@ impl<'d> Spread<'d> {
 /// Whether each row is selected by `guard` and kept by `live` (`Instr::live`); a missing one selects every row. A
 /// parser visits only these: a row it skips lays nothing, so its unclaimed fields stay as they were and its fields are
 /// null. The guard's blend discards that null, and the serializer never reads a dropped row.
-pub fn selected(batch: &Batch, guard: Option<SlotId>, live: Option<SlotId>) -> Vec<bool> {
+pub(crate) fn selected(batch: &Batch, guard: Option<SlotId>, live: Option<SlotId>) -> Vec<bool> {
     let mut rows = vec![true; batch.rows()];
     for mask in [guard, live].into_iter().flatten() {
         let mask = batch.peek(mask).bool().expect("a guard is Bool");
@@ -766,7 +795,7 @@ pub fn selected(batch: &Batch, guard: Option<SlotId>, live: Option<SlotId>) -> V
 
 /// One format's reading of a row into a `Spread`. A scanner is made once per batch, which is where its format's
 /// per-batch setup goes.
-pub trait Scanner {
+pub(crate) trait Scanner {
     /// The parser's name, as the pipeline calls it.
     const NAME: &'static str;
     /// What a row's scan reuses from the last row's, borrowing the row's bytes.
@@ -794,7 +823,7 @@ pub trait Scanner {
 
 /// Scan every row `taken` selects into `outputs` and the unclaimed fields of `objects`. A row that does not parse is
 /// marked on `input_slot`: a parse exception or, for a variant, a refused conversion.
-pub fn parse_batch<S: Scanner>(
+pub(crate) fn parse_batch<S: Scanner>(
     scanner: S,
     input_slot: SlotId,
     outputs: &[Output],
@@ -844,7 +873,7 @@ pub fn parse_batch<S: Scanner>(
 /// A parse of `ParserKind::Variant`: each row's variant laid into the outputs and the unclaimed fields as a parse lays
 /// its keys. A value that does not fit the type its name declares is a refused conversion, and so is a row that holds
 /// a value that is not an object. A null row lays nothing.
-pub struct Variant;
+pub(crate) struct Variant;
 
 impl Scanner for Variant {
     const NAME: &'static str = "";
@@ -898,14 +927,22 @@ fn stage_path<'k, 'd>(keys: &'k [Cow<'d, str>], home_depth: usize) -> Cow<'k, [C
 #[derive(Clone)]
 enum Bytes<'d> {
     Arena(Range<usize>),
-    Ref(&'d [u8]),
+    Ref(Encoded<'d>),
 }
 
 impl<'d> Bytes<'d> {
     fn get<'a>(&'a self, arena: &'a [u8]) -> &'a [u8] {
         match self {
             Bytes::Arena(r) => &arena[r.clone()],
-            Bytes::Ref(b) => b,
+            Bytes::Ref(v) => v.bytes(),
+        }
+    }
+
+    /// The value, to read. Bytes in the arena are a source's to write, so they are checked here.
+    fn read<'a>(&'a self, arena: &'a [u8]) -> Encoded<'a> {
+        match self {
+            Bytes::Arena(r) => Encoded::check(&arena[r.clone()]),
+            Bytes::Ref(v) => *v,
         }
     }
 }
@@ -928,17 +965,17 @@ impl<'d> Stage<'d> {
         let mut stage = Stage::default();
         match b {
             Bytes::Ref(r) => {
-                if let Value::Object(entries) = variant::read(r) {
+                if let Value::Object(entries) = variant::read(*r) {
                     for (k, v) in entries {
                         stage.push(Cow::Borrowed(k), fresh, Held::Bytes(Bytes::Ref(v)));
                     }
                 }
             }
             Bytes::Arena(range) => {
-                if let Value::Object(entries) = variant::read(&arena[range.clone()]) {
+                if let Value::Object(entries) = variant::read(Encoded::check(&arena[range.clone()])) {
                     for (k, v) in entries {
-                        let at = v.as_ptr() as usize - arena.as_ptr() as usize;
-                        let held = Held::Bytes(Bytes::Arena(at..at + v.len()));
+                        let at = v.bytes().as_ptr() as usize - arena.as_ptr() as usize;
+                        let held = Held::Bytes(Bytes::Arena(at..at + v.bytes().len()));
                         stage.push(Cow::Owned(k.to_string()), fresh, held);
                     }
                 }
@@ -970,7 +1007,7 @@ impl<'d> Stage<'d> {
                 let (_, (fresh, held)) = self.keys.at_mut(i).expect("a found key is held");
                 let mut hit = false;
                 if let Held::Bytes(b) = held {
-                    hit = *fresh && !variant::is_object(b.get(arena));
+                    hit = *fresh && !variant::is_object(b.read(arena));
                     *held = Held::Object(Stage::of(b, *fresh, arena));
                 }
                 *fresh = true;
@@ -993,7 +1030,7 @@ impl<'d> Stage<'d> {
             _ if rest.is_empty() => true,
             Held::Object(inner) => inner.holds(rest, arena),
             Held::Bytes(b) => {
-                let mut b = b.get(arena);
+                let mut b = b.read(arena);
                 for k in rest {
                     match variant::member(b, k) {
                         Some(m) => b = m,
@@ -1059,7 +1096,7 @@ fn keeps(mut ty: &DataType, path: &[Cow<'_, str>]) -> bool {
 
 /// This row's raw bytes, or `None` when there is nothing to parse: a null row, a variant row that holds no
 /// string, or an input column that is not text-shaped at all.
-pub fn row_bytes(col: &Column, row: usize) -> Option<&[u8]> {
+pub(crate) fn row_bytes(col: &Column, row: usize) -> Option<&[u8]> {
     if let Ok(v) = col.variant() {
         return match v.validity.is_valid(row).then(|| variant::read(v.get(row)))? {
             Value::Str(s) => Some(s.as_bytes()),
@@ -1093,61 +1130,7 @@ pub fn sniff_scalar(text: &[u8]) -> Tag<'_> {
     let Ok(s) = std::str::from_utf8(text) else {
         return Tag::Str(Cow::Owned(String::from_utf8_lossy(text).into_owned()));
     };
-    if json_shaped_number(s) {
-        if let Ok(i) = s.parse::<i64>() {
-            return Tag::I64(i);
-        }
-        if let Ok(f) = s.parse::<f64>()
-            && f.is_finite()
-        {
-            return Tag::F64(f);
-        }
-    }
-    Tag::Str(Cow::Borrowed(s))
-}
-
-/// Whether `s` is exactly a JSON number: optional `-`, no leading zero unless the integer part is `0`, optional
-/// `.digits`, optional exponent.
-fn json_shaped_number(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    if b.first() == Some(&b'-') {
-        i += 1;
-    }
-    match b.get(i) {
-        Some(b'0') => i += 1,
-        Some(c) if c.is_ascii_digit() => {
-            i += 1;
-            while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-                i += 1;
-            }
-        }
-        _ => return false,
-    }
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let start = i;
-        while matches!(b.get(i), Some(c) if c.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    i == b.len() && !b.is_empty()
+    json_scan::number(s).unwrap_or(Tag::Str(Cow::Borrowed(s)))
 }
 
 #[cfg(test)]
@@ -1167,5 +1150,18 @@ mod scalar_tests {
         assert!(matches!(sniff_scalar(b"00501"), Tag::Str(s) if s == "00501"));
         assert!(matches!(sniff_scalar(b"1.2.3"), Tag::Str(s) if s == "1.2.3"));
         assert!(matches!(sniff_scalar(b"hello world"), Tag::Str(s) if s == "hello world"));
+    }
+
+    #[test]
+    fn sniff_scalar_reads_a_number_only_as_json_writes_it() {
+        for text in [" 1", "1 ", "+1", "1.", ".5", "1e", "-", "", "1e999"] {
+            assert!(
+                matches!(sniff_scalar(text.as_bytes()), Tag::Str(s) if s == text),
+                "{text:?}"
+            );
+        }
+        assert!(matches!(sniff_scalar(b"-0"), Tag::I64(0)));
+        assert!(matches!(sniff_scalar(b"1E+2"), Tag::F64(f) if f == 100.0));
+        assert!(matches!(sniff_scalar(b"99999999999999999999"), Tag::F64(f) if f == 1e20));
     }
 }

@@ -9,12 +9,15 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::harness::receiver::free_loopback;
+use crate::harness::fake;
+use crate::harness::receiver::{commit, free_loopback, poll_rows, poll_until};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    HecReceiverConfig, HeldSecrets, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, SourceMeta, Tls,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
+use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
 
@@ -38,43 +41,29 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
         }),
         listen,
         tokens,
-        tls,
         max_request_bytes: 1 << 20,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
-}
-
-fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
-    let mut records = Vec::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while records.len() < n {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "only {} records arrived",
-            records.len()
-        );
-        records.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
-    }
-    records
+    build_source(
+        &SourceConfig {
+            tls,
+            ..crate::harness::source(SourceKind::Receiver(config))
+        },
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .expect("opens")
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
-    let polled = source.poll_batch(100, 1 << 20, Duration::from_millis(300)).unwrap();
+    let polled = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(300)).unwrap();
     assert!(polled.is_empty(), "{} records arrived", polled.len());
-}
-
-fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).unwrap();
 }
 
 fn text(records: &[SourceRecord]) -> Vec<String> {
@@ -382,6 +371,33 @@ fn a_connection_without_acks_that_ends_delivers_what_its_channels_hold() {
     }
 }
 
+/// A line shorter than the receiver's largest request arrives whole however many chunks bring it: its connection
+/// holds it within the receiver's own reserve, with nothing borrowed.
+#[test]
+fn a_line_under_the_largest_request_arrives_whole_in_many_chunks() {
+    let at = free_loopback();
+    let mut source = receiver(at, None, None, &mut HeldSecrets::default());
+    let mut forwarder = Forwarder::connect(at);
+    forwarder.open(false, false);
+    forwarder.info(None, false);
+    let piece = vec![b'y'; 64 * 1024];
+    let mut v4 = V4::default();
+    v4.timezone()
+        .channel(1, "source::/var/log/long.log", "host::web-1", "sourcetype::access");
+    for id in 0..14 {
+        v4.chunk(1, id, &piece, false);
+    }
+    v4.chunk(1, 14, b"\n", true);
+    forwarder.send(&v4.0);
+
+    let records = poll_until(&mut source, 1);
+    assert_eq!(
+        text(&records).iter().map(String::len).collect::<Vec<_>>(),
+        [14 * 64 * 1024]
+    );
+    nothing_arrives(&mut source);
+}
+
 /// An id is acked only once every record holding its bytes is committed: one whose bytes sit in an event a later id
 /// closes is acked with that one.
 #[test]
@@ -400,17 +416,19 @@ fn an_id_is_acked_once_every_record_holding_its_bytes_is_committed() {
         .chunk(1, 4, b"", true);
     forwarder.send(&v4.0);
 
-    let records = poll_until(&mut source, 2);
-    assert_eq!(text(&records), ["ERROR first\n  at a", "ERROR second, at length"]);
+    let first = poll_rows(&mut source, 1, 1);
+    let second = poll_rows(&mut source, 1, 1);
+    assert_eq!(text(&first), ["ERROR first\n  at a"]);
+    assert_eq!(text(&second), ["ERROR second, at length"]);
     assert!(forwarder.silent(), "nothing is acked before it is committed");
-    commit(&mut source, &records[..1]);
+    commit(&mut source, &first);
     assert_eq!(
         forwarder.ack(),
         (2, 2),
         "id 2's bytes are all in the first record; id 3's are in the second"
     );
     assert!(forwarder.silent());
-    commit(&mut source, &records);
+    commit(&mut source, &second);
     assert_eq!(forwarder.ack(), (3, 4));
 }
 
@@ -701,14 +719,21 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
             ("forwarders".to_string(), stored("forwarders")),
             ("acker".to_string(), stored("acker")),
         ],
-        tls: None,
         max_request_bytes: max,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .expect("opens")
 }
 
 const ACKER: &str = "7c1e9b04-2d6f-4a8e-b3c5-9f0a1d2e3b4c";

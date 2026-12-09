@@ -8,26 +8,27 @@ use md5::Digest;
 
 use crate::core::column::{Column, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
+use crate::format::bytes_text::BytesForm;
 
-pub fn md5(ctx: &mut Ctx, ins: &[&Column]) -> Column {
-    hex_digest(ctx, ins, |text, hex| to_hex(&md5::Md5::digest(text), hex))
+pub(crate) fn md5(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+    hex_digest(ctx, ins, |text, hex| BytesForm::Hex.write(&md5::Md5::digest(text), hex))
 }
 
-pub fn sha1(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn sha1(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     hex_digest(ctx, ins, |text, hex| {
-        to_hex(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, text).as_ref(), hex)
+        BytesForm::Hex.write(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, text).as_ref(), hex)
     })
 }
 
-pub fn sha256(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn sha256(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     hex_digest(ctx, ins, |text, hex| {
-        to_hex(digest::digest(&digest::SHA256, text).as_ref(), hex)
+        BytesForm::Hex.write(digest::digest(&digest::SHA256, text).as_ref(), hex)
     })
 }
 
-pub fn sha512(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn sha512(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     hex_digest(ctx, ins, |text, hex| {
-        to_hex(digest::digest(&digest::SHA512, text).as_ref(), hex)
+        BytesForm::Hex.write(digest::digest(&digest::SHA512, text).as_ref(), hex)
     })
 }
 
@@ -46,13 +47,4 @@ fn hex_digest(ctx: &mut Ctx, ins: &[&Column], digest_hex: impl Fn(&[u8], &mut Ve
         b.push_grow(ctx.pool, &hex);
     }
     b.finish()
-}
-
-/// `bytes` as lowercase hex, appended to `out`.
-pub(crate) fn to_hex(bytes: &[u8], out: &mut Vec<u8>) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for &byte in bytes {
-        out.push(DIGITS[usize::from(byte >> 4)]);
-        out.push(DIGITS[usize::from(byte & 0xf)]);
-    }
 }

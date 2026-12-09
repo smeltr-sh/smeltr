@@ -14,13 +14,13 @@ use crate::core::error::ExceptionKind;
 
 /// A span as the writer and `toString` render it: its count of microseconds, the unit it is held in, so every span
 /// is written exactly and `parse_duration_text` reads it back.
-pub fn write_duration_micros_bare(micros: i64, out: &mut Vec<u8>) {
+pub(crate) fn write_duration_micros_bare(micros: i64, out: &mut Vec<u8>) {
     write!(out, "{micros}").unwrap();
 }
 
 /// A span from its text: the count of microseconds `write_duration_micros_bare` writes, whole or as a finite decimal
 /// rounded to the microsecond. Surrounding whitespace is ignored. `None` for anything else.
-pub fn parse_duration_text(text: &str) -> Option<i64> {
+pub(crate) fn parse_duration_text(text: &str) -> Option<i64> {
     let s = text.trim();
     if let Ok(n) = s.parse::<i64>() {
         return Some(n);
@@ -39,7 +39,31 @@ pub fn write_iso8601_micros_bare(micros: i64, out: &mut Vec<u8>) {
     let min = (of_day / 60_000_000) % 60;
     let sec = (of_day / 1_000_000) % 60;
     let us = of_day % 1_000_000;
-    write!(out, "{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{us:06}Z").unwrap();
+    // A year of four digits fills a fixed template, which takes a seventh of the instructions `write!` does. Any other
+    // year takes `write!`, which writes the same digits.
+    let Ok(year @ 0..=9999) = u32::try_from(y) else {
+        write!(out, "{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{us:06}Z").unwrap();
+        return;
+    };
+    let mut text = *b"0000-00-00T00:00:00.000000Z";
+    put_digits(&mut text[0..4], year);
+    put_digits(&mut text[5..7], m);
+    put_digits(&mut text[8..10], d);
+    // `of_day` is within a day, so each part below fits in a u32.
+    put_digits(&mut text[11..13], hour as u32);
+    put_digits(&mut text[14..16], min as u32);
+    put_digits(&mut text[17..19], sec as u32);
+    put_digits(&mut text[20..26], us as u32);
+    out.extend_from_slice(&text);
+}
+
+/// Writes `n` into `slot` as decimal digits, right-aligned; the zeros already in `slot` pad the left. `n` has no more
+/// digits than `slot` holds. A larger `n` loses its leading digits.
+fn put_digits(slot: &mut [u8], mut n: u32) {
+    for digit in slot.iter_mut().rev() {
+        *digit = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
 }
 
 fn extract(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(i64) -> i64) -> Column {
@@ -87,9 +111,9 @@ pub fn dt_day_of_week(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 }
 
 /// `now()`: the instant of the records being run, broadcast to every row. There is no input column, so the row count comes from `Ctx`.
-pub fn now(ctx: &mut Ctx, _ins: &[&Column]) -> Column {
+pub(crate) fn now(ctx: &mut Ctx, _ins: &[&Column]) -> Column {
     let mut out = Column::alloc(ctx.pool, &DataType::DateTime, ctx.rows);
-    out.datetime_mut().unwrap().values.fill(ctx.now_micros);
+    out.datetime_mut().unwrap().values.fill(ctx.now.as_micros());
     out
 }
 
@@ -119,13 +143,13 @@ pub fn from_epoch_millis(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// `epochSeconds(t)`: whole seconds since the epoch, flooring so a time before it counts backward rather than
 /// toward zero.
-pub fn dt_epoch_seconds(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn dt_epoch_seconds(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     extract(ctx, ins, |us| us.div_euclid(1_000_000))
 }
 
 /// `fromEpochSeconds(n)`: Temporal's `Instant.fromEpochSeconds`. A second reaches the end of the range a thousand
 /// times sooner than a millisecond does.
-pub fn from_epoch_seconds(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn from_epoch_seconds(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     from_epoch(ctx, ins, 1_000_000)
 }
 
@@ -155,7 +179,7 @@ fn unit_scale(unit: &str) -> Option<(i64, i64)> {
 
 /// Whether `unit` names a span this table can convert. `plan::resolve` asks before the pipeline runs, so a unit
 /// written as a literal that will never convert is a compile error rather than a column of nulls.
-pub fn is_known_unit(unit: &str) -> bool {
+pub(crate) fn is_known_unit(unit: &str) -> bool {
     unit_scale(unit).is_some()
 }
 
@@ -198,7 +222,7 @@ pub fn duration_count_in(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 
 /// `formatTime(t, format)`: `t` as text in `format`, UTC (`timeparse::format_into`). Null, and `CoercionRefused`,
 /// where the format opens a specifier `parseTime` does not read.
-pub fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
+pub(crate) fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
     let (Some(t), Some(formats)) = (side::datetime(ins[0]), side::var(ins[1])) else {
         return Column::empty(DataType::Str, len);
@@ -225,6 +249,7 @@ pub fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::civil::days_from_civil;
 
     fn iso(micros: i64) -> String {
         let mut out = Vec::new();
@@ -260,5 +285,21 @@ mod tests {
         assert_eq!(iso(1_788_091_200_000_000), "2026-08-30T12:00:00.000000Z");
         // Floor division: an instant before the epoch belongs to the earlier day, not to day 0.
         assert_eq!(iso(-1), "1969-12-31T23:59:59.999999Z");
+    }
+
+    /// A year writes as at least four digits, with a minus sign below 0, and the parts are the instant's at each edge:
+    /// the last microsecond of 9999 and the first of 10000, the first of year 0 and the last of the year before it, and
+    /// the ends of the range.
+    #[test]
+    fn an_instant_in_any_year_renders_its_parts() {
+        let year_10000 = days_from_civil(10_000, 1, 1) * MICROS_PER_DAY;
+        let year_0 = days_from_civil(0, 1, 1) * MICROS_PER_DAY;
+        assert_eq!(iso(year_10000 - 1), "9999-12-31T23:59:59.999999Z");
+        assert_eq!(iso(year_10000), "10000-01-01T00:00:00.000000Z");
+        assert_eq!(iso(year_0), "0000-01-01T00:00:00.000000Z");
+        assert_eq!(iso(year_0 - 1), "-001-12-31T23:59:59.999999Z");
+        assert_eq!(iso(i64::MAX), "294247-01-10T04:00:54.775807Z");
+        assert_eq!(iso(i64::MIN), "-290308-12-21T19:59:05.224192Z");
+        assert_eq!(iso(1_788_135_045_123_456), "2026-08-31T00:10:45.123456Z");
     }
 }

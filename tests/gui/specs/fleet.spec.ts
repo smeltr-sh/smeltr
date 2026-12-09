@@ -2,6 +2,7 @@
 // `metrics` source into a fake Elasticsearch the test stands up (`sinks.ts`), which accepts, refuses or is down.
 import type { Locator, Page } from '@playwright/test';
 import dgram from 'node:dgram';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect, goto, type Api } from '../fleet';
@@ -195,6 +196,32 @@ test('the issue ribbon names the first three issues and counts the rest', async 
   await expect(ribbon).toContainText('+2 more issues');
 });
 
+test('a name a warning backticks is drawn as code, on Status and on Issues', async ({
+  admin,
+  leader,
+}) => {
+  const warnings = [
+    {
+      condition: 'workerSilent',
+      subjectKind: 'worker',
+      subjectId: 'worker-a',
+      group: 'east',
+      severity: 'failed',
+      sinceMillis: null,
+      message: 'raise `batch` to send more',
+    },
+  ];
+  await admin.route('**/api/warnings*', (r) => r.fulfill({ json: { warnings } }));
+  await goto(admin, leader, '#/status');
+  const ribbon = admin.getByRole('link', { name: 'Active fleet issues' });
+  await expect(ribbon.locator('code', { hasText: 'batch' })).toBeVisible({ timeout: 20_000 });
+  await expect(ribbon).not.toContainText('`');
+  await goto(admin, leader, '#/status/issues');
+  const message = admin.locator('.issue-message');
+  await expect(message.locator('code')).toHaveText('batch');
+  await expect(message).toHaveText('raise batch to send more');
+});
+
 test("a worker's detail names where each receiver it runs listens", async ({
   admin,
   api,
@@ -207,7 +234,8 @@ test("a worker's detail names where each receiver it runs listens", async ({
   const bundle = metricsTo(es.url);
   bundle.sources!.push({
     id: 'firewalls',
-    type: 'syslogReceiver',
+    type: 'socketReceiver',
+    framing: 'syslog',
     port,
     transport: 'udp',
     allowFrom: ['127.0.0.0/8'],
@@ -291,6 +319,53 @@ test("the Issues page filters by severity, and tells a stalled destination's log
   await expect(admin.getByText('east-1')).toHaveCount(0);
 });
 
+/** A port on this host that nothing listens on: a connection to it is refused. */
+async function closedPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address() as net.AddressInfo;
+  await new Promise((done) => server.close(done));
+  return port;
+}
+
+test('a source that cannot reach its database is a source error that quotes its reason', async ({
+  admin,
+  api,
+  fleet,
+  leader,
+  sink,
+}) => {
+  const es = await sink();
+  await deploy(api, 'sql', ['east'], {
+    east: {
+      destinations: [{ id: 'search', type: 'elasticsearch', url: es.url, defaultIndex: 'rows' }],
+      pipelines: [PASS],
+      sources: [
+        {
+          id: 'orders',
+          type: 'postgres',
+          host: '127.0.0.1',
+          port: await closedPort(),
+          database: 'shop',
+          user: 'reader',
+          tls: 'disable',
+          query: 'SELECT id FROM orders',
+          mode: { type: 'everyPoll' },
+          fields: [{ name: 'id', type: 'i64' }],
+        },
+      ],
+      routes: [{ id: 'all', source: 'orders', pipeline: PASS.id, deliver: [{ to: ['search'] }] }],
+    },
+  });
+  await fleet.startWorker(leader, api, 'east', 'east-1');
+
+  await goto(admin, leader, '#/status/issues');
+  const error = issue(admin, 'Source error', 'orders', 'east');
+  await expect(error).toContainText('source orders fails: ', { timeout: 30_000 });
+  await expect(error).not.toContainText('broker');
+  await shoot(admin, error, 'source-error');
+});
+
 test('rows in and out are charted over the window the engineer picks', async ({
   admin,
   api,
@@ -318,11 +393,15 @@ test('rows in and out are charted over the window the engineer picks', async ({
     timeout: 30_000,
   });
 
-  const windows = flow.getByRole('group', { name: 'Chart window' });
-  await windows.getByRole('button', { name: '15m' }).click();
-  await expect(flow.getByText(new RegExp(`^read ${MOVING.source}`))).toBeVisible();
-  await windows.getByRole('button', { name: '60m' }).click();
-  await expect(flow.getByText(new RegExp(`^read ${MOVING.source}`))).toBeVisible();
+  for (const [range, spoken] of [
+    ['10 min', '10 minutes'],
+    ['1 hour', 'hour'],
+  ]) {
+    await flow.getByRole('button', { name: 'Chart range' }).click();
+    await admin.getByRole('button', { name: range, exact: true }).click();
+    await expect(flow.getByText(`Over the last ${spoken}`)).toBeVisible();
+    await expect(flow.getByText(new RegExp(`^read ${MOVING.source}`))).toBeVisible();
+  }
 
   // Under the chart, each source's rows over the window; one picked narrows the chart to it.
   const table = flow.getByRole('table');
@@ -347,10 +426,12 @@ test('rows in and out are charted over the window the engineer picks', async ({
     .getByRole('button', { name: 'Routes' })
     .click();
   await expect(
-    table.getByRole('row', { name: /^all\s+(east|west)\s+own-metrics\s+pass/ }).first(),
+    table
+      .getByRole('row', { name: /^own-metrics → pass\s+(east|west)\s+own-metrics\s+pass/ })
+      .first(),
   ).toBeVisible();
   await expect(table.getByRole('row', { name: /^Total/ })).toHaveCount(0);
-  await table.getByRole('button', { name: 'all' }).first().click();
+  await table.getByRole('button', { name: 'own-metrics → pass' }).first().click();
   await expect(flow.getByRole('heading')).toContainText(/route own-metrics → pass \((east|west)\)/);
   await expect(flow.getByText(new RegExp(`^matched ${MOVING.source}`))).toBeVisible({
     timeout: 30_000,
@@ -382,6 +463,55 @@ test('rows in and out are charted over the window the engineer picks', async ({
   await expect(band(admin, 'east').getByRole('link', { name: /search/ })).toContainText(MOVING, {
     timeout: 30_000,
   });
+});
+
+test("exceptions are counted from the leader's series over the range their own clock picks", async ({
+  admin,
+  leader,
+}) => {
+  const asked: { by: string | null; minutes: string | null }[] = [];
+  await admin.route('**/api/series?*', (route) => {
+    const q = new URL(route.request().url()).searchParams;
+    if (q.get('metric') !== 'smeltr_rows_errored_total') return route.continue();
+    const by = q.get('by');
+    const minutes = q.get('windowMinutes');
+    asked.push({ by, minutes });
+    // Ten closed one-minute points averaging 1 row a second over 1 hour and 10 over 24: 600 rows, then 6,000.
+    const pointMillis = 60_000;
+    const fromMillis = Math.floor(Date.now() / pointMillis) * pointMillis - 10 * pointMillis;
+    const points: [number, number][] = Array.from({ length: 10 }, (_, i) => [
+      fromMillis + i * pointMillis,
+      (minutes === '1440' ? 10 : 1) * (i % 3 === 0 ? 0.25 : 1.5),
+    ]);
+    const values = ['default', 'orders', '3', 'Conversion'];
+    return route.fulfill({
+      json: {
+        metric: 'smeltr_rows_errored_total',
+        counter: true,
+        draw: 'perSecond',
+        pointMillis,
+        fromMillis,
+        series: by
+          ? [{ name: values.join(', '), values, points }]
+          : [{ name: '', values: [], points }],
+      },
+    });
+  });
+
+  await goto(admin, leader, '#/status');
+  const errors = admin.locator('section.exceptions');
+  await expect(errors.getByText('600 exceptions.')).toBeVisible();
+  await expect(errors.getByRole('row', { name: /orders\s+3\s+Conversion\s+600/ })).toBeVisible();
+  expect(asked).toContainEqual({ by: 'group,pipeline,function,kind', minutes: '60' });
+
+  await errors.getByRole('button', { name: 'Chart range' }).click();
+  await admin.getByRole('button', { name: '24 hours', exact: true }).click();
+  await expect(errors.getByText('Over the last 24 hours')).toBeVisible();
+  await expect(errors.getByText('6,000 exceptions.')).toBeVisible();
+  await shoot(admin, errors, 'errors-range');
+  await errors.getByRole('button', { name: 'About Exceptions' }).click();
+  await expect(admin.getByText(/counted per pipeline/)).toBeVisible();
+  if (SHOTS) await admin.screenshot({ path: path.join(SHOTS, 'errors-help.png') });
 });
 
 test('the Metrics page charts any stored metric, split by a label, as a rate or in totals', async ({
@@ -667,6 +797,14 @@ test('rows that do not come out are put down to a route or a step', async ({
   await expect(
     focus(admin, 'own-metrics').getByText(/^[1-9][\d,]* of [\d,]+ met Unmatched\.$/),
   ).toBeVisible();
+  // The counts are over the panel's range, so the tab names it and offers its picker.
+  await expect(
+    focus(admin, 'own-metrics').getByRole('heading', { name: /^Routes, over the last hour/ }),
+  ).toBeVisible();
+  await expect(
+    focus(admin, 'own-metrics').getByRole('button', { name: 'Chart range' }),
+  ).toBeVisible();
+  await shoot(admin, focus(admin, 'own-metrics'), 'routes-range');
 
   await east.getByRole('link', { name: /trim/ }).click();
   await focus(admin, 'trim').getByRole('link', { name: 'Steps' }).click();
@@ -940,10 +1078,10 @@ test('a capture whose routes type one field two ways saves it as a variant', asy
   sink,
 }) => {
   const es = await sink();
-  const writing = (id: string, target: string): Pipeline => ({
+  const writing = (id: string, expr: string): Pipeline => ({
     id,
     name: id,
-    steps: [{ type: 'eval', id: 'set', assignments: [{ target, expr: '1' }] }],
+    steps: [{ type: 'eval', id: 'set', assignments: [{ target: 'a', expr }] }],
   });
   const route = (id: string) => ({
     id,
@@ -954,8 +1092,8 @@ test('a capture whose routes type one field two ways saves it as a variant', asy
   await deploy(api, 'overlapping', ['east'], {
     east: {
       ...metricsTo(es.url),
-      pipelines: [writing('flat', 'a'), writing('nested', 'a.b')],
-      routes: [route('flat'), route('nested')],
+      pipelines: [writing('number', '1'), writing('text', '"x"')],
+      routes: [route('number'), route('text')],
     },
   });
   await fleet.startWorker(leader, api, 'east', 'east-1');
@@ -995,7 +1133,7 @@ test('a capture whose routes type one field two ways saves it as a variant', asy
   const { sample } = await api.get(
     `/api/areas/east/samples/${encodeURIComponent(saved.id)}?branch=overlap`,
   );
-  // `a.b` makes `a` an object on one route and a number on the other.
+  // One route makes `a` a number, the other a string.
   const a = sample.columns.find((c: { name: string }) => c.name === 'a');
   expect(a?.type).toBe('variant');
 });
@@ -1092,8 +1230,8 @@ test("a worker's memory by part reads what an API source holds", async ({
   await expect(parts).toBeVisible({ timeout: 30_000 });
   await parts.locator('summary').click();
   await parts.getByRole('button', { name: 'Expand runtime' }).click();
-  const answer = parts.getByRole('row').filter({ hasText: /^\s*answer\s*source poll/ });
-  await expect(answer.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
+  const reserve = parts.getByRole('row').filter({ hasText: /^\s*reserve\s*source poll/ });
+  await expect(reserve.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
 });
 
 /** A UDP port nothing on this host holds now. */

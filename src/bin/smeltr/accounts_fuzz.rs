@@ -18,6 +18,7 @@ use std::time::Instant;
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use serde_json::{Value, json};
+use smeltr::core::time::now_millis;
 use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, ByAgent, Level, Role};
 use smeltr::leader::store::Store;
 use smeltr::leader::store::{Actor, NewApiKey, NewLocalUser, OidcSignIn};
@@ -145,7 +146,7 @@ struct Key {
 
 impl Key {
     fn expired(&self) -> bool {
-        self.expires_at.is_some_and(|at| at <= now())
+        self.expires_at.is_some_and(|at| at <= now_millis())
     }
 }
 
@@ -277,13 +278,6 @@ impl Model {
     }
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
 /// How a request says who sends it.
 enum Credential {
     Session { token: String, csrf: String },
@@ -297,6 +291,9 @@ struct Leader {
     store: Arc<Store>,
     at: std::net::SocketAddr,
     by_agent: std::net::SocketAddr,
+    /// This process's logs, as a logs source reads them, and the newest security event among them.
+    tap: smeltr::logs::Tap,
+    newest: std::cell::RefCell<Option<(String, String, String)>>,
 }
 
 async fn reached() -> &'static str {
@@ -360,6 +357,11 @@ impl Leader {
             store,
             at,
             by_agent,
+            tap: {
+                smeltr::logs::start();
+                smeltr::logs::tap()
+            },
+            newest: Default::default(),
         }
     }
 
@@ -396,12 +398,6 @@ impl Leader {
             .and_then(|(_, b)| serde_json::from_str(b).ok())
             .unwrap_or(Value::Null);
         (status, body)
-    }
-
-    /// The newest audit row: who did what to whom.
-    fn last_event(&self) -> (String, String, String) {
-        let event = self.store.list_security_events(1).unwrap().remove(0);
-        (event.actor, event.action, event.target)
     }
 }
 
@@ -479,14 +475,42 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
     }
 }
 
-/// The audit's newest row is `action` on `target`, by `actor`.
+/// The security events `tap` has heard since it was last read, oldest first, each as its actor, action and subject.
+pub(crate) fn recorded(tap: &smeltr::logs::Tap) -> Vec<(String, String, String)> {
+    let events = tap.drain(1024);
+    let logs = events
+        .iter()
+        .map(|event| serde_json::to_value(smeltr::heartbeat::LogDto::from(event)));
+    let logs = logs.flatten().filter(|log| log["type"] == "recorded");
+    logs.map(|log| {
+        let field = |name: &str| {
+            let fields = log["fields"].as_array().into_iter().flatten();
+            let value = fields
+                .filter(|pair| pair[0] == name)
+                .map(|pair| pair[1]["value"].as_str())
+                .next();
+            value.flatten().unwrap_or_default().to_string()
+        };
+        (field("actor"), field("action"), field("subject"))
+    })
+    .collect()
+}
+
+/// The newest security event is `action` on `target`, by `actor`. It reaches the tap on a thread of its own, so
+/// this waits for it.
 fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
-    let got = leader.last_event();
     let want = (actor.to_string(), action.to_string(), target.to_string());
-    if got == want {
-        Ok(())
-    } else {
-        Err(format!("the audit holds {got:?}, the model says {want:?}"))
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut newest = leader.newest.borrow_mut();
+    while newest.as_ref() != Some(&want) && Instant::now() < deadline {
+        *newest = recorded(&leader.tap).pop().or(newest.take());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    match newest.as_ref() == Some(&want) {
+        true => Ok(()),
+        false => Err(format!(
+            "the newest security event is {newest:?}, the model says {want:?}"
+        )),
     }
 }
 
@@ -607,7 +631,7 @@ fn oidc_sign_in(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
                 groups: &groups,
                 login: Some(&login),
                 new_id: &new_id,
-                at: now(),
+                at: now_millis(),
             },
             &created,
         )
@@ -844,7 +868,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         let secret = tokens::generate_secret();
         let key_id = format!("key_expired_{}", model.made);
         model.made += 1;
-        let created_at = now() - 2 * DAY_MILLIS;
+        let created_at = now_millis() - 2 * DAY_MILLIS;
         let event = accounts::event_for(&Actor::system(), "key-create", &key_id, "ok");
         leader
             .store

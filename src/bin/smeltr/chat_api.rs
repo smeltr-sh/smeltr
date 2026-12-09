@@ -8,9 +8,10 @@
 //! A conversation is its person's alone: anyone else's reads as not there. An agent reaches only the conversation
 //! it works in, and only to read it.
 
+use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::Json;
@@ -19,15 +20,17 @@ use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::access::ByAgent;
 use smeltr::leader::agent::{self, Answer, ApiCall, Ended, Host};
 use smeltr::leader::blocking;
+use smeltr::leader::docs::snippet;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
 use smeltr::leader::store::{Actor, ConversationRecord, StoreError};
-use smeltr::leader::warnings::now_millis;
 
 use crate::accounts_api::store_call;
 use crate::agent_catalog::CATALOG;
@@ -49,8 +52,8 @@ const NO_CONVERSATION: &str = "there is no such conversation";
 /// What the agent calls the conversation it works in, in place of its id.
 const THIS: &str = "this";
 
-/// The bytes of an item a search hit shows around what it found.
-const SNIPPET: usize = 300;
+/// The most bytes of an item a search hit quotes on each side of the first word it matched.
+const SNIPPET: usize = 150;
 /// The most hits one search answers with.
 pub const SEARCH_HITS: usize = 20;
 
@@ -68,8 +71,8 @@ pub struct Chats {
 type Slot = Arc<Mutex<Option<Run>>>;
 
 /// `slot`'s run, held.
-fn hold(slot: &Slot) -> std::sync::MutexGuard<'_, Option<Run>> {
-    slot.lock().unwrap_or_else(|e| e.into_inner())
+fn hold(slot: &Slot) -> smeltr::sync::MutexGuard<'_, Option<Run>> {
+    slot.lock()
 }
 
 impl Chats {
@@ -79,8 +82,8 @@ impl Chats {
         let _ = self.router.set(router);
     }
 
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    fn slots(&self) -> smeltr::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock()
     }
 
     /// Conversation `id`'s slot, made the first time it is asked for.
@@ -175,9 +178,8 @@ pub struct ConversationDto {
     /// Why the last turn failed, when it did.
     error: Option<String>,
     items: Vec<Value>,
-    /// Read by a range or a search, how many turns the conversation holds; each item then says which turn it is of.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turns: Option<usize>,
+    /// How many turns the conversation holds. Read by a range or a search, each item says which turn it is of.
+    turns: usize,
     /// With `q`, how many items hold every word; the answer holds the newest [`SEARCH_HITS`] of them past `skip`.
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<usize>,
@@ -360,7 +362,7 @@ async fn begin(
         if store.conversation(&read)?.is_none() {
             return Ok(Err(Box::new(refuse(StatusCode::NOT_FOUND, NO_CONVERSATION))));
         }
-        let turns = store.turns_of(&read)?;
+        let (turns, _) = store.turns_of(&read, 0, None)?;
         let turns: Result<Vec<Turn>, _> = turns.iter().map(|t| serde_json::from_str(t)).collect();
         let turns = match turns {
             Ok(turns) => turns,
@@ -401,20 +403,31 @@ async fn begin(
         picked,
     };
     tokio::spawn(async move {
-        let outcome = match job {
-            Job::Message(message) => turn(&host, turns, message).await,
-            Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
-        };
-        if let Some(run) = hold(&host.slot).as_mut() {
-            run.running = false;
-            run.writing.clear();
-            match outcome {
-                Ok(ended) => run.ended = Some(ended),
-                Err(e) => run.error = Some(e),
+        let turn = async {
+            match job {
+                Job::Message(message) => turn(&host, turns, message).await,
+                Job::Fresh { summarize } => fresh(&host, turns, summarize).await,
             }
-        }
+        };
+        end(&host.slot, turn).await;
     });
     Ok(())
+}
+
+/// Runs `turn`, then ends its turn in `slot`: with what `turn` returned, or as failed if `turn` panicked.
+async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
+    let outcome = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+    if let Some(run) = hold(slot).as_mut() {
+        run.running = false;
+        run.writing.clear();
+        match outcome {
+            Ok(Ok(ended)) => run.ended = Some(ended),
+            Ok(Err(e)) => run.error = Some(e),
+            Err(_) => {
+                run.error = Some("Your agent stopped on an error in the leader. Send your message again.".to_string())
+            }
+        }
+    }
 }
 
 async fn turn(host: &Turned, turns: Vec<Turn>, message: String) -> Result<Ended, String> {
@@ -670,7 +683,7 @@ pub async fn models(State(auth): State<Auth>) -> Response {
 }
 
 /// `GET /api/agent/conversations/:id?from=&to=&q=`: some of a conversation's turns, as its agent reads them back
-/// once it outgrows the model's context.
+/// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reading {
@@ -687,6 +700,9 @@ pub struct Reading {
     /// With `q`, how many of the newest hits to pass over, to read the ones before them.
     #[serde(default)]
     skip: Option<usize>,
+    /// Instead of naming turns, how many the caller already holds: the read is of the turns after them.
+    #[serde(default)]
+    since: Option<usize>,
 }
 
 impl Reading {
@@ -696,8 +712,9 @@ impl Reading {
 }
 
 /// `GET /api/agent/conversations/:id`: one conversation, as what was said, asked and answered in order. Its agent
-/// reads the one conversation it works in, by a range of turns or a search; the GUI reads it whole unless it names
-/// one.
+/// reads the one conversation it works in, by a range of turns or a search; the GUI reads the turns after those it
+/// holds. Only the turns read are loaded, and the model, effort and context answered are those of the last answer
+/// among them.
 pub async fn read(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
@@ -729,12 +746,19 @@ pub async fn read(
         Ok(c) => c,
         Err(refused) => return *refused,
     };
+    let (from, to) = match named {
+        true => (
+            reading.from.unwrap_or(0),
+            reading.to.or(reading.from.map(|f| f.saturating_add(1))),
+        ),
+        false => (reading.since.unwrap_or(0), None),
+    };
     let (slot, store) = (auth.chats.slot(&id), auth.store.clone());
     let read = store_call(move || {
         let run = hold(&slot);
-        Ok((store.turns_of(&id)?, run.clone()))
+        Ok((store.turns_of(&id, from, to)?, run.clone()))
     });
-    let (turns, run) = match read.await {
+    let ((turns, held), run) = match read.await {
         Ok(read) => read,
         Err(response) => return *response,
     };
@@ -742,7 +766,7 @@ pub async fn read(
     let parsed: Vec<Turn> = turns.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
     let last = last_answer(&parsed);
     let (items, found) = match named {
-        true => read_items(&turns, &reading),
+        true => read_items(&turns, from, &reading),
         false => (turns.iter().flat_map(|t| items(t)).collect(), None),
     };
     let body = ConversationDto {
@@ -754,7 +778,7 @@ pub async fn read(
             .map(|r| r.writing.clone()),
         error: run.and_then(|r| r.error),
         items,
-        turns: named.then_some(turns.len()),
+        turns: held,
         found,
         model: last.and_then(|r| r.model.clone()),
         effort: last.and_then(|r| r.effort),
@@ -763,17 +787,10 @@ pub async fn read(
     Envelope::ok(json!({"conversation": body})).into_response()
 }
 
-/// The items of `turns` that `reading` asks for, each saying which turn it is of: whole, or with `q` a snippet of
-/// each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
-fn read_items(turns: &[String], reading: &Reading) -> (Vec<Value>, Option<usize>) {
-    let to = match (reading.from, reading.to) {
-        (_, Some(to)) => to,
-        (Some(from), None) => from.saturating_add(1),
-        (None, None) => turns.len(),
-    }
-    .min(turns.len());
-    let from = reading.from.unwrap_or(0).min(to);
-    let numbered = turns[from..to].iter().enumerate().flat_map(|(n, t)| {
+/// The items of `turns`, read for `reading` from turn `from`, each saying which turn it is of: whole, or with `q` a
+/// snippet of each that matches, the newest [`SEARCH_HITS`] past `skip`, and how many match.
+fn read_items(turns: &[String], from: usize, reading: &Reading) -> (Vec<Value>, Option<usize>) {
+    let numbered = turns.iter().enumerate().flat_map(|(n, t)| {
         items(t).into_iter().map(move |mut item| {
             item["turn"] = json!(from + n);
             item
@@ -796,32 +813,14 @@ fn read_items(turns: &[String], reading: &Reading) -> (Vec<Value>, Option<usize>
             if !words.iter().all(|w| lower.contains(w.as_str())) {
                 return None;
             }
-            // Lowercasing can change a text's length; then the snippet starts at its start.
-            let at = match lower.len() == text.len() {
-                true => words.first().and_then(|w| lower.find(w.as_str())).unwrap_or(0),
-                false => 0,
-            };
-            Some(json!({"kind": item["kind"], "turn": item["turn"], "snippet": snippet(&text, at)}))
+            let first = words.first().map_or("", String::as_str);
+            let snippet = snippet(&text, &lower, first, SNIPPET);
+            Some(json!({"kind": item["kind"], "turn": item["turn"], "snippet": snippet}))
         })
         .collect();
     let end = hits.len().saturating_sub(reading.skip.unwrap_or(0));
     let page = hits[end.saturating_sub(SEARCH_HITS)..end].to_vec();
     (page, Some(hits.len()))
-}
-
-/// About [`SNIPPET`] bytes of `text` around byte `at`, marked with `…` where it was cut.
-fn snippet(text: &str, at: usize) -> String {
-    let mut start = at.saturating_sub(SNIPPET / 2);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (start + SNIPPET).min(text.len());
-    while !text.is_char_boundary(end) {
-        end += 1;
-    }
-    let before = if start > 0 { "…" } else { "" };
-    let after = if end < text.len() { "…" } else { "" };
-    format!("{before}{}{after}", &text[start..end])
 }
 
 /// The words of an item a search looks in: what was said, answered, asked for and returned.
@@ -906,7 +905,9 @@ pub async fn delete(
         return *refused;
     }
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
-    let deleted = store_call(move || {
+    // That it was deleted is recorded; what it said is not kept.
+    let event = smeltr::leader::accounts::event_for(&actor, "conversation-delete", &gone, "ok");
+    let deleted = blocking(move || {
         let slot = chats.slot(&id);
         let mut run = hold(&slot);
         if let Some(run) = run.take() {
@@ -915,16 +916,11 @@ pub async fn delete(
         let deleted = store.delete_conversation(&id)?;
         // A turn still holding this slot finds the conversation gone; a later one starts from a new slot.
         chats.slots().remove(&id);
-        Ok(deleted)
+        Ok::<_, StoreError>(deleted)
     });
-    match deleted.await {
-        // That it was deleted is recorded; what it said is not kept.
-        Ok(_) => {
-            smeltr::leader::accounts::record_async(auth.store.clone(), &actor, "conversation-delete", &gone, "ok")
-                .await;
-            Envelope::done().into_response()
-        }
-        Err(response) => *response,
+    match smeltr::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event)).await {
+        Ok(_) => Envelope::done().into_response(),
+        Err(e) => crate::accounts_api::unavailable(e),
     }
 }
 
@@ -936,7 +932,7 @@ pub async fn sweep(auth: Auth) {
         let _pass = tracing::trace_span!(target: "api", "a background pass", task = "delete old agent conversations");
         // A slot only read, with no run and nobody holding it, is made again when next asked for. Never waited on:
         // the map is held here.
-        let idle = |slot: &Slot| Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|run| run.is_none());
+        let idle = |slot: &Slot| Arc::strong_count(slot) == 1 && slot.try_lock().is_some_and(|run| run.is_none());
         auth.chats.slots().retain(|_, slot| !idle(slot));
         let store = auth.store.clone();
         let swept = blocking(move || {
@@ -964,15 +960,40 @@ pub async fn sweep(auth: Auth) {
 mod tests {
     use super::*;
 
-    /// A snippet keeps to whole characters around what was found, and says where it was cut.
-    #[test]
-    fn a_snippet_is_cut_around_what_was_found() {
-        let text = format!("{}needle{}", "é".repeat(SNIPPET), "x".repeat(SNIPPET));
-        let at = text.find("needle").unwrap();
-        let cut = snippet(&text, at);
-        assert!(cut.starts_with('…') && cut.ends_with('…'), "{cut}");
-        assert!(cut.contains("needle"), "{cut}");
-        assert_eq!(snippet("short", 0), "short");
+    /// A running conversation's slot.
+    fn running_slot() -> Slot {
+        Arc::new(Mutex::new(Some(Run {
+            stop: Arc::new(AtomicBool::new(false)),
+            running: true,
+            ended: None,
+            error: None,
+            writing: "half an answer".to_string(),
+        })))
+    }
+
+    /// A turn whose task panics ends as failed, so its conversation takes the next message.
+    #[tokio::test]
+    async fn a_turn_whose_task_panics_still_ends() {
+        let slot = running_slot();
+        end(&slot, async { panic!("a bug in the turn") }).await;
+        let run = hold(&slot);
+        let run = run.as_ref().unwrap();
+        assert!(!run.running);
+        assert!(run.writing.is_empty());
+        assert_eq!(
+            run.error.as_deref(),
+            Some("Your agent stopped on an error in the leader. Send your message again.")
+        );
+    }
+
+    /// A turn that returns ends with what it returned.
+    #[tokio::test]
+    async fn a_turn_that_returns_ends_with_its_outcome() {
+        let slot = running_slot();
+        end(&slot, async { Err("the endpoint failed".to_string()) }).await;
+        let run = hold(&slot);
+        assert_eq!(run.as_ref().unwrap().error.as_deref(), Some("the endpoint failed"));
+        assert!(!run.as_ref().unwrap().running);
     }
 
     /// A search answers with its newest hits and how many there are, and `skip` reads the ones before them.
@@ -986,11 +1007,11 @@ mod tests {
             skip,
             ..Reading::default()
         };
-        let (newest, found) = read_items(&turns, &search(None));
+        let (newest, found) = read_items(&turns, 0, &search(None));
         assert_eq!(found, Some(SEARCH_HITS + 5));
         assert_eq!(newest.len(), SEARCH_HITS);
         assert_eq!(newest[0]["turn"], 5);
-        let (older, _) = read_items(&turns, &search(Some(SEARCH_HITS)));
+        let (older, _) = read_items(&turns, 0, &search(Some(SEARCH_HITS)));
         let older: Vec<&Value> = older.iter().map(|i| &i["turn"]).collect();
         assert_eq!(older, [0, 1, 2, 3, 4]);
     }

@@ -68,6 +68,8 @@ pub fn backfill_env(env_var: &str, value: Option<impl ToString>) {
     let current = std::env::var(env_var).ok();
     if should_backfill(current.as_deref()) {
         tracing::debug!(name: "setting_from_file", target: "processes", var = env_var, "a setting the environment did not give was taken from the config file");
+        // SAFETY: `start` calls this before it starts a thread. As a Windows service `start` is on a second thread
+        // itself, and there the environment may be set from any thread.
         unsafe { std::env::set_var(env_var, value.to_string()) };
     }
 }
@@ -83,6 +85,8 @@ pub fn never_proxy_this_host(own: Option<std::net::IpAddr>) {
     let listed = ["NO_PROXY", "no_proxy"].map(|var| std::env::var(var).unwrap_or_default());
     let value = with_this_host(&listed.join(","), own);
     for var in ["NO_PROXY", "no_proxy"] {
+        // SAFETY: `start` calls this before it starts a thread. As a Windows service `start` is on a second thread
+        // itself, and there the environment may be set from any thread.
         unsafe { std::env::set_var(var, &value) };
     }
 }
@@ -159,8 +163,9 @@ const DEFAULT_LEADER_LOOKUP_VERSIONS: usize = 5;
 const DEFAULT_LEADER_CA_VALIDITY: &str = "3650d";
 const DEFAULT_WORKER_STATE_DIR: &str = "smeltr-worker-data";
 /// How often a worker beats until its leader's first answer says otherwise, and the leader's when it is not set.
-pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS);
+pub(crate) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS);
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 1500;
+const DEFAULT_WORKER_EXIT_AFTER_BLOCKED_SECS: u64 = 600;
 const DEFAULT_WORKER_METRICS_ENDPOINT_PORT: NonZeroU16 = NonZeroU16::new(9464).expect("9464 is not zero");
 const DEFAULT_OIDC_REFRESH_INTERVAL_MS: u64 = 5 * 60 * 1000;
 /// Where a certificate authority connects for an HTTP-01 challenge (`leader::acme`): port 80, as RFC 8555 fixes it.
@@ -418,7 +423,7 @@ pub fn names_this_leader(url: &str, port: u16, names: &[String]) -> bool {
 }
 
 /// Whether `host`, without brackets or port, names this machine: `localhost` or a loopback address.
-pub fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -472,8 +477,9 @@ pub fn worker_state_dir() -> PathBuf {
         .into()
 }
 
-/// Threads in the transform pool, and nothing else: ingest is one reader per source, egress one thread per
-/// destination. Defaults to the core count, which is what transform is bound by -- it is the only CPU-bound stage.
+/// Threads in the transform pool, and the most encoder threads one file destination starts. Ingest is one reader
+/// per source and egress one thread per destination, and a file destination's writer is one more. Defaults to the
+/// core count, which is what transform and encoding are bound by.
 ///
 /// 0 is the default too, so the example file can show a value that changes nothing: a pool of zero would be a
 /// worker that runs no pipeline.
@@ -499,7 +505,7 @@ pub fn worker_thread_limit() -> usize {
 /// first successful heartbeat -- the exact situation a leader-supplied policy could never cover.
 pub fn worker_stop_after_unreachable_secs() -> Option<u64> {
     env("SMELTR_WORKER_STOP_AFTER_UNREACHABLE_SECS").and_then(|v| {
-        stop_after_unreachable_secs(&v).unwrap_or_else(|| {
+        secs_or_never(&v).unwrap_or_else(|| {
             refuse(
                 "SMELTR_WORKER_STOP_AFTER_UNREACHABLE_SECS",
                 &v,
@@ -509,8 +515,23 @@ pub fn worker_stop_after_unreachable_secs() -> Option<u64> {
     })
 }
 
-/// What [`worker_stop_after_unreachable_secs`] reads `raw` as: `Some(None)` for `-1`, `None` for anything it refuses.
-fn stop_after_unreachable_secs(raw: &str) -> Option<Option<u64>> {
+/// How long a worker may hold a runtime it cannot confirm dead before it exits, so that whatever runs the worker
+/// ends what is left of the runtime and starts the worker again. `None`, set as `-1`, means never exit over it.
+pub fn worker_exit_after_blocked_secs() -> Option<u64> {
+    let Some(v) = env("SMELTR_WORKER_EXIT_AFTER_BLOCKED_SECS") else {
+        return Some(DEFAULT_WORKER_EXIT_AFTER_BLOCKED_SECS);
+    };
+    secs_or_never(&v).unwrap_or_else(|| {
+        refuse(
+            "SMELTR_WORKER_EXIT_AFTER_BLOCKED_SECS",
+            &v,
+            "a count of seconds, or -1 to never exit",
+        )
+    })
+}
+
+/// Reads `raw` as a count of seconds: `Some(None)` for `-1` (never), `None` for a value that is neither.
+fn secs_or_never(raw: &str) -> Option<Option<u64>> {
     match raw.trim() {
         "-1" => Some(None),
         secs => secs.parse().ok().map(Some),
@@ -577,7 +598,7 @@ pub fn worker_metrics_endpoint_user() -> Option<String> {
 }
 
 /// Where [`worker_metrics_endpoint_password`] is read from.
-pub const WORKER_METRICS_ENDPOINT_PASSWORD_ENV: &str = "SMELTR_WORKER_METRICS_ENDPOINT_PASSWORD";
+pub(crate) const WORKER_METRICS_ENDPOINT_PASSWORD_ENV: &str = "SMELTR_WORKER_METRICS_ENDPOINT_PASSWORD";
 
 /// The password of [`worker_metrics_endpoint_user`], as an environment variable holds it, so a secret store can set it.
 pub fn worker_metrics_endpoint_password() -> Option<String> {
@@ -619,19 +640,19 @@ fn size_setting(name: &str, default: usize) -> usize {
     }
 }
 
-/// The ceiling on columnar memory every reader in a worker shares (`worker::process_memory_budget`).
-pub fn memory_budget_bytes() -> usize {
-    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::MEMORY_BUDGET_BYTES)
+/// The ceiling on columnar memory every reader in a worker shares (`worker::deploy::process_memory_budget`).
+pub(crate) fn memory_budget_bytes() -> usize {
+    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::deploy::MEMORY_BUDGET_BYTES)
 }
 
 /// Raw bytes a transform thread runs through its pipelines at once (`cpu_cache::slice_bytes`), unless
 /// `SMELTR_SLICE_BYTES` says otherwise.
-pub fn slice_bytes() -> usize {
+pub(crate) fn slice_bytes() -> usize {
     size_setting("SMELTR_SLICE_BYTES", crate::cpu_cache::slice_bytes())
 }
 
 /// The columnar budget, when it is set. A worker sized to its memory then sizes everything else around it.
-pub fn stated_memory_budget_bytes() -> Option<usize> {
+pub(crate) fn stated_memory_budget_bytes() -> Option<usize> {
     env("SMELTR_MEMORY_BUDGET_BYTES").map(|_| memory_budget_bytes())
 }
 
@@ -640,14 +661,17 @@ pub fn worker_memory_bytes() -> Option<usize> {
     env("SMELTR_WORKER_MEMORY").map(|_| size_setting("SMELTR_WORKER_MEMORY", 0))
 }
 
-/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview_memory_budget`).
-pub fn preview_budget_bytes() -> usize {
-    size_setting("SMELTR_PREVIEW_BUDGET_BYTES", crate::runtime::PREVIEW_BUDGET_BYTES)
+/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview::preview_memory_budget`).
+pub(crate) fn preview_budget_bytes() -> usize {
+    size_setting(
+        "SMELTR_PREVIEW_BUDGET_BYTES",
+        crate::runtime::preview::PREVIEW_BUDGET_BYTES,
+    )
 }
 
 /// How long one `Code` block may spend inside `while` loops per pipeline run ([`crate::plan::exec::DEFAULT_LOOP_BUDGET`]).
 /// A bare number is milliseconds, as the name says; `2s` or `500ms` name their unit. Anything else refuses to start.
-pub fn loop_budget() -> Duration {
+pub(crate) fn loop_budget() -> Duration {
     const NAME: &str = "SMELTR_LOOP_BUDGET_MS";
     match env(NAME) {
         None => crate::plan::exec::DEFAULT_LOOP_BUDGET,
@@ -883,6 +907,7 @@ mod tests {
             format!("port = {DEFAULT_WORKER_METRICS_ENDPOINT_PORT}"),
             "thread_limit = 0 ".to_string(),
             "stop_after_unreachable_secs = -1 ".to_string(),
+            format!("exit_after_blocked_secs = {DEFAULT_WORKER_EXIT_AFTER_BLOCKED_SECS} "),
         ] {
             // Each of its lines, on lines one after another.
             let parts: Vec<&str> = shown.lines().collect();
@@ -895,11 +920,11 @@ mod tests {
 
     #[test]
     fn minus_one_never_stops_a_worker_and_other_negatives_are_refused() {
-        assert_eq!(stop_after_unreachable_secs("-1"), Some(None));
-        assert_eq!(stop_after_unreachable_secs(" 0 "), Some(Some(0)));
-        assert_eq!(stop_after_unreachable_secs("300"), Some(Some(300)));
-        assert_eq!(stop_after_unreachable_secs("-2"), None);
-        assert_eq!(stop_after_unreachable_secs("5m"), None);
+        assert_eq!(secs_or_never("-1"), Some(None));
+        assert_eq!(secs_or_never(" 0 "), Some(Some(0)));
+        assert_eq!(secs_or_never("300"), Some(Some(300)));
+        assert_eq!(secs_or_never("-2"), None);
+        assert_eq!(secs_or_never("5m"), None);
     }
 
     #[test]

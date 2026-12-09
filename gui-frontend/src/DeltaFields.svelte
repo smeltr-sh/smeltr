@@ -8,6 +8,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
+  import TableSettings from './TableSettings.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
@@ -79,8 +80,7 @@
       error={catalogTableRefusal(d.unityCatalog.table) ?? null}
     >
       {#snippet help()}
-        The external table it writes, by its three parts. A missing table is created from the
-        route's record.
+        The external table it writes, by its three parts.
       {/snippet}
       <input type="text" bind:value={d.unityCatalog.table} placeholder="main.web.access_log" />
     </Field>
@@ -127,37 +127,39 @@
       error={locationRefusal(d.location ?? '') ?? null}
     >
       {#snippet help()}
-        The table's root in S3. A missing table is created there from the route's record.
+        The table's root in S3.
       {/snippet}
       <input type="text" bind:value={d.location} placeholder="s3://lake/tables/access_log" />
     </Field>
   {/if}
 </Nested>
-<Field
-  optional
-  field="partitionBy"
-  label="partition by"
-  group
-  error={partitionRefusal(d.partitionBy ?? []) ?? null}
->
-  {#snippet help()}
-    The columns a table it creates is partitioned by, each a top-level column of the record. A table
-    that exists keeps its own. Default none: an unpartitioned table.
-  {/snippet}
-  <TokenListInput
-    bind:values={
-      () => d.partitionBy ?? [],
-      (columns) => {
-        if (columns.length > 0) d.partitionBy = columns;
-        else delete d.partitionBy;
-      }
-    }
-    placeholder="host"
-  />
-</Field>
 {#if naming === 'location'}
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
+<TableSettings value={d} partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}>
+  <Field
+    optional
+    field="partitionBy"
+    label="partition by"
+    group
+    error={partitionRefusal(d.partitionBy ?? []) ?? null}
+  >
+    {#snippet help()}
+      The columns a table it creates is partitioned by, each a top-level column of the record. A
+      table that exists keeps its own. Default none: an unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (columns) => {
+          if (columns.length > 0) d.partitionBy = columns;
+          else delete d.partitionBy;
+        }
+      }
+      placeholder="host"
+    />
+  </Field>
+</TableSettings>
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>
   {#if naming === 'unityCatalog'}

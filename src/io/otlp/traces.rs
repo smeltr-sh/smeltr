@@ -7,10 +7,11 @@ use prost::Message as _;
 use super::json::{self, Reader, each, enumerated, fields};
 use super::rows;
 use super::{
-    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Nested, Resource, Row, Shape, id, int, micros, nest, nonzero,
-    pairs, put_pairs, text, variant_of,
+    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros, nonzero, pairs,
+    put_pairs, text, variant_of,
 };
 use crate::core::variant::{begin_array, begin_object, end, put_datetime, put_i64, put_key, put_str};
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportTraceServiceRequest {
@@ -206,6 +207,7 @@ impl Traces {
         Ok(Traces::new(request))
     }
 
+    #[cfg(test)]
     pub(super) fn encoded(&self) -> Vec<u8> {
         self.request.encode_to_vec()
     }
@@ -312,37 +314,27 @@ fn put_count(out: &mut Vec<u8>, key: &str, n: i64) -> usize {
     1
 }
 
-/// The traces request of `resources`, each with its scopes, each with its spans.
-pub(super) fn request(resources: Nested<Span>) -> Vec<u8> {
-    let resource_spans = nest(
-        resources,
-        |scope, spans| ScopeSpans { scope, spans },
-        |resource, scope_spans| ResourceSpans { resource, scope_spans },
-    );
-    ExportTraceServiceRequest { resource_spans }.encode_to_vec()
-}
-
 impl Span {
     /// Reads field `key` of a row, as `SourceMeta::OTLP_TRACES` names it, where it is one of a span's.
-    pub(super) fn field(&mut self, key: &str, r: &mut Reader) -> Result<bool, String> {
+    pub(super) fn field(&mut self, key: &str, v: RowValue) -> Result<bool, String> {
         match key {
-            "traceId" => self.trace_id = rows::trace_id(r, key)?,
-            "spanId" => self.span_id = rows::span_id(r, key)?,
-            "parentSpanId" => self.parent_span_id = rows::span_id(r, key)?,
-            "traceState" => self.trace_state = json::text(r, key)?,
-            "flags" => self.flags = json::int(r, key)?,
-            "name" => self.name = json::text(r, key)?,
-            "kind" => self.kind = enumerated(r, key, SPAN_KINDS)?,
-            "startTime" => self.start_time_unix_nano = rows::time(r, key)?,
-            "endTime" => self.end_time_unix_nano = rows::time(r, key)?,
-            "attributes" => self.attributes = rows::attributes(r, key)?,
-            "droppedAttributesCount" => self.dropped_attributes_count = json::int(r, key)?,
-            "events" => self.events = rows::objects(r, key, Event::field)?,
-            "droppedEventsCount" => self.dropped_events_count = json::int(r, key)?,
-            "links" => self.links = rows::objects(r, key, Link::field)?,
-            "droppedLinksCount" => self.dropped_links_count = json::int(r, key)?,
-            "statusCode" => self.status.get_or_insert_default().code = enumerated(r, key, STATUS_CODES)?,
-            "statusMessage" => self.status.get_or_insert_default().message = json::text(r, key)?,
+            "traceId" => self.trace_id = rows::trace_id(v, key)?,
+            "spanId" => self.span_id = rows::span_id(v, key)?,
+            "parentSpanId" => self.parent_span_id = rows::span_id(v, key)?,
+            "traceState" => self.trace_state = rows::text(v, key)?,
+            "flags" => self.flags = rows::int(v, key)?,
+            "name" => self.name = rows::text(v, key)?,
+            "kind" => self.kind = rows::enumerated(v, key, SPAN_KINDS)?,
+            "startTime" => self.start_time_unix_nano = rows::time(v, key)?,
+            "endTime" => self.end_time_unix_nano = rows::time(v, key)?,
+            "attributes" => self.attributes = rows::attributes(v, key)?,
+            "droppedAttributesCount" => self.dropped_attributes_count = rows::int(v, key)?,
+            "events" => self.events = rows::objects(v, key, Event::field)?,
+            "droppedEventsCount" => self.dropped_events_count = rows::int(v, key)?,
+            "links" => self.links = rows::objects(v, key, Link::field)?,
+            "droppedLinksCount" => self.dropped_links_count = rows::int(v, key)?,
+            "statusCode" => self.status.get_or_insert_default().code = rows::enumerated(v, key, STATUS_CODES)?,
+            "statusMessage" => self.status.get_or_insert_default().message = rows::text(v, key)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -358,12 +350,12 @@ impl Span {
 
 impl Event {
     /// Reads field `key` of an item of a row's `events`, as an OTLP receiver writes one.
-    fn field(key: &str, r: &mut Reader, event: &mut Event) -> Result<bool, String> {
+    fn field(key: &str, v: RowValue, event: &mut Event) -> Result<bool, String> {
         match key {
-            "time" => event.time_unix_nano = rows::time(r, "events.time")?,
-            "name" => event.name = json::text(r, "events.name")?,
-            "attributes" => event.attributes = rows::attributes(r, "events.attributes")?,
-            "droppedAttributesCount" => event.dropped_attributes_count = json::int(r, "events.droppedAttributesCount")?,
+            "time" => event.time_unix_nano = rows::time(v, "events.time")?,
+            "name" => event.name = rows::text(v, "events.name")?,
+            "attributes" => event.attributes = rows::attributes(v, "events.attributes")?,
+            "droppedAttributesCount" => event.dropped_attributes_count = rows::int(v, "events.droppedAttributesCount")?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -372,14 +364,14 @@ impl Event {
 
 impl Link {
     /// Reads field `key` of an item of a row's `links`, as an OTLP receiver writes one.
-    fn field(key: &str, r: &mut Reader, link: &mut Link) -> Result<bool, String> {
+    fn field(key: &str, v: RowValue, link: &mut Link) -> Result<bool, String> {
         match key {
-            "traceId" => link.trace_id = rows::trace_id(r, "links.traceId")?,
-            "spanId" => link.span_id = rows::span_id(r, "links.spanId")?,
-            "traceState" => link.trace_state = json::text(r, "links.traceState")?,
-            "attributes" => link.attributes = rows::attributes(r, "links.attributes")?,
-            "droppedAttributesCount" => link.dropped_attributes_count = json::int(r, "links.droppedAttributesCount")?,
-            "flags" => link.flags = json::int(r, "links.flags")?,
+            "traceId" => link.trace_id = rows::trace_id(v, "links.traceId")?,
+            "spanId" => link.span_id = rows::span_id(v, "links.spanId")?,
+            "traceState" => link.trace_state = rows::text(v, "links.traceState")?,
+            "attributes" => link.attributes = rows::attributes(v, "links.attributes")?,
+            "droppedAttributesCount" => link.dropped_attributes_count = rows::int(v, "links.droppedAttributesCount")?,
+            "flags" => link.flags = rows::int(v, "links.flags")?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -649,7 +641,6 @@ mod tests {
         ]);
         let read = read(&request);
         assert_eq!(shown_row(&read[0].0), json!({}));
-        assert_eq!(read[0].0.size(), 0);
         assert!(read[0].1.is_empty(), "an empty resource and no scope file nothing");
         assert_eq!(
             shown_row(&read[1].0),

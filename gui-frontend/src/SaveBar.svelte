@@ -9,7 +9,8 @@
   row).
 -->
 <script lang="ts">
-  import Button, { BUSY } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE } from './Button.svelte';
+  import { pageValidation } from './validation.svelte';
   import { currentBranch, currentScope } from './api';
   import { editable } from './access';
   import { keepClear } from './keepClear';
@@ -50,6 +51,7 @@
     if (!dirty) saved = refusals;
   });
   const added = $derived(refusals.filter((r) => !saved.includes(r)));
+  const validation = pageValidation();
 </script>
 
 <!-- Never where the scope is not the person's to change: the leader would refuse the save. -->
@@ -73,8 +75,13 @@
         class="primary"
         data-guide="save"
         onclick={onsave}
-        disabled={saving ? BUSY : added.length > 0 ? 'Fix the problem shown first.' : ''}
-        >{saving ? 'Saving…' : label}</Button
+        disabled={saving
+          ? BUSY
+          : added.length > 0
+            ? 'Fix the problem shown first.'
+            : validation?.marked
+              ? INCOMPLETE
+              : ''}>{saving ? 'Saving…' : label}</Button
       >
     </div>
   </div>

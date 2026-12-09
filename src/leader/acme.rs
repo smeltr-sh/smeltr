@@ -19,8 +19,10 @@
 //! given the root that signed it and nothing about serving it is new. What this module keeps is under `tls/acme/`:
 //! the account, and when the next order is due.
 
+use crate::core::time::now_millis;
+use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -33,10 +35,11 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
 use super::acme_dns;
-use super::private_file;
 use super::resolver::Resolver;
+use super::secrets::Secret;
 use super::store::{Kept, Store, StoreError};
 use super::tls::{self, Described};
+use crate::disk::{self, Readers};
 
 pub const ENABLED_KEY: &str = "acme.enabled";
 /// The authority's directory URL.
@@ -57,7 +60,7 @@ pub const EAB_KEY_ID_KEY: &str = "acme.eab_key_id";
 pub const EAB_HMAC_KEY: &str = "acme.eab_hmac";
 
 /// Under `tls/`.
-pub const DIR: &str = "acme";
+const DIR: &str = "acme";
 /// The certificate list entry each order is a version of.
 pub const ENTRY: &str = "acme";
 const ACCOUNT: &str = "account.json";
@@ -102,7 +105,7 @@ impl Challenge {
         }
     }
 
-    pub fn parse(text: &str) -> Option<Challenge> {
+    fn parse(text: &str) -> Option<Challenge> {
         match text {
             "tls-alpn-01" => Some(Challenge::TlsAlpn01),
             "http-01" => Some(Challenge::Http01),
@@ -113,7 +116,7 @@ impl Challenge {
 }
 
 /// The authority this leader orders from, and what it orders.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub directory: String,
@@ -122,9 +125,9 @@ pub struct Settings {
     pub challenge: Challenge,
     pub authority: String,
     pub eab_key_id: String,
-    pub eab_hmac: Option<String>,
+    pub eab_hmac: Option<Secret>,
     pub dns_provider: acme_dns::Kind,
-    pub cloudflare_token: Option<String>,
+    pub cloudflare_token: Option<Secret>,
 }
 
 impl Settings {
@@ -140,12 +143,12 @@ impl Settings {
                 .unwrap_or(Challenge::TlsAlpn01),
             authority: store.setting(AUTHORITY_KEY)?.unwrap_or_default(),
             eab_key_id: store.setting(EAB_KEY_ID_KEY)?.unwrap_or_default(),
-            eab_hmac: store.opened_setting(EAB_HMAC_KEY)?.filter(|s| !s.is_empty()),
+            eab_hmac: store.opened_setting(EAB_HMAC_KEY)?,
             dns_provider: store
                 .setting(DNS_PROVIDER_KEY)?
                 .and_then(|p| acme_dns::Kind::parse(&p))
                 .unwrap_or(acme_dns::Kind::Cloudflare),
-            cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?.filter(|s| !s.is_empty()),
+            cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?,
         })
     }
 }
@@ -159,7 +162,7 @@ pub fn orderable(directory: &str, names: &[String]) -> Result<(), String> {
 }
 
 /// `names` as [`NAMES_KEY`] holds them: trimmed, empties dropped.
-pub fn split_names(value: &str) -> Vec<String> {
+fn split_names(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|s| s.trim().to_string())
@@ -173,7 +176,7 @@ pub fn split_names(value: &str) -> Vec<String> {
 pub struct State {
     /// The authority the certificate came from, so a changed directory orders afresh.
     #[serde(default)]
-    pub directory: String,
+    pub(crate) directory: String,
     #[serde(default)]
     pub not_after_millis: Option<i64>,
     /// Two thirds of the way through the certificate's life, which is when a renewal is ordered.
@@ -186,7 +189,7 @@ pub struct State {
     pub last_error: Option<crate::logs::Noted>,
 }
 
-pub fn dir_of(tls_dir: &Path) -> PathBuf {
+fn dir_of(tls_dir: &Path) -> PathBuf {
     tls_dir.join(DIR)
 }
 
@@ -200,12 +203,12 @@ pub fn state(tls_dir: &Path) -> Result<State, String> {
     }
 }
 
-pub fn write_state(tls_dir: &Path, state: &State) -> Result<(), String> {
+fn write_state(tls_dir: &Path, state: &State) -> Result<(), String> {
     let dir = dir_of(tls_dir);
-    private_file::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    disk::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(STATE);
     let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    tls::write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    disk::write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether the renewal task orders now: the certificate an order stored two thirds through its life, whether or not
@@ -269,9 +272,9 @@ pub trait Issuer: Send + Sync {
 #[derive(Clone)]
 pub struct Issued {
     pub chain: Vec<u8>,
-    pub key: Vec<u8>,
+    key: Vec<u8>,
     /// The one root that signed `chain`, PEM: what a worker is given.
-    pub ca: Vec<u8>,
+    ca: Vec<u8>,
     pub certificate: Described,
     /// Whether serving it changes the root workers verify by, which is what decides between serving it at once
     /// and rotating to it.
@@ -477,16 +480,16 @@ pub struct Progress(Mutex<Option<(Step, i64)>>);
 
 impl Progress {
     pub fn set(&self, step: Step) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((step, crate::leader::warnings::now_millis()));
+        *self.0.lock() = Some((step, now_millis()));
     }
 
     pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.lock() = None;
     }
 
     /// The step and when it began, in milliseconds.
     pub fn now(&self) -> Option<(Step, i64)> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.lock()
     }
 }
 
@@ -557,7 +560,7 @@ impl Directory {
             (id, Some(hmac)) if !id.is_empty() => {
                 use base64::Engine as _;
                 let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(hmac.trim_end_matches('='))
+                    .decode(hmac.expose().trim_end_matches('='))
                     .map_err(|e| format!("the external account HMAC key is not base64url: {e}"))?;
                 Some(ExternalAccountKey::new(id.clone(), &key))
             }
@@ -576,9 +579,9 @@ impl Directory {
             .await
             .map_err(|e| format!("creating an account at {directory}: {e}"))?;
         let dir = dir_of(&self.tls_dir);
-        private_file::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        disk::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let json = serde_json::to_vec(&SavedAccount { directory, credentials }).map_err(|e| e.to_string())?;
-        private_file::replace(&path, &json).map_err(|e| format!("{}: {e}", path.display()))?;
+        disk::write_whole(&path, &json, Readers::Owner).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(account)
     }
 }
@@ -746,7 +749,7 @@ impl Proving {
                         Arc<Mutex<std::collections::HashMap<String, String>>>,
                     >,
                      axum::extract::Path(token): axum::extract::Path<String>| async move {
-                        let found = tokens.lock().unwrap_or_else(|e| e.into_inner()).get(&token).cloned();
+                        let found = tokens.lock().get(&token).cloned();
                         match found {
                             Some(key_authorization) => (
                                 axum::http::StatusCode::OK,
@@ -787,7 +790,6 @@ impl Prover for Proving {
         self.listen().await?;
         self.tokens
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(token.to_string(), key_authorization.to_string());
         Ok(())
     }
@@ -798,7 +800,7 @@ impl Prover for Proving {
 
     async fn done(&self) {
         self.resolver.done();
-        self.tokens.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.tokens.lock().clear();
         if let Some(listening) = self.listener.lock().await.take() {
             let _ = listening.stop.send(());
             // Until the port is free again, so a renewal that follows at once can bind it. A validator still mid-
@@ -825,7 +827,7 @@ mod tests {
 
     /// The clock, where a date on a certificate issued now is compared with it.
     fn now() -> i64 {
-        crate::leader::warnings::now_millis()
+        now_millis()
     }
 
     fn names() -> Vec<String> {
@@ -972,6 +974,15 @@ mod tests {
 
     /// Every way an order can go, from every state a leader can be in when it is placed.
     #[test]
+    fn settings_print_no_part_of_their_keys() {
+        let mut s = settings(vec!["a.example.com".to_string()], Challenge::Dns01, String::new());
+        s.eab_hmac = Some(Secret::from("hmac_s3cret".to_string()));
+        s.cloudflare_token = Some(Secret::from("cf_s3cret".to_string()));
+        let printed = format!("{s:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
+    }
+
+    #[test]
     fn acme_fuzz() {
         let mut coverage = Coverage::new([
             "from-own",
@@ -1039,7 +1050,7 @@ mod tests {
                         .unwrap();
                     took(&dir, &earlier, &issued, now()).unwrap();
                     // Rotated to, since the leader's own root was in force: cut over so it is served.
-                    tls::cut_over(&dir, names(), A_YEAR).unwrap();
+                    tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
                     assert_eq!(source(&dir).unwrap(), Source::Acme);
                     // The authority under test is that same one for a renewal, or another for a switch.
                     if rng.chance(2) {
@@ -1139,7 +1150,7 @@ mod tests {
             if renews(&state(&dir)?, now()) {
                 return Err("a renewal is due the moment a certificate is ordered".to_string());
             }
-            tls::cut_over(&dir, names(), A_YEAR)?;
+            tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR)?;
             if source(&dir)? != Source::Acme {
                 return Err(format!("served, the certificate reads as {:?}", source(&dir)?));
             }
@@ -1309,7 +1320,7 @@ mod tests {
             .block_on(order(&dir, &ordered, &earlier, &proving, &names(), &[]))
             .unwrap();
         took(&dir, &ordered, &issued, now()).unwrap();
-        tls::cut_over(&dir, names(), A_YEAR).unwrap();
+        tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
         let served = issued.certificate;
         let renewal = order_and_abandon(&dir, &issuer("later", port), &proving);
         assert_eq!(renewal.not_after_millis, Some(served.not_after_millis));
@@ -1337,7 +1348,7 @@ mod tests {
             .block_on(order(&dir, &first, &earlier, &proving, &names(), &[]))
             .unwrap();
         took(&dir, &first, &issued, now()).unwrap();
-        tls::cut_over(&dir, names(), A_YEAR).unwrap();
+        tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
         open_rotation(&dir);
         let before = state(&dir).unwrap();
 
@@ -1374,9 +1385,9 @@ mod tests {
                 .unwrap();
             took(&dir, &ordered, &issued, now()).unwrap();
             if issued.rotates {
-                tls::cut_over(&dir, names(), A_YEAR).unwrap();
+                tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
             }
-            let (_, chain, _) = crate::leader::newest_certificate(store.as_ref(), ENTRY)
+            let (_, chain, _) = crate::leader::certificates::newest_certificate(store.as_ref(), ENTRY)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -1392,7 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.versions.len(), 2);
         assert_eq!(store.kept_certificates().unwrap().get(ENTRY), Some(&Kept::Acme));
-        assert_eq!(crate::leader::served_names(&dir).unwrap(), [ENTRY]);
+        assert_eq!(crate::leader::certificates::served_names(&dir).unwrap(), [ENTRY]);
 
         let other = scratch("listed-taken");
         let taken = tls::tests::list_in(&other);

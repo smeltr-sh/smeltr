@@ -6,6 +6,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
+  import TableSettings from './TableSettings.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
@@ -69,35 +70,16 @@
   </Field>
   <Field required field="table" label="table">
     {#snippet help()}
-      The table it writes. A missing table is created from the route's record.
+      The table it writes.
     {/snippet}
     <input type="text" bind:value={d.table} placeholder="access_log" />
   </Field>
 </div>
-<Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
-  {#snippet help()}
-    How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
-    <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
-    <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
-    unpartitioned table.
-  {/snippet}
-  <TokenListInput
-    bind:values={
-      () => d.partitionBy ?? [],
-      (terms) => {
-        if (terms.length > 0) d.partitionBy = terms;
-        else delete d.partitionBy;
-      }
-    }
-    comma={false}
-    placeholder="day(ts)"
-  />
-</Field>
 <Field label="catalog sign-in">
   {#snippet help()}
     What it signs in to the catalog with. AWS signatures sign every catalog call for Glue's Iceberg
-    endpoint or S3 Tables, with the storage credential and role under Catalog and storage, else the
-    host's credentials.
+    endpoint or S3 Tables, with the storage credential and role under Catalog and storage, else each
+    worker's credentials.
   {/snippet}
   <select value={signIn} onchange={(e) => setSignIn(d, e.currentTarget.value as CatalogSignIn)}>
     {#each Object.entries(SIGN_INS) as [choice, label] (choice)}
@@ -158,6 +140,27 @@
     {/if}
   </Nested>
 {/if}
+<TableSettings value={d} partitionError={partitionError !== undefined}>
+  <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
+    {#snippet help()}
+      How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
+      <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
+      <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
+      unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (terms) => {
+          if (terms.length > 0) d.partitionBy = terms;
+          else delete d.partitionBy;
+        }
+      }
+      comma={false}
+      placeholder="day(ts)"
+    />
+  </Field>
+</TableSettings>
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Catalog and storage" modified={catalogStorageModified(d)} bind:open={storageOpen}>
   <Field optional field="warehouse" label="warehouse">

@@ -86,13 +86,13 @@ test('the map draws the fleet from the service', async ({ page }) => {
   await expect(page.getByText('lookup key column')).toHaveCount(0);
 });
 
-test("the samples page runs the scope's locked tests in the service", async ({ page }) => {
-  await open(page, '#/build');
+test("the Tests page runs the scope's locked tests in the service", async ({ page }) => {
+  await open(page, '#/build/tests');
   // The page reads the whole recording before it draws, which a loaded machine takes seconds over.
   await expect(page.getByText('panos-traffic maps sessions to ECS')).toBeVisible({
     timeout: 30_000,
   });
-  await expect(page.getByText('Passing')).toHaveCount(2);
+  await expect(page.getByText('Passing', { exact: true })).toHaveCount(2);
 });
 
 test('the Schemas page reads a schema through the service', async ({ page }) => {
@@ -168,4 +168,22 @@ test('the guide folds on a click, but not on a click on its links', async ({ pag
   await page.locator('#demo-guide').getByRole('link', { name: 'Show me' }).first().click();
   await expect(page).toHaveURL(/#\/changes/);
   await expect(page.locator('#demo-guide')).toBeVisible();
+});
+
+test('a visitor cannot export a pipeline, which the demo has no file for', async ({ page }) => {
+  await open(page, '#/build/pipelines');
+  await page.getByRole('button', { name: 'More actions for panos-traffic' }).click();
+  const exportButton = page.getByRole('button', { name: 'Export', exact: true });
+  await expect(exportButton).toBeDisabled();
+  await expect(exportButton).toHaveAttribute('data-why', 'Not in the demo');
+});
+
+test("a pipeline's Fields menu exports its Elasticsearch mapping", async ({ page }) => {
+  await open(page, '#/build/pipelines/panos-traffic');
+  await page
+    .locator('.output-bar')
+    .getByText(/^Fields/)
+    .click();
+  await page.getByRole('button', { name: 'Export Elasticsearch mapping ▾' }).click();
+  await expect(page.getByRole('button', { name: 'Copy as Elasticsearch mapping' })).toBeVisible();
 });

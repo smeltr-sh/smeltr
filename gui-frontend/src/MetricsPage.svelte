@@ -4,7 +4,7 @@
   hash (`metricsView.ts`), so a view is a link, and the agent hands one over.
 -->
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Segmented from './Segmented.svelte';
@@ -13,7 +13,8 @@
   import MetricsChart from './MetricsChart.svelte';
   import { TableSort } from './sort.svelte';
   import { byteUnit, bytes } from './bytes';
-  import { FLOW_WINDOWS } from './flow';
+  import RangePicker from './RangePicker.svelte';
+  import { chartRange, rangeOfMinutes } from './map';
   import { clockTime } from './time';
   import { names } from './names.svelte';
   import {
@@ -72,7 +73,7 @@
   /** Deploys and issue beginnings since the window's start, at their times, while the view asks for them. */
   let happened = $state<{ at: number; until?: number; kind: Mark['kind']; text: string }[]>([]);
   let fetchedAt = $state(Date.now());
-  let failed = $state<string | null>(null);
+  let listFailed = $state<string | null>(null);
 
   /** The list grows as workers report metrics they had not before, so it is read with every answer. It is set only
    * when it changed: the effect that reads it asks again when it is set. */
@@ -81,7 +82,7 @@
       .then((m) => {
         if (JSON.stringify(m) !== JSON.stringify(metrics)) metrics = m;
       })
-      .catch((e: Error) => (failed = e.message));
+      .catch((e: Error) => (listFailed = e.message));
   }
 
   const stored = (name: string) => metrics?.find((m) => m.name === name);
@@ -130,44 +131,43 @@
   async function read(asked: MetricsView) {
     // Which labels each metric carries decides which filters it takes, so the first read waits for them.
     const listed = readMetrics();
-    // Untracked: the list arriving must not set the effect that calls this asking again.
-    if (untrack(() => metrics) === null) await listed;
-    try {
-      const offset = -new Date().getTimezoneOffset();
-      const each = (ago: number) =>
-        Promise.all(
-          drawnOf(asked).map((m) =>
-            getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels)),
-          ),
-        ).then((answers) => together(answers, asked.by));
-      const [got, then, marks] = await Promise.all([
-        each(0),
-        asked.weekBefore ? each(WEEK_MINUTES) : null,
-        asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
-      ]);
-      // A slow answer to an older question must not land over the newer one's.
-      if (asked === view) {
-        answer = got[0];
-        // A series only last week has a metric too; this week's names win.
-        metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
-        before = then?.[0] ?? null;
-        happened = marks;
-        fetchedAt = Date.now();
-        failed = null;
-      }
-    } catch (e) {
-      if (asked === view) failed = (e as Error).message;
-    }
+    if (metrics === null) await listed;
+    const offset = -new Date().getTimezoneOffset();
+    const each = (ago: number) =>
+      Promise.all(
+        drawnOf(asked).map((m) => getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels))),
+      ).then((answers) => together(answers, asked.by));
+    const [got, then, marks] = await Promise.all([
+      each(0),
+      asked.weekBefore ? each(WEEK_MINUTES) : null,
+      asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
+    ]);
+    return { got, then, marks };
   }
-  $effect(() => {
-    // Asked again once the split's names are read: a series is named as it is read.
-    for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
-    read(view);
+
+  function adopt({ got, then, marks }: Awaited<ReturnType<typeof read>>) {
+    answer = got[0];
+    // A series only last week has a metric too; this week's names win.
+    metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
+    before = then?.[0] ?? null;
+    happened = marks;
+    fetchedAt = Date.now();
+    listFailed = null;
+  }
+  const chart = new Polled(() => read(view), {
+    every: REFRESH_MS,
+    // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
+    repeat: () => !inline,
+    // The split's names too, so a change in them (known to the page only once read) asks again.
+    follow: () =>
+      JSON.stringify([view, (metric?.labels[view.by] ?? []).map((v) => valueName(view.by, v))]),
+    apply: adopt,
   });
+  let failed = $derived(chart.error instanceof Error ? chart.error.message : listFailed);
 
   /** The deploys on `main` over the last `minutes`, and the issues that held in them, each from when it began until
-   * it cleared or until now. The open ones are on the Issues page, which every viewer reads; the cleared ones are in
-   * the leader's log, which only an administrator does, so another viewer sees the open ones alone. */
+   * it cleared or until now. The open ones are on the Issues page; the cleared ones are in the log. Both show only
+   * the groups the person views. */
   async function readMarks(minutes: number) {
     const now = Date.now();
     const since = now - minutes * MINUTE;
@@ -234,9 +234,6 @@
   function issueName(condition: WarningCondition, subject: string): string {
     return `${conditionLabel(condition)}${subject ? `: ${subject}` : ''}`;
   }
-  // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
-  const timer = untrack(() => inline) ? undefined : setInterval(() => read(view), REFRESH_MS);
-  onDestroy(() => clearInterval(timer));
 
   function go(next: Partial<MetricsView>) {
     location.hash = toHash({ ...view, ...next });
@@ -254,16 +251,16 @@
   let search = $state('');
   /** The metrics, in the website's reference groups, narrowed by `search`. */
   let groups = $derived.by(() => {
-    const by = new Map<string, { m: StoredMetricDto; what: string }[]>();
     // Beside others, the list offers only the metrics that fit beside them.
     const others = view.metrics.filter((_, i) => i !== pickingFor).flatMap((n) => stored(n) ?? []);
-    for (const m of metrics ?? []) {
-      if (!fitsBeside(m, others)) continue;
-      const { group, what } = described(m.name, Object.keys(m.labels));
-      if (search && !`${m.name} ${what}`.toLowerCase().includes(search.toLowerCase())) continue;
-      by.set(group, [...(by.get(group) ?? []), { m, what }]);
-    }
-    return [...by];
+    const offered = (metrics ?? [])
+      .filter((m) => fitsBeside(m, others))
+      .map((m) => ({ m, ...described(m.name, Object.keys(m.labels)) }))
+      .filter(
+        ({ m, what }) =>
+          !search || `${m.name} ${what}`.toLowerCase().includes(search.toLowerCase()),
+      );
+    return [...Map.groupBy(offered, ({ group }) => group)];
   });
   function choose(m: StoredMetricDto) {
     picking = false;
@@ -405,7 +402,7 @@
       : null,
   );
   let windowLabel = $derived(
-    FLOW_WINDOWS.find((w) => w.minutes === view.windowMinutes)?.label ?? `${view.windowMinutes}m`,
+    rangeOfMinutes(view.windowMinutes)?.label ?? `${view.windowMinutes} min`,
   );
   let pointSeconds = $derived((answer?.pointMillis ?? 1000) / 1000);
   let barWord = $derived(
@@ -491,7 +488,7 @@
   {:else if answer === null}
     <p class="empty">Loading…</p>
   {:else if all.length === 0}
-    <p class="empty">Nothing recorded in this window yet.</p>
+    <p class="empty">Nothing recorded in this range yet.</p>
   {:else}
     <div class="over">
       {#if shown.length > 1}
@@ -653,13 +650,15 @@
           {/if}
         </div>
 
-        <label class="split"
-          ><span class="dim">Split by</span>
-          <select value={view.by} onchange={(e) => go({ by: e.currentTarget.value })}>
-            <option value="">None</option>
-            {#each labels as l (l)}<option value={l}>{labelName(l)}</option>{/each}
-          </select></label
-        >
+        {#if labels.length > 0}
+          <label class="split"
+            ><span class="dim">Split by</span>
+            <select value={view.by} onchange={(e) => go({ by: e.currentTarget.value })}>
+              <option value="">None</option>
+              {#each labels as l (l)}<option value={l}>{labelName(l)}</option>{/each}
+            </select></label
+          >
+        {/if}
         {#if view.by && all.length > 1}
           <label class="split"
             ><span class="dim">Top</span>
@@ -688,10 +687,13 @@
               bind:value={() => view.draw, (v) => go({ draw: v })}
             />
           {/if}
-          <Segmented
-            label="Chart window"
-            options={FLOW_WINDOWS.map((w) => ({ value: String(w.minutes), label: w.label }))}
-            bind:value={() => String(view.windowMinutes), (v) => go({ windowMinutes: Number(v) })}
+          <span class="dim"
+            >Over the last {rangeOfMinutes(view.windowMinutes)?.spoken ??
+              `${view.windowMinutes} minutes`}</span
+          >
+          <RangePicker
+            range={rangeOfMinutes(view.windowMinutes)?.range ?? ''}
+            onpick={(r) => go({ windowMinutes: chartRange(r).minutes })}
           />
         </div>
       </div>
@@ -789,6 +791,7 @@
 
   .controls {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
     gap: 0.5rem;
     margin-left: auto;

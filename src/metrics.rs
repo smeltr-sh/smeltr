@@ -2,14 +2,15 @@
 //! per-thread [`MetricsHandle`], read through cursors, one per subscriber. Writes are per batch or per instruction,
 //! never per row. [`MetricsSource`] reads it back as an ordinary `Source`.
 
+use crate::core::time::now_millis;
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::format::json::write_json_string;
-use crate::io::{CommitMap, IoError, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Source, SourceRecord};
 
 /// A metric name plus its label set. Labels are structural -- pipeline, function, route, source, destination, thread --
 /// never row data, so the key count is bounded by the topology.
@@ -38,12 +39,12 @@ pub enum MetricValue {
 }
 
 impl MetricValue {
-    pub fn is_counter(&self) -> bool {
+    fn is_counter(&self) -> bool {
         matches!(self, MetricValue::Counter(_) | MetricValue::FloatCounter(_))
     }
 
     /// A counter's increase of nothing, which a reader may drop before one that moved.
-    pub fn is_idle(&self) -> bool {
+    fn is_idle(&self) -> bool {
         matches!(self, MetricValue::Counter(0)) || matches!(self, MetricValue::FloatCounter(v) if *v == 0.0)
     }
 }
@@ -84,7 +85,7 @@ impl MetricSample {
 pub const SUBSCRIBER_HEARTBEAT: &str = "heartbeat";
 
 /// The supervisor's cursor for what it has sent its runtime to mirror, moved once the frame is on the pipe.
-pub const SUBSCRIBER_MIRROR: &str = "mirror";
+pub(crate) const SUBSCRIBER_MIRROR: &str = "mirror";
 
 /// Where one subscriber has read the registry to: each counter's total as of its last move. Gauges need none.
 pub type Cursor = HashMap<MetricKey, MetricValue>;
@@ -94,7 +95,11 @@ pub type Cursor = HashMap<MetricKey, MetricValue>;
 /// has landed, so a failed delivery there loses nothing; a metrics source's own cursor moves on the read.
 #[derive(Default)]
 pub struct Metrics {
-    values: Mutex<HashMap<MetricKey, MetricValue>>,
+    /// What is written straight to the registry, under no thread.
+    values: Values,
+    /// What each thread writes through its [`MetricsHandle`], by thread name. A thread writes only its own values, so
+    /// no writer waits on another thread's writes; a reader locks each in turn.
+    threads: Mutex<HashMap<Arc<str>, Arc<Values>>>,
     /// The named cursors, each moved only once its delivery has landed.
     cursors: Mutex<HashMap<String, Cursor>>,
     /// What another process of this worker recorded and sent here ([`Metrics::mirror`]). A metrics source and the
@@ -108,87 +113,61 @@ impl Metrics {
         Metrics::default()
     }
 
-    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
-    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
-    /// idle route; [`Metrics::start`] is what starts a series at 0.
+    /// Writes to the registry's own values, as [`Values::incr`] does.
     pub fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        if delta == 0 {
-            return;
-        }
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock().unwrap();
-        match values.entry(key).or_insert(MetricValue::Counter(0)) {
-            MetricValue::Counter(v) => *v += delta,
-            MetricValue::FloatCounter(_) | MetricValue::Gauge(_) => {}
-        }
+        self.values.incr(name, labels, delta);
     }
 
-    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
-    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
-    /// kind.
-    pub fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock().unwrap();
-        if let MetricValue::Counter(held) = values.entry(key).or_insert(MetricValue::Counter(0)) {
-            *held = (*held).max(total);
-        }
+    pub(crate) fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
+        self.values.count_to(name, labels, total);
     }
 
-    /// Add `seconds` to `name{labels}`, as [`Metrics::incr`] adds a whole number. A no-op on a name already used as
-    /// another kind.
-    pub fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        if seconds == 0.0 {
-            return;
-        }
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock().unwrap();
-        match values.entry(key).or_insert(MetricValue::FloatCounter(0.0)) {
-            MetricValue::FloatCounter(v) => *v += seconds,
-            MetricValue::Counter(_) | MetricValue::Gauge(_) => {}
-        }
+    pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+        self.values.gauge(name, labels, value);
     }
 
-    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
-    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
-    pub fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        let key = MetricKey::new(name, labels);
-        self.values
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_insert(MetricValue::Counter(0));
+    #[cfg(test)]
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        self.values.incr_seconds(name, labels, seconds);
     }
 
-    /// Set `name{labels}` to `value`, overwriting whatever was there.
-    pub fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        let key = MetricKey::new(name, labels);
-        self.values.lock().unwrap().insert(key, MetricValue::Gauge(value));
+    #[cfg(test)]
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        self.values.start(name, labels);
+    }
+
+    /// The values `thread` writes: its first handle makes them, empty.
+    fn of_thread(&self, thread: &Arc<str>) -> Arc<Values> {
+        self.threads.lock().entry(thread.clone()).or_default().clone()
+    }
+
+    /// The current value of every series: each thread's and the registry's own. A series is in one map only, since
+    /// every series a thread writes carries its `thread` label.
+    fn read(&self) -> HashMap<MetricKey, MetricValue> {
+        let mut out = self.values.0.lock().clone();
+        for values in self.threads.lock().values() {
+            out.extend(values.0.lock().iter().map(|(key, value)| (key.clone(), *value)));
+        }
+        out
     }
 
     /// Every current sample, cursors untouched.
     pub fn snapshot(&self) -> Vec<MetricSample> {
-        self.values
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| MetricSample {
-                key: key.clone(),
-                value: *value,
-            })
+        (self.read().into_iter())
+            .map(|(key, value)| MetricSample { key, value })
             .collect()
     }
 
     /// Every counter's increase since `subscriber` last committed, plus every gauge's current value. The cursor moves
     /// only in [`Metrics::commit_delta`], once the samples have landed somewhere.
     pub fn peek_delta(&self, subscriber: &str) -> Vec<MetricSample> {
-        let values = self.values.lock().unwrap();
-        let cursors = self.cursors.lock().unwrap();
-        delta(&values, cursors.get(subscriber))
+        let values = self.read();
+        delta(&values, self.cursors.lock().get(subscriber))
     }
 
     /// Advance `subscriber`'s cursor past `delivered`. Anything not named stays owed.
-    pub fn commit_delta(&self, subscriber: &str, delivered: &[MetricSample]) {
-        let mut cursors = self.cursors.lock().unwrap();
+    pub(crate) fn commit_delta(&self, subscriber: &str, delivered: &[MetricSample]) {
+        let mut cursors = self.cursors.lock();
         advance(cursors.entry(subscriber.to_string()).or_default(), delivered);
     }
 
@@ -205,28 +184,30 @@ impl Metrics {
     /// process exists to stop. What is left behind is a thread the new deployment has no counterpart for: a reader
     /// for a source that was deleted, a pool thread past a lowered `thread_limit`. Their series would otherwise
     /// report on every heartbeat forever.
-    pub fn retire_threads_except(&self, live: &[&str]) -> usize {
+    #[cfg(test)]
+    pub(crate) fn retire_threads_except(&self, live: &[&str]) -> usize {
         let live: std::collections::HashSet<&str> = live.iter().copied().collect();
         let orphan = |key: &MetricKey| {
             key.labels
                 .iter()
                 .any(|(k, v)| *k == THREAD_LABEL && !live.contains(v.as_str()))
         };
-
-        // One lock order everywhere: values, then cursors.
-        let mut values = self.values.lock().unwrap();
-        let mut cursors = self.cursors.lock().unwrap();
-        let before = values.len();
-        values.retain(|key, _| !orphan(key));
-        for seen in cursors.values_mut() {
+        let mut gone = 0;
+        for values in std::iter::once(&self.values).chain(self.threads.lock().values().map(|v| &**v)) {
+            let mut values = values.0.lock();
+            let before = values.len();
+            values.retain(|key, _| !orphan(key));
+            gone += before - values.len();
+        }
+        for seen in self.cursors.lock().values_mut() {
             seen.retain(|key, _| !orphan(key));
         }
-        before - values.len()
+        gone
     }
 
     /// Fold in samples another process read out of its own registry: a counter's increase adds, a gauge replaces.
-    pub fn mirror(&self, samples: impl IntoIterator<Item = MetricSample>) {
-        let mut mirrored = self.mirrored.lock().unwrap();
+    pub(crate) fn mirror(&self, samples: impl IntoIterator<Item = MetricSample>) {
+        let mut mirrored = self.mirrored.lock();
         for sample in samples {
             let held = mirrored.entry(sample.key).or_insert(MetricValue::Counter(0));
             match (held, sample.value) {
@@ -239,20 +220,21 @@ impl Metrics {
 
     /// [`Metrics::snapshot`] over what this process mirrors: each counter's total since this process started
     /// mirroring it.
-    pub fn snapshot_mirrored(&self) -> Vec<MetricSample> {
-        delta(&self.mirrored.lock().unwrap(), None)
+    pub(crate) fn snapshot_mirrored(&self) -> Vec<MetricSample> {
+        delta(&self.mirrored.lock(), None)
     }
 
     /// Drop the mirrored gauges, once the process that sent them is gone, since nothing now says what they measured.
     /// Its counters stay, and the next process's counts add to them: a total this process reports, alone or summed
     /// with its own share, then never falls, which Prometheus would read as a reset and count again.
-    pub fn forget_mirrored(&self) {
-        self.mirrored.lock().unwrap().retain(|_, value| value.is_counter());
+    pub(crate) fn forget_mirrored(&self) {
+        self.mirrored.lock().retain(|_, value| value.is_counter());
     }
 
     /// [`Metrics::take_delta`] over what this process mirrors rather than what it recorded.
-    pub fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(&self.mirrored.lock().unwrap(), Some(cursor));
+    #[cfg(test)]
+    pub(crate) fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
+        let out = delta(&self.mirrored.lock(), Some(cursor));
         advance(cursor, &out);
         out
     }
@@ -261,9 +243,68 @@ impl Metrics {
     /// (`MetricsSource`). The cursor is the caller's alone, so no other subscriber moves it between the read and the
     /// move.
     pub fn take_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(&self.values.lock().unwrap(), Some(cursor));
+        let out = delta(&self.read(), Some(cursor));
         advance(cursor, &out);
         out
+    }
+}
+
+/// One map of series, behind its own lock: the registry's own, or one thread's.
+#[derive(Default)]
+struct Values(Mutex<HashMap<MetricKey, MetricValue>>);
+
+impl Values {
+    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
+    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
+    /// idle route; [`Values::start`] is what starts a series at 0.
+    fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::Counter(0)) {
+            MetricValue::Counter(v) => *v += delta,
+            MetricValue::FloatCounter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
+    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
+    /// kind.
+    fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        if let MetricValue::Counter(held) = values.entry(key).or_insert(MetricValue::Counter(0)) {
+            *held = (*held).max(total);
+        }
+    }
+
+    /// Add `seconds` to `name{labels}`, as [`Values::incr`] adds a whole number. A no-op on a name already used as
+    /// another kind.
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        if seconds == 0.0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::FloatCounter(0.0)) {
+            MetricValue::FloatCounter(v) => *v += seconds,
+            MetricValue::Counter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
+    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().entry(key).or_insert(MetricValue::Counter(0));
+    }
+
+    /// Set `name{labels}` to `value`, overwriting whatever was there.
+    fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().insert(key, MetricValue::Gauge(value));
     }
 }
 
@@ -316,13 +357,17 @@ fn advance(seen: &mut Cursor, delivered: &[MetricSample]) {
 pub struct MetricsHandle {
     registry: Arc<Metrics>,
     thread: Arc<str>,
+    /// What this thread writes, its own map in `registry`.
+    values: Arc<Values>,
 }
 
 impl MetricsHandle {
     pub fn new(registry: Arc<Metrics>, thread: impl AsRef<str>) -> MetricsHandle {
+        let thread: Arc<str> = Arc::from(thread.as_ref());
         MetricsHandle {
+            values: registry.of_thread(&thread),
             registry,
-            thread: Arc::from(thread.as_ref()),
+            thread,
         }
     }
 
@@ -330,20 +375,20 @@ impl MetricsHandle {
         &self.registry
     }
 
-    pub fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        self.registry.incr(name, &self.with_thread(labels), delta);
+    pub(crate) fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
+        self.values.incr(name, &self.with_thread(labels), delta);
     }
 
-    pub fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        self.registry.start(name, &self.with_thread(labels));
+    pub(crate) fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        self.values.start(name, &self.with_thread(labels));
     }
 
-    pub fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        self.registry.incr_seconds(name, &self.with_thread(labels), seconds);
+    pub(crate) fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        self.values.incr_seconds(name, &self.with_thread(labels), seconds);
     }
 
-    pub fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        self.registry.gauge(name, &self.with_thread(labels), value);
+    pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+        self.values.gauge(name, &self.with_thread(labels), value);
     }
 
     fn with_thread<'a>(&'a self, labels: &[(&'static str, &'a str)]) -> Vec<(&'static str, &'a str)> {
@@ -355,35 +400,42 @@ impl MetricsHandle {
 }
 
 /// The label `MetricsHandle` stamps on everything it writes.
-pub const THREAD_LABEL: &str = "thread";
+pub(crate) const THREAD_LABEL: &str = "thread";
 
 /// The label that names a route beside its `route` label, its id (`Subjects::resolve`).
-pub const ROUTE_NAME_LABEL: &str = "route_name";
+const ROUTE_NAME_LABEL: &str = "route_name";
 
-/// Config for the smeltr metrics source (`plan::topology::SourceKind::Metrics`).
+/// Config for the smeltr metrics source (`io::settings::SourceKind::Metrics`).
 #[derive(Clone, Copy, Debug)]
 pub struct MetricsSourceConfig {
     /// How long to accumulate before draining a window of samples.
     pub bucket: Duration,
 }
 
-/// An ordinary `Source` whose "waiting for data" is a wall clock.
-pub struct MetricsSource {
+/// An ordinary `Source` whose "waiting for data" is a wall clock. Transform threads fill its batches.
+pub struct MetricsSource(Arc<Drain>);
+
+/// What a metrics source reads, shared with the transform threads that fill its batches.
+struct Drain {
     metrics: std::sync::Arc<Metrics>,
+    bucket: Duration,
+    /// Held while a batch is taken: one batch at a time moves the cursors.
+    state: Mutex<Drained>,
+    fillers: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Where a metrics source has read to.
+struct Drained {
     /// Where this source has read to. Its own: any number of metrics sources in one process, a capture's included,
-    /// each read every count. Its first poll carries what the process has counted since it started.
+    /// each read every count. Its first batch carries what the process has counted since it started.
     cursor: Cursor,
     /// The same, over what the registry mirrors from the worker's other process.
     mirrored: Cursor,
-    bucket: Duration,
-    /// `None` until the first poll, which is due immediately.
+    /// `None` until the first batch, which is due immediately.
     last_drain: Option<Instant>,
     /// Its deployment is stopping: what it counted since its last poll is owed now, and dies with the runtime unless
     /// a poll carries it ([`Source::stop_taking`]).
     stopping: bool,
-    next_offset: i64,
-    /// A fixed synthetic `__source.topic`, so a route can select metrics rows like any other source's.
-    topic: std::sync::Arc<str>,
     /// What a record's labels name its subjects by.
     subjects: Arc<Subjects>,
 }
@@ -393,13 +445,13 @@ pub struct MetricsSource {
 /// compiled topology that produced every id the deployment labels a metric with.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Subjects {
-    pub sources: Vec<String>,
-    pub destinations: Vec<String>,
-    pub pipelines: Vec<String>,
-    pub steps: Vec<Vec<String>>,
+    pub(crate) sources: Vec<String>,
+    pub(crate) destinations: Vec<String>,
+    pub(crate) pipelines: Vec<String>,
+    pub(crate) steps: Vec<Vec<String>>,
     /// Each route's `RouteConfig::name` by its id.
     #[serde(default)]
-    pub routes: std::collections::HashMap<String, String>,
+    pub(crate) routes: std::collections::HashMap<String, String>,
 }
 
 impl Subjects {
@@ -408,10 +460,10 @@ impl Subjects {
     /// and rewritten last. A capture's thread labels by name already, since its source may be in no deployment.
     ///
     /// A `route` label keeps the route's id, which outlives a rename, and gains [`ROUTE_NAME_LABEL`] beside it.
-    pub fn resolve<K: AsRef<str> + From<&'static str>>(&self, labels: &mut Vec<(K, String)>) {
+    pub(crate) fn resolve<K: AsRef<str> + From<&'static str>>(&self, labels: &mut Vec<(K, String)>) {
         if labels
             .iter()
-            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::CAPTURE_LABEL)
+            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::cold::CAPTURE_LABEL)
         {
             return;
         }
@@ -458,65 +510,57 @@ fn resolve_subject(names: &[String], value: &str) -> String {
 }
 
 /// The `__source.topic` value every `MetricsSource` record carries.
-pub const METRICS_TOPIC: &str = "__smeltr_metrics";
+const METRICS_TOPIC: &str = "__smeltr_metrics";
 
 impl MetricsSource {
     pub fn new(metrics: std::sync::Arc<Metrics>, config: MetricsSourceConfig) -> MetricsSource {
-        MetricsSource {
+        MetricsSource(Arc::new(Drain {
             metrics,
-            cursor: Cursor::default(),
-            mirrored: Cursor::default(),
             bucket: config.bucket,
-            last_drain: None,
-            stopping: false,
-            next_offset: 0,
-            topic: std::sync::Arc::from(METRICS_TOPIC),
-            subjects: Arc::default(),
-        }
+            state: Mutex::new(Drained {
+                cursor: Cursor::default(),
+                mirrored: Cursor::default(),
+                last_drain: None,
+                stopping: false,
+                subjects: Arc::default(),
+            }),
+            fillers: std::sync::OnceLock::new(),
+        }))
     }
 
     /// `self`, labeling each record's subjects by the names in `subjects`.
-    pub fn with_subjects(mut self, subjects: Arc<Subjects>) -> MetricsSource {
-        self.subjects = subjects;
+    pub(crate) fn with_subjects(self, subjects: Arc<Subjects>) -> MetricsSource {
+        self.0.state.lock().subjects = subjects;
         self
     }
 }
 
-impl Source for MetricsSource {
-    /// Empty until the bucket has elapsed: an ordinary empty poll.
-    ///
-    /// Waiting out the bucket is this source's "waiting for data", so it is spent inside the call like any other
-    /// source's blocking poll. Returning empty the moment the bucket has not elapsed would hand the reader thread
-    /// straight back a turn it has no wait of its own to take, and spin a core for the life of the deployment.
-    fn poll_batch(
-        &mut self,
-        max_rows: usize,
-        max_bytes: usize,
-        timeout: Duration,
-    ) -> Result<Vec<SourceRecord>, IoError> {
-        if let Some(last) = self.last_drain {
-            let waited = last.elapsed();
-            if waited < self.bucket {
-                std::thread::sleep((self.bucket - waited).min(timeout));
-                // The caller's budget was the shorter of the two: give it back the empty poll it asked for.
-                if last.elapsed() < self.bucket {
-                    return Ok(Vec::new());
-                }
-            }
+impl Drain {
+    /// How long until the bucket has elapsed: zero once a batch is due.
+    fn due_in(&self) -> Duration {
+        match self.state.lock().last_drain {
+            Some(last) => self.bucket.saturating_sub(last.elapsed()),
+            None => Duration::ZERO,
         }
-        self.last_drain = Some(Instant::now());
+    }
 
-        let ts_millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+    /// What was counted since the last batch, up to `max_rows` samples and `max_bytes` of them, the first whatever its
+    /// size, once the bucket has elapsed. Nothing before.
+    fn take(&self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        if state.last_drain.is_some_and(|last| last.elapsed() < self.bucket) {
+            return Vec::new();
+        }
+        state.last_drain = Some(Instant::now());
+        let ts_millis = now_millis();
 
         // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
-        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
         let mut bytes = 0usize;
         // What this process recorded, then what the worker's other process did: one worker, one stream.
-        let own = delta(&self.metrics.values.lock().unwrap(), Some(&self.cursor));
-        let mirrored = delta(&self.metrics.mirrored.lock().unwrap(), Some(&self.mirrored));
+        let own = delta(&self.metrics.read(), Some(&state.cursor));
+        let mirrored = delta(&self.metrics.mirrored.lock(), Some(&state.mirrored));
         let mut samples: Vec<(bool, MetricSample)> = own
             .into_iter()
             .map(|s| (false, s))
@@ -532,15 +576,14 @@ impl Source for MetricsSource {
                 break;
             }
             let mut labeled = sample.clone();
-            self.subjects.resolve(&mut labeled.key.labels);
+            state.subjects.resolve(&mut labeled.key.labels);
             let mut raw = Vec::new();
             labeled.write_json(ts_millis, &mut raw);
             if !out.is_empty() && bytes + raw.len() > max_bytes {
                 break;
             }
             bytes += raw.len();
-            out.push(&raw, self.next_offset, 0, self.topic.clone(), None);
-            self.next_offset += 1;
+            out.push(&[&raw], &[]);
             if is_mirrored {
                 sent_mirrored.push(sample)
             } else {
@@ -550,30 +593,80 @@ impl Source for MetricsSource {
         // A count the cutoff left out is polled again at once, not at the next bucket: the cut falls on the same keys
         // every time, and waiting would starve them. A gauge or an idle counter left out owes nothing.
         if sent.iter().chain(&sent_mirrored).filter(|s| moved(s)).count() < owed {
-            self.last_drain = None;
+            state.last_drain = None;
         }
-        advance(&mut self.cursor, &sent);
-        advance(&mut self.mirrored, &sent_mirrored);
-        Ok(out.finish())
+        advance(&mut state.cursor, &sent);
+        advance(&mut state.mirrored, &sent_mirrored);
+        let topic = crate::io::Meta::Str(METRICS_TOPIC.as_bytes());
+        out.into_chunk().with_constant("__source.topic", topic).into_records()
+    }
+}
+
+impl Source for MetricsSource {
+    /// Empty until the bucket has elapsed: an ordinary empty poll.
+    ///
+    /// Waiting out the bucket is this source's "waiting for data", so it is spent inside the call like any other
+    /// source's blocking poll. Returning empty the moment the bucket has not elapsed would hand the reader thread
+    /// straight back a turn it has no wait of its own to take, and spin a core for the life of the deployment.
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
+        let wait = self.0.due_in();
+        if !wait.is_zero() {
+            std::thread::sleep(wait.min(timeout));
+        }
+        // The caller's budget may be shorter than the time left in the bucket: then it gets the empty poll it asked for.
+        Ok(self.0.take(max_rows, max_bytes))
     }
 
     /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 
     /// It holds what was counted since its last poll until a poll carries it, so it is polled again at once. The
     /// deployment stops it after every other source, so that poll carries their last counts too.
     fn stop_taking(&mut self) -> bool {
-        if !self.stopping {
-            self.stopping = true;
-            self.last_drain = None;
+        let mut state = self.0.state.lock();
+        if !state.stopping {
+            state.stopping = true;
+            state.last_drain = None;
         }
-        self.last_drain.is_none()
+        state.last_drain.is_none()
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        Some(self.0.clone())
+    }
+
+    /// Nothing tells it when its bucket has elapsed, so each turn of its reader after its bucket has elapsed has the
+    /// transform threads look.
+    fn serve(&mut self) -> Result<(), IoError> {
+        if let Some(wake) = self.0.fillers.get().filter(|_| self.0.due_in().is_zero()) {
+            wake();
+        }
+        Ok(())
     }
 }
 
-pub mod exposition;
+impl crate::io::Fill for Drain {
+    fn fill(&self, _batch: BatchId, max_rows: usize, max_bytes: usize) -> crate::io::Filled {
+        crate::io::Filled {
+            records: self.take(max_rows, max_bytes),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.fillers.set(wake);
+    }
+}
+
+pub(crate) mod exposition;
 
 #[cfg(test)]
 mod fuzz;
@@ -585,6 +678,36 @@ mod tests {
     fn value_of(m: &Metrics, name: &'static str, labels: &[(&'static str, &str)]) -> Option<MetricValue> {
         let key = MetricKey::new(name, labels);
         m.snapshot().into_iter().find(|s| s.key == key).map(|s| s.value)
+    }
+
+    /// A metrics source's fill takes nothing until its bucket has elapsed, and its reader wakes the transform threads
+    /// that fill it only once its bucket has elapsed.
+    #[test]
+    fn a_metrics_source_is_filled_and_woken_only_once_its_bucket_has_elapsed() {
+        let metrics = Arc::new(Metrics::new());
+        metrics.incr("smeltr_fill_test_total", &[], 1);
+        let bucket = Duration::from_millis(50);
+        let mut source = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket });
+        let fill = source.filler().expect("a metrics source is filled");
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        fill.wake_with(Box::new({
+            let woken = woken.clone();
+            move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let woke = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        source.serve().unwrap();
+        assert_eq!(woke(), 1, "its first batch is due at once");
+        assert!(!fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
+        metrics.incr("smeltr_fill_test_total", &[], 1);
+        source.serve().unwrap();
+        assert_eq!(woke(), 1, "not due until the bucket has elapsed");
+        assert!(fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
+        std::thread::sleep(bucket);
+        source.serve().unwrap();
+        assert_eq!(woke(), 2, "due once the bucket has elapsed");
+        assert!(!fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
     }
 
     #[test]
@@ -697,6 +820,39 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_writes_while_another_threads_values_are_locked() {
+        let m = Arc::new(Metrics::new());
+        let other = MetricsHandle::new(m.clone(), "t0");
+        let _held = other.values.0.lock();
+        let (done, wrote) = std::sync::mpsc::channel();
+        let handle = MetricsHandle::new(m.clone(), "t1");
+        std::thread::spawn(move || {
+            handle.incr("rows_in", &[], 5);
+            done.send(()).unwrap();
+        });
+        wrote
+            .recv_timeout(Duration::from_secs(10))
+            .expect("t1 wrote while t0's values were locked");
+    }
+
+    #[test]
+    fn handles_of_one_thread_write_one_series_and_a_read_sees_every_threads_and_the_registrys() {
+        let m = Arc::new(Metrics::new());
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 2);
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 3);
+        MetricsHandle::new(m.clone(), "t1").incr("rows_in", &[], 7);
+        m.incr("rows_in", &[], 11);
+        for (thread, total) in [(Some("t0"), 5), (Some("t1"), 7), (None, 11)] {
+            let labels: Vec<_> = thread.map(|t| (THREAD_LABEL, t)).into_iter().collect();
+            assert!(
+                matches!(value_of(&m, "rows_in", &labels), Some(MetricValue::Counter(n)) if n == total),
+                "{thread:?}"
+            );
+        }
+        assert_eq!(m.snapshot().len(), 3);
+    }
+
+    #[test]
     fn a_zero_delta_is_a_no_op_and_start_begins_a_series_at_zero() {
         let m = Metrics::new();
         m.incr("rows_in", &[("source", "a")], 0);
@@ -729,7 +885,7 @@ mod tests {
         }
         m.incr("rows_in", &[("source", "moved")], 5);
         let mut source = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+        let rows = crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO).unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(
             (row["source"].as_str(), row["value"].as_u64()),
@@ -751,7 +907,7 @@ mod tests {
         );
         let mut read = Vec::new();
         for _ in 0..2 {
-            let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+            let rows = crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO).unwrap();
             assert_eq!(
                 rows.len(),
                 1,
@@ -766,7 +922,9 @@ mod tests {
         read.sort();
         assert_eq!(read, [("a".to_string(), 5), ("b".to_string(), 7)]);
         assert!(
-            source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "nothing is owed, so the bucket paces the next poll again"
         );
     }
@@ -782,15 +940,17 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO).unwrap();
         m.incr("rows_in", &[("source", "a")], 5);
         assert!(
-            source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "inside its bucket"
         );
 
         assert!(source.stop_taking(), "it holds the count");
-        let rows = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let rows = crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO).unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(row["value"].as_u64(), Some(5));
         assert!(!source.stop_taking(), "the poll carried it");
@@ -845,8 +1005,7 @@ mod tests {
         ]);
         let mut src = MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
         let read = |src: &mut MetricsSource| -> Vec<serde_json::Value> {
-            let mut rows: Vec<serde_json::Value> = src
-                .poll_batch(100, 1 << 20, Duration::ZERO)
+            let mut rows: Vec<serde_json::Value> = crate::fake::poll(src, 100, 1 << 20, Duration::ZERO)
                 .unwrap()
                 .iter()
                 .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -874,9 +1033,9 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        let first = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let first = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(first.len(), 1, "first poll always drains immediately");
-        let second = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let second = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert!(second.is_empty(), "bucket hasn't elapsed yet");
     }
 
@@ -885,7 +1044,7 @@ mod tests {
         let m = std::sync::Arc::new(Metrics::new());
         m.incr("smeltr_rows_polled_total", &[("source", "0")], 12);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(records.len(), 1);
         let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
         assert_eq!(parsed["metric"], "smeltr_rows_polled_total");
@@ -905,7 +1064,7 @@ mod tests {
             2,
         );
         m.incr("smeltr_rows_sent_total", &[("destination", "0")], 3);
-        MetricsHandle::new(m.clone(), crate::worker::capture::CAPTURE_LABEL).incr(
+        MetricsHandle::new(m.clone(), crate::worker::capture::cold::CAPTURE_LABEL).incr(
             "smeltr_capture_records_total",
             &[("source", "0")],
             1,
@@ -919,7 +1078,7 @@ mod tests {
         };
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO })
             .with_subjects(std::sync::Arc::new(subjects));
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         let rows: Vec<serde_json::Value> = records
             .iter()
             .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -958,7 +1117,7 @@ mod tests {
             MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO }),
         ];
         let value_read = |source: &mut MetricsSource| {
-            let records = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+            let records = crate::fake::poll(source, 100, 1 << 20, Duration::ZERO).unwrap();
             assert_eq!(records.len(), 1, "one counter moved: {records:?}");
             let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
             parsed["value"].clone()
@@ -974,14 +1133,18 @@ mod tests {
     }
 
     #[test]
-    fn metrics_source_offsets_are_distinct_and_increasing() {
+    fn a_metrics_record_is_read_from_its_topic() {
         let m = std::sync::Arc::new(Metrics::new());
         m.incr("a", &[], 1);
         m.incr("b", &[], 1);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(records.len(), 2);
-        assert_ne!(records[0].offset, records[1].offset);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.text("__source.topic").as_deref() == Some(METRICS_TOPIC))
+        );
     }
 
     /// A thread the new deployment has no counterpart for goes; one it still runs stays. Without the second half
@@ -1059,11 +1222,11 @@ mod tests {
         );
 
         // The first poll is due immediately: it drains and starts the bucket.
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(50)).unwrap();
+        crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_millis(50)).unwrap();
 
         let timeout = Duration::from_millis(120);
         let began = Instant::now();
-        let idle = source.poll_batch(1024, 1 << 20, timeout).unwrap();
+        let idle = crate::fake::poll(&mut source, 1024, 1 << 20, timeout).unwrap();
         let spent = began.elapsed();
 
         assert!(idle.is_empty(), "the bucket has 60s left to run");
@@ -1084,11 +1247,11 @@ mod tests {
                 bucket: Duration::from_millis(40),
             },
         );
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(10)).unwrap();
+        crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_millis(10)).unwrap();
         registry.incr("smeltr_rows_in_total", &[("thread", "reader-0")], 5);
 
         let began = Instant::now();
-        let out = source.poll_batch(1024, 1 << 20, Duration::from_secs(30)).unwrap();
+        let out = crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_secs(30)).unwrap();
         let spent = began.elapsed();
 
         assert_eq!(out.len(), 1, "the bucket elapsed and drained what had accumulated");

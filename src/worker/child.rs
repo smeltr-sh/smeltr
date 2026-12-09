@@ -58,13 +58,11 @@ struct Control {
 impl Control {
     fn over(mut stdin: std::process::ChildStdin) -> std::io::Result<Control> {
         let (jobs, queued) = std::sync::mpsc::channel::<(ToRuntime, std::sync::mpsc::Sender<std::io::Result<()>>)>();
-        std::thread::Builder::new()
-            .name("smeltr-runtime-control".to_string())
-            .spawn(move || {
-                for (frame, wrote) in queued {
-                    let _ = wrote.send(send(&mut stdin, &frame));
-                }
-            })?;
+        crate::sync::spawn("smeltr-runtime-control", move || {
+            for (frame, wrote) in queued {
+                let _ = wrote.send(send(&mut stdin, &frame));
+            }
+        })?;
         Ok(Control { jobs })
     }
 
@@ -126,7 +124,7 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(500);
 /// What the supervisor says to a runtime.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToRuntime {
+enum ToRuntime {
     /// Run this commit. Sent once, immediately after the child starts.
     Start(Box<StartSpec>),
     /// Serve this capture, either by tapping a source already being read or by opening one of its own.
@@ -163,41 +161,42 @@ pub enum ToRuntime {
 /// What one runtime process holds for as long as it runs, shared by the deployment it starts and the supervisor's
 /// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources it holds.
 #[derive(Clone, Default)]
-pub struct Runtime {
-    pub captures: Arc<super::capture::Captures>,
-    pub secrets: crate::plan::topology::HeldSecrets,
-    pub registry: Arc<crate::metrics::Metrics>,
-    pub held: Arc<super::held::Held>,
-    pub sender_fields: crate::streams::SenderEdits,
+pub(crate) struct Runtime {
+    pub(crate) captures: Arc<super::capture::session::Captures>,
+    pub(crate) secrets: crate::io::secrets::HeldSecrets,
+    pub(crate) registry: Arc<crate::metrics::Metrics>,
+    pub(crate) held: Arc<super::held::Held>,
+    pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
+    /// The folder its sources keep their ledgers in, under the worker's state folder.
+    pub(crate) ledgers: std::path::PathBuf,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct StartSpec {
+pub(crate) struct StartSpec {
     /// This worker's own directory. The runtime locks a file in it for as long as it lives, so no second runtime
     /// can read the same sources.
-    pub state_dir: std::path::PathBuf,
-    pub repo_dir: std::path::PathBuf,
-    pub commit: String,
-    pub group_id: String,
-    pub thread_limit: usize,
+    pub(crate) state_dir: std::path::PathBuf,
+    pub(crate) repo_dir: std::path::PathBuf,
+    pub(crate) commit: String,
+    pub(crate) group_id: String,
+    pub(crate) thread_limit: usize,
     /// `WorkerConfig::memory`.
-    #[serde(default)]
-    pub memory: Option<usize>,
+    pub(crate) memory: usize,
     /// How often the leader has this worker beat, which the runtime tallies its streams at.
-    pub heartbeat_interval: Duration,
-    pub worker_id: String,
+    pub(crate) heartbeat_interval: Duration,
+    pub(crate) worker_id: String,
     /// Only what this commit names. A runtime is not given credentials its own bundle does not quote.
-    pub secrets: Vec<crate::heartbeat::SecretDelivery>,
+    pub(crate) secrets: Vec<crate::heartbeat::SecretDelivery>,
     /// Which incarnation this is. Echoed on every frame the child sends, so a message from one the supervisor has
     /// replaced is recognized and dropped rather than attributed to its successor.
-    pub incarnation: u64,
+    pub(crate) incarnation: u64,
 }
 
 /// What a runtime says about itself.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FromRuntime {
+enum FromRuntime {
     /// Loaded, compiled, connectors open, threads running. Not a heartbeat: it is said once, and says the startup
     /// steps completed rather than that the process is alive.
     Ready { incarnation: u64 },
@@ -220,61 +219,61 @@ pub enum FromRuntime {
 /// One reader's published facts: what its thread keeps current behind a lock, and what crosses to the supervisor as
 /// a snapshot whose age is the report interval.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ReaderReport {
-    pub thread_id: String,
-    pub partitions: Vec<PartitionRef>,
-    pub held: Option<MetricSampleDto>,
-    pub connection_error: Option<MetricSampleDto>,
+pub(crate) struct ReaderReport {
+    pub(crate) thread_id: String,
+    pub(crate) partitions: Vec<PartitionRef>,
+    pub(crate) held: Option<MetricSampleDto>,
+    pub(crate) connection_error: Option<MetricSampleDto>,
 }
 
 /// Everything the heartbeat says about a running deployment: what it is doing now, and what it has gathered since
 /// the last report.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct RuntimeReport {
-    pub state: RuntimeState,
-    pub gathered: Gathered,
+pub(crate) struct RuntimeReport {
+    pub(crate) state: RuntimeState,
+    pub(crate) gathered: Gathered,
 }
 
 /// What a deployment is doing now. A later report's replaces an earlier one's.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct RuntimeState {
-    pub readers: Vec<ReaderReport>,
-    pub pool_thread_ids: Vec<String>,
-    pub egress_ids: Vec<crate::core::id::DestId>,
-    pub egress_refusals: Vec<(crate::core::id::DestId, Vec<MetricSampleDto>)>,
+pub(crate) struct RuntimeState {
+    pub(crate) readers: Vec<ReaderReport>,
+    pub(crate) pool_thread_ids: Vec<String>,
+    pub(crate) egress_ids: Vec<crate::core::id::DestId>,
+    pub(crate) egress_refusals: Vec<(crate::core::id::DestId, Vec<MetricSampleDto>)>,
     /// What the metrics' subject labels resolve against: the topology they were written under.
-    pub subjects: crate::metrics::Subjects,
+    pub(crate) subjects: crate::metrics::Subjects,
     /// Every single-worker source this deployment runs, held here or not.
-    pub single_worker: Vec<crate::heartbeat::SourceKey>,
+    pub(crate) single_worker: Vec<crate::heartbeat::SourceKey>,
     /// Every single-worker source this runtime holds now, as of the holds frame numbered `holds_applied`. One the
     /// supervisor sent in that frame or before and that this leaves out is a grant that failed.
-    pub holding: Vec<crate::heartbeat::SourceKey>,
-    pub holds_applied: u64,
+    pub(crate) holding: Vec<crate::heartbeat::SourceKey>,
+    pub(crate) holds_applied: u64,
 }
 
 /// What a deployment gathered since its last report, owed to the leader. A later report's adds to an earlier one's,
 /// since the leader has had neither, and outlives the runtime that gathered it.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct Gathered {
+pub(crate) struct Gathered {
     /// The runtime's own registry since the last report. Committed on send rather than on the leader's
     /// acknowledgment: a runtime that is killed loses at most one window of counts, which is the trade
     /// Observability already makes for metrics and never makes for data.
-    pub metrics: Vec<MetricSampleDto>,
+    pub(crate) metrics: Vec<MetricSampleDto>,
     /// Each carries the boot id of the runtime that numbered it, so the leader dedupes a batch that arrives twice
     /// by sequence number, and two runtimes' sequences never collide under one key.
-    pub logs: Vec<LogDto>,
+    pub(crate) logs: Vec<LogDto>,
     /// What held sources have delivered since the last report, oldest first. Owed to the supervisor once written,
     /// as the logs are, and carried on until the leader acknowledges it.
-    pub progress: Vec<crate::heartbeat::SourceProgress>,
-    /// What the deployment saw of its streams since the last report (`streams::Streams::drain`). Owed to the
+    pub(crate) progress: Vec<crate::heartbeat::SourceProgress>,
+    /// What the deployment saw of its streams since the last report (`runtime::streams::Streams::drain`). Owed to the
     /// supervisor once written, as the logs are, and carried on until the leader acknowledges it.
-    pub streams: Option<crate::heartbeat::StreamReport>,
+    pub(crate) streams: Option<crate::heartbeat::StreamReport>,
 }
 
 impl RuntimeReport {
     /// This report brought up to date by a later one. What a thread is doing is whatever it is doing now; what it
     /// gathered is both windows, because the leader has had neither.
-    pub fn followed_by(self, next: RuntimeReport) -> RuntimeReport {
+    pub(crate) fn followed_by(self, next: RuntimeReport) -> RuntimeReport {
         RuntimeReport {
             state: next.state,
             gathered: self.gathered.followed_by(next.gathered),
@@ -284,7 +283,7 @@ impl RuntimeReport {
 
 impl Gathered {
     /// Two windows the leader has not seen, as one.
-    pub fn followed_by(self, next: Gathered) -> Gathered {
+    fn followed_by(self, next: Gathered) -> Gathered {
         // Two windows of streams are one: the counts sum (`StreamReport::absorb`).
         let streams = match (self.streams, next.streams) {
             (Some(mut earlier), Some(later)) => {
@@ -343,10 +342,6 @@ impl Gathered {
 /// become a supervisor that cannot stop growing.
 const UNDELIVERED_LOGS: usize = 4 * crate::heartbeat::LOGS_PER_HEARTBEAT;
 
-/// How many ledger entries one report carries. A beat's worth at their longest is past what a frame may weigh, so
-/// a quarter of one: the rest ride the reports that follow, one interval apart.
-const LEDGER_PER_REPORT: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT / 4;
-
 /// How much of a report's frame its progress may take, as JSON. Entries escape to several times their length, so
 /// a count alone does not bound it; half a frame leaves the rest to the threads, counts and logs beside it, and a
 /// report refused for its size gives its progress back to the next.
@@ -368,6 +363,26 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
             "a {bytes} byte frame is past the {limit} byte limit"
         ))),
         Err(Refused::Write(e)) => Err(e),
+    }
+}
+
+/// Sends each capture's next report ([`Captures::reports`](super::capture::session::Captures::reports)). A final
+/// report the pipe takes lets its session go, and one it refuses is offered again on the next tick. A progress report
+/// the pipe refuses is lost with its rows. At shutdown there is no next tick, so a report the pipe refused is lost.
+fn send_captures(
+    out: &mut impl Write,
+    incarnation: u64,
+    captures: &super::capture::session::Captures,
+    worker_id: &str,
+) {
+    for report in captures.reports(worker_id) {
+        let (session, last) = (report.session.clone(), report.finished.is_some());
+        let report = Box::new(report);
+        match (send(out, &FromRuntime::Captured { incarnation, report }).is_ok(), last) {
+            (true, true) => captures.sent(&session),
+            (false, true) => captures.unsent(&session),
+            _ => {}
+        }
     }
 }
 
@@ -451,8 +466,9 @@ fn frames<T: serde::de::DeserializeOwned>(from: impl std::io::Read) -> impl Iter
 /// A frame the other process wrote that this one cannot read: a build this one does not know, most likely. Said
 /// once per change and on the interval, with how many since; the console sees it even when nothing else does.
 fn frame_unreadable(e: &serde_json::Error) {
-    static UNREAD: std::sync::Mutex<(crate::logs::Relog, u64)> = std::sync::Mutex::new((crate::logs::Relog::new(), 0));
-    let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    static UNREAD: crate::sync::Mutex<(crate::logs::Relog, u64)> =
+        crate::sync::Mutex::new((crate::logs::Relog::new(), 0));
+    let mut unread = UNREAD.lock();
     unread.1 += 1;
     let (failing, count) = &mut *unread;
     if let Some(error) = failing.fail_due(e.to_string()) {
@@ -466,9 +482,9 @@ fn frame_unreadable(e: &serde_json::Error) {
 
 /// Runtime logs the supervisor could not deliver before its buffer filled, said once per outage with the count.
 fn logs_dropped(dropped: usize) {
-    static DROPPING: std::sync::Mutex<(crate::logs::Relog, u64)> =
-        std::sync::Mutex::new((crate::logs::Relog::new(), 0));
-    let mut dropping = DROPPING.lock().unwrap_or_else(|e| e.into_inner());
+    static DROPPING: crate::sync::Mutex<(crate::logs::Relog, u64)> =
+        crate::sync::Mutex::new((crate::logs::Relog::new(), 0));
+    let mut dropping = DROPPING.lock();
     dropping.1 += dropped as u64;
     if dropping.0.fail_due("dropping".to_string()).is_some() {
         let dropped = dropping.1;
@@ -529,7 +545,15 @@ pub fn run_runtime_child() -> ! {
         }
     };
 
-    let mut runtime = Runtime::default();
+    let mut runtime = Runtime {
+        ledgers: spec.state_dir.join(crate::io::ledger::FOLDER),
+        ..Runtime::default()
+    };
+    // Held by the lock above, so no other runtime's ledgers are in it: what is left is an ended runtime's.
+    if let Err(e) = crate::io::ledger::clear(&runtime.ledgers) {
+        tracing::warn!(name: "ledgers_not_cleared", target: "worker", folder = %runtime.ledgers.display(), error = %e,
+            "the ledgers an ended runtime left could not be removed, so they stay on the disk");
+    }
     runtime.secrets.take(spec.secrets.clone());
     let Runtime {
         captures,
@@ -545,7 +569,7 @@ pub fn run_runtime_child() -> ! {
     let stopping = Arc::new(AtomicBool::new(false));
     {
         let (stopping, runtime) = (stopping.clone(), runtime.clone());
-        std::thread::spawn(move || {
+        crate::sync::spawn("smeltr-runtime-commands", move || {
             for frame in incoming {
                 if !obey(frame, &runtime) {
                     stopping.store(true, Ordering::Relaxed);
@@ -572,11 +596,12 @@ pub fn run_runtime_child() -> ! {
                 // worse than ending now, ahead of the budget, while the stop it might have let finish is lost.
                 std::process::exit(1);
             }
-        });
+        })
+        .expect("start the thread that reads the supervisor's commands");
     }
 
     let out = std::io::stdout();
-    let deployment = match super::start_deployment(&spec, &runtime) {
+    let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
         Ok(d) => d,
         Err(reason) => {
             let _ = send(&mut out.lock(), &FromRuntime::Failed { incarnation, reason });
@@ -602,9 +627,9 @@ pub fn run_runtime_child() -> ! {
 
     while !stopping.load(Ordering::Relaxed) && !SIGNALED.load(Ordering::Relaxed) {
         deployment.relog_memory_warning();
-        deployment.note_pools();
+        deployment.note_banks();
         let mut locked = out.lock();
-        let pending = collect_report(&facts, registry, held);
+        let pending = collect_report(&facts, registry, held, spec.memory);
         let owed = Pending {
             report: RuntimeReport::default(),
             peeked: pending.peeked,
@@ -639,33 +664,8 @@ pub fn run_runtime_child() -> ! {
                 )
             }
         }
-        for report in captures.finished(&spec.worker_id) {
-            let session = report.session.clone();
-            if send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            )
-            .is_ok()
-            {
-                captures.sent(&session);
-            }
-        }
-        // A session still filling, offered as it grows. Best effort, on the same pipe and the same interval as
-        // everything else here: a frame this write loses is not retried, since the next tick's larger growth --
-        // or the eventual final report, which always carries everything -- covers it. Nothing a progress report
-        // ends by not reaching the supervisor is unrecoverable.
-        for report in captures.progress(&spec.worker_id) {
-            let _ = send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            );
-        }
+        // Each capture's rows since its last report, on the same pipe and the same interval as everything else here.
+        send_captures(&mut locked, incarnation, captures, &spec.worker_id);
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
     }
@@ -676,28 +676,20 @@ pub fn run_runtime_child() -> ! {
             "this runtime was signaled to stop, so it is draining"
         );
     }
-    super::stop_deployment(deployment);
+    super::deploy::stop_deployment(deployment);
     // A capture still filling ends here, with what it has: a leader that invited it again would get a fresh
     // session in the replacement and never the records this one already held.
     captures.end_all("the runtime serving this capture stopped");
     let mut locked = out.lock();
-    for report in captures.finished(&spec.worker_id) {
-        let _ = send(
-            &mut locked,
-            &FromRuntime::Captured {
-                incarnation,
-                report: Box::new(report),
-            },
-        );
-    }
+    send_captures(&mut locked, incarnation, captures, &spec.worker_id);
     // One last report, so what the drain committed is not lost with the process that committed it, and as many
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
     // progress to the reports that carry nothing else.
-    let pending = collect_report(&facts, registry, held);
+    let pending = collect_report(&facts, registry, held, spec.memory);
     let _ = send_report(&mut locked, incarnation, pending.report, held);
     loop {
-        let progress = held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT);
+        let progress = held.take_progress(PROGRESS_BYTES_PER_REPORT);
         if progress.is_empty() {
             break;
         }
@@ -728,13 +720,14 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         registry,
         held,
         sender_fields,
+        ..
     } = runtime;
     match frame {
         ToRuntime::Stop => {
             tracing::info!(name: "stopping", target: "processes", "the supervisor asked the runtime to stop");
             return false;
         }
-        ToRuntime::Capture(invitation) => super::serve_capture(captures, *invitation, registry, secrets),
+        ToRuntime::Capture(invitation) => super::supervisor::serve_capture(captures, *invitation, registry, secrets),
         ToRuntime::Listed { sessions } => captures.drop_unlisted(&sessions.into_iter().collect()),
         ToRuntime::Mirror { samples, logs } => {
             registry.mirror(samples.into_iter().filter_map(MetricSampleDto::into_sample));
@@ -776,14 +769,21 @@ impl Pending {
 }
 
 /// What this runtime is doing, as of now. Nothing is committed here; see [`Pending`]. The progress it carries is
-/// taken from `held`, and the caller hands it back if the report does not go.
+/// taken from `held`, and the caller hands it back if the report does not go. `memory` is what the deployment was
+/// sized to.
 fn collect_report(
-    facts: &super::DeployedFacts,
+    facts: &super::deploy::DeployedFacts,
     registry: &Arc<crate::metrics::Metrics>,
     held: &super::held::Held,
+    memory: usize,
 ) -> Pending {
-    super::record_log_counts(registry, "runtime");
-    super::record_memory_gauge(registry, "runtime");
+    super::report::record_log_counts(registry, "runtime");
+    let resident = super::report::record_memory_gauge(registry, "runtime");
+    // The deployment was sized to fill the worker's memory, so pages freed and not yet handed back can carry the
+    // runtime past its limit. Past its size, they are handed back now.
+    if resident > memory as u64 {
+        crate::core::buffer::purge_freed();
+    }
     let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
     let metrics: Vec<MetricSampleDto> = peeked.iter().cloned().map(MetricSampleDto::from).collect();
     let boot_id = crate::logs::boot_id();
@@ -797,7 +797,7 @@ fn collect_report(
 
     let report = RuntimeReport {
         state: RuntimeState {
-            readers: facts.readers.iter().map(|r| r.lock().unwrap().clone()).collect(),
+            readers: facts.readers.iter().map(|r| r.lock().clone()).collect(),
             pool_thread_ids: facts.pool_thread_ids.clone(),
             egress_ids: facts.egress_ids.clone(),
             egress_refusals: facts
@@ -811,7 +811,7 @@ fn collect_report(
         gathered: Gathered {
             metrics,
             logs,
-            progress: held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT),
+            progress: held.take_progress(PROGRESS_BYTES_PER_REPORT),
             streams: facts.streams.drain(),
         },
     };
@@ -859,15 +859,15 @@ fn send_report(
 
 /// A runtime the supervisor owns: one process, one incarnation, killable as a tree.
 pub struct RuntimeHandle {
-    process: crate::process::Contained,
+    /// Boxed: on Windows a `Contained` alone would make every `Result` that hands a runtime back too large to move.
+    process: Box<crate::process::Contained>,
     control: Control,
     /// The thread decoding this runtime's frames, joined once the tree is dead. A runtime writes its final report
     /// and its last captures just before exiting, so the process ending is not the reader having finished with
     /// what it wrote: without this join the supervisor could replace the inbox while those frames were still
     /// being decoded into it.
     reader: Option<std::thread::JoinHandle<()>>,
-    pub incarnation: u64,
-    pub commit: String,
+    pub(crate) commit: String,
 }
 
 /// What a supervisor learns from a running child, kept where its heartbeat can read it without waiting.
@@ -876,12 +876,12 @@ pub struct RuntimeHandle {
 /// each report carries the counts and the logs since its own last one, so keeping only the newest would drop
 /// every window in between -- including all of them while the deployer is busy stopping something.
 #[derive(Default)]
-pub struct RuntimeInbox {
-    pub report: std::sync::Mutex<Option<RuntimeReport>>,
-    pub captured: std::sync::Mutex<Vec<CaptureReport>>,
-    pub ready: AtomicBool,
-    pub failed: std::sync::Mutex<Option<String>>,
-    pub exited: AtomicBool,
+pub(crate) struct RuntimeInbox {
+    pub(crate) report: crate::sync::Mutex<Option<RuntimeReport>>,
+    pub(crate) captured: crate::sync::Mutex<Vec<CaptureReport>>,
+    pub(crate) ready: AtomicBool,
+    pub(crate) failed: crate::sync::Mutex<Option<String>>,
+    pub(crate) exited: AtomicBool,
 }
 
 /// This executable, for spawning a runtime from.
@@ -920,11 +920,11 @@ const PURGE_DELAY_ENV: &str = "MIMALLOC_PURGE_DELAY";
 impl RuntimeHandle {
     /// Starts a runtime and hands it its target, and the held sockets of the receivers it serves (`listens`). Returns as soon as the
     /// process exists: readiness is a frame, not a spawn.
-    pub fn start(
+    pub(crate) fn start(
         spec: StartSpec,
         inbox: &Arc<RuntimeInbox>,
         sockets: &crate::io::receiver::Sockets,
-        listens: &[crate::plan::topology::Listen],
+        listens: &[crate::io::settings::Listen],
     ) -> std::io::Result<RuntimeHandle> {
         let mut cmd = std::process::Command::new(runtime_binary()?);
         cmd.env(RUNTIME_ENV, "1");
@@ -976,12 +976,11 @@ impl RuntimeHandle {
         let mut process = crate::process::Contained::spawn(&mut cmd)?;
         // A failure past this point drops `process`, and dropping a `Contained` that was not confirmed dead kills
         // its tree: what was started is ended before the failure is reported, on every such path.
-        let (control, reader, incarnation, commit) = RuntimeHandle::attach(&mut process, spec, inbox)?;
+        let (control, reader, commit) = RuntimeHandle::attach(&mut process, spec, inbox)?;
         Ok(RuntimeHandle {
-            process,
+            process: Box::new(process),
             control,
             reader: Some(reader),
-            incarnation,
             commit,
         })
     }
@@ -991,7 +990,7 @@ impl RuntimeHandle {
         process: &mut crate::process::Contained,
         spec: StartSpec,
         inbox: &Arc<RuntimeInbox>,
-    ) -> std::io::Result<(Control, std::thread::JoinHandle<()>, u64, String)> {
+    ) -> std::io::Result<(Control, std::thread::JoinHandle<()>, String)> {
         let stdin = process.take_stdin().ok_or_else(|| std::io::Error::other("no stdin"))?;
         let stdout = process
             .take_stdout()
@@ -1007,62 +1006,60 @@ impl RuntimeHandle {
         // Drained on a thread of its own, so a full pipe can never be what stops this child being controlled.
         let reader = {
             let inbox = inbox.clone();
-            std::thread::Builder::new()
-                .name("smeltr-runtime-reader".to_string())
-                .spawn(move || read_from_runtime(stdout, &inbox, incarnation))?
+            crate::sync::spawn("smeltr-runtime-reader", move || {
+                read_from_runtime(stdout, &inbox, incarnation)
+            })?
         };
         if let Some(stderr) = stderr {
-            std::thread::Builder::new()
-                .name("smeltr-runtime-stderr".to_string())
-                .spawn(move || {
-                    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        // Already formatted by the child's own console layer, so it is passed through rather than
-                        // parsed: what a runtime says about itself reads the same wherever it ran.
-                        eprintln!("{line}");
-                    }
-                })?;
+            crate::sync::spawn("smeltr-runtime-stderr", move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    // Already formatted by the child's own console layer, so it is passed through rather than
+                    // parsed: what a runtime says about itself reads the same wherever it ran.
+                    eprintln!("{line}");
+                }
+            })?;
         }
-        Ok((control, reader, incarnation, commit))
+        Ok((control, reader, commit))
     }
 
     /// Ask this runtime to serve a capture.
-    pub fn capture(&mut self, invitation: CaptureInvitation) -> std::io::Result<()> {
+    pub(crate) fn capture(&mut self, invitation: CaptureInvitation) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Capture(Box::new(invitation)), CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime every capture session the leader still lists.
-    pub fn listed(&mut self, sessions: Vec<String>) -> std::io::Result<()> {
+    pub(crate) fn listed(&mut self, sessions: Vec<String>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Listed { sessions }, CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime every single-worker source the leader holds for this worker, in frame `seq`.
-    pub fn holds(&mut self, seq: u64, holds: Vec<super::held::Holding>) -> std::io::Result<()> {
+    pub(crate) fn holds(&mut self, seq: u64, holds: Vec<super::held::Holding>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Holds { seq, holds }, CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime whether the progress the supervisor holds for the leader is past its bound.
-    pub fn backlogged(&mut self, full: bool) -> std::io::Result<()> {
+    pub(crate) fn backlogged(&mut self, full: bool) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Backlogged { full }, CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime the levels to keep its lines at.
-    pub fn log_levels(&mut self, levels: crate::heartbeat::LogLevels) -> std::io::Result<()> {
+    pub(crate) fn log_levels(&mut self, levels: crate::heartbeat::LogLevels) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::LogLevels { levels }, CONTROL_FRAME_BUDGET)
     }
 
     /// Tell this runtime what an editor changed of each source's sender fields.
-    pub fn sender_fields(&mut self, fields: Vec<crate::heartbeat::SenderFields>) -> std::io::Result<()> {
+    pub(crate) fn sender_fields(&mut self, fields: Vec<crate::heartbeat::SenderFields>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::SenderFields { fields }, CONTROL_FRAME_BUDGET)
     }
 
     /// Hand this runtime what the supervisor recorded and said, to mirror.
-    pub fn mirror(&mut self, samples: Vec<MetricSampleDto>, logs: Vec<LogDto>) -> std::io::Result<()> {
+    pub(crate) fn mirror(&mut self, samples: Vec<MetricSampleDto>, logs: Vec<LogDto>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Mirror { samples, logs }, CONTROL_FRAME_BUDGET)
     }
@@ -1072,7 +1069,7 @@ impl RuntimeHandle {
     ///
     /// `Err` is a termination that could not be confirmed: the caller stays blocked from activating anything and
     /// says so, rather than claiming a replacement over a runtime that may still be running.
-    pub fn stop(&mut self, graceful: Duration, hard: Duration, inbox: &RuntimeInbox) -> std::io::Result<()> {
+    pub(crate) fn stop(&mut self, graceful: Duration, hard: Duration, inbox: &RuntimeInbox) -> std::io::Result<()> {
         if let Err(e) = self.control.send_within(ToRuntime::Stop, CONTROL_FRAME_BUDGET) {
             tracing::debug!(name: "stop_not_sent", target: "processes", error = %e, "the runtime could not be asked to stop, so it is ended at the deadline");
         }
@@ -1135,7 +1132,7 @@ impl RuntimeHandle {
     /// replaces it, which is the overlap this boundary exists to rule out. So an exit is followed by the kill
     /// anything else here gets. The child is reaped by then, and the group is named by its id; that id stays
     /// pinned for as long as any member of the group lives, which is exactly when there is something to kill.
-    pub fn exited(&mut self) -> Exit {
+    pub(crate) fn exited(&mut self) -> Exit {
         // Asked without reaping, so the kill that follows names an id this child still holds.
         if !matches!(self.process.ended(), Ok(true)) {
             return Exit::Running;
@@ -1160,7 +1157,7 @@ impl RuntimeHandle {
 /// from one whose tree it dare not consider dead -- and only the second of those is [`Unconfirmed`](Exit::Unconfirmed),
 /// the state the Control plane's process boundary (design doc) has a worker report rather than recover from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Exit {
+pub(crate) enum Exit {
     /// Neither observed nor asked for: this handle is still what it was deployed as.
     Running,
     /// The process ended, but its tree did not confirm: the group kill failed, or something is still holding its
@@ -1216,15 +1213,15 @@ fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>,
         }
         match frame {
             FromRuntime::Ready { .. } => inbox.ready.store(true, Ordering::Relaxed),
-            FromRuntime::Failed { reason, .. } => *inbox.failed.lock().unwrap() = Some(reason),
+            FromRuntime::Failed { reason, .. } => *inbox.failed.lock() = Some(reason),
             FromRuntime::Report { report, .. } => {
-                let mut held = inbox.report.lock().unwrap();
+                let mut held = inbox.report.lock();
                 match held.take() {
                     Some(previous) => *held = Some(previous.followed_by(*report)),
                     None => *held = Some(*report),
                 }
             }
-            FromRuntime::Captured { report, .. } => inbox.captured.lock().unwrap().push(*report),
+            FromRuntime::Captured { report, .. } => inbox.captured.lock().push(*report),
             // Said here, where it can still reach the leader: the runtime sends nothing after this.
             FromRuntime::Stopped { .. } => {
                 tracing::info!(name: "stopped", target: "processes", incarnation, "the runtime stopped");
@@ -1237,6 +1234,7 @@ fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::time::now_millis;
 
     #[test]
     fn a_frame_round_trips_through_the_wire() {
@@ -1262,7 +1260,7 @@ mod tests {
             commit: "c0ffee".to_string(),
             group_id: "g".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -1302,8 +1300,11 @@ mod tests {
         let inbox = Arc::new(RuntimeInbox::default());
         let mut cmd = std::process::Command::new("sh");
         // `setsid` puts the sleep in a session -- and so a process group -- of its own; the group kill this
-        // worker sends is a signal to *its* group, and never reaches one.
-        cmd.arg("-c").arg("read -r _; setsid sleep 30 & exit 0");
+        // worker sends is a signal to *its* group, and never reaches one. The shell exits only once the descendant
+        // says, through a fifo, that it has left: a kill before then would still reach it.
+        cmd.arg("-c").arg(
+            r#"read -r _; f=$(mktemp -u); mkfifo "$f"; setsid sh -c ': > "$1"; exec sleep 30' _ "$f" & read -r _ < "$f"; rm "$f"; exit 0"#,
+        );
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
 
         let unconfirmed = (0..500).any(|_| {
@@ -1344,8 +1345,8 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "confirming a reported exit took longer than the hard budget"
         );
-        // SAFETY: signal 0 delivers nothing and only asks whether the id is still addressable.
         let gone = (0..200).any(|_| {
+            // SAFETY: signal 0 delivers nothing and only asks whether the id is still addressable.
             let alive = unsafe { libc::kill(pid, 0) } == 0;
             if alive {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1367,10 +1368,8 @@ mod tests {
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }),
         })
         .expect("a frame encodes");
@@ -1396,7 +1395,7 @@ mod tests {
             "the stop returned with the frame reader still running, so the inbox may still be filling"
         );
         assert_eq!(
-            inbox.captured.lock().unwrap().len(),
+            inbox.captured.lock().len(),
             WRITTEN,
             "frames the runtime wrote before exiting did not reach the inbox"
         );
@@ -1586,8 +1585,7 @@ mod tests {
                 }],
             }],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let mut written = Vec::new();
         send(
@@ -1720,11 +1718,11 @@ mod tests {
             let opened = opened.clone();
             Box::new(move || {
                 opened.fetch_add(1, Ordering::Relaxed);
-                Ok(Box::new(crate::io::fake::FakeSource::default()) as Box<dyn crate::io::Source>)
+                Ok(Box::new(crate::fake::FakeSource::default()) as Box<dyn crate::io::Source>)
             })
         });
         assert!(obey(read.into_iter().next().unwrap(), &runtime));
-        crate::io::Source::poll_batch(&mut source, 1, 1, Duration::from_millis(1)).expect("a poll");
+        crate::io::Source::poll_batch(&mut source, 1, 1, 1, Duration::from_millis(1)).expect("a poll");
         assert_eq!(opened.load(Ordering::Relaxed), 1, "a granted source was not opened");
     }
 
@@ -1767,7 +1765,7 @@ mod tests {
     /// a heartbeat would report it from again.
     #[test]
     fn obeying_a_mirror_fills_the_registrys_mirror_and_the_logs_readers_only() {
-        let _taps = crate::logs::TAPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _taps = crate::logs::TAPS_LOCK.lock();
         let reader = crate::logs::tap();
         let runtime = Runtime::default();
         let registry = &runtime.registry;
@@ -1783,10 +1781,7 @@ mod tests {
                 logs: vec![LogDto {
                     seq: 3,
                     // Said after the reader opened, which is all a reader is handed.
-                    timestamp_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64 + 1_000)
-                        .unwrap_or_default(),
+                    timestamp_ms: now_millis() + 1_000,
                     level: "info".into(),
                     class: Some("logs".into()),
                     r#type: "mirror_obey_test".into(),

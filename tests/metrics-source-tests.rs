@@ -4,16 +4,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::harness::fake::FakeDestination;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
-use smeltr::core::id::FunctionId;
-use smeltr::io::Source;
-use smeltr::io::fake::FakeDestination;
-use smeltr::metrics::{Metrics, MetricsHandle, MetricsSource, MetricsSourceConfig};
-use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, SourceMeta, SourceMetas, compile_topology_with};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::core::id::{DestId, FunctionId, SourceId};
 
-fn code(id: FunctionId, body: &str) -> Step {
+use smeltr::io::settings::SourceMetas;
+use smeltr::metrics::{Metrics, MetricsHandle, MetricsSource, MetricsSourceConfig};
+use smeltr::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::fields::SourceMeta;
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
+
+/// The least bucket a metrics source is configured with. Waiting it out is what paces the source: with none, each read
+/// would find the counters of the read before it.
+const BUCKET: Duration = Duration::from_secs(1);
+
+fn code(id: u32, body: &str) -> Step {
+    let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, FunctionKind::Code { body: body.into() }))
 }
 
@@ -26,12 +33,12 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     let routes = vec![RouteConfig {
         id: "r".to_string(),
         name: "r".to_string(),
-        source: 9,
+        source: SourceId::new(9),
         cond: None,
         pipeline: 0,
         deliver: vec![DeliverRule {
             when: None,
-            to: vec![0],
+            to: vec![DestId::new(0)],
         }],
         on_exception: Default::default(),
     }];
@@ -39,21 +46,21 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
         id: 0,
         name: "metrics-out".into(),
         body: vec![code(0, "metric: str; value: i64; Object.assign($, json(_raw));")],
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
     }];
     // A metrics row carries the topic the source stamps it with, and no
     // partition or offset a pipeline could mean anything by.
-    let metas = SourceMetas::from([(9, SourceMeta::METRICS)]);
+    let metas = SourceMetas::from([(SourceId::new(9), SourceMeta::METRICS)]);
     let topology = compile_topology_with(&routes, &pipelines, Default::default(), &metas).unwrap();
 
-    let mut w = Worker::new(
-        9,
+    let mut w = TickDriver::new(
+        SourceId::new(9),
         Box::new(MetricsSource::new(
             metrics.clone(),
-            MetricsSourceConfig { bucket: Duration::ZERO },
+            MetricsSourceConfig { bucket: BUCKET },
         )),
         topology,
         Vec::new(),
@@ -61,16 +68,13 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
         MetricsHandle::new(metrics.clone(), "t0"),
     );
     let dest = FakeDestination::new();
-    w.add_destination(DestinationTarget {
-        id: 0,
-        name: "0".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Block,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
-    });
+    w.add_destination(Target::named(DestId::new(0), "0", dest.clone()));
+    // Every counter in one batch: a batch of one row would carry one of the worker's own, which count each turn.
+    w.set_fill_bytes(1 << 20);
 
-    // Beside it ride the worker's own counters for source 9, started at 0.
+    // Beside source 0's counter ride the worker's own counters for source 9, started at 0.
     w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap();
+    w.settle().unwrap();
     let rows: Vec<serde_json::Value> = dest
         .sent()
         .iter()
@@ -89,7 +93,10 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     // twice, and neither another source nor the heartbeat loses it. The
     // worker counts its own polls under source 9, so only the first row is
     // source 0.
-    w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap();
+    crate::harness::wait_until("the next bucket", BUCKET + Duration::from_secs(10), || {
+        w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap() > 0
+    });
+    w.settle().unwrap();
     let source_0: Vec<serde_json::Value> = dest
         .sent()
         .iter()
@@ -100,8 +107,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     assert_eq!(total, 42, "the same increment was reported twice: {source_0:?}");
 
     let mut second = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
-    let read: Vec<serde_json::Value> = second
-        .poll_batch(100, 1 << 20, Duration::ZERO)
+    let read: Vec<serde_json::Value> = crate::harness::fake::poll(&mut second, 100, 1 << 20, Duration::ZERO)
         .unwrap()
         .iter()
         .map(|r| serde_json::from_slice::<serde_json::Value>(r.bytes().unwrap()).unwrap())
@@ -127,13 +133,13 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
 #[test]
 fn a_route_can_select_metrics_rows_by_their_topic() {
     use smeltr::plan::compile::compile;
-    use smeltr::plan::topology::SourceMeta;
+    use smeltr::plan::fields::SourceMeta;
 
     let p = PipelineConfig {
         id: 0,
         name: "select".into(),
         body: vec![code(0, "from_metrics = __source.topic;")],
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),

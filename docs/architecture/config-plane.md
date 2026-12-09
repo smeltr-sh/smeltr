@@ -19,9 +19,11 @@ object is keyed by a string id, unique in its scope.
 
 ## Validation
 
-One rule governs the plane: **what is stored is always valid and runnable**.
-Validation happens at save time and refuses a change that would produce a
-broken configuration, with a reason. Configuration moves in one direction,
+One rule governs the plane: **a save or a deploy never makes the
+configuration worse than it was**. A save is refused, with a reason, when it
+adds an error; a deploy, when it leaves a group not loading that loads in the
+fleet now, or that is new. A person rolling back may confirm a deploy past
+that. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
@@ -48,9 +50,9 @@ at save whether or not a step names it yet.
 
 ## Schemas
 
-A schema is what a pipeline's rows should hold: a table of fields, each a
+A schema is what a pipeline's records should hold: a table of fields, each a
 path from the record's root, the type it must hold, its requirement, and what
-it means. A field is required, recommended or optional: a row must hold a
+it means. A field is required, recommended or optional: a record must hold a
 required field, should hold a recommended one, and may hold an optional one. A path spells its keys with dots, and a type is spelled as
 a declaration spells one, so a schema, a parser's field table and a
 declaration read the same. A bundle declares its schemas as such tables. A
@@ -77,13 +79,13 @@ that names it in `metadata.profiles`, so a profile's attributes are read only
 where it is asked for, and a schema read with any profile requires `metadata`
 and `metadata.profiles`, whatever depth and requirements it is read at. The
 description of a schema read from an OCSF class names the release, class, depth,
-requirements and profiles it was read with. A recommended field is exported to JSON Schema as a field a row may lack. A type is read as smeltr spells
+requirements and profiles it was read with. A recommended field is exported to JSON Schema as a field a record may lack. A type is read as smeltr spells
 it, or by the name a database, a spreadsheet or a standard gives it, from one
 map every reader shares (`schema::named`); a CSV's type the map does not know
 is read as the type it is told. Each reader gives the same table, checked as a
 bundle's schema is, and a field may carry an example of a value it holds, which ECS,
 OCSF and the CSV fill. A schema is exported as
-JSON Schema, or as the mapping an Elasticsearch index holding its rows should
+JSON Schema, or as the mapping an Elasticsearch index holding its records should
 have. A field may say how it maps in Elasticsearch, a piece of mapping laid
 over the one its type has; its `type` is checked at save to be one a value of
 the field's type can be indexed as, and its other parameters are
@@ -99,26 +101,26 @@ reader takes comes in that way.
 flowchart LR
   S[the bundle's schemas] --> P[pipeline produces]
   S --> D[destination accepts]
-  P --> F{rows fit?}
+  P --> F{records fit?}
   D --> F
   F -- no --> W[finding: editor, review, deployed commit]
 ```
 
-A finding never refuses a save or a deploy: it says where the rows do not fit.
-A recommended field the rows lack is no finding. The editor and review tell it
+A finding never refuses a save or a deploy: it says where the records do not fit.
+A recommended field the records lack is no finding. The editor and review tell it
 after the findings, and it is not counted with them.
 Review shows the findings a change adds, not those main already had where the
 branch left it, field by field: a finding that names several fields names only
 those the change adds.
 The record's type is held to the table path by path: a field whose type only
-the row knows keeps any, an object keeps any object type, and a key the table
+the record knows keeps any, an object keeps any object type, and a key the table
 names only by the fields under it is an object all the same. A required field
 is lacking wherever no object above it that the table names is absent, so ECS's
-`event.kind` is asked of a row with no `event`, while an OCSF attribute is asked
+`event.kind` is asked of a record with no `event`, while an OCSF attribute is asked
 for only where the object the table names for it is there. A recommended field
 is lacking only where the object it sits in is there and does not declare it,
 so a standard's recommended fields inside an object are asked for only where a
-row has that object. A field several schemas name is a misfit only where every
+record has that object. A field several schemas name is a misfit only where every
 one of them says so, a field one requires is missing only where every schema
 the pipeline produces requires it, and a field is recommended where every one
 of them requires or recommends it. A route delivering to a destination whose
@@ -142,12 +144,14 @@ so it is reviewed and deployed against what is running. Git merges the tree.
 Git merges lines, not objects, so a section file both sides changed keeps
 git's merge only when each object in it holds what each side did to it.
 Otherwise, or when git could not merge it, the file is merged again by object
-id, so two changes to different objects of one section both stand. An object kept from either side keeps the
+id, so two changes to different objects of one section both stand. A pipeline
+or schema file both sides changed is the author's choice: git can put one
+side's edit into the other side's copy of a step or field it changed. An object kept from either side keeps the
 bytes it was saved with.
 
 ```mermaid
 flowchart LR
-  M[git tree merge] --> F{file git could not merge,<br/>or section file it merged<br/>without keeping each side?}
+  M[git tree merge] --> F{file git could not merge,<br/>section file it merged<br/>without keeping each side,<br/>or pipeline or schema<br/>both sides changed?}
   F -- no --> K[git's result]
   F -- yes --> S{section file both<br/>sides still have?}
   S -- no --> A[author keeps a side]
@@ -232,8 +236,8 @@ Every worker of a group runs one bundle, so what must differ between them is
 the worker's to set, never the bundle's: its id, and the availability zone and
 listen address its startup settings name. A connector that can prefer what sits
 in its own zone is told the zone when it is built; a Kafka consumer names it as
-its rack. An Elasticsearch, Splunk HEC or HTTP POST destination may name an
-address per zone, and a worker sends to its own zone's, or to the destination's
+its rack. An Elasticsearch, Splunk HEC, HTTP POST, OTLP or Prometheus
+destination may name an address per zone, and a worker sends to its own zone's, or to the destination's
 URL when its zone has none. An Elasticsearch destination that sniffs learns the
 cluster's nodes from that address and sends to those in its zone first, by the
 node attribute it names; while the nodes cannot be learned it sends to the

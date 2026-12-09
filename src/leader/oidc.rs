@@ -30,11 +30,13 @@ use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey, Veri
 use base64::Engine as _;
 
 use super::outbound::read;
-pub use crate::io::client_credentials::TokenAuth;
+use super::secrets::Secret;
+pub(crate) use crate::io::client_credentials::TokenAuth;
 use crate::io::client_credentials::basic;
 pub use crate::io::discovery::check_issuer;
-use crate::io::discovery::{self, MAX_DISCOVERY, check_url, said};
+use crate::io::discovery::{self, MAX_DISCOVERY, check_url};
 use crate::io::http::percent_encode;
+use crate::io::http::said;
 
 /// How long any one request to the provider may take.
 /// The setting that holds the client secret, sealed.
@@ -85,11 +87,11 @@ pub fn client(issuer: &str) -> Result<reqwest::Client, String> {
 /// What discovery found out about a provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provider {
-    pub issuer: String,
-    pub authorization_endpoint: String,
-    pub token_endpoint: String,
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
     pub jwks_uri: String,
-    pub token_auth: TokenAuth,
+    token_auth: TokenAuth,
 }
 
 /// Reads `issuer`'s discovery document. Refused unless it names the same issuer exactly, every endpoint passes the
@@ -168,7 +170,7 @@ pub async fn fetch_jwks(client: &reqwest::Client, uri: &str) -> Result<Jwks, Str
 impl Jwks {
     /// A key set as JSON. RSA and EC P-256 and P-384 keys meant for signatures are kept; any other key is skipped, so
     /// a set that also holds encryption keys still works. A set with no key kept is refused.
-    pub fn parse(json: &[u8]) -> Result<Jwks, String> {
+    fn parse(json: &[u8]) -> Result<Jwks, String> {
         let set: serde_json::Value =
             serde_json::from_slice(json).map_err(|e| format!("the key set is not JSON: {e}"))?;
         let listed = set
@@ -248,7 +250,7 @@ fn s256(verifier: &str) -> String {
 
 /// 256 random bits, base64url: a state or a nonce.
 pub fn random_token() -> String {
-    B64URL.encode(crate::leader::auth::random_bytes(32))
+    B64URL.encode(crate::crypto::random_bytes(32))
 }
 
 /// Where the browser is sent to sign in.
@@ -281,11 +283,11 @@ pub fn authorize_url(
 
 /// What the token endpoint gave for a code. The ID token is still unchecked: `verify_id_token` is what makes it
 /// believed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Tokens {
-    pub id_token: String,
+    pub id_token: Secret,
     /// Absent when the provider gives none, and then the sign-in cannot be refreshed.
-    pub refresh_token: Option<String>,
+    pub refresh_token: Option<Secret>,
 }
 
 /// Trades the code the browser brought back for tokens.
@@ -318,11 +320,11 @@ pub async fn exchange(
 
 /// What the token endpoint gave for a refresh token. Either may be absent; a refresh token given replaces the one
 /// sent, which the provider may no longer take.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Refreshed {
     /// Still unchecked, as `Tokens::id_token` is; check it with `Nonce::AbsentOr`.
-    pub id_token: Option<String>,
-    pub refresh_token: Option<String>,
+    pub id_token: Option<Secret>,
+    pub refresh_token: Option<Secret>,
 }
 
 /// Why a refresh gave no tokens.
@@ -432,12 +434,12 @@ async fn post_token(
 }
 
 /// A token the answer gives, absent when it gives none or an empty one.
-fn token_field(answer: &serde_json::Map<String, serde_json::Value>, field: &str) -> Option<String> {
+fn token_field(answer: &serde_json::Map<String, serde_json::Value>, field: &str) -> Option<Secret> {
     answer
         .get(field)
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
-        .map(str::to_string)
+        .map(|v| Secret::from(v.to_string()))
 }
 
 /// What an ID token must say to be believed.
@@ -861,6 +863,16 @@ mod tests {
             Err(Refusal::Invalid(why)) => why,
             other => panic!("not refused as invalid: {other:?}"),
         }
+    }
+
+    #[test]
+    fn tokens_print_no_part_of_themselves() {
+        let tokens = Tokens {
+            id_token: Secret::from("eyJ.id.s3cret".to_string()),
+            refresh_token: Some(Secret::from("rt_s3cret".to_string())),
+        };
+        let printed = format!("{tokens:?}");
+        assert!(!printed.contains("s3cret"), "{printed}");
     }
 
     #[test]
@@ -1318,17 +1330,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            sent.id_token,
+            sent.id_token.expose(),
             "Basic bXklMjBjbGllbnQ6cCU0MHNzJTNBdyUyQnJk|grant_type=authorization_code&code=c0de\
              &redirect_uri=https%3A%2F%2Fsmeltr.example.com%2Fcb&code_verifier=v3rifier"
         );
-        assert_eq!(sent.refresh_token.as_deref(), Some("r-next"));
+        assert_eq!(sent.refresh_token.as_ref().map(Secret::expose), Some("r-next"));
 
         provider.token_auth = TokenAuth::Post;
         let sent = exchange(&client, &provider, "id", "s&cret", redirect, "c0de", "v")
             .await
             .unwrap()
             .id_token;
+        let sent = sent.expose();
         assert!(sent.starts_with('|'));
         assert!(sent.ends_with("&client_id=id&client_secret=s%26cret"));
 
@@ -1349,26 +1362,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fresh.id_token.as_deref(),
+            fresh.id_token.as_ref().map(Secret::expose),
             Some("Basic bXklMjBjbGllbnQ6cCU0MHNzJTNBdyUyQnJk|grant_type=refresh_token&refresh_token=r%2F1")
         );
-        assert_eq!(fresh.refresh_token.as_deref(), Some("r-next"));
+        assert_eq!(fresh.refresh_token.as_ref().map(Secret::expose), Some("r-next"));
 
         provider.token_auth = TokenAuth::Post;
         let fresh = refresh(&client, &provider, "id", "s&cret", "r1").await.unwrap();
         assert_eq!(
-            fresh.id_token.as_deref(),
+            fresh.id_token.as_ref().map(Secret::expose),
             Some("|grant_type=refresh_token&refresh_token=r1&client_id=id&client_secret=s%26cret")
         );
 
         let quiet = refresh(&client, &provider, "id", "s", "quiet").await.unwrap();
-        assert_eq!(
-            quiet,
-            Refreshed {
-                id_token: None,
-                refresh_token: None
-            }
-        );
+        assert!(quiet.id_token.is_none() && quiet.refresh_token.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -63,7 +63,7 @@ fn refuse_oversized<'a>(
     }
     samples
         .into_iter()
-        .try_for_each(|s| config_file::refuse_sample_size(s.records.len()))
+        .try_for_each(|s| config_file::refuse_sample_size(s.table.rows.len()))
         .map_err(too_large)
 }
 
@@ -112,10 +112,7 @@ impl Bundle {
 
     /// The merged bundle, and the first pipeline that is the group's own.
     fn merged(self) -> Result<(FileConfig, Option<String>), String> {
-        let raw = |file: FileConfig| RawBundle {
-            file,
-            unreadable: Vec::new(),
-        };
+        let raw = |file: FileConfig| RawBundle::current(file);
         match (self.shared, self.group, self.group_id) {
             (Some(shared), Some(group), Some(id)) => {
                 let first = group.pipelines.first().map(|p| p.id.clone());
@@ -179,13 +176,11 @@ struct PreviewBody {
     #[serde(default)]
     show_internal: bool,
     #[serde(default)]
-    at_micros: Option<i64>,
-    #[serde(default)]
     filter: Option<String>,
     #[serde(default)]
     attribution: bool,
     #[serde(default)]
-    as_sample: bool,
+    as_sample: Option<smeltr::leader::preview::ShownCut>,
     #[serde(default)]
     dictionary: bool,
     after_dot: Option<AfterDotRequest>,
@@ -210,21 +205,22 @@ async fn preview(State(service): State<Service>, Json(body): Json<PreviewBody>) 
                 Ok(config) => config,
                 Err(e) => return Envelope::refused(Refusal::internal(e.to_string())),
             };
-            let (columns, records) = body.sample.map(|s| (s.columns, s.records)).unwrap_or_default();
+            let table = body.sample.map(|s| s.table).unwrap_or_default();
             let req = PreviewRequest {
                 config,
                 pipeline,
                 sample: None,
                 show_internal: body.show_internal,
-                at_micros: body.at_micros,
                 filter: body.filter,
                 attribution: body.attribution,
                 as_sample: body.as_sample,
                 dictionary: body.dictionary,
                 after_dot: body.after_dot,
                 capture_filter: body.capture_filter,
+                test: None,
+                locked: None,
             };
-            run_preview(req, declared_at, &columns, records)
+            run_preview(req, declared_at, &table)
         })
         .await
 }
@@ -235,8 +231,6 @@ struct RoutePreviewBody {
     #[serde(flatten)]
     bundle: Bundle,
     sample: SampleDto,
-    #[serde(default)]
-    at_micros: Option<i64>,
 }
 
 async fn route_preview(State(service): State<Service>, Json(body): Json<RoutePreviewBody>) -> Envelope<RoutePreview> {
@@ -246,7 +240,7 @@ async fn route_preview(State(service): State<Service>, Json(body): Json<RoutePre
     let s = service.clone();
     service
         .run(unavailable, move || match s.runnable(body.bundle) {
-            Ok((config, declared_at)) => run_route_preview(&config, body.sample, declared_at, body.at_micros),
+            Ok((config, declared_at)) => run_route_preview(&config, body.sample, declared_at),
             Err(e) => Envelope::refused(e),
         })
         .await
@@ -394,10 +388,7 @@ async fn map(State(service): State<Service>, Json(fleet): Json<Fleet>) -> Envelo
         return Envelope::refused(e);
     }
     let at = BundleAt::Dir(service.bundle.clone());
-    let raw = |file: FileConfig| RawBundle {
-        file,
-        unreadable: Vec::new(),
-    };
+    let raw = |file: FileConfig| RawBundle::current(file);
     service
         .run(unavailable, move || {
             let groups = fleet
@@ -434,10 +425,7 @@ async fn connections(
         return Envelope::refused(e);
     }
     let at = BundleAt::Dir(service.bundle.clone());
-    let raw = |file: FileConfig| RawBundle {
-        file,
-        unreadable: Vec::new(),
-    };
+    let raw = |file: FileConfig| RawBundle::current(file);
     service
         .run(unavailable, move || {
             let groups: Vec<_> = body
@@ -480,7 +468,7 @@ struct Kept {
 }
 
 /// Which records a capture at a source keeps, by the filter a worker would compile for it
-/// (`worker::capture::Filter`).
+/// (`worker::capture::session::Filter`).
 async fn capture_filter(State(service): State<Service>, Json(body): Json<CaptureFilterBody>) -> Envelope<Kept> {
     if let Err(e) = refuse_oversized(body.bundle.files(), [&body.sample]) {
         return Envelope::refused(e);
@@ -496,17 +484,22 @@ async fn capture_filter(State(service): State<Service>, Json(body): Json<Capture
                 return Envelope::refused(Refusal::invalid(message));
             };
             let meta = source.kind.meta();
-            let filter =
-                match smeltr::worker::capture::Filter::compile(body.filter.as_deref(), meta.clone(), &source.id) {
-                    Ok(filter) => filter,
-                    Err(e) => return Envelope::refused(Refusal::invalid(e)),
-                };
-            let read = match smeltr::leader::preview::read_sample(&meta, &body.sample.columns, &body.sample.records) {
+            let filter = match smeltr::worker::capture::session::Filter::compile(
+                body.filter.as_deref(),
+                meta.clone(),
+                &source.id,
+            ) {
+                Ok(filter) => filter,
+                Err(e) => return Envelope::refused(Refusal::invalid(e)),
+            };
+            let read = match smeltr::leader::preview::read_sample(&meta, &body.sample.table) {
                 Ok(read) => read,
                 Err(e) => return Envelope::refused(Refusal::invalid(e)),
             };
-            let texts: Vec<&str> = read.texts.iter().map(String::as_str).collect();
-            let kept = filter.keeps(&read.records, &texts);
+            let mut pool = smeltr::core::buffer::BufferPool::new();
+            let decoded = meta.decode(&read.records, Some(&read.texts), None, Some(&source.id), &mut pool);
+            let kept = filter.keeps(&decoded);
+            decoded.batch.reclaim(&mut pool);
             Envelope::ok(Kept {
                 kept: kept.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect(),
             })
@@ -776,14 +769,18 @@ mod tests {
                 "lookupTables": [{"id": "users", "type": "csv", "path": path, "delimiter": ","}],
                 "pipelines": [{"id": "p", "name": "p", "steps": [{
                     "id": "l", "type": "lookup", "input": "_raw", "table": "users", "matchKind": "exact",
-                    "keyColumn": "user", "outputs": [{"source": "dept", "field": "dept"}]
+                    "keyColumn": "user", "outputs": ["dept"]
                 }]}]
             }
         })
     }
 
     fn sample(records: serde_json::Value) -> serde_json::Value {
-        serde_json::json!({"id": "s", "name": "s", "records": records})
+        let table = smeltr::heartbeat::CaptureBatch::pasted(serde_json::from_value(records).unwrap());
+        let mut sample = serde_json::to_value(table).unwrap();
+        sample["id"] = "s".into();
+        sample["name"] = "s".into();
+        sample
     }
 
     async fn previewed(service: &Service, mut body: serde_json::Value) -> serde_json::Value {
@@ -812,7 +809,7 @@ mod tests {
     #[tokio::test]
     async fn a_diff_is_what_the_branch_s_files_changed_from_main_s() {
         let scope = |sources: serde_json::Value| serde_json::json!({"config": {"version": 1, "sources": sources}, "samples": [], "tests": []});
-        let source = serde_json::json!({"id": "fw", "type": "syslogReceiver", "port": 5514});
+        let source = serde_json::json!({"id": "fw", "type": "socketReceiver", "framing": "syslog", "port": 5514});
         let body = |path: Option<&str>| {
             serde_json::from_value(serde_json::json!({
                 "base": {"shared": scope(serde_json::json!([])), "network": scope(serde_json::json!([]))},
@@ -897,7 +894,7 @@ mod tests {
     #[tokio::test]
     async fn a_capture_filter_keeps_what_it_selects() {
         let body = serde_json::json!({
-            "shared": {"version": 1, "sources": [{"id": "fw", "type": "syslogReceiver", "port": 1514}]},
+            "shared": {"version": 1, "sources": [{"id": "fw", "type": "socketReceiver", "framing": "syslog", "port": 1514}]},
             "source": "fw",
             "filter": "_raw != \"allow tcp\"",
             "sample": sample(serde_json::json!([{"_raw": "allow tcp"}, {"_raw": "deny udp"}, {"_raw": "deny tcp"}])),
@@ -939,7 +936,7 @@ mod tests {
         let body = serde_json::json!({
             "shared": {"version": 1},
             "groups": [{"id": "network", "config": {"version": 1, "sources": [
-                {"id": "firewalls", "type": "syslogReceiver", "port": 5514}]}}],
+                {"id": "firewalls", "type": "socketReceiver", "framing": "syslog", "port": 5514}]}}],
         });
         let answer = map(State(service("map")), Json(serde_json::from_value(body).unwrap())).await;
         let answer = answer.to_json();
@@ -953,7 +950,7 @@ mod tests {
             "shared": {"version": 1, "pipelines": [{"id": "normalize", "name": "n", "steps": []}]},
             "groups": [
                 {"id": "edge", "config": {"version": 1,
-                    "sources": [{"id": "fw", "type": "syslogReceiver", "port": 5514}],
+                    "sources": [{"id": "fw", "type": "socketReceiver", "framing": "syslog", "port": 5514}],
                     "routes": [{"id": "r", "source": "fw", "pipeline": "normalize", "deliver": []}]}},
                 {"id": "core", "config": {"version": 1}},
             ],
@@ -977,20 +974,13 @@ mod tests {
                 {"id": "c", "type": "code", "body": body}]}]})
         };
         let service = service("tests");
-        let at = 1_790_000_000_000_000_i64;
-        let locked = previewed(
-            &service,
-            serde_json::json!({"shared": bundle("from = \"a\";"), "atMicros": at}),
-        )
-        .await;
-        let rows: Vec<_> = locked["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| serde_json::json!({"row": r["row"], "values": {"from": r["json"]["from"]}}))
-            .collect();
-        let test = serde_json::json!({"id": "t", "name": "t", "pipeline": "p", "sample": "s", "lockedAt": at,
-            "rowsIn": 1, "fields": ["from"], "rows": rows});
+        let locked = previewed(&service, serde_json::json!({"shared": bundle("from = \"a\";")})).await;
+        let rows = locked["rows"].as_array().unwrap();
+        let table = serde_json::json!({"columns": [{"name": "from", "type": "str"}],
+            "rows": rows.iter().map(|r| serde_json::json!({"values": [r["json"]["from"]]})).collect::<Vec<_>>()});
+        let shown: Vec<_> = rows.iter().map(|r| serde_json::json!({"row": r["row"]})).collect();
+        let test = serde_json::json!({"id": "t", "name": "t", "pipeline": "p", "sample": "s",
+            "rowsIn": 1, "table": table, "shown": shown});
         let run = |body: &str| {
             let request = serde_json::json!({"shared": bundle(body), "tests": [test.clone()],
                 "samples": [sample(serde_json::json!([{"_raw": "ann"}]))], "run": ["t"]});

@@ -8,6 +8,7 @@
 //! Point it at `MYSQL_TEST_HOST` and `MARIADB_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
 //! rather than skips.
 
+use crate::harness::fake::{self, Batches};
 use crate::live;
 
 use std::sync::Arc;
@@ -16,11 +17,13 @@ use std::time::{Duration, Instant};
 use mysql_async::prelude::Queryable as _;
 use smeltr::core::column::DataType;
 use smeltr::io::mysql::{MySqlConnection, MySqlDriver};
-use smeltr::io::sql::{Dialect, Poll, Query, Statement};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::SecretRef;
+use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::{Driver, Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::values::Value;
-use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta};
+use smeltr::io::{Progress, RecordObject, Source, SourceRecord};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -74,9 +77,8 @@ fn driver_with(server: &Server, user: &str, encrypted: Encrypted) -> Result<MySq
             version: 1,
         }),
         encrypted,
-        tls: None,
     };
-    MySqlDriver::new(connection, &secrets)
+    MySqlDriver::new(connection, None, &secrets)
 }
 
 fn driver(server: &Server, user: &str) -> MySqlDriver {
@@ -145,16 +147,19 @@ fn config(query: &str, mode: Mode, fields: &[(&str, DataType)]) -> SqlSourceConf
 }
 
 fn source(server: &Server, config: SqlSourceConfig) -> SqlSource<MySqlDriver> {
-    SqlSource::new(driver(server, READER), config)
+    SqlSource::new(
+        driver(server, READER),
+        config,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
-fn records(source: &mut SqlSource<MySqlDriver>) -> Vec<SourceRecord> {
+fn records(source: &mut SqlSource<MySqlDriver>) -> Batches {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         if let Some(e) = source.connection_error() {
             panic!("the poll failed: {e}");
         }
@@ -169,25 +174,16 @@ fn records(source: &mut SqlSource<MySqlDriver>) -> Vec<SourceRecord> {
 fn failure(source: &mut SqlSource<MySqlDriver>, what: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     while source.connection_error().is_none() {
-        let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "{what} sends no record");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
     source.connection_error().unwrap().to_string()
 }
 
-/// Commits every record of `records`.
-fn commit(source: &mut SqlSource<MySqlDriver>, records: &[SourceRecord]) {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).expect("committed");
+/// Marks every batch of `read` done.
+fn commit(source: &mut SqlSource<MySqlDriver>, read: &Batches) {
+    source.commit(&read.ids).expect("committed");
 }
 
 /// Each record's object, as a pipeline with no steps would see it.
@@ -195,7 +191,7 @@ fn objects(fields: &[(&str, DataType)], records: &[SourceRecord]) -> Vec<RecordO
     let meta = SourceMeta::NONE
         .declaring(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect())
         .expect("a record");
-    records.iter().map(|r| meta.record_object(r, "")).collect()
+    records.iter().map(|r| meta.record_object(r)).collect()
 }
 
 fn ids(objects: &[RecordObject]) -> Vec<i64> {
@@ -208,8 +204,7 @@ fn plain_statement(query: &str) -> Statement {
         &Query::parse(query, Dialect::MySql).expect("a query"),
         &Poll {
             position: &[],
-            after: false,
-            start: false,
+            from: ReadFrom::Beginning,
             settle_secs: None,
             batch: 1000,
             fields: &[],
@@ -234,7 +229,7 @@ fn a_boolean_column_holding_another_number_reads_as_that_number() {
         owner.run(&format!("INSERT INTO {table} VALUES (1, 0), (2, 1), (3, 2)"));
         let mut d = driver(&server, READER);
         let rows = d
-            .run(&bare(&format!("SELECT flag FROM {table} ORDER BY id")), &[])
+            .run(&bare(&format!("SELECT flag FROM {table} ORDER BY id")), &[], &held())
             .expect("read");
         let flags: Vec<Value> = rows.rows.into_iter().map(|mut r| r.remove(0)).collect();
         assert_eq!(
@@ -467,9 +462,7 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
         owner.run(&format!("DELETE FROM {table} WHERE id = 3"));
         let deadline = Instant::now() + Duration::from_secs(30);
         let removed = loop {
-            let got = s
-                .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-                .expect("a poll");
+            let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
             assert!(got.is_empty(), "a deletion sends no record");
             if let Some(Progress { removed, .. }) = s.take_progress() {
                 break removed;
@@ -519,7 +512,9 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
 
         // Run as written, by a driver signed in as the owner, who may delete: only the read-only transaction stops it.
         let mut as_owner = driver(&server, OWNER);
-        let err = as_owner.run(&bare(&query), &[]).expect_err("a write is refused");
+        let err = as_owner
+            .run(&bare(&query), &[], &held())
+            .expect_err("a write is refused");
         assert!(
             err.contains("READ ONLY transaction"),
             "{}'s read-only error: {err}",
@@ -533,7 +528,12 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
 
         // Through the source, whose statement holds the query inside its own.
         let fields = [("id", DataType::I64)];
-        let mut s = SqlSource::new(driver(&server, OWNER), config(&query, Mode::EveryPoll, &fields));
+        let mut s = SqlSource::new(
+            driver(&server, OWNER),
+            config(&query, Mode::EveryPoll, &fields),
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        );
         let e = failure(&mut s, "a write");
         assert!(e.contains("READ ONLY transaction"), "{e}");
         assert_eq!(
@@ -544,7 +544,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
 
         // One statement only: a second one is refused before anything runs.
         let err = as_owner
-            .run(&bare(&format!("SELECT 1; DELETE FROM {table}")), &[])
+            .run(&bare(&format!("SELECT 1; DELETE FROM {table}")), &[], &held())
             .expect_err("two statements are refused");
         assert!(err.contains("SQL syntax"), "{err}");
         assert_eq!(
@@ -569,7 +569,7 @@ fn a_broken_connection_is_opened_again_in_utc_with_a_statement_timeout() {
         let session = bare(&format!(
             "SELECT CONNECTION_ID() AS id, @@time_zone AS zone, CAST({timeout} AS CHAR) AS timeout"
         ));
-        let first = d.run(&session, &[]).expect("a session").rows.remove(0);
+        let first = d.run(&session, &[], &held()).expect("a session").rows.remove(0);
         assert_eq!(first[1], Value::Str("+00:00".into()), "{}", server.name);
         let expected = if server.mariadb() { "290.000000" } else { "290000" };
         assert_eq!(
@@ -583,7 +583,11 @@ fn a_broken_connection_is_opened_again_in_utc_with_a_statement_timeout() {
             panic!("a connection id: {first:?}");
         };
         reader.run(&format!("KILL {id}"));
-        let again = d.run(&session, &[]).expect("a new connection, at once").rows.remove(0);
+        let again = d
+            .run(&session, &[], &held())
+            .expect("a new connection, at once")
+            .rows
+            .remove(0);
         assert_ne!(again[0], first[0], "{}: another connection", server.name);
         assert_eq!(again[1], Value::Str("+00:00".into()));
     }
@@ -708,9 +712,9 @@ fn json_bytes_and_odd_types_arrive_as_their_declared_types() {
                 false,
             )
         };
+        // `doc` comes last: declared as an object, it is its leaves, a column each.
         let fields = [
             ("id", DataType::I64),
-            ("doc", doc.clone()),
             ("data", DataType::Bytes),
             ("body", DataType::Bytes),
             ("flags", DataType::I64),
@@ -724,50 +728,52 @@ fn json_bytes_and_odd_types_arrive_as_their_declared_types() {
             ("day", DataType::DateTime),
             ("at", DataType::DateTime),
             ("spot", DataType::Str),
+            ("doc", doc),
         ];
-        let query = format!("SELECT * FROM {table}");
+        let query = format!(
+            "SELECT id, data, body, flags, born, span, mood, tags, huge, ratio, exact, day, at, spot, doc FROM {table}"
+        );
         let mut s = source(&server, config(&query, Mode::EveryPoll, &fields));
         let read = records(&mut s);
         let chunk = &read[0].chunk;
         assert!(chunk.failed().is_empty(), "{}: {:?}", server.name, chunk.failed());
 
-        let doc_column = chunk.column(1);
         if server.mariadb() {
-            assert!(doc_column.var().unwrap().get(0).starts_with(b"{"), "JSON's text");
+            assert!(chunk.column(14).var().unwrap().get(0).starts_with(b"{"), "JSON's text");
         } else {
-            assert_eq!(doc_column.data_type(), doc);
             assert_eq!(
-                doc_column.field("at").unwrap().datetime().unwrap().values[0],
+                chunk.column(14).datetime().unwrap().values[0],
                 1_704_067_201_000_000,
                 "a time inside JSON is parsed as one"
             );
+            assert_eq!(chunk.column(15).var().unwrap().get(0), b"ann");
         }
-        assert_eq!(chunk.column(2).var().unwrap().get(0), [0xde, 0xad, 0x00]);
-        assert_eq!(chunk.column(3).var().unwrap().get(0), b"words");
-        assert_eq!(chunk.column(4).i64().unwrap().values[0], 5);
-        assert_eq!(chunk.column(5).i64().unwrap().values[0], 2024);
+        assert_eq!(chunk.column(1).var().unwrap().get(0), [0xde, 0xad, 0x00]);
+        assert_eq!(chunk.column(2).var().unwrap().get(0), b"words");
+        assert_eq!(chunk.column(3).i64().unwrap().values[0], 5);
+        assert_eq!(chunk.column(4).i64().unwrap().values[0], 2024);
         assert_eq!(
-            chunk.column(6).duration().unwrap().values[0],
+            chunk.column(5).duration().unwrap().values[0],
             -12 * 3600 * 1_000_000 - 500_000
         );
-        assert_eq!(chunk.column(7).var().unwrap().get(0), b"sad");
-        assert_eq!(chunk.column(8).var().unwrap().get(0), b"a,b");
+        assert_eq!(chunk.column(6).var().unwrap().get(0), b"sad");
+        assert_eq!(chunk.column(7).var().unwrap().get(0), b"a,b");
         assert_eq!(
-            chunk.column(9).var().unwrap().get(0),
+            chunk.column(8).var().unwrap().get(0),
             b"18446744073709551615",
             "past i64, kept whole as text"
         );
-        assert_eq!(chunk.column(10).f64().unwrap().values[0], 0.5);
-        assert_eq!(chunk.column(11).f64().unwrap().values[0], 0.25);
+        assert_eq!(chunk.column(9).f64().unwrap().values[0], 0.5);
+        assert_eq!(chunk.column(10).f64().unwrap().values[0], 0.25);
         // 2024-02-29 is 19_782 days after 1970-01-01.
-        assert_eq!(chunk.column(12).datetime().unwrap().values[0], 19_782 * 86_400_000_000);
+        assert_eq!(chunk.column(11).datetime().unwrap().values[0], 19_782 * 86_400_000_000);
         assert!(
-            !chunk.column(13).is_valid(0),
+            !chunk.column(12).is_valid(0),
             "{}: a zero date names no time",
             server.name
         );
         assert_eq!(
-            chunk.column(14).var().unwrap().get(0),
+            chunk.column(13).var().unwrap().get(0),
             b"POINT(1 2)",
             "a point is its text"
         );
@@ -789,11 +795,13 @@ fn require_tls_refuses_a_server_whose_certificate_it_cannot_verify() {
     for server in servers("require_tls_refuses_a_server_whose_certificate_it_cannot_verify") {
         // Each image serves a certificate it signed itself at its first start, which no root here trusts.
         let mut d = driver_with(&server, READER, Encrypted::Require).expect("a driver");
-        let err = d.run(&bare("SELECT 1 AS one"), &[]).expect_err("an unverified server");
+        let err = d
+            .run(&bare("SELECT 1 AS one"), &[], &held())
+            .expect_err("an unverified server");
         assert!(err.contains("invalid peer certificate"), "{}: {err}", server.name);
         let mut clear = driver(&server, READER);
         assert!(
-            clear.run(&bare("SELECT 1 AS one"), &[]).is_ok(),
+            clear.run(&bare("SELECT 1 AS one"), &[], &held()).is_ok(),
             "{}: in the clear",
             server.name
         );
@@ -825,26 +833,26 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         })
         .to_string();
         let system = smeltr::config_file::load_str(&json).expect("loads");
-        let kind = system.topology.sources[0].kind.clone();
+        let source = system.topology.sources[0].clone();
+        let kind = &source.kind;
         assert!(kind.single_worker().is_some(), "{}: one worker reads it", server.name);
         let mut secrets = HeldSecrets::default();
         secrets.set_stored([("mysql-password".to_string(), 1, PASSWORD.to_string())]);
         let open = || {
             smeltr::io::build_source(
-                &kind,
+                &source,
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &Arc::new(smeltr::metrics::Subjects::default()),
                 &secrets,
-                None,
+                &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .expect("opens")
         };
         let read = |source: &mut Box<dyn Source>| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                let got = source
-                    .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-                    .expect("a poll");
+                let got = fake::poll(source.as_mut(), 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
                 if let Some(e) = source.connection_error() {
                     panic!("{}: the poll failed: {e}", server.name);
                 }
@@ -854,25 +862,18 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
                 assert!(Instant::now() < deadline, "{}: no records within 30s", server.name);
             }
         };
-        let meta = kind.meta();
+        let meta = source.meta();
         let mut first = open();
         let got = read(&mut first);
-        let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r, "")).collect();
+        let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
         assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
         assert_eq!(
-            &*got[0].topic,
+            &*got[0].text("__source.topic").unwrap(),
             format!("{}:{}/{DATABASE}", server.host, server.port),
             "__source.database"
         );
 
-        let mut offsets = CommitMap::new();
-        for r in &got {
-            let at = offsets
-                .entry(TopicPartition::new(r.topic.clone(), r.partition))
-                .or_insert(r.offset);
-            *at = (*at).max(r.offset);
-        }
-        first.commit(&offsets).expect("committed");
+        first.commit(&got.ids).expect("committed");
         let progress: Progress = first.take_progress().expect("progress");
         drop(first);
 
@@ -882,7 +883,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         let mut second = open();
         second.resume(progress).expect("resumed");
         let got = read(&mut second);
-        let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r, "")).collect();
+        let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
         assert_eq!(
             rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(),
             ["mo"],
@@ -913,7 +914,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 "query": format!("SELECT id, name FROM {table}"), "mode": mode, "fields": fields
             }))
             .unwrap();
-            let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+            let captures = crate::harness::captures();
             let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
                 raw: false,
                 session: "s1".to_string(),
@@ -927,13 +928,13 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 max_bytes: 1 << 20,
                 deadline_secs: 30,
             }]);
-            smeltr::worker::capture::run_cold_capture(
+            smeltr::worker::capture::cold::run_cold_capture(
                 &captures,
                 &admitted[0],
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &secrets,
             );
-            captures.finished("w1").pop().expect("a report")
+            captures.reports("w1").pop().expect("a report")
         };
 
         let report = run(serde_json::json!({"type": "everyPoll"}), serde_json::json!([]));
@@ -975,4 +976,11 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             server.name
         );
     }
+}
+
+/// A grant for a driver's results, with nothing to borrow above its account's reserve.
+fn held() -> smeltr::io::sql_source::DriverGrant {
+    smeltr::io::sql_source::DriverGrant::of(
+        &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
+    )
 }

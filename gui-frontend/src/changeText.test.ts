@@ -450,7 +450,6 @@ describe('changeText, more than one object', () => {
         type: 'csv',
         path: 'lookups/ua.csv',
         delimiter: ',',
-        headers: ['ua'],
       });
       pipeline(c, 'main').steps.push({
         type: 'code',

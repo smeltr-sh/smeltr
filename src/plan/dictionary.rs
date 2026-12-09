@@ -3,25 +3,45 @@
 //! in. Each system that wants a schema renders this type its own way (`io::elastic_mapping`).
 
 use crate::core::column::DataType;
-use crate::core::id::FunctionId;
+use crate::core::id::{FunctionId, Slots};
 use crate::plan::compile::Plan;
-use crate::plan::tree::{self, Node, Object};
+use crate::plan::fields::SourceMeta;
+use crate::plan::tree::{self, Node, Object, Place};
 
 /// The record `plan` writes: every field the serializer writes, so the engine's own `__` fields are left out and
 /// `tag_field` is in, since any row may carry it. An object is open where it holds unclaimed fields.
 pub fn record_type(plan: &Plan, tag_field: &str) -> DataType {
-    let mut root = plan.tree.clone();
-    root.fields.retain(|key, _| !tree::is_internal(key));
+    let root = plan.tree.without_internal();
     let layout = plan.delivery_layout();
     // A row with an exception not ignored holds the tag there, and any other row what the pipeline left, so the field
     // takes either.
-    let tag = tag_field.rsplit('.').fold(crate::plan::output::tag_type(), |ty, key| {
-        DataType::Struct(vec![(key.to_string(), ty)], false)
-    });
+    let tag = tree::nested(tree::segments(tag_field), crate::plan::output::tag_type(), false);
     meet(object_type(&root, &layout), &tag)
 }
 
-fn object_type(o: &Object, layout: &[DataType]) -> DataType {
+/// The record `meta`'s source gives, as one type: what a record no pipeline ran on is written as. An object is open
+/// where the source keeps its unclaimed fields.
+pub fn source_record_type(meta: &SourceMeta) -> DataType {
+    let mut root = Object::default();
+    let mut layout = Slots::new();
+    for (entry, ty) in meta.record().iter() {
+        let slot = layout.push(ty.clone());
+        match entry.place() {
+            Place::Leaf(name) => {
+                root.put(&name, Node::Leaf(slot));
+            }
+            Place::Unclaimed(name) => {
+                if root.object(&name).is_none() {
+                    root.put(&name, Node::Object(Object::default()));
+                }
+                root.object_mut(&name).expect("put above").unclaimed = Some(slot);
+            }
+        }
+    }
+    object_type(&root, &layout)
+}
+
+fn object_type(o: &Object, layout: &Slots<DataType>) -> DataType {
     let fields = o.fields.iter().map(|(key, node)| {
         let ty = match node {
             Node::Leaf(slot) => layout[*slot].clone(),
@@ -35,7 +55,7 @@ fn object_type(o: &Object, layout: &[DataType]) -> DataType {
 /// The step that wrote the field at `keys` of what `plan` writes: the one that bound its leaf, or the unclaimed
 /// fields of the object holding it, or the last to copy a value there (`Plan::aliases`). `None` where the source gave
 /// it.
-pub fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
+pub(crate) fn writer(plan: &Plan, keys: &[String]) -> Option<FunctionId> {
     let mut at = &plan.tree;
     let mut name = String::new();
     let mut slot = None;
@@ -135,7 +155,7 @@ fn filled(ty: &DataType, seen: &DataType) -> DataType {
 
 /// Each leaf of `record` by its name, with its type spelled, in name order: an object's fields, then, where it is
 /// open, its unclaimed fields as `name.*`, a variant.
-pub fn fields(record: &DataType) -> Vec<(String, String)> {
+pub(crate) fn fields(record: &DataType) -> Vec<(String, String)> {
     let mut out = Vec::new();
     leaves(record, &mut String::new(), &mut out);
     out
@@ -166,6 +186,29 @@ mod tests {
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(k, t)| (k.to_string(), t.clone())).collect(), open)
+    }
+
+    /// A source's record type: `{_raw: str}` for text payloads, otherwise its declared fields, where a dotted name
+    /// such as `user.name` makes `user` an object. An object is open where the source keeps the keys no field claims.
+    #[test]
+    fn a_source_s_record_type_is_what_it_gives_its_records() {
+        assert_eq!(
+            source_record_type(&SourceMeta::KAFKA),
+            st(&[("_raw", DataType::Str)], false)
+        );
+        let declared = vec![
+            ("id".to_string(), DataType::I64),
+            ("user.name".to_string(), DataType::Str),
+        ];
+        let user = st(&[("name", DataType::Str)], false);
+        assert_eq!(
+            source_record_type(&SourceMeta::KAFKA.declaring(declared.clone()).unwrap()),
+            st(&[("id", DataType::I64), ("user", user.clone())], false)
+        );
+        assert_eq!(
+            source_record_type(&SourceMeta::KAFKA.decoding_avro(declared).unwrap()),
+            st(&[("id", DataType::I64), ("user", user)], true)
+        );
     }
 
     #[test]
@@ -229,22 +272,22 @@ mod tests {
             id: 0,
             name: "p".into(),
             body: vec![
-                code(0, "Object.assign($, json(_raw));"),
-                code(1, "x = 1;"),
-                code(2, "y = x; $[\"@t\"] = _raw;"),
+                code(FunctionId::new(0), "Object.assign($, json(_raw));"),
+                code(FunctionId::new(1), "x = 1;"),
+                code(FunctionId::new(2), "y = x; $[\"@t\"] = _raw;"),
             ],
-            step_ids: Vec::new(),
+            step_ids: Default::default(),
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces: Vec::new(),
         };
-        let plan = crate::plan::compile::compile(&p, &crate::plan::topology::SourceMeta::NONE).unwrap();
+        let plan = crate::plan::compile::compile(&p, &crate::plan::fields::SourceMeta::NONE).unwrap();
         let keys = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        assert_eq!(writer(&plan, &keys(&["@timestamp"])), Some(0));
-        assert_eq!(writer(&plan, &keys(&["x"])), Some(1));
+        assert_eq!(writer(&plan, &keys(&["@timestamp"])), Some(FunctionId::new(0)));
+        assert_eq!(writer(&plan, &keys(&["x"])), Some(FunctionId::new(1)));
         // A copy shares its value's slot, and is the copying step's.
-        assert_eq!(writer(&plan, &keys(&["y"])), Some(2));
-        assert_eq!(writer(&plan, &keys(&["@t"])), Some(2));
+        assert_eq!(writer(&plan, &keys(&["y"])), Some(FunctionId::new(2)));
+        assert_eq!(writer(&plan, &keys(&["@t"])), Some(FunctionId::new(2)));
         assert_eq!(writer(&plan, &keys(&["_raw"])), None);
     }
 }

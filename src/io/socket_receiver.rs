@@ -4,7 +4,7 @@
 //! space then the message. "Frame" here means only that:
 //!
 //! ```text
-//!   sender ── allowFrom ──► bytes ──► Framer: each message by its first byte ──► Messages ──► admitted, then read on
+//!   sender ── allowFrom ──► bytes ──► Framer: each message by its first byte ──► Framed ──► admitted, then read on
 //!     1-9:   MSG-LEN SP MSG     (octet counting: exactly MSG-LEN bytes, newlines and all)
 //!     other: MSG LF             (non-transparent: one trailing CR dropped, a blank line skipped)
 //!            MSG break          (with a line breaker: MSG ends where its pattern breaks, a blank event skipped)
@@ -30,12 +30,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::framing::{Framer, Framing, Malformed, Messages, Truncations};
-use super::receiver::{Closed, Connection, Counted, Cutter, Held, STREAM_STEP};
-use crate::plan::topology::SocketReceiverConfig;
-
-/// How much one read of the socket takes.
-const READ_STEP: usize = 64 * 1024;
+use super::framing::{Framed, Framer, Framing, Malformed, Truncations};
+use super::receiver::{Closed, Connection, Cutter, Held, READ_STEP};
+use crate::io::settings::SocketReceiverConfig;
+use crate::memory_bank::MemoryGrant;
 
 /// How long a sender may go quiet before what a line breaker holds is taken as its last messages. Nothing waits behind
 /// it on the connection, and a sender writes a message whole, so only a sender stalled this long mid-message has it cut
@@ -71,7 +69,7 @@ pub(super) struct Handler {
     /// How long a sender may go quiet before a line breaker's held bytes are taken as its last messages.
     quiet: Duration,
     /// The datagrams it truncated.
-    truncations: std::sync::Mutex<Truncations>,
+    truncations: crate::sync::Mutex<Truncations>,
 }
 
 impl Handler {
@@ -80,7 +78,7 @@ impl Handler {
             max_message_bytes,
             framing: config.framing.clone(),
             quiet: QUIET,
-            truncations: std::sync::Mutex::default(),
+            truncations: crate::sync::Mutex::default(),
         }
     }
 
@@ -89,8 +87,8 @@ impl Handler {
     pub(super) async fn serve(self: Arc<Self>, connection: Connection) {
         let Connection { mut stream, inlet } = connection;
         let remote = &*inlet.remote;
-        let admit = |messages, bytes| {
-            let admitted = inlet.admit(Cutter::Messages(messages), bytes);
+        let admit = |framed, bytes| {
+            let admitted = inlet.admit(Cutter::Framed(framed), bytes);
             // Syslog has no acknowledgement, so delivery is not waited for.
             async move { admitted.await.map(drop) }
         };
@@ -137,10 +135,7 @@ impl Handler {
         };
         if message.len() > self.max_message_bytes {
             message = &message[..self.max_message_bytes];
-            let mut truncations = self
-                .truncations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut truncations = self.truncations.lock();
             truncations.count += 1;
             if let Some(truncated) = truncations.due(false) {
                 tracing::warn!(
@@ -148,16 +143,16 @@ impl Handler {
                     subject = %peer,
                     limit = self.max_message_bytes,
                     truncated,
-                    "a datagram larger than the receiver's maxRequestBytes keeps its first bytes, up to it"
+                    "a datagram larger than the receiver's `message size` keeps only the first bytes that fit"
                 );
             }
         }
         if message.is_empty() {
             return None;
         }
-        let mut messages = Messages::default();
-        messages.push(message);
-        Some(Cutter::Messages(messages))
+        let mut framed = Framed::default();
+        framed.push(message);
+        Some(Cutter::Framed(framed))
     }
 
     /// Reads `reader`, the connection from `remote`, until it ends: the messages each read completes admitted before
@@ -165,15 +160,13 @@ impl Handler {
     async fn read<R, A, F>(&self, mut reader: R, remote: &str, mut admit: A, held: &mut Held) -> End
     where
         R: AsyncRead + Unpin,
-        A: FnMut(Messages, Counted) -> F,
+        A: FnMut(Framed, MemoryGrant) -> F,
         F: Future<Output = Result<(), Closed>>,
     {
         let mut framer = Framer::new(self.framing.clone(), self.max_message_bytes);
         let mut buf = vec![0; READ_STEP];
         loop {
-            // Reserves room for the read buffer, the framer's buffer twice over, since it may double as it grows, and the
-            // next read.
-            if let Err(closed) = held.hold(buf.len() + 2 * framer.capacity() + STREAM_STEP).await {
+            if let Err(closed) = held.waits(buf.len() + framer.capacity()).await {
                 return closed.into();
             }
             let reading = reader.read(&mut buf);
@@ -181,7 +174,16 @@ impl Handler {
                 true => tokio::time::timeout(self.quiet, reading).await.ok(),
                 false => Some(reading.await),
             };
-            let mut messages = Messages::default();
+            // Before framing what the read brought, take room for the framer's buffer as it grows, twice over: the
+            // frames it cuts copy it.
+            let n = match read {
+                Some(Ok(n)) => n,
+                _ => 0,
+            };
+            if let Err(closed) = held.hold(buf.len() + 2 * (framer.capacity() + framer.growth(n))).await {
+                return closed.into();
+            }
+            let mut framed = Framed::default();
             let mut broke = false;
             let cut = match read {
                 Some(Ok(0)) => break,
@@ -189,20 +191,20 @@ impl Handler {
                 Some(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Some(Ok(n)) => {
                     framer.push(&buf[..n]);
-                    framer.cut(&mut messages)
+                    framer.cut(&mut framed)
                 }
                 // The connection broke. Messages held whole are kept; the unfinished one is dropped.
                 Some(Err(_)) => {
                     broke = true;
-                    framer.cut_whole(&mut messages)
+                    framer.cut_whole(&mut framed)
                 }
                 // The sender went quiet: nothing more is coming for what is held.
-                None => framer.flush(&mut messages),
+                None => framer.flush(&mut framed),
             };
             // The messages before one the framer refused are whole, so they are admitted before the connection ends.
-            if !messages.is_empty() {
-                let bytes = held.part(messages.size());
-                if let Err(closed) = admit(messages, bytes).await {
+            if !framed.is_empty() {
+                let bytes = held.part(framed.payload_bytes());
+                if let Err(closed) = admit(framed, bytes).await {
                     return closed.into();
                 }
             }
@@ -215,15 +217,15 @@ impl Handler {
                 return End::Gone { partial: 0 };
             }
         }
-        let mut messages = Messages::default();
-        let ended = match framer.finish(&mut messages) {
+        let mut framed = Framed::default();
+        let ended = match framer.finish(&mut framed) {
             Ok(partial) => End::Gone { partial },
             Err(malformed) => End::Malformed(malformed),
         };
         self.log_truncated(&mut framer, remote, true);
-        if !messages.is_empty() {
-            let bytes = held.part(messages.size());
-            if let Err(closed) = admit(messages, bytes).await {
+        if !framed.is_empty() {
+            let bytes = held.part(framed.payload_bytes());
+            if let Err(closed) = admit(framed, bytes).await {
                 return closed.into();
             }
         }
@@ -238,7 +240,7 @@ impl Handler {
                 subject = %remote,
                 limit = self.max_message_bytes,
                 truncated,
-                "a sender sent messages larger than the receiver's maxRequestBytes; each keeps its first bytes, up to it"
+                "a sender sent messages larger than the receiver's `message size`; each keeps only the first bytes that fit"
             );
         }
     }
@@ -251,10 +253,6 @@ mod tests {
     use super::*;
 
     const MAX: usize = 64;
-
-    fn strings(messages: Messages) -> Vec<String> {
-        messages.map(|m| String::from_utf8(m).unwrap()).collect()
-    }
 
     /// `n` bytes of `b`, as a string.
     fn run(b: char, n: usize) -> String {
@@ -285,8 +283,8 @@ mod tests {
             .read(
                 receiver,
                 "127.0.0.1",
-                |messages: Messages, bytes: Counted| {
-                    admitted.push((strings(messages), bytes.total()));
+                |framed: Framed, bytes: MemoryGrant| {
+                    admitted.push((framed.strings(), bytes.bytes()));
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -298,7 +296,7 @@ mod tests {
     /// The message `datagram` holds from a loopback sender, or `None` where the handler refuses it.
     fn datagram(datagram: &[u8]) -> Option<Vec<String>> {
         match handler().datagram(datagram, "127.0.0.1".parse().unwrap())? {
-            Cutter::Messages(messages) => Some(strings(messages)),
+            Cutter::Framed(framed) => Some(framed.strings()),
             _ => panic!("a syslog datagram is cut into messages"),
         }
     }
@@ -361,10 +359,10 @@ mod tests {
     #[test]
     fn a_socket_receiver_keeps_a_datagram_as_it_was_sent() {
         let kept = socket(Framing::Lines).datagram(b"5 a\r\n", "127.0.0.1".parse().unwrap());
-        let Some(Cutter::Messages(messages)) = kept else {
+        let Some(Cutter::Framed(framed)) = kept else {
             panic!("a datagram is a record")
         };
-        assert_eq!(strings(messages), ["5 a\r\n"]);
+        assert_eq!(framed.strings(), ["5 a\r\n"]);
     }
 
     #[tokio::test]
@@ -373,19 +371,47 @@ mod tests {
         assert_eq!(ended, End::Gone { partial: 0 });
         let messages: Vec<String> = admitted.iter().flat_map(|(m, _)| m.clone()).collect();
         assert_eq!(messages, ["<13>a", "<13>b", "<13>c"]);
-        // Each admission counts its bytes and what holding each message costs.
+        // Each admission counts the bytes of its payloads, as the inbox counts them.
         let (first, bytes) = &admitted[0];
-        assert_eq!(*bytes, first.iter().map(|m| m.len() + size_of::<u32>()).sum::<usize>());
+        assert_eq!(*bytes, first.iter().map(String::len).sum::<usize>());
     }
 
     #[tokio::test]
     async fn a_connection_ends_on_a_malformed_frame_or_a_partial_one() {
         let (admitted, ended) = read_all(b"<13>a\n12a ").await;
-        assert_eq!(admitted, [(vec!["<13>a".to_string()], 5 + size_of::<u32>())]);
+        assert_eq!(admitted, [(vec!["<13>a".to_string()], 5)]);
         assert!(matches!(ended, End::Malformed(Malformed { at: 6, .. })));
 
         let (_, ended) = read_all(b"10 <13>").await;
         assert_eq!(ended, End::Gone { partial: 7 });
+    }
+
+    /// A connection waiting on its sender holds its read buffer and what its framer holds room for, and no room for a
+    /// read that has not come.
+    #[tokio::test]
+    async fn an_idle_connection_holds_only_what_it_has() {
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        sender.write_all(b"<13>a\n<13>half").await.unwrap();
+        let (handler, mut held) = (handler(), Held::alone());
+        let admit = |_, _| async { Ok(()) };
+        let reading = handler.read(receiver, "127.0.0.1", admit, &mut held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), reading).await.is_err());
+        let framer = Framer::new(handler.framing.clone(), handler.max_message_bytes);
+        let mut half = framer;
+        half.push(b"<13>a\n<13>half");
+        assert_eq!(held.part(usize::MAX).bytes(), READ_STEP + half.capacity());
+        drop(sender);
+    }
+
+    /// A sender that connects and sends nothing still has its connection's read buffer held.
+    #[tokio::test]
+    async fn a_silent_connection_holds_its_read_buffer() {
+        let (sender, receiver) = tokio::io::duplex(1024);
+        let (handler, mut held) = (handler(), Held::alone());
+        let reading = handler.read(receiver, "127.0.0.1", |_, _| async { Ok(()) }, &mut held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), reading).await.is_err());
+        assert_eq!(held.part(usize::MAX).bytes(), READ_STEP);
+        drop(sender);
     }
 
     #[tokio::test]
@@ -413,8 +439,8 @@ mod tests {
             .read(
                 receiver,
                 "127.0.0.1",
-                |messages: Messages, _| {
-                    let messages = strings(messages);
+                |framed: Framed, _| {
+                    let messages = framed.strings();
                     let last = messages.contains(&"<13>b".to_string());
                     admitted.push(messages);
                     async move { if last { Err(Closed) } else { Ok(()) } }
@@ -467,8 +493,8 @@ mod tests {
                     std::io::ErrorKind::ConnectionReset,
                 ),
                 "127.0.0.1",
-                |messages: Messages, _| {
-                    admitted.extend(strings(messages));
+                |framed: Framed, _| {
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -486,8 +512,8 @@ mod tests {
             .read(
                 Breaks([b"<13>a\n<13>b".to_vec()].into(), std::io::ErrorKind::UnexpectedEof),
                 "127.0.0.1",
-                |messages: Messages, _| {
-                    admitted.extend(strings(messages));
+                |framed: Framed, _| {
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),

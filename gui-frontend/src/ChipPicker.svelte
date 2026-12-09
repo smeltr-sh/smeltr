@@ -124,9 +124,11 @@
     display: block;
   }
 
+  /* A chip's face is one line: words that wrap inside a pill read as two controls. */
   .chip {
     display: inline-flex;
     align-items: center;
+    white-space: nowrap;
     gap: 0.35rem;
     padding: 0.2rem 0.6rem;
     border-width: 1px;
@@ -256,6 +258,12 @@
     font-weight: 600;
   }
 
+  /* Between groups of picks. */
+  .picker :global(hr) {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 2px 6px;
+  }
   .picker :global(.pick.remove) {
     color: var(--error);
   }

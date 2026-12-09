@@ -30,7 +30,7 @@
     },
     {
       "form": "switch (e) { case v: … default: … }",
-      "rule": "Compares `e` with each `case` value, in order, with `==`. Runs from the first that matches through every case after it, until a `break`. `default` matches when no case does, and comes last."
+      "rule": "Compares `e` with each `case` value, in order, with `==`, and runs the first case that matches, or `default` when none does. A case with statements ends in `break`, `return`, `throw`, `continue` or `drop()`, unless it is the last. A case with none shares the next case's. `default` comes last."
     },
     {
       "form": "for (let x of a) { … }",
@@ -200,7 +200,7 @@
         {
           "name": "splitDots",
           "holds": "Whether a key holding dots is split into a nested path: `a.b` becomes `{a: {b}}`.",
-          "default": "`false`"
+          "default": "`true`"
         },
         {
           "name": "formats",
@@ -234,7 +234,7 @@
     {
       "name": "lookup",
       "signature": "lookup(table, key, {match, column, first, all, fields, formats})",
-      "summary": "An object of the `fields` read from the row of the lookup table `table` that `key` matches. A field with no match and no default is left out.",
+      "summary": "An object of the `fields` read from the row of the lookup table `table` that `key` matches. A field with no match and no default is left out. Each field has its declared type, else the type the table gives its column, else `variant`.",
       "options": [
         {
           "name": "match",
@@ -258,7 +258,7 @@
         },
         {
           "name": "fields",
-          "holds": "Each output named for its column, `\"column\"`, or for its column and its default, `[\"column\", \"default\"]`.",
+          "holds": "Each output named for its column, `\"column\"`, or for its column and its default, `[\"column\", \"default\"]`. An object holds outputs under its key: `{geo: {city: \"city\"}}` writes `geo.city`.",
           "default": "required"
         },
         {

@@ -1,4 +1,4 @@
-//! Minting, listing and withdrawing enrollment codes.
+//! Minting, listing, withdrawing and spending enrollment codes.
 //!
 //! An enrollment code is the one value an operator pastes to bring a worker in. Minting one reads the authority this
 //! leader is serving under, so a worker taking it knows what to accept before it has anything else to go on.
@@ -10,10 +10,14 @@
 use axum::Json;
 use axum::extract::{Path, State};
 
+use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, WorkerKind};
-use crate::leader::{AppState, auth, run_store, tls, warnings};
+use crate::leader::secrets::Secret;
+use crate::leader::store::{Actor, EnrollmentCodeRecord, NewEnrollmentCode, Spend, WorkerKind};
+use crate::leader::{AppState, auth, run_store, tls};
+use crate::leader::{relog, relogged};
+use crate::sync::Mutex;
 
 /// What a permanent enrollment code brings in and how long it lasts, where the operator says nothing: the one machine
 /// they are walking to, and a day to get there. There is no ceiling; how far an enrollment code reaches is the
@@ -23,7 +27,7 @@ const DEFAULT_LIFETIME_HOURS: i64 = 24;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MintRequest {
+pub(crate) struct MintRequest {
     /// The group the command will name. Pre-fills it and binds nothing: a worker names its own group.
     #[serde(default)]
     group_id: String,
@@ -38,7 +42,7 @@ pub struct MintRequest {
 }
 
 #[derive(Default, serde::Serialize)]
-pub struct Minted {
+pub(crate) struct Minted {
     code: Option<MintedEnrollmentCode>,
 }
 
@@ -61,7 +65,7 @@ struct MintedEnrollmentCode {
 /// `actor` is what the gate attached. It is optional because the router this handler sits in is composed without a
 /// gate by tests and by anything embedding the leader; in a served process the gate always ran, and there is no
 /// route to here that skips it.
-pub async fn mint(
+pub(crate) async fn mint(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<MintRequest>,
@@ -145,7 +149,7 @@ pub async fn mint(
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
     // and an id is shown, logged and put in a URL.
     let id = format!("ec_{}", &auth::generate_secret()[..24]);
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     // Never past the authority it pins to, whatever kind it is. A worker taking this enrollment code keeps that one
     // certificate and accepts no other, so beyond that date the enrollment code buys a credential for a leader the
     // worker can no longer verify.
@@ -184,7 +188,11 @@ pub async fn mint(
     Envelope::ok(Minted {
         code: Some(MintedEnrollmentCode {
             id,
-            value: EnrollmentCode { authority, secret }.to_string(),
+            value: EnrollmentCode {
+                authority,
+                secret: Secret::from(secret),
+            }
+            .to_string(),
             group_id: request.group_id,
             kind: kind.as_str(),
             expires_at_millis: expires_at,
@@ -236,7 +244,7 @@ pub enum Presenting {
 
 /// What an enrollment code is worth against what this leader presents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
+pub(crate) enum Standing {
     /// Brings a worker in, now and after any open rotation.
     Good,
     /// Brings a worker in until the cutover, which retires the root it names.
@@ -278,7 +286,7 @@ impl Presenting {
     }
 
     /// What `fingerprint`, as this leader wrote it down when it minted the enrollment code, is worth now.
-    pub fn standing_of(&self, fingerprint: &str) -> Standing {
+    pub(crate) fn standing_of(&self, fingerprint: &str) -> Standing {
         let Some(may) = self.may_have_named() else {
             // Not the enrollment code's fault, and not something to send an operator to replace an enrollment code
             // over.
@@ -306,7 +314,7 @@ impl Presenting {
     /// `None` where this leader cannot say. That is a refusal for the caller to make, not permission: an enrollment
     /// code let in against no check at all is the whole hole this closes, and a worker at a first boot racing a leader
     /// still coming up asks again in a moment and gets a real answer.
-    pub fn may_have_named(&self) -> Option<Vec<&str>> {
+    pub(crate) fn may_have_named(&self) -> Option<Vec<&str>> {
         match self {
             // The root being moved to as well: ordinary minting is refused while a rotation is open, so nothing names
             // it -- except the enrollment code this leader mints for the worker inside its own process, which has to
@@ -350,12 +358,12 @@ impl Presenting {
     /// Whether this leader may withdraw an enrollment code on its own account. Only where the root it measures against
     /// is one it presents itself: between certificates, or holding an operator's, it may be mid-migration, and a
     /// withdrawal is not something an operator can undo.
-    pub fn may_withdraw(&self) -> bool {
+    fn may_withdraw(&self) -> bool {
         matches!(self, Presenting::Own { .. })
     }
 
     /// Whether a rotation is open, which is the only time an enrollment code can be [`Standing::UntilCutover`].
-    pub fn rotating(&self) -> bool {
+    pub(crate) fn rotating(&self) -> bool {
         matches!(self, Presenting::Own { signing, coming } if signing != coming)
     }
 }
@@ -398,7 +406,7 @@ fn authority_of(state: &AppState) -> Result<(Authority, Option<i64>), String> {
 /// window to spend.
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum NamesAuthority {
+enum NamesAuthority {
     /// The one this leader serves under, and will still serve under when any open rotation finishes.
     Served,
     /// The one it is rotating away from. This enrollment code brings a worker in until the cutover, which withdraws it.
@@ -409,7 +417,7 @@ pub enum NamesAuthority {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EnrollmentCodeDto {
+struct EnrollmentCodeDto {
     id: String,
     group_id: String,
     /// Who minted it, by the name they sign in with. An account id names nobody to the person reading the page.
@@ -431,14 +439,14 @@ pub struct EnrollmentCodeDto {
 /// that cannot read its enrollment code table are different answers, and a page handed a bare array cannot tell them
 /// apart.
 #[derive(Default, serde::Serialize)]
-pub struct EnrollmentCodes {
+pub(crate) struct EnrollmentCodes {
     codes: Vec<EnrollmentCodeDto>,
 }
 
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
-pub async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
+pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let listed = match run_store(state.store, move |s| {
         let codes = s.list_enrollment_codes(now_ms)?;
         // Resolved here rather than on the page: the page has no roster, and an account id names nobody.
@@ -494,14 +502,14 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 /// An enrollment code carries its root's fingerprint inside the value an operator pastes, so it cannot be re-pointed.
 /// Once a cutover retires the root an enrollment code names, a worker spending it fetches the authority, finds nothing
 /// matching, and retries forever against a leader that is answering correctly. Withdrawing it is what turns that into a
-/// refusal the operator can read, and a row saying who withdrew it.
+/// refusal the operator can read, and a security event saying who withdrew it.
 ///
 /// Tidying, not the guarantee. What keeps a stranded enrollment code from bringing a worker in is [`Presenting`], read
 /// afresh wherever it matters: the enrollment holds the enrollment code to the root this leader signs under, and the
 /// Enrollment codes page reads its standing live. This runs after the files have already moved, so a certificate
 /// replaced between the two, or an enrollment code minted across the gap, leaves one outstanding that this never sees
-/// -- shown as replaced, refused at enrollment, and missing only its audit row. Closing that gap means holding one lock
-/// across the files and the store, which is a change to how this leader locks rather than a change here.
+/// -- shown as replaced, refused at enrollment, and missing only its security event. Closing that gap means holding one
+/// lock across the files and the store, which is a change to how this leader locks rather than a change here.
 ///
 /// Called from both places a cutover happens -- the deadline a heartbeat carries past, and the button an operator
 /// presses -- because an enrollment code left standing after either one is the same dead enrollment. One function
@@ -541,7 +549,7 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
         return;
     };
     let may_have_named: Vec<String> = may_have_named.into_iter().map(str::to_string).collect();
-    let now_ms = warnings::now_millis();
+    let now_ms = now_millis();
     let actor = actor.clone();
     let withdrawn = run_store(state.store.clone(), move |s| {
         let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();
@@ -568,7 +576,7 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
 }
 
 /// `DELETE /api/enrollment-codes/:id`: stop it bringing in anybody else.
-pub async fn withdraw(
+pub(crate) async fn withdraw(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Path(id): Path<String>,
@@ -583,6 +591,219 @@ pub async fn withdraw(
         Ok(false) => Envelope::refused(Refusal::not_found("that enrollment code is already gone")),
         Err(e) => Envelope::refused(e),
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnrollRequest {
+    pub(crate) code: String,
+    pub(crate) worker_id: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct EnrollResult {
+    pub(crate) ok: bool,
+    pub(crate) error: Option<String>,
+    /// Whether sending this same enrollment code again could ever succeed. False for an enrollment code this leader
+    /// will refuse for as long as it is asked, which the worker cannot tell from the message: only this leader knows
+    /// which of its refusals is about the enrollment code and which is about itself.
+    pub(crate) retry: bool,
+    /// The issued Bearer token, visible only here. The worker persists it.
+    pub(crate) token: Option<String>,
+}
+
+/// Spends an enrollment code for a credential. The enrollment code's secret is the gate; nothing else authenticates a
+/// first-time worker.
+///
+/// Every refusal says which it was, because a worker holding an enrollment code it cannot spend has nothing else to go
+/// on and an operator reading its log needs to know whether to mint another or to look at the leader. That tells an
+/// unauthenticated caller whether a secret it already holds is known here, which is worth far less than an operator
+/// sent to the right place.
+pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -> Json<EnrollResult> {
+    // The enrollment code will be refused the same way however long the worker waits. Every one of these names
+    // something an operator has to change: an enrollment code to mint, or an id to free.
+    let subject = req.worker_id.clone();
+    let settled = |error: String| refused_enrollment(&subject, error, false);
+    // This leader could not answer. The enrollment code may be perfectly good, and a worker at a first boot is racing a
+    // leader that is still coming up.
+    let refuse = |error: String| refused_enrollment(&subject, error, true);
+
+    let code = match req.code.parse::<crate::enrollment_code::EnrollmentCode>() {
+        Ok(code) => code,
+        // A worker parses its own enrollment code before sending it, so this is a caller that is not one.
+        Err(e) => return settled(e),
+    };
+    // The root this enrollment code had to be minted against, for the spend to hold it to. Not compared here: the
+    // authority rides the pasted value in the clear beside the secret, and only the secret is hashed, so whoever holds
+    // the enrollment code can edit one and not the other. What the leader wrote down is the copy that cannot be
+    // altered.
+    let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
+    let may_have_named: Option<Vec<String>> = presenting
+        .may_have_named()
+        .map(|may| may.into_iter().map(str::to_string).collect());
+    let Some(may_have_named) = may_have_named else {
+        // Nothing read, so nothing to hold this enrollment code to. Answered as "ask again" rather than "come in":
+        // accepting here spends the enrollment code against no check at all, which is what every refusal above exists
+        // to prevent.
+        return refuse(
+            "this leader cannot read which certificate authority it signs under, so it cannot tell whether that \
+             enrollment code still names one a worker could verify it by. Try again in a moment."
+                .to_string(),
+        );
+    };
+    let code_hash = auth::hash_secret(code.secret.expose());
+    let token = auth::generate_secret();
+    let token_hash = auth::hash_secret(&token);
+    // Kept for the rollback below, which may only take back the row this call created.
+    let issued = token_hash.clone();
+    let worker_id = req.worker_id;
+    let now_ms = now_millis();
+
+    // The root the pasted enrollment code names, written the way this leader writes one down. Compared with the row
+    // rather than trusted: it rides the value in the clear beside the secret, and only the secret is hashed.
+    let presented = match &code.authority {
+        crate::enrollment_code::Authority::Pinned(fingerprint) => fingerprint.clone(),
+        crate::enrollment_code::Authority::System => String::new(),
+    };
+    let enrolling = worker_id.clone();
+    let spent = run_store(state.store.clone(), move |s| {
+        let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();
+        s.spend_enrollment_code(&code_hash, &enrolling, &token_hash, now_ms, &presented, &may)
+    })
+    .await;
+
+    match spent {
+        // Asked again, because the answer above was decided before the code was spent. The roots were read under the
+        // lock a certificate replacement holds, and that lock is gone by the time the store commits on another thread,
+        // so a cutover in between spends this enrollment code against a root it has just retired, and no withdrawal can
+        // be in time for a worker already holding the credential. It measures the enrollment code's own fingerprint, as
+        // the leader wrote it down, against what it presents now.
+        Ok(Spend::Spent { fingerprint, code_id }) => {
+            // Whether the root that fingerprint names is one this leader still presents, and whether it could
+            // tell. Not the same question: a rotation landing here retires a root outright, while the files
+            // going unreadable mid-spend says nothing either way -- and a credential this leader cannot vouch
+            // for is taken back either way, since a worker holding one it cannot verify has nothing else to go
+            // on.
+            let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
+            let (usable, could_tell) = match presenting.may_have_named() {
+                Some(may) => (may.contains(&fingerprint.as_str()), true),
+                None => (false, false),
+            };
+            if usable {
+                tracing::info!(name: "enrolled", target: "enrollment", subject = %worker_id, "a worker enrolled");
+                return Json(EnrollResult {
+                    ok: true,
+                    error: None,
+                    retry: false,
+                    token: Some(token),
+                });
+            }
+            if could_tell {
+                // Taken back rather than left: a credential nobody can use still counts as a worker enrolled, which
+                // holds the next rotation open to its deadline and stands as a warning nobody can clear. The use stays
+                // spent -- the enrollment code named a root that is gone, and minting another is the remedy, not asking
+                // for this one again. Removed rather than revoked. The token never reached the worker, so there is no
+                // identity to keep a record of -- and a revoked row would hold that worker id for good, since an
+                // enrollment code cannot be spent by one that has ever enrolled.
+                let taken_back = run_store(state.store, move |s| s.remove_worker_credential(&worker_id, &issued)).await;
+                if let Err(e) = taken_back {
+                    tracing::error!(
+                        name: "not_taken_back", target: "enrollment",
+                        error = %e,
+                        "this leader replaced its authority while a worker was enrolling and could not take back \
+                         the credential it had just issued, so a worker that can never reach it reads as enrolled"
+                    );
+                }
+                settled(
+                    "this leader replaced the certificate authority it signs under while that enrollment code was \
+                     being spent, so a worker taking it could not verify this leader. Mint another on the leader's \
+                     Workers page."
+                        .to_string(),
+                )
+            } else {
+                // The same fault the pre-spend check above refuses on -- except a credential now exists that nothing
+                // has checked, spent from an enrollment code that answer told the worker to send again. Given back in
+                // full, not just the credential: a use left spent would make that retry fail on an enrollment code with
+                // none left, or collide with the row this spend already wrote on one that has.
+                let given_back = run_store(state.store, move |s| {
+                    s.unspend_enrollment_code(&code_id, &worker_id, &issued)
+                })
+                .await;
+                if let Err(e) = given_back {
+                    tracing::error!(
+                        name: "not_taken_back", target: "enrollment",
+                        error = %e,
+                        "this leader could not read which certificate authority it signs under while a worker was \
+                         enrolling and could not give back the enrollment code it had just spent, so a retry the \
+                         answer promised will not find one"
+                    );
+                }
+                refuse(
+                    "this leader cannot read which certificate authority it signs under, so it cannot tell \
+                     whether that enrollment code still names one a worker could verify it by. Try again in a moment."
+                        .to_string(),
+                )
+            }
+        }
+        Ok(Spend::Unknown) => settled(
+            "this leader does not know that enrollment code. It was minted by a different leader, or never minted at \
+             all -- mint one on this leader's Workers page."
+                .to_string(),
+        ),
+        Ok(Spend::Expired { .. }) => {
+            settled("that enrollment code has expired. Mint another on the leader's Workers page.".to_string())
+        }
+        Ok(Spend::Withdrawn) => {
+            settled("that enrollment code was withdrawn. Mint another on the leader's Workers page.".to_string())
+        }
+        Ok(Spend::Altered) => settled(
+            "that enrollment code names a different certificate authority than the one it was minted against, so it \
+             was altered after it was issued. Mint another on the leader's Workers page."
+                .to_string(),
+        ),
+        Ok(Spend::WrongAuthority) => settled(
+            "that enrollment code was minted against a certificate authority this leader no longer signs under, so a \
+             worker taking it could not verify this leader. Mint another on the leader's Workers page."
+                .to_string(),
+        ),
+        // The count and not the names: this answer goes to whoever holds a spent secret, and the names are the
+        // fleet's. An operator wanting to know which workers reads them off the Workers page, behind the gate.
+        Ok(Spend::Exhausted { used_by }) => settled(format!(
+            "that enrollment code has already brought in every worker it was minted for ({}). Mint another, or mint \
+             one for more than one worker.",
+            if used_by.len() == 1 {
+                "1 worker".to_string()
+            } else {
+                format!("{} workers", used_by.len())
+            }
+        )),
+        Ok(Spend::AlreadyEnrolled) => settled(
+            "a worker with this id has enrolled here before. A worker that lost its credential needs a new worker \
+             id: remove its state directory, or move it aside."
+                .to_string(),
+        ),
+        Err(e) => refuse(e.to_string()),
+    }
+}
+
+static ENROLLMENT_RETRIED: Mutex<crate::logs::Relog> = relogged();
+
+/// An enrollment refused, said here: the worker holding the enrollment code reads it in its own log, and an operator
+/// reading the leader's sees which worker is stuck and whether waiting will help (`retry`).
+fn refused_enrollment(subject: &str, error: String, retry: bool) -> Json<EnrollResult> {
+    // A worker told to retry does, on a backoff, and is refused the same way until this leader mends: said once
+    // per change and on the interval. A settled refusal is each worker's own, and is said each time.
+    if !retry {
+        tracing::warn!(name: "refused", target: "enrollment", %subject, %error, retry, "an enrollment was refused");
+    } else if let Some(error) = relog(&ENROLLMENT_RETRIED, error.clone()) {
+        tracing::warn!(name: "refused", target: "enrollment", %subject, error, retry, "an enrollment was refused");
+    }
+    Json(EnrollResult {
+        ok: false,
+        error: Some(error),
+        retry,
+        token: None,
+    })
 }
 
 #[cfg(test)]

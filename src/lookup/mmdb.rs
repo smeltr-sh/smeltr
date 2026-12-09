@@ -4,12 +4,13 @@
 //! inherent here rather than something this engine has to do), with a record structure that's arbitrarily nested and
 //! varies by vendor/edition (GeoLite2-City, GeoLite2-ASN, a commercial ISP database, ...).
 //!
-//! Rather than try to enumerate a database's schema up front — which would mean probing sample records, and still
-//! guessing at a database this codebase has never seen — an output's `source` is a dot-separated path a pipeline author
-//! types by hand (`"country.iso_code"`, `"city.names.en"`), the same shape MaxMind's own `mmdbinspect` tooling already
-//! prints a record as.
+//! An output's `source` is a dot-separated path into the record (`"country.iso_code"`, `"city.names.en"`), the same
+//! shape MaxMind's own `mmdbinspect` tooling prints a record as. `MmdbTable::survey` lists every path some record in
+//! the file holds a readable value at, which is what the GUI offers an author to pick from.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -17,10 +18,11 @@ use std::rc::Rc;
 use maxminddb::LookupResult;
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use super::LookupError;
+use super::{Guess, Guessed, LookupError};
+use crate::format::tag::Tag;
 
 /// The record an address fell in.
-pub type Record<'a> = LookupResult<'a, memmap2::Mmap>;
+type Record<'a> = LookupResult<'a, memmap2::Mmap>;
 
 #[derive(Debug)]
 pub struct MmdbTable {
@@ -30,7 +32,8 @@ pub struct MmdbTable {
 impl MmdbTable {
     /// Maps the file once, at compile time -- the same "no filesystem access once compiled" guarantee every other
     /// lookup source gets. A corrupt or unreadable file is a `CompileError` here, never a row-time surprise.
-    pub fn open(path: &std::path::Path) -> Result<MmdbTable, LookupError> {
+    #[cfg(test)]
+    pub(crate) fn open(path: &std::path::Path) -> Result<MmdbTable, LookupError> {
         let shown = path.display().to_string();
         let map =
             super::store::map(path).map_err(|e| LookupError(format!("couldn't open MMDB file `{shown}`: {e}")))?;
@@ -56,12 +59,129 @@ impl MmdbTable {
         self.reader.metadata()
     }
 
-    /// How many networks carry a record. An IPv4 network reachable under several IPv6 aliases counts once. This
-    /// walks the whole trie, which is seconds on a full-size database.
-    pub fn count_networks(&self) -> Result<u64, LookupError> {
+    /// How many networks carry a record, and every path a read can give a value at in some record. An IPv4 network
+    /// reachable under several IPv6 aliases counts once. This walks the whole trie and decodes each distinct record
+    /// once.
+    pub fn survey(&self) -> Result<Survey, LookupError> {
         let failed = |e: maxminddb::MaxMindDbError| LookupError(format!("couldn't walk the MMDB file: {e}"));
-        let mut networks = self.reader.networks(Default::default()).map_err(failed)?;
-        networks.try_fold(0, |count, network| network.map(|_| count + 1).map_err(failed))
+        let mut networks = 0;
+        let mut decoded = HashSet::new();
+        SURVEYED.with(|s| *s.borrow_mut() = Surveyed::default());
+        for network in self.reader.networks(Default::default()).map_err(failed)? {
+            let network = network.map_err(failed)?;
+            networks += 1;
+            if !network.offset().is_some_and(|at| decoded.insert(at)) {
+                continue;
+            }
+            // A record the decoder rejects is a miss for every output of every read, so the paths found in it before
+            // the value it rejects are dropped.
+            let before = SURVEYED.with(|s| s.borrow().paths.len());
+            if network.decode::<SurveyedRecord>().is_err() {
+                SURVEYED.with(|s| s.borrow_mut().forget_after(before));
+            }
+        }
+        let Surveyed { paths, guesses, .. } = SURVEYED.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let mut paths: Vec<Guessed> = (paths.into_iter().zip(guesses))
+            .map(|(name, guess)| Guessed { name, ty: guess.ty() })
+            .collect();
+        paths.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(Survey { networks, paths })
+    }
+}
+
+/// What `MmdbTable::survey` finds in a whole file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Survey {
+    pub networks: u64,
+    /// Every path `Paths::read` gives a value at in at least one record, sorted, with the type its values are
+    /// guessed to have.
+    pub paths: Vec<Guessed>,
+}
+
+/// Every path found in the records a survey has decoded, each once, in the order found, the guess at each one's type,
+/// and the path to the value being walked. A record the decoder rejects drops the paths first found in it, but the
+/// values it gave to paths found before stay in those paths' guesses, since the file holds them.
+#[derive(Default)]
+struct Surveyed {
+    at: String,
+    paths: Vec<String>,
+    guesses: Vec<Guess>,
+    /// Each path's place in `paths`.
+    found: HashMap<String, usize>,
+}
+
+impl Surveyed {
+    /// Forgets the paths found after the first `kept`.
+    fn forget_after(&mut self, kept: usize) {
+        for path in self.paths.drain(kept..) {
+            self.found.remove(&path);
+        }
+        self.guesses.truncate(kept);
+    }
+}
+
+thread_local! {
+    /// A survey's paths, which a `SurveyedRecord` decode adds to: `LookupResult::decode` takes a type and no value, so
+    /// they reach the walk through this thread-local, as the tree does for a read through `WANTED`.
+    static SURVEYED: RefCell<Surveyed> = RefCell::new(Surveyed::default());
+}
+
+/// A record walked for the path to every value in it that `Paths::read` gives text for, each added to `SURVEYED`.
+struct SurveyedRecord;
+
+impl<'de> Deserialize<'de> for SurveyedRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SurveyedRecord, D::Error> {
+        SURVEYED.with(|s| {
+            let found = &mut *s.borrow_mut();
+            // A record the decoder rejected may have left `at` part-way along a path.
+            found.at.clear();
+            deserializer.deserialize_any(Walker {
+                at: Everywhere(0),
+                found,
+            })
+        })?;
+        Ok(SurveyedRecord)
+    }
+}
+
+/// A survey's place in a record: the length `Surveyed::at` had above it. A survey enters every key except one with a
+/// `.` in it, which no path can name.
+#[derive(Clone, Copy)]
+struct Everywhere(usize);
+
+impl At for Everywhere {
+    type Found = Surveyed;
+
+    fn child(self, found: &mut Surveyed, key: &str) -> Option<Everywhere> {
+        if key.contains('.') {
+            return None;
+        }
+        let above = found.at.len();
+        if above > 0 {
+            found.at.push('.');
+        }
+        found.at.push_str(key);
+        Some(Everywhere(above))
+    }
+
+    fn left(self, found: &mut Surveyed) {
+        found.at.truncate(self.0);
+    }
+
+    fn leaf(self, found: &mut Surveyed, value: Scalar<'_>) {
+        let Some(tag) = value.tag().filter(|_| !found.at.is_empty()) else {
+            return;
+        };
+        let at = match found.found.get(&found.at) {
+            Some(&at) => at,
+            None => {
+                found.found.insert(found.at.clone(), found.paths.len());
+                found.paths.push(found.at.clone());
+                found.guesses.push(Guess::default());
+                found.paths.len() - 1
+            }
+        };
+        found.guesses[at].saw(&tag);
     }
 }
 
@@ -69,7 +189,7 @@ impl MmdbTable {
 /// the record once: a key on the tree is entered, every other value is stepped over, and a leaf's text lands at
 /// the index its path was given at. Built once per batch. Cheap to clone, since a read hands a clone to the decoder.
 #[derive(Clone)]
-pub struct Paths(Rc<Tree>);
+pub(crate) struct Paths(Rc<Tree>);
 
 struct Tree {
     root: Node,
@@ -84,7 +204,7 @@ struct Node {
 }
 
 impl Paths {
-    pub fn new<'a>(paths: impl IntoIterator<Item = &'a str>) -> Paths {
+    pub(crate) fn new<'a>(paths: impl IntoIterator<Item = &'a str>) -> Paths {
         let mut root = Node {
             key: String::new(),
             children: Vec::new(),
@@ -117,7 +237,7 @@ impl Paths {
     /// path misses at any segment or lands on a map or an array. That is an ordinary miss for the one output, never
     /// an error. The walk steps over every value it does not want, so a record with one key or value the decoder
     /// cannot read, wanted or not, is a miss for every output.
-    pub fn read(&self, record: &Record<'_>) -> Vec<Option<String>> {
+    pub(crate) fn read(&self, record: &Record<'_>) -> Vec<Option<String>> {
         WANTED.with(|w| *w.borrow_mut() = Some(self.clone()));
         let leaves = record.decode::<Leaves>();
         WANTED.with(|w| *w.borrow_mut() = None);
@@ -130,7 +250,7 @@ impl Paths {
 
 thread_local! {
     /// The tree a `Leaves` decode reads. `LookupResult::decode` takes a type and no value, so the tree reaches the
-    /// visitor by this door: set for the one call, cleared after it.
+    /// walk through this thread-local: set for the one call, cleared after it.
     static WANTED: RefCell<Option<Paths>> = const { RefCell::new(None) };
 }
 
@@ -142,49 +262,147 @@ impl<'de> Deserialize<'de> for Leaves {
         let paths = WANTED
             .with(|w| w.borrow().clone())
             .expect("a read sets the tree before it decodes");
-        let mut out = vec![None; paths.0.count];
-        deserializer.deserialize_any(NodeVisitor {
-            node: &paths.0.root,
-            out: &mut out,
+        let mut found = vec![None; paths.0.count];
+        deserializer.deserialize_any(Walker {
+            at: &paths.0.root,
+            found: found.as_mut_slice(),
         })?;
-        Ok(Leaves(out))
+        Ok(Leaves(found))
     }
 }
 
-/// The value under one tree node. A map is walked for the node's children; a scalar is the text of the node's own
-/// leaves; anything else is stepped over and leaves them `None`. The narrower scalars (16- and 32-bit integers, single
-/// floats) reach the wider methods here through serde's own defaults, the way a `serde_json` value does.
-struct NodeVisitor<'a> {
-    node: &'a Node,
-    out: &'a mut [Option<String>],
-}
+/// A read's place in a record: a tree node, whose children are the keys entered and whose leaves take the value's text.
+impl<'a> At for &'a Node {
+    type Found = [Option<String>];
 
-impl NodeVisitor<'_> {
-    fn leaf(self, text: String) {
-        let Some((last, rest)) = self.node.leaves.split_last() else {
+    fn child(self, _found: &mut [Option<String>], key: &str) -> Option<&'a Node> {
+        self.children.iter().find(|c| c.key == key)
+    }
+
+    fn leaf(self, found: &mut [Option<String>], value: Scalar<'_>) {
+        let Some((last, rest)) = self.leaves.split_last() else {
+            return;
+        };
+        let Some(text) = value.text() else {
             return;
         };
         for &i in rest {
-            self.out[i] = Some(text.clone());
+            found[i] = Some(text.clone());
         }
-        self.out[*last] = Some(text);
+        found[*last] = Some(text);
     }
 }
 
-impl<'de> Visitor<'de> for NodeVisitor<'_> {
+/// Where a walk is in a record, and what it does there: which keys of a map it enters, and what a value it lands on
+/// adds to `Found`.
+trait At: Copy {
+    type Found: ?Sized;
+
+    /// The place under `key`, or none to step over its value.
+    fn child(self, found: &mut Self::Found, key: &str) -> Option<Self>;
+
+    /// The walk is done with the value at `self`, which `child` gave.
+    fn left(self, _found: &mut Self::Found) {}
+
+    fn leaf(self, found: &mut Self::Found, value: Scalar<'_>);
+}
+
+/// A value a walk lands on that is not a map or a list.
+enum Scalar<'v> {
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    U128(u128),
+    F64(f64),
+    Str(&'v str),
+    Bytes,
+}
+
+impl Scalar<'_> {
+    /// Whether a read gives the value text, as `path_value` does off a `serde_json` value: not for bytes, a number
+    /// past `u64`, or a float that is NaN or infinite.
+    fn readable(&self) -> bool {
+        match *self {
+            Scalar::U128(v) => u64::try_from(v).is_ok(),
+            Scalar::F64(v) => v.is_finite(),
+            Scalar::Bytes => false,
+            Scalar::Bool(_) | Scalar::I64(_) | Scalar::U64(_) | Scalar::Str(_) => true,
+        }
+    }
+
+    /// The value as a guess counts it, when it is `readable`: a whole number past `i64` counts as a float.
+    fn tag(&self) -> Option<Tag<'_>> {
+        if !self.readable() {
+            return None;
+        }
+        let unsigned = |v: u128| match i64::try_from(v) {
+            Ok(v) => Tag::I64(v),
+            // A guess counts only the kind of number, so the float nearest it is as good as the number itself.
+            Err(_) => Tag::F64(v as f64),
+        };
+        Some(match *self {
+            Scalar::Bool(v) => Tag::Bool(v),
+            Scalar::I64(v) => Tag::I64(v),
+            Scalar::U64(v) => unsigned(u128::from(v)),
+            Scalar::U128(v) => unsigned(v),
+            Scalar::F64(v) => Tag::F64(v),
+            Scalar::Str(v) => Tag::Str(Cow::Borrowed(v)),
+            Scalar::Bytes => return None,
+        })
+    }
+
+    /// The text a read gives the value, when it is `readable`. A float is written by `zmij`, as `serde_json` does.
+    fn text(&self) -> Option<String> {
+        if !self.readable() {
+            return None;
+        }
+        match *self {
+            Scalar::Bool(v) => Some(v.to_string()),
+            Scalar::I64(v) => Some(v.to_string()),
+            Scalar::U64(v) => Some(v.to_string()),
+            Scalar::U128(v) => Some(v.to_string()),
+            Scalar::F64(v) => Some(zmij::Buffer::new().format_finite(v).to_string()),
+            Scalar::Str(v) => Some(v.to_string()),
+            Scalar::Bytes => None,
+        }
+    }
+}
+
+/// A walk of the value at `at`. A map is walked for the keys `at` enters; a list is stepped over, since a path cannot
+/// index one; any other value is a leaf. The narrower scalars (16- and 32-bit integers, single floats) reach the
+/// wider methods here through serde's own defaults, the way a `serde_json` value does.
+struct Walker<'f, A: At> {
+    at: A,
+    found: &'f mut A::Found,
+}
+
+impl<A: At> Walker<'_, A> {
+    fn leaf<E>(self, value: Scalar<'_>) -> Result<(), E> {
+        self.at.leaf(self.found, value);
+        Ok(())
+    }
+}
+
+impl<'de, A: At> Visitor<'de> for Walker<'_, A> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an MMDB value")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while let Some(child) = map.next_key_seed(KeySeed { node: self.node })? {
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while let Some(child) = map.next_key_seed(KeySeed {
+            at: self.at,
+            found: &mut *self.found,
+        })? {
             match child {
-                Some(child) => map.next_value_seed(NodeVisitor {
-                    node: child,
-                    out: &mut *self.out,
-                })?,
+                Some(at) => {
+                    map.next_value_seed(Walker {
+                        at,
+                        found: &mut *self.found,
+                    })?;
+                    at.left(self.found);
+                }
                 None => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -193,54 +411,41 @@ impl<'de> Visitor<'de> for NodeVisitor<'_> {
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
 
     fn visit_bool<E>(self, v: bool) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::Bool(v))
     }
 
     fn visit_i64<E>(self, v: i64) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::I64(v))
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::U64(v))
     }
 
-    /// Past `u64` a JSON number cannot hold it, and `path_value` gives none; the same here.
     fn visit_u128<E>(self, v: u128) -> Result<(), E> {
-        if let Ok(v) = u64::try_from(v) {
-            self.leaf(v.to_string());
-        }
-        Ok(())
+        self.leaf(Scalar::U128(v))
     }
 
-    /// The text `serde_json` gives the number, as `path_value` has it, written by the same `zmij`. Not a number (NaN,
-    /// an infinity) is no leaf.
     fn visit_f64<E>(self, v: f64) -> Result<(), E> {
-        if v.is_finite() {
-            self.leaf(zmij::Buffer::new().format_finite(v).to_string());
-        }
-        Ok(())
+        self.leaf(Scalar::F64(v))
     }
 
     fn visit_str<E>(self, v: &str) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::Str(v))
     }
 
     fn visit_bytes<E>(self, _v: &[u8]) -> Result<(), E> {
-        Ok(())
+        self.leaf(Scalar::Bytes)
     }
 }
 
-impl<'de> DeserializeSeed<'de> for NodeVisitor<'_> {
+impl<'de, A: At> DeserializeSeed<'de> for Walker<'_, A> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -248,28 +453,29 @@ impl<'de> DeserializeSeed<'de> for NodeVisitor<'_> {
     }
 }
 
-/// A map key, answered as the child of `node` it names, without copying the key out of the record.
-struct KeySeed<'a> {
-    node: &'a Node,
+/// A map key, answered as the place under it, without copying the key out of the record.
+struct KeySeed<'f, A: At> {
+    at: A,
+    found: &'f mut A::Found,
 }
 
-impl<'de, 'a> DeserializeSeed<'de> for KeySeed<'a> {
-    type Value = Option<&'a Node>;
+impl<'de, A: At> DeserializeSeed<'de> for KeySeed<'_, A> {
+    type Value = Option<A>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<A>, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de, 'a> Visitor<'de> for KeySeed<'a> {
-    type Value = Option<&'a Node>;
+impl<'de, A: At> Visitor<'de> for KeySeed<'_, A> {
+    type Value = Option<A>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a map key")
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(self.node.children.iter().find(|c| c.key == v))
+    fn visit_str<E>(self, key: &str) -> Result<Option<A>, E> {
+        Ok(self.at.child(self.found, key))
     }
 }
 
@@ -277,7 +483,7 @@ impl<'de, 'a> Visitor<'de> for KeySeed<'a> {
 /// value: the oracle `Paths::read` is checked against, not a path the pipeline takes. Missing at any segment, or a
 /// non-scalar leaf (a path that only reaches partway into a nested object/array), is `None`.
 #[cfg(test)]
-pub fn path_value(record: &serde_json::Value, path: &str) -> Option<String> {
+fn path_value(record: &serde_json::Value, path: &str) -> Option<String> {
     let mut v = record;
     for segment in path.split('.') {
         v = v.get(segment)?;
@@ -292,6 +498,7 @@ pub fn path_value(record: &serde_json::Value, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     impl MmdbTable {
         /// The whole record as a JSON value, or `None` on a miss: the oracle `Paths::read` is checked against.
@@ -436,6 +643,96 @@ mod tests {
             with_latitude += usize::from(expected[4].is_some());
         }
         assert!(with_latitude > 0, "no address had a latitude, so no float was compared");
+    }
+
+    fn fixture(name: &str) -> MmdbTable {
+        MmdbTable::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/lookup/test-data")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// The paths a survey finds are exactly those a read gives a value at for some network's record.
+    #[test]
+    fn a_survey_finds_every_path_some_record_gives_a_value_at() {
+        let table = fixture("test-city.mmdb");
+        let survey = table.survey().unwrap();
+        let mut records = Vec::new();
+        for network in table.reader.networks(Default::default()).unwrap() {
+            records.push(network.unwrap());
+        }
+        assert_eq!(survey.networks, u64::try_from(records.len()).unwrap());
+        let names: Vec<String> = survey.paths.iter().map(|p| p.name.clone()).collect();
+        let read = Paths::new(names.iter().map(String::as_str));
+        let mut found = vec![false; survey.paths.len()];
+        let mut wanted = BTreeSet::new();
+        for record in &records {
+            for (i, value) in read.read(record).into_iter().enumerate() {
+                found[i] |= value.is_some();
+            }
+            let whole = record.decode::<serde_json::Value>().unwrap().unwrap();
+            scalar_paths(&whole, String::new(), &mut wanted);
+        }
+        assert!(found.iter().all(|f| *f), "a surveyed path no record gives a value at");
+        assert_eq!(names, wanted.into_iter().collect::<Vec<_>>());
+        assert!(names.contains(&"country.iso_code".to_string()));
+    }
+
+    /// Every path to a value `path_value` gives text for, in a whole record.
+    fn scalar_paths(value: &serde_json::Value, at: String, out: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, below) in map {
+                    let path = if at.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{at}.{key}")
+                    };
+                    scalar_paths(below, path, out);
+                }
+            }
+            serde_json::Value::String(_) | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                out.insert(at);
+            }
+            serde_json::Value::Null | serde_json::Value::Array(_) => {}
+        }
+    }
+
+    /// Of every value type the format has, a survey lists the paths a read gives text at; it lists none for a list,
+    /// bytes, a number past 64 bits or a number that is not finite. Each is guessed the type its values have in the
+    /// file: a whole number past `i64` is guessed a float, since an `i64` output could not hold it.
+    #[test]
+    fn a_survey_lists_only_the_values_a_read_gives_text_for() {
+        let survey = fixture("every-type.mmdb").survey().unwrap();
+        let types: Vec<String> = survey.paths.iter().map(|p| format!("{} {}", p.name, p.ty)).collect();
+        let want = [
+            "bf bool",
+            "bt bool",
+            "e str",
+            "f32 f64",
+            "f64 f64",
+            "i i64",
+            "ip i64",
+            "m.k str",
+            "m.n.d i64",
+            "s str",
+            "u128s i64",
+            "u16 i64",
+            "u32 i64",
+            "u64 f64",
+            "whole f64",
+        ];
+        assert_eq!(types, want);
+    }
+
+    /// A record the decoder rejects holds no path, and the walk goes on past it.
+    #[test]
+    fn a_survey_skips_a_record_the_decoder_rejects() {
+        let survey = fixture("bad-double.mmdb").survey().unwrap();
+        assert!(survey.networks > 0);
+        assert_eq!(survey.paths, Vec::<Guessed>::new());
     }
 
     #[test]

@@ -25,6 +25,7 @@ use base64::Engine as _;
 
 use super::IoError;
 use super::api::{Answer, Authorize};
+use super::client_credentials::{LastSent, ask_token};
 
 /// How long an assertion is good for. Okta takes at most an hour.
 const ASSERTION_LIFE: u64 = 300;
@@ -32,7 +33,7 @@ const ASSERTION_LIFE: u64 = 300;
 pub(crate) const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 /// The private key an app proves itself with.
-pub struct AppKey {
+pub(crate) struct AppKey {
     key: RsaKeyPair,
     /// Which of the app's keys this is, when the service holds several.
     kid: Option<String>,
@@ -40,7 +41,7 @@ pub struct AppKey {
 
 impl AppKey {
     /// An RSA key written as PEM PKCS#8, `-----BEGIN PRIVATE KEY-----`, as Okta and `openssl genpkey` write one.
-    pub fn from_pem(pem: &str, kid: Option<String>) -> Result<AppKey, String> {
+    pub(crate) fn from_pem(pem: &str, kid: Option<String>) -> Result<AppKey, String> {
         use rustls::pki_types::PrivateKeyDer;
         use rustls::pki_types::pem::PemObject;
         let key = match PrivateKeyDer::from_pem_slice(pem.trim().as_bytes()) {
@@ -60,7 +61,7 @@ impl AppKey {
 }
 
 /// An app's sign-in at one token endpoint, and the token it holds.
-pub struct SignIn {
+pub(crate) struct SignIn {
     token_url: String,
     client_id: String,
     scope: Option<String>,
@@ -75,6 +76,7 @@ pub struct SignIn {
     token_nonce: Option<String>,
     api_nonce: Option<String>,
     token: Option<Token>,
+    last: LastSent,
     random: aws_lc_rs::rand::SystemRandom,
 }
 
@@ -82,15 +84,13 @@ struct Token {
     granted: super::client_credentials::Token,
     /// Whether it is bound to the DPoP key, so each request proves it holds that key.
     dpop: bool,
-    /// Whether no request has used it yet, so a refusal of it is not a refusal of an expired token.
-    fresh: bool,
 }
 
 impl SignIn {
     /// Signs in at `token_url` as `client_id`, proven by `key`. `scope` is sent only when given. No DPoP proof is
     /// offered until [`SignIn::offering_dpop`].
     /// A sign-in that could not be made gives its key back, so a caller can try again on its next poll.
-    pub fn new(
+    pub(crate) fn new(
         token_url: String,
         client_id: String,
         scope: Option<String>,
@@ -118,6 +118,7 @@ impl SignIn {
             token_nonce: None,
             api_nonce: None,
             token: None,
+            last: LastSent::default(),
             random: aws_lc_rs::rand::SystemRandom::new(),
         })
     }
@@ -125,7 +126,7 @@ impl SignIn {
     /// Offers a DPoP proof with every sign-in. A service that binds tokens then binds this source's to its key, and
     /// one that does not answers a Bearer token. A service that binds every token it is offered a proof for leaves
     /// an API that takes only Bearer tokens unable to take this source's.
-    pub fn offering_dpop(mut self) -> SignIn {
+    pub(crate) fn offering_dpop(mut self) -> SignIn {
         self.offer_dpop = true;
         self
     }
@@ -137,6 +138,7 @@ impl SignIn {
             self.sign_in(agent, timeout)?;
         }
         let token = self.token.as_ref().expect("a token");
+        self.last.sent(&token.granted.value);
         if !token.dpop {
             return Ok(vec![(
                 "Authorization".to_string(),
@@ -164,15 +166,13 @@ impl SignIn {
             return true;
         }
         // Dropped either way, so a token refused is never sent again; only one used before is worth asking again now.
-        self.token.take().is_some_and(|token| !token.fresh)
+        self.token.take().is_some() && self.last.worth_replacing()
     }
 
     /// Takes what an answer the API let through says: the token held is used, and a nonce it names is the one the
     /// next request carries, since the API may move it on any answer.
     fn take_answer(&mut self, answer: &Answer) {
-        if let Some(token) = &mut self.token {
-            token.fresh = false;
-        }
+        self.last.used();
         if let Some(nonce) = answer.header("dpop-nonce") {
             self.api_nonce = Some(nonce.to_string());
         }
@@ -183,17 +183,11 @@ impl SignIn {
         let url = self.token_url.clone();
         for _ in 0..2 {
             let assertion = self.assertion()?;
-            let mut request = agent
-                .post(&url)
-                .config()
-                .timeout_global(Some(timeout))
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .build()
-                .header("Accept", "application/json");
-            if self.offer_dpop {
-                request = request.header("DPoP", &self.proof("POST", &url, None, self.token_nonce.clone())?);
-            }
+            let dpop = if self.offer_dpop {
+                Some(("DPoP", self.proof("POST", &url, None, self.token_nonce.clone())?))
+            } else {
+                None
+            };
             let mut form = vec![
                 ("grant_type", "client_credentials"),
                 ("client_assertion_type", JWT_BEARER),
@@ -202,9 +196,7 @@ impl SignIn {
             if let Some(scope) = &self.scope {
                 form.push(("scope", scope.as_str()));
             }
-            let mut response = request
-                .send_form(form)
-                .map_err(|e| IoError::transient(format!("signing in at {url} failed: {e}")))?;
+            let mut response = ask_token(agent, timeout, &url, dpop, form)?;
             if let Some(nonce) = response.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()) {
                 self.token_nonce = Some(nonce.to_string());
             }
@@ -219,19 +211,16 @@ impl SignIn {
                 let why = match text("error") {
                     "invalid_client" => format!(
                         "{why}. Check that the app holds this key's public half and that it is active; an app with \
-                         several active keys needs keyId"
+                         several active keys needs a `key id`"
                     ),
                     _ => why,
                 };
-                return Err(IoError::transient(format!(
-                    "{url} refused the sign-in ({status}): {why}"
-                )));
+                return Err(super::client_credentials::sign_in_refused(&url, status, &why));
             }
             self.token = Some(Token {
                 granted: super::client_credentials::granted(&url, &answer)?,
                 // The type it came back as is what it is: a service that does not bind tokens says Bearer.
                 dpop: text("token_type").eq_ignore_ascii_case("DPoP"),
-                fresh: true,
             });
             return Ok(());
         }
@@ -315,7 +304,7 @@ impl Authorize for SignIn {
 }
 
 /// Headers to send, by name.
-pub type Headers = Vec<(String, String)>;
+type Headers = Vec<(String, String)>;
 
 /// A JWS's header and claims, encoded and joined: what its signature signs.
 fn signing_input(header: &serde_json::Value, claims: &serde_json::Value) -> String {
@@ -346,7 +335,7 @@ mod tests {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 
     /// A new app key, as PEM, and its public key.
-    pub(crate) fn app_key() -> (String, Vec<u8>) {
+    fn app_key() -> (String, Vec<u8>) {
         let key = RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
         let der = AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&key).unwrap();
         let body = BytesForm::Base64.text(der.as_ref());
@@ -462,15 +451,18 @@ mod tests {
         assert_eq!(claims["nonce"], "n1");
     }
 
-    fn holding(s: &mut SignIn, fresh: bool) {
+    /// A sign-in `s` that holds the token `value` and has sent it once.
+    fn sent(s: &mut SignIn, value: &str) {
         s.token = Some(Token {
             granted: crate::io::client_credentials::Token {
-                value: "t".into(),
+                value: value.into(),
                 renew_at: Some(std::time::Instant::now() + Duration::from_secs(600)),
             },
             dpop: true,
-            fresh,
         });
+        let agent = ureq::Agent::new_with_defaults();
+        s.authorize(&agent, Duration::from_secs(1), "https://acme.okta.com/api/v1/logs")
+            .unwrap();
     }
 
     fn refusal(headers: &[(&str, &str)]) -> Answer {
@@ -484,7 +476,7 @@ mod tests {
     #[test]
     fn a_nonce_the_api_names_is_taken_and_asked_with() {
         let (mut s, _) = sign_in(None);
-        holding(&mut s, true);
+        sent(&mut s, "t");
         let asked = refusal(&[
             ("www-authenticate", r#"DPoP error="use_dpop_nonce""#),
             ("dpop-nonce", "n2"),
@@ -497,10 +489,11 @@ mod tests {
     #[test]
     fn a_used_token_refused_is_replaced_and_a_new_one_refused_is_shown() {
         let (mut s, _) = sign_in(None);
-        holding(&mut s, false);
+        sent(&mut s, "t1");
+        s.used(&Answer::default());
         assert!(s.refused(&refusal(&[])), "asked again with a new token");
         assert!(s.token.is_none());
-        holding(&mut s, true);
+        sent(&mut s, "t2");
         assert!(!s.refused(&refusal(&[])), "a new token refused is the answer");
     }
 

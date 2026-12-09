@@ -16,7 +16,10 @@
   import PageHeader from './PageHeader.svelte';
   import { ask } from './Confirm.svelte';
   import Help from './Help.svelte';
+  import { holdsSomewhere } from './access';
 
+  // Only a deployer somewhere may deploy a commit; the leader judges which areas it changes.
+  const deploys = holdsSomewhere('deployer');
   const START_LIMIT = 50;
   const MORE_LIMIT = 200;
 
@@ -135,15 +138,15 @@
         {ago(held.since)}. The {held.behind} commit{held.behind === 1 ? '' : 's'} on main since then
         {held.behind === 1 ? 'is' : 'are'} not deployed.
       </span>
-      <Locked refusedInDemo>
-        <Button
-          class="compact"
-          onclick={() => rollback(held!.head, true)}
-          disabled={rollingBack !== null ? BUSY : ''}
-        >
-          {rollingBack === held.head ? 'Releasing…' : 'Release'}
-        </Button>
-      </Locked>
+      {#if deploys}<Locked refusedInDemo>
+          <Button
+            class="compact"
+            onclick={() => rollback(held!.head, true)}
+            disabled={rollingBack !== null ? BUSY : ''}
+          >
+            {rollingBack === held.head ? 'Releasing…' : 'Release'}
+          </Button>
+        </Locked>{/if}
     </div>
   {/if}
 
@@ -153,7 +156,7 @@
     <!-- The error bar says why. -->
   {:else}
     <div class="card">
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th>Commit</th>
@@ -202,7 +205,7 @@
               </td>
               <td class="dim nowrap">{ago(c.time)}</td>
               <td class="right nowrap">
-                {#if c.commit !== deployed}
+                {#if deploys && c.commit !== deployed}
                   <Locked refusedInDemo
                     ><Button
                       class="compact"
@@ -254,25 +257,9 @@
     background: var(--panel);
     overflow-x: auto;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-label);
-  }
   th,
   td {
-    text-align: left;
-    padding: 0.4rem 0.75rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
-  }
-  th {
-    color: var(--dim);
-    font-weight: 700;
-    font-size: var(--text-micro);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    white-space: nowrap;
   }
   tbody tr:last-child td {
     border-bottom: 0;

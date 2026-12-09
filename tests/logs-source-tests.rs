@@ -6,16 +6,19 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::fake::FakeDestination;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
-use smeltr::core::id::FunctionId;
-use smeltr::io::fake::FakeDestination;
+use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::io::logs::{LogsSource, LogsSourceConfig};
+use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, SourceMeta, SourceMetas, compile_topology_with};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::fields::SourceMeta;
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
-fn code(id: FunctionId, body: &str) -> Step {
+fn code(id: u32, body: &str) -> Step {
+    let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, FunctionKind::Code { body: body.into() }))
 }
 
@@ -26,12 +29,12 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
     let routes = vec![RouteConfig {
         id: "r".to_string(),
         name: "r".to_string(),
-        source: 9,
+        source: SourceId::new(9),
         cond: None,
         pipeline: 0,
         deliver: vec![DeliverRule {
             when: None,
-            to: vec![0],
+            to: vec![DestId::new(0)],
         }],
         on_exception: Default::default(),
     }];
@@ -42,12 +45,12 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
             0,
             "level: str; class: str; type: str; message: str; Object.assign($, json(_raw));",
         )],
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
     }];
-    let metas = SourceMetas::from([(9, SourceMeta::LOGS)]);
+    let metas = SourceMetas::from([(SourceId::new(9), SourceMeta::LOGS)]);
     let topology = compile_topology_with(&routes, &pipelines, Default::default(), &metas).unwrap();
 
     // Built first: nothing is kept for a reader that is not there yet, which is what stops an unread queue
@@ -63,8 +66,8 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
     );
 
     let registry = Arc::new(Metrics::new());
-    let mut w = Worker::new(
-        9,
+    let mut w = TickDriver::new(
+        SourceId::new(9),
         Box::new(source),
         topology,
         Vec::new(),
@@ -72,13 +75,7 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
         MetricsHandle::new(registry.clone(), "t0"),
     );
     let dest = FakeDestination::new();
-    w.add_destination(DestinationTarget {
-        id: 0,
-        name: "0".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Block,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
-    });
+    w.add_destination(Target::named(DestId::new(0), "0", dest.clone()));
 
     // The drain thread is what fills the queue, so poll for it rather than race it.
     let began = Instant::now();
@@ -125,7 +122,7 @@ fn a_route_can_select_logs_rows_by_their_topic() {
         id: 0,
         name: "select".into(),
         body: vec![code(0, "from_logs = __source.topic;")],
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),

@@ -1,6 +1,6 @@
 //! The config file: JSON in, a runnable topology out.
 //!
-//! `plan::config`/`plan::topology` key everything by small integer ids, which is what the compiler and the per-row
+//! `plan::config`, `io::settings` and `topology` key everything by small integer ids, which is what the compiler and the per-row
 //! destination bitmask need and what a file must not use: an integer id shifts when a source is inserted mid-list.
 //! `dto` is the file's own shape, keyed by string ids the GUI assigns and keeps stable; `load` converts it to the
 //! compiler's shape, allocating integer ids deterministically. That direction is the only one: a save edits the DTOs
@@ -34,8 +34,10 @@ mod import;
 mod links;
 mod load;
 mod merge;
+mod moving;
 mod sample;
 mod test;
+mod upgrade;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -43,62 +45,56 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
+use crate::io::settings::{DestinationKind, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::topology::{CompiledTopology, DestinationKind, Records, TopologyConfig};
+use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
-    BundleError, DirFileSet, FileSet, GROK_PATTERNS_FILE, GROUPS_DIR, LOOKUP_TABLES_FILE, LOOKUPS_DIR, PIPELINES_DIR,
-    RawBundle, SCHEMAS_DIR, SECTION_FILES, SHARED_DIR, bundle_files, group_subtree, is_safe_group_id,
-    is_safe_group_name, is_safe_secret_name, load_bundle_dir, load_bundle_from, load_group_dir, load_group_from,
-    manifest_bytes, read_raw_from, slugged_pipelines, slugged_schemas, slugify, unsafe_group_id, unsafe_group_name,
-    unsafe_secret_name,
+    BundleError, DirFileSet, FileSet, GROK_PATTERNS_FILE, GROUPS_DIR, LOOKUPS_DIR, PIPELINES_DIR, RawBundle,
+    SCHEMAS_DIR, SHARED_DIR, bundle_files, group_subtree, is_safe_group_id, is_safe_group_name, load_bundle_dir,
+    load_group_dir, load_group_from, manifest_bytes, read_raw_from, slugged_pipelines, slugged_schemas, slugify,
+    unsafe_group_name,
 };
+pub(crate) use bundle::{LOOKUP_TABLES_FILE, is_safe_secret_name, unsafe_secret_name};
 pub use dto::{
-    AnswerDto, AssignmentDto, AzureBlobDestinationDto, AzureBlobListSourceDto, AzureBlobQueueSourceDto, BufferBytes,
-    CompoundTypeDto, CustomPatternDto, DataTypeDto, DeliverRuleDto, DeltaDestinationDto, DestinationDto,
-    DestinationKindDto, ElasticReceiverSourceDto, ElasticsearchDestinationDto, EventHubsDestinationDto,
-    EventHubsSourceDto, FetchBytes, FieldDto, FileConfig, GcsDestinationDto, GcsListSourceDto, GcsPubSubSourceDto,
-    GrokPatternDto, HecReceiverSourceDto, HttpApiSourceDto, HttpDestinationDto, HttpReceiverSourceDto,
-    IcebergDestinationDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogAnalyticsDestinationDto,
-    LogsSourceDto, LookupOutputDto, LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, MultiplicityDto,
-    NoUnknownKeys, OktaLogsSourceDto, OnExceptionDto, OtlpDestinationDto, OtlpReceiverSourceDto, PUBSUB_ENDPOINT,
-    ParserKindDto, PipelineDto, PrometheusDestinationDto, PrometheusReceiverSourceDto, RenamePairDto, Requirement,
-    RouteDto, S2sReceiverSourceDto, S3DestinationDto, S3ListSourceDto, S3SqsSourceDto, SchemaDto, SchemaFieldDto,
-    SecretRefDto, SftpDestinationDto, SftpSourceDto, SocketReceiverSourceDto, SourceDto, SourceKindDto,
-    SplunkHecDestinationDto, SqlKind, SqlSourceDto, StartPositionDto, StepDto, SyslogReceiverSourceDto,
+    AnswerDto, AssignmentDto, DeliverRuleDto, DestinationDto, DestinationKindDto, ElasticsearchDestinationDto,
+    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupPath,
+    LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto,
+    PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
+    StartPositionDto, StepDto,
 };
+pub(crate) use dto::{CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto};
 pub use export::{Export, export};
 pub use impact::{Impact, Reached, Reason, pipeline_answers_differ, pipelines_touched};
-pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, describe};
+pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, describe, retain_file};
 pub use links::{Connections, Kind, Links, Object};
 pub use load::{
-    BundleAt, DeclaredAt, ItemRef, LoadError, RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, ValidationError,
-    check_shared_group_starts, fill_default_group_ids, line_breaker_refusal, load_str, load_str_at, on_loopback,
-    plain_off_this_host, refuse_outside_lookups, sql_connection, to_byte, validation_errors, validation_errors_at,
-    web_url,
+    BundleAt, DeclaredAt, ItemRef, LoadError, ValidationError, check_shared_group_starts, fill_default_group_ids,
+    load_str, load_str_at, sql_connection, to_byte, validation_errors, validation_errors_at,
 };
-pub use merge::{ObjectConflict, SectionMerge, Side, is_section_file, merge_section, text_merge_keeps_each_side};
+pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
+pub(crate) use merge::{
+    SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,
+};
+pub use moving::{MoveRow, Moving};
+pub(crate) use sample::{MAX_SAMPLE_BYTES, put_path};
 pub use sample::{
-    MAX_SAMPLE_RECORDS, SAMPLES_DIR, SampleDto, SampleSummary, list_samples, put_path, read_sample, record_source,
-    refuse_sample_size, sample_bytes, sample_columns, sample_path, sample_records,
+    MAX_SAMPLE_RECORDS, SAMPLES_DIR, SampleDto, SampleSummary, list_samples, read_sample, refuse_sample_size,
+    sample_bytes, sample_path, sample_table,
 };
+pub(crate) use test::kept_under;
 pub use test::{
-    Difference, Lock, Locked, Made, Outcome, RowsIn, Sent, TESTS_DIR, TestDto, TestSummary, Verdict, compare,
-    list_tests, read_test, test_bytes, test_path,
+    Difference, Lock, Locked, Made, Outcome, RowsIn, Run, Sent, Shown, TESTS_DIR, TestDto, TestSummary, Verdict,
+    compare, kept, list_tests, read_test, test_bytes, test_path,
 };
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
 /// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
-pub const CURRENT_VERSION: u32 = 1;
+pub const CURRENT_VERSION: u32 = 6;
 
-/// Structural resolution, then compilation. The one check every write path runs.
-pub fn validate(file: FileConfig) -> Result<LoadedSystem, LoadError> {
-    validate_at(file, &load::DeclaredAt::new())
-}
-
-/// `validate` for a bundle read from a directory: `declared_at` says where each lookup table was declared, which is
-/// what a relative lookup path resolves against.
-pub fn validate_at(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
+/// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
+/// table was declared, which is what a relative lookup path resolves against.
+pub(crate) fn validate(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
     let mut system = load::from_file_config_at(file, declared_at)?;
     let compiled = system
         .compile_topology()
@@ -130,18 +126,18 @@ pub struct LoadedSystem {
     pub pipelines: Vec<PipelineConfig>,
     /// `PipelineConfig::id` (a compiler-local index) back to the DTO's string id, so a `CompileError::pipeline`
     /// can be reported the way the file that declared it names it.
-    pub pipeline_ids: Vec<String>,
+    pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
-    pub produces: Vec<Vec<Arc<crate::schema::Schema>>>,
+    produces: Vec<Vec<Arc<crate::schema::Schema>>>,
     /// The schemas each destination accepts, for the destinations that name any.
-    pub accepts: HashMap<DestId, Vec<Arc<crate::schema::Schema>>>,
+    accepts: HashMap<DestId, Vec<Arc<crate::schema::Schema>>>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
 }
 
 /// A route as `LoadedSystem::checked_routes` walks it.
 struct CheckedRoute<'a> {
-    route: &'a crate::plan::topology::CompiledRoute,
+    route: &'a crate::topology::CompiledRoute,
     pipeline: String,
     produces: &'a [Arc<crate::schema::Schema>],
     misfits: Option<(&'a crate::plan::compile::Plan, Vec<crate::schema::Finding>)>,
@@ -150,8 +146,8 @@ struct CheckedRoute<'a> {
 impl LoadedSystem {
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
-        let metas = self.topology.sources.iter().map(|s| (s.id, s.kind.meta())).collect();
-        let mut compiled = crate::plan::topology::compile_topology_with(
+        let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
+        let mut compiled = crate::topology::compile_topology_with(
             &self.topology.routes,
             &self.pipelines,
             self.topology.on_exception.clone(),
@@ -166,7 +162,7 @@ impl LoadedSystem {
             .collect();
         compiled.dlq_of = named
             .keys()
-            .map(|&d| (d, crate::plan::topology::dlq_chain(&named, d)))
+            .map(|&d| (d, crate::io::settings::dlq_chain(&named, d)))
             .collect();
         let mut errors = self.check_bytes_fields(&compiled);
         let (records, refused) = self.parquet_records(&compiled);
@@ -193,7 +189,7 @@ impl LoadedSystem {
 
     /// A `CompileError`'s `pipeline` and `function` are the compiler's indices; this is what a caller reports, keyed
     /// by the ids the file itself uses.
-    pub fn to_validation_error(&self, e: CompileError) -> load::ValidationError {
+    pub(crate) fn to_validation_error(&self, e: CompileError) -> load::ValidationError {
         // A route's error is about its condition, or about one of its rules' `when`.
         let route = e.route.and_then(|i| self.topology.routes.get(i));
         let name = || route.map_or_else(String::new, |r| r.name.clone());
@@ -216,18 +212,22 @@ impl LoadedSystem {
             step: self.step_id_for(e.pipeline, e.function),
             function: e.function,
             assignment_index: e.assignment_index,
-            item: route.map(|r| load::ItemRef {
-                section: "routes",
-                id: r.id.clone(),
-            }),
-            field: route.map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" }),
+            item: (route.map(|r| ("routes", r.id.clone())))
+                .or_else(|| Some(("destinations", self.destination_name(e.destination?).to_string())))
+                .map(|(section, id)| load::ItemRef { section, id }),
+            field: match route {
+                Some(_) if e.rule.is_some() => Some("deliver.when"),
+                Some(_) => Some("condition"),
+                None => e.field,
+            },
             rule: route.and(e.rule),
+            span: e.span,
             ..load::ValidationError::from(message)
         }
     }
 
     /// `e` as one line for a log or a refusal that carries no fields: a step's error after its pipeline and step.
-    pub fn describe(&self, e: CompileError) -> String {
+    pub(crate) fn describe(&self, e: CompileError) -> String {
         let e = self.to_validation_error(e);
         match (e.pipeline, e.step) {
             (Some(p), Some(s)) => format!("pipeline {p}, step {s}: {}", e.message),
@@ -237,7 +237,7 @@ impl LoadedSystem {
     }
 
     /// Every route's name, in the order they run.
-    pub fn route_names(&self) -> Vec<String> {
+    pub(crate) fn route_names(&self) -> Vec<String> {
         self.topology.routes.iter().map(|r| r.name.clone()).collect()
     }
 
@@ -253,7 +253,7 @@ impl LoadedSystem {
     }
 
     /// `answer` as the file says it, with each destination by its author's id.
-    pub fn answer_by_name(&self, answer: &Answer) -> AnswerDto {
+    pub(crate) fn answer_by_name(&self, answer: &Answer) -> AnswerDto {
         match answer {
             Answer::Ignore => AnswerDto::Ignore,
             Answer::Tag => AnswerDto::Tag,
@@ -269,13 +269,13 @@ impl LoadedSystem {
     }
 
     /// The pipeline the file names `id`.
-    pub fn pipeline(&self, id: &str) -> Option<&PipelineConfig> {
+    pub(crate) fn pipeline(&self, id: &str) -> Option<&PipelineConfig> {
         let index = self.pipeline_ids.iter().position(|p| p == id)?;
         self.pipelines.iter().find(|p| p.id == index)
     }
 
     /// The schemas the pipeline `PipelineConfig::id` names produces.
-    pub fn produced_by(&self, pipeline: usize) -> &[Arc<crate::schema::Schema>] {
+    pub(crate) fn produced_by(&self, pipeline: usize) -> &[Arc<crate::schema::Schema>] {
         self.produces.get(pipeline).map_or(&[], Vec::as_slice)
     }
 
@@ -290,14 +290,14 @@ impl LoadedSystem {
             .iter()
             .find(|p| p.id == pipeline_id)?
             .step_ids
-            .get(function_id as usize)
+            .get(function_id)
             .cloned()
     }
 
     /// Where a pipeline's rows break the schemas it produces, and where it delivers to a destination that accepts
     /// none of them, over every route `compiled` runs it on; and the recommended fields its rows lack, which break
     /// nothing. A finding never refuses the system.
-    pub fn schema_findings(&self, compiled: &CompiledTopology) -> Vec<SchemaFinding> {
+    pub(crate) fn schema_findings(&self, compiled: &CompiledTopology) -> Vec<SchemaFinding> {
         self.schema_findings_beyond(compiled, &[])
     }
 
@@ -421,25 +421,17 @@ impl LoadedSystem {
         out
     }
 
-    /// What each destination that writes columns writes, route by route, and an error for each record it cannot hold.
-    /// An Iceberg or Delta destination writes Parquet, and a destination writing Avro or CSV writes Parquet's columns
-    /// as Avro (`io::avro`) or CSV (`io::csv`).
+    /// What each destination that writes the route's record type writes, route by route, and an error for each record
+    /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
+    /// writes each row against it (`io::avro`, `io::csv`).
     fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = self
-            .topology
-            .destinations
-            .iter()
-            .filter(|d| match &d.kind {
-                DestinationKind::Objects(o) => o.format.writes_columns(),
-                DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => true,
-                DestinationKind::Kafka(k) => k.avro.is_some(),
-                _ => false,
-            })
+        let parquet: Vec<_> = (self.topology.destinations.iter())
+            .filter(|d| d.kind.other_keys().is_some())
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
-        let mut write = |dests: Vec<DestId>, route: Option<u32>, record: &DataType| {
+        let mut write = |dests: Vec<DestId>, of: RecordOf, record: &DataType| {
             for dest in dests.into_iter().filter(|d| parquet.iter().any(|p| p.id == *d)) {
-                records.entry(dest).or_default().insert(route, record.clone());
+                records.entry(dest).or_default().insert(of, record.clone());
             }
         };
         for (r, route) in compiled.routes.iter().enumerate() {
@@ -447,20 +439,24 @@ impl LoadedSystem {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
-            write(compiled.written_by(route), Some(r as u32), &record);
+            write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
         }
-        // The group's answers deliver a row no pipeline ran on as `{_raw: str}` (`runtime::source_form`).
-        let unrouted = [ExceptionKind::Unmatched, ExceptionKind::Unprocessable]
+        // The group's answers deliver a record no pipeline ran on with its source's record type
+        // (`runtime::encode::Arrived::form`).
+        let unrouted: Vec<DestId> = [ExceptionKind::Unmatched, ExceptionKind::Unprocessable]
             .iter()
             .flat_map(|k| compiled.on_exception.answer(k).targets())
             .copied()
             .collect();
-        write(
-            compiled.with_dlqs(unrouted),
-            None,
-            &DataType::Struct(vec![("_raw".to_string(), DataType::Str)], false),
-        );
-        let errors = parquet
+        for source in &self.topology.sources {
+            let record = crate::plan::dictionary::source_record_type(&source.meta());
+            write(
+                compiled.with_dlqs(unrouted.clone()),
+                RecordOf::Source(source.id),
+                &record,
+            );
+        }
+        let mut errors = parquet
             .iter()
             .flat_map(|d| {
                 records
@@ -475,17 +471,31 @@ impl LoadedSystem {
                     DestinationKind::Objects(o) => o.format.column_format().unwrap_or("Parquet"),
                     _ => "Parquet",
                 };
-                let why = match crate::io::parquet::Schema::new(record) {
-                    Ok(schema) if format == "Avro" => crate::io::avro::schema_of(schema.arrow()).err()?,
+                let other_keys = d
+                    .kind
+                    .other_keys()
+                    .expect("only a destination that writes the record type");
+                let why = match crate::io::parquet::Schema::route(record).and_then(|s| s.with_other_keys(other_keys)) {
+                    Ok(schema) if format == "Avro" => crate::io::avro::schema_of(schema.named()).err()?,
                     Ok(_) => return None,
                     Err(why) => why,
                 };
-                Some(CompileError::new(
-                    None,
-                    format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
-                ))
+                Some(
+                    CompileError::new(
+                        None,
+                        format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
+                    )
+                    .on_destination(d.id, None),
+                )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        for d in &parquet {
+            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r)) {
+                errors.push(
+                    CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
+                );
+            }
+        }
         (records, errors)
     }
 
@@ -494,12 +504,12 @@ impl LoadedSystem {
     fn check_bytes_fields(&self, compiled: &CompiledTopology) -> Vec<CompileError> {
         let mut errors = Vec::new();
         for source in &self.topology.sources {
-            let meta = source.kind.meta();
+            let meta = source.meta();
             for to in compiled.destinations_reachable_from(source.id) {
                 let Some(dest) = self.topology.destinations.iter().find(|d| d.id == to) else {
                     continue;
                 };
-                let crate::plan::config::Payload::Bytes { field } = dest.kind.payload() else {
+                let crate::plan::config::Payload::Bytes { field, .. } = dest.kind.payload() else {
                     continue;
                 };
                 let (name, dest_name) = (&source.name, &dest.name);
@@ -524,7 +534,7 @@ impl LoadedSystem {
 /// runs from that source to that pipeline too, `n` counting those routes in the order they run. `ends` holds each
 /// route's source and pipeline, in that order. A route's id is minted, so it is never the name. The GUI names routes
 /// the same way (`routeName` in `routeFlow.ts`).
-pub fn route_name<E: PartialEq>(ends: &[E], at: usize, source: &str, pipeline: &str) -> String {
+fn route_name<E: PartialEq>(ends: &[E], at: usize, source: &str, pipeline: &str) -> String {
     let twin = |o: &&E| **o == ends[at];
     match ends.iter().filter(twin).count() {
         1 => format!("{source} \u{2192} {pipeline}"),
@@ -605,9 +615,9 @@ mod tests {
 
     #[test]
     fn an_unsupported_version_is_rejected() {
-        let json = example_json().replacen("\"version\": 1", "\"version\": 2", 1);
+        let json = example_json().replacen("\"version\": 1", "\"version\": 99", 1);
         let err = load_str(&json).unwrap_err();
-        assert!(matches!(err, LoadError::UnsupportedVersion(2)));
+        assert!(matches!(err, LoadError::UnsupportedVersion(99)));
     }
 
     #[test]
@@ -647,7 +657,7 @@ mod tests {
 
     fn validation_of(json: &str) -> Vec<ValidationError> {
         let file: FileConfig = serde_json::from_str(json).unwrap();
-        let LoadError::Validation(errors) = validate(file).unwrap_err() else {
+        let LoadError::Validation(errors) = validate(file, &load::DeclaredAt::new()).unwrap_err() else {
             panic!("expected a Validation error");
         };
         errors
@@ -714,6 +724,86 @@ mod tests {
         );
     }
 
+    /// A table has one schema: a save is refused when the routes writing one write different records, and
+    /// accepted when they write the same one.
+    #[test]
+    fn routes_writing_one_table_write_one_record() {
+        let tables = [
+            r#"{ "id": "table", "type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs",
+                 "table": "access" }"#,
+            r#"{ "id": "table", "type": "delta", "location": "s3://bucket/access" }"#,
+        ];
+        for table in tables {
+            let system = |second: &str| {
+                load_str(&format!(
+                    r#"{{
+                      "version": 1,
+                      "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                      "destinations": [{table}],
+                      "pipelines": [{{ "id": "str", "name": "str",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }},
+                                    {{ "id": "i64", "name": "i64",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = 1;" }}] }}],
+                      "routes": [{{ "id": "r1", "source": "k", "pipeline": "str", "deliver": [{{ "to": ["table"] }}] }},
+                                 {{ "id": "r2", "source": "k", "pipeline": "{second}", "deliver": [{{ "to": ["table"] }}] }}]
+                    }}"#
+                ))
+                .unwrap()
+            };
+            assert!(system("str").compile_topology().is_ok(), "{table}");
+            let errors = system("i64").compile_topology().expect_err(table);
+            assert!(
+                (errors.iter())
+                    .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
+                "{errors:?}"
+            );
+        }
+    }
+
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
+    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
+    #[test]
+    fn a_table_is_partitioned_by_what_its_record_holds() {
+        let iceberg =
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#;
+        let delta = r#""type": "delta", "location": "s3://bucket/t""#;
+        let cases = [
+            (iceberg, r#"["a"]"#, None),
+            (
+                iceberg,
+                r#"["missing"]"#,
+                Some("`partition by` names missing, which the record lacks"),
+            ),
+            (iceberg, r#"["day(a)"]"#, Some("`partition by` term \"day(a)\"")),
+            (delta, r#"["a"]"#, None),
+            (
+                delta,
+                r#"["missing"]"#,
+                Some("the table is partitioned by missing, which is no column of its schema"),
+            ),
+        ];
+        for (table, partition_by, refused) in cases {
+            let system = load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
+                  "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
+                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#
+            ))
+            .unwrap();
+            match (system.compile_topology(), refused) {
+                (Ok(_), None) => {}
+                (Err(errors), Some(why)) => assert!(
+                    (errors.iter()).any(|e| e.message.starts_with("destination `table`: ") && e.message.contains(why)),
+                    "{errors:?}"
+                ),
+                (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
+            }
+        }
+    }
+
     #[test]
     fn a_route_is_named_by_its_source_and_pipeline_and_numbered_among_its_twins() {
         let json = r#"{
@@ -768,8 +858,10 @@ mod tests {
         let errors = validation_of(&two_pipeline_json("1 +"));
         assert!(
             errors.iter().any(|e| e.pipeline.as_deref() == Some("second")
-                && e.function == Some(1)
-                && e.step.as_deref() == Some("e2")),
+                && e.function == Some(FunctionId::new(1))
+                && e.step.as_deref() == Some("e2")
+                && e.field == Some("expr")
+                && e.span.is_some()),
             "{errors:?}"
         );
     }
@@ -817,7 +909,7 @@ mod tests {
         let errors = validation_of(call_expansion_json());
         assert!(
             errors.iter().any(|e| e.pipeline.as_deref() == Some("main")
-                && e.function == Some(2)
+                && e.function == Some(FunctionId::new(2))
                 && e.step.as_deref() == Some("c-bad")),
             "{errors:?}"
         );
@@ -983,11 +1075,14 @@ mod tests {
     fn a_filtered_calls_guard_takes_the_calls_place_among_the_step_ids() {
         let filtered = load_str(&call_json("call1", r#""filter": "true","#)).unwrap();
         assert_eq!(
-            filtered.pipelines[0].step_ids,
+            filtered.pipelines[0].step_ids.as_slice(),
             ["before", "call1", "c-good", "c-bad", "after"]
         );
         let plain = load_str(&call_json("call1", "")).unwrap();
-        assert_eq!(plain.pipelines[0].step_ids, ["before", "c-good", "c-bad", "after"]);
+        assert_eq!(
+            plain.pipelines[0].step_ids.as_slice(),
+            ["before", "c-good", "c-bad", "after"]
+        );
     }
 
     /// An `if`'s id is a step id like any other: it takes its place in document order, before its branches, and
@@ -996,7 +1091,7 @@ mod tests {
     fn an_if_id_is_a_step_id() {
         let good = broken_if_json("check").replace("1 +", "a > 0");
         let system = load_str(&good).unwrap();
-        assert_eq!(system.pipelines[0].step_ids, ["first", "check", "inner"]);
+        assert_eq!(system.pipelines[0].step_ids.as_slice(), ["first", "check", "inner"]);
 
         let repeated = broken_if_json("first").replace("1 +", "a > 0");
         let err = load_str(&repeated).unwrap_err().to_string();
@@ -1006,10 +1101,10 @@ mod tests {
     #[test]
     fn step_id_for_resolves_none_rather_than_panicking_out_of_range() {
         let system = load_str(example_json()).unwrap();
-        assert_eq!(system.step_id_for(None, Some(0)), None);
+        assert_eq!(system.step_id_for(None, Some(FunctionId::new(0))), None);
         assert_eq!(system.step_id_for(Some(0), None), None);
-        assert_eq!(system.step_id_for(Some(0), Some(u32::MAX)), None);
-        assert_eq!(system.step_id_for(Some(usize::MAX), Some(0)), None);
+        assert_eq!(system.step_id_for(Some(0), Some(FunctionId::new(u32::MAX))), None);
+        assert_eq!(system.step_id_for(Some(usize::MAX), Some(FunctionId::new(0))), None);
     }
 
     /// A blank assignment is a structural error -- caught before compilation, unlike the call-inlining case above --
@@ -1035,5 +1130,45 @@ mod tests {
                 && e.contains("no target field")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_buffer_its_codecs_outgrow_saves_and_loads() {
+        let json = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+            "destinations": [{"id": "lake", "type": "s3", "bucket": "logs", "region": "us-east-1",
+                              "format": "ndjson", "compression": "zstd", "compressionLevel": 22}],
+            "pipelines": [{"id": "p", "name": "p", "steps": []}],
+            "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]}],
+        });
+        let file: FileConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(validation_errors(file.clone()), []);
+        assert!(validate(file, &load::DeclaredAt::new()).is_ok());
+    }
+
+    /// A bundle saved before the worker sized every buffer and fetch loads without them; one of this version that
+    /// names either is refused, as any unknown field is.
+    #[test]
+    fn only_a_version_4_bundle_may_name_buffer_or_fetch_bytes() {
+        let bundle = |version: u32| {
+            serde_json::json!({
+                "version": version,
+                "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g",
+                             "fetchBytes": "128 MiB"}],
+                "destinations": [{"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i",
+                                  "bufferBytes": "1 GiB"}],
+                "pipelines": [{"id": "p", "name": "p", "steps": []}],
+                "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["es"]}]}],
+            })
+            .to_string()
+        };
+        let system = load_str(&bundle(4)).expect("a version 4 bundle loads");
+        let crate::io::settings::SourceKind::Kafka(k) = &system.topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert_eq!(k.fetch_bytes, crate::io::settings::DEFAULT_FETCH_BYTES);
+        let refused = load_str(&bundle(CURRENT_VERSION)).expect_err("this version names neither");
+        assert!(refused.to_string().contains("unknown field"), "{refused}");
     }
 }

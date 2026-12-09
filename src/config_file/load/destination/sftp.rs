@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 pub struct SftpDestinationDto {
     /// Absolute, or under the user's home directory. Empty is the home directory.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub directory: String,
+    directory: String,
     #[serde(flatten)]
-    pub access: SftpAccessDto,
+    pub(crate) access: SftpAccessDto,
     #[serde(flatten)]
-    pub objects: ObjectSettingsDto,
+    pub(crate) objects: ObjectSettingsDto,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for SftpDestinationDto {
@@ -29,7 +29,7 @@ impl DestinationSpec for SftpDestinationDto {
         check_sftp_access(&self.access, &format!("destination {:?}", d.id), errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             directory,
@@ -44,8 +44,6 @@ impl DestinationSpec for SftpDestinationDto {
             objects,
             // An SFTP server has no storage classes, and is trusted by its host key.
             &CloudSettingsDto::default(),
-            &TlsDto::default(),
-            of,
         )
     }
 
@@ -65,7 +63,7 @@ impl DestinationSpec for SftpDestinationDto {
         None
     }
 
-    fn states_buffer(&self) -> bool {
-        self.objects.buffer_bytes.is_some()
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.objects.stall_after_secs.0)
     }
 }

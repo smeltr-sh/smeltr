@@ -30,9 +30,22 @@ pub fn split_line(line: &[u8], delimiter: u8) -> Option<Vec<Field<'_>>> {
 /// `trusted_utf8` says the line is already known to be UTF-8 (it came out of a `Str` column), so an unquoted field is
 /// not validated again; a quoted field always is, since unescaping reads it as text anyway.
 pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fields: &mut Vec<Field<'d>>) -> bool {
-    let line = trim_trailing_newline(line);
+    split_record::<false>(trim_trailing_newline(line), 0, c, trusted_utf8, fields).0
+}
+
+/// Splits the record that starts at `start` into `fields`, as [`split_line_into`] does, and returns whether it split
+/// (what that `bool` means for `split_line_into`) with the index where the record ends. `DOCUMENT` is as on
+/// [`scan_field`]: a line end outside quotes ends the record.
+#[inline(always)]
+fn split_record<'d, const DOCUMENT: bool>(
+    line: &'d [u8],
+    start: usize,
+    c: &CsvConfig,
+    trusted_utf8: bool,
+    fields: &mut Vec<Field<'d>>,
+) -> (bool, usize) {
     fields.clear();
-    let mut i = 0;
+    let mut i = start;
     let mut whole = true;
 
     loop {
@@ -42,17 +55,17 @@ pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fi
             }
             // A run at the end ends the record, not one more empty field.
             if i == line.len() && !fields.is_empty() {
-                return true;
+                return (true, i);
             }
         }
-        let Some((field, next)) = scan_field(line, i, c, trusted_utf8, &mut whole) else {
-            return false;
+        let Some((field, end)) = scan_field::<DOCUMENT>(line, i, c, trusted_utf8, &mut whole) else {
+            return (false, line.len());
         };
         fields.push(field);
         crate::core::buffer::check();
-        match next {
-            Some(after_delim) => i = after_delim,
-            None => return whole,
+        match end {
+            End::Delimiter(next) => i = next,
+            End::Record(end) => return (whole, end),
         }
     }
 }
@@ -60,7 +73,7 @@ pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fi
 /// `line` with the text of each column `blank` names taken out, its delimiters and every other byte kept, so each
 /// column after a blank one keeps its place. A blank quoted column loses its quotes. `None` where `line` does not
 /// split whole, which leaves nothing safe to cut.
-pub fn blank_columns(line: &[u8], c: &CsvConfig, blank: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
+pub(crate) fn blank_columns(line: &[u8], c: &CsvConfig, blank: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
     let record = trim_trailing_newline(line);
     let mut out = Vec::with_capacity(line.len());
     let mut whole = true;
@@ -74,17 +87,19 @@ pub fn blank_columns(line: &[u8], c: &CsvConfig, blank: impl Fn(usize) -> bool) 
                 break;
             }
         }
-        let (_, next) = scan_field(record, i, c, false, &mut whole)?;
-        // The column runs to the delimiter after it, or to the record's end.
-        let end = next.map_or(record.len(), |n| n - 1);
+        let (_, next) = scan_field::<false>(record, i, c, false, &mut whole)?;
+        let end = match next {
+            End::Delimiter(past) => past - 1,
+            End::Record(end) => end,
+        };
         if blank(column) {
             out.extend_from_slice(&record[kept..i]);
             kept = end;
         }
         column += 1;
         match next {
-            Some(n) => i = n,
-            None => break,
+            End::Delimiter(past) => i = past,
+            End::Record(_) => break,
         }
     }
     if !whole {
@@ -104,35 +119,54 @@ fn trim_trailing_newline(line: &[u8]) -> &[u8] {
     }
 }
 
-/// Scans one field starting at `start`: the field and, if a delimiter followed it, the index just past that delimiter.
-/// `None` on invalid UTF-8.
+/// Where a field ends.
+enum End {
+    /// At a delimiter: the index just past it, where the next field starts.
+    Delimiter(usize),
+    /// At the end of its record: the index of the end of `line`, or of the line end in a document, before any `\r`
+    /// that goes with it.
+    Record(usize),
+}
+
+/// Scans one field starting at `start`: the field, and where it ends. `None` when the field has no reading: invalid
+/// UTF-8, or text after a closing quote. `DOCUMENT` says `line` holds many records, so a line end outside quotes ends
+/// the field's record.
 #[inline(always)]
-fn scan_field<'d>(
+fn scan_field<'d, const DOCUMENT: bool>(
     line: &'d [u8],
     mut start: usize,
     c: &CsvConfig,
     trusted_utf8: bool,
     whole: &mut bool,
-) -> Option<(Field<'d>, Option<usize>)> {
+) -> Option<(Field<'d>, End)> {
     if c.trim {
         while line.get(start) == Some(&b' ') {
             start += 1;
         }
     }
     if line.get(start) == Some(&c.quote) {
-        scan_quoted_field(line, start, c, whole)
+        scan_quoted_field::<DOCUMENT>(line, start, c, whole)
     } else {
-        scan_unquoted_field(line, start, c, trusted_utf8)
+        scan_unquoted_field::<DOCUMENT>(line, start, c, trusted_utf8)
     }
 }
 
-fn scan_unquoted_field<'d>(
+fn scan_unquoted_field<'d, const DOCUMENT: bool>(
     line: &'d [u8],
     start: usize,
     c: &CsvConfig,
     trusted_utf8: bool,
-) -> Option<(Field<'d>, Option<usize>)> {
-    let i = find_byte(line, start, c.delimiter);
+) -> Option<(Field<'d>, End)> {
+    let i = match DOCUMENT {
+        true => memchr::memchr2(c.delimiter, b'\n', &line[start..]).map_or(line.len(), |n| start + n),
+        false => find_byte(line, start, c.delimiter),
+    };
+    let (i, end) = match line.get(i) {
+        Some(&b) if b == c.delimiter => (i, End::Delimiter(i + 1)),
+        // A `\r` before the line end, or before the end of the text, is not part of the field.
+        _ if DOCUMENT && i > start && line[i - 1] == b'\r' => (i - 1, End::Record(i - 1)),
+        _ => (i, End::Record(i)),
+    };
     let raw = match c.trim {
         true => trim_end(&line[start..i]),
         false => &line[start..i],
@@ -141,17 +175,17 @@ fn scan_unquoted_field<'d>(
         text: Cow::Borrowed(as_text(raw, trusted_utf8)?),
         quoted: false,
     };
-    Some((field, after(line, i)))
+    Some((field, end))
 }
 
 /// `line[start]` is the opening quote, not yet consumed. Spaces may follow the closing quote; anything else before the
 /// delimiter has no reading, and is `None`. A quote the record ends inside runs to the end and clears `whole`.
-fn scan_quoted_field<'d>(
+fn scan_quoted_field<'d, const DOCUMENT: bool>(
     line: &'d [u8],
     start: usize,
     c: &CsvConfig,
     whole: &mut bool,
-) -> Option<(Field<'d>, Option<usize>)> {
+) -> Option<(Field<'d>, End)> {
     let q = c.quote;
     let mut i = start + 1;
     let content_start = i;
@@ -182,23 +216,21 @@ fn scan_quoted_field<'d>(
     };
     let Some(close) = close else {
         *whole = false;
-        return Some((Field { text, quoted: true }, None));
+        return Some((Field { text, quoted: true }, End::Record(line.len())));
     };
     let spaces = line[close + 1..]
         .iter()
         .take_while(|&&b| b == b' ' && b != c.delimiter)
         .count();
-    let end = match line.get(close + 1 + spaces) {
-        None => None,
-        Some(&b) if b == c.delimiter => Some(close + spaces + 2),
+    let at = close + 1 + spaces;
+    let end = match line.get(at) {
+        None => End::Record(at),
+        Some(&b) if b == c.delimiter => End::Delimiter(at + 1),
+        Some(b'\n') if DOCUMENT => End::Record(at),
+        Some(b'\r') if DOCUMENT && matches!(line.get(at + 1), None | Some(b'\n')) => End::Record(at),
         Some(_) => return None,
     };
     Some((Field { text, quoted: true }, end))
-}
-
-/// Past the delimiter that ends a field at `i`; `None` at the record's end.
-fn after(line: &[u8], i: usize) -> Option<usize> {
-    (i < line.len()).then_some(i + 1)
 }
 
 fn trim_end(raw: &[u8]) -> &[u8] {
@@ -255,9 +287,109 @@ fn unescape(raw: &[u8], c: &CsvConfig) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The records of a CSV document, in order, each split into its fields as `split_line` splits one record. A line end
+/// inside a quoted field is part of its field. Blank lines hold no record.
+pub(crate) struct Records<'t> {
+    text: &'t [u8],
+    config: CsvConfig,
+    trusted_utf8: bool,
+    /// Where the next record starts.
+    pub(crate) at: usize,
+    /// The line the next record starts on.
+    pub(crate) line: usize,
+}
+
+impl<'t> Records<'t> {
+    /// The records of `text`, whose first line is line `line` and whose fields end at `delimiter`.
+    pub(crate) fn new(text: &'t [u8], line: usize, delimiter: u8) -> Records<'t> {
+        Records {
+            text,
+            config: CsvConfig {
+                delimiter,
+                ..CsvConfig::default()
+            },
+            trusted_utf8: false,
+            at: 0,
+            line,
+        }
+    }
+
+    /// As [`Records::new`], for text that is already a `str`: it is UTF-8, so no field is checked for it.
+    pub(crate) fn of_text(text: &'t str, line: usize, delimiter: u8) -> Records<'t> {
+        Records {
+            trusted_utf8: true,
+            ..Records::new(text.as_bytes(), line, delimiter)
+        }
+    }
+}
+
+impl<'t> Iterator for Records<'t> {
+    /// The line the record starts on, and its fields: `None` when the record has no reading (a quote not closed, or
+    /// text after a closing quote), and it is the last record.
+    type Item = (usize, Option<Vec<Field<'t>>>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.text;
+        while self.at < text.len() {
+            let (start, line, mut fields) = (self.at, self.line, Vec::new());
+            let (whole, end) = split_record::<true>(text, start, &self.config, self.trusted_utf8, &mut fields);
+            // Past the line end: one byte for a `\n`, two when the record ended at the `\r` of a `\r\n`.
+            self.at = (end + 1 + usize::from(text.get(end) == Some(&b'\r'))).min(text.len());
+            self.line += memchr::memchr_iter(b'\n', &text[start..self.at]).count();
+            if !whole {
+                self.at = text.len();
+                return Some((line, None));
+            }
+            if !text[start..end].trim_ascii().is_empty() {
+                return Some((line, Some(fields)));
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn records(text: &str, line: usize, delimiter: u8) -> Vec<(usize, Option<Vec<String>>)> {
+        let records = Records::of_text(text, line, delimiter);
+        let texts = |fields: Vec<Field>| fields.into_iter().map(|f| f.text.into_owned()).collect();
+        records.map(|(line, fields)| (line, fields.map(texts))).collect()
+    }
+
+    fn fields(cells: &[&str]) -> Option<Vec<String>> {
+        Some(cells.iter().map(|c| c.to_string()).collect())
+    }
+
+    /// A record ends at a line end outside quotes, starts on the line after the one the record before it ended on, and
+    /// leaves its line end out. A blank line holds no record.
+    #[test]
+    fn a_record_ends_at_a_line_end_outside_quotes() {
+        assert_eq!(
+            records("a,\"b\nc\"\r\n\n d\r\n", 1, b','),
+            vec![(1, fields(&["a", "b\nc"])), (4, fields(&[" d"]))]
+        );
+        assert_eq!(records("", 1, b','), vec![]);
+        assert_eq!(records("x", 7, b','), vec![(7, fields(&["x"]))]);
+        assert_eq!(records("a,\"b\"\r", 1, b','), vec![(1, fields(&["a", "b"]))]);
+    }
+
+    /// A quote opens a quoted field only where the field starts, and a doubled quote inside one does not close it.
+    #[test]
+    fn a_quote_opens_a_field_only_where_it_starts() {
+        assert_eq!(
+            records("a\"b\nc;\"d\"\"\ne\"\n", 1, b';'),
+            vec![(1, fields(&["a\"b"])), (2, fields(&["c", "d\"\ne"]))]
+        );
+    }
+
+    /// A record with no reading, for a quote not closed or text after a closing quote, has no fields and is the last.
+    #[test]
+    fn a_quote_not_closed_ends_the_records() {
+        assert_eq!(records("a\n\"b\nc", 1, b','), vec![(1, fields(&["a"])), (2, None)]);
+        assert_eq!(records("\"a\"b\nc", 1, b','), vec![(1, None)]);
+    }
 
     fn texts(line: &str, delimiter: u8) -> Vec<String> {
         split_line(line.as_bytes(), delimiter)

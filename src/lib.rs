@@ -1,21 +1,32 @@
-pub mod commit;
+// A test file compiled by both the crate's own tests and `tests/` names the crate `smeltr`; this makes the name
+// resolve in the crate's tests too.
+#[cfg(test)]
+extern crate self as smeltr;
+
 pub mod config_file;
 pub mod core;
-pub mod cpu_cache;
+mod cpu_cache;
 pub mod crypto;
-pub mod egress;
+mod disk;
 pub mod embedded;
 pub mod enrollment_code;
 pub mod expr;
+// The library's tests use only part of this file and `tests/harness` all of it, so a library build would warn of
+// what only the harness uses.
+#[cfg(test)]
+#[allow(dead_code)]
+mod fake;
 pub mod format;
 #[cfg(test)]
-pub mod fuzz;
-pub mod handoff;
+mod fuzz;
 pub mod heartbeat;
+#[cfg(test)]
+mod iceberg_read_back;
 pub mod io;
 pub mod leader;
 pub mod logs;
 pub mod lookup;
+pub mod memory_bank;
 pub mod metrics;
 pub mod ops;
 pub mod paths;
@@ -23,11 +34,12 @@ pub mod plan;
 pub mod process;
 #[cfg(test)]
 mod releases;
-pub mod resources;
+mod resources;
 pub mod runtime;
 pub mod schema;
 pub mod startup_config;
-pub mod streams;
+pub mod sync;
+pub mod topology;
 pub mod version;
 pub mod worker;
 

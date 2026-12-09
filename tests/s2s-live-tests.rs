@@ -10,6 +10,8 @@
 //! `S2S_TEST_FORWARDER` names the directory under the checkout that the forwarder reads. Under
 //! `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
+use crate::harness::fake;
+use crate::harness::receiver::commit;
 use crate::live;
 
 use std::collections::BTreeMap;
@@ -19,10 +21,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::{CommitMap, Source, SourceFields, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    HeldSecrets, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, SourceMeta,
-};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind};
+use smeltr::io::{Source, SourceFields, SourceRecord, build_source};
+use smeltr::plan::fields::SourceMeta;
 
 /// The token every group in the fixture's outputs.conf presents.
 const TOKEN: &str = "5b6f0c2e-8a41-4d7e-9c3b-1f2a4e6d8c90";
@@ -64,14 +66,21 @@ fn receiver(port: u16) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .expect("opens")
 }
 
 /// Prints what the receivers warn of, such as why a forwarder's connection was closed and the byte it could not read.
@@ -101,23 +110,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
 
 /// What `source` holds now, and its `__source`, committed.
 fn poll(source: &mut Box<dyn Source>) -> Vec<(String, SourceFields)> {
-    let polled = source
-        .poll_batch(1000, 4 << 20, Duration::from_millis(50))
-        .expect("polled");
+    let polled = fake::poll(source.as_mut(), 1000, 4 << 20, Duration::from_millis(50)).expect("polled");
     commit(source, &polled);
     let fields = SourceMeta::S2S_RECEIVER.objects(&polled, Some("s2s"));
     polled.iter().map(text).zip(fields).collect()
-}
-
-/// Commits every record in `records`, which acks them to a forwarder that asked for acks.
-fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).expect("committed");
 }
 
 fn text(record: &SourceRecord) -> String {

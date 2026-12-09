@@ -9,6 +9,12 @@ vi.mock('./Confirm.svelte', () => ({ ask }));
 
 import CertificatesSettings from './CertificatesSettings.svelte';
 
+// Signed in as someone who may list certificates.
+vi.mock('./access', async (actual) => ({
+  ...(await actual<object>()),
+  holdsSomewhere: () => true,
+}));
+
 let page: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let posts: string[];
@@ -156,6 +162,19 @@ describe('the certificate actions', () => {
     ask.mockResolvedValueOnce(true);
     button('Cut over now')!.click();
     await vi.waitFor(() => expect(posts).toEqual(['/api/settings/tls/rotation/cutover']));
+  });
+
+  it('abandons a rotation only once it is confirmed', async () => {
+    await show();
+    ask.mockResolvedValueOnce(false);
+    button('Abandon rotation')!.click();
+    await settle();
+    expect(ask.mock.calls[0][0].action).toBe('Abandon rotation');
+    expect(deletes).toEqual([]);
+
+    ask.mockResolvedValueOnce(true);
+    button('Abandon rotation')!.click();
+    await vi.waitFor(() => expect(deletes).toEqual(['/api/settings/tls/rotation']));
   });
 });
 

@@ -39,22 +39,37 @@ use object_store::{
     Attribute, AttributeValue, Attributes, ClientConfigKey, ClientOptions, CredentialProvider, ObjectStore,
 };
 use tokio_util::bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
+    Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
 use super::parquet::Schema;
 use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{
-    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, HeldSecrets,
-    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{
+    AssumedBy, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
+    ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
+use crate::plan::config::OtherKeys;
+
+/// The bucket a table's files are in: each call is bounded by `stall_after`, and what each read holds is counted on
+/// `memory`, the account of the destination's egress queue.
+#[derive(Clone, Debug)]
+pub(crate) struct Objects {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) stall_after: Duration,
+    pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
+}
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -90,7 +105,7 @@ const ID_BYTES: usize = 16;
 
 /// Why `prefix` cannot be a destination's prefix, if it cannot: a `%` other than the placeholders, or a key S3 or
 /// `object_store` would refuse or rewrite.
-pub fn check_prefix(prefix: &str) -> Result<(), String> {
+pub(crate) fn check_prefix(prefix: &str) -> Result<(), String> {
     let mut chars = prefix.chars();
     while let Some(c) = chars.next() {
         if c == '%' {
@@ -169,19 +184,19 @@ fn attributes(content_type: &'static str, storage_class: Option<&str>) -> Attrib
 fn extension(format: &ObjectFormat, compression: Compression) -> String {
     let format = match format {
         ObjectFormat::Parquet { .. } => return "parquet".into(),
-        ObjectFormat::Avro => return "avro".into(),
+        ObjectFormat::Avro { .. } => return "avro".into(),
         ObjectFormat::Ndjson => "ndjson",
-        ObjectFormat::Csv => "csv",
+        ObjectFormat::Csv { .. } => "csv",
         ObjectFormat::Json => "json",
         ObjectFormat::Text { .. } => "txt",
         ObjectFormat::Bytes { .. } => "raw",
     };
     match compression {
         Compression::None => format.into(),
-        Compression::Gzip => format!("{format}.gz"),
+        Compression::Gzip(_) => format!("{format}.gz"),
         Compression::Snappy => format!("{format}.sz"),
-        Compression::Lz4 => format!("{format}.lz4"),
-        Compression::Zstd => format!("{format}.zst"),
+        Compression::Lz4(_) => format!("{format}.lz4"),
+        Compression::Zstd(_) => format!("{format}.zst"),
     }
 }
 
@@ -189,14 +204,14 @@ fn extension(format: &ObjectFormat, compression: Compression) -> String {
 fn content_type(format: &ObjectFormat, compression: Compression) -> &'static str {
     match (format, compression) {
         (ObjectFormat::Parquet { .. }, _) => "application/vnd.apache.parquet",
-        (ObjectFormat::Avro, _) => "application/avro",
-        (_, Compression::Gzip) => "application/gzip",
+        (ObjectFormat::Avro { .. }, _) => "application/avro",
+        (_, Compression::Gzip(_)) => "application/gzip",
         (_, Compression::Snappy) => "application/x-snappy-framed",
-        (_, Compression::Lz4) => "application/x-lz4",
-        (_, Compression::Zstd) => "application/zstd",
+        (_, Compression::Lz4(_)) => "application/x-lz4",
+        (_, Compression::Zstd(_)) => "application/zstd",
         (ObjectFormat::Ndjson, Compression::None) => "application/x-ndjson",
         (ObjectFormat::Json, Compression::None) => "application/json",
-        (ObjectFormat::Csv, Compression::None) => "text/csv; charset=utf-8",
+        (ObjectFormat::Csv { .. }, Compression::None) => "text/csv; charset=utf-8",
         (ObjectFormat::Text { .. }, Compression::None) => "text/plain; charset=utf-8",
         (ObjectFormat::Bytes { .. }, Compression::None) => "application/octet-stream",
     }
@@ -207,87 +222,137 @@ fn key_of(prefix: &str, id: &str, extension: &str) -> String {
     format!("{prefix}{id}.{extension}")
 }
 
-/// An object store destination: the file destination writing `config`'s files into `store`, whose requests run on
-/// `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route (`CompiledTopology::records`); a row from
-/// a route not in it is refused. The line formats write every route's rows alike and do not read it.
+/// Opens destination `d` with its kind's settings `c`, on an object store client and a runtime that it owns; it names
+/// itself `d` in its log lines. `secrets` holds the credentials the client signs with. `records` is what
+/// each route writes, which the formats that write columns need.
+pub(crate) fn open(
+    c: &ObjectsDestinationConfig,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
+    records: Option<&Records>,
+    secrets: &HeldSecrets,
+) -> Result<Box<dyn super::Destination>, IoError> {
+    let runtime = runtime()?;
+    let store = store(c, d, secrets, &runtime)?;
+    Ok(Box::new(
+        destination(c, d, account, records, store, runtime).map_err(IoError::transient)?,
+    ))
+}
+
+/// Destination `d` with its kind's settings `config`: the file destination writing its files into `store`, whose
+/// requests run on `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route
+/// (`CompiledTopology::records`); a row from a route not in it is refused. The line formats write every route's rows
+/// alike and do not read it.
 pub fn destination(
     config: &ObjectsDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of): (Arc<dyn FileFormat>, _) = match &config.format {
-        format if format.writes_columns() => {
-            let mut types: Vec<&DataType> = Vec::new();
-            let mut part_of = HashMap::new();
-            for (&route, record) in records.into_iter().flatten() {
-                // Routes running one pipeline write one record, and share its files.
-                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
-                    types.push(record);
-                    types.len() - 1
-                });
-                part_of.insert(route, at);
-            }
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-            if let ObjectFormat::Parquet { native_variants: true } = config.format {
-                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
-            }
-            let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
-                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
-            };
-            (format, Some(part_of))
-        }
-        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    };
+    let (format, part_of) = format(config, records)?;
     let files = FileConfig {
-        format,
-        partitioner: Arc::new(ObjectsPartitioner {
-            prefix: config.prefix.clone(),
-            part_of,
-        }),
+        layout: Layout {
+            format,
+            partitioner: Arc::new(ObjectsPartitioner {
+                prefix: config.prefix.clone(),
+                part_of,
+            }),
+        },
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
+        stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),
             config.storage_class.as_deref(),
         ),
         parts_in_flight: config.in_flight,
+        encoders: crate::startup_config::worker_thread_limit(),
     };
     Ok(FileDestination::new(
         cloud_name(&config.cloud),
-        subject,
+        &d.name,
         files,
         store,
         runtime,
         Box::new(ObjectsCommitter {
             extension: extension(&config.format, config.compression),
         }),
+        account.clone(),
     ))
+}
+
+/// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
+/// format's schemas (`ObjectsPartitioner::part_of`).
+fn format(
+    config: &ObjectsDestinationConfig,
+    records: Option<&Records>,
+) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
+    // Records of one record type share its files.
+    let mut types: Vec<&DataType> = Vec::new();
+    let mut part_of = HashMap::new();
+    for (&of, record) in records.into_iter().flatten() {
+        let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
+            types.push(record);
+            types.len() - 1
+        });
+        part_of.insert(of, at);
+    }
+    let format: Arc<dyn FileFormat> = match &config.format {
+        ObjectFormat::Avro { other_keys } => Arc::new(AvroFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Csv { other_keys } => Arc::new(CsvFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys: OtherKeys::Each,
+        } => {
+            let routes: Vec<DataType> = types.iter().map(|&t| t.clone()).collect();
+            let native = *native_variants;
+            let widen = move |i: usize, widened: &DataType| {
+                let schema = Schema::route(&routes[i])?.with_keys(widened)?;
+                Ok(if native { schema.with_native_variants() } else { schema })
+            };
+            let options = config.compression.into();
+            Arc::new(ParquetFormat::widening(&types, Box::new(widen), options))
+        }
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys,
+        } => {
+            let mut schemas = (types.into_iter())
+                .map(|t| Schema::route(t)?.with_other_keys(other_keys))
+                .collect::<Result<Vec<_>, _>>()?;
+            if *native_variants {
+                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
+            }
+            Arc::new(ParquetFormat::new(schemas, config.compression.into()))
+        }
+        lines => return Ok((Arc::new(LineFormat::new(lines.clone(), config.compression)), None)),
+    };
+    Ok((format, Some(part_of)))
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.
 struct ObjectsPartitioner {
     /// The configured prefix, before its placeholders are filled.
     prefix: String,
-    /// Each route's record, as its index in the destination's schemas: routes writing one record share files. `None`
-    /// for the line formats, whose files take every route's rows.
-    part_of: Option<HashMap<Option<u32>, usize>>,
+    /// `None` for the line formats, whose files take every route's rows.
+    part_of: Option<PartOf>,
 }
+
+/// Each record type the destination writes, by whose it is, as its index in the destination's schemas: equal record
+/// types share files.
+type PartOf = HashMap<RecordOf, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         let prefix = prefix_of(&self.prefix, row)?;
         let part = match &self.part_of {
             None => 0,
-            Some(part_of) => *part_of
-                .get(&row.route)
-                .ok_or("no route that writes here made it, so it has no columns here")?,
+            Some(part_of) => *(row.record_of.and_then(|of| part_of.get(&of)))
+                .ok_or("this row's record type is not one this destination writes, so it has no columns here")?,
         };
         Ok(Partition {
             part,
@@ -313,11 +378,8 @@ impl Committer for ObjectsCommitter {
 }
 
 /// A new object's id: `ID_BYTES` random bytes as lowercase hex.
-pub fn object_id() -> String {
-    crate::leader::auth::random_bytes(ID_BYTES)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+pub(crate) fn object_id() -> String {
+    BytesForm::Hex.text(&crate::crypto::random_bytes(ID_BYTES))
 }
 
 /// A runtime of its own for a destination's or a source's client I/O, which its threads wait on.
@@ -331,21 +393,22 @@ pub fn runtime() -> Result<Arc<tokio::runtime::Runtime>, IoError> {
         .map_err(|e| IoError::transient(format!("object store: could not start its runtime: {e}")))
 }
 
-/// The bucket `config` names, signed with what it says to sign with. A credential this worker cannot obtain is an
-/// error here, never a client that silently signs with something else.
+/// The bucket `config` names, signed with what it says to sign with, over `d`'s TLS. A credential this worker cannot
+/// obtain is an error here, never a client that silently signs with something else.
 ///
 /// Every cloud goes through the one [`Connector`], so the same TLS, and plain HTTP only to an address the bundle
 /// names as http://.
 pub fn store(
     config: &ObjectsDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Arc<dyn ObjectStore>, IoError> {
     let connector = Connector {
-        tls: client_config(config.tls.as_ref(), secrets)?,
+        tls: client_config(d.tls.as_ref(), secrets)?,
     };
     let retry = object_store::RetryConfig {
-        retry_timeout: config.stall_after,
+        retry_timeout: d.stall_after,
         ..object_store::RetryConfig::default()
     };
     // Building does no I/O, but `object_store` expects to be inside a runtime when its client is made.
@@ -443,9 +506,9 @@ pub(crate) fn s3_bucket(
 
 /// What a table's catalog vends for the table's storage.
 pub(crate) struct CatalogGrant {
-    pub credentials: AwsCredentialProvider,
+    pub(crate) credentials: AwsCredentialProvider,
     /// The ARN of the S3 access point the credentials are for, which every request then goes to.
-    pub access_point: Option<String>,
+    pub(crate) access_point: Option<String>,
 }
 
 /// AWS as one [`S3Access`] reaches it: a store for any bucket, and the signature for any other AWS call, all under
@@ -482,7 +545,7 @@ impl Aws {
     ) -> Result<Aws, IoError> {
         // With no access key named, the host's settings, credentials among them, and then what the bundle says over
         // them. With one, nothing of the host's but its region: a host's session token belongs to the host's key.
-        let host = match &access.access_key {
+        let host = match access.access_key() {
             None => AmazonS3Builder::from_env(),
             Some(_) => match ["AWS_REGION", "AWS_DEFAULT_REGION"]
                 .iter()
@@ -524,7 +587,7 @@ impl Aws {
                 .with_endpoint(&endpoint)
                 .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint);
         }
-        if let Some(key) = &access.access_key {
+        if let Some(key) = access.access_key() {
             builder = builder
                 .with_access_key_id(super::held(secrets, &key.id, "the destination", "access key id")?)
                 .with_secret_access_key(super::held(
@@ -542,25 +605,58 @@ impl Aws {
             .map_err(|e| IoError::transient(format!("s3: {e}")))?
             .credentials()
             .clone();
-        let credentials: AwsCredentialProvider = match &access.role {
+        let credentials: AwsCredentialProvider = match access.role() {
             None => found,
             Some(role) => {
-                // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
-                // The bundle's, else the host's, else the partition's, as set on the builder above.
-                let endpoint = access
-                    .auth_endpoint
-                    .clone()
-                    .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::StsEndpoint))
-                    .unwrap_or(sts);
+                // The endpoint is the bundle's, else the host's for STS, else the region's own, as set on the builder
+                // above.
+                let (grant, endpoint, signing_region) = match &role.by {
+                    // The base credentials sign the AssumeRole call; everything else is signed with what it returns.
+                    AssumedBy::Sts { external_id, .. } => (
+                        Grant::Sts {
+                            base: found,
+                            external_id: external_id.clone(),
+                        },
+                        access
+                            .auth_endpoint
+                            .clone()
+                            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::StsEndpoint))
+                            .unwrap_or(sts),
+                        region.clone(),
+                    ),
+                    AssumedBy::RolesAnywhere {
+                        certificate,
+                        trust_anchor_arn,
+                        profile_arn,
+                    } => {
+                        // Sessions are asked for in the trust anchor's region, which may not be the bucket's.
+                        let anchored = super::roles_anywhere::region_of(
+                            trust_anchor_arn,
+                            super::roles_anywhere::Resource::TrustAnchor,
+                        )
+                        .ok_or_else(|| IoError::transient(format!("s3: {trust_anchor_arn} is no trust anchor")))?;
+                        let endpoint = access
+                            .auth_endpoint
+                            .clone()
+                            .unwrap_or_else(|| format!("https://rolesanywhere.{anchored}.{}", aws_domain(anchored)));
+                        let certificate = super::roles_anywhere::Certificate::held("s3", certificate, secrets)?;
+                        let grant = Grant::RolesAnywhere {
+                            certificate,
+                            trust_anchor_arn: trust_anchor_arn.clone(),
+                            profile_arn: profile_arn.clone(),
+                        };
+                        (grant, endpoint, anchored.to_string())
+                    }
+                };
                 let client = connector
                     .connect(&ClientOptions::new().with_allow_http(plain(&access.auth_endpoint)))
                     .map_err(|e| IoError::transient(format!("s3: {e}")))?;
                 Arc::new(AssumeRole {
-                    base: found,
+                    grant,
                     client,
                     endpoint,
-                    region: region.clone(),
-                    role: role.clone(),
+                    region: signing_region,
+                    arn: role.arn.clone(),
                     cached: tokio::sync::Mutex::new(None),
                 })
             }
@@ -584,11 +680,6 @@ impl Aws {
         Ok(Arc::new(store))
     }
 
-    /// The region every request is signed for.
-    pub fn region(&self) -> &str {
-        &self.region
-    }
-
     /// Signs `request` for `service` with the current credentials.
     async fn sign(&self, request: &mut http::Request<HttpRequestBody>, service: &str) -> Result<(), String> {
         let credential = self.credentials.get_credential().await.map_err(|e| e.to_string())?;
@@ -598,7 +689,7 @@ impl Aws {
     }
 
     /// This AWS signing for one `service`, such as `sqs`.
-    pub fn service(self, service: impl Into<String>) -> AwsService {
+    pub(crate) fn service(self, service: impl Into<String>) -> AwsService {
         AwsService {
             aws: self,
             service: service.into(),
@@ -607,7 +698,7 @@ impl Aws {
 }
 
 /// AWS bound to the one service a client calls, since an AWS signature names its service.
-pub struct AwsService {
+pub(crate) struct AwsService {
     aws: Aws,
     service: String,
 }
@@ -626,7 +717,7 @@ impl Signing for AwsService {
 
 /// What signs a client's calls to a cloud beside its stores: the connector the stores use, and a signature from the same
 /// credentials.
-pub trait Signing: Send + Sync {
+pub(crate) trait Signing: Send + Sync {
     /// The cloud, as an error names it.
     const CLOUD: &'static str;
 
@@ -638,24 +729,36 @@ pub trait Signing: Send + Sync {
 }
 
 /// What a call answered, at any status.
-pub struct Answered {
-    pub status: http::StatusCode,
-    pub headers: http::HeaderMap,
-    pub body: Bytes,
+pub(crate) struct Answered {
+    pub(crate) status: http::StatusCode,
+    pub(crate) headers: http::HeaderMap,
+    pub(crate) body: Bytes,
 }
 
 /// A cloud's calls from one client: each signed, bounded by a timeout, over the same TLS and proxy as the stores.
-pub struct Signed<C> {
+pub(crate) struct Signed<C> {
     cloud: C,
     /// The service, as an error names it.
     name: &'static str,
     client: HttpClient,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// Cancelled once its source closes, which ends every wait for messages under way.
+    stop: CancellationToken,
+}
+
+/// What ends a call besides its timeout.
+#[derive(Clone, Copy)]
+pub(crate) enum Until {
+    /// Its answer.
+    Answer,
+    /// Its answer, or [`Signed::stop`]: for a call that waits for messages to come, whose answer a closing source
+    /// does not need.
+    AnswerOrStop,
 }
 
 impl<C: Signing> Signed<C> {
     /// Calls to `address` on `cloud`, run on `runtime`. Plain HTTP only if `address` is http://.
-    pub fn new(
+    pub(crate) fn new(
         cloud: C,
         name: &'static str,
         address: &str,
@@ -670,17 +773,19 @@ impl<C: Signing> Signed<C> {
             name,
             client,
             runtime,
+            stop: CancellationToken::new(),
         })
     }
 
     /// `request` with `body`, signed and sent: what it answered within `timeout`, or why there is none. `what` names
     /// the call in that reason.
-    pub fn call(
+    pub(crate) fn call(
         &self,
         request: http::request::Builder,
         body: HttpRequestBody,
         what: &str,
         timeout: Duration,
+        until: Until,
     ) -> Result<Answered, String> {
         let call = async {
             let mut request = request.body(body).map_err(|e| e.to_string())?;
@@ -691,9 +796,29 @@ impl<C: Signing> Signed<C> {
             let body = response.into_body().bytes().await.map_err(|e| e.to_string())?;
             Ok(Answered { status, headers, body })
         };
-        self.runtime
-            .block_on(async { tokio::time::timeout(timeout, call).await })
-            .unwrap_or_else(|_| Err(format!("{} did not answer {what} within {timeout:?}", self.name)))
+        let stoppable = matches!(until, Until::AnswerOrStop);
+        self.runtime.block_on(async {
+            tokio::select! {
+                answered = tokio::time::timeout(timeout, call) => answered
+                    .unwrap_or_else(|_| Err(format!("{} did not answer {what} within {timeout:?}", self.name))),
+                () = self.stop.cancelled(), if stoppable => Err(format!("{what} was stopped: its source is closing")),
+            }
+        })
+    }
+
+    /// Waits `pause`, or until stopped if that is sooner, and answers whether it was stopped.
+    pub(crate) fn pause(&self, pause: Duration) -> bool {
+        self.runtime.block_on(async {
+            tokio::select! {
+                () = tokio::time::sleep(pause) => false,
+                () = self.stop.cancelled() => true,
+            }
+        })
+    }
+
+    /// Its source is closing: ends every wait for messages, those under way and those to come.
+    pub(crate) fn stop(&self) {
+        self.stop.cancel();
     }
 }
 
@@ -784,7 +909,7 @@ impl Gcp {
     }
 
     /// The address of Google's service `name`, such as `pubsub`, in the universe the key names.
-    pub fn service(&self, name: &str) -> String {
+    pub(crate) fn service(&self, name: &str) -> String {
         format!("https://{name}.{}", self.universe)
     }
 
@@ -985,13 +1110,16 @@ impl Signing for Azure {
     }
 }
 
-/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
-/// taken as commercial AWS's, and needs its endpoint named.
 /// The address and the region of the S3 access point `arn`, `arn:{partition}:s3:{region}:{account}:accesspoint/{name}`.
 fn access_point_address(arn: &str) -> Result<(String, String), String> {
     let refused = || format!("{arn:?} is not an S3 access point's ARN");
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    let [_, _, "s3", region, account, resource] = parts[..] else {
+    let Some(super::arn::Arn {
+        service: "s3",
+        region,
+        account,
+        resource,
+    }) = super::arn::Arn::read(arn)
+    else {
         return Err(refused());
     };
     let name = resource
@@ -1004,7 +1132,7 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     };
     let account_ok = account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit());
-    if parts[0] != "arn" || !account_ok {
+    if !account_ok {
         return Err(refused());
     }
     if region.is_empty() {
@@ -1023,6 +1151,8 @@ fn access_point_address(arn: &str) -> Result<(String, String), String> {
     ))
 }
 
+/// The DNS domain of the AWS partition `region` is in. Any other name, such as an S3-compatible store's own region, is
+/// taken as commercial AWS's, and needs its endpoint named.
 fn aws_domain(region: &str) -> &'static str {
     const PARTITIONS: &[(&str, &str)] = &[
         ("cn-", "amazonaws.com.cn"),
@@ -1041,7 +1171,7 @@ fn aws_domain(region: &str) -> &'static str {
 /// The client the store and the AssumeRole call go through: this process's TLS, so its FIPS provider and the
 /// connector's authorities, and the environment's proxy, which never covers loopback.
 #[derive(Clone, Debug)]
-pub struct Connector {
+pub(crate) struct Connector {
     tls: rustls::ClientConfig,
 }
 
@@ -1083,15 +1213,17 @@ pub(crate) fn client_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<
 /// put signed just before expiry must still be valid when it lands, retries included.
 pub(crate) const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
 
-/// Credentials for a role, assumed through STS with the base credentials and kept until shortly before they expire.
+/// Credentials for a role, assumed as `grant` says and kept until shortly before they expire.
 #[derive(Debug)]
 struct AssumeRole {
-    base: AwsCredentialProvider,
+    grant: Grant,
     client: HttpClient,
-    /// STS's address.
+    /// STS's address, or Roles Anywhere's.
     endpoint: String,
+    /// The region the endpoint signs for.
     region: String,
-    role: AssumedRole,
+    /// The role's ARN.
+    arn: String,
     cached: tokio::sync::Mutex<Option<(Arc<AwsCredential>, SystemTime)>>,
 }
 
@@ -1108,7 +1240,7 @@ impl CredentialProvider for AssumeRole {
         }
         let (credential, expires) = self.assume().await.map_err(|why| object_store::Error::Generic {
             store: "S3",
-            source: format!("assuming {}: {why}", self.role.arn).into(),
+            source: format!("assuming {}: {why}", self.arn).into(),
         })?;
         let credential = Arc::new(credential);
         *cached = Some((credential.clone(), expires));
@@ -1116,34 +1248,79 @@ impl CredentialProvider for AssumeRole {
     }
 }
 
+/// What a role is assumed with.
+#[derive(Debug)]
+enum Grant {
+    /// STS's AssumeRole, signed with these base credentials.
+    Sts {
+        base: AwsCredentialProvider,
+        /// What the role's trust policy asks the caller to quote.
+        external_id: Option<String>,
+    },
+    /// Roles Anywhere's CreateSession, signed with this certificate's key.
+    RolesAnywhere {
+        certificate: super::roles_anywhere::Certificate,
+        trust_anchor_arn: String,
+        profile_arn: String,
+    },
+}
+
 impl AssumeRole {
     async fn assume(&self) -> Result<(AwsCredential, SystemTime), String> {
-        let mut form = format!(
-            "Action=AssumeRole&Version=2011-06-15&RoleSessionName=smeltr&DurationSeconds=3600&RoleArn={}",
-            percent_encode(&self.role.arn)
-        );
-        if let Some(external_id) = &self.role.external_id {
-            form.push_str(&format!("&ExternalId={}", percent_encode(external_id)));
-        }
-        let mut request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(&self.endpoint)
-            .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(HttpRequestBody::from(form))
-            .map_err(|e| e.to_string())?;
-        let base = self.base.get_credential().await.map_err(|e| e.to_string())?;
-        AwsAuthorizer::new(&base, "sts", &self.region)
-            .try_authorize(&mut request, None)
-            .map_err(|e| e.to_string())?;
+        let request = match &self.grant {
+            Grant::Sts { base, external_id } => {
+                let mut form = format!(
+                    "Action=AssumeRole&Version=2011-06-15&RoleSessionName=smeltr&DurationSeconds=3600&RoleArn={}",
+                    percent_encode(&self.arn)
+                );
+                if let Some(external_id) = external_id {
+                    form.push_str(&format!("&ExternalId={}", percent_encode(external_id)));
+                }
+                let mut request = http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(&self.endpoint)
+                    .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(HttpRequestBody::from(form))
+                    .map_err(|e| e.to_string())?;
+                let base = base.get_credential().await.map_err(|e| e.to_string())?;
+                AwsAuthorizer::new(&base, "sts", &self.region)
+                    .try_authorize(&mut request, None)
+                    .map_err(|e| e.to_string())?;
+                request
+            }
+            Grant::RolesAnywhere {
+                certificate,
+                trust_anchor_arn,
+                profile_arn,
+            } => certificate.session_request(
+                &self.endpoint,
+                &self.region,
+                &super::roles_anywhere::SessionFor {
+                    role_arn: &self.arn,
+                    trust_anchor_arn,
+                    profile_arn,
+                },
+                SystemTime::now(),
+            )?,
+        };
         let response = self.client.execute(request).await.map_err(|e| e.to_string())?;
         let status = response.status();
         let body = response.into_body().bytes().await.map_err(|e| e.to_string())?;
         let body = String::from_utf8_lossy(&body);
+        let service = match self.grant {
+            Grant::Sts { .. } => "STS",
+            Grant::RolesAnywhere { .. } => "Roles Anywhere",
+        };
         if !status.is_success() {
-            let start: String = body.chars().take(400).collect();
-            return Err(format!("STS answered {status}: {start}"));
+            return Err(format!(
+                "{service} answered {status}: {}",
+                crate::io::http::said(body.as_bytes())
+            ));
         }
-        read_assumed(&body)
+        match self.grant {
+            Grant::Sts { .. } => read_assumed(&body),
+            Grant::RolesAnywhere { .. } => super::roles_anywhere::read_session(&body),
+        }
     }
 }
 
@@ -1179,7 +1356,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::{AwsSignIn, SecretRef};
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {
@@ -1356,6 +1533,164 @@ mod tests {
             gcp(Some("s3nsapis.fr"), Some("https://gcs.example"), None).1,
             Some("https://gcs.example".to_string())
         );
+    }
+
+    /// With Roles Anywhere, a worker with no AWS credentials of its own asks for a session with its certificate,
+    /// signs with what comes back, and asks again only once that nears its expiry.
+    #[test]
+    fn a_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+        let chain = params.self_signed(&key).unwrap().pem();
+        let secrets = crate::io::secrets::tests::holding_certificate(chain, key.serialize_pem());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 8192];
+                let n = std::io::Read::read(&mut stream, &mut request).unwrap();
+                let _ = asked.send(String::from_utf8_lossy(&request[..n]).to_string());
+                let body = json!({"credentialSet": [{"credentials": {
+                    "accessKeyId": "ASIAROLE", "secretAccessKey": "s", "sessionToken": "t",
+                    "expiration": "2999-01-01T00:00:00Z"}}]})
+                .to_string();
+                let answer = format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                std::io::Write::write_all(&mut stream, answer.as_bytes()).unwrap();
+            }
+        });
+        let access = S3Access {
+            region: Some("us-east-1".to_string()),
+            auth_endpoint: Some(address),
+            sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
+                arn: "arn:aws:iam::123456789012:role/writer".to_string(),
+                by: AssumedBy::RolesAnywhere {
+                    certificate: "acme".to_string(),
+                    trust_anchor_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta".to_string(),
+                    profile_arn: "arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p".to_string(),
+                },
+            }),
+            ..S3Access::default()
+        };
+        let runtime = runtime().unwrap();
+        let aws = Aws::new(&access, None, &secrets, &runtime).unwrap();
+        for _ in 0..2 {
+            let credential = runtime.block_on(aws.credentials.get_credential()).unwrap();
+            assert_eq!(credential.key_id, "ASIAROLE");
+        }
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /sessions "), "{request}");
+        assert_eq!(
+            request.to_lowercase().matches("\r\nhost: ").count(),
+            1,
+            "expected one Host header, the one signed, in {request}"
+        );
+        assert!(
+            request.contains("AWS4-X509-ECDSA-SHA256 Credential=") && request.contains("/eu-west-2/rolesanywhere/"),
+            "signed for the trust anchor's region: {request}"
+        );
+        assert!(
+            request.contains(r#""roleArn":"arn:aws:iam::123456789012:role/writer""#),
+            "{request}"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "the session is kept until it nears expiry"
+        );
+    }
+
+    /// A signer that signs nothing.
+    struct Unsigned(Connector);
+
+    impl Signing for Unsigned {
+        const CLOUD: &'static str = "test";
+
+        fn connector(&self) -> &Connector {
+            &self.0
+        }
+
+        async fn sign(&self, _: &mut http::Request<HttpRequestBody>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A server that answers `{}` to every request except a `POST /wait`, which it never answers; it says on
+    /// `waiting` when one comes.
+    fn server(waiting: std::sync::mpsc::Sender<()>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                let n = std::io::Read::read(&mut stream, &mut request).unwrap();
+                if request[..n].starts_with(b"POST /wait ") {
+                    held.push(stream);
+                    let _ = waiting.send(());
+                } else {
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    std::io::Write::write_all(&mut stream, answer).unwrap();
+                }
+            }
+        });
+        address
+    }
+
+    fn signed(address: &str) -> Signed<Unsigned> {
+        let connector = Connector {
+            tls: client_config(None, &HeldSecrets::default()).unwrap(),
+        };
+        Signed::new(Unsigned(connector), "test", address, runtime().unwrap()).unwrap()
+    }
+
+    fn post(
+        signed: &Signed<Unsigned>,
+        address: &str,
+        path: &str,
+        timeout: Duration,
+        until: Until,
+    ) -> Result<u16, String> {
+        let request = http::Request::post(format!("{address}{path}"));
+        (signed.call(request, HttpRequestBody::empty(), path, timeout, until)).map(|a| a.status.as_u16())
+    }
+
+    /// A stop ends a call waiting for messages, and no other: a call made after it that does not wait is still answered.
+    #[test]
+    fn a_stop_ends_a_call_waiting_for_messages_and_no_other() {
+        let (waiting, came) = std::sync::mpsc::channel();
+        let address = server(waiting);
+        let signed = signed(&address);
+        const LONG: Duration = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let call = s.spawn(|| post(&signed, &address, "/wait", LONG, Until::AnswerOrStop));
+            came.recv_timeout(LONG).unwrap();
+            signed.stop();
+            let stopped = call.join().unwrap().unwrap_err();
+            assert!(stopped.contains("stopped"), "{stopped}");
+        });
+        assert!(started.elapsed() < LONG, "it waited for its timeout");
+        assert_eq!(post(&signed, &address, "/answer", LONG, Until::Answer), Ok(200));
+        let unstopped = post(&signed, &address, "/wait", Duration::from_millis(200), Until::Answer).unwrap_err();
+        assert!(unstopped.contains("did not answer"), "{unstopped}");
+    }
+
+    /// A pause ends once stopped, and one begun after the stop ends at once.
+    #[test]
+    fn a_pause_ends_once_stopped() {
+        let signed = signed("http://127.0.0.1:1");
+        assert!(!signed.pause(Duration::from_millis(1)), "not stopped");
+        const LONG: Duration = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let pause = s.spawn(|| signed.pause(LONG));
+            signed.stop();
+            assert!(pause.join().unwrap(), "stopped");
+        });
+        assert!(started.elapsed() < LONG, "it paused for all of it");
+        assert!(signed.pause(LONG), "a pause after the stop ends at once");
     }
 
     /// A client speaks plain HTTP only where its caller allows it, whatever address it is handed.

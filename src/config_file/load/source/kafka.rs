@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +18,6 @@ pub struct KafkaSourceDto {
     /// `None` is an unbounded streaming source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopPositionDto>,
-    /// Unset means the worker sizes it to its memory (`worker::memory::fit`), `FetchBytes::DEFAULT` without a memory
-    /// figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetch_bytes: Option<FetchBytes>,
     /// How this source's record bytes become text. See [`EncodingLabel`].
     #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
     pub encoding: EncodingLabel,
@@ -41,14 +37,13 @@ impl SourceSpec for KafkaSourceDto {
         check_kafka_tls(&self.tls, &self.props, &format!("source {:?}", s.id), errors);
         check_encoding(&self.encoding, &s.id, errors);
         validate_kafka_props(&self.props, &format!("source {:?}", s.id), errors);
-        check_fetch_bytes(self.fetch_bytes, &s.id, errors);
         if blank(&self.brokers) {
-            errors.at("brokers").push(format!("source {:?} has no brokers", s.id));
+            errors.at("brokers").push(format!("source {:?} has no `brokers`", s.id));
         }
         if self.topics.iter().all(|t| blank(t)) {
             errors
                 .at("topics")
-                .push(format!("source {:?} subscribes to no topics", s.id));
+                .push(format!("source {:?} subscribes to no `topics`", s.id));
         }
         for topic in &self.topics {
             if let Some(Err(e)) = crate::io::kafka::topic_pattern(topic) {
@@ -60,26 +55,22 @@ impl SourceSpec for KafkaSourceDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             brokers,
             topics,
             group_id,
-            tls,
+            tls: _,
             start,
             stop,
-            fetch_bytes,
-            encoding,
+            encoding: _,
             schema_registry: _,
             read: _,
             props,
         } = self;
         SourceKind::Kafka(KafkaSourceConfig {
-            tls: to_tls(tls, of, Side::Client),
-            fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
-            // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
-            encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
+            fetch_bytes: crate::io::settings::DEFAULT_FETCH_BYTES,
             props: to_kafka_props(props),
             brokers: brokers.clone(),
             topics: topics.clone(),
@@ -121,6 +112,12 @@ impl SourceSpec for KafkaSourceDto {
         self.schema_registry.iter().map(SchemaRegistryDto::url).collect()
     }
 
+    fn dials(&self) -> Vec<String> {
+        std::iter::once(self.brokers.clone())
+            .chain(self.urls().into_iter().map(|(_, url)| url.to_string()))
+            .collect()
+    }
+
     fn tls(&self) -> Option<TlsDto> {
         Some(self.tls.clone())
     }
@@ -138,6 +135,6 @@ impl SourceSpec for KafkaSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 }

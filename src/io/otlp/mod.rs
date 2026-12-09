@@ -16,23 +16,28 @@ use std::sync::Arc;
 use prost::Message as _;
 
 use super::hec::Filed;
+use crate::core::buffer::BufferPool;
+use crate::core::column::{Column, DataType};
 use crate::core::variant;
-use crate::plan::topology::Signal;
+use crate::format::bytes_text::BytesForm;
+use crate::format::tag::Tag;
+use crate::format::typed::{self, TypedBuilder};
+use crate::plan::fields::{Entry, Signal};
 
 pub mod export;
 mod json;
 mod logs;
 mod metrics;
-mod rows;
+pub(crate) mod rows;
 mod traces;
 
 /// The keys of [`Filed`] this module fills, each by the `__source` field it is read as, and each left out when empty.
 /// `resource` is the resource's attributes, and `scope.attributes` the scope's, each an object in `core::variant`'s
 /// encoding; `scope.name` and `scope.version` are text.
-pub const RESOURCE: &str = "resource";
-pub const SCOPE_NAME: &str = "scope.name";
-pub const SCOPE_VERSION: &str = "scope.version";
-pub const SCOPE_ATTRIBUTES: &str = "scope.attributes";
+pub(crate) const RESOURCE: &str = "resource";
+pub(crate) const SCOPE_NAME: &str = "scope.name";
+pub(crate) const SCOPE_VERSION: &str = "scope.version";
+pub(crate) const SCOPE_ATTRIBUTES: &str = "scope.attributes";
 
 /// Where an OTLP/HTTP exporter sends `signal`.
 pub fn http_path(signal: Signal) -> &'static str {
@@ -53,11 +58,11 @@ pub fn grpc_path(signal: Signal) -> &'static str {
 }
 
 /// The `Content-Type` of a gRPC request and its answer.
-pub const GRPC_CONTENT_TYPE: &str = "application/grpc";
+pub(crate) const GRPC_CONTENT_TYPE: &str = "application/grpc";
 
 /// Whether a request's `Content-Type` is gRPC's: `application/grpc`, or that with a `+` naming its message encoding,
 /// which for OTLP is `+proto`.
-pub fn is_grpc(content_type: Option<&str>) -> bool {
+pub(crate) fn is_grpc(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|named| {
         let named = named.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         named == GRPC_CONTENT_TYPE || named == "application/grpc+proto"
@@ -65,10 +70,10 @@ pub fn is_grpc(content_type: Option<&str>) -> bool {
 }
 
 /// The bytes before each gRPC message: whether it is compressed, then its length, big-endian.
-pub const GRPC_PREFIX: usize = 5;
+pub(crate) const GRPC_PREFIX: usize = 5;
 
 /// `message` as gRPC sends it, uncompressed.
-pub fn grpc_framed(message: &[u8]) -> Vec<u8> {
+pub(crate) fn grpc_framed(message: &[u8]) -> Vec<u8> {
     let length = u32::try_from(message.len()).expect("an answer is far below 4 GiB");
     let mut framed = Vec::with_capacity(GRPC_PREFIX + message.len());
     framed.push(0);
@@ -88,7 +93,7 @@ pub enum Encoding {
 impl Encoding {
     /// What a request's `Content-Type` names: `application/x-protobuf` or `application/json`, in any case and with any
     /// parameters. `None` for anything else, or none given.
-    pub fn of(content_type: Option<&str>) -> Option<Encoding> {
+    pub(crate) fn of(content_type: Option<&str>) -> Option<Encoding> {
         let named = content_type?.split(';').next()?.trim();
         [Encoding::Protobuf, Encoding::Json]
             .into_iter()
@@ -105,7 +110,7 @@ impl Encoding {
 
 /// The body of a 200: an `Export*ServiceResponse` with no `partialSuccess`, which OTLP leaves unset for a request it
 /// took whole. In protobuf, a message with nothing set is no bytes, whatever the signal.
-pub fn delivered(encoding: Encoding) -> Vec<u8> {
+pub(crate) fn delivered(encoding: Encoding) -> Vec<u8> {
     match encoding {
         Encoding::Protobuf => Vec::new(),
         Encoding::Json => b"{}".to_vec(),
@@ -128,7 +133,7 @@ pub fn code(http: u16) -> i32 {
 
 /// The body of a refusal answered with HTTP status `http`: a `google.rpc.Status` with `message` and the gRPC code
 /// nearest `http`, as OTLP/HTTP answers a failure.
-pub fn status(http: u16, message: &str, encoding: Encoding) -> Vec<u8> {
+pub(crate) fn status(http: u16, message: &str, encoding: Encoding) -> Vec<u8> {
     let code = code(http);
     match encoding {
         Encoding::Protobuf => Status {
@@ -160,17 +165,137 @@ pub enum Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row(pub Vec<Option<Cell>>);
 
-impl Row {
-    /// Bytes it holds, for the inbox's accounting.
-    pub fn size(&self) -> usize {
-        (self.0.iter().flatten())
-            .map(|cell| match cell {
-                Cell::Int(_) | Cell::Float(_) => size_of::<i64>(),
-                Cell::Bool(_) => 1,
-                Cell::Text(text) => text.len(),
-                Cell::Variant(bytes) => bytes.len(),
+/// The records a batch of requests holds, in one chunk.
+pub(crate) struct Decoded {
+    /// Their rows, each filed under its resource and scope where its protocol files records.
+    pub(crate) chunk: crate::io::RecordChunk,
+    /// Each record's request, by its place in the batch, ascending.
+    pub(crate) payload: Vec<u32>,
+    /// Each record of nulls that stands for a request that did not read, by its row, and why.
+    pub(crate) unread: Vec<(u32, String)>,
+}
+
+/// `requests` of `signal`, each a body and the content type it was sent as, decoded into records of `fields`.
+pub(crate) fn decode<'r>(
+    signal: Signal,
+    fields: &[(Entry, DataType)],
+    requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
+    pool: &mut BufferPool,
+) -> Decoded {
+    decode_each(fields, requests, true, pool, |body, content_type, push| {
+        let encoding = Encoding::of(content_type).ok_or_else(|| match content_type {
+            Some(content_type) => format!("an export is sent as {content_type}, which is none OTLP takes"),
+            None => "an export is sent with no content type".to_string(),
+        })?;
+        // A receiver refuses a request that would decode past what it takes before it takes it, so decoding sets no
+        // bound of its own.
+        let mut export = Export::read(signal, encoding, body, usize::MAX)?;
+        while let Some((row, under)) = export.next_record() {
+            push(&row, Some(under));
+        }
+        Ok(())
+    })
+}
+
+/// `requests` decoded into records of `fields` by `read`. `read` pushes each record a body holds, with what it is
+/// filed under when `files`, or says why the body does not read. A body that does not read is one record of nulls.
+pub(crate) fn decode_each<'r>(
+    fields: &[(Entry, DataType)],
+    requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
+    files: bool,
+    pool: &mut BufferPool,
+    mut read: impl FnMut(&[u8], Option<&str>, &mut dyn FnMut(&Row, Option<Arc<Filed>>)) -> Result<(), String>,
+) -> Decoded {
+    // A request's records copy what they share, as a series' labels into each of its samples, so they may hold far
+    // more than the request: they are counted against the budget as they are made.
+    let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
+    let mut rows = Columns::new(fields, pool);
+    let (mut filed, mut payload, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    let unfiled: Arc<Filed> = Arc::default();
+    for (at, (body, content_type)) in requests.enumerate() {
+        let before = rows.rows();
+        let mut push = |row: &Row, under: Option<Arc<Filed>>| {
+            rows.push(row, pool);
+            filed.extend(under);
+            crate::core::buffer::check();
+        };
+        if let Err(why) = read(body, content_type, &mut push) {
+            rows.push_null();
+            unread.push((before as u32, why));
+        }
+        if files {
+            filed.resize(rows.rows(), unfiled.clone());
+        }
+        payload.resize(rows.rows(), at as u32);
+    }
+    let chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
+    let chunk = crate::io::hec::with_filed(chunk, &filed);
+    Decoded { chunk, payload, unread }
+}
+
+/// The columns of a record of `fields`, written a row at a time as each record is made, so no record is held once it
+/// is written.
+pub(crate) struct Columns {
+    /// Each field's builder, and whether its `Cell::Int` is a time.
+    builders: Vec<(TypedBuilder, bool)>,
+    rows: usize,
+}
+
+impl Columns {
+    pub(crate) fn new(fields: &[(Entry, DataType)], pool: &mut BufferPool) -> Columns {
+        Columns {
+            builders: (fields.iter())
+                .map(|(_, ty)| (TypedBuilder::new(ty, None, 0, 0, pool), *ty == DataType::DateTime))
+                .collect(),
+            rows: 0,
+        }
+    }
+
+    /// Rows written so far.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Writes `row` as the next row. Unwinds with `OverBudget` where `pool`'s budget refuses the room the columns need.
+    pub(crate) fn push(&mut self, row: &Row, pool: &mut BufferPool) {
+        for ((b, time), cell) in self.builders.iter_mut().zip(&row.0) {
+            let tag;
+            let cell = match cell {
+                None => continue,
+                Some(Cell::Text(text)) => typed::Cell::Text { text, quoted: true },
+                Some(Cell::Variant(bytes)) => typed::Cell::Variant(crate::core::variant::Encoded::check(bytes)),
+                Some(Cell::Int(i)) => {
+                    tag = if *time { Tag::DateTime(*i) } else { Tag::I64(*i) };
+                    typed::Cell::Tag(&tag)
+                }
+                Some(Cell::Float(f)) => {
+                    tag = Tag::F64(*f);
+                    typed::Cell::Tag(&tag)
+                }
+                Some(Cell::Bool(v)) => {
+                    tag = Tag::Bool(*v);
+                    typed::Cell::Tag(&tag)
+                }
+            };
+            b.set(self.rows, cell, pool);
+        }
+        self.rows += 1;
+    }
+
+    /// Writes a row of nulls.
+    pub(crate) fn push_null(&mut self) {
+        self.rows += 1;
+    }
+
+    pub(crate) fn finish(self, pool: &mut BufferPool) -> Vec<Column> {
+        (self.builders.into_iter())
+            .map(|(b, _)| {
+                let (column, failed) = b.finish(self.rows, pool);
+                // Each decoder writes cells of the types its signal's record declares.
+                assert!(failed.is_empty(), "a row's cell is not its field's type: {failed:?}");
+                column
             })
-            .sum()
+            .collect()
     }
 }
 
@@ -178,7 +303,7 @@ impl Row {
 /// or why it is not one. A message in a repeated field costs its struct twice over, for the room a vector grows into,
 /// and the first in each field four times, the least room a vector takes; one in a singular field is inside its
 /// parent's; and each string or bytes value costs its length.
-pub fn decoded_size(signal: Signal, body: &[u8]) -> Result<usize, String> {
+pub(crate) fn decoded_size(signal: Signal, body: &[u8]) -> Result<usize, String> {
     let mut size = body.len();
     let walked = match signal {
         Signal::Logs => walk(body, Kind::Signal(logs::Kind::Request), 0, &mut size),
@@ -189,13 +314,36 @@ pub fn decoded_size(signal: Signal, body: &[u8]) -> Result<usize, String> {
     Ok(size)
 }
 
+/// What a request of `signal` in `encoding` holds at most while it is decoded, read from its wire form, or why it
+/// does not read.
+fn peak(signal: Signal, encoding: Encoding, body: &[u8]) -> Result<usize, String> {
+    match encoding {
+        Encoding::Protobuf => decoded_size(signal, body),
+        Encoding::Json => Ok(json_peak(signal, body)),
+    }
+}
+
+fn past(peak: usize, limit: usize) -> String {
+    format!("an export holds up to {peak} bytes while it is decoded, and a request decodes within {limit}")
+}
+
+/// Why a request of `signal` in `encoding` holds more while it is decoded than `limit`, read from its wire form
+/// without decoding it, so a receiver refuses it before it takes it. `None` when it decodes within `limit`, and when it
+/// does not read, which decoding notes.
+pub(crate) fn too_large(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Option<String> {
+    peak(signal, encoding, body)
+        .ok()
+        .filter(|&peak| peak > limit)
+        .map(|peak| past(peak, limit))
+}
+
 /// What reading an OTLP JSON body of `signal` holds at once, at most: the body, the text it holds copied out of it,
 /// and the messages it is read into. A string with an escape is read into a buffer that grows by doubling, so text
 /// copied out takes twice the body at most. Every message is an object, so each `{` makes one at most. A vector of n elements
 /// takes room for 2n + 2 at most, the least it takes being four, so each element takes twice its struct and each
 /// vector, which opens at a `[`, twice its largest struct again. A repeated number is eight bytes, and follows a `[`
 /// or a `,`.
-pub fn json_peak(signal: Signal, body: &[u8]) -> usize {
+pub(crate) fn json_peak(signal: Signal, body: &[u8]) -> usize {
     let largest = match signal {
         Signal::Logs => largest::<logs::Kind>(),
         Signal::Metrics => largest::<metrics::Kind>(),
@@ -259,7 +407,7 @@ impl Export {
 
     /// The same request in OTLP's JSON encoding, or why it does not read. Fields are read by their camelCase name or
     /// their protobuf name, and fields this module does not know are skipped, as OTLP asks of a receiver.
-    pub fn json(signal: Signal, body: &[u8]) -> Result<Export, String> {
+    pub(crate) fn json(signal: Signal, body: &[u8]) -> Result<Export, String> {
         json::request(body, |r| {
             Ok(match signal {
                 Signal::Logs => Export::Logs(logs::Logs::json(r)?),
@@ -269,8 +417,22 @@ impl Export {
         })
     }
 
+    /// A request of `signal` in `encoding`, decoded, or why it does not decode within `limit` bytes: what decoding
+    /// holds at once is read from its wire form first, and a request that would hold more is not decoded.
+    pub fn read(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Result<Export, String> {
+        let peak = peak(signal, encoding, body)?;
+        if peak > limit {
+            return Err(past(peak, limit));
+        }
+        match encoding {
+            Encoding::Protobuf => Export::protobuf(signal, body),
+            Encoding::Json => Export::json(signal, body),
+        }
+    }
+
     /// What this request holds decoded, as [`decoded_size`] reads it from its wire form.
-    pub fn decoded_size(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn decoded_size(&self) -> usize {
         let (signal, body) = match self {
             Export::Logs(logs) => (Signal::Logs, logs.encoded()),
             Export::Metrics(metrics) => (Signal::Metrics, metrics.encoded()),
@@ -366,27 +528,9 @@ struct KeyValue {
     value: Option<AnyValue>,
 }
 
-/// Items under their scopes under their resources, as a request nests them.
-type Nested<T> = Vec<(Resource, Vec<(InstrumentationScope, Vec<T>)>)>;
-
-/// `resources` as a request's list of them: each scope's items made one message by `scope`, and each resource's
-/// scopes one by `resource`.
-fn nest<T, S, R>(
-    resources: Nested<T>,
-    scope: impl Fn(Option<InstrumentationScope>, Vec<T>) -> S,
-    resource: impl Fn(Option<Resource>, Vec<S>) -> R,
-) -> Vec<R> {
-    (resources.into_iter())
-        .map(|(r, scopes)| {
-            let scopes = (scopes.into_iter()).map(|(s, items)| scope(Some(s), items)).collect();
-            resource(Some(r), scopes)
-        })
-        .collect()
-}
-
 /// The messages `walk` reads, by what each field holds: those every signal shares, and its own.
 #[derive(Clone, Copy)]
-enum Kind<S> {
+pub(crate) enum Kind<S> {
     Signal(S),
     Resource,
     Scope,
@@ -397,7 +541,7 @@ enum Kind<S> {
 }
 
 /// A signal's own messages, as `walk` reads them.
-trait Shape: Copy + Sized + 'static {
+pub(crate) trait Shape: Copy + Sized + 'static {
     /// Every message of the signal.
     const ALL: &'static [Self];
     fn size(self) -> usize;
@@ -413,7 +557,7 @@ trait Shape: Copy + Sized + 'static {
 
 /// How a repeated number is written on the wire.
 #[derive(Clone, Copy)]
-enum Number {
+pub(crate) enum Number {
     Varint,
     Fixed64,
 }
@@ -444,6 +588,14 @@ impl<S: Shape> Kind<S> {
     }
 }
 
+/// The bytes `message`, of shape `shape`, holds once decoded, besides its own struct, counted from its wire form
+/// without decoding it.
+pub(crate) fn held<S: Shape>(message: &[u8], shape: S) -> Result<usize, String> {
+    let mut size = 0;
+    walk(message, Kind::Signal(shape), 0, &mut size)?;
+    Ok(size)
+}
+
 /// Prost's own limit, past which it refuses a body.
 const MAX_DEPTH: usize = 100;
 
@@ -458,20 +610,29 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
     let mut met = 0u64;
     while !message.is_empty() {
         let (tag, wire) = decode_key(&mut message).map_err(|e| e.to_string())?;
-        // A repeated number's vector takes eight bytes for each, and as much again of spare room at most.
         let number = match kind {
             Kind::Signal(s) => s.numbers(tag),
             _ => None,
         };
-        let numbers = |n: usize| 16 * n * usize::from(number.is_some());
+        let bit = 1 << tag.min(63);
+        // A repeated number's vector takes eight bytes for each and as much again of spare room at most, and a vector of
+        // one number takes room for four: sixteen more, counted once for each vector.
+        let numbers = |n: usize, met: &mut u64| match number {
+            Some(_) if n > 0 => {
+                let first = *met & bit == 0;
+                *met |= bit;
+                16 * n + 16 * usize::from(first)
+            }
+            _ => 0,
+        };
         let skip = match wire {
             WireType::Varint => {
                 decode_varint(&mut message).map_err(|e| e.to_string())?;
-                *size = size.saturating_add(numbers(1));
+                *size = size.saturating_add(numbers(1, &mut met));
                 0
             }
             WireType::SixtyFourBit => {
-                *size = size.saturating_add(numbers(1));
+                *size = size.saturating_add(numbers(1, &mut met));
                 8
             }
             WireType::ThirtyTwoBit => 4,
@@ -484,8 +645,8 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
                 let (field, rest) = message.split_at(len);
                 if let Some((inner, repeated)) = kind.field(tag) {
                     if repeated {
-                        let first = met & (1 << tag.min(63)) == 0;
-                        met |= 1 << tag.min(63);
+                        let first = met & bit == 0;
+                        met |= bit;
                         let slots = if first { 4 } else { 2 };
                         *size = size.saturating_add(slots * inner.size());
                     }
@@ -497,7 +658,7 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
                         Some(Number::Fixed64) => field.len() / 8,
                         None => 0,
                     };
-                    *size = size.saturating_add(numbers(count));
+                    *size = size.saturating_add(numbers(count, &mut met));
                 }
                 message = rest;
                 0
@@ -648,13 +809,7 @@ fn put_pairs(out: &mut Vec<u8>, pairs: &[KeyValue]) {
 
 /// A trace or span ID as hex, where it is one: `len` bytes, not all zero. Any other value names no trace or span.
 fn id(bytes: &[u8], len: usize) -> Option<String> {
-    (bytes.len() == len && bytes.iter().any(|b| *b != 0)).then(|| hex(bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    crate::ops::hashops::to_hex(bytes, &mut out);
-    String::from_utf8(out).expect("hex digits are ASCII")
+    (bytes.len() == len && bytes.iter().any(|b| *b != 0)).then(|| BytesForm::Hex.text(bytes))
 }
 
 /// What the tests of each signal read records with.
@@ -666,9 +821,13 @@ mod testing {
 
     /// A variant as JSON that keeps its type: an i64 an integer, an f64 a float, bytes `"bytes:<hex>"` and a datetime
     /// `"datetime:<micros>"`.
-    pub fn shown(encoded: &[u8]) -> Value {
+    pub(crate) fn shown(encoded: &[u8]) -> Value {
+        shown_value(variant::Encoded::check(encoded))
+    }
+
+    fn shown_value(v: variant::Encoded) -> Value {
         use variant::Value as V;
-        match variant::read(encoded) {
+        match variant::read(v) {
             V::Null => Value::Null,
             V::Bool(b) => b.into(),
             V::I64(i) => i.into(),
@@ -677,26 +836,28 @@ mod testing {
                 None => format!("f64:{f}").into(),
             },
             V::Str(s) => s.into(),
-            V::Bytes(b) => format!("bytes:{}", hex(b)).into(),
+            V::Bytes(b) => format!("bytes:{}", BytesForm::Hex.text(b)).into(),
             V::DateTime(micros) => format!("datetime:{micros}").into(),
-            V::Array(items) => Value::Array(items.map(shown).collect()),
-            V::Object(entries) => Value::Object(entries.map(|(k, v)| (k.to_string(), shown(v))).collect()),
+            V::Array(items) => Value::Array(items.map(shown_value).collect()),
+            V::Object(entries) => Value::Object(entries.map(|(k, v)| (k.to_string(), shown_value(v))).collect()),
             other => panic!("not written here: {other:?}"),
         }
     }
 
-    /// A row as JSON by its signal's field names, leaving out its nulls: a time an integer of microseconds, and a
+    /// A row as JSON, each field under its name's keys, leaving out its nulls: a time an integer of microseconds, and a
     /// variant as [`shown`].
-    pub fn row_json(signal: Signal, row: &Row) -> Value {
-        let meta = crate::plan::topology::SourceMeta::otlp(signal);
+    pub(crate) fn row_json(signal: Signal, row: &Row) -> Value {
+        let meta = crate::plan::fields::SourceMeta::otlp(signal);
         assert_eq!(
             row.0.len(),
             meta.record().len(),
             "a {} row has its record's fields",
             signal.name()
         );
-        let fields = (meta.record().iter().zip(&row.0)).filter_map(|((name, _), cell)| {
-            let value = match cell.as_ref()? {
+        let mut fields = Map::new();
+        for ((name, _), cell) in meta.fields().zip(&row.0) {
+            let Some(cell) = cell else { continue };
+            let value = match cell {
                 Cell::Int(i) => (*i).into(),
                 Cell::Float(f) => match serde_json::Number::from_f64(*f) {
                     Some(n) => Value::Number(n),
@@ -706,17 +867,17 @@ mod testing {
                 Cell::Text(t) => t.clone().into(),
                 Cell::Variant(v) => shown(v),
             };
-            Some((name.to_string(), value))
-        });
-        Value::Object(fields.collect())
+            crate::config_file::put_path(&mut fields, name, value);
+        }
+        Value::Object(fields)
     }
 
-    pub fn filed_as(filed: &Filed, key: &str) -> Option<Value> {
+    pub(crate) fn filed_as(filed: &Filed, key: &str) -> Option<Value> {
         filed.iter().find(|(k, _)| k == key).map(|(_, v)| shown(v))
     }
 
     /// The scope a record is filed under, as one object of what it names.
-    pub fn scope_of(filed: &Filed) -> Option<Value> {
+    pub(crate) fn scope_of(filed: &Filed) -> Option<Value> {
         let mut scope = Map::new();
         for (key, value) in filed {
             match key.as_str() {
@@ -731,19 +892,19 @@ mod testing {
         (!scope.is_empty()).then_some(Value::Object(scope))
     }
 
-    pub fn kv(key: &str, value: Any) -> KeyValue {
+    pub(crate) fn kv(key: &str, value: Any) -> KeyValue {
         KeyValue {
             key: key.to_string(),
             value: Some(AnyValue { value: Some(value) }),
         }
     }
 
-    pub fn text(s: &str) -> Any {
+    pub(crate) fn text(s: &str) -> Any {
         Any::String(s.to_string())
     }
 
     /// Every record of `export`.
-    pub fn all(mut export: Export) -> Vec<(Row, Arc<Filed>)> {
+    pub(crate) fn all(mut export: Export) -> Vec<(Row, Arc<Filed>)> {
         std::iter::from_fn(|| export.next_record()).collect()
     }
 }
@@ -850,17 +1011,27 @@ mod tests {
         );
     }
 
+    /// A receiver refuses an export that holds more while it is decoded than its limit before it takes it, in either
+    /// encoding, and takes one that does not read, which decoding notes.
     #[test]
-    fn a_row_holds_what_its_cells_do() {
-        let row = Row(vec![
-            Some(Cell::Int(1)),
+    fn too_large_reads_what_an_export_holds_decoded_from_its_wire_form() {
+        let body = br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{},{},{}]}]}]}"#;
+        let peak = json_peak(Signal::Logs, body);
+        assert_eq!(too_large(Signal::Logs, Encoding::Json, body, peak), None);
+        let why = too_large(Signal::Logs, Encoding::Json, body, peak - 1).expect("one byte short");
+        assert!(why.contains("while it is decoded"), "{why}");
+        let export = Export::json(Signal::Logs, body).unwrap();
+        let wire = match &export {
+            Export::Logs(logs) => logs.encoded(),
+            _ => unreachable!("a logs export"),
+        };
+        let size = decoded_size(Signal::Logs, &wire).unwrap();
+        assert_eq!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size), None);
+        assert!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size - 1).is_some());
+        assert_eq!(
+            too_large(Signal::Logs, Encoding::Protobuf, &wire[..wire.len() - 1], 0),
             None,
-            Some(Cell::Float(1.5)),
-            Some(Cell::Bool(true)),
-            Some(Cell::Text("abc".into())),
-            Some(Cell::Variant(vec![0; 7])),
-        ]);
-        assert_eq!(row.size(), 8 + 8 + 1 + 3 + 7);
-        assert_eq!(Row::default().size(), 0);
+            "does not read"
+        );
     }
 }

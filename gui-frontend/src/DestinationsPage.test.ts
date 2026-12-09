@@ -29,9 +29,9 @@ const sftp = (): Extract<ObjectDestination, { type: 'sftp' }> => ({
 describe('the object Advanced marker', () => {
   it('is off at the defaults', () => {
     expect(objectModified(s3())).toBe(false);
-    expect(objectModified({ ...s3(), compression: 'gzip', maxObjectBytes: 64 * 1024 * 1024 })).toBe(
-      false,
-    );
+    expect(
+      objectModified({ ...s3(), compression: 'gzip', maxObjectBytes: 512 * 1024 * 1024 }),
+    ).toBe(false);
   });
 
   it('is on for an access field, the KMS key or a shared setting it hides', () => {
@@ -76,6 +76,14 @@ describe('the HTTP Advanced marker', () => {
     expect(httpModified({ ...http(), maxRequestBytes: '1 MiB' })).toBe(true);
     expect(httpModified({ ...http(), maxRequestBytes: '4 MiB' })).toBe(false);
     expect(httpModified({ ...http(), stallAfterSecs: 5 })).toBe(true);
+  });
+
+  it('is on for a zone URL, on each kind that shows one', () => {
+    const zoneUrls = { 'us-east-1a': 'https://a' };
+    expect(httpModified({ ...http(), zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'o', type: 'otlp', url: 'https://x', zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'p', type: 'prometheus', url: 'https://x', zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'p', type: 'prometheus', url: 'https://x' })).toBe(false);
   });
 });
 

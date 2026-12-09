@@ -19,8 +19,8 @@ import type { KafkaProps } from './api';
 const kafka = {
   tlsProps: new Set(['ssl.ca.location']),
   reserved: new Map([
-    ['group.id', "set from this source's `groupId` field"],
-    ['max.poll.interval.ms', "caps each destination's `stallAfterSecs` field"],
+    ['group.id', "set from this source's `group id` field"],
+    ['queue.buffering.max.kbytes', "sized to the worker's memory"],
   ]),
 };
 describe('the security section', () => {
@@ -152,10 +152,10 @@ describe('what a save refuses', () => {
 
   it('refuses the properties the leader reserves, as the leader spells them', () => {
     expect(propertyRefusal('group.id', false, false, kafka)).toBe(
-      "smeltr owns this: set from this source's group id field",
+      "smeltr owns this: set from this source's `group id` field",
     );
-    expect(propertyRefusal('max.poll.interval.ms', false, false, kafka)).toBe(
-      "smeltr owns this: caps each destination's stall after field",
+    expect(propertyRefusal('queue.buffering.max.kbytes', false, false, kafka)).toBe(
+      "smeltr owns this: sized to the worker's memory",
     );
     expect(propertyRefusal('GROUP.ID', false, false, kafka)).toBeUndefined();
   });

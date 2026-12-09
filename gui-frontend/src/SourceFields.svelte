@@ -23,8 +23,16 @@
   import LineBreakerField from './LineBreakerField.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
-  import BytesInput from './BytesInput.svelte';
-  import { headerValueRefusal, tlsSet } from './http';
+  import LimitedInput from './LimitedInput.svelte';
+  import {
+    headerRefusal,
+    headerValueRefusal,
+    httpSignIn,
+    tlsSet,
+    type HttpApiSource,
+    type HttpSignIn,
+  } from './http';
+  import { validationContext } from './validation.svelte';
   import {
     currentScope,
     SHARED_SCOPE,
@@ -32,7 +40,6 @@
     type SourceDto,
     type KafkaFacts,
     type SecretDto,
-    type ApiRecords,
     type OtlpSignal,
     type ListStart,
     type Framing,
@@ -40,8 +47,7 @@
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
-  import { numberOrUnset } from './page';
-  import { byteCount, exactBytes } from './bytes';
+  import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
     LEVELS,
@@ -60,6 +66,7 @@
     type ObjectSource,
     type ReceiverSource,
     type StreamSource,
+    typeOf,
   } from './sources';
 
   let {
@@ -100,7 +107,6 @@
       hasProps(s) ||
       (s.type === 'kafka' && (s.groupId ?? '') !== '') ||
       (s.type === 'eventHubs' && accessModified('eventHubs', s)) ||
-      byteCount(s.fetchBytes, LIMITS.fetchBytes.default) !== LIMITS.fetchBytes.default ||
       (s.encoding ?? 'auto') !== 'auto'
     );
   }
@@ -109,7 +115,8 @@
   function listingSourceModified(s: ListingSource): boolean {
     return (
       accessModified(LISTING_STORE[s.type], s) ||
-      listingModified(s) ||
+      listingModified(s, LISTED[s.type].readWhen) ||
+      framingSet(s) ||
       (s.encoding ?? 'auto') !== 'auto'
     );
   }
@@ -122,35 +129,61 @@
       (s.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
       (s.type === 'httpApi' && (s.sinceOverlapSecs ?? 0) !== 0) ||
       ((s.type === 'oktaLogs' || s.type === 'httpApi') && s.keyId !== undefined) ||
-      (s.type === 'httpApi' && s.scope !== undefined)
+      (s.type === 'httpApi' && s.scope !== undefined) ||
+      (s.type === 'httpApi' && (s.encoding ?? 'auto') !== 'auto')
     );
   }
 
-  /** As `streamModified`, for a receiver. */
-  function receiverModified(s: ReceiverSource): boolean {
+  /** As `streamModified`, for a receiver's TLS. */
+  const receiverTlsModified = (s: ReceiverSource): boolean => overTcp(s) && tlsSet(s);
+
+  /** As `streamModified`, for a receiver's limits. */
+  function receiverLimitsModified(s: ReceiverSource): boolean {
     return (
-      tlsSet(s) ||
       (s.maxRequestBytes ?? LIMITS.receiverRequestBytes.default) !==
         LIMITS.receiverRequestBytes.default ||
-      s.answerAfterDelivery === true ||
       (overTcp(s) &&
         (s.maxConnections !== undefined ||
           s.maxConnectionsPerSender !== undefined ||
-          s.idleTimeoutSecs !== undefined)) ||
-      ((s.type === 'syslogReceiver' || s.type === 'socketReceiver') &&
+          s.idleTimeoutSecs !== undefined))
+    );
+  }
+
+  /** As `streamModified`, for the rest of a receiver's settings. */
+  function receiverModified(s: ReceiverSource): boolean {
+    return (
+      s.answerAfterDelivery === true ||
+      ((s.type === 'socketReceiver' || s.type === 'httpReceiver') &&
         (s.encoding ?? 'auto') !== 'auto') ||
-      (s.type === 'syslogReceiver' && s.lineBreaker !== undefined) ||
       (s.type === 'hecReceiver' && s.sourcetypes !== undefined)
     );
   }
 
-  /** Whether `s`'s senders connect over TCP, so it holds their connections to its connection limits. */
-  function overTcp(s: ReceiverSource): boolean {
-    return !((s.type === 'syslogReceiver' || s.type === 'socketReceiver') && s.transport === 'udp');
+  /** The fields each of a receiver's folds holds, by the names the leader's save errors use. */
+  const RECEIVER_FOLDS = {
+    tls: ['certificate', 'trustedAuthorities', 'senderFingerprints', 'senderNames', 'trustPublic'],
+    limits: ['maxRequestBytes'],
+    /** These settings are in Limits; their errors are counted there only over TCP. Over UDP they are not shown, so
+     * their errors stay in the error bar. */
+    connections: ['maxConnections', 'maxConnectionsPerSender', 'idleTimeoutSecs'],
+    advanced: ['sourcetypes', 'answerAfterDelivery', 'encoding'],
+  };
+
+  const validation = validationContext();
+  /** How many of `fields` the last save refused, so a fold folded again still says it holds an error. */
+  function refused(fields: string[]): number {
+    if (!validation) return 0;
+    const id = validation.id();
+    return fields.filter((f) => validation.validation.message(id, f) !== null).length;
   }
 
-  type SyslogReceiver = Extract<SourceDto, { type: 'syslogReceiver' }>;
+  /** Whether `s`'s senders connect over TCP, so it holds their connections to its connection limits. */
+  function overTcp(s: ReceiverSource): boolean {
+    return !(s.type === 'socketReceiver' && s.transport === 'udp');
+  }
+
   type SocketReceiver = Extract<SourceDto, { type: 'socketReceiver' }>;
+  type HttpReceiver = Extract<SourceDto, { type: 'httpReceiver' }>;
 
   /** How an Okta source signs in: as a service app or with an API token. */
   type OktaSignIn = 'serviceApp' | 'token';
@@ -171,15 +204,6 @@
     }
   }
 
-  /** How an HTTP API source signs in: with only its headers, or as an OAuth app proven by a secret or a key. */
-  type HttpSignIn = 'none' | 'secret' | 'key';
-  type HttpApiSource = Extract<SourceDto, { type: 'httpApi' }>;
-  const httpSignIn = (s: HttpApiSource): HttpSignIn =>
-    s.privateKey !== undefined
-      ? 'key'
-      : s.clientId !== undefined || s.clientSecret !== undefined
-        ? 'secret'
-        : 'none';
   /** Switching keeps only what both ways take, so the load never sees a secret beside a key. */
   function setHttpSignIn(s: SourceDto, how: HttpSignIn) {
     if (s.type !== 'httpApi') return;
@@ -221,6 +245,10 @@
     }
   }
 
+  /** Whether any of a source's framing settings is set. */
+  const framingSet = (s: FramingSettings) =>
+    [s.framing, s.lineBreaker, s.lengthPrefix, s.fixedBytes].some((v) => v !== undefined);
+
   /** As `streamModified`, for an object source. */
   function objectsModified(s: ObjectSource): boolean {
     return (
@@ -228,18 +256,10 @@
       (s.type === 'gcsPubSub' && s.pubsubEndpoint !== undefined) ||
       (s.type === 'azureBlobQueue' &&
         (s.maxDeliveries ?? LIMITS.maxDeliveries.default) !== LIMITS.maxDeliveries.default) ||
+      framingSet(s) ||
       (s.encoding ?? 'auto') !== 'auto' ||
       (s.visibilitySecs ?? LIMITS.visibilitySecs.default) !== LIMITS.visibilitySecs.default
     );
-  }
-
-  /** A whole number within `limit`'s bounds, or unset when the input is empty. */
-  function bounded(
-    input: HTMLInputElement,
-    limit: { min: number; max: number },
-  ): number | undefined {
-    const n = numberOrUnset(input);
-    return n === undefined ? undefined : Math.min(limit.max, Math.max(limit.min, Math.round(n)));
   }
 
   /** The consumer group a Kafka source with a blank group id reads as. */
@@ -259,17 +279,20 @@
   }
 </script>
 
-<!-- A stream, object, syslog or socket source's encoding: each names a label the same way. -->
+<!-- The text encoding of a source whose bytes may be any text: each names a label the same way. -->
 {#snippet encodingField(
-  source: StreamSource | ObjectSource | ListingSource | SocketReceiver | SyslogReceiver,
+  source:
+    StreamSource | ObjectSource | ListingSource | SocketReceiver | HttpReceiver | HttpApiSource,
 )}
   <!-- Avro's strings are UTF-8: the load refuses an encoding beside it. -->
   {#if !('format' in source && source.format === 'avro')}
     <Field optional field="encoding" label="encoding">
       {#snippet help()}
-        How each record's bytes become <code>_raw</code>'s text. <code>auto</code> guesses, and
-        marks the row when it guessed. <code>none</code> decodes nothing, and the record is
-        <code>__source.bytes</code> alone.
+        <code>auto</code> is recommended: it detects each payload's text encoding. Otherwise, name
+        the one the data is in, such as <code>utf-8</code> or <code>shift_jis</code>. With
+        <code>auto</code>, only a payload it does not recognize, read as Windows-1252, is marked
+        <code>GuessedEncoding</code>. <code>none</code> is for data that is not text: the record is
+        kept as bytes, with no <code>_raw</code>.
       {/snippet}
       <input
         type="text"
@@ -283,41 +306,47 @@
 
 <!-- How an object or listing source reads what it reads, and cuts text into records: each names it the same way. -->
 {#snippet objectFramingField(source: ObjectSource | ListingSource)}
-  <AvroRead value={source} stream={false} {secrets} />
   <!-- An Avro file is its own records: the load refuses a framing beside it. -->
   {#if source.format !== 'avro'}
     {@render framingField(source)}
   {/if}
 {/snippet}
 
-<!-- Where one record ends and the next starts in an object, or in what a socket receiver's sender sends. -->
-{#snippet framingField(source: FramingSettings)}
+<!-- Where one record ends and the next starts in an object, in what a socket receiver's sender sends, in an HTTP
+     receiver's request body or in an HTTP API's answer. The two HTTP kinds' own framing is object. -->
+{#snippet framingField(source: FramingSettings, kindDefault: Framing = 'lines')}
+  {@const framing = source.framing ?? kindDefault}
   <Field field="framing" label="framing">
     {#snippet help()}
       <code>lines</code>: one record per line, or per event where a line breaker cuts them.<br />
-      <code>object</code>: everything is one record, such as a JSON document a pipeline unrolls;
-      from a sender, all it sends before it hangs up.<br />
-      <code>escapedLines</code>: one record per line, unescaped as a destination with format
-      <code>bytes</code> and newlines <code>escape</code> wrote it.<br />
+      <code>object</code>: all of a stream is one record, such as a JSON document a pipeline
+      unrolls. A stream is an object source's object, a request's body, an answer, or all a sender
+      sends before it hangs up.<br />
+      <code>escapedLines</code>: one record per line, with <code>\n</code>, <code>\r</code> and
+      <code>\\</code> read back as a newline, a carriage return and a backslash. It reads back text
+      or bytes a smeltr destination wrote.<br />
       <code>lengthPrefix</code>: one record per message, each carrying its own length.<br />
-      <code>fixed</code>: one record per so many bytes.
+      <code>fixed</code>: one record per so many bytes.<br />
+      <code>syslog</code>: one record per syslog message, counted by the length before it or ended
+      by a line end, as syslog senders send it.
     {/snippet}
     <select
-      value={source.framing ?? 'lines'}
-      onchange={(e) => setFraming(source, e.currentTarget.value as Framing)}
+      value={framing}
+      onchange={(e) => setFraming(source, e.currentTarget.value as Framing, kindDefault)}
     >
       <option value="lines">lines</option>
       <option value="object">object</option>
       <option value="escapedLines">escapedLines</option>
       <option value="lengthPrefix">lengthPrefix</option>
       <option value="fixed">fixed</option>
+      <option value="syslog">syslog</option>
     </select>
   </Field>
-  {#if (source.framing ?? 'lines') === 'lines'}
+  {#if framing === 'lines' || framing === 'syslog'}
     <Nested>
       <LineBreakerField value={source.lineBreaker} onchange={(v) => (source.lineBreaker = v)} />
     </Nested>
-  {:else if source.framing === 'lengthPrefix' && source.lengthPrefix}
+  {:else if framing === 'lengthPrefix' && source.lengthPrefix}
     {@const prefix = source.lengthPrefix}
     <Nested>
       <Field field="lengthPrefix" label="length size">
@@ -337,15 +366,10 @@
         {#snippet help()}
           How many bytes of each message come before its length.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          placeholder="0"
-          value={prefix.offset ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            prefix.offset = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={prefix.offset}
+          limit={{ min: 0, default: 0 }}
+          onchange={(n) => (prefix.offset = n)}
         />
       </Field>
       <Field field="lengthPrefix" label="byte order">
@@ -382,20 +406,17 @@
         </select>
       </Field>
     </Nested>
-  {:else if source.framing === 'fixed'}
+  {:else if framing === 'fixed'}
     <Nested>
       <Field field="fixedBytes" label="record size">
         {#snippet help()}
           How many bytes every record is.
         {/snippet}
-        <input
-          type="number"
-          min="1"
-          value={source.fixedBytes ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            source.fixedBytes = n !== undefined && n >= 1 ? Math.round(n) : undefined;
-          }}
+        <LimitedInput
+          required
+          value={source.fixedBytes}
+          limit={{ min: 1 }}
+          onchange={(n) => (source.fixedBytes = n)}
         />
       </Field>
     </Nested>
@@ -446,14 +467,27 @@
   {#if source.type !== 'sftp'}
     <ConnectorAccess {store} value={source} show="credential" {secrets} />
   {/if}
-  <ListingFields value={source} noun={listed.noun} within={listed.within} show="main" />
-  {@render objectFramingField(source)}
+  <ListingFields
+    value={source}
+    noun={listed.noun}
+    within={listed.within}
+    readWhen={listed.readWhen}
+    show="main"
+  />
+  <AvroRead value={source} stream={false} {secrets} />
   {#if source.type !== 'sftp'}
     <TlsFields value={source} farEnd="source" />
   {/if}
   <Advanced label="Advanced" modified={listingSourceModified(source)}>
     <ConnectorAccess {store} value={source} show="advanced" />
-    <ListingFields value={source} noun={listed.noun} within={listed.within} show="advanced" />
+    <ListingFields
+      value={source}
+      noun={listed.noun}
+      within={listed.within}
+      readWhen={listed.readWhen}
+      show="advanced"
+    />
+    {@render objectFramingField(source)}
     {@render encodingField(source)}
   </Advanced>
 {/snippet}
@@ -485,11 +519,10 @@
     {#snippet help()}
       Seconds from the start of one poll to the start of the next.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={source.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (source.pollIntervalSecs = bounded(e.currentTarget, LIMITS.pollIntervalSecs))}
+    <LimitedInput
+      value={source.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (source.pollIntervalSecs = n)}
     />
   </Field>
 {/snippet}
@@ -555,7 +588,8 @@
       credentialName: 'Authorization',
     }}
     {secrets}
-    refusal={(_key, _credential, val) => (val === undefined ? undefined : headerValueRefusal(val))}
+    refusal={(key, _credential, val) =>
+      headerRefusal(key, source) ?? (val === undefined ? undefined : headerValueRefusal(val))}
   >
     {#snippet literalHelp()}
       Sent with every request, by name and value, committed to the config repo.
@@ -566,43 +600,7 @@
     {/snippet}
   </PropsEditor>
   {@render httpSignInFields(source)}
-  <Field field="records" label="records">
-    {#snippet help()}
-      Where an answer's records are: the whole answer is one record, each line is one, or each
-      element of a JSON array is one.
-    {/snippet}
-    <select
-      value={source.records ?? 'body'}
-      onchange={(e) => {
-        const v = e.currentTarget.value as ApiRecords;
-        source.records = v === 'body' ? undefined : v;
-        if (v !== 'array') source.recordsAt = undefined;
-      }}
-    >
-      <option value="body">body &mdash; the whole answer</option>
-      <option value="lines">lines &mdash; one per line</option>
-      <option value="array">array &mdash; one per element</option>
-    </select>
-  </Field>
-  {#if source.records === 'array'}
-    <Nested>
-      <Field optional field="recordsAt" label="records at">
-        {#snippet help()}
-          The JSON pointer to the array, such as <code>/data</code>. Empty is an answer that is the
-          array.
-        {/snippet}
-        <input
-          type="text"
-          value={source.recordsAt ?? ''}
-          oninput={(e) => {
-            if (source.type === 'httpApi')
-              source.recordsAt = e.currentTarget.value.trim() || undefined;
-          }}
-          placeholder="/data"
-        />
-      </Field>
-    </Nested>
-  {/if}
+  {@render framingField(source, 'object')}
   <Field field="followLinks" label="pages">
     {#snippet help()}
       Whether a poll follows each answer's <code>Link: rel="next"</code> to the next page, on the same
@@ -672,19 +670,15 @@
           How far before the last poll's start the since parameter asks from, for an API that
           records events late. What falls in the overlap is read twice.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          value={source.sinceOverlapSecs ?? 0}
-          oninput={(e) => {
-            if (source.type !== 'httpApi') return;
-            const n = numberOrUnset(e.currentTarget);
-            source.sinceOverlapSecs = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={source.sinceOverlapSecs}
+          limit={{ min: 0, default: 0 }}
+          onchange={(n) => source.type === 'httpApi' && (source.sinceOverlapSecs = n)}
         />
       </Field>
     {/if}
     {@render apiAdvanced(source)}
+    {@render encodingField(source)}
   </Advanced>
 {/snippet}
 
@@ -1000,15 +994,11 @@
       The port it listens on. Every worker of the group binds it, so no two receivers share one, but
       OTLP receivers of different signals may, and a UDP port is not the TCP port of that number.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max="65535"
+    <LimitedInput
       value={source.port}
-      oninput={(e) => {
-        const n = bounded(e.currentTarget, { min: 1, max: 65535 });
-        if (n !== undefined) source.port = n;
-      }}
+      limit={{ min: 1, max: 65535 }}
+      required
+      onchange={(n) => (source.port = n)}
     />
   </Field>
   {#if source.type === 'otlpReceiver'}
@@ -1031,10 +1021,10 @@
       </select>
     </Field>
   {/if}
-  {#if source.type === 'syslogReceiver' || source.type === 'socketReceiver'}
+  {#if source.type === 'socketReceiver'}
     <Field field="transport" label="transport">
       {#snippet help()}
-        What senders send over. Over UDP each datagram is one {source.type === 'syslogReceiver'
+        What senders send over. Over UDP each datagram is one {typeOf(source) === 'syslogReceiver'
           ? 'message'
           : 'record'}, without TLS. A UDP sender can't be slowed, so datagrams that arrive while the
         receiver can't take them are dropped.
@@ -1042,10 +1032,11 @@
       <select
         value={source.transport ?? 'tcp'}
         onchange={(e) => {
-          if (source.type !== 'syslogReceiver' && source.type !== 'socketReceiver') return;
+          if (source.type !== 'socketReceiver') return;
           const v = e.currentTarget.value as 'tcp' | 'udp';
           source.transport = v === 'tcp' ? undefined : v;
-          // The load refuses TLS settings and a framing under UDP, which serves no TLS and frames nothing.
+          // The load refuses TLS settings under UDP, which serves no TLS, and any framing but syslog's, which reads a
+          // datagram as one message.
           if (v === 'udp') {
             source.certificate = undefined;
             source.trustedAuthorities = undefined;
@@ -1054,8 +1045,8 @@
             source.maxConnections = undefined;
             source.maxConnectionsPerSender = undefined;
             source.idleTimeoutSecs = undefined;
+            if (source.framing !== 'syslog') setFraming(source, 'lines');
             delete source.lineBreaker;
-            if (source.type === 'socketReceiver') setFraming(source, 'lines');
           }
         }}
       >
@@ -1084,14 +1075,14 @@
       />
     </Field>
   {/if}
-  {#if source.type === 'syslogReceiver' || source.type === 'socketReceiver'}
+  {#if source.type === 'socketReceiver'}
     <Field optional field="allowFrom" label="allow from">
       {#snippet help()}
         {#if source.transport === 'udp'}
           The networks a sender may send from, each a CIDR block. Over UDP only these networks admit
           a sender, and a UDP sender's address can be spoofed.
         {:else}
-          The networks a sender may connect from, each a CIDR block. {source.type ===
+          The networks a sender may connect from, each a CIDR block. {typeOf(source) ===
           'syslogReceiver'
             ? 'Syslog carries'
             : 'What it receives carries'} no token, so the receiver needs these networks, trusted authorities,
@@ -1101,12 +1092,9 @@
       {/snippet}
       <TokenListInput
         bind:values={
-          () =>
-            ((source.type === 'syslogReceiver' || source.type === 'socketReceiver') &&
-              source.allowFrom) ||
-            [],
+          () => (source.type === 'socketReceiver' && source.allowFrom) || [],
           (cidrs) => {
-            if (source.type !== 'syslogReceiver' && source.type !== 'socketReceiver') return;
+            if (source.type !== 'socketReceiver') return;
             if (cidrs.length > 0) source.allowFrom = cidrs;
             else delete source.allowFrom;
           }
@@ -1143,124 +1131,93 @@
     </ReceiverSourcetypes>
   {/if}
   {#if source.type === 'httpReceiver'}
-    <Field field="records" label="records">
-      {#snippet help()}
-        Where a request's records are: the whole body is one record, each line is one, or each
-        element of a JSON array is one.
-      {/snippet}
-      <select
-        value={source.records ?? 'body'}
-        onchange={(e) => {
-          if (source.type !== 'httpReceiver') return;
-          const v = e.currentTarget.value as ApiRecords;
-          source.records = v === 'body' ? undefined : v;
-          if (v !== 'array') source.recordsAt = undefined;
-        }}
-      >
-        <option value="body">body &mdash; the whole body</option>
-        <option value="lines">lines &mdash; one per line</option>
-        <option value="array">array &mdash; one per element</option>
-      </select>
-    </Field>
-    {#if source.records === 'array'}
-      <Nested>
-        <Field optional field="recordsAt" label="records at">
-          {#snippet help()}
-            The JSON pointer to the array, such as <code>/events</code>. Empty is a body that is the
-            array.
-          {/snippet}
-          <input
-            type="text"
-            value={source.recordsAt ?? ''}
-            oninput={(e) => {
-              if (source.type === 'httpReceiver')
-                source.recordsAt = e.currentTarget.value.trim() || undefined;
-            }}
-            placeholder="/events"
-          />
-        </Field>
-      </Nested>
-    {/if}
+    {@render framingField(source, 'object')}
   {/if}
-  <Advanced label="Advanced" modified={receiverModified(source)}>
-    {#if !((source.type === 'syslogReceiver' || source.type === 'socketReceiver') && source.transport === 'udp')}
+  {#if overTcp(source)}
+    <Advanced
+      label="TLS"
+      modified={receiverTlsModified(source)}
+      errors={refused(RECEIVER_FOLDS.tls)}
+    >
       <TlsFields value={source} farEnd="sender" />
-    {/if}
-    {#if source.type === 'hecReceiver'}
-      <ReceiverSourcetypes value={source}>
-        {#snippet help()}
-          Where each raw request's records end, by its <code>sourcetype</code>. The first capture
-          group is required and will be dropped. A sourcetype not named here is a record per line.
-        {/snippet}
-      </ReceiverSourcetypes>
-    {/if}
+    </Advanced>
+  {/if}
+  <Advanced
+    label="Limits"
+    modified={receiverLimitsModified(source)}
+    errors={refused(RECEIVER_FOLDS.limits) +
+      (overTcp(source) ? refused(RECEIVER_FOLDS.connections) : 0)}
+  >
     <Field
       optional
       field="maxRequestBytes"
-      label={source.type === 'syslogReceiver' || source.type === 'socketReceiver'
-        ? 'message size'
-        : 'request size'}
+      label={source.type === 'socketReceiver' ? 'message size' : 'request size'}
     >
       {#snippet help()}
         {#if source.type === 's2sReceiver'}
-          The largest frame it reads, and the most one record holds, at most
-          {exactBytes(LIMITS.receiverRequestBytes.max)}.
-        {:else if source.type === 'syslogReceiver' || source.type === 'socketReceiver'}
-          The largest message it keeps, at most {exactBytes(LIMITS.receiverRequestBytes.max)}. A
-          larger one is cut to this size.
+          The largest frame it reads, and the most one record holds.
+        {:else if source.type === 'socketReceiver'}
+          The largest message it keeps. A larger one is cut to this size.
         {:else}
-          The largest request body it reads, at most {exactBytes(LIMITS.receiverRequestBytes.max)}.
-          A larger one is refused, and a body sent as gzip is held to it as it inflates.
+          The largest request body it reads. A larger one is refused, and a body sent as gzip is
+          held to it as it inflates.
         {/if}
       {/snippet}
-      <BytesInput
+      <LimitedInput
+        bytes
         value={source.maxRequestBytes}
-        fallback={LIMITS.receiverRequestBytes.default}
+        limit={LIMITS.receiverRequestBytes}
         onchange={(n) => (source.maxRequestBytes = n)}
       />
     </Field>
-    {#if source.type !== 's2sReceiver' && source.type !== 'syslogReceiver' && source.type !== 'socketReceiver'}
-      <Field field="answerAfterDelivery" label="answer after delivery">
-        {#snippet help()}
-          <p>
-            Off, the default: a request is answered as soon as it is received, so the sender never
-            waits on a destination. If the worker crashes before the records are delivered, they are
-            lost.
-          </p>
-          <p>
-            On: a request is answered only once every destination has its records, so a crash loses
-            nothing. But a destination can hold records for minutes before it delivers them, and
-            many senders give up sooner: they send the request again, the records arrive more than
-            once, and the sender can fall behind.
-          </p>
-        {/snippet}
-        <Toggle
-          bind:checked={
-            () => source.answerAfterDelivery === true,
-            (on) => (source.answerAfterDelivery = on ? true : undefined)
-          }
-          ariaLabel="answer after delivery"
-        />
-      </Field>
-    {/if}
     {#if overTcp(source)}
       {@render connectionLimits(source)}
     {/if}
-    {#if source.type === 'socketReceiver'}
-      {@render encodingField(source)}
-    {/if}
-    {#if source.type === 'syslogReceiver'}
-      {@render encodingField(source)}
-      {#if source.transport !== 'udp'}
-        <LineBreakerField
-          value={source.lineBreaker}
-          onchange={(v) => {
-            if (source.type === 'syslogReceiver') source.lineBreaker = v;
-          }}
-        />
-      {/if}
-    {/if}
   </Advanced>
+  <!-- An S2S receiver's other settings are on the form above, so its Advanced fold would be empty. -->
+  {#if source.type !== 's2sReceiver'}
+    <Advanced
+      label="Advanced"
+      modified={receiverModified(source)}
+      errors={refused(RECEIVER_FOLDS.advanced)}
+    >
+      {#if source.type === 'hecReceiver'}
+        <ReceiverSourcetypes value={source}>
+          {#snippet help()}
+            Where each raw request's records end, by its <code>sourcetype</code>. The first capture
+            group is required and will be dropped. A sourcetype not named here is a record per line.
+          {/snippet}
+        </ReceiverSourcetypes>
+      {/if}
+      {#if source.type !== 'socketReceiver'}
+        <Field field="answerAfterDelivery" label="answer after delivery">
+          {#snippet help()}
+            <p>
+              Off, the default: a request is answered as soon as it is received, so the sender never
+              waits on a destination. If the worker crashes before the records are delivered, they
+              are lost.
+            </p>
+            <p>
+              On: a request is answered only once every destination has its records, so a crash
+              loses nothing. But a destination can hold records for minutes before it delivers them,
+              and many senders give up sooner: they send the request again, the records arrive more
+              than once, and the sender can fall behind.
+            </p>
+          {/snippet}
+          <Toggle
+            bind:checked={
+              () => source.answerAfterDelivery === true,
+              (on) => (source.answerAfterDelivery = on ? true : undefined)
+            }
+            ariaLabel="answer after delivery"
+          />
+        </Field>
+      {/if}
+      {#if source.type === 'socketReceiver' || source.type === 'httpReceiver'}
+        {@render encodingField(source)}
+      {/if}
+    </Advanced>
+  {/if}
 {/snippet}
 
 <!-- How many connections a receiver holds open over TCP, and how long it keeps an idle one. -->
@@ -1273,13 +1230,11 @@
       one is closed. Empty, it may hold as many as the worker's open-file limit leaves room for,
       shared with the worker's other receivers.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.maxConnections.min}
-      max={LIMITS.maxConnections.max}
-      value={source.maxConnections ?? ''}
+    <LimitedInput
+      value={source.maxConnections}
+      limit={LIMITS.maxConnections}
       placeholder="as the worker allows"
-      oninput={(e) => (source.maxConnections = bounded(e.currentTarget, LIMITS.maxConnections))}
+      onchange={(n) => (source.maxConnections = n)}
     />
   </Field>
   <Field optional field="maxConnectionsPerSender" label="max connections per sender">
@@ -1290,17 +1245,11 @@
       comes from one address, so this limits them all together: set it only against a sender that
       takes the room others need.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max={source.maxConnections ?? LIMITS.maxConnections.max}
-      value={source.maxConnectionsPerSender ?? ''}
+    <LimitedInput
+      value={source.maxConnectionsPerSender}
+      limit={{ min: 1, max: source.maxConnections ?? LIMITS.maxConnections.max }}
       placeholder="no limit"
-      oninput={(e) =>
-        (source.maxConnectionsPerSender = bounded(e.currentTarget, {
-          min: 1,
-          max: source.maxConnections ?? LIMITS.maxConnections.max,
-        }))}
+      onchange={(n) => (source.maxConnectionsPerSender = n)}
     />
   </Field>
   <Field optional field="idleTimeoutSecs" label="idle timeout seconds">
@@ -1309,16 +1258,11 @@
       idle connection stays open as long as there is room. Some senders lose the first message they
       write to a connection the receiver closed.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      value={source.idleTimeoutSecs ?? ''}
+    <LimitedInput
+      value={source.idleTimeoutSecs}
+      limit={{ min: 1 }}
       placeholder="none"
-      oninput={(e) =>
-        (source.idleTimeoutSecs = bounded(e.currentTarget, {
-          min: 1,
-          max: Number.MAX_SAFE_INTEGER,
-        }))}
+      onchange={(n) => (source.idleTimeoutSecs = n)}
     />
   </Field>
 {/snippet}
@@ -1350,20 +1294,6 @@
           <input type="text" bind:value={source.groupId} placeholder={defaultGroupId()} />
         </Field>
       {/if}
-      <Field optional field="fetchBytes" label="fetch buffer">
-        {#snippet help()}
-          The most fetched but not yet processed data this source holds on a worker, across all its
-          partitions. Left empty, the worker sizes it from its memory.
-        {/snippet}
-        <BytesInput
-          value={source.fetchBytes}
-          fallback={LIMITS.fetchBytes.default}
-          auto
-          onchange={(n) => {
-            if (isStream(source)) source.fetchBytes = n;
-          }}
-        />
-      </Field>
       {@render encodingField(source)}
       {#if source.type === 'kafka'}
         <KafkaPropsEditor value={source} {secrets} {kafka} hasTls={tlsSet(source)} />
@@ -1413,7 +1343,7 @@
       </Field>
     {/if}
     <ConnectorAccess {store} value={source} show="credential" {secrets} />
-    {@render objectFramingField(source)}
+    <AvroRead value={source} stream={false} {secrets} />
     <TlsFields value={source} farEnd="source" />
     <Advanced label="Advanced" modified={objectsModified(source)}>
       {#if source.type === 'gcsPubSub'}
@@ -1436,18 +1366,17 @@
         </UrlField>
       {/if}
       <ConnectorAccess {store} value={source} show="advanced" />
+      {@render objectFramingField(source)}
       {@render encodingField(source)}
       <Field optional field="visibilitySecs" label="visibility seconds">
         {#snippet help()}
           How long a received message stays hidden from every other worker. A worker that dies
           holding one hands it on after this long. At most {limit.max}.
         {/snippet}
-        <input
-          type="number"
-          min={limit.min}
-          max={limit.max}
-          value={source.visibilitySecs ?? limit.default}
-          oninput={(e) => (source.visibilitySecs = bounded(e.currentTarget, limit))}
+        <LimitedInput
+          value={source.visibilitySecs}
+          {limit}
+          onchange={(n) => (source.visibilitySecs = n)}
         />
       </Field>
       {#if source.type === 'azureBlobQueue'}
@@ -1456,15 +1385,10 @@
             Times a message is received before it is moved to the queue named after this one with
             <code>-poison</code> added.
           {/snippet}
-          <input
-            type="number"
-            min={LIMITS.maxDeliveries.min}
-            max={LIMITS.maxDeliveries.max}
-            value={source.maxDeliveries ?? LIMITS.maxDeliveries.default}
-            oninput={(e) => {
-              if (source.type === 'azureBlobQueue')
-                source.maxDeliveries = bounded(e.currentTarget, LIMITS.maxDeliveries);
-            }}
+          <LimitedInput
+            value={source.maxDeliveries}
+            limit={LIMITS.maxDeliveries}
+            onchange={(n) => source.type === 'azureBlobQueue' && (source.maxDeliveries = n)}
           />
         </Field>
       {/if}
@@ -1484,7 +1408,12 @@
       {#snippet help()}
         How many seconds of each worker's own metrics go into one row.
       {/snippet}
-      <input type="number" min="1" bind:value={source.bucketSeconds} />
+      <LimitedInput
+        value={source.bucketSeconds}
+        required
+        limit={{ min: 1 }}
+        onchange={(n) => source.type === 'metrics' && (source.bucketSeconds = n)}
+      />
     </Field>
   {:else}
     <Field field="minLevel" label="min level">

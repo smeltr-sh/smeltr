@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { columnStats, parseCsv, serializeCsv, stepsReading } from './lookups';
+import { columnStats, parseCsv, serializeCsv, stepsReading, withGuesses } from './lookups';
 
 describe('parseCsv', () => {
   it('reads quoted fields, doubled quotes and CRLF', () => {
@@ -52,7 +52,8 @@ it('finds lookup steps that read a table, inside if branches too, by pipeline na
     table,
     input: 'ip',
     keyColumn: 'net',
-    outputs: [{ source: 'asn', field: 'geo.asn' }],
+    into: 'geo',
+    outputs: ['asn'],
   });
   const pipelines = [
     {
@@ -65,9 +66,36 @@ it('finds lookup steps that read a table, inside if branches too, by pipeline na
       name: 'tag',
       steps: [{ type: 'if', then: [], else: [lookup('l3', 'geo')] }],
     },
+    {
+      id: 'pipeline-i9j0k1l2',
+      name: 'code',
+      steps: [
+        {
+          type: 'code',
+          id: 'c1',
+          body: 'Object.assign($, lookup("geo", ip, {fields: {a: "a"}}));',
+        },
+      ],
+    },
   ];
   expect(stepsReading(pipelines, 'geo')).toEqual([
     ['enrich › l1', 'ip', 'net', 'asn → geo.asn'],
     ['tag › l3', 'ip', 'net', 'asn → geo.asn'],
+    ['code › c1', '', '', ''],
   ]);
+});
+
+describe('withGuesses', () => {
+  it('adds a guess for each name not typed yet and keeps every type already chosen', () => {
+    const chosen = [{ name: 'port', type: 'str' }];
+    const guessed = [
+      { name: 'ip', type: 'str' },
+      { name: 'port', type: 'i64' },
+    ];
+    expect(withGuesses(chosen, guessed)).toEqual([
+      { name: 'port', type: 'str' },
+      { name: 'ip', type: 'str' },
+    ]);
+    expect(withGuesses(undefined, guessed)).toEqual(guessed);
+  });
 });

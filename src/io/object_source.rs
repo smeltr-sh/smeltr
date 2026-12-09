@@ -7,31 +7,54 @@
 //!                  └──── extended while held ◄──── deleted once every object is committed ◄─┘
 //! ```
 //!
-//! Each read of an object is its own partition, numbered by this source, and a record's offset is its place in the
-//! object, so the reader's watermark per partition says how far each read is committed. The cloud is the [`Queue`]'s
-//! business and the bucket's store's; everything here holds for every cloud.
+//! Each read of an object is its own partition, and a record's offset is its place in the object (`io::reads`). An
+//! object is finished once it is read to the end and every batch holding its records is done, whatever the others do
+//! (each on its own). The cloud is the [`Queue`]'s business and the bucket's store's;
+//! everything here holds for every cloud.
 
-use std::collections::{HashMap, VecDeque};
+use crate::sync::{Condvar, Mutex, MutexGuard};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
-use crate::io::avro::AvroReader;
+use crate::core::column::DataType;
+use crate::io::avro;
+use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
-use crate::io::framing::{Framer, Messages};
-use crate::io::{CommitMap, IoError, PartitionLag, Progress, Source, SourceRecord, TopicPartition};
+use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pacer::Backoff;
+use crate::io::reads::Reads;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
+use crate::io::{
+    BatchId, ChunkRows, IoError, Meta, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, Source, SourceColumn,
+    SourceRecord, TopicPartition,
+};
 use crate::logs::Relog;
-use crate::plan::topology::{AfterCommit, Framing, HeldSecrets, ListPlace, ObjectQueue, ObjectSourceConfig};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
 
 /// The most of an object's bytes one push hands its framer.
 const READ_AHEAD: usize = 64 * 1024;
+
+/// The most objects fetched, decompressed and cut ahead of the one being read, each on a thread of its own, so round
+/// trips, decompression and framing overlap the reader and each other. A source starts with one and fetches more only
+/// while its reader waits for the next object (`ObjectSource::ahead_target`).
+const AHEAD: usize = 8;
+
+/// The bytes of records an object fetched ahead holds before its fetch waits for the reader. It always holds at least
+/// one chunk, so a record longer than this still passes. Together with [`CHUNK`] and [`AHEAD`], it bounds a source's
+/// memory.
+const QUEUED: u64 = 4 * 1024 * 1024;
 
 /// How long one GET may take before the object counts as unreadable.
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,9 +68,36 @@ const LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long one receive waits for a message to arrive. SQS's own limit: it answers as soon as one does.
 const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 
-/// The longest record read: one record must fit in memory. A longer one, such as a decompression bomb's, makes its
-/// object unreadable, which leaves its message to the queue's redrive policy.
-pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+/// What the objects fetched ahead of the one being read may hold together: their chunks, decoders, framers, the records
+/// they frame and those they queued. A fetch ahead waits for room.
+pub(crate) const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
+
+/// What gzip's decoder holds: igzip's state, the 8 KiB buffer it is read through, and 1 KiB for the readers around that
+/// buffer.
+const GZIP_DECODER: u64 = crate::io::gzip::INFLATE_STATE_BYTES as u64 + 9 * 1024;
+
+/// What snappy's frame decoder holds, with the buffer it is read through, measured in this build.
+const SNAPPY_DECODER: u64 = 160 * 1024;
+
+/// What zstd's decoder holds beyond its window, measured in this build.
+pub(crate) const ZSTD_DECODER: u64 = 512 * 1024;
+
+/// The largest window zstd decodes by default.
+const ZSTD_WINDOW: u64 = 1 << 27;
+
+/// What a decoder holds at most: zstd's at its largest window.
+const LARGEST_DECODER: u64 = ZSTD_WINDOW + ZSTD_DECODER;
+
+/// What the object being read holds at most with a record of `record` bytes: its read from the store, its queue, its decoder at its
+/// largest, and, twice over, the record with the push that ends it: once in its framer and once framed.
+pub(crate) const fn reading(record: u64) -> u64 {
+    CHUNK + QUEUED + LARGEST_DECODER + 2 * (record + READ_AHEAD as u64)
+}
+
+/// The longest record the object being read holds in `bytes`: [`reading`] turned around.
+fn longest_record(bytes: u64) -> u64 {
+    (bytes.saturating_sub(CHUNK + QUEUED + LARGEST_DECODER) / 2).saturating_sub(READ_AHEAD as u64)
+}
 
 /// What a queue announces and is told: received messages, kept hidden while held, deleted when done.
 /// Shared, because a receive waits on a thread of its own while the source extends and deletes.
@@ -59,7 +109,13 @@ pub trait Queue: Send + Sync {
     /// not, and why.
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)>;
 
-    /// Deletes each of `handles`. Answers each handle it could not, and why.
+    /// Every record the message `handle` names is committed. Notes that in memory at once, for
+    /// [`Queue::take_progress`], and answers whether the message is still to be deleted. By default it is.
+    fn record(&self, _handle: &str) -> bool {
+        true
+    }
+
+    /// Deletes each of `handles`, the ones `record` answered true for. Answers each handle it could not, and why.
     fn delete(&self, handles: &[String]) -> Vec<(String, String)>;
     /// What an operator calls this queue: its URL or subscription, for the lines about it.
     fn name(&self) -> &str;
@@ -75,8 +131,8 @@ pub trait Queue: Send + Sync {
         Ok(())
     }
 
-    /// The source is closing: a receive under way may end early. Nothing for a queue whose receive ends within its
-    /// wait.
+    /// The source is closing: a receive under way, or made after this, ends early, with the messages it already has
+    /// or an error. Other calls are still answered.
     fn stop(&self) {}
 
     /// This queue's lag (E6): every message it holds, those hidden while held among them, as one partition named for
@@ -99,9 +155,11 @@ pub enum Unread {
 /// once, so an idle receive asks again, less often the longer the queue stays empty.
 const IDLE_MAX: Duration = Duration::from_secs(5);
 
-/// A receive on a service without long poll: `ask` is asked again until it answers messages or `wait` is up.
+/// A receive on a service without long poll: `ask` is asked again until it answers messages or `wait` is up, with a
+/// `pause` between asks. `pause` answers whether the source is closing, and when it does the receive ends.
 pub(crate) fn receive_polling(
     wait: Duration,
+    pause: impl Fn(Duration) -> bool,
     mut ask: impl FnMut() -> Result<Vec<Message>, IoError>,
 ) -> Result<Vec<Message>, IoError> {
     let deadline = Instant::now() + wait;
@@ -109,10 +167,9 @@ pub(crate) fn receive_polling(
     loop {
         let messages = ask()?;
         let now = Instant::now();
-        if !messages.is_empty() || now >= deadline {
+        if !messages.is_empty() || now >= deadline || pause(idle.min(deadline - now)) {
             return Ok(messages);
         }
-        std::thread::sleep(idle.min(deadline - now));
         idle = (idle * 2).min(IDLE_MAX);
     }
 }
@@ -145,8 +202,14 @@ pub struct ObjectRef {
     pub version: Option<String>,
 }
 
-/// Opens `config` as a live source.
-pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+/// Opens `config` as a live source, its clients speaking `tls`.
+pub fn open(
+    config: &ObjectSourceConfig,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
+) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
     let (queue, stores): (Arc<dyn Queue>, Stores) = match &config.queue {
@@ -157,7 +220,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access.region = access
                 .region
                 .or_else(|| crate::io::sqs::region(queue_url).map(str::to_string));
-            let aws = crate::io::objects::Aws::new(&access, config.tls.as_ref(), secrets, &runtime)?;
+            let aws = crate::io::objects::Aws::new(&access, tls, secrets, &runtime)?;
             let queue = crate::io::sqs::Sqs::new(queue_url, aws.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
                 let _entered = entered.enter();
@@ -171,8 +234,8 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             poll_interval,
             start,
             after_commit,
+            read_when,
         } => {
-            let tls = config.tls.as_ref();
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
                     let aws = crate::io::objects::Aws::new(access, tls, secrets, &runtime)?;
@@ -199,20 +262,21 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
                     (sftp, &f.directory)
                 }
             };
-            let mut queue = crate::io::listing::Listing::new(
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
+            let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
+                sources,
+                ledgers,
             )?;
-            // An Azure append blob grows, and a file server shows an upload under way: an object there is read once
-            // it has stopped changing. S3 and GCS show an object only once it is whole.
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
-                queue = queue.when_steady();
-            }
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
@@ -221,7 +285,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access,
             max_deliveries,
         } => {
-            let azure = crate::io::objects::Azure::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let azure = crate::io::objects::Azure::new(access, tls, secrets, &runtime)?;
             let queue = crate::io::storage_queue::StorageQueue::new(
                 queue_url,
                 access,
@@ -240,7 +304,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             endpoint,
             access,
         } => {
-            let gcp = crate::io::objects::Gcp::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let gcp = crate::io::objects::Gcp::new(access, tls, secrets, &runtime)?;
             let queue =
                 crate::io::pubsub::PubSub::new(subscription, endpoint.as_deref(), gcp.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
@@ -256,59 +320,76 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
         runtime,
         config.framing.clone(),
         config.visibility,
-        MAX_RECORD_BYTES,
+        sources,
+        PAYLOAD_RESERVE,
     )?;
     Ok(Box::new(match &config.avro {
-        Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, config.tls.as_ref(), secrets)?),
+        Some(_) => source.reading_avro(),
         None => source,
     }))
 }
 
 /// The store a bucket is read from, built on its first object.
-pub type Stores = Box<dyn FnMut(&str) -> Result<Arc<dyn ObjectStore>, IoError> + Send>;
+type Stores = Box<dyn FnMut(&str) -> Result<Arc<dyn ObjectStore>, IoError> + Send>;
 
-/// A message received and not yet deleted.
+/// A message received and not yet recorded or deleted. It is kept hidden until it is recorded and, where the queue still deletes
+/// it, its delete succeeds, so no one reads it again.
 struct Held {
     handle: String,
     /// When it shows again to every other worker unless extended.
     until: Instant,
-    /// Its objects not yet read to the end and committed.
+    /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
+    /// The backoff of its failed delete: when it is tried again.
+    delete: Backoff,
 }
 
-/// One read of one object, until it is read to the end and committed.
-struct ReadOf {
-    message: u64,
-    topic: Arc<str>,
-    /// Records handed out so far.
-    records: i64,
-    /// Read to the end: `records` is all there is.
-    ended: bool,
-    committed: i64,
+impl Held {
+    /// Whether it is read and committed, so it waits only for its delete.
+    fn finished(&self) -> bool {
+        self.open == 0
+    }
+
+    /// Whether it is finished and not waiting out a failed delete.
+    fn due(&self) -> bool {
+        self.finished() && !self.delete.retrying()
+    }
 }
 
 /// The object being read now.
 struct Current {
-    partition: i32,
-    lines: Box<dyn BufRead + Send>,
-    /// A record read but not handed out: it did not fit the last batch.
-    held_back: Option<Vec<u8>>,
-    /// Cuts what is read into records.
-    framer: Framer,
-    /// Records cut and not yet handed out.
-    frames: Messages,
-    /// Why the object is unreadable, once the records before it are handed out.
-    failed: Option<String>,
-    /// The object has no more bytes to come, and `framer` has cut its last.
-    framed: bool,
-    /// Its header, once read, where it is an Avro container file.
-    container: Option<Container>,
-    /// The values of its block read last and not yet handed out, each framed with the object's own schema id.
-    values: VecDeque<Vec<u8>>,
+    fetched: Fetched,
+    /// The rows of the chunk its fetch sent last.
+    rows: Option<ChunkRows>,
 }
 
-/// A receive under way, the time it started and where its answer arrives.
-type Receiving = (Instant, Receiver<Result<Vec<Message>, IoError>>);
+impl Current {
+    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object.
+    fn ready(&mut self) -> Result<bool, String> {
+        while self.rows.as_ref().is_none_or(ChunkRows::is_done) {
+            match self.fetched.recv()? {
+                Fetch::Rows(chunk, _) => self.rows = Some(ChunkRows::new(chunk)),
+                Fetch::End => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One call to the queue under way on a thread of its own, so the reader never waits on the queue: when it started,
+/// and where its answer arrives. A call that panics ends the process, so every call answers.
+type Call<T> = (Instant, Receiver<T>);
+
+/// Runs `body` on a thread named `name`, and answers where its result arrives.
+fn call<T: Send + 'static>(name: &str, body: impl FnOnce() -> T + Send + 'static) -> Result<Call<T>, IoError> {
+    let (tx, answer) = std::sync::mpsc::channel();
+    crate::sync::spawn(name, move || tx.send(body()))
+        .map_err(|e| IoError::transient(format!("could not start {name}: {e}")))?;
+    Ok((Instant::now(), answer))
+}
+
+/// How many messages a delete deleted, and the handles it failed on, each with the reason.
+type Deleted = (usize, Vec<(String, String)>);
 
 /// Messages held, by this source's number for each. Shared with the thread that extends them.
 type HeldMap = Arc<Mutex<HashMap<u64, Held>>>;
@@ -320,13 +401,10 @@ pub struct ObjectSource {
     built: HashMap<String, Arc<dyn ObjectStore>>,
     runtime: Arc<tokio::runtime::Runtime>,
     framing: Framing,
-    /// How each object reads where it is an Avro container file, in place of `framing`: by the schema in its header,
-    /// told as the object's partition (`AvroReader::tell`).
-    avro: Option<AvroReader>,
-    /// The partitions of objects ended since the last poll, whose schemas go once that poll's values are read.
-    ended: Vec<i32>,
+    /// Where each object is an Avro container file, read in place of `framing`: the id the next one's schema is framed
+    /// with. Each object's chunks carry its schema, so the id need only tell apart the objects of one batch.
+    avro: Option<u32>,
     visibility: Duration,
-    max_record: u64,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
     keeper: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
@@ -338,13 +416,21 @@ pub struct ObjectSource {
     /// Messages finished since the last [`Source::take_finished`].
     messages_finished: u64,
     next_message: u64,
-    /// Objects received and not yet started, with the message that named each.
+    /// Objects received and not yet fetched, with the message that named each.
     waiting: VecDeque<(u64, ObjectRef)>,
+    /// Objects being fetched, in the order they are read, with the message that named each.
+    ahead: VecDeque<(u64, ObjectRef, Fetched)>,
+    /// The room the objects fetched ahead share, a bank of their own: what they hold never waits on another source.
+    room: Arc<MemoryAccount>,
+    /// What the object being read holds: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
+    /// How many objects to fetch ahead, from 1 to [`AHEAD`]. When an object is opened it doubles if that object had
+    /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
+    ahead_target: usize,
     current: Option<Current>,
-    reads: HashMap<i32, ReadOf>,
-    next_partition: i32,
-    /// Handles of finished messages a delete has not yet taken.
-    finished: Vec<String>,
+    /// Each object being read, finished once read to the end and every batch holding its records is done, whatever
+    /// the others do. It carries its message.
+    reads: Reads<u64>,
     blocked: bool,
     /// Objects and messages this source could not read since it opened, carried by each report of one.
     unreadable: u64,
@@ -352,38 +438,38 @@ pub struct ObjectSource {
     receive_error: Option<String>,
     /// The one receive waiting on the queue. It waits on a thread of its own so an idle source asks rarely, while
     /// the reader keeps polling at its own pace.
-    receiving: Option<Receiving>,
+    receiving: Option<Call<Result<Vec<Message>, IoError>>>,
+    /// The one delete of finished messages under way, on a thread of its own: a delete can take minutes.
+    deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
-    /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
+    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
     delete_failing: Relog,
 }
 
 impl ObjectSource {
     /// Reads what `queue` announces from the store `stores` gives for each bucket, on `runtime`. A message is received
-    /// hidden for `visibility`, and extended before that runs out while it is held. An object with a record longer
-    /// than `max_record` bytes is unreadable; [`MAX_RECORD_BYTES`] but in tests.
+    /// hidden for `visibility`, and extended before that runs out while it is held. Its reserve in `sources` holds the
+    /// object being read with a record of `reserved_record` bytes; a longer record borrows, and one longer than it
+    /// could ever hold makes its object unreadable, which leaves its message to the queue's redrive policy.
     pub fn new(
         queue: Arc<dyn Queue>,
         stores: Stores,
         runtime: Arc<tokio::runtime::Runtime>,
         framing: Framing,
         visibility: Duration,
-        max_record: u64,
+        sources: &Arc<MemoryBank>,
+        reserved_record: u64,
     ) -> Result<ObjectSource, IoError> {
         let held = HeldMap::default();
         let (stop, stopped) = std::sync::mpsc::channel();
         let (q, h) = (queue.clone(), held.clone());
-        let thread = std::thread::Builder::new()
-            .name("object-source-keep".to_string())
-            .spawn(move || keep(&*q, &h, visibility, &stopped))
+        let thread = crate::sync::spawn("object-source-keep", move || keep(&*q, &h, visibility, &stopped))
             .map_err(|e| IoError::transient(format!("could not start extending held messages: {e}")))?;
         let lag = Arc::new(Mutex::new(Vec::new()));
         let (sampler, stopped) = std::sync::mpsc::channel();
         let (q, l) = (queue.clone(), lag.clone());
-        std::thread::Builder::new()
-            .name("object-source-lag".to_string())
-            .spawn(move || sample_lag(&*q, &l, &stopped))
+        crate::sync::spawn("object-source-lag", move || sample_lag(&*q, &l, &stopped))
             .map_err(|e| IoError::transient(format!("could not start sampling the queue's depth: {e}")))?;
         Ok(ObjectSource {
             queue,
@@ -392,9 +478,7 @@ impl ObjectSource {
             runtime,
             framing,
             avro: None,
-            ended: Vec::new(),
             visibility,
-            max_record,
             held,
             keeper: Some((stop, thread)),
             lag,
@@ -402,22 +486,26 @@ impl ObjectSource {
             messages_finished: 0,
             next_message: 0,
             waiting: VecDeque::new(),
+            ahead: VecDeque::new(),
+            room: MemoryBank::new(ROOM as usize).open(0),
+            // A reserve fits in `usize` wherever a record of it could be held.
+            account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
+            ahead_target: 1,
             current: None,
-            reads: HashMap::new(),
-            next_partition: 0,
-            finished: Vec::new(),
+            reads: Reads::each_on_its_own(),
             blocked: false,
             unreadable: 0,
             receive_error: None,
             receiving: None,
+            deleting: None,
             receive_failing: Relog::default(),
             delete_failing: Relog::default(),
         })
     }
 
-    /// This source reading each object as an Avro container file with `reader`.
-    pub fn reading_avro(mut self, reader: AvroReader) -> ObjectSource {
-        self.avro = Some(reader);
+    /// This source reading each object as an Avro container file.
+    pub fn reading_avro(mut self) -> ObjectSource {
+        self.avro = Some(0);
         self
     }
 
@@ -433,13 +521,38 @@ impl ObjectSource {
         self.delete_finished();
     }
 
+    /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
+    /// message not waiting out its backoff. A delete whose thread cannot start backs off each message it would have
+    /// deleted.
     fn delete_finished(&mut self) {
-        if self.finished.is_empty() {
-            return;
+        if let Some(deleting) = &self.deleting {
+            let Ok(deleted) = deleting.1.try_recv() else {
+                return;
+            };
+            self.deleting = None;
+            self.deleted(deleted);
         }
-        let finished = std::mem::take(&mut self.finished);
-        let failed = self.queue.delete(&finished);
-        self.messages_finished += finished.len().saturating_sub(failed.len()) as u64;
+        if self.held.lock().values().any(Held::due) {
+            let (queue, held) = (self.queue.clone(), self.held.clone());
+            match call("object-source-delete", move || delete(&*queue, &held, Held::due)) {
+                Ok(deleting) => self.deleting = Some(deleting),
+                Err(e) => {
+                    self.held
+                        .lock()
+                        .values_mut()
+                        .filter(|h| h.due())
+                        .for_each(|h| h.delete.failed(None));
+                    tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                        "a source could not start deleting its finished messages; trying again");
+                }
+            }
+        }
+    }
+
+    /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
+    /// hidden, and a tend tries it again once its own backoff has passed.
+    fn deleted(&mut self, (deleted, failed): Deleted) {
+        self.messages_finished += deleted as u64;
         match failed.first() {
             Some((_, why)) => {
                 if let Some(error) = self.delete_failing.fail_due(why.clone()) {
@@ -456,34 +569,21 @@ impl ObjectSource {
                 self.delete_failing.clear();
             }
         }
-        for (handle, _) in failed {
-            self.finished.push(handle);
-        }
     }
 
     /// Takes what the receive under way answers within `timeout` into `held` and `waiting`, starting one first if
     /// `ask` and none is.
     fn receive(&mut self, timeout: Duration, ask: bool) -> Result<(), IoError> {
         if self.receiving.is_none() && ask {
-            let (tx, rx) = std::sync::mpsc::channel();
             let (queue, visibility) = (self.queue.clone(), self.visibility);
-            std::thread::Builder::new()
-                .name("object-source-receive".to_string())
-                .spawn(move || {
-                    let _ = tx.send(queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility));
-                })
-                .map_err(|e| IoError::transient(format!("could not start a receive: {e}")))?;
-            self.receiving = Some((Instant::now(), rx));
+            let receive = move || queue.receive(RECEIVE_MAX, RECEIVE_WAIT, visibility);
+            self.receiving = Some(call("object-source-receive", receive)?);
         }
         let Some((started, rx)) = &self.receiving else {
             return Ok(());
         };
-        let answer = match rx.recv_timeout(timeout) {
-            Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(()),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(IoError::transient("a receive ended without an answer".to_string()))
-            }
+        let Ok(answer) = rx.recv_timeout(timeout) else {
+            return Ok(());
         };
         // Visibility runs from when the receive began, the earliest SQS can have started it.
         let until = *started + self.visibility;
@@ -511,18 +611,21 @@ impl ObjectSource {
                     continue;
                 }
             };
-            if objects.is_empty() {
-                self.finished.push(message.handle);
+            // A message that names no object is finished at once, as `settle` finishes a message when it has read the last
+            // of its objects.
+            if objects.is_empty() && !self.queue.record(&message.handle) {
+                self.messages_finished += 1;
                 continue;
             }
             let id = self.next_message;
             self.next_message += 1;
-            lock(&self.held).insert(
+            self.held.lock().insert(
                 id,
                 Held {
                     handle: message.handle,
                     until,
                     open: objects.len(),
+                    delete: Backoff::default(),
                 },
             );
             self.waiting.extend(objects.into_iter().map(|o| (id, o)));
@@ -530,46 +633,48 @@ impl ObjectSource {
         Ok(())
     }
 
-    /// Opens the next waiting object as `current`. One that cannot be opened gives up its message.
-    fn open_next(&mut self) -> bool {
-        while let Some((message, object)) = self.waiting.pop_front() {
-            if !lock(&self.held).contains_key(&message) {
+    /// Starts fetching waiting objects until `ahead_target` are being fetched. One whose fetch cannot be started gives
+    /// up its message; one whose fetch fails is unreadable when its turn comes.
+    fn fetch_ahead(&mut self) {
+        while self.ahead.len() < self.ahead_target
+            && let Some((message, object)) = self.waiting.pop_front()
+        {
+            if !self.held.lock().contains_key(&message) {
                 continue;
             }
-            match self.open_object(&object) {
-                Ok(lines) => {
-                    let partition = self.next_partition;
-                    self.next_partition = self.next_partition.wrapping_add(1);
-                    self.reads.insert(
-                        partition,
-                        ReadOf {
-                            message,
-                            topic: Arc::from(format!("{}/{}", object.bucket, object.key)),
-                            records: 0,
-                            ended: false,
-                            committed: -1,
-                        },
-                    );
-                    self.current = Some(Current {
-                        partition,
-                        lines,
-                        held_back: None,
-                        framer: Framer::refusing(self.framing.clone(), self.max_record as usize),
-                        frames: Messages::default(),
-                        failed: None,
-                        framed: false,
-                        container: None,
-                        values: VecDeque::new(),
-                    });
-                    return true;
-                }
+            match self.start_fetch(&object) {
+                Ok(fetched) => self.ahead.push_back((message, object, fetched)),
                 Err(why) => self.give_up(message, &object.bucket, &object.key, &why),
             }
+        }
+    }
+
+    /// Opens the next object fetched as `current`.
+    fn open_next(&mut self) -> bool {
+        self.fetch_ahead();
+        while let Some((message, object, fetched)) = self.ahead.pop_front() {
+            self.ahead_target = if fetched.shared.stalled.load(Ordering::Relaxed) {
+                self.ahead_target.saturating_sub(1).max(1)
+            } else if fetched.shared.queued() == 0 {
+                (self.ahead_target * 2).min(AHEAD)
+            } else {
+                self.ahead_target
+            };
+            self.fetch_ahead();
+            // Its message was given up meanwhile: dropping `fetched` ends its fetch.
+            if !self.held.lock().contains_key(&message) {
+                continue;
+            }
+            fetched.shared.make_current();
+            (self.reads).open(Arc::from(format!("{}/{}", object.bucket, object.key)), message);
+            self.current = Some(Current { fetched, rows: None });
+            return true;
         }
         false
     }
 
-    fn open_object(&mut self, object: &ObjectRef) -> Result<Box<dyn BufRead + Send>, String> {
+    /// Starts fetching `object` on a thread of its own, which also cuts it into records.
+    fn start_fetch(&mut self, object: &ObjectRef) -> Result<Fetched, String> {
         let store = match self.built.get(&object.bucket) {
             Some(store) => store.clone(),
             None => {
@@ -579,39 +684,23 @@ impl ObjectSource {
             }
         };
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
-        let head = GetOptions {
-            head: true,
-            version: object.version.clone(),
-            ..GetOptions::default()
+        let longest = longest_record(self.account.largest() as u64);
+        let cutting = match &mut self.avro {
+            Some(next) => {
+                let id = SchemaId::new(*next);
+                *next = next.wrapping_add(1);
+                Cutting::Avro(id, longest)
+            }
+            None => Cutting::Frames(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
         };
-        let meta = within(&self.runtime, GET_TIMEOUT, store.get_opts(&path, head))?
-            .map_err(|e| e.to_string())?
-            .meta;
-        let mut raw = Ranges {
-            store,
-            runtime: self.runtime.clone(),
-            path,
-            e_tag: meta.e_tag,
-            version: object.version.clone(),
-            at: 0,
-            size: meta.size,
-            chunk: Vec::new(),
-            taken: 0,
-        };
-        let magic = raw.fill_buf().map_err(|e| e.to_string())?;
-        Ok(if magic.starts_with(&[0x1f, 0x8b]) {
-            Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(raw)))
-        } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            Box::new(BufReader::new(
-                zstd::stream::read::Decoder::with_buffer(raw).map_err(|e| e.to_string())?,
-            ))
-        } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-            Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(raw)))
-        } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
-            Box::new(BufReader::new(snap::read::FrameDecoder::new(raw)))
-        } else {
-            Box::new(raw)
-        })
+        let (tx, blocks) = std::sync::mpsc::channel();
+        let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
+        let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
+        std::thread::Builder::new()
+            .name("object-source-fetch".to_string())
+            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
+            .map_err(|e| format!("could not start its fetch: {e}"))?;
+        Ok(Fetched { blocks, shared })
     }
 
     /// Reports `bucket/key` unreadable and lets its message go back to the queue: no longer extended, never deleted.
@@ -625,45 +714,26 @@ impl ObjectSource {
             unreadable = self.unreadable,
             "an object could not be read; its message is left on the queue"
         );
-        lock(&self.held).remove(&message);
+        self.held.lock().remove(&message);
     }
 
-    /// The next record of `current`, or `None` at its end.
-    fn next_record(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let current = self.current.as_mut().expect("a current object");
-        if let Some(record) = current.held_back.take() {
-            return Ok(Some(record));
-        }
-        if let Some(avro) = &mut self.avro {
-            return next_value(current, avro, self.max_record);
-        }
-        next_frame(current)
-    }
-
-    /// Ends `current`: read to the end, so done once committed up to its last record.
+    /// Ends `current`: read to the end, so finished once every batch holding its records is done.
     fn end_current(&mut self) {
-        let partition = self.current.take().expect("a current object").partition;
-        self.ended.push(partition);
-        if let Some(read) = self.reads.get_mut(&partition) {
-            read.ended = true;
-        }
-        self.settle(partition);
+        self.current = None;
+        self.reads.end();
+        self.settle();
     }
 
-    /// Drops the read on `partition` if it is done, and finishes its message if that was its last open object.
-    fn settle(&mut self, partition: i32) {
-        let Some(read) = self.reads.get(&partition) else { return };
-        if !read.ended || read.committed < read.records - 1 {
-            return;
-        }
-        let message = read.message;
-        self.reads.remove(&partition);
-        let mut held = lock(&self.held);
-        if let Some(h) = held.get_mut(&message) {
-            h.open -= 1;
-            if h.open == 0 {
-                let h = held.remove(&message).expect("held");
-                self.finished.push(h.handle);
+    /// Drops each finished object's read, and finishes its message if that was its last open object.
+    fn settle(&mut self) {
+        for message in self.reads.take() {
+            let mut held = self.held.lock();
+            if let Some(h) = held.get_mut(&message) {
+                h.open -= 1;
+                if h.open == 0 && !self.queue.record(&h.handle) {
+                    held.remove(&message);
+                    self.messages_finished += 1;
+                }
             }
         }
     }
@@ -673,21 +743,36 @@ impl Drop for ObjectSource {
     /// Shows every message this source holds again at once, rather than when its visibility lapses, those a receive
     /// still under way returns among them.
     fn drop(&mut self) {
-        // Stopped first, so it extends nothing shown again below.
+        // The delete under way, then a delete of what finished meanwhile, while the keeper still extends.
+        if let Some((_, deleting)) = self.deleting.take()
+            && let Ok(deleted) = deleting.recv()
+        {
+            self.deleted(deleted);
+        }
+        let deleted = delete(&*self.queue, &self.held, Held::finished);
+        self.deleted(deleted);
+        // The keeper stops before the rest is shown again below, so it extends none of it.
         if let Some((stop, thread)) = self.keeper.take() {
             drop(stop);
             let _ = thread.join();
         }
-        self.delete_finished();
         let mut handles = Vec::new();
         self.queue.stop();
         if let Some((_, rx)) = self.receiving.take()
-            // Bounded: a receive ends within its wait and its call's timeout.
+            // Returns soon: the stop above ended any wait, so what is left is a call that does not wait.
             && let Ok(Ok(messages)) = rx.recv()
         {
             handles.extend(messages.into_iter().map(|m| m.handle));
         }
-        handles.extend(lock(&self.held).drain().map(|(_, h)| h.handle));
+        // A finished message whose delete failed is not given back: it is committed, and shows again only when its
+        // visibility runs out.
+        handles.extend(
+            self.held
+                .lock()
+                .drain()
+                .filter(|(_, h)| h.open > 0)
+                .map(|(_, h)| h.handle),
+        );
         if let Some((_, why)) = self.queue.extend(&handles, Duration::ZERO).first() {
             tracing::warn!(
                 name: "extend", target: "sources",
@@ -698,13 +783,35 @@ impl Drop for ObjectSource {
     }
 }
 
+/// Deletes each message in `held` that `which` picks, and drops each one deleted from `held` at once, so the keeper never
+/// extends a message already deleted; one that failed waits its backoff. Returns how many it deleted, and which ones
+/// failed.
+fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) -> bool) -> Deleted {
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| which(h)))
+        .map(|(id, h)| (*id, h.handle.clone()))
+        .unzip();
+    let failed = queue.delete(&handles);
+    let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
+    let mut held = held.lock();
+    let mut deleted = 0;
+    for (id, handle) in ids.iter().zip(&handles) {
+        if !undeleted.contains(handle) {
+            deleted += usize::from(held.remove(id).is_some());
+        } else if let Some(h) = held.get_mut(id) {
+            h.delete.failed(None);
+        }
+    }
+    (deleted, failed)
+}
+
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read
 /// blocked on the store cannot let them lapse.
 fn keep(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, visibility: Duration, stop: &Receiver<()>) {
     // A quarter, so each is looked at at least once while between half and a quarter of its time is left.
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(visibility / 4) {
         let now = Instant::now();
-        let due: Vec<String> = lock(held)
+        let due: Vec<String> = held
+            .lock()
             .values()
             .filter(|h| h.until.saturating_duration_since(now) < visibility / 2)
             .map(|h| h.handle.clone())
@@ -713,7 +820,7 @@ fn keep(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, visibility: Duratio
             continue;
         }
         let failed = queue.extend(&due, visibility);
-        for h in lock(held).values_mut() {
+        for h in held.lock().values_mut() {
             if due.contains(&h.handle) && !failed.iter().any(|(f, _)| *f == h.handle) {
                 h.until = now + visibility;
             }
@@ -750,7 +857,7 @@ fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver
                 if failing.clear() {
                     tracing::info!(name: "depth_unread", target: "sources", "the queue's depth is read again");
                 }
-                *lag.lock().unwrap_or_else(PoisonError::into_inner) = vec![depth];
+                *lag.lock() = vec![depth];
             }
             Some(Err(Unread::Failed(why))) => {
                 failing.fail(why);
@@ -769,73 +876,10 @@ fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver
     }
 }
 
-/// `held`, whatever a panicking holder left: each entry is whole at every point a lock is released.
-fn lock(held: &Mutex<HashMap<u64, Held>>) -> MutexGuard<'_, HashMap<u64, Held>> {
-    held.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The next record of `current` its framer cuts, or `None` at the end of the object. A record the framer refuses, one
-/// over the longest, makes the object unreadable once the records before it are handed out.
-fn next_frame(current: &mut Current) -> Result<Option<Vec<u8>>, String> {
-    loop {
-        if let Some(record) = current.frames.next() {
-            return Ok(Some(record));
-        }
-        if let Some(why) = current.failed.take() {
-            return Err(why);
-        }
-        if current.framed {
-            return Ok(None);
-        }
-        let ready = current.lines.fill_buf().map_err(|e| e.to_string())?;
-        let mut frames = Messages::default();
-        let cut = match ready.len().min(READ_AHEAD) {
-            0 => {
-                current.framed = true;
-                current.framer.finish(&mut frames)
-            }
-            n => {
-                current.framer.push(&ready[..n]);
-                current.lines.consume(n);
-                current.framer.cut(&mut frames).map(|()| 0)
-            }
-        };
-        current.failed = match cut {
-            Err(malformed) => Some(format!("{}, at byte {}", malformed.what, malformed.at)),
-            Ok(partial) if partial > 0 => Some(format!("it ends partway through a record, {partial} bytes of it")),
-            Ok(_) => None,
-        };
-        current.frames = frames;
-    }
-}
-
-/// The next value of `current`, an Avro container file, framed with its partition as the schema's id. The header is
-/// read at the first, and its schema told to `avro`. `None` past its last block; an empty object has none.
-fn next_value(current: &mut Current, avro: &mut AvroReader, max_record: u64) -> Result<Option<Vec<u8>>, String> {
-    let id = current.partition as u32;
-    loop {
-        if let Some(value) = current.values.pop_front() {
-            return Ok(Some(crate::io::avro::frame(id, &value)));
-        }
-        let container = match &current.container {
-            Some(container) => container,
-            None if current.lines.fill_buf().map_err(|e| e.to_string())?.is_empty() => return Ok(None),
-            None => {
-                let container = Container::open(&mut *current.lines)?;
-                avro.tell(id, container.schema.clone());
-                current.container.insert(container)
-            }
-        };
-        match container.block(&mut *current.lines, max_record)? {
-            Some(values) => current.values.extend(values),
-            None => return Ok(None),
-        }
-    }
-}
-
 impl Source for ObjectSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -847,62 +891,47 @@ impl Source for ObjectSource {
             std::thread::sleep(timeout);
             return Ok(Vec::new());
         }
-        let mut out = crate::io::RecordChunkBuilder::new();
+        // Receive again before the waiting objects run out, so the next ones arrive while these are fetched and read.
+        if self.waiting.len() + self.ahead.len() < AHEAD {
+            self.receive(Duration::ZERO, true)?;
+        }
+        let mut records = Vec::new();
         let mut bytes = 0;
-        while out.len() < max_rows && (out.is_empty() || Instant::now() < deadline) {
+        while records.len() < max_rows && (records.is_empty() || Instant::now() < deadline) {
             if self.current.is_none() && !self.open_next() {
-                if !out.is_empty() || !self.waiting.is_empty() || Instant::now() >= deadline {
+                if !records.is_empty() || !self.waiting.is_empty() || Instant::now() >= deadline {
                     break;
                 }
                 self.receive(deadline.saturating_duration_since(Instant::now()), true)?;
                 continue;
             }
-            match self.next_record() {
-                Ok(Some(record)) => {
-                    if !out.is_empty() && bytes + record.len() > max_bytes {
-                        self.current.as_mut().expect("current").held_back = Some(record);
+            let current = self.current.as_mut().expect("current");
+            match current.ready() {
+                Ok(true) => {
+                    let rows = current.rows.as_mut().expect("a row ready");
+                    let size = rows.next_size();
+                    if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    let partition = self.current.as_ref().expect("current").partition;
-                    let read = self.reads.get_mut(&partition).expect("a read per current object");
-                    bytes += record.len();
-                    out.push(&record, read.records, partition, read.topic.clone(), None);
-                    read.records += 1;
+                    self.reads.hand_out(batch);
+                    records.push(rows.take());
+                    bytes += size;
                 }
-                Ok(None) => self.end_current(),
+                Ok(false) => self.end_current(),
                 Err(why) => {
-                    let partition = self.current.take().expect("current").partition;
-                    self.ended.push(partition);
-                    let read = self.reads.remove(&partition).expect("a read per current object");
-                    let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
-                    let (bucket, key) = (bucket.to_string(), key.to_string());
-                    self.give_up(read.message, &bucket, &key, &why);
+                    self.current = None;
+                    let (topic, message) = self.reads.remove_newest();
+                    let (bucket, key) = topic.split_once('/').unwrap_or((&topic, ""));
+                    self.give_up(message, bucket, key, &why);
                 }
             }
-        }
-        let records = out.finish();
-        let Some(avro) = &mut self.avro else {
-            return Ok(records);
-        };
-        let records = match records.is_empty() {
-            true => records,
-            false => avro.read(records),
-        };
-        for partition in self.ended.drain(..) {
-            avro.forget(partition as u32);
         }
         Ok(records)
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        for (at, &offset) in offsets {
-            if let Some(read) = self.reads.get_mut(&at.partition)
-                && read.topic == at.topic
-            {
-                read.committed = read.committed.max(offset);
-                self.settle(at.partition);
-            }
-        }
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.reads.commit(done);
+        self.settle();
         self.tend();
         Ok(())
     }
@@ -926,18 +955,25 @@ impl Source for ObjectSource {
         self.receive_error.clone()
     }
 
-    /// What the object being read holds outside its reader: the record held back, and what its framer read and has not
-    /// yet handed out.
+    /// What the objects hold outside their readers: for the one being read, the rows its reader has not yet handed out;
+    /// for it and each fetched ahead, what its fetch has queued and holds besides.
     fn held_bytes(&self) -> Option<u64> {
-        let held = self.current.as_ref().map_or(0, |c| {
-            c.held_back.as_ref().map_or(0, Vec::len) + c.framer.uncut() + c.frames.untaken()
-        });
-        Some(held as u64)
+        let untaken = self
+            .current
+            .as_ref()
+            .and_then(|c| c.rows.as_ref())
+            .map_or(0, ChunkRows::untaken) as u64;
+        let fetches = self
+            .current
+            .iter()
+            .map(|c| &c.fetched)
+            .chain(self.ahead.iter().map(|(_, _, f)| f));
+        Some(untaken + fetches.map(|f| f.shared.waiting().held()).sum::<u64>())
     }
 
     /// The queue's depth, as its sampler last measured it. Never a call to the queue on this thread.
     fn lag(&mut self) -> Vec<PartitionLag> {
-        std::mem::take(&mut *self.lag.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.lag.lock())
     }
 
     fn counts_messages(&self) -> bool {
@@ -957,15 +993,845 @@ impl Source for ObjectSource {
     }
 }
 
-/// What `call` answers on `runtime`, or why it gave none within `limit`.
-pub(crate) fn within<T>(
+/// What a fetch sends its reader, in order: an object's records, cut.
+enum Fetch {
+    /// Its next records, and what they hold.
+    Rows(RecordChunk, usize),
+    End,
+}
+
+/// How a fetch cuts an object into records.
+#[derive(Clone)]
+enum Cutting {
+    /// As this framing cuts it, no record longer than this many bytes.
+    Frames(Framing, usize),
+    /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
+    Avro(SchemaId, u64),
+}
+
+/// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
+/// hold refused while a decoder reads can be told from a stream that does not decompress.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Stop {
+    /// Its reader is gone, so nothing it reads is wanted: it ends without an error.
+    ReaderGone,
+    /// Why its object is unreadable.
+    Unreadable(String),
+    /// The object being read got no room past its reserve: it gives back what it holds and is read again once it has
+    /// `need` bytes ([`Shared::wait_for_room`]).
+    NoRoom { need: usize },
+}
+
+impl Stop {
+    /// `e`, a read's error: the stop it carries, or else unreadable as `describe` says.
+    pub(crate) fn reading(e: std::io::Error, describe: impl FnOnce(std::io::Error) -> String) -> Stop {
+        match e.downcast::<Stop>() {
+            Ok(stop) => stop,
+            Err(e) => Stop::Unreadable(describe(e)),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Stop {
+        Stop::Unreadable(why)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Stop {
+        Stop::Unreadable(why.to_string())
+    }
+}
+
+impl From<std::io::Error> for Stop {
+    fn from(e: std::io::Error) -> Stop {
+        Stop::reading(e, |e| e.to_string())
+    }
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::ReaderGone => f.write_str("its reader is gone"),
+            Stop::Unreadable(why) => f.write_str(why),
+            Stop::NoRoom { need } => write!(f, "no room for {need} bytes now"),
+        }
+    }
+}
+
+impl std::error::Error for Stop {}
+
+/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
+/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
+/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
+/// it is unreadable. Ends early once the receiver of `tx` is dropped.
+fn fetch(
+    store: Arc<dyn ObjectStore>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    path: Path,
+    object: &ObjectRef,
+    cutting: Cutting,
+    tx: &Sender<Result<Fetch, String>>,
+    shared: Arc<Shared>,
+) {
+    let sent = std::cell::Cell::new(0);
+    let send = |fetch: Fetch| -> Result<(), Stop> {
+        let fetch = match fetch {
+            Fetch::Rows(chunk, payloads) => {
+                let from = sent.get();
+                sent.set(from + chunk.len() as i64);
+                let offsets = (from..sent.get()).map(Meta::I64);
+                let chunk = (chunk.with_constant("__source.bucket", Meta::Str(object.bucket.as_bytes())))
+                    .with_constant("__source.key", Meta::Str(object.key.as_bytes()))
+                    .with_source(SourceColumn::of("__source.offset", DataType::I64, offsets));
+                // What the payloads hold is held already; what the fields beside them hold is not.
+                let size = (0..chunk.len()).map(|row| chunk.row_size(row)).sum::<usize>();
+                shared.hold(size.saturating_sub(payloads) as u64, &runtime)?;
+                shared.wait_for_reader()?;
+                shared.queue(size as u64)?;
+                Fetch::Rows(chunk, size)
+            }
+            Fetch::End => Fetch::End,
+        };
+        tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
+    };
+    let hold = {
+        let (shared, runtime) = (shared.clone(), runtime.clone());
+        move |bytes: u64| shared.hold(bytes, &runtime)
+    };
+    let (records_sent, mut e_tag) = (Sent::default(), None);
+    let cut = loop {
+        let cut = hold(CHUNK)
+            .and_then(|()| {
+                let (store, path, version) = (store.clone(), path.clone(), object.version.clone());
+                open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
+            })
+            .and_then(|mut lines| match &cutting {
+                Cutting::Frames(framing, longest) => {
+                    let framer = Framer::refusing(framing.clone(), *longest);
+                    frames(&mut *lines, framer, &send, &records_sent, &shared, &runtime)
+                }
+                Cutting::Avro(id, max_record) => {
+                    values(&mut *lines, *id, *max_record, &send, &records_sent, &shared, &runtime)
+                }
+            });
+        shared.release();
+        match cut {
+            // The object is read again from its start once there is room, and the records already sent are skipped by
+            // count. The read is pinned to the object's version or ETag. A store that gives neither cannot pin the read,
+            // so an object that changed between the reads loses or repeats records.
+            Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
+                Ok(()) => records_sent.restart(),
+                Err(stop) => break Err(stop),
+            },
+            cut => break cut,
+        }
+    };
+    shared.end_claim();
+    match cut {
+        Ok(()) => drop(send(Fetch::End)),
+        Err(Stop::ReaderGone) => {}
+        Err(stop @ (Stop::Unreadable(_) | Stop::NoRoom { .. })) => drop(tx.send(Err(stop.to_string()))),
+    }
+}
+
+/// The records a fetch has sent of its object, and how many a fetch read again from the start sends none of.
+#[derive(Default)]
+struct Sent {
+    sent: std::cell::Cell<usize>,
+    skip: std::cell::Cell<usize>,
+}
+
+impl Sent {
+    /// `records`, less those a read from the start already sent before, and counts the rest as sent.
+    fn unsent(&self, records: Framed) -> Framed {
+        let skip = self.skip.get().min(records.len());
+        self.skip.set(self.skip.get() - skip);
+        self.sent.set(self.sent.get() + records.len() - skip);
+        match skip {
+            0 => records,
+            _ => records.without_first(skip),
+        }
+    }
+
+    /// The object is read again from its start: every record sent so far is sent no more.
+    fn restart(&self) {
+        self.skip.set(self.sent.get());
+    }
+}
+
+/// Frames `lines` into records with `framer`, sending each block's records as they are framed, and first taking what
+/// they hold of what `shared` may hold. Err says why the object is unreadable: a record the framer refuses, one over the longest, or one the
+/// object ends partway through.
+fn frames(
+    lines: &mut dyn BufRead,
+    mut framer: Framer,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
+    shared: &Shared,
     runtime: &tokio::runtime::Runtime,
-    limit: Duration,
-    call: impl std::future::Future<Output = T>,
-) -> Result<T, String> {
-    runtime
-        .block_on(async { tokio::time::timeout(limit, call).await })
-        .map_err(|_| format!("no answer within {limit:?}"))
+) -> Result<(), Stop> {
+    loop {
+        let ready = lines.fill_buf()?;
+        let n = ready.len().min(READ_AHEAD);
+        if n > 0 {
+            shared.hold(framer.growth(n) as u64, runtime)?;
+            framer.push(&ready[..n]);
+            lines.consume(n);
+        }
+        // The records framed are a copy of what the framer holds, sent once the reader has room for them.
+        shared.wait_for_reader()?;
+        let copy = framer.held() as u64;
+        shared.hold(copy, runtime)?;
+        let mut records = Framed::default();
+        let cut = match n {
+            0 => framer.finish(&mut records),
+            _ => framer.cut(&mut records).map(|()| 0),
+        };
+        let records = sent.unsent(records);
+        shared.free(copy - records.payload_bytes() as u64);
+        send_rows(records, send)?;
+        unreadable(cut)?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Reads `lines` as an Avro container file, its values framed with `id` about [`READ_AHEAD`] bytes of them at a time,
+/// in chunks that carry the file's schema, first taking what each block and its records hold of `shared`. A block
+/// whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would take more than
+/// `max_record` bytes. An empty object sends nothing.
+fn values(
+    lines: &mut dyn BufRead,
+    id: SchemaId,
+    max_record: u64,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
+    shared: &Shared,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(), Stop> {
+    if lines.fill_buf()?.is_empty() {
+        return Ok(());
+    }
+    let container = Container::open(lines)?;
+    // Each chunk carries the file's schema, so the schema is held only while the file's records are.
+    let rows = |records: Framed| {
+        let framed = records.payload_bytes();
+        let out = sent.unsent(records);
+        shared.free((framed - out.payload_bytes()) as u64);
+        if out.is_empty() {
+            return Ok(());
+        }
+        let size = out.payload_bytes();
+        send(Fetch::Rows(
+            out.into_chunk().written_with(id, container.schema.clone()),
+            size,
+        ))
+    };
+    let prefix = avro::prefix(id);
+    while let Some(block) = container.block(lines, max_record, &|bytes| shared.hold(bytes, runtime))? {
+        shared.free(block.gone);
+        // A value may take no bytes, so a block's count alone can ask for any number of records. Each value beyond one a
+        // byte frames to a header alone, and those must fit the longest record.
+        let empty = block.count().saturating_sub(block.bytes()) as u64;
+        if empty.saturating_mul(avro::HEADER as u64) > max_record {
+            return Err(format!(
+                "an Avro block of {} values in {} bytes, too many to frame within {max_record} bytes",
+                block.count(),
+                block.bytes()
+            )
+            .into());
+        }
+        // Bytes held for values not yet framed, taken READ_AHEAD at a time so one hold serves many.
+        let mut ahead = 0;
+        let mut records = Framed::default();
+        container.values(&block, |value| {
+            let size = (avro::HEADER + value.len()) as u64;
+            if size > ahead {
+                let more = size.max(READ_AHEAD as u64);
+                shared.hold(more, runtime)?;
+                ahead += more;
+            }
+            ahead -= size;
+            records.push_parts(&[&prefix, value]);
+            match records.payload_bytes() >= READ_AHEAD {
+                true => rows(std::mem::take(&mut records)),
+                false => Ok(()),
+            }
+        })?;
+        rows(records)?;
+        shared.free(ahead + block.held);
+    }
+    Ok(())
+}
+
+/// Sends the records pushed to `out` as one chunk, if there are any.
+fn send_rows(out: Framed, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let size = out.payload_bytes();
+    send(Fetch::Rows(out.into_chunk(), size))
+}
+
+/// The object at `path`, read at the version named and the ETag its head returned, decompressed as its first bytes
+/// say, once `hold` has room for its decoder. `e_tag` is the ETag a read of it before returned, which a read again
+/// must match, so a read again sees the same bytes; else it is set to the one this read returned.
+fn open_object(
+    store: Arc<dyn ObjectStore>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    path: Path,
+    version: Option<String>,
+    e_tag: &mut Option<String>,
+    hold: impl Fn(u64) -> Result<(), Stop> + Send + 'static,
+) -> Result<Box<dyn BufRead + Send>, Stop> {
+    // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
+    // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
+    let get = GetOptions {
+        if_match: e_tag.clone(),
+        version: version.clone(),
+        ..GetOptions::default()
+    };
+    let first = async {
+        let got = store.get_opts(&path, get).await?;
+        let first = got.meta.size.min(CHUNK) as usize;
+        let (meta, mut body, mut chunk) = (got.meta.clone(), got.into_stream(), Vec::with_capacity(first));
+        // Only the first chunk is kept, so the buffer never grows past what the fetch holds room for.
+        while chunk.len() < first
+            && let Some(bytes) = body.next().await
+        {
+            let bytes = bytes?;
+            chunk.extend_from_slice(&bytes[..bytes.len().min(first - chunk.len())]);
+        }
+        Ok::<_, object_store::Error>((meta, chunk))
+    };
+    let (meta, chunk) = runtime
+        .block_on(within(GET_TIMEOUT, first))?
+        .map_err(|e| e.to_string())?;
+    e_tag.clone_from(&meta.e_tag);
+    let mut raw = Ranges {
+        store,
+        runtime,
+        path,
+        e_tag: meta.e_tag,
+        version,
+        at: chunk.len() as u64,
+        size: meta.size,
+        chunk: chunk.into(),
+        taken: 0,
+    };
+    skip_skippable(&mut raw)?;
+    let magic = raw.fill_buf()?;
+    hold(decoder_bytes(magic))?;
+    Ok(if magic.starts_with(&[0x1f, 0x8b]) {
+        Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+            raw,
+            crate::io::gzip::Wrap::Gzip,
+        )))
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Box::new(BufReader::new(zstd_frames(raw, hold)))
+    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
+        Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw))))
+    } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
+        Box::new(BufReader::new(snap::read::FrameDecoder::new(raw)))
+    } else {
+        Box::new(raw)
+    })
+}
+
+/// Skips the skippable frames `raw` starts with, which lz4 and zstd share, so the object's decoder is picked by the
+/// frame after them.
+fn skip_skippable(raw: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        match raw.fill_buf()? {
+            [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {}
+            _ => return Ok(()),
+        }
+        let mut header = [0; 8];
+        raw.read_exact(&mut header)?;
+        let len = u64::from(u32::from_le_bytes([header[4], header[5], header[6], header[7]]));
+        if std::io::copy(&mut (&mut *raw).take(len), &mut std::io::sink())? < len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
+/// What an object's fetch and its reader share.
+struct Shared {
+    waiting: Mutex<Waiting>,
+    /// Told when the reader takes a chunk or is gone.
+    taken: Condvar,
+    /// Told when its object becomes the one read, or its reader is gone: a fetch waiting for room looks again.
+    changed: tokio::sync::Notify,
+    /// The fetch found [`QUEUED`] bytes waiting and waited for the reader to take some.
+    stalled: AtomicBool,
+    /// Whether its object is the one being read, which takes of `reading` rather than `ahead`.
+    current: AtomicBool,
+    /// The room the objects its source fetches ahead share.
+    ahead: Arc<MemoryAccount>,
+    /// What the object being read takes of the sources' bank, above its reserve.
+    reading: Arc<MemoryAccount>,
+}
+
+struct Waiting {
+    /// The bytes of records sent and not yet taken.
+    bytes: u64,
+    /// The reader is dropped, so nothing more is taken.
+    gone: bool,
+    /// What the fetch took while its object was fetched ahead: what it holds, and the records it sent and are not yet
+    /// taken.
+    ahead: MemoryGrant,
+    /// What it took once its object was the one read.
+    reading: MemoryGrant,
+    /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
+    /// object is read whole.
+    claim: Option<Claim>,
+}
+
+impl Waiting {
+    fn held(&self) -> u64 {
+        (self.ahead.bytes() + self.reading.bytes()) as u64
+    }
+
+    /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
+    /// While the reader holds a claim, the bytes it gives back return to the claim, so a read again reaches the record
+    /// that had no room with all the room the claim was granted.
+    fn give(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
+        let ahead = bytes.min(self.ahead.bytes());
+        drop(self.ahead.split(ahead));
+        let read = self.reading.split(bytes - ahead);
+        match self.claim.as_mut() {
+            Some(claim) => claim.keep(read),
+            None => drop(read),
+        }
+    }
+}
+
+impl Shared {
+    fn new(ahead: Arc<MemoryAccount>, reading: Arc<MemoryAccount>) -> Shared {
+        Shared {
+            waiting: Mutex::new(Waiting {
+                bytes: 0,
+                gone: false,
+                ahead: ahead.grant(),
+                reading: reading.grant(),
+                claim: None,
+            }),
+            taken: Condvar::default(),
+            changed: tokio::sync::Notify::new(),
+            stalled: AtomicBool::default(),
+            current: AtomicBool::default(),
+            ahead,
+            reading,
+        }
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock()
+    }
+
+    /// The bytes of records sent and not yet taken.
+    fn queued(&self) -> u64 {
+        self.waiting().bytes
+    }
+
+    /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
+    /// once it is the one read, of its reserve and what it may borrow from the sources' bank. Err once its reader is
+    /// gone, or when the object being read needs more than its source could ever hold.
+    fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        loop {
+            // Enabled before it looks, so a change between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let mut freed = std::pin::pin!(self.reading.freed());
+            freed.as_mut().enable();
+            let current = self.current.load(Ordering::Relaxed);
+            if current {
+                // The object's one grant grows in place, under the lock its reader gives back through, taking what its
+                // claim was granted first.
+                {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(Stop::ReaderGone);
+                    }
+                    let Waiting { reading, claim, .. } = &mut *waiting;
+                    match reading.try_grow_from(claim.as_mut(), bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(Refused::TooLarge(e)) => return Err(Stop::from(e.to_string())),
+                        // Past its reserve it never waits holding what it took (`memory_bank`, rule 5): it gives back
+                        // all but the records it queued, which its reader takes meanwhile, and is read again.
+                        Err(Refused::NoRoom { need }) if need > self.reading.reserve() => {
+                            let besides = usize::try_from(waiting.held() - waiting.bytes).unwrap_or(usize::MAX);
+                            return Err(Stop::NoRoom { need: besides + bytes });
+                        }
+                        Err(Refused::NoRoom { .. }) => {}
+                    }
+                }
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                });
+                continue;
+            }
+            if self.waiting().gone {
+                return Err(Stop::ReaderGone);
+            }
+            // The room ahead is a bank of its own, which only fetches ahead take of, and the object being read gives
+            // its room back as it reads: a fetch ahead waits for it holding what it took.
+            let mut ahead_freed = std::pin::pin!(self.ahead.freed());
+            ahead_freed.as_mut().enable();
+            match self.ahead.try_take(bytes) {
+                Ok(Some(grant)) => {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(Stop::ReaderGone);
+                    }
+                    waiting.ahead.join(grant);
+                    return Ok(());
+                }
+                Ok(None) => runtime.block_on(async {
+                    tokio::select! {
+                        () = ahead_freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                }),
+                // More than the room ahead: it waits to be the one read.
+                Err(_) => runtime.block_on(changed),
+            }
+        }
+    }
+
+    /// Gives back `bytes` it held.
+    fn free(&self, bytes: u64) {
+        let mut waiting = self.waiting();
+        // Once its reader is gone, everything it held is given back already.
+        if !waiting.gone {
+            waiting.give(bytes);
+        }
+    }
+
+    /// Queues `bytes` of records it holds for the reader. Err once the reader is gone.
+    fn queue(&self, bytes: u64) -> Result<(), Stop> {
+        let mut waiting = self.waiting();
+        if waiting.gone {
+            return Err(Stop::ReaderGone);
+        }
+        waiting.bytes += bytes;
+        Ok(())
+    }
+
+    /// Waits while [`QUEUED`] bytes of records wait for the reader. Err once it is gone.
+    fn wait_for_reader(&self) -> Result<(), Stop> {
+        let mut waiting = self.waiting();
+        if waiting.bytes >= QUEUED {
+            self.stalled.store(true, Ordering::Relaxed);
+        }
+        while waiting.bytes >= QUEUED && !waiting.gone {
+            waiting = self.taken.wait(waiting);
+        }
+        match waiting.gone {
+            true => Err(Stop::ReaderGone),
+            false => Ok(()),
+        }
+    }
+
+    /// Its object is the one being read now, so it takes of its reserve and the sources' bank.
+    fn make_current(&self) {
+        self.current.store(true, Ordering::Relaxed);
+        self.changed.notify_waiters();
+    }
+
+    /// The reader took `bytes` of records it sent.
+    fn take_queued(&self, bytes: u64) {
+        let mut waiting = self.waiting();
+        waiting.bytes -= bytes;
+        waiting.give(bytes);
+        drop(waiting);
+        self.taken.notify_one();
+    }
+
+    /// Its fetch has ended: what it held besides the records it queued is given back.
+    fn release(&self) {
+        let mut waiting = self.waiting();
+        if waiting.gone {
+            return;
+        }
+        let held = waiting.held() - waiting.bytes;
+        waiting.give(held);
+    }
+
+    /// Waits in line for `need` bytes of room, holding only the records it queued, which its reader takes and gives
+    /// back meanwhile. Err once the reader is gone, or when `need` could never fit.
+    fn wait_for_room(&self, need: usize, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
+        let mut claim = self.waiting().claim.take().unwrap_or_else(|| self.reading.claim());
+        loop {
+            // Enabled before it looks, so a reader gone between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let mut waiting = self.waiting();
+            if waiting.gone {
+                return Err(Stop::ReaderGone);
+            }
+            drop(waiting);
+            let waited = runtime.block_on(async {
+                tokio::select! {
+                    waited = claim.wait(need) => Some(waited),
+                    () = changed.as_mut() => None,
+                }
+            });
+            match waited {
+                Some(Ok(())) => {
+                    waiting = self.waiting();
+                    waiting.claim = Some(claim);
+                    return Ok(());
+                }
+                Some(Err(e)) => return Err(Stop::from(e.to_string())),
+                None => {}
+            }
+        }
+    }
+
+    /// Its object is read whole, or no more: what its claim was granted and it did not take goes back.
+    fn end_claim(&self) {
+        self.waiting().claim = None;
+    }
+
+    /// Its reader is gone: everything it took is given back, what it queued dropped, and its fetch, should it wait for
+    /// room or the reader, ends.
+    fn forget(&self) {
+        let mut waiting = self.waiting();
+        waiting.gone = true;
+        waiting.bytes = 0;
+        waiting.ahead = self.ahead.grant();
+        waiting.reading = self.reading.grant();
+        waiting.claim = None;
+        drop(waiting);
+        self.changed.notify_waiters();
+        self.taken.notify_one();
+    }
+}
+
+/// An object as its fetch sends it, cut into records.
+struct Fetched {
+    blocks: Receiver<Result<Fetch, String>>,
+    shared: Arc<Shared>,
+}
+
+impl Fetched {
+    /// What its fetch sent next, waiting for it. Err says why the object is unreadable.
+    fn recv(&self) -> Result<Fetch, String> {
+        // A fetch gone without sending its end panicked: what it sent is not the whole object.
+        let fetch = self
+            .blocks
+            .recv()
+            .unwrap_or_else(|_| Err("its fetch stopped before the end of the object".to_string()))?;
+        if let Fetch::Rows(_, size) = &fetch {
+            self.shared.take_queued(*size as u64);
+        }
+        Ok(fetch)
+    }
+}
+
+impl Drop for Fetched {
+    /// Lets a fetch waiting for room end.
+    fn drop(&mut self) {
+        self.shared.forget();
+    }
+}
+
+/// What the decoder for a stream whose first bytes are `magic` holds. A frame whose header is cut short is taken at
+/// its largest.
+fn decoder_bytes(magic: &[u8]) -> u64 {
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        GZIP_DECODER
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        // The object's windows are held frame by frame (`ZstdFrames`).
+        ZSTD_DECODER
+    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
+        // lz4_flex holds the compressed block it has read and the blocks it decodes into: for linked blocks, two decoded
+        // blocks and the 64 KiB window they may refer to. A standard frame's blocks are at most 4 MiB, a legacy frame's
+        // 8 MiB, and any frame may follow another, so what it holds is sized for 8 MiB blocks.
+        2 * (8 << 20) + 64 * 1024 + 16 * 1024
+    } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
+        SNAPPY_DECODER
+    } else {
+        0
+    }
+}
+
+/// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
+/// any before it is decoded, that window is taken of `hold`.
+pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), Stop>) -> impl Read {
+    ZstdFrames {
+        frame: Some(Frame::Between(raw)),
+        header: Vec::new(),
+        window: 0,
+        hold,
+    }
+}
+
+/// A zstd object, decoded one frame at a time. Before a frame that states a larger window than any before it is decoded,
+/// room is held for that window.
+struct ZstdFrames<R: BufRead, H> {
+    frame: Option<Frame<R>>,
+    /// The bytes taken from the object and not yet decoded: the next frame's header, which may span two ranges.
+    header: Vec<u8>,
+    /// The largest window held so far.
+    window: u64,
+    hold: H,
+}
+
+/// The most bytes a zstd frame's header takes: its magic number, descriptor, window, dictionary id and content size.
+const ZSTD_HEADER: usize = 18;
+
+enum Frame<R: BufRead> {
+    Between(R),
+    Within(zstd::stream::read::Decoder<'static, std::io::Chain<std::io::Cursor<Vec<u8>>, R>>),
+}
+
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> Read for ZstdFrames<R, H> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(frame) = self.frame.take() else {
+                return Err(std::io::Error::other("its zstd decoder could not be made"));
+            };
+            match frame {
+                Frame::Within(mut decoder) => {
+                    let n = decoder.read(out);
+                    if matches!(n, Ok(0)) && !out.is_empty() {
+                        // A frame shorter than a header leaves the next frame's first bytes in `header`, taken and not yet decoded.
+                        let (header, raw) = decoder.finish().into_inner();
+                        let at = usize::try_from(header.position()).expect("within a header's bytes");
+                        self.header = header.into_inner().split_off(at);
+                        self.frame = Some(Frame::Between(raw));
+                        continue;
+                    }
+                    self.frame = Some(Frame::Within(decoder));
+                    return n;
+                }
+                Frame::Between(mut raw) => match self.begin(&mut raw) {
+                    Ok(true) => {
+                        let header = std::io::Cursor::new(std::mem::take(&mut self.header));
+                        self.frame = Some(Frame::Within(
+                            zstd::stream::read::Decoder::with_buffer(header.chain(raw))?.single_frame(),
+                        ));
+                    }
+                    ended => {
+                        self.frame = Some(Frame::Between(raw));
+                        return ended.map(|_| 0);
+                    }
+                },
+            }
+        }
+    }
+}
+
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> ZstdFrames<R, H> {
+    /// Takes the next frame's header from `raw` and holds its window. False once the object has ended.
+    fn begin(&mut self, raw: &mut R) -> std::io::Result<bool> {
+        fill_header(raw, &mut self.header)?;
+        if self.header.is_empty() {
+            return Ok(false);
+        }
+        // A skippable frame states no window. A header that ends early is taken at the largest window the decoder
+        // accepts, since the decoder refuses a larger one.
+        let window = match self.header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            true => zstd_window(&self.header[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
+            false => 0,
+        };
+        if window > self.window {
+            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
+            self.window = window;
+        }
+        Ok(true)
+    }
+}
+
+/// Takes from `raw` into `header` until it holds a whole zstd frame header or the object ends.
+fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<()> {
+    while header.len() < ZSTD_HEADER {
+        let next = raw.fill_buf()?;
+        if next.is_empty() {
+            break;
+        }
+        let n = next.len().min(ZSTD_HEADER - header.len());
+        header.extend_from_slice(&next[..n]);
+        raw.consume(n);
+    }
+    Ok(())
+}
+
+/// An lz4 object of one or more frames, legacy and skippable frames among them. lz4_flex's decoder reports the end of the stream
+/// at the end of each frame, and reads the next frame when asked again. At a skippable frame it fails, having read the
+/// skippable frame's header, so what the decoder's reader holds next is that frame's data.
+struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
+
+impl<R: BufRead> Read for Lz4Frames<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = match self.0.read(out) {
+                Ok(n) => n,
+                Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<lz4_flex::frame::Error>()) {
+                    Some(&lz4_flex::frame::Error::SkippableFrame(len)) => {
+                        let raw = self.0.get_mut();
+                        if std::io::copy(&mut raw.take(u64::from(len)), &mut std::io::sink())? < u64::from(len) {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        continue;
+                    }
+                    _ => return Err(e),
+                },
+            };
+            if n > 0 || out.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(n);
+            }
+        }
+    }
+}
+
+/// The window a zstd frame states in `header`, its bytes after the magic number (RFC 8878, 3.1.1.1). A frame in one
+/// segment needs a window as large as its content.
+fn zstd_window(header: &[u8]) -> Option<u64> {
+    let descriptor = *header.first()?;
+    if descriptor & 0x20 == 0 {
+        let window = *header.get(1)?;
+        let base = 1u64 << (10 + (window >> 3));
+        return Some(base + base / 8 * u64::from(window & 7));
+    }
+    let dictionary = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let at = 1 + dictionary;
+    let size = |n: usize| {
+        header
+            .get(at..at + n)
+            .map(|b| b.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
+    };
+    match descriptor >> 6 {
+        0 => size(1),
+        1 => size(2).map(|v| v + 256),
+        2 => size(4),
+        _ => size(8),
+    }
+}
+
+/// [`Read::read`] for a reader whose [`BufRead`] is its own.
+fn read_buffered(from: &mut impl BufRead, out: &mut [u8]) -> std::io::Result<usize> {
+    let ready = from.fill_buf()?;
+    let n = ready.len().min(out.len());
+    out[..n].copy_from_slice(&ready[..n]);
+    from.consume(n);
+    Ok(n)
+}
+
+/// What `call` answers, or why it gave none within `limit`.
+pub(crate) async fn within<T>(limit: Duration, call: impl std::future::Future<Output = T>) -> Result<T, String> {
+    let answer = tokio::time::timeout(limit, call).await;
+    answer.map_err(|_| format!("no answer within {limit:?}"))
 }
 
 /// An object read one ranged GET at a time, each pinned to the version first seen: one replaced mid-read fails rather
@@ -979,17 +1845,13 @@ struct Ranges {
     /// Where the next GET starts.
     at: u64,
     size: u64,
-    chunk: Vec<u8>,
+    chunk: bytes::Bytes,
     taken: usize,
 }
 
 impl Read for Ranges {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let ready = self.fill_buf()?;
-        let n = ready.len().min(out.len());
-        out[..n].copy_from_slice(&ready[..n]);
-        self.consume(n);
-        Ok(n)
+        read_buffered(self, out)
     }
 }
 
@@ -1002,15 +1864,19 @@ impl BufRead for Ranges {
                 range: Some(GetRange::Bounded(self.at..(self.at + CHUNK).min(self.size))),
                 ..GetOptions::default()
             };
+            // The chunk read is let go first, so only one is held at a time.
+            self.chunk = bytes::Bytes::new();
             let get = async { self.store.get_opts(&self.path, options).await?.bytes().await };
-            let chunk = within(&self.runtime, GET_TIMEOUT, get)
+            let chunk = self
+                .runtime
+                .block_on(within(GET_TIMEOUT, get))
                 .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
             if chunk.is_empty() {
                 return Err(std::io::Error::other("the object ended before its size"));
             }
             self.at += chunk.len() as u64;
-            self.chunk = chunk.to_vec();
+            self.chunk = chunk;
             self.taken = 0;
         }
         Ok(&self.chunk[self.taken..])
@@ -1018,5 +1884,549 @@ impl BufRead for Ranges {
 
     fn consume(&mut self, amount: usize) {
         self.taken += amount;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A polling receive asks until a pause says the source is closing, and answers what it has then.
+    #[test]
+    fn a_polling_receive_ends_when_a_pause_says_its_source_is_closing() {
+        let asks = std::cell::Cell::new(0);
+        let pauses = std::cell::Cell::new(0);
+        let pause = |_| {
+            pauses.set(pauses.get() + 1);
+            pauses.get() == 2
+        };
+        let ask = || {
+            asks.set(asks.get() + 1);
+            Ok(Vec::new())
+        };
+        let answer = receive_polling(Duration::from_secs(3600), pause, ask).unwrap();
+        assert!(answer.is_empty());
+        assert_eq!((asks.get(), pauses.get()), (2, 2));
+    }
+
+    /// What one source's fetches hold: the room ahead and the account of the object being read.
+    struct Accounts(Arc<MemoryAccount>, Arc<MemoryAccount>);
+
+    impl Accounts {
+        fn held(&self) -> u64 {
+            (self.0.held() + self.1.held()) as u64
+        }
+    }
+
+    /// Fetches of one source, whose object being read holds its reserve and nothing more, and the runtime they wait
+    /// on.
+    fn fetches() -> (Accounts, Arc<Shared>, Arc<Shared>, Arc<tokio::runtime::Runtime>) {
+        let room = MemoryBank::new(ROOM as usize).open(0);
+        let account = MemoryBank::new(0).open(reading(PAYLOAD_RESERVE) as usize);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        (
+            Accounts(room.clone(), account.clone()),
+            Arc::new(Shared::new(room.clone(), account.clone())),
+            Arc::new(Shared::new(room, account)),
+            Arc::new(runtime),
+        )
+    }
+
+    /// How long a fetch is given to show it does not wait, or that it does.
+    const SETTLE: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn a_fetch_ahead_waits_for_room_until_its_object_is_read() {
+        let (accounts, first, second, runtime) = fetches();
+        first.hold(ROOM - CHUNK, &runtime).unwrap();
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.hold(2 * CHUNK, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
+        second.make_current();
+        waiter.join().unwrap().unwrap();
+        assert_eq!(accounts.held(), ROOM + CHUNK, "the object read holds above the room");
+        first.release();
+        second.release();
+        assert_eq!(accounts.held(), 0);
+    }
+
+    #[test]
+    fn a_fetch_ahead_waiting_for_room_ends_once_its_reader_is_gone() {
+        let (accounts, first, second, runtime) = fetches();
+        first.hold(ROOM, &runtime).unwrap();
+        first.waiting().bytes += ROOM;
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.hold(1, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        second.forget();
+        assert_eq!(waiter.join().unwrap(), Err(Stop::ReaderGone));
+        first.release();
+        assert_eq!(accounts.held(), ROOM, "records queued are held until taken");
+        first.forget();
+        assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
+    }
+
+    /// Two sources each reading an object past its reserve: the one refused room waits for none holding what it took.
+    /// It stops, gives back all but the records it queued, and waits in line for what it needs to read again.
+    #[test]
+    fn an_object_read_refused_room_past_its_reserve_waits_in_line_holding_nothing() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        first.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        second.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        assert_eq!(
+            second.hold(1, &runtime),
+            Err(Stop::NoRoom { need: RESERVE + 51 }),
+            "past its half of the bank"
+        );
+        second.release();
+        first.hold(40, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 90, "the second gave back all it took");
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.wait_for_room(RESERVE + 51, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        assert!(!waiter.is_finished(), "the first holds all but 10 of the bank");
+        assert_eq!(bank.borrowed(), 90, "the second waits holding nothing");
+        first.release();
+        waiter.join().unwrap().unwrap();
+        second.hold(RESERVE as u64 + 51, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 51, "it read into the room its claim was granted");
+        second.end_claim();
+        second.release();
+        assert_eq!(bank.borrowed(), 0);
+    }
+
+    /// While a read again skips the records it already sent, the bytes it takes and gives back return to its claim, so
+    /// the read gets past the record that had no room, even while another source borrows.
+    #[test]
+    fn a_read_again_keeps_its_claims_room_while_it_skips() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        second.wait_for_room(RESERVE + 51, &runtime).unwrap();
+        second.hold(30, &runtime).unwrap();
+        second.free(30);
+        first.hold(RESERVE as u64 + 40, &runtime).unwrap();
+        assert_eq!(
+            second.hold(RESERVE as u64 + 51, &runtime),
+            Ok(()),
+            "the claim still holds all it was granted"
+        );
+        second.end_claim();
+        second.release();
+        first.release();
+        assert_eq!(bank.borrowed(), 0);
+    }
+
+    /// An object read again from its start sends none of the records it sent before.
+    #[test]
+    fn a_read_again_sends_none_of_the_records_sent_before() {
+        let framed = |lines: &[&str]| Framed::of(|f| lines.iter().for_each(|l| f.push(l.as_bytes())));
+        let sent = Sent::default();
+        assert_eq!(sent.unsent(framed(&["a", "b"])).strings(), ["a", "b"]);
+        sent.restart();
+        assert!(sent.unsent(framed(&["a"])).is_empty(), "sent before");
+        assert_eq!(
+            sent.unsent(framed(&["b", "c"])).strings(),
+            ["c"],
+            "b was sent before, c was not"
+        );
+        sent.restart();
+        assert!(
+            sent.unsent(framed(&["a", "b", "c"])).is_empty(),
+            "all three were sent before"
+        );
+        assert_eq!(sent.unsent(framed(&["d"])).strings(), ["d"]);
+    }
+
+    #[test]
+    fn a_fetch_that_could_never_hold_what_it_needs_ends() {
+        let (accounts, first, _, runtime) = fetches();
+        first.make_current();
+        first.hold(reading(PAYLOAD_RESERVE), &runtime).unwrap();
+        assert!(first.hold(ROOM + 1, &runtime).is_err(), "it would wait forever");
+        first.forget();
+        assert_eq!(accounts.held(), 0);
+    }
+
+    #[test]
+    fn a_fetch_whose_reader_went_while_it_framed_gives_back_nothing_twice() {
+        let (accounts, first, _, runtime) = fetches();
+        first.hold(CHUNK, &runtime).unwrap();
+        first.forget();
+        first.free(CHUNK);
+        assert_eq!(first.queue(1), Err(Stop::ReaderGone));
+        first.release();
+        assert_eq!(accounts.held(), 0);
+    }
+
+    #[test]
+    fn what_the_reader_takes_makes_room_for_a_fetch_ahead() {
+        let (accounts, first, second, runtime) = fetches();
+        first.hold(ROOM, &runtime).unwrap();
+        first.waiting().bytes += ROOM;
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.hold(CHUNK, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
+        first.take_queued(CHUNK);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(accounts.held(), ROOM);
+    }
+
+    #[test]
+    fn a_zstd_frame_states_its_window() {
+        let data = vec![7u8; 1 << 16];
+        let mut stream = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        stream.window_log(20).unwrap();
+        stream.write_all(&data).unwrap();
+        let streamed = stream.finish().unwrap();
+        assert_eq!(zstd_window(&streamed[4..]), Some(1 << 20));
+        // As `objects_too_large_to_decode_ahead_are_read_in_turn` writes its objects: a window larger than the room.
+        let mut stream = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        stream.window_log(27).unwrap();
+        stream.write_all(b"0.zst\n").unwrap();
+        let tiny = stream.finish().unwrap();
+        assert!(zstd_window(&tiny[4..]).unwrap() > ROOM);
+        // One segment, its size known before: the window is the content.
+        let whole = zstd::bulk::compress(&data, 3).unwrap();
+        assert_eq!(zstd_window(&whole[4..]), Some(1 << 16));
+    }
+
+    /// Before each frame is decoded, its window is held, as far as it exceeds the largest held for the frames before it.
+    #[test]
+    fn a_later_zstd_frame_with_a_larger_window_is_held_for() {
+        let frame = |window_log, data: &[u8]| {
+            let mut stream = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            stream.window_log(window_log).unwrap();
+            stream.write_all(data).unwrap();
+            stream.finish().unwrap()
+        };
+        let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0];
+        skippable.extend_from_slice(b"pad");
+        let object = [
+            frame(20, b"first\n"),
+            skippable,
+            frame(22, b"second\n"),
+            frame(21, b"third\n"),
+        ]
+        .concat();
+        // What reading `raw` holds, and what it decodes.
+        fn read(raw: impl BufRead) -> (Vec<u64>, String) {
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let mut frames = ZstdFrames {
+                frame: Some(Frame::Between(raw)),
+                header: Vec::new(),
+                window: 0,
+                hold: {
+                    let held = held.clone();
+                    move |bytes| {
+                        held.lock().push(bytes);
+                        Ok(())
+                    }
+                },
+            };
+            let mut out = String::new();
+            frames.read_to_string(&mut out).unwrap();
+            let held = held.lock().clone();
+            (held, out)
+        }
+        let whole = (
+            vec![1 << 20, (1 << 22) - (1 << 20)],
+            "first\nsecond\nthird\n".to_string(),
+        );
+        assert_eq!(read(&object[..]), whole);
+        // Each header split across reads, as the end of one range and the start of the next split it.
+        assert_eq!(read(BufReader::with_capacity(3, &object[..])), whole);
+    }
+
+    /// Every frame of an lz4 object is read, not only the first.
+    #[test]
+    fn an_lz4_object_of_several_frames_reads_whole() {
+        let frame = |text: &[u8]| {
+            let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            lz4.write_all(text).unwrap();
+            lz4.finish().unwrap()
+        };
+        let object = [frame(b"first\n"), frame(b"second\n")].concat();
+        let mut out = String::new();
+        BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(&object[..])))
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "first\nsecond\n");
+    }
+
+    #[test]
+    fn an_lz4_objects_skippable_frames_are_skipped() {
+        let frame = |text: &[u8]| {
+            let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            lz4.write_all(text).unwrap();
+            lz4.finish().unwrap()
+        };
+        // A skippable frame: a magic number from 0x184D2A50 to 0x184D2A5F, the length of its data, and the data.
+        let skippable =
+            |magic: u32, data: &[u8]| [&magic.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), data].concat();
+        let object = [
+            skippable(0x184D_2A50, b"ignored"),
+            frame(b"first\n"),
+            skippable(0x184D_2A5F, &[0; 70_000]),
+            frame(b"second\n"),
+            skippable(0x184D_2A55, b""),
+        ]
+        .concat();
+        for capacity in [3, 8192] {
+            let mut out = String::new();
+            let raw = BufReader::with_capacity(capacity, &object[..]);
+            BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw)))
+                .read_to_string(&mut out)
+                .unwrap();
+            assert_eq!(out, "first\nsecond\n");
+        }
+        // An object that ends inside a skippable frame's data ends early.
+        let cut = skippable(0x184D_2A50, b"longer");
+        let mut out = Vec::new();
+        let read = Lz4Frames(lz4_flex::frame::FrameDecoder::new(&cut[..cut.len() - 2])).read_to_end(&mut out);
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn each_decoder_holds_no_more_than_said() {
+        let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        gzip.write_all(&data).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let mut snappy = snap::write::FrameEncoder::new(Vec::new());
+        snappy.write_all(&data).unwrap();
+        let snappy = snappy.into_inner().unwrap();
+        let lz4 = |block| {
+            let info = lz4_flex::frame::FrameInfo::new().block_size(block);
+            let mut lz4 = lz4_flex::frame::FrameEncoder::with_frame_info(info, Vec::new());
+            lz4.write_all(&data).unwrap();
+            lz4.finish().unwrap()
+        };
+        let large = lz4(lz4_flex::frame::BlockSize::Max4MB);
+        // A frame of 4 MiB blocks, then a legacy frame: its magic number, then each block of up to 8 MiB, preceded by its
+        // compressed length.
+        let block = lz4_flex::block::compress(&data);
+        let legacy = [
+            &0x184C_2102_u32.to_le_bytes()[..],
+            &u32::try_from(block.len()).unwrap().to_le_bytes(),
+            &block,
+        ];
+        let both = [&large[..], &legacy.concat()].concat();
+        let mut read = Vec::new();
+        Lz4Frames(lz4_flex::frame::FrameDecoder::new(&both[..]))
+            .read_to_end(&mut read)
+            .unwrap();
+        assert!(read == [&data[..], &data].concat(), "both frames read whole");
+
+        /// Opens a decoder over an object.
+        type Open = fn(&'static [u8]) -> Box<dyn BufRead>;
+        let lz4_frames: Open = |o| Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))));
+        let decoders: [(&[u8], Open); 3] = [
+            (&gzip, |o| {
+                Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+                    o,
+                    crate::io::gzip::Wrap::Gzip,
+                )))
+            }),
+            (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
+            (&both, lz4_frames),
+        ];
+        for (object, open) in decoders {
+            let said = decoder_bytes(object) as usize;
+            let object: &'static [u8] = Box::leak(object.to_vec().into_boxed_slice());
+            let before = crate::core::buffer::allocated_bytes();
+            let mut decoder = open(object);
+            let mut most = 0;
+            loop {
+                let n = decoder.fill_buf().unwrap().len();
+                if n == 0 {
+                    break;
+                }
+                decoder.consume(n);
+                most = most.max(crate::core::buffer::allocated_bytes().saturating_sub(before));
+            }
+            assert!(
+                (said / 2..=said).contains(&most),
+                "a decoder held {most} bytes, said {said}"
+            );
+        }
+    }
+
+    /// An Avro container file of `schema`, uncompressed, of one block of `count` values in `data`.
+    fn avro_file(schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
+        avro_file_of("null", schema, count, data)
+    }
+
+    /// An Avro container file with `schema` and one block of `count` values, whose `data` is already compressed with
+    /// `codec`.
+    fn avro_file_of(codec: &str, schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
+        /// An Avro long, positive: zig-zag, then base-128 varint.
+        fn long(out: &mut Vec<u8>, n: u64) {
+            let mut z = n << 1;
+            while z >= 0x80 {
+                out.push(z as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+        }
+        let sync = [9; 16];
+        let mut file = crate::io::avro::container::header(schema, codec, &[], &sync);
+        long(&mut file, count);
+        long(&mut file, data.len() as u64);
+        file.extend_from_slice(data);
+        file.extend_from_slice(&sync);
+        file
+    }
+
+    /// The size of each batch `values` sends of `file`, each taken off the queue as soon as it is sent. Err says why the
+    /// file is unreadable. Asserts that every batch sent is held, and that nothing is held once the fetch ends.
+    fn avro_values(file: &[u8]) -> Result<Vec<u64>, String> {
+        let (accounts, shared, _, runtime) = fetches();
+        shared.make_current();
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let send = |fetch: Fetch| {
+            if let Fetch::Rows(_, size) = fetch {
+                shared.waiting().bytes += size as u64;
+                assert!(
+                    accounts.held() >= size as u64,
+                    "a batch of {size} bytes was sent unheld"
+                );
+                shared.take_queued(size as u64);
+                sizes.borrow_mut().push(size as u64);
+            }
+            Ok(())
+        };
+        let read = values(
+            &mut &file[..],
+            SchemaId::new(1),
+            PAYLOAD_RESERVE,
+            &send,
+            &Sent::default(),
+            &shared,
+            &runtime,
+        );
+        shared.release();
+        assert_eq!(accounts.held(), 0, "what it held is given back");
+        read.map(|()| sizes.into_inner()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn avro_values_are_sent_held_a_bounded_batch_at_a_time() {
+        // A long of 0 is one byte, framed six.
+        let file = avro_file(r#""long""#, 100_000, &[0; 100_000]);
+        let sizes = avro_values(&file).unwrap();
+        assert_eq!(sizes.iter().sum::<u64>(), 600_000);
+        assert!(sizes.iter().all(|&s| s < READ_AHEAD as u64 + 6), "{sizes:?}");
+    }
+
+    #[test]
+    fn an_avro_block_of_too_many_values_that_take_no_bytes_is_unreadable() {
+        // A null takes no bytes, so a block of no bytes may count any number of them.
+        let file = avro_file(r#""null""#, 1 << 60, &[]);
+        assert!(avro_values(&file).unwrap_err().contains("values in 0 bytes"));
+    }
+
+    /// How long a fetch is given to reach a hold it must wait on.
+    const REACH: Duration = Duration::from_secs(10);
+
+    /// What a fetch of `file`, framed as `cutting` says, sent before its reader went while it waited for a zstd window
+    /// there is no room for, once it held more than `before`. Asserts that it waited, and that everything it held is
+    /// given back.
+    fn sent_once_the_reader_goes(file: Vec<u8>, cutting: Cutting, before: u64) -> Vec<Result<Fetch, String>> {
+        let (accounts, first, second, runtime) = fetches();
+        // Room for the chunk, a block and the decoder, not for a 32 MiB window.
+        first.hold(ROOM - 2 * CHUNK, &runtime).unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("object");
+        runtime
+            .block_on(object_store::ObjectStoreExt::put(&*store, &path, file.into()))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fetching = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            let object = ObjectRef {
+                bucket: "bucket".into(),
+                key: "object".into(),
+                version: None,
+            };
+            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
+        };
+        let deadline = Instant::now() + REACH;
+        while second.waiting().held() <= before {
+            assert!(Instant::now() < deadline, "the fetch never reached the window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(SETTLE);
+        assert!(!fetching.is_finished(), "the fetch took a window there is no room for");
+        second.forget();
+        fetching.join().unwrap();
+        first.release();
+        assert_eq!(accounts.held(), 0);
+        rx.try_iter().collect()
+    }
+
+    /// `data` compressed as one zstd frame that states a 32 MiB window.
+    fn zstd_with_a_large_window(data: &[u8]) -> Vec<u8> {
+        let mut frame = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        frame.window_log(25).unwrap();
+        frame.write_all(data).unwrap();
+        frame.finish().unwrap()
+    }
+
+    #[test]
+    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+        let block = zstd_with_a_large_window(&[0; 1000]);
+        let file = avro_file_of("zstandard", r#""long""#, 1000, &block);
+        let sent = sent_once_the_reader_goes(
+            file,
+            Cutting::Avro(SchemaId::new(1), PAYLOAD_RESERVE),
+            CHUNK + ZSTD_DECODER,
+        );
+        // The fetch sends nothing: no error, and no end.
+        assert!(
+            sent.is_empty(),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_zstd_object_whose_reader_goes_while_it_waits_for_its_window_ends_without_an_error() {
+        let file = zstd_with_a_large_window(b"a\nb\n");
+        let sent = sent_once_the_reader_goes(file, Cutting::Frames(Framing::Lines, 1024), CHUNK);
+        assert!(
+            sent.is_empty(),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
     }
 }

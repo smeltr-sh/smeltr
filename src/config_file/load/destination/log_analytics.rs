@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
@@ -6,27 +6,24 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct LogAnalyticsDestinationDto {
     /// The rule's logs ingestion endpoint, or the data collection endpoint it is linked to.
-    pub endpoint: String,
+    endpoint: String,
     /// The rule's immutable id, `dcr-` and 32 hex digits.
-    pub rule_id: String,
+    rule_id: String,
     /// The rule's stream the rows go to, such as `Custom-Events_CL`.
-    pub stream: String,
+    stream: String,
     #[serde(flatten)]
-    pub sign_in: EntraSignInDto,
+    pub(crate) sign_in: EntraSignInDto,
     #[serde(flatten)]
-    pub tls: TlsDto,
+    tls: TlsDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
-    pub in_flight: InFlight,
+    pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
-    pub max_request_bytes: RequestBytes,
-    /// Unset means the default, or one whole request if that is larger.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buffer_bytes: Option<BufferBytes>,
+    pub(crate) max_request_bytes: RequestBytes,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub stall_after_secs: StallAfter,
+    pub(crate) stall_after_secs: StallAfter,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for LogAnalyticsDestinationDto {
@@ -39,16 +36,16 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
             tls,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
             stall_after_secs,
             unknown: _,
         } = self;
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url: endpoint,
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: endpoint,
+                },
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -56,7 +53,6 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                 request_limits: (RequestBytes::MIN, LOG_ANALYTICS_MAX_REQUEST_BYTES),
                 request_what: "a request size",
                 limit_why: "the Logs Ingestion API takes at most 1 MiB in one call",
-                buffer_bytes: *buffer_bytes,
                 stall_after: *stall_after_secs,
             },
             errors,
@@ -65,30 +61,26 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         check_entra_sign_in(sign_in, &[], &[], &format!("destination {:?}", d.id), errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             endpoint,
             rule_id,
             stream,
             sign_in,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig {
             http: HttpDestinationConfig {
                 body: RequestBody::JsonArray,
-                compression: crate::plan::topology::Compression::Gzip,
+                gzip: Some(crate::io::settings::IgzipLevel::DEFAULT),
                 ..to_http_core(
-                    log_analytics_stream_url(endpoint, rule_id, stream),
-                    to_tls(tls, of, Side::Client),
+                    Address::new(log_analytics_stream_url(endpoint, rule_id, stream)),
                     in_flight,
                     max_request_bytes.0,
-                    *buffer_bytes,
-                    stall_after_secs,
                 )
             },
             sign_in: to_entra_sign_in(sign_in),
@@ -113,7 +105,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

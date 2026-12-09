@@ -36,7 +36,7 @@
   <ProductScreenshot
     source="s3-destination-form"
     height={2500}
-    crop={{ x: 608, y: 644, width: 1664, height: 1212 }}
+    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
     alt="The Amazon S3 form on the Destinations page: id archive, bucket acme-logs, format ndjson."
     caption="The same destination on the Destinations page. Region sits under Endpoint and delivery."
   />
@@ -68,6 +68,14 @@
       <a href="/docs/secrets">credentials</a>.
     </li>
     <li>
+      Where a worker has no AWS credentials of its own, such as one on premises, choose IAM Roles
+      Anywhere instead of an access key. Each worker signs in with a
+      <a href="/docs/certificates">certificate</a> and assumes the role in <code>roleArn</code>. See
+      <a href="https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html"
+        >IAM Roles Anywhere</a
+      >.
+    </li>
+    <li>
       For a bucket in another account, give a role to assume in <code>roleArn</code>, and its
       external id if it requires one. See
       <a
@@ -93,8 +101,8 @@
       >&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
     >, and finishes it when it reaches <code>maxObjectBytes</code> on disk, when
     <code>fileIntervalSecs</code>
-    passes, when <code>bufferBytes</code> fills on the worker, or when a 65th object opens and this one
-    was written least recently. A batch is acknowledged once every object holding its records has landed.
+    passes, when its share of the worker's memory fills, or when a 65th object opens and this one was
+    written least recently. A batch is acknowledged once every object holding its records has been written.
     Two objects never share a key, so records written again after a failure make new objects.
   </p>
 
@@ -153,11 +161,11 @@
     source="security-lake-destination"
     height={3000}
     crop={{ x: 608, y: 64, width: 1664, height: 2496 }}
-    alt="The Amazon S3 form on the Destinations page: id lake-okta-auth, its bucket and prefix, format parquet, and under Endpoint and delivery region us-east-1, the role ARN, external id acme-okta-auth and compression zstd."
-    caption="The same destination on the Destinations page. The role, its external id and compression sit under Endpoint and delivery."
+    alt="The Amazon S3 form on the Destinations page: id lake-okta-auth, its bucket and prefix, an IAM role as its credential with external ID acme-okta-auth, format parquet, and under Endpoint and delivery region us-east-1 and compression zstd."
+    caption="The same destination on the Destinations page. Its credential is an IAM role with an external ID. Region and compression sit under Endpoint and delivery."
   />
   <p>
-    A file it writes on 3 November 2026 lands at
+    A file it writes on 3 November 2026 is named
     <code>ext/okta-auth/region=us-east-1/accountId=123456789012/eventDay=20261103/</code>, named by
     a random id with <code>.parquet</code> at the end.
   </p>

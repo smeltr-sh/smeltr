@@ -23,13 +23,30 @@ mod hot_path;
 /// does not belong here; define it, or cite the whole name it is a fragment of.
 const NOT_DEFINED_HERE: &[(&str, &str)] = &[
     (
-        "_RJEM_MALLOC_CONF",
-        "the environment jemalloc reads its settings from, under tikv-jemalloc-sys's prefix",
+        "MALLCTL_ARENAS_ALL",
+        "jemalloc's arena index that stands for every arena",
     ),
     ("allOf", "a JSON Schema keyword"),
     ("anyOf", "a JSON Schema keyword"),
     // librdkafka and the rdkafka crate.
     ("RD_KAFKA_EVENT_ERROR", "librdkafka's event type"),
+    (
+        "RD_KAFKA_PARTITION_UA",
+        "librdkafka's macro for a partition left to the partitioner, which the bindings leave out",
+    ),
+    (
+        "RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD",
+        "librdkafka's most bytes of a record's own fields",
+    ),
+    ("rd_segment_t", "librdkafka's piece of a request buffer"),
+    (
+        "RD_KAFKA_IDEMP_MAX_INFLIGHT",
+        "librdkafka's most requests in flight for an idempotent producer",
+    ),
+    (
+        "rd_kafka_conf_finalize",
+        "librdkafka's check of a client's properties against each other",
+    ),
     ("WITH_SASL_CYRUS", "librdkafka build flag"),
     ("_WIN32", "the C preprocessor's, which librdkafka tests for SSPI"),
     (
@@ -41,7 +58,15 @@ const NOT_DEFINED_HERE: &[(&str, &str)] = &[
         "the rdkafka crate's other producer, which smeltr does not use",
     ),
     ("sasl_gssapi", "a librdkafka `builtin.features` value"),
+    (
+        "krb5_creds",
+        "MIT krb5's credentials struct, which the Kafka Kerberos code allocates room for",
+    ),
     // The operating system's own calls.
+    (
+        "GroupMasks",
+        "the field of Windows' CACHE_RELATIONSHIP that GroupMask lies over",
+    ),
     (
         "setpgid",
         "the unix call a process leaves its group by, escaping a tree kill",

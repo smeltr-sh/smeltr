@@ -14,12 +14,12 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::dto::{BufferBytes, StallAfter};
+use super::dto::StallAfter;
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
+use crate::io::settings::{Compression, DestinationKind, KafkaService, SecretRef};
 use crate::plan::config::Payload;
-use crate::plan::topology::{Compression, DestinationKind, KafkaService, SecretRef};
 
 /// The destination's id in every generated file.
 const HUB: &str = "hub";
@@ -110,16 +110,17 @@ const COMPRESSIONS: Pool = &[
     (r#""zstd""#, true),
 ];
 
-const BUFFER_BYTES: Pool = &[
-    ("4194304", false),
-    (r#""64 MiB""#, false),
-    (r#""1 GiB""#, false),
-    ("4194303", true),
-    ("0", true),
-    (r#""2 GiB""#, true),
-];
+/// gzip's levels: one outside them, or beside no compression, is refused.
+const LEVELS: Pool = &[("1", false), ("6", false), ("9", false), ("0", true), ("10", true)];
 
-const STALL_AFTERS: Pool = &[("1", false), ("30", false), ("120", false), ("0", true), ("121", true)];
+const STALL_AFTERS: Pool = &[
+    ("1", false),
+    ("30", false),
+    ("120", false),
+    ("3600", false),
+    ("0", true),
+    ("3601", true),
+];
 
 /// One generated destination, and what the loader must make of it.
 struct Case {
@@ -185,11 +186,7 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
-    for (key, pool) in [
-        ("compression", COMPRESSIONS),
-        ("bufferBytes", BUFFER_BYTES),
-        ("stallAfterSecs", STALL_AFTERS),
-    ] {
+    for (key, pool) in [("compression", COMPRESSIONS), ("stallAfterSecs", STALL_AFTERS)] {
         if rng.chance(2) {
             let (v, bad) = take(rng, pool);
             fields.insert(key.into(), v);
@@ -197,6 +194,15 @@ fn known(rng: &mut Rng) -> Case {
                 refused.insert(key);
             }
         }
+    }
+    if rng.chance(2) {
+        let (v, bad) = take(rng, LEVELS);
+        // A level beside a codec Event Hubs refuses is never read: the codec is refused first.
+        let codec = fields.get("compression").and_then(Value::as_str).unwrap_or("none");
+        if (codec == "gzip" && bad) || codec == "none" {
+            refused.insert("compressionLevel");
+        }
+        fields.insert("compressionLevel".into(), v);
     }
 
     // Routing a `bytes` destination asks the bundle's sources to declare its field, which is no field of this one.
@@ -327,7 +333,7 @@ fn garbage(rng: &mut Rng) -> Case {
         ("format", FORMATS),
         ("field", FIELDS),
         ("compression", COMPRESSIONS),
-        ("bufferBytes", BUFFER_BYTES),
+        ("compressionLevel", LEVELS),
         ("stallAfterSecs", STALL_AFTERS),
     ] {
         if !rng.chance(8) {
@@ -395,8 +401,8 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let DestinationKind::Kafka(k) = &dest.kind else {
         return Err(format!("built {:?}, not a Kafka destination", dest.kind));
     };
-    if k.service != KafkaService::EventHubs || k.tls.is_some() {
-        return Err(format!("built service {:?}, TLS {:?}", k.service, k.tls));
+    if k.service != KafkaService::EventHubs || dest.tls.is_some() {
+        return Err(format!("built service {:?}, TLS {:?}", k.service, dest.tls));
     }
     let namespace = text(case, "namespace").unwrap_or_default();
     let expected_brokers = super::load::event_hubs_brokers(&namespace);
@@ -469,7 +475,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     {
         return Err(format!("built default topic {:?}", k.default_topic));
     }
-    if !matches!(k.compression, Compression::None | Compression::Gzip) {
+    if !matches!(k.compression, Compression::None | Compression::Gzip(_)) {
         return Err(format!("built compression {:?}", k.compression));
     }
     let format = text(case, "format");
@@ -482,16 +488,12 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !payload_ok {
         return Err(format!("format {format:?} built payload {:?}", k.payload));
     }
-    let in_range = (BufferBytes::MIN..=BufferBytes::MAX).contains(&k.buffer_bytes)
-        && (StallAfter::MIN..=StallAfter::MAX).contains(&k.stall_after.as_secs());
+    let in_range = (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs());
     if !in_range {
-        return Err(format!("built limits out of range: {k:?}"));
+        return Err(format!("built limits out of range: {dest:?}"));
     }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
-    if dest.kind.stall_after() != k.stall_after || dest.kind.buffer_bytes() != k.buffer_bytes {
-        return Err("the kind reports other limits than its config".to_string());
-    }
     system
         .compile_topology()
         .map_err(|e| format!("the accepted bundle does not compile: {e:?}"))?;
@@ -511,7 +513,7 @@ const OPTIONS: [&str; 13] = [
     "format",
     "field",
     "compression",
-    "bufferBytes",
+    "compressionLevel",
     "stallAfterSecs",
 ];
 

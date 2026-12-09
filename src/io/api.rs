@@ -17,28 +17,24 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::line_breaker::{self, LineBreaker};
+use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
-use crate::format::json_scan::Reader;
-use crate::plan::topology::{ApiSourceConfig, HeldSecrets};
-
-/// The most one answer may hold. An answer is held whole until its records are handed out.
-pub const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024;
+use super::{BatchId, IoError, Meta, PAYLOAD_RESERVE, Progress, RecordChunkBuilder, Source, SourceRecord};
+use crate::io::http::said;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::ApiSourceConfig;
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
-/// [`MAX_ANSWER_BYTES`] at about 2 MiB/s.
+/// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest a `Retry-After` is waited out. An API asking for longer is asked again then.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
-/// How much of a refusing answer an error quotes.
-const QUOTED: usize = 200;
-
 /// One API's half of a poll: what to ask, and what each answer says.
-pub trait Api: Send {
+pub(crate) trait Api: Send {
     /// What a poll begun at `now` asks first, from `cursor`: the last a page carried, or what an earlier holder
     /// delivered.
     fn first(&mut self, cursor: Option<&str>, now: SystemTime) -> Result<First, String>;
@@ -60,21 +56,21 @@ pub trait Api: Send {
 
 /// The first request of a poll.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct First {
-    pub url: String,
+pub(crate) struct First {
+    pub(crate) url: String,
     /// Where a source resumes before this poll delivers anything: a start a kind fixes before reading, so a source
     /// that fails over before its first page lands asks from the same start. `None` moves nothing.
-    pub cursor: Option<String>,
+    pub(crate) cursor: Option<String>,
     /// Where a source resumes once this whole poll is delivered, whichever page ends it. `None` moves nothing.
-    pub end: Option<String>,
+    pub(crate) end: Option<String>,
 }
 
 /// One answer, whatever its status.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Answer {
+pub(crate) struct Answer {
     pub status: u16,
     /// Every header, its name lowercased, in the answer's order.
-    pub headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -100,184 +96,63 @@ impl From<Answer> for super::http::Response {
 
 impl Answer {
     /// The first value of the header `name`, which is lowercase.
-    pub fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 }
 
 /// What one page holds.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Page {
-    pub records: Records,
+#[derive(Debug)]
+pub(crate) struct Page {
+    pub(crate) records: Body,
     /// Where a source resumes once this page and every page before it are delivered. `None` moves nothing.
-    pub cursor: Option<String>,
+    pub(crate) cursor: Option<String>,
     /// The next page of this poll. `None` ends the poll.
-    pub next: Option<String>,
-}
-
-/// An answer's records, cut from it one at a time as they are handed out: an answer of many small records costs
-/// its own bytes and one record at a time, never a copy of each up front.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Records {
-    body: Vec<u8>,
-    /// Where the next record starts.
-    at: usize,
-    cut: Cut,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Cut {
-    Whole,
-    Lines,
-    /// Each event the line breaker cuts, or each line without one.
-    Broken(Option<LineBreaker>),
-    /// The elements of the array whose `[` is at `at` when it starts, in the body it holds, which is valid JSON.
-    Array(String),
-    Done,
-}
-
-impl Records {
-    /// The bytes of the answer it cuts from.
-    pub fn held(&self) -> usize {
-        match &self.cut {
-            Cut::Array(text) => text.len(),
-            _ => self.body.len(),
-        }
-    }
-
-    pub fn none() -> Records {
-        Records {
-            body: Vec::new(),
-            at: 0,
-            cut: Cut::Done,
-        }
-    }
-
-    /// The whole of `body` as one record, or none when it holds nothing but whitespace.
-    pub fn whole(body: Vec<u8>) -> Records {
-        match body.trim_ascii().is_empty() {
-            true => Records::none(),
-            false => Records {
-                body,
-                at: 0,
-                cut: Cut::Whole,
-            },
-        }
-    }
-
-    /// Each line of `body` that holds anything, without its line ending.
-    pub fn lines(body: Vec<u8>) -> Records {
-        Records {
-            body,
-            at: 0,
-            cut: Cut::Lines,
-        }
-    }
-
-    /// Each event of `body` that holds more than whitespace, broken as an S2S receiver breaks a stream that ends
-    /// with it: where `line_breaker` breaks it, or without one at each line end `line_breaker::next_line` finds.
-    pub fn broken(body: Vec<u8>, line_breaker: Option<LineBreaker>) -> Records {
-        Records {
-            body,
-            at: 0,
-            cut: Cut::Broken(line_breaker),
-        }
-    }
-
-    /// Each element of the array whose `[` is at `open` in `body`, as written. `body` must be valid JSON, which
-    /// is what lets an element be cut without parsing the rest.
-    pub fn array(body: Vec<u8>, open: usize) -> Records {
-        match String::from_utf8(body) {
-            Ok(text) => Records {
-                body: Vec::new(),
-                at: open + 1,
-                cut: Cut::Array(text),
-            },
-            Err(_) => Records::none(),
-        }
-    }
-
-    /// The next record, or `None` once there are no more.
-    pub fn next_record(&mut self) -> Option<Vec<u8>> {
-        loop {
-            match self.cut {
-                Cut::Done => return None,
-                Cut::Whole => {
-                    self.cut = Cut::Done;
-                    return Some(std::mem::take(&mut self.body));
-                }
-                Cut::Lines => {
-                    let rest = &self.body[self.at..];
-                    if rest.is_empty() {
-                        self.cut = Cut::Done;
-                        continue;
-                    }
-                    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                    let line = &rest[..end];
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    let record = (!line.trim_ascii().is_empty()).then(|| line.to_vec());
-                    self.at += (end + 1).min(rest.len());
-                    if record.is_some() {
-                        return record;
-                    }
-                }
-                Cut::Broken(Some(ref line_breaker)) => {
-                    let rest = &self.body[self.at..];
-                    let mut events = line_breaker.events(rest, true);
-                    let record = events.next().map(|event| rest[event].to_vec());
-                    self.at += events.rest();
-                    if record.is_none() {
-                        self.cut = Cut::Done;
-                    }
-                    return record;
-                }
-                Cut::Broken(None) => {
-                    let rest = &self.body[self.at..];
-                    let found = line_breaker::next_line(rest);
-                    let (event, next) = match found {
-                        Some((end, next)) => (&rest[..end], next),
-                        None => (LineBreaker::last_event(rest), rest.len()),
-                    };
-                    let record = (!event.trim_ascii().is_empty()).then(|| event.to_vec());
-                    self.at += next;
-                    if found.is_none() {
-                        self.cut = Cut::Done;
-                    }
-                    if record.is_some() {
-                        return record;
-                    }
-                }
-                Cut::Array(ref text) => {
-                    let rest = text.get(self.at..).unwrap_or_default();
-                    let skip = rest
-                        .bytes()
-                        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
-                        .unwrap_or(rest.len());
-                    // The body was checked as JSON whole, so an element always reads.
-                    let element = match rest.as_bytes().get(skip) {
-                        None | Some(b']') => None,
-                        Some(_) => Reader::of_str(&rest[skip..]).raw().ok(),
-                    };
-                    let Some(element) = element else {
-                        self.cut = Cut::Done;
-                        continue;
-                    };
-                    let record = element.to_vec();
-                    self.at += skip + element.len();
-                    return Some(record);
-                }
-            }
-        }
-    }
+    pub(crate) next: Option<String>,
 }
 
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
-pub trait Fetch: Send {
-    fn ask(&mut self, url: &str) -> Result<Answer, IoError>;
+trait Fetch: Send {
+    /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
+    /// reader. What `claim` was granted is taken first.
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered>;
 }
 
+/// Why a request got no answer to read.
+#[derive(Debug)]
+enum Unanswered {
+    Failed(IoError),
+    /// Past the source's reserve there was no room for the body: it needs `need` bytes in all, once there is room.
+    NoRoom {
+        need: usize,
+    },
+}
+
+impl From<IoError> for Unanswered {
+    fn from(e: IoError) -> Unanswered {
+        Unanswered::Failed(e)
+    }
+}
+
+impl From<Refused> for Unanswered {
+    fn from(refused: Refused) -> Unanswered {
+        match refused {
+            Refused::TooLarge(e) => Unanswered::Failed(IoError::transient(format!("the answer is too large: {e}"))),
+            Refused::NoRoom { need } => Unanswered::NoRoom { need },
+        }
+    }
+}
+
+/// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
+/// large as the answer, copied as it is handed over to the reader.
+const HELD_PER_BYTE: usize = 2;
+
+/// What an API source keeps for itself: an answer of [`PAYLOAD_RESERVE`], held as [`HELD_PER_BYTE`] says. A larger
+/// answer borrows the rest from the sources' bank.
+pub const RESERVE: u64 = HELD_PER_BYTE as u64 * PAYLOAD_RESERVE;
+
 /// How a source signs its requests in: the headers each carries, and what the API's answers say about them.
-pub trait Authorize: Send {
+pub(crate) trait Authorize: Send {
     /// The headers that authorize a GET of `url`, signing in first over `agent`, bounded by `timeout`, when no token
     /// is held or the one held is about to expire.
     fn authorize(
@@ -296,7 +171,7 @@ pub trait Authorize: Send {
 
 /// The real fetch: blocking requests over one agent, with the source's headers on every request, and a token when
 /// the source signs in as an app.
-pub struct UreqFetch {
+struct UreqFetch {
     agent: ureq::Agent,
     headers: Vec<(String, String)>,
     /// Whether each request is a POST rather than a GET.
@@ -307,7 +182,7 @@ pub struct UreqFetch {
 }
 
 impl UreqFetch {
-    pub fn new(config: &ureq::config::Config, headers: Vec<(String, String)>) -> Self {
+    fn new(config: &ureq::config::Config, headers: Vec<(String, String)>) -> Self {
         UreqFetch {
             agent: crate::io::http::agent(config.clone()),
             headers,
@@ -318,19 +193,25 @@ impl UreqFetch {
     }
 
     /// Sends every request as a POST of `body`, JSON, instead of a GET.
-    pub fn posting(mut self, body: Option<String>) -> Self {
+    fn posting(mut self, body: Option<String>) -> Self {
         self.post = true;
         self.body = body;
         self
     }
 
     /// Signs every request in with `sign_in`'s token.
-    pub fn signed_in(mut self, sign_in: impl Authorize + 'static) -> Self {
+    fn signed_in(mut self, sign_in: impl Authorize + 'static) -> Self {
         self.sign_in = Some(Box::new(sign_in));
         self
     }
 
-    fn send(&self, url: &str, auth: &[(String, String)]) -> Result<Answer, IoError> {
+    fn send(
+        &self,
+        url: &str,
+        auth: &[(String, String)],
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let sent = match (self.post, &self.body) {
             (false, _) => self.prepared(self.agent.get(url), auth).call(),
             (true, None) => self.prepared(self.agent.post(url), auth).send_empty(),
@@ -349,12 +230,22 @@ impl UreqFetch {
             .filter_map(|(n, v)| Some((n.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_string())))
             .collect();
         let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_ANSWER_BYTES)
-            .read_to_vec()
-            .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
+        // It holds one answer: what a refused one before it took is given back.
+        drop(held.split(held.bytes()));
+        let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
+        let mut body = Vec::new();
+        let mut piece = [0u8; 64 * 1024];
+        loop {
+            let read = std::io::Read::read(&mut reader, &mut piece)
+                .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            // The grant grows before the body does. The source holds one grant, so its reserve is always free, and only
+            // room past the reserve can be refused.
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * read)?;
+            body.extend_from_slice(&piece[..read]);
+        }
         Ok(Answer { status, headers, body })
     }
 
@@ -375,11 +266,11 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str) -> Result<Answer, IoError> {
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
         let Some(mut sign_in) = self.sign_in.take() else {
-            return self.send(url, &[]);
+            return self.send(url, &[], held, claim);
         };
-        let answer = self.signed(&mut sign_in, url);
+        let answer = self.signed(&mut sign_in, url, held, claim);
         self.sign_in = Some(sign_in);
         answer
     }
@@ -388,11 +279,17 @@ impl Fetch for UreqFetch {
 impl UreqFetch {
     /// A request with `sign_in`'s token. A 401 naming a nonce, and one refusing a token used before, are each asked
     /// again: the API's nonces and tokens change while it runs.
-    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str) -> Result<Answer, IoError> {
+    fn signed(
+        &self,
+        sign_in: &mut Box<dyn Authorize>,
+        url: &str,
+        held: &mut MemoryGrant,
+        claim: &mut Option<Claim>,
+    ) -> Result<Answer, Unanswered> {
         let mut refusals = 0;
         loop {
             let auth = sign_in.authorize(&self.agent, REQUEST_TIMEOUT, url)?;
-            let answer = self.send(url, &auth)?;
+            let answer = self.send(url, &auth, held, claim)?;
             if answer.status != 401 {
                 sign_in.used(&answer);
                 return Ok(answer);
@@ -405,10 +302,17 @@ impl UreqFetch {
     }
 }
 
-/// Opens `config` as a live source.
-pub fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
-    use crate::plan::topology::Api as Kind;
-    let agent = super::http::agent_config(config.tls.as_ref(), secrets)?;
+/// Opens `config` as a live source, its client speaking `tls` and its answers held of an account in `sources`.
+pub(crate) fn open(
+    config: &ApiSourceConfig,
+    tls: Option<&crate::io::settings::Tls>,
+    secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
+) -> Result<Box<dyn Source>, IoError> {
+    // A reserve fits in `usize` wherever an answer of it could be held.
+    let account = sources.open(usize::try_from(RESERVE).unwrap_or(usize::MAX));
+    use crate::io::settings::Api as Kind;
+    let agent = super::http::agent_config(tls, secrets)?;
     match &config.api {
         Kind::HttpApi(c) => {
             let mut headers = c.headers.clone();
@@ -419,16 +323,16 @@ pub fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn S
             )?);
             let api = super::http_api::HttpApi::new(c).map_err(IoError::transient)?;
             let mut fetch = UreqFetch::new(&agent, headers);
-            if c.method == crate::plan::topology::ApiMethod::Post {
+            if c.method == crate::io::settings::ApiMethod::Post {
                 fetch = fetch.posting(c.body.clone());
             }
             if let Some(sign_in) = &c.sign_in {
                 fetch = fetch.signed_in(app_sign_in("HTTP API source", sign_in, secrets)?);
             }
-            Ok(Box::new(Poller::new(api, fetch, config.poll_interval)))
+            Ok(Box::new(Poller::new(api, fetch, config.poll_interval, account)))
         }
         Kind::OktaLogs(c) => {
-            use crate::plan::topology::OktaSignIn;
+            use crate::io::settings::OktaSignIn;
             let what = "Okta System Log source";
             let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
             let api = super::okta::OktaLogs::new(c).map_err(IoError::transient)?;
@@ -457,7 +361,7 @@ pub fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn S
                     UreqFetch::new(&agent, headers).signed_in(sign_in)
                 }
             };
-            Ok(Box::new(Poller::new(api, fetch, config.poll_interval)))
+            Ok(Box::new(Poller::new(api, fetch, config.poll_interval, account)))
         }
     }
 }
@@ -465,11 +369,11 @@ pub fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn S
 /// `sign_in` with its secrets read from `secrets`.
 fn app_sign_in(
     what: &str,
-    sign_in: &crate::plan::topology::AppSignIn,
+    sign_in: &crate::io::settings::AppSignIn,
     secrets: &HeldSecrets,
 ) -> Result<super::app_sign_in::AppSignIn, IoError> {
     use super::app_sign_in::{AppSignIn, Proof};
-    use crate::plan::topology::AppProof;
+    use crate::io::settings::AppProof;
     let proof = match &sign_in.proof {
         AppProof::Secret(secret) => Proof::Secret(super::held(secrets, secret, what, "client secret")?),
         AppProof::Key { private_key, key_id } => Proof::Key(
@@ -490,16 +394,25 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 
 /// The page whose records are being handed out.
 struct Current {
-    records: Records,
+    /// The page's address, which is each of its records' `__source.url`.
+    url: Arc<str>,
+    records: Body,
+    /// What its answer holds until its last record is handed over to the reader.
+    _held: MemoryGrant,
     /// A record a batch had no room for, handed out first next time.
     held_back: Option<Vec<u8>>,
     next: Option<String>,
 }
 
 /// An [`Api`] as a [`Source`].
-pub struct Poller<A, F> {
+struct Poller<A, F> {
     api: A,
     fetch: F,
+    /// What its answers hold: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
+    /// The claim that holds the source's place in line for room past its reserve, from a request that got none until it
+    /// is answered again.
+    claim: Option<Claim>,
     interval: Duration,
     /// When the next poll may start.
     next_poll: Instant,
@@ -522,10 +435,12 @@ pub struct Poller<A, F> {
 }
 
 impl<A: Api, F: Fetch> Poller<A, F> {
-    pub fn new(api: A, fetch: F, interval: Duration) -> Self {
+    fn new(api: A, fetch: F, interval: Duration, account: Arc<MemoryAccount>) -> Self {
         Poller {
             api,
             fetch,
+            account,
+            claim: None,
             interval,
             next_poll: Instant::now(),
             request: None,
@@ -533,7 +448,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             poll_end: None,
             pacer: Pacer::new("API"),
             current: None,
-            reads: Reads::default(),
+            reads: Reads::in_order(),
             cursor: None,
             progress: None,
             blocked: false,
@@ -572,9 +487,23 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             }
         }
         let url = self.request.clone().expect("a request");
-        let answer = match self.fetch.ask(&url) {
+        let mut held = self.account.grant();
+        let answer = self.fetch.ask(&url, &mut held, &mut self.claim);
+        // Its body is held, or it is asked again: what the claim was granted past it goes back.
+        if !matches!(answer, Err(Unanswered::NoRoom { .. })) {
+            self.claim = None;
+        }
+        let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::Failed(e)) => return self.pacer.failed(e.message, None),
+            Err(Unanswered::NoRoom { need }) => {
+                drop(held);
+                // Waits in line holding nothing else of the sources' bank, so the next ask has room for the body.
+                if let Err(e) = self.account.wait_blocking(&mut self.claim, need) {
+                    return self.pacer.failed(format!("the answer is too large: {e}"), None);
+                }
+                return;
+            }
         };
         match answer.status {
             200..=299 => {}
@@ -601,7 +530,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
                     format!(
                         "{url} refused the credentials ({}): {}{hint}",
                         answer.status,
-                        quoted(&answer.body)
+                        said(&answer.body)
                     ),
                     None,
                 );
@@ -609,7 +538,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             status => {
                 return self
                     .pacer
-                    .failed(format!("{url} answered {status}: {}", quoted(&answer.body)), None);
+                    .failed(format!("{url} answered {status}: {}", said(&answer.body)), None);
             }
         }
         let page = match self.api.read(&url, answer) {
@@ -622,22 +551,25 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         if page.cursor.is_some() {
             self.cursor.clone_from(&page.cursor);
         }
-        self.reads.open(Arc::from(url.as_str()), page.cursor);
+        let url = Arc::from(url.as_str());
+        self.reads.open(Arc::clone(&url), page.cursor);
         self.current = Some(Current {
+            url,
             records: page.records,
+            _held: held,
             held_back: None,
             next: page.next,
         });
     }
 
-    /// The current page's next record, with its offset, partition and topic, or `None` once it has no more, which ends
-    /// the page.
-    fn next_record(&mut self) -> Option<(Vec<u8>, ReadAt)> {
+    /// The current page's next record, handed out in `batch`, with the page's address, or `None` once it has no more,
+    /// which ends the page.
+    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, Arc<str>)> {
         let current = self.current.as_mut()?;
-        match current.held_back.take().or_else(|| current.records.next_record()) {
+        match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
-                let (offset, partition, topic) = self.reads.hand_out();
-                Some((raw, (offset, partition, topic, None)))
+                self.reads.hand_out(batch);
+                Some((raw, Arc::clone(&current.url)))
             }
             None => {
                 self.reads.end();
@@ -673,9 +605,9 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             .or_else(|| self.api.wait(answer, now).map(|w| w.min(MAX_RETRY_AFTER)))
     }
 
-    /// Retires the oldest pages whose every record is committed, and takes the cursor the last of them carried.
+    /// Takes the oldest pages that are finished, and keeps the cursor the last of them carried.
     fn settle(&mut self) {
-        for cursor in self.reads.settle() {
+        for cursor in self.reads.take() {
             if cursor.is_some() {
                 self.progress = cursor;
             }
@@ -690,6 +622,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
 
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -699,7 +632,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
             return Ok(Vec::new());
         }
         let deadline = Instant::now() + timeout;
-        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut out = RecordChunkBuilder::new(&[("__source.url", crate::core::column::DataType::Str)], 0);
         let mut bytes = 0;
         while out.len() < max_rows {
             if self.current.is_none() {
@@ -709,7 +642,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 self.step(deadline);
                 continue;
             }
-            let Some((raw, (offset, partition, topic, headers))) = self.next_record() else {
+            let Some((raw, url)) = self.next_record(batch) else {
                 continue;
             };
             if !out.is_empty() && bytes + raw.len() > max_bytes {
@@ -718,13 +651,13 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 break;
             }
             bytes += raw.len();
-            out.push(&raw, offset, partition, topic, headers);
+            out.push(&[&raw], &[Meta::Str(url.as_bytes())]);
         }
         Ok(out.finish())
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        self.reads.commit(offsets);
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.reads.commit(done);
         self.settle();
         Ok(())
     }
@@ -741,6 +674,10 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
 
     fn connection_error(&self) -> Option<String> {
         self.pacer.error().map(str::to_string)
+    }
+
+    fn waiting(&self) -> usize {
+        self.reads.waiting()
     }
 
     /// The page being handed out, which is held whole until its last record goes, and the record it held back.
@@ -784,24 +721,13 @@ pub(crate) fn http_date(text: &str) -> Option<SystemTime> {
 }
 
 /// The instant `micros` after the epoch. `None` before it.
-pub fn at_micros(micros: i64) -> Option<SystemTime> {
+pub(crate) fn at_micros(micros: i64) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).ok()?))
-}
-
-/// The start of `body`, as text, for an error.
-fn quoted(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&body[..body.len().min(QUOTED)]);
-    let text = text.trim();
-    if body.len() > QUOTED {
-        format!("{text}...")
-    } else {
-        text.to_string()
-    }
 }
 
 /// The URL of `answer`'s `Link: rel="next"`, resolved against `url`, the address it answered. Refused when it leaves
 /// `url`'s scheme, host and port, since the source's credentials go with every request.
-pub fn next_link(url: &str, answer: &Answer) -> Result<Option<String>, String> {
+pub(crate) fn next_link(url: &str, answer: &Answer) -> Result<Option<String>, String> {
     let Some(next) = answer
         .headers
         .iter()
@@ -854,9 +780,9 @@ fn links(header: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::TopicPartition;
+    use crate::fake::Batches;
+    use crate::sync::Mutex;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
 
     /// Answers each GET from a script, and records the address asked.
     struct Scripted {
@@ -865,9 +791,11 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str) -> Result<Answer, IoError> {
-            self.asked.lock().unwrap().push(url.to_string());
-            self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))
+        fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
+            self.asked.lock().push(url.to_string());
+            let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * answer.body.len())?;
+            Ok(answer)
         }
     }
 
@@ -903,7 +831,7 @@ mod tests {
                 }
             }
             Ok(Page {
-                records: Records::lines(records.into_bytes()),
+                records: lines(records.into_bytes()),
                 cursor: Some(url.to_string()),
                 next,
             })
@@ -916,26 +844,75 @@ mod tests {
             answers: answers.into(),
             asked: asked.clone(),
         };
-        (Poller::new(Lines, fetch, Duration::from_secs(3600)), asked)
+        (
+            Poller::new(
+                Lines,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
     /// in one preemption would make a page arrive a poll late.
-    fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Vec<SourceRecord> {
-        p.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap()
+    fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Batches {
+        crate::fake::poll(p, 100, 1 << 20, Duration::from_millis(200)).unwrap()
     }
 
-    fn commit<A: Api>(p: &mut Poller<A, Scripted>, records: &[SourceRecord]) {
-        let mut map = CommitMap::new();
-        for r in records {
-            let at = TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            };
-            let o = map.entry(at).or_insert(r.offset);
-            *o = (*o).max(r.offset);
-        }
-        p.commit(&map).unwrap();
+    fn commit<A: Api>(p: &mut Poller<A, Scripted>, polled: &Batches) {
+        p.commit(&polled.ids).unwrap();
+    }
+
+    /// A page's answer is held twice over until its last record is handed over to the reader, and then given back.
+    #[test]
+    fn a_page_holds_its_answer_until_its_last_record_goes() {
+        let body = "a\nb\n";
+        let (mut p, _) = poller(vec![Ok(ok(body))]);
+        p.step(Instant::now());
+        assert_eq!(p.account.held(), HELD_PER_BYTE * body.len());
+        assert_eq!(poll(&mut p).len(), 2);
+        assert!(poll(&mut p).is_empty());
+        assert_eq!(p.account.held(), 0);
+    }
+
+    /// An answer that finds no room past the source's reserve is given back, and the source waits in line holding
+    /// nothing; asked again, it reads into the room its claim was granted.
+    #[test]
+    fn an_answer_refused_room_past_its_reserve_waits_in_line_and_is_asked_again() {
+        /// How long another source keeps the bank's room before it gives it back.
+        const KEPT_FOR: Duration = Duration::from_millis(200);
+        let body = "a\nb\n";
+        let need = HELD_PER_BYTE * body.len();
+        let (mut p, asked) = poller(vec![Ok(ok(body)), Ok(ok(body))]);
+        let bank = MemoryBank::new(need);
+        p.account = bank.open(0);
+        let elsewhere = bank
+            .open(0)
+            .try_take(need)
+            .unwrap()
+            .expect("another source borrows all there is");
+        let giving_back = std::thread::spawn(move || {
+            std::thread::sleep(KEPT_FOR);
+            drop(elsewhere);
+        });
+        p.step(Instant::now());
+        giving_back.join().unwrap();
+        assert!(p.connection_error().is_none(), "waiting for room is not a failure");
+        assert_eq!(poll(&mut p).len(), 2, "asked again, with room for its answer");
+        assert_eq!(asked.lock().len(), 2);
+        assert!(p.claim.is_none(), "its answer is held, and the claim is done");
+    }
+
+    /// An answer larger than its source could ever hold fails the poll rather than wait for room.
+    #[test]
+    fn an_answer_past_what_its_source_could_hold_fails_the_poll() {
+        let (mut p, _) = poller(vec![Ok(ok(&"x".repeat(600 * 1024)))]);
+        assert!(poll(&mut p).is_empty());
+        let error = p.connection_error().expect("the poll failed");
+        assert!(error.contains("too large"), "{error}");
+        assert_eq!(p.account.held(), 0);
     }
 
     #[test]
@@ -948,12 +925,10 @@ mod tests {
         );
         let second = poll(&mut p);
         assert_eq!(second[0].bytes().unwrap(), b"c");
-        assert_eq!(*asked.lock().unwrap(), ["http://api/first?from=start", "http://api/2"]);
+        assert_eq!(*asked.lock(), ["http://api/first?from=start", "http://api/2"]);
 
-        // The second page commits first: nothing moves until the first does.
+        // The second page's batch is done first: nothing moves until the first's is.
         commit(&mut p, &second);
-        assert_eq!(p.take_progress(), None);
-        commit(&mut p, &first[..1]);
         assert_eq!(p.take_progress(), None);
         commit(&mut p, &first);
         assert_eq!(
@@ -988,7 +963,7 @@ mod tests {
         p.next_poll = Instant::now();
         poll(&mut p);
         assert_eq!(
-            *asked.lock().unwrap(),
+            *asked.lock(),
             [
                 "http://api/first?from=C",
                 "http://api/first?from=http://api/first?from=C"
@@ -1035,7 +1010,7 @@ mod tests {
         p.pacer.retry_now();
         assert_eq!(poll(&mut p)[0].bytes().unwrap(), b"b");
         assert_eq!(p.connection_error(), None);
-        assert!(asked.lock().unwrap()[1..].iter().all(|u| u == "http://api/2"));
+        assert!(asked.lock()[1..].iter().all(|u| u == "http://api/2"));
     }
 
     /// A kind that always links onward, to `x` appended or to the address its answer names; fixes its start
@@ -1056,7 +1031,7 @@ mod tests {
                 None => format!("{url}x"),
             };
             Ok(Page {
-                records: Records::lines(answer.body),
+                records: lines(answer.body),
                 cursor: None,
                 next: Some(next),
             })
@@ -1069,31 +1044,44 @@ mod tests {
             answers: answers.into_iter().map(Ok).collect(),
             asked: asked.clone(),
         };
-        (Poller::new(Onward, fetch, Duration::from_secs(3600)), asked)
+        (
+            Poller::new(
+                Onward,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     #[test]
     fn an_empty_page_ends_a_poll_that_links_onward() {
         let (mut p, asked) = onward(vec![ok("a"), ok(""), ok("never")]);
-        assert_eq!(p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap().len(), 1);
+        assert_eq!(
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(
-            p.poll_batch(100, 1 << 20, Duration::from_millis(10))
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            p.poll_batch(100, 1 << 20, Duration::from_millis(10))
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(*asked.lock().unwrap(), ["http://api/1", "http://api/1x"]);
+        assert_eq!(*asked.lock(), ["http://api/1", "http://api/1x"]);
     }
 
     #[test]
     fn a_start_fixed_before_reading_is_progress_at_once() {
         let (mut p, _) = onward(Vec::new());
         p.fetch.answers.push_back(Err(IoError::transient("down")));
-        p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap();
+        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(p.take_progress().and_then(|p| p.cursor).as_deref(), Some("T0"));
     }
 
@@ -1107,7 +1095,7 @@ mod tests {
         let first = poll(&mut p);
         let second = poll(&mut p);
         assert!(poll(&mut p).is_empty());
-        assert_eq!(*asked.lock().unwrap(), ["http://api/1", "http://api/2"]);
+        assert_eq!(*asked.lock(), ["http://api/1", "http://api/2"]);
         p.take_progress();
         commit(&mut p, &first);
         assert_eq!(p.take_progress(), None, "the poll is not delivered whole");
@@ -1129,10 +1117,9 @@ mod tests {
         assert_eq!(retry_after("soon", now), None);
     }
 
-    fn all(mut records: Records) -> Vec<String> {
-        std::iter::from_fn(|| records.next_record())
-            .map(|r| String::from_utf8(r).unwrap())
-            .collect()
+    /// A page of `body`'s lines.
+    fn lines(body: Vec<u8>) -> Body {
+        Body::new(crate::io::framing::Framing::Lines, PAYLOAD_RESERVE as usize, body).unwrap()
     }
 
     #[test]
@@ -1155,35 +1142,11 @@ mod tests {
     }
 
     #[test]
-    fn records_are_cut_one_at_a_time_as_written() {
-        assert_eq!(all(Records::whole(b" {} ".to_vec())), [" {} "]);
-        assert!(all(Records::whole(b" \n".to_vec())).is_empty());
-        assert_eq!(all(Records::lines(b"a\r\n\n \nb".to_vec())), ["a", "b"]);
-        let body = br#"{"x": [ {"b":2, "a":[1,"]"]} ,"x", 3 ], "y": []}"#.to_vec();
-        let open = body.iter().position(|&b| b == b'[').unwrap();
-        assert_eq!(
-            all(Records::array(body.clone(), open)),
-            [r#"{"b":2, "a":[1,"]"]}"#, r#""x""#, "3"]
-        );
-        let empty = body.iter().rposition(|&b| b == b'[').unwrap();
-        assert!(all(Records::array(body, empty)).is_empty());
-        assert!(all(Records::none()).is_empty());
-    }
-
-    #[test]
-    fn records_hold_their_answer_whatever_they_are_cut_by() {
-        let body = br#"{"x": [1, 2]}"#.to_vec();
-        let open = body.iter().position(|&b| b == b'[').unwrap();
-        assert_eq!(Records::lines(body.clone()).held(), body.len());
-        assert_eq!(Records::array(body.clone(), open).held(), body.len());
-    }
-
-    #[test]
     fn a_batch_keeps_to_its_limits() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
-        let batch = p.poll_batch(100, 6, Duration::from_millis(10)).unwrap();
+        let batch = crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
         assert_eq!(batch.len(), 1);
-        let batch = p.poll_batch(1, 1 << 20, Duration::from_millis(10)).unwrap();
+        let batch = crate::fake::poll(&mut p, 1, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(poll(&mut p).len(), 1);
     }
@@ -1192,7 +1155,7 @@ mod tests {
     fn a_poller_holds_the_page_until_its_last_record_goes() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
         assert_eq!(p.held_bytes(), Some(0));
-        p.poll_batch(100, 6, Duration::from_millis(10)).unwrap();
+        crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
         // `Lines` ends every line it keeps.
         let page = "aaaa\nbbbb\ncccc\n".len() as u64;
         assert_eq!(
@@ -1200,7 +1163,7 @@ mod tests {
             Some(page + "bbbb".len() as u64),
             "the page, and the record it held back"
         );
-        p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap();
+        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(p.held_bytes(), Some(0));
     }
 
@@ -1209,7 +1172,7 @@ mod tests {
         let (mut p, asked) = poller(vec![Ok(ok("a"))]);
         p.block().unwrap();
         assert!(poll(&mut p).is_empty());
-        assert!(asked.lock().unwrap().is_empty());
+        assert!(asked.lock().is_empty());
         p.release().unwrap();
         assert_eq!(poll(&mut p).len(), 1);
     }

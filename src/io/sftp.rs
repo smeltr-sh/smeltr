@@ -30,7 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use super::IoError;
-use crate::plan::topology::{HeldSecrets, SftpCredential, SftpStore};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{SftpCredential, SftpStore};
 
 const STORE: &str = "SFTP";
 
@@ -301,6 +302,24 @@ impl Inner {
         Ok(result)
     }
 
+    /// Runs `op`, which writes `temporary` on its way to `path`. When `op` fails, `temporary` is removed, best effort,
+    /// over a new connection if `op` lost its own, and the failure is returned. No listing shows a temporary, so
+    /// nothing else would remove it.
+    async fn run_writing<T>(
+        &self,
+        temporary: &str,
+        path: &str,
+        op: impl AsyncFnOnce(&Arc<Connection>) -> Result<T, SftpError>,
+    ) -> object_store::Result<T> {
+        match self.run(op).await? {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                let _ = self.remove(temporary).await;
+                Err(failure(path, e))
+            }
+        }
+    }
+
     /// One directory's entries: regular files as objects, and directories by name. A directory missing, or a file
     /// in its place, has none. So does one below the top of a walk that this user may not read, when the store skips
     /// those.
@@ -386,11 +405,11 @@ impl Inner {
         }
     }
 
-    async fn delete(&self, location: &Path) -> object_store::Result<()> {
-        let path = self.remote(location);
-        match self.run(async |c| c.sftp.remove_file(path.clone()).await).await? {
+    /// Removes the file at `path`. A file already gone counts as removed.
+    async fn remove(&self, path: &str) -> object_store::Result<()> {
+        match self.run(async |c| c.sftp.remove_file(path).await).await? {
             Err(e) if is_missing(&e) => Ok(()),
-            other => other.map_err(|e| failure(&path, e)),
+            other => other.map_err(|e| failure(path, e)),
         }
     }
 }
@@ -443,7 +462,7 @@ impl ObjectStore for Sftp {
         };
         let temporary = temporary(&path);
         let written = inner
-            .run(async |c| {
+            .run_writing(&temporary, &path, async |c| {
                 if create && c.sftp.try_exists(path.clone()).await? {
                     return Ok(None);
                 }
@@ -453,14 +472,10 @@ impl ObjectStore for Sftp {
                     file.write_all(chunk).await.map_err(from_io)?;
                 }
                 file.shutdown().await.map_err(from_io)?;
-                if let Err(e) = inner.replace(c, &temporary, &path).await {
-                    let _ = c.sftp.remove_file(temporary.clone()).await;
-                    return Err(e);
-                }
+                inner.replace(c, &temporary, &path).await?;
                 c.sftp.metadata(path.clone()).await.map(Some)
             })
-            .await?
-            .map_err(|e| failure(&path, e))?;
+            .await?;
         let Some(attrs) = written else {
             return Err(object_store::Error::AlreadyExists {
                 path: path.clone(),
@@ -485,24 +500,17 @@ impl ObjectStore for Sftp {
         let path = inner.remote(location);
         let temporary = temporary(&path);
         inner
-            .run(async |c| {
+            .run_writing(&temporary, &path, async |c| {
                 inner.create_parents(c, location).await?;
                 // Made empty now, so an upload of no parts completes to an empty file.
-                let made = c
-                    .sftp
+                c.sftp
                     .create(temporary.clone())
                     .await?
                     .shutdown()
                     .await
-                    .map_err(from_io);
-                if made.is_err() {
-                    // No upload is handed back to abort, so nothing else would remove it.
-                    let _ = c.sftp.remove_file(temporary.clone()).await;
-                }
-                made
+                    .map_err(from_io)
             })
-            .await?
-            .map_err(|e| failure(&path, e))?;
+            .await?;
         Ok(Box::new(Upload {
             inner: inner.clone(),
             path,
@@ -571,7 +579,7 @@ impl ObjectStore for Sftp {
                 let inner = inner.clone();
                 async move {
                     let location = location?;
-                    inner.delete(&location).await?;
+                    inner.remove(&inner.remote(&location)).await?;
                     Ok(location)
                 }
             })
@@ -696,15 +704,11 @@ impl MultipartUpload for Upload {
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         let (inner, path, temporary) = (&self.inner, &self.path, &self.temporary);
         let attrs = inner
-            .run(async |c| {
-                if let Err(e) = inner.replace(c, temporary, path).await {
-                    let _ = c.sftp.remove_file(temporary.clone()).await;
-                    return Err(e);
-                }
+            .run_writing(temporary, path, async |c| {
+                inner.replace(c, temporary, path).await?;
                 c.sftp.metadata(path.clone()).await
             })
-            .await?
-            .map_err(|e| failure(path, e))?;
+            .await?;
         Ok(PutResult {
             e_tag: Some(e_tag(attrs.size.unwrap_or(0), attrs.mtime.unwrap_or(0))),
             version: None,
@@ -713,15 +717,7 @@ impl MultipartUpload for Upload {
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
-        let temporary = &self.temporary;
-        match self
-            .inner
-            .run(async |c| c.sftp.remove_file(temporary.clone()).await)
-            .await?
-        {
-            Err(e) if is_missing(&e) => Ok(()),
-            other => other.map_err(|e| failure(temporary, e)),
-        }
+        self.inner.remove(&self.temporary).await
     }
 }
 
@@ -774,7 +770,7 @@ mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
 
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
     const RSA: &str = include_str!("../../tests/live/sftp/ssh_host_rsa_key.pub");
@@ -881,9 +877,9 @@ mod tests {
         );
     }
 
-    /// The live server's `upload` directory as a store, or `None` when `SFTP_TEST_HOST` (as `host:port`) is not set
-    /// and `SMELTR_LIVE_TESTS` is not `required`. `just live-up` starts the server.
-    fn live(test: &str) -> Option<Sftp> {
+    /// The live server's `directory` as a store, or `None` when `SFTP_TEST_HOST` (as `host:port`) is not set and
+    /// `SMELTR_LIVE_TESTS` is not `required`. `just live-up` starts the server.
+    fn live(test: &str, directory: &str) -> Option<Sftp> {
         let address = match std::env::var("SFTP_TEST_HOST") {
             Ok(a) if !a.is_empty() => a,
             _ if std::env::var("SMELTR_LIVE_TESTS").is_ok_and(|v| v == "required") => {
@@ -900,8 +896,8 @@ mod tests {
             version: 1,
         };
         let store = SftpStore {
-            directory: "upload".to_string(),
-            access: crate::plan::topology::SftpAccess {
+            directory: directory.to_string(),
+            access: crate::io::settings::SftpAccess {
                 host: host.to_string(),
                 port: port.parse().expect("SFTP_TEST_HOST's port"),
                 username: "smeltr".to_string(),
@@ -912,6 +908,18 @@ mod tests {
         let mut secrets = HeldSecrets::default();
         secrets.set_stored([("sftp-password".to_string(), 1, "smeltr-live-1".to_string())]);
         Some(Sftp::new(&store, "", false, &secrets).unwrap())
+    }
+
+    /// Every name in `dir`, including temporary files, which a listing hides.
+    async fn names_in(store: &Sftp, dir: &str) -> Vec<String> {
+        let path = store.inner.remote(&Path::from(dir));
+        let entries = store
+            .inner
+            .run(async |c| c.sftp.read_dir(path.clone()).await)
+            .await
+            .unwrap()
+            .unwrap();
+        entries.map(|e| e.file_name()).collect()
     }
 
     /// A directory of its own for one test, under the store's.
@@ -925,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_parts_finished_out_of_order_are_read_back_whole() {
-        let Some(store) = live("live_parts_finished_out_of_order_are_read_back_whole") else {
+        let Some(store) = live("live_parts_finished_out_of_order_are_read_back_whole", "upload") else {
             return;
         };
         let dir = unique("parts");
@@ -951,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_parts_written_through_write_multipart_are_one_file() {
-        let Some(store) = live("live_parts_written_through_write_multipart_are_one_file") else {
+        let Some(store) = live("live_parts_written_through_write_multipart_are_one_file", "upload") else {
             return;
         };
         let location = Path::from(format!("{}/c.bin", unique("writer")));
@@ -968,7 +976,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_an_aborted_upload_leaves_nothing() {
-        let Some(store) = live("live_an_aborted_upload_leaves_nothing") else {
+        let Some(store) = live("live_an_aborted_upload_leaves_nothing", "upload") else {
             return;
         };
         let dir = unique("abort");
@@ -981,15 +989,21 @@ mod tests {
             store.head(&location).await,
             Err(object_store::Error::NotFound { .. })
         ));
-        // The listing hides a temporary, so the directory itself is read for one.
-        let path = store.inner.remote(&Path::from(dir));
-        let left = store
-            .inner
-            .run(async |c| c.sftp.read_dir(path.clone()).await)
-            .await
-            .unwrap()
-            .unwrap();
-        let names: Vec<_> = left.map(|e| e.file_name()).collect();
+        let names = names_in(&store, &dir).await;
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn live_a_put_that_fills_the_disk_leaves_nothing() {
+        let Some(store) = live("live_a_put_that_fills_the_disk_leaves_nothing", "full") else {
+            return;
+        };
+        // The directory holds 64 KiB (tests/live/compose.live.yaml).
+        let location = Path::from("d.bin");
+        let put = store.put(&location, vec![b'x'; 256 * 1024].into()).await;
+        assert!(put.is_err(), "{put:?}");
+
+        let names = names_in(&store, "").await;
         assert!(names.is_empty(), "{names:?}");
     }
 }

@@ -2,14 +2,18 @@
 //! compiles the statements under the step's guard. A parser's or a lookup's fields are declared only where the name
 //! does not already hold their type, so two filtered parsers may name one field (`Held`).
 
+use std::borrow::Cow;
+
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
 use crate::expr::parse::{declared, move_stmts};
-use crate::plan::config::{DeclaredField, FunctionKind, LookupOutput, MatchKind, Multiplicity, ParserKind, TimeSource};
-use crate::plan::tree::{self, ROOT};
+use crate::plan::config::{
+    DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
+};
+use crate::plan::tree;
 
 /// What the tree holds at a name when a step that declares it is reached.
-pub enum Held {
+pub(crate) enum Held {
     /// Bound, at this type.
     Bound(DataType),
     /// Not bound, but a key an open object may hold.
@@ -20,9 +24,9 @@ pub enum Held {
 
 /// A step's statements: `body` runs under the step's filter, `after` after it, under the guard around the step.
 #[derive(Default)]
-pub struct Lowered {
-    pub body: Vec<Stmt>,
-    pub after: Vec<Stmt>,
+pub(crate) struct Lowered {
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) after: Vec<Stmt>,
 }
 
 impl From<Vec<Stmt>> for Lowered {
@@ -38,7 +42,7 @@ impl From<Vec<Stmt>> for Lowered {
 /// `kind` with each field of the step that holds a name read into its spelling (`tree::parse_name`), so a key that
 /// is not plain is the one key it spells. A blank field stays blank, for the step's own error. `Err` names the field
 /// that does not read as a name.
-pub fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
+pub(crate) fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
     let name = |text: &str| match text.trim() {
         "" => Ok(text.to_string()),
         _ => tree::parse_name(text),
@@ -77,11 +81,9 @@ pub fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
                 };
             }
         }
-        FunctionKind::Lookup { input, outputs, .. } => {
-            *input = name(input)?;
-            for o in outputs {
-                o.field = name(&o.field)?;
-            }
+        FunctionKind::Lookup(step) => {
+            step.input = name(&step.input)?;
+            step.into = tree::parse_name(&step.into)?;
         }
         FunctionKind::Unroll { field, .. } => *field = name(field)?,
         FunctionKind::Comment { .. } | FunctionKind::Code { .. } | FunctionKind::Drop { .. } => {}
@@ -90,7 +92,7 @@ pub fn names(kind: &FunctionKind) -> Result<FunctionKind, String> {
 }
 
 /// `move(from, to)` for each pair that names two places.
-pub fn rename(pairs: &[(String, String)]) -> Vec<Stmt> {
+pub(crate) fn rename(pairs: &[(String, String)]) -> Vec<Stmt> {
     pairs
         .iter()
         .filter(|(from, to)| from != to)
@@ -102,7 +104,7 @@ pub fn rename(pairs: &[(String, String)]) -> Vec<Stmt> {
 /// `delete(fields)`, clearing them on the rows a filter selects as a Rename does. A blank name removes nothing. A name
 /// listed twice, or under an object also listed, goes with the first or the object: deleting it again would find no
 /// field.
-pub fn remove(fields: &[String]) -> Vec<Stmt> {
+pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
     let listed: std::collections::HashSet<&str> = fields.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
     let names: Vec<String> = (fields.iter())
@@ -114,14 +116,14 @@ pub fn remove(fields: &[String]) -> Vec<Stmt> {
         return Vec::new();
     }
     vec![Stmt::Delete {
-        names,
+        names: names.into_iter().map(|n| (n, Span::default())).collect(),
         clears: true,
         span: Span::default(),
     }]
 }
 
 /// `if (cond) drop()`. A blank condition drops nothing.
-pub fn drop(cond: Option<Expr>) -> Vec<Stmt> {
+pub(crate) fn drop(cond: Option<Expr>) -> Vec<Stmt> {
     let span = Span::default();
     cond.map(|cond| Stmt::If {
         cond,
@@ -134,7 +136,7 @@ pub fn drop(cond: Option<Expr>) -> Vec<Stmt> {
 
 /// `Object.assign(into, json(input))`, and the call each other kind makes, after a declaration of each of `fields`
 /// under `into`.
-pub fn parser(
+pub(crate) fn parser(
     input: &str,
     into: &str,
     kind: &ParserKind,
@@ -226,23 +228,21 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
         }
         _ => return None,
     };
-    Some(Stmt::Assign {
-        target: input.to_string(),
-        value,
-        typed: false,
-    })
+    Some(Stmt::write(input.to_string(), value))
 }
 
-/// `Object.assign($, lookup(table, input, {…}))`, after a declaration of each output.
-pub fn lookup(
-    table: &str,
-    input: &str,
-    match_kind: MatchKind,
-    multiplicity: Multiplicity,
-    key_column: &str,
-    outputs: &[LookupOutput],
-    held: impl Fn(&str) -> Held,
-) -> Lowered {
+/// `Object.assign(into, lookup(table, input, {…}))`, after a declaration of each output under `into`. `outputs` are
+/// `step`'s, each at its type.
+pub(crate) fn lookup(step: &LookupStep, outputs: &[LookupOutput], held: impl Fn(&str) -> Held) -> Lowered {
+    let LookupStep {
+        input,
+        into,
+        table,
+        match_kind,
+        multiplicity,
+        key_column,
+        ..
+    } = step;
     let mut options = vec![
         (
             "match",
@@ -259,16 +259,15 @@ pub fn lookup(
         Multiplicity::First => options.push(("first", boolean(true))),
         Multiplicity::All => options.push(("all", boolean(true))),
     }
-    let fields = outputs
-        .iter()
-        .map(|o| {
-            let default = o.default.as_deref().map_or(null(), string);
-            (o.field.as_str(), array(vec![string(&o.source), default]))
-        })
-        .collect();
-    options.push(("fields", object(fields)));
+    let mut fields = object(Vec::new());
+    for o in outputs {
+        let default = o.default.as_deref().map_or(null(), string);
+        let keys: Vec<_> = tree::segments(&o.field).collect();
+        put(&mut fields, &keys, array(vec![string(&o.source), default]));
+    }
+    options.push(("fields", fields));
     let parse = call("lookup", vec![string(table), field(input), object(options)]);
-    let all = multiplicity == Multiplicity::All;
+    let all = *multiplicity == Multiplicity::All;
     let typed = outputs.iter().map(|o| {
         let ty = match all {
             true => DataType::Array(Box::new(o.ty.clone())),
@@ -276,7 +275,7 @@ pub fn lookup(
         };
         (o.field.as_str(), ty, o.time_source.as_ref())
     });
-    declare_around(ROOT, typed, parse, false, held)
+    declare_around(into, typed, parse, false, held)
 }
 
 /// `Object.assign(into, parse)`, each field declared under `into` before it where the name does not hold its type,
@@ -300,11 +299,13 @@ fn declare_around<'f>(
         |name: &str, ty: DataType| match tree::ancestors(name).any(|above| matches!(held(above), Held::Bound(_))) {
             true => Stmt::Assign {
                 target: name.to_string(),
+                target_span: Span::default(),
                 value: declared(name, Some(ty), null()),
                 typed: true,
             },
             false => Stmt::Declare {
                 name: name.to_string(),
+                name_span: Span::default(),
                 ty,
             },
         };
@@ -318,6 +319,7 @@ fn declare_around<'f>(
         },
         Held::Key => lowered.body.push(Stmt::Assign {
             target: into.to_string(),
+            target_span: Span::default(),
             value: declared(into, Some(open()), field(into)),
             typed: true,
         }),
@@ -336,6 +338,7 @@ fn declare_around<'f>(
             Held::Bound(t) if t == ty => {}
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
                 name: name.to_string(),
+                name_span: Span::default(),
                 ty: ty.clone(),
             }),
             Held::Free => {
@@ -356,6 +359,7 @@ fn declare_around<'f>(
                 let staged = format.map_or_else(|| ty.clone(), |_| DataType::Str);
                 let convert = Stmt::Assign {
                     target: name.to_string(),
+                    target_span: Span::default(),
                     value: declared(name, Some(staged), field(name)),
                     typed: true,
                 };
@@ -367,6 +371,7 @@ fn declare_around<'f>(
                     let read = call("parseTime", vec![field(name), string(format)]);
                     lowered.after.push(Stmt::Assign {
                         target: name.to_string(),
+                        target_span: Span::default(),
                         value: declared(name, Some(ty), read),
                         typed: true,
                     });
@@ -388,11 +393,10 @@ fn declare_around<'f>(
         declare(name, ty)
     });
     lowered.body.splice(0..0, objects);
-    lowered.body.push(Stmt::Assign {
-        target: into.to_string(),
-        value: call("Object.assign", vec![field(into), parse]),
-        typed: false,
-    });
+    lowered.body.push(Stmt::write(
+        into.to_string(),
+        call("Object.assign", vec![field(into), parse]),
+    ));
     lowered
 }
 
@@ -478,6 +482,26 @@ fn with_entry(mut options: Expr, key: &str, value: Expr) -> Expr {
         entries.push((Some(key.to_string()), value));
     }
     options
+}
+
+/// Puts `value` at `keys` in the object `into`, with an object at each key before the last, the way `lookup` reads
+/// `fields`. `config_file::upgrade`'s `Fields::insert` nests the same way, in code text.
+fn put(into: &mut Expr, keys: &[Cow<str>], value: Expr) {
+    let (ExprKind::Object(entries), Some((key, below))) = (&mut into.kind, keys.split_first()) else {
+        return;
+    };
+    if below.is_empty() {
+        entries.push((Some(key.to_string()), value));
+        return;
+    }
+    let at = entries
+        .iter()
+        .position(|(k, v)| k.as_deref() == Some(key) && matches!(v.kind, ExprKind::Object(_)))
+        .unwrap_or_else(|| {
+            entries.push((Some(key.to_string()), object(Vec::new())));
+            entries.len() - 1
+        });
+    put(&mut entries[at].1, below, value);
 }
 
 fn object(entries: Vec<(&str, Expr)>) -> Expr {

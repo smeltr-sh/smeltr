@@ -11,7 +11,7 @@ use crate::plan::config::CsvConfig;
 use crate::plan::tree;
 
 /// A parse of `ParserKind::Csv`: a row parses where it splits whole into fields.
-pub struct Csv<'c> {
+pub(crate) struct Csv<'c> {
     config: &'c CsvConfig,
     /// The field each position of the column table names, by its index in the outputs.
     columns: Vec<Option<usize>>,
@@ -21,7 +21,7 @@ pub struct Csv<'c> {
 
 impl<'c> Csv<'c> {
     /// The column table is positional, so each position resolves to its field once here, and the row loop indexes.
-    pub fn new(config: &'c CsvConfig, outputs: &[Output], input: &Column) -> Self {
+    pub(crate) fn new(config: &'c CsvConfig, outputs: &[Output], input: &Column) -> Self {
         let columns = config
             .headers
             .iter()
@@ -73,6 +73,7 @@ mod tests {
     use crate::core::column::{DataType, StrBuilder, VarType};
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
+    use crate::core::id::FunctionId;
     use crate::plan::compile::{Plan, compile};
     use crate::plan::config::{DeclaredField, FunctionConfig, FunctionKind, ParserKind, PipelineConfig, Step};
 
@@ -81,7 +82,7 @@ mod tests {
             id: 0,
             name: "test".into(),
             body: vec![Step::Function(FunctionConfig::new(
-                0,
+                FunctionId::new(0),
                 FunctionKind::Parser {
                     input: "_raw".into(),
                     into: tree::ROOT.to_string(),
@@ -96,12 +97,12 @@ mod tests {
                         .collect(),
                 },
             ))],
-            step_ids: vec!["p".into()],
+            step_ids: vec!["p".into()].into(),
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces: Vec::new(),
         };
-        compile(&p, &crate::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e:?}"))
+        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e:?}"))
     }
 
     fn parse_fields(plan: &Plan) -> Vec<Output> {
@@ -147,7 +148,8 @@ mod tests {
         assert!(errors.is_empty(), "a wide row still parses");
         let written = [SLOT_RAW, fields[0].slot, fields[1].slot];
         assert!(
-            (0..plan.slot_layout.len())
+            plan.slot_layout
+                .ids()
                 .filter(|s| !written.contains(s))
                 .all(|s| batch.peek(s).is_unbound()),
             "nothing else is written"

@@ -3,6 +3,7 @@ import {
   batchedFormat,
   headerRefusal,
   headerValueRefusal,
+  type HttpApiSource,
   onLoopback,
   setBatched,
   setSingle,
@@ -16,6 +17,42 @@ const http = (over: Partial<HttpDestination> = {}): HttpDestination => ({
   type: 'http',
   url: 'http://collector.internal/ingest',
   ...over,
+});
+
+const api = (over: Partial<HttpApiSource> = {}): HttpApiSource => ({
+  id: 'a',
+  type: 'httpApi',
+  url: 'https://api.example.com/events',
+  ...over,
+});
+
+describe('an HTTP API source’s header row', () => {
+  it('refuses what its client sets itself, and takes what a destination owns', () => {
+    for (const name of ['Host', 'content-length', 'Transfer-Encoding'])
+      expect(headerRefusal(name, api())).toBe('smeltr sets this header itself');
+    expect(headerRefusal('Content-Type', api())).toBeUndefined();
+  });
+
+  it('refuses Authorization while it signs in as an app, and takes it when it does not', () => {
+    expect(headerRefusal('Authorization', api())).toBeUndefined();
+    expect(headerRefusal('authorization', api({ clientId: 'c', clientSecret: 'S' }))).toBe(
+      'the app sign-in sends its token in this header; remove this one or the sign-in',
+    );
+    expect(headerRefusal('Authorization', api({ clientId: 'c', privateKey: 'K' }))).toBe(
+      'the app sign-in sends its token in this header; remove this one or the sign-in',
+    );
+  });
+
+  it('refuses Authorization beside any part of an app sign-in, as the save does', () => {
+    for (const part of [
+      { tokenUrl: 'https://idp/token' },
+      { issuer: 'https://idp' },
+      { scope: 'read' },
+    ])
+      expect(headerRefusal('Authorization', api(part))).toBe(
+        'the app sign-in sends its token in this header; remove this one or the sign-in',
+      );
+  });
 });
 
 describe('a header row', () => {
@@ -140,6 +177,18 @@ describe('the batched and single choices', () => {
     expect(h).toEqual(http({ format: 'text', field: 'msg' }));
     setBatched(h, 'bytesArray');
     expect(h).toEqual(http({ body: 'jsonArray', format: 'bytes' }));
+  });
+
+  it('keeps newlines only while text goes as lines', () => {
+    const lines = () => http({ format: 'text', newlines: 'refuse' });
+    const h = lines();
+    setBatched(h, 'text');
+    expect(h).toEqual(lines());
+    setBatched(h, 'textArray');
+    expect(h).toEqual(http({ body: 'jsonArray', format: 'text' }));
+    const single = lines();
+    setSingle(single, true);
+    expect(single).toEqual(http({ body: 'single', format: 'text' }));
   });
 
   it('batches bytes as base64 lines or a JSON array, keeping their field', () => {

@@ -19,7 +19,7 @@ use smeltr::leader::tree::TreeFiles;
 use smeltr::leader::{blocking, blocking_answer};
 
 use crate::config_api::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
-use crate::export_api::table_file;
+use crate::move_api::Go;
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
 const MAX_ENTRIES: usize = 10_000;
@@ -65,13 +65,34 @@ struct TakenAnswer {
     keep: Keep,
 }
 
-/// Import the export in the `file` field into the area and branch the request names. Without an `answers` field it
-/// writes nothing and answers what the export holds; with one, it saves, or answers 409 with what still needs one.
+/// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
+/// field: it saves, or answers 409 with what still needs an answer.
 pub async fn import(
+    state: State<smeltr::leader::AppState>,
+    actor: Extension<Actor>,
+    at: Addressed,
+    multipart: Multipart,
+) -> Envelope<Import> {
+    received(state, actor, at, multipart, Go::Write).await
+}
+
+/// What the export in the `file` field holds, compared with the area and branch the request names. Writes nothing: a
+/// path under `preview` changes nothing (`policy::changes_nothing`), so the gate holds it to that.
+pub async fn preview_import(
+    state: State<smeltr::leader::AppState>,
+    actor: Extension<Actor>,
+    at: Addressed,
+    multipart: Multipart,
+) -> Envelope<Import> {
+    received(state, actor, at, multipart, Go::List).await
+}
+
+async fn received(
     State(state): State<smeltr::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     mut multipart: Multipart,
+    go: Go,
 ) -> Envelope<Import> {
     // Opened first: the zip is unpacked beside the repository, which a first save creates.
     let writing = match blocking(move || at.open()).await {
@@ -121,6 +142,16 @@ pub async fn import(
     }
     if !received {
         return Envelope::refused(Refusal::bad_request("no `file` field in this upload"));
+    }
+    match (go, &answers) {
+        (Go::Write, None) => {
+            let message = "no `answers` field in this upload: preview/imports lists what an export holds";
+            return Envelope::refused(Refusal::bad_request(message));
+        }
+        (Go::List, Some(_)) => {
+            return Envelope::refused(Refusal::bad_request("a preview takes no `answers`: imports saves them"));
+        }
+        _ => {}
     }
     let store = state.store.clone();
     let imported = blocking_answer(move || {
@@ -297,7 +328,7 @@ fn file_edit(
 }
 
 /// Each of `written`'s objects put into `file`, replacing one of its kind and id.
-fn upsert(file: &mut FileConfig, written: FileConfig) {
+pub(crate) fn upsert(file: &mut FileConfig, written: FileConfig) {
     fn put<T>(into: &mut Vec<T>, items: Vec<T>, id: impl Fn(&T) -> &str) {
         for item in items {
             match into.iter().position(|o| id(o) == id(&item)) {
@@ -316,22 +347,25 @@ fn upsert(file: &mut FileConfig, written: FileConfig) {
 }
 
 /// Puts `table`'s file from the export into the store and points `table` at it, answering the pointer to commit.
-/// An inline table has no file.
+/// An inline table, or one whose file is not uploaded yet, has none.
 fn stored(
     writing: &Writing,
     unpacking: &Unpacking,
     table: &mut config_file::LookupTableDto,
 ) -> Result<Option<smeltr::leader::git::FileEdit>, Refusal> {
     let (path, delimiter) = match &mut table.source {
-        LookupSourceDto::Csv { path, delimiter, .. } => {
+        LookupSourceDto::Csv {
+            path: Some(path),
+            delimiter,
+        } => {
             let delimiter = config_file::to_byte(delimiter, "delimiter").map_err(Refusal::invalid)?;
             (path, delimiter)
         }
-        LookupSourceDto::Mmdb { path } => (path, b','),
-        LookupSourceDto::Inline { .. } => return Ok(None),
+        LookupSourceDto::Mmdb { path: Some(path) } => (path, b','),
+        _ => return Ok(None),
     };
     let failed = |e: &dyn std::fmt::Display| Refusal::internal(format!("couldn't store lookup file {path:?}: {e}"));
-    let mut from = std::fs::File::open(unpacking.dir().join(&*path)).map_err(|e| failed(&e))?;
+    let mut from = std::fs::File::open(unpacking.dir().join(&**path)).map_err(|e| failed(&e))?;
     let mut incoming = smeltr::lookup::store::Incoming::new(writing.repo()).map_err(|e| failed(&e))?;
     std::io::copy(&mut from, &mut incoming).map_err(|e| failed(&e))?;
     // Named as it was uploaded: the store puts the content hash in front of it again.
@@ -360,14 +394,16 @@ fn strip_content_prefix(name: &str) -> &str {
 /// What `writing`'s area holds of the kinds `imported` holds: what the group runs, `shared/` merged with its own, and
 /// the samples and tests of the ids the import holds. With it, what of that `shared/` holds, when the area is a group:
 /// an import into the group can keep those or rename beside them, but not replace them.
-fn here(writing: &Writing, imported: &Objects) -> Result<(Objects, BTreeSet<(Part, String)>), Refusal> {
-    let own = scope_objects(writing, writing.prefix(), writing.read().file, imported)?;
+pub(crate) fn here(writing: &Writing, imported: &Objects) -> Result<(Objects, BTreeSet<(Part, String)>), Refusal> {
+    let samples: Vec<&str> = imported.samples.iter().map(|s| s.id.as_str()).collect();
+    let tests: Vec<&str> = imported.tests.iter().map(|t| t.id.as_str()).collect();
+    let own = scope_objects(writing, writing.prefix(), writing.read().file, &samples, &tests)?;
     let Some(group) = group_of(writing.prefix()) else {
         return Ok((own, BTreeSet::new()));
     };
     let mut files = TreeFiles::new(writing.repo(), &writing.parent, config_file::SHARED_DIR);
     let shared_file = config_file::read_raw_from(&mut files).file;
-    let shared = scope_objects(writing, config_file::SHARED_DIR, shared_file, imported)?;
+    let shared = scope_objects(writing, config_file::SHARED_DIR, shared_file, &samples, &tests)?;
     let in_shared = shared.ids();
     let mut here = Objects {
         file: merged_file(&shared.file, &own.file, group),
@@ -381,9 +417,15 @@ fn here(writing: &Writing, imported: &Objects) -> Result<(Objects, BTreeSet<(Par
     Ok((here, in_shared))
 }
 
-/// The scope at `prefix`, holding `file`, with those of its samples and tests whose ids `imported` holds, and each of
-/// its lookup files' content hash.
-fn scope_objects(writing: &Writing, prefix: &str, file: FileConfig, imported: &Objects) -> Result<Objects, Refusal> {
+/// The scope at `prefix`, holding `file`, with those of its samples and tests whose ids are `samples` and `tests`,
+/// and each of its lookup files' content hash.
+pub(crate) fn scope_objects(
+    writing: &Writing,
+    prefix: &str,
+    file: FileConfig,
+    samples: &[&str],
+    tests: &[&str],
+) -> Result<Objects, Refusal> {
     let (repo, commit) = (writing.repo(), writing.parent.as_str());
     let failed = |e: &dyn std::fmt::Display| Refusal::internal(e.to_string());
     let mut files = TreeFiles::new(repo, commit, prefix.to_string());
@@ -393,47 +435,27 @@ fn scope_objects(writing: &Writing, prefix: &str, file: FileConfig, imported: &O
         tests: Vec::new(),
         contents: BTreeMap::new(),
     };
-    for s in &imported.samples {
+    for id in samples {
         objects
             .samples
-            .extend(read_sample(&mut files, &s.id).map_err(|e| failed(&e))?);
+            .extend(read_sample(&mut files, id).map_err(|e| failed(&e))?);
     }
-    for t in &imported.tests {
-        objects
-            .tests
-            .extend(read_test(&mut files, &t.id).map_err(|e| failed(&e))?);
+    for id in tests {
+        objects.tests.extend(read_test(&mut files, id).map_err(|e| failed(&e))?);
     }
     let at = config_file::BundleAt::Commit {
         repo: repo.to_path_buf(),
         commit: commit.to_string(),
         prefix: prefix.to_string(),
     };
-    for path in objects.file.lookup_tables.iter().filter_map(|t| table_file(&t.source)) {
+    for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
         // A file this commit does not hold as a pointer is compared by its name, as the table's JSON has it.
-        let Ok(lookup) = at.lookup(path) else { continue };
-        let file = smeltr::plan::config::LookupFile {
-            text: path.to_string(),
-            at: lookup,
-        };
+        let Ok(file) = at.lookup(path) else { continue };
         if let Ok(Some(pointer)) = file.pointer() {
             objects.contents.insert(path.to_string(), pointer.oid);
         }
     }
     Ok(objects)
-}
-
-/// The SHA-256 of the file at `path`, as the lookup store names a file, read a piece at a time.
-fn content_hash(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-    let mut buf = vec![0; 64 * 1024];
-    loop {
-        match file.read(&mut buf)? {
-            0 => break,
-            n => digest.update(&buf[..n]),
-        }
-    }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The directory an upload is unpacked into, beside the repository, removed when this is dropped.
@@ -517,8 +539,9 @@ impl Unpacking {
             tests: Vec::new(),
             contents: BTreeMap::new(),
         };
-        for path in objects.file.lookup_tables.iter().filter_map(|t| table_file(&t.source)) {
-            let hash = content_hash(&dir.join(path)).map_err(|e| refused(&format!("{path}: {e}")))?;
+        for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
+            let hash =
+                smeltr::lookup::store::hash_of(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
             objects.contents.insert(path.to_string(), hash);
         }
         for path in files
@@ -593,13 +616,13 @@ mod tests {
                 {"id": "audit", "name": "audit", "steps": [
                     {"type": "call", "id": "c", "pipeline": "common"},
                     {"type": "lookup", "id": "site", "input": "_raw", "table": "sites", "matchKind": "exact",
-                     "keyColumn": "ip", "outputs": [{"source": "site", "field": "site"}]}]},
+                     "keyColumn": "ip", "outputs": ["site"]}]},
                 {"id": "common", "name": "common", "steps": []}],
             "lookupTables": [{"id": "sites", "type": "csv", "path": "lookups/848eac143ba4496d-sites.csv",
                               "delimiter": ",", "headers": ["ip", "site"]}]}))
         .unwrap();
         let sample: config_file::SampleDto =
-            serde_json::from_value(json!({"id": "s1", "name": "one", "records": []})).unwrap();
+            serde_json::from_value(json!({"id": "s1", "name": "one", "columns": [], "rows": []})).unwrap();
         let mut files = config_file::bundle_files(&file).unwrap();
         files.push(("lookups/848eac143ba4496d-sites.csv".into(), SITES.to_vec()));
         files.push((
@@ -607,6 +630,10 @@ mod tests {
             config_file::sample_bytes(&sample),
         ));
         files.extend(extra.iter().map(|(p, b)| (p.to_string(), b.to_vec())));
+        zip_of(files)
+    }
+
+    fn zip_of(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (path, bytes) in files {
             zip.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
@@ -670,14 +697,9 @@ mod tests {
             ids(file.lookup_tables.iter().map(|t| &t.id).collect()),
             ["sites", "sites-2"]
         );
-        let LookupSourceDto::Csv { path, .. } = &file.lookup_tables[1].source else {
-            panic!("a csv table")
-        };
+        let path = file.lookup_tables[1].source.file().unwrap();
         assert!(path.ends_with("-sites.csv"), "{path}");
-        let bytes = smeltr::plan::config::LookupFile {
-            text: path.clone(),
-            at: reading.at().lookup(path).unwrap(),
-        };
+        let bytes = reading.at().lookup(path).unwrap();
         assert_eq!(&*bytes.map().unwrap(), SITES);
         assert!(read_sample(&mut reading.files(), "s1").unwrap().is_some());
         // The renamed table is the one the imported pipeline reads.
@@ -686,6 +708,45 @@ mod tests {
                 .unwrap()
                 .contains("\"table\":\"sites-2\"")
         );
+    }
+
+    /// Through the import API, a grok pattern renamed to a name no pattern can have is refused with the bundle check's
+    /// message, and nothing is saved: no commit, and the work branch is unchanged.
+    #[test]
+    fn a_pattern_renamed_to_a_name_no_pattern_can_have_is_refused() {
+        let data = leader("pattern-name");
+        let repo = git::repo_path(&data);
+        let edit = git::FileEdit {
+            path: "groups/west/grok-patterns.json".into(),
+            content: Some(br#"[{"id": "IP4", "pattern": "[0-9.]+"}]"#.to_vec()),
+        };
+        let parent = git::branch_tip(&repo, "work").unwrap();
+        git::commit_edits(&repo, "work", &parent, None, &[edit], "seed", &Actor::system()).unwrap();
+        let head = git::branch_tip(&repo, "work").unwrap();
+        let file: FileConfig = serde_json::from_value(json!({"version": 1,
+            "pipelines": [{"id": "fw", "name": "fw", "steps": [
+                {"id": "line", "type": "parser", "input": "_raw",
+                 "kind": {"type": "grok", "patterns": ["%{IP4:src}"]}}]}],
+            "grokPatterns": [{"id": "IP4", "pattern": "[0-9]+([.][0-9]+){3}"}]}))
+        .unwrap();
+        let zip = zip_of(config_file::bundle_files(&file).unwrap());
+        let answers: Answers = serde_json::from_value(json!({
+            "taken": [{"part": "grokPattern", "id": "IP4", "keep": "renamed", "as": "IP\"4"}]}))
+        .unwrap();
+        let answer = import_into(&data, &zip, Some(answers));
+        assert!(
+            answer.status.is_client_error(),
+            "{:?} {:?}",
+            answer.status,
+            answer.errors
+        );
+        let messages: Vec<&str> = answer.errors.iter().map(|e| e.message.as_str()).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("`IP\"4` is not a pattern name")),
+            "{messages:?}"
+        );
+        assert!(answer.body.commit.is_none());
+        assert_eq!(git::branch_tip(&repo, "work").unwrap(), head);
     }
 
     #[test]
@@ -709,10 +770,9 @@ mod tests {
         let answer = import_into(&data, &export_zip(&[]), Some(answers));
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let reading = crate::config_api::Reading::open_in(&data, "work", "west").unwrap();
-        let LookupSourceDto::Csv { path, .. } = &reading.raw().file.lookup_tables[0].source else {
-            panic!("a csv table")
-        };
-        assert_ne!(path, "lookups/848eac143ba4496d-sites.csv");
+        let raw = reading.raw();
+        let path = raw.file.lookup_tables[0].source.file().unwrap();
+        assert_ne!(&**path, "lookups/848eac143ba4496d-sites.csv");
         let again = import_into(&data, &export_zip(&[]), None);
         assert!(standings(&again).contains(&(Part::LookupTable, "sites".into(), config_file::Standing::Same)));
     }
@@ -797,5 +857,38 @@ mod tests {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", answer.errors);
         assert!(answer.errors[0].message.contains("names a place outside the export"));
         assert!(!data.join("escaped.json").exists());
+    }
+
+    /// A table whose file is outside the export's `lookups/` is refused before any file is read, though no pipeline
+    /// uses it: neither the listing nor the save reads what the path names, and nothing reaches the branch.
+    #[test]
+    fn a_table_naming_a_file_outside_lookups_is_refused() {
+        let data = leader("table-path");
+        let head = git::branch_tip(&git::repo_path(&data), "work").unwrap();
+        // Where `../../../` leads from the unpacked export.
+        std::fs::write(data.join("secret.csv"), "k,v\na,1\n").unwrap();
+        for path in ["/etc/hostname", "../../../secret.csv", "lookups/../../../secret.csv"] {
+            let file: FileConfig = serde_json::from_value(json!({"version": 1})).unwrap();
+            let mut files = config_file::bundle_files(&file).unwrap();
+            let table = json!([{"id": "unused", "type": "csv", "path": path, "delimiter": ","}]);
+            files.retain(|(name, _)| name != "lookup-tables.json");
+            files.push(("lookup-tables.json".into(), table.to_string().into_bytes()));
+            let zip = zip_of(files);
+            for answers in [None, Some(Answers::default())] {
+                let answer = import_into(&data, &zip, answers);
+                assert_eq!(
+                    answer.status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{path}: {:?}",
+                    answer.errors
+                );
+                assert!(
+                    answer.errors[0].message.contains("is not in `lookups/`"),
+                    "{path}: {:?}",
+                    answer.errors
+                );
+            }
+        }
+        assert_eq!(git::branch_tip(&git::repo_path(&data), "work").unwrap(), head);
     }
 }

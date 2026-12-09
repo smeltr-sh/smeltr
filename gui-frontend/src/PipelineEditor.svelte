@@ -10,9 +10,9 @@
   holds, else on the sample this pipeline last ran over in this browser.
 -->
 <script lang="ts">
+  import { chartRange, lastChartRange } from './map';
   import Button, { BUSY, INCOMPLETE, SAVE_FIRST } from './Button.svelte';
   import StateMark from './StateMark.svelte';
-  import ExportDialog from './ExportDialog.svelte';
   import InlineError from './InlineError.svelte';
   import { tick, untrack } from 'svelte';
   import PipelineFindings from './PipelineFindings.svelte';
@@ -96,15 +96,16 @@
     type LookupTableDto,
     type PipelineDto,
     type Connected,
-    type SampleDto,
+    type CaptureBatchDto,
     type SampleRecordDto,
     type TestSummary,
     type SaveConflict,
     type PreviewResult,
     type ParserProposal,
     parsersIn,
-    chooseLock,
-    type LockChoice,
+    putTest,
+    type MutationResult,
+    type ShownCut,
   } from './api';
   import ChipPicker from './ChipPicker.svelte';
   import JumpLinks from './JumpLinks.svelte';
@@ -112,12 +113,14 @@
   import { ask } from './Confirm.svelte';
   import { errors, reported, unreported } from './errors.svelte';
   import { canonicalJson } from './objectChanges';
+  import { Standings } from './standings.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import { hold, verdictFor, drop } from './edits';
   import type { ChangeRow } from './diff';
   import AddSampleDialog from './AddSampleDialog.svelte';
-  import { heldCount } from './capture';
+  import LockTestDialog from './LockTestDialog.svelte';
+  import { heldCount, heldTable } from './capture';
   import RecordsPane, { type PauseRun } from './RecordsPane.svelte';
   import { RECOMPUTE_MS } from './FindBox.svelte';
   import SampleMenu from './SampleMenu.svelte';
@@ -129,10 +132,11 @@
     newPipelineHash,
     withPipeline,
     type Making,
-    type Relock,
+    addressTest,
+    type OpenTest,
   } from './nav';
   import { ago } from './time';
-  import { NOT_IN_DEMO, editable, mayCapture } from './access';
+  import { editable, mayCapture } from './access';
 
   let {
     id,
@@ -140,7 +144,7 @@
     sample = '',
     for: making,
     back,
-    relock,
+    test,
   }: {
     id: string;
     showJson?: boolean;
@@ -149,8 +153,8 @@
     for?: Making;
     /** Where Save returns to, told the pipeline saved. */
     back?: string;
-    /** A test of this pipeline to lock again, on `sample`: locking hands the choice to its lock page. */
-    relock?: Relock;
+    /** A test of this pipeline to open on, along with its `sample`. */
+    test?: OpenTest;
   } = $props();
 
   const readOnly = !editable();
@@ -301,6 +305,7 @@
   let sharedPipelineIds = $derived(new Set(sharedPipelines.map((p) => p.id)));
   let pipelineNames = $derived(Object.fromEntries(otherPipelines.map((p) => [p.id, p.name])));
   let lookupTables = $derived([...sharedLookupTables, ...ownLookupTables]);
+  let sharedLookupTableIds = $derived(new Set(sharedLookupTables.map((t) => t.id)));
   let grokPatterns = $derived([...sharedGrokPatterns, ...ownGrokPatterns]);
   let configLoaded = $state(false);
   /** The bundle's read has answered, loaded or not: the preview waits for it. */
@@ -451,7 +456,6 @@
    * pipeline that was not removes it. */
   let existedAtBase = $state(true);
   let undoBusy = $state(false);
-  let exporting = $state(false);
   let undoError = $state('');
   let compares = 0;
 
@@ -613,6 +617,7 @@
         ...(submittedProduces.length > 0 ? { produces: submittedProduces } : {}),
       });
       if (res.ok) {
+        const savedFrom = pipelineId;
         loadedId = targetId;
         saveMessage = 'Saved.';
         savedSignature = editSignatureOf(submittedName, submittedSteps, submittedProduces);
@@ -623,6 +628,8 @@
         // Clear the draft under the URL this save was submitted from,
         // including `#/build/pipelines/new` on a new pipeline's first save.
         drop(`pipelines/${savingId}`);
+        // A save that changes `pipelineId` leaves the tests to the effect on `pipelineId`.
+        if (pipelineId === savedFrom) void runOwnTests();
         if (back) location.hash = withPipeline(back, targetId);
         else if (id !== targetId) {
           location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}${showJson ? '/json' : ''}`;
@@ -675,6 +682,7 @@
       ...(parsed.produces.length > 0 ? { produces: parsed.produces } : {}),
     });
     if (res.ok) {
+      const savedFrom = pipelineId;
       pipelineName = parsed.pipelineName;
       steps = parsed.steps;
       produces = parsed.produces;
@@ -685,6 +693,7 @@
       savedProduces = [...parsed.produces];
       readAtCommit = res.commit ?? null;
       drop(`pipelines/${id}`);
+      if (pipelineId === savedFrom) void runOwnTests();
       if (back) location.hash = withPipeline(back, targetId);
       else if (id !== targetId) {
         location.hash = `#/build/pipelines/${encodeURIComponent(targetId)}/json`;
@@ -724,8 +733,8 @@
   // the sample away from under whoever is fixing it. `result` still drives
   // the error itself -- this only decides what the grid below it shows.
   let lastGoodResult = $state<PreviewResult | null>(null);
-  /** The instant `lastGoodResult` ran at, and the steps it ran. */
-  let lastGoodRun: { at: number; steps: Step[] } = { at: 0, steps: [] };
+  /** The steps `lastGoodResult` ran. */
+  let lastGoodRun: Step[] = [];
   // The name boxes and the Fields menu offer the produced schemas' fields, each marked where the record holds it.
   const produced = provideProducedSchemas();
   $effect(() => {
@@ -739,15 +748,12 @@
     );
   });
   /** The paths each schema recommends and the run's rows lack, by the schema's title: no warning, told. */
-  let recommendedBySchema = $derived.by(() => {
-    const out = new Map<string, string[]>();
-    if (!result?.ok) return out;
-    for (const m of result.missing ?? []) {
-      if (m.requirement === 'recommended')
-        out.set(m.schema, [...(out.get(m.schema) ?? []), m.path]);
-    }
-    return out;
-  });
+  let recommendedBySchema = $derived(
+    Map.groupBy(
+      (result?.ok ? (result.missing ?? []) : []).filter((m) => m.requirement === 'recommended'),
+      (m) => m.schema,
+    ),
+  );
   let running = $state(false);
   let autoRun = $state(true);
   let requestError = $state('');
@@ -776,18 +782,22 @@
     });
   });
 
-  // The tests of this pipeline, for the samples they lock. A failure only
-  // leaves the padlocks off.
+  // The tests, for the sample menu. A failure to load them only leaves them out of the menu.
   let tests: TestSummary[] = $state([]);
-  listTests()
-    .then((res) => (tests = res.tests))
-    .catch(() => {});
-  let lockedBy = $derived.by(() => {
-    const by = new Map<string, string[]>();
-    for (const t of tests)
-      if (pipelineId && t.pipelines.includes(pipelineId))
-        by.set(t.sample, [...(by.get(t.sample) ?? []), t.name]);
-    return by;
+  const loadTests = () =>
+    listTests()
+      .then((res) => (tests = res.tests))
+      .catch(() => {});
+  void loadTests();
+
+  // Where each of this pipeline's tests stands, for the sample menu: run when the pipeline opens and after each save,
+  // so the marks are the saved pipeline's.
+  const standings = new Standings();
+  const runOwnTests = () =>
+    standings.run(tests.filter((t) => t.pipeline === pipelineId).map((t) => t.id));
+  $effect(() => {
+    void [tests, pipelineId];
+    untrack(() => void runOwnTests());
   });
 
   async function captured(id: string) {
@@ -833,6 +843,15 @@
   let lastUsed = $state('');
   function readLastUsed(): string {
     return stored(sampleKey(pipelineId)) ?? '';
+  }
+
+  /** Shows test `id` on its sample. */
+  function openTest(id: string) {
+    const t = tests.find((t) => t.id === id);
+    if (!t) return;
+    opened = { test: t.id, sample: t.sample };
+    addressTest(opened);
+    if (selectedSample !== t.sample) void chooseSample(t.sample);
   }
 
   async function chooseSample(id: string) {
@@ -889,30 +908,24 @@
   /** One `/api/areas/:area/preview/pipeline` call over `stepsSubset`: the whole tree for a
    * Run, a truncated one for each side of a per-step diff. Goes through
    * `previewPipeline`, like every other config call, so it carries the
-   * branch being edited. The rows still being written stay out of it.
-   *
-   * `at` pins `now()`, which matters for the two sides of a diff:
-   * without it each side reads its own clock, and a `parseTime` given no
-   * reference of its own -- a yearless syslog stamp takes its year from
-   * `now()` -- can land on a different instant either side and be drawn as
-   * a change the step never made. */
+   * branch being edited. The rows still being written stay out of it. */
   async function fetchPreview(
     stepsSubset: Step[],
     sample: string,
     {
-      at,
       filter,
       attribution,
       asSample,
+      test,
     }: {
-      /** Microseconds since the epoch. */
-      at?: number;
       /** An expression the rows must meet (`PreviewRequest.filter`). */
       filter?: string;
       /** Which steps touched, dropped and failed each row. */
       attribution?: boolean;
-      /** Return the rows as a sample holds them too (`PreviewRequest.asSample`). */
-      asSample?: boolean;
+      /** Return these fields and rows as a sample holds them too (`PreviewRequest.asSample`). */
+      asSample?: { rows: number[]; fields?: string[] };
+      /** Compare the rows with this test (`PreviewRequest.test`). */
+      test?: string;
     } = {},
   ): Promise<PreviewResult> {
     const held = unfinished.hold(stepsSubset);
@@ -933,10 +946,10 @@
       sample: sample || undefined,
       // Always: whether an internal field is shown is the Columns choice.
       showInternal: true,
-      atMicros: at,
       filter,
       attribution,
       asSample,
+      test,
     });
     return { ...res, errors: res.errors.map(held.restore) };
   }
@@ -1015,11 +1028,13 @@
     const at = Date.now() * 1000;
     try {
       const ran = $state.snapshot(steps);
-      const res = await fetchPreview(ran, sample, { at, attribution: true });
+      const judging = opened?.test;
+      const res = await fetchPreview(ran, sample, { attribution: true, test: judging });
       // A run of a sample put away while it ran answers for nothing on screen.
       if (sample !== selectedSample) return;
       result = res;
-      if (res.ok) [lastGoodResult, lastGoodRun] = [res, { at, steps: ran }];
+      judged = judging;
+      if (res.ok) [lastGoodResult, lastGoodRun] = [res, ran];
       lastSample = sample;
       if (res.ok && proposedSteps && at >= proposedSteps.at) {
         if (proposedSteps.signature === signatureOf(ran)) takeSchemaTypes(steps, res.fixes ?? []);
@@ -1032,8 +1047,18 @@
     }
   }
 
-  /** Lock locks `relock` again while it is on the test's own sample; on another it locks a new test there. */
-  let relocking = $derived(!!relock && selectedSample === relock.sample);
+  /** The test on screen, chosen in the sample menu: the one `test` names until another test or a sample is chosen
+   * there. Lock locks the test again while the editor is on the test's own sample; on any other sample it locks a new
+   * test. */
+  let opened = $state(untrack(() => test));
+  let relocking = $derived(!!opened && selectedSample === opened.sample);
+  /** The test `result` was judged by, whose marks it carries. */
+  let judged = $state<string>();
+  // A test opened over its sample's run runs the sample again, so that the test judges the run.
+  $effect(() => {
+    if (opened && untrack(() => opened!.sample === lastSample && opened!.test !== judged))
+      untrack(run);
+  });
 
   // Locking a test needs a saved pipeline to attach it to, a saved sample to
   // name, and a run that actually produced the output being locked. The lock
@@ -1047,26 +1072,42 @@
         : INCOMPLETE,
   );
 
-  /** The output rows `rows` names, as a sample holds them. It re-runs the steps the grid ran, at the instant it ran
-   * them, so the rows are the ones on screen. */
-  async function outputOf(rows: Set<number>): Promise<Pick<SampleDto, 'columns' | 'records'>> {
-    const { at, steps: ran } = pause && pauseRun ? pauseRan : lastGoodRun;
-    const res = await fetchPreview(ran, lastSample, { at, asSample: true });
+  /** The output rows `rows` names, as a sample holds them. It re-runs the steps the grid ran, so the rows are the
+   * ones on screen. */
+  /** The output's `rows` as a sample holds them, cut to `fields`, else with every field. */
+  async function outputOf(rows: number[], fields?: string[]): Promise<CaptureBatchDto> {
+    const ran = pause && pauseRun ? pauseRan : lastGoodRun;
+    const res = await fetchPreview(ran, lastSample, { asSample: { rows, fields } });
     if (!res.ok || !res.as_sample) throw new Error(previewFailure(res));
-    const { columns, records, rows: of } = res.as_sample;
-    return { columns, records: records.filter((_, i) => rows.has(of[i])) };
+    return heldTable(res.as_sample);
   }
-  let savingOutput = $state<Set<number> | null>(null);
+  let savingOutput = $state<ShownCut | null>(null);
   /** The dialog is open to save the held capture, the input run over, as a sample. */
   let savingInput = $state(false);
 
-  function goLockTest(choice: LockChoice) {
-    chooseLock(
-      choice,
-      relocking
-        ? `#/build/tests/relock/${encodeURIComponent(relock!.test)}`
-        : `#/build/tests/lock/${encodeURIComponent(loadedId)}/${encodeURIComponent(selectedSample)}`,
-    );
+  /** The fields and rows on screen when Lock this as a test was pressed, while its dialog is open. */
+  let locking = $state<ShownCut | null>(null);
+  function goLockTest(choice: ShownCut) {
+    locking = choice;
+  }
+  async function lockShown(name: string): Promise<MutationResult> {
+    const cut = locking;
+    if (!cut) return { ok: false, errors: [] };
+    const id = relocking ? opened!.test : name;
+    const res = await putTest(id, {
+      name,
+      pipeline: loadedId,
+      sample: selectedSample,
+      fields: cut.fields,
+      rows: cut.rows,
+    });
+    if (!res.ok) return res;
+    await loadTests();
+    judged = undefined;
+    openTest(id);
+    // Closed last, so whoever waits on the dialog finds the test opened.
+    locking = null;
+    return res;
   }
 
   // The output is not an action. It follows the steps and the sample, one
@@ -1075,7 +1116,8 @@
   // still compiles, for the steps' errors and the data dictionary.
   $effect(() => {
     const key = signature;
-    void selectedSample;
+    // The test opened is compared in the run.
+    void [selectedSample, opened?.test];
     // A run before the scope's bundle loads finds the pipelines it calls missing.
     if (!autoRun || key === '' || !configRead) return;
     const timer = setTimeout(() => void run(), RECOMPUTE_MS);
@@ -1170,8 +1212,8 @@
   });
 
   let pauseRun = $state<PauseRun | null>(null);
-  /** The instant the pause ran at, and the steps it ran, up to and including its step. */
-  let pauseRan: { at: number; steps: Step[] } = { at: 0, steps: [] };
+  /** The steps the pause ran, up to and including its step. */
+  let pauseRan: Step[] = [];
   let pauseLoading = $state(false);
   let errorsOpen = $state(false);
   /** A failed stage as the error chip names it. */
@@ -1194,13 +1236,10 @@
     const { before, after } = pause;
     pauseLoading = true;
     try {
-      // One instant for both sides, so the only difference between them is
-      // the step.
-      const at = Date.now() * 1000;
-      pauseRan = { at, steps: $state.snapshot(after) };
+      pauseRan = $state.snapshot(after);
       const [beforeRes, afterRes] = await Promise.all([
-        fetchPreview(before, sample, { at }),
-        fetchPreview(after, sample, { at, attribution: true }),
+        fetchPreview(before, sample),
+        fetchPreview(after, sample, { attribution: true }),
       ]);
       // A later pause answers for the screen.
       if (asked !== pauseAsked) return;
@@ -1333,6 +1372,7 @@
 
   let proposalStep: Step | null = $state(null);
   let proposal = $state<FieldProposal | null>(null);
+  let productionRange = $state(lastChartRange().range);
   let selectedSampleName = $derived(choices.name(selectedSample));
 
   /** Writes `path` in the last open eval step, or in a new one at the end, and opens that step for its value. */
@@ -1358,7 +1398,7 @@
     }
     proposal = { loading: true, error: '', result: null, production: null, suggestions: [] };
     // What production saw is offered beside the sample, never in its way: a leader that cannot say shows the sample.
-    const production = parsersIn(currentScope())
+    const production = parsersIn(currentScope(), chartRange(productionRange).minutes)
       .then((shapes) => productionOf(shapes, pipelineId, step.id))
       .catch(() => null);
     let error = '';
@@ -1391,7 +1431,17 @@
 
   let openProposal: OpenProposal | null = $derived(
     proposalStep && proposal
-      ? { step: proposalStep, proposal, sampleName: selectedSampleName, onClose: closeProposal }
+      ? {
+          step: proposalStep,
+          proposal,
+          sampleName: selectedSampleName,
+          range: productionRange,
+          onRange: (range) => {
+            productionRange = range;
+            if (proposalStep) proposeFields(proposalStep);
+          },
+          onClose: closeProposal,
+        }
       : null,
   );
 
@@ -1574,20 +1624,7 @@
       >
         Raw JSON
       </button>
-      {#if id !== 'new'}
-        <Button
-          type="button"
-          disabled={isDirty ? SAVE_FIRST : ''}
-          onclick={() => (exporting = true)}>Export</Button
-        >
-      {/if}
     </header>
-    <ExportDialog
-      open={exporting}
-      pipeline={id}
-      name={savedPipelineName}
-      oncancel={() => (exporting = false)}
-    />
     <InlineError message={undoError} />
 
     {#if id !== 'new'}<Connections kind="pipeline" {id} />{/if}
@@ -1639,6 +1676,7 @@
             {pipelineIds}
             {pipelineNames}
             {sharedPipelineIds}
+            {sharedLookupTableIds}
             {lookupTables}
             {grokPatterns}
             parsedFields={lastGoodResult?.parsed_fields}
@@ -1663,7 +1701,10 @@
 
         <PipelineFindings
           warnings={unplacedWarnings.map((w) => w.message)}
-          recommended={[...recommendedBySchema].map(([schema, fields]) => ({ schema, fields }))}
+          recommended={[...recommendedBySchema].map(([schema, missing]) => ({
+            schema,
+            fields: missing.map((m) => m.path),
+          }))}
         />
 
         {#if !readOnly}
@@ -1706,6 +1747,11 @@
       <RecordsPane
         bind:this={records}
         {pipelineId}
+        test={opened && {
+          test: opened.test,
+          ready: !!result?.ok && lastSample === opened.sample && !pause,
+          differences: judged === opened.test ? result?.verdict?.differences : undefined,
+        }}
         {steps}
         {signature}
         {sampleRows}
@@ -1723,6 +1769,7 @@
         onlock={readOnly ? undefined : goLockTest}
         {relocking}
         onsaveoutput={readOnly ? undefined : (rows) => (savingOutput = rows)}
+        {outputOf}
         saveinput={!readOnly && choices.held && heldSession(selectedSample) === choices.held.session
           ? { records: heldCount(choices.held), onsave: () => (savingInput = true) }
           : undefined}
@@ -1739,21 +1786,41 @@
             records={selectedSample && lastGoodResult && lastSample === selectedSample
               ? lastGoodResult.rows.length
               : null}
-            {lockedBy}
+            tests={tests
+              .filter((t) => t.pipeline === pipelineId)
+              .map((t) => ({ id: t.id, name: t.name, sample: t.sample }))}
+            standings={standings.of}
+            test={relocking ? opened!.test : ''}
+            ontest={openTest}
             held={choices.menuHeld}
-            onpick={chooseSample}
+            onpick={(id) => {
+              if (opened) addressTest();
+              opened = undefined;
+              // The test's own sample has run already: closing the test leaves its records on screen.
+              if (id === selectedSample) records?.clearFind();
+              else void chooseSample(id);
+            }}
             onadd={addSample}
           />
         {/snippet}
         {#snippet stage()}{@render stageChips()}{/snippet}
       </RecordsPane>
     </div>
+    <LockTestDialog
+      open={locking !== null}
+      {relocking}
+      name={relocking ? (tests.find((t) => t.id === opened?.test)?.name ?? '') : ''}
+      fields={locking?.fields.length ?? 0}
+      rows={locking?.rows.length ?? 0}
+      onlock={lockShown}
+      oncancel={() => (locking = null)}
+    />
     <AddSampleDialog
       open={capturing || adding || savingOutput !== null || savingInput}
       start={capturing ? 'capture' : savingOutput ? 'output' : savingInput ? 'input' : undefined}
       target={captureAt ?? captureTarget}
       onuse={useCapture}
-      output={savingOutput ? () => outputOf(savingOutput!) : undefined}
+      output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
       input={savingInput && choices.held ? choices.held : undefined}
       oncancel={() => {
         capturing = false;

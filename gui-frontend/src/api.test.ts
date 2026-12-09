@@ -129,20 +129,30 @@ describe('a review names the branch under review', () => {
 describe('polling a capture', () => {
   const calls: string[] = [];
   let revision = 1;
+  // What the leader holds, and the order it says they are in.
+  let held: string[] = ['a'];
+  let order = 0;
 
   beforeEach(() => {
     calls.length = 0;
     revision = 1;
+    held = ['a'];
+    order = 0;
     vi.stubGlobal('fetch', (url: string) => {
       calls.push(url);
-      const records = [{ worker: 'w1', record: { _raw: 'a' } }];
-      const body = url.endsWith('/records')
-        ? { ok: true, errors: [], columns: [{ name: '_raw', type: 'str' }], records }
-        : { ok: true, errors: [], capture: { session: 'c1', records: 1, revision } };
+      const query = new URL(url, 'http://leader').searchParams;
+      const from = Number(query.get('order')) === order ? Number(query.get('after') ?? 0) : 0;
+      const rows = held.slice(from).map((raw) => ({ worker: 'w1', values: [raw] }));
+      const body = url.includes('/records')
+        ? { ok: true, errors: [], columns: [{ name: '_raw', type: 'str' }], rows, from, order }
+        : { ok: true, errors: [], capture: { session: 'c1', records: held.length, revision } };
       return Promise.resolve(new Response(JSON.stringify(body)));
     });
   });
   afterEach(() => vi.unstubAllGlobals());
+
+  const raws = (capture: { records: { record: { _raw?: unknown } }[] }) =>
+    capture.records.map((r) => r.record._raw);
 
   it('reads the records again only when the revision moves', async () => {
     const first = (await captureStatus('c1')).capture!;
@@ -156,8 +166,24 @@ describe('polling a capture', () => {
       '/api/captures/c1/records',
       '/api/captures/c1',
       '/api/captures/c1',
-      '/api/captures/c1/records',
+      '/api/captures/c1/records?after=1&order=0',
     ]);
+  });
+
+  it('reads only the records after those it has, and all of them once their order moves', async () => {
+    const first = (await captureStatus('c1')).capture!;
+    held = ['a', 'b', 'c'];
+    revision = 2;
+    const grown = (await captureStatus('c1', first)).capture!;
+    expect(raws(grown)).toEqual(['a', 'b', 'c']);
+    expect(calls.at(-1)).toBe('/api/captures/c1/records?after=1&order=0');
+
+    held = ['held', 'a', 'b'];
+    order = 1;
+    revision = 3;
+    const moved = (await captureStatus('c1', grown)).capture!;
+    expect(raws(moved)).toEqual(['held', 'a', 'b']);
+    expect(moved.order).toBe(1);
   });
 });
 

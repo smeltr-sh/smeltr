@@ -48,9 +48,17 @@ impl<T> Envelope<T> {
     }
 
     /// Why the route did not do what it was asked, its errors' messages joined; `None` when it did.
-    pub fn why_failed(&self) -> Option<String> {
+    pub(crate) fn why_failed(&self) -> Option<String> {
         let messages = || self.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>();
         (!self.succeeded()).then(|| messages().join("; "))
+    }
+
+    /// The answer into `out` as a response carries it, written as it is serialized, so it is never held whole.
+    pub fn write_json(&self, out: impl std::io::Write) -> serde_json::Result<()>
+    where
+        T: serde::Serialize,
+    {
+        serde_json::to_writer(out, &Wire::of(self))
     }
 
     /// The answer as its JSON object, as a response carries it.
@@ -175,14 +183,14 @@ const FAILED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// A failing call by its method, path and status, and what was last said of it: when, and how many have failed since.
 type Failing = std::collections::HashMap<(String, String, u16), (std::time::Instant, u32)>;
 
-static FAILED: std::sync::LazyLock<std::sync::Mutex<Failing>> = std::sync::LazyLock::new(Default::default);
+static FAILED: std::sync::LazyLock<crate::sync::Mutex<Failing>> = std::sync::LazyLock::new(Default::default);
 
 /// Paths carry ids, so what failed is bounded by forgetting everything once this many are held.
 const FAILED_HELD: usize = 1024;
 
 fn log_refused_at(method: &str, path: &str, status: StatusCode, error: &str, now: std::time::Instant) {
     if status.is_server_error() {
-        let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failed = FAILED.lock();
         let key = (method.to_string(), path.to_string(), status.as_u16());
         let repeats = match failed.get_mut(&key) {
             Some((said, since)) if now.duration_since(*said) < FAILED_AGAIN => {
@@ -300,16 +308,18 @@ impl From<&config_file::ValidationError> for Refusal {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiError {
-    pub pipeline: Option<String>,
-    pub function: Option<u32>,
+    pipeline: Option<String>,
+    function: Option<crate::core::id::FunctionId>,
     pub step: Option<String>,
-    pub assignment_index: Option<u32>,
+    assignment_index: Option<u32>,
     /// The source, destination or identity this is about. Boxed, as an error rides in a `Result` on every read.
-    pub item: Option<Box<config_file::ItemRef>>,
+    item: Option<Box<config_file::ItemRef>>,
     /// The setting this is about, by its name in the file. See `config_file::ValidationError::field`.
-    pub field: Option<&'static str>,
+    field: Option<&'static str>,
     /// The route's delivery rule, by its position, when `field` is one of its settings. See `CompileError::rule`.
-    pub rule: Option<u32>,
+    rule: Option<u32>,
+    /// The part of `field`'s text at fault, in bytes. See `CompileError::span`.
+    span: Option<crate::expr::ast::Span>,
     pub message: String,
 }
 
@@ -323,6 +333,7 @@ impl ApiError {
             item: None,
             field: None,
             rule: None,
+            span: None,
             message: message.into(),
         }
     }
@@ -338,21 +349,23 @@ impl ApiError {
             item: e.item.clone().map(Box::new),
             field: e.field,
             rule: e.rule,
+            span: e.span,
             message: e.message.clone(),
         }
     }
 
     /// From a compiled pipeline's own `CompileError`, keeping which step it named the same way `from_validation`
     /// does, plus the assignment within it where the compiler tracked one.
-    pub fn from_compile(e: &plan::config::CompileError, step: Option<String>) -> Self {
+    pub(crate) fn from_compile(e: &plan::config::CompileError, step: Option<String>) -> Self {
         ApiError {
             pipeline: None,
             function: e.function,
             step,
             assignment_index: e.assignment_index,
             item: None,
-            field: None,
+            field: e.field,
             rule: None,
+            span: e.span,
             message: e.message.clone(),
         }
     }
@@ -387,7 +400,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub fn status(self) -> StatusCode {
+    fn status(self) -> StatusCode {
         match self {
             ErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
             ErrorKind::Conflict => StatusCode::CONFLICT,
@@ -424,6 +437,18 @@ impl From<super::git::GitError> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer written as it is serialized is the same answer a response carries.
+    #[test]
+    fn an_answer_written_out_is_the_answer() {
+        let answer = Envelope::ok(serde_json::json!({ "text": "a,\"b\"\r\nc\\d,\u{1}é€😀", "commit": "c0ffee" }));
+        let mut out = Vec::new();
+        answer.write_json(&mut out).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            answer.to_json()
+        );
+    }
 
     #[test]
     fn a_refused_answer_carries_its_reason_and_a_good_one_does_not() {

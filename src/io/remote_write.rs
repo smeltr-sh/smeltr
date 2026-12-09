@@ -42,34 +42,40 @@
 //!
 //! A store refuses a point older than its series' newest, and Prometheus appends a `TimeSeries`' samples before its
 //! histograms. So a series' points in a request go oldest first, one `TimeSeries` for each run of samples or of
-//! histograms among them, a row's exemplars with its point's run and their own oldest first.
+//! histograms among them, a row's exemplars with its point's run and their own oldest first. Requests go side by side,
+//! so nothing orders one request against another: a store takes points that arrive out of order only within its
+//! out-of-order window.
 //!
 //! What an answer means, as Prometheus and every remote_write store answer:
 //!
 //! | status | meaning |
 //! |---|---|
-//! | 2xx | landed |
-//! | 2xx to 2.0 naming nothing written | the destination stalls: the store takes 1.0 alone, reading 2.0 as empty |
+//! | 2xx | delivered |
+//! | 202 to 2.0 naming nothing written | delivered: the store took it and has not counted it yet |
+//! | other 2xx to 2.0 naming nothing written | the destination stalls: the store takes 1.0 alone, reading 2.0 as empty |
 //! | 429, 5xx | retried, backing off |
-//! | 400, 409, 413, 422 to 2.0 naming something written | landed; what it did not write counts as unwritten |
+//! | 400, 409, 413, 422 to 2.0 naming something written | delivered; what it did not write counts as unwritten |
 //! | 400, 409, 413, 422 | split until the row at fault is alone, which is refused |
 //! | 415 to 2.0 | the destination stalls: the store takes 1.0 alone |
 //! | anything else | the destination stalls, naming the status |
 
+use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use bytes::Bytes;
 use prost::Message;
 
-use super::http::{HttpTransport, Order, Outcome, Protocol, Response, Unwritten};
+use super::IoError;
+use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Unwritten};
 use super::prometheus::{
     BucketSpan, Exemplar, ExemplarV2, Histogram, HistogramCount, HistogramZeroCount, Label, MetadataV2, MetricMetadata,
     MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2,
 };
-use super::{IoError, OwnedRecord};
-use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{PrometheusDestinationConfig, RemoteWriteVersion};
+use crate::format::row_value::{Read, RowValue};
+use crate::io::otlp::rows::{integer, micros, number, temporality};
+use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
 /// The `WriteRequest` this destination sends: its series, and each family's metadata once.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -133,42 +139,67 @@ impl Families {
             .insert(metadata.metric_family_name.clone(), metadata.clone());
     }
 }
-
-/// A series' labels, `__name__` among them, sorted by name, as they are sent.
-type Labels = Vec<(String, String)>;
-
-/// One row as the points it sends, each of its own series, all at the row's time, and its family's metadata. A row
-/// is sent or refused whole.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Item {
+/// One record as the points it sends, each of its own series, all at the record's time, and its family's metadata:
+/// the payload transform encodes for this destination. A record is sent or refused whole.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Row {
+    #[prost(message, repeated, tag = "1")]
     points: Vec<SeriesPoint>,
     /// Milliseconds since the epoch, or [`METADATA_TIME`] for metadata alone.
+    #[prost(int64, tag = "2")]
     time: i64,
     /// When its points' series started counting, in milliseconds since the epoch; 0 for unknown.
+    #[prost(int64, tag = "3")]
     start: i64,
+    #[prost(message, optional, tag = "4")]
     metadata: Option<MetricMetadata>,
 }
 
-/// The time of a row that is metadata alone. It has none, and a store orders no metadata against points, so it goes
-/// first: a family's metadata then lands in the first request of its batch, no later than its points.
+/// The time of a record that is metadata alone, which has none.
 const METADATA_TIME: i64 = i64::MIN;
 
-/// What a row sends of one series.
-#[derive(Clone, Debug, PartialEq)]
+/// What a record sends of one series.
+#[derive(Clone, PartialEq, prost::Message)]
 struct SeriesPoint {
-    labels: Labels,
-    /// None for a row that carries its series' exemplars alone.
+    /// Its series' labels, `__name__` among them, sorted by name, as a `TimeSeries` carries them: [`Labels`]
+    /// encoded.
+    #[prost(bytes = "bytes", tag = "1")]
+    labels: Bytes,
+    /// None for a record that carries its series' exemplars alone.
+    #[prost(oneof = "Point", tags = "2, 3")]
     point: Option<Point>,
     /// As they are sent, their labels sorted by name.
+    #[prost(message, repeated, tag = "4")]
     exemplars: Vec<Exemplar>,
 }
 
-/// What a row sends of a series at its time.
-#[derive(Clone, Debug, PartialEq)]
+/// What a record sends of a series at its time.
+#[derive(Clone, PartialEq, prost::Oneof)]
 enum Point {
+    #[prost(double, tag = "2")]
     Sample(f64),
-    /// As it is sent, its timestamp the row's time.
+    /// As it is sent, its timestamp the record's time.
+    #[prost(message, boxed, tag = "3")]
     Histogram(Box<Histogram>),
+}
+
+/// A series' labels, encoded as the field `labels` of a `TimeSeries` is, so a series' labels go into a request as
+/// its payload holds them.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Labels {
+    #[prost(message, repeated, tag = "1")]
+    labels: Vec<Label>,
+}
+
+/// A record's payload as this destination holds it until a request carries it.
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// What the payload's labels are read from in place when a request carries it.
+    payload: Bytes,
+    /// What it adds to a request, as [`Protocol::size`] counts it.
+    size: usize,
+    /// How many samples, histograms and exemplars it sends, as [`WRITTEN`] names them.
+    sent: [u32; 3],
 }
 
 /// The finest schema Prometheus takes.
@@ -197,7 +228,7 @@ pub struct RemoteWrite {
 
 impl RemoteWrite {
     pub fn new(config: &PrometheusDestinationConfig) -> RemoteWrite {
-        let url = config.url.as_str();
+        let url = config.address.url.as_str();
         RemoteWrite {
             path: url[url.trim_end_matches('/').len()..].to_string(),
             version: config.version,
@@ -227,171 +258,136 @@ pub fn transport(
     headers.push(("Content-Encoding".to_string(), "snappy".to_string()));
     headers.push(("X-Prometheus-Remote-Write-Version".to_string(), version.to_string()));
     // A redirect would land nothing and carry the credential headers to wherever it points.
-    HttpTransport::new(&config.url, content_type, headers, agent).without_redirects()
+    HttpTransport::new(&config.address.url, content_type, headers, agent).without_redirects()
 }
 
-/// A JSON value as the row writes it, read when it is used.
-#[derive(Clone, Copy)]
-struct Json<'d>(&'d str);
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
+pub(crate) fn open(
+    c: &PrometheusDestinationConfig,
+    d: &crate::io::settings::DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
+    metrics: crate::metrics::MetricsHandle,
+    secrets: &crate::io::secrets::HeldSecrets,
+) -> Result<Box<dyn super::Destination>, IoError> {
+    let credentials = super::http::credential_headers("prometheus destination", &c.credentials, secrets)?;
+    let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
+    let protocol = RemoteWrite::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
+    let made = c.clone();
+    let make = move || transport(&made, &credentials, &config);
+    Ok(Box::new(
+        super::http::HttpDestinationBuilder::for_destination(protocol, d, metrics)
+            .with_max_request_bytes(c.max_request_bytes)
+            .with_senders_from(make, c.in_flight, account),
+    ))
+}
 
-impl<'d> Json<'d> {
-    fn next(self) -> Option<Next<'d>> {
-        Reader::of_str(self.0).value().ok()
+/// Text, as the record's JSON shows it: a string, a datetime or bytes.
+fn string(v: RowValue<'_>) -> Option<Cow<'_, str>> {
+    v.read().text()
+}
+
+/// Reads a datetime as milliseconds since the epoch.
+fn datetime(v: RowValue) -> Option<i64> {
+    Some(micros(v)?.div_euclid(1000))
+}
+
+/// An object's members that have a value.
+fn members(v: RowValue<'_>) -> Option<Vec<(Cow<'_, str>, RowValue<'_>)>> {
+    match v.read() {
+        Read::Object(members) => Some(members),
+        _ => None,
     }
+}
 
-    fn is_null(self) -> bool {
-        self.0 == "null"
-    }
-
-    /// The number, where an f64 holds it.
-    fn as_f64(self) -> Option<f64> {
-        match self.next()? {
-            Next::Number(n) => n.parse().ok().filter(|n: &f64| n.is_finite()),
-            _ => None,
-        }
-    }
-
-    /// The number, where it is written whole and an i64 holds it.
-    fn as_i64(self) -> Option<i64> {
-        match self.next()? {
-            Next::Number(n) => n.parse().ok(),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> Option<Cow<'d, str>> {
-        match self.next()? {
-            Next::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// An object's members sorted by name, a name written twice holding its last value.
-    fn members(self) -> Option<Vec<(Cow<'d, str>, Json<'d>)>> {
-        let mut r = Reader::of_str(self.0);
-        if r.value().ok()? != Next::Object {
-            return None;
-        }
-        let mut members: Vec<(Cow<'d, str>, Json<'d>)> = Vec::new();
-        while let Some(name) = r.key().ok()? {
-            members.push((name, Json::read(self.0, &mut r)?));
-        }
-        // Reversed, a stable sort puts the last value of each name first, which `dedup_by` keeps.
-        members.reverse();
-        members.sort_by(|a, b| a.0.cmp(&b.0));
-        members.dedup_by(|later, kept| later.0 == kept.0);
-        Some(members)
-    }
-
-    fn items(self) -> Option<Vec<Json<'d>>> {
-        let mut r = Reader::of_str(self.0);
-        if r.value().ok()? != Next::Array {
-            return None;
-        }
-        let mut items = Vec::new();
-        while r.item().ok()? {
-            items.push(Json::read(self.0, &mut r)?);
-        }
-        Some(items)
-    }
-
-    /// The value `r`, a reader of `text`, is at.
-    fn read(text: &'d str, r: &mut Reader<'d>) -> Option<Json<'d>> {
-        let raw = r.raw().ok()?.len();
-        // `raw` ends where the reader is, so it is cut from `text` rather than checked as UTF-8 again.
-        text.get(r.at() - raw..r.at()).map(Json)
+fn items(v: RowValue<'_>) -> Option<Vec<RowValue<'_>>> {
+    match v.read() {
+        Read::Array(items) => Some(items),
+        _ => None,
     }
 }
 
 /// The member `name` of `members`.
-fn member<'d>(members: &[(Cow<'d, str>, Json<'d>)], name: &str) -> Option<Json<'d>> {
+fn member<'r>(members: &[(Cow<'r, str>, RowValue<'r>)], name: &str) -> Option<RowValue<'r>> {
     members.iter().find(|(given, _)| given == name).map(|(_, value)| *value)
 }
 
-/// The row's fields this destination reads. A JSON null reads as none.
+/// The record's fields this destination reads, each none where it has no value.
 #[derive(Default)]
-struct Fields<'d> {
-    name: Option<Json<'d>>,
-    value: Option<Json<'d>>,
-    time: Option<Json<'d>>,
-    attributes: Option<Json<'d>>,
-    kind: Option<Json<'d>>,
-    aggregation_temporality: Option<Json<'d>>,
-    count: Option<Json<'d>>,
-    sum: Option<Json<'d>>,
-    bucket_counts: Option<Json<'d>>,
-    explicit_bounds: Option<Json<'d>>,
-    reset_hint: Option<Json<'d>>,
-    scale: Option<Json<'d>>,
-    zero_count: Option<Json<'d>>,
-    zero_threshold: Option<Json<'d>>,
-    positive: Option<Json<'d>>,
-    negative: Option<Json<'d>>,
-    exemplars: Option<Json<'d>>,
-    description: Option<Json<'d>>,
-    unit: Option<Json<'d>>,
-    is_monotonic: Option<Json<'d>>,
-    start_time: Option<Json<'d>>,
+struct Fields<'r> {
+    name: Option<RowValue<'r>>,
+    value: Option<RowValue<'r>>,
+    time: Option<RowValue<'r>>,
+    attributes: Option<RowValue<'r>>,
+    kind: Option<RowValue<'r>>,
+    aggregation_temporality: Option<RowValue<'r>>,
+    count: Option<RowValue<'r>>,
+    sum: Option<RowValue<'r>>,
+    bucket_counts: Option<RowValue<'r>>,
+    explicit_bounds: Option<RowValue<'r>>,
+    reset_hint: Option<RowValue<'r>>,
+    scale: Option<RowValue<'r>>,
+    zero_count: Option<RowValue<'r>>,
+    zero_threshold: Option<RowValue<'r>>,
+    positive: Option<RowValue<'r>>,
+    negative: Option<RowValue<'r>>,
+    exemplars: Option<RowValue<'r>>,
+    description: Option<RowValue<'r>>,
+    unit: Option<RowValue<'r>>,
+    is_monotonic: Option<RowValue<'r>>,
+    start_time: Option<RowValue<'r>>,
 }
 
-impl<'d> Fields<'d> {
-    /// None for a row that is no JSON object, or that names one of these fields twice.
-    fn read(row: &'d [u8]) -> Option<Fields<'d>> {
-        let text = std::str::from_utf8(row.trim_ascii()).ok()?;
-        let mut r = Reader::of_str(text);
-        if r.value().ok()? != Next::Object {
-            return None;
-        }
+impl<'r> Fields<'r> {
+    fn read(record: RowValue<'r>) -> Fields<'r> {
         let mut fields = Fields::default();
-        let mut seen = 0u32;
-        while let Some(key) = r.key().ok()? {
-            let (i, field) = match &*key {
-                "name" => (0, &mut fields.name),
-                "value" => (1, &mut fields.value),
-                "time" => (2, &mut fields.time),
-                "attributes" => (3, &mut fields.attributes),
-                "type" => (4, &mut fields.kind),
-                "aggregationTemporality" => (5, &mut fields.aggregation_temporality),
-                "count" => (6, &mut fields.count),
-                "sum" => (7, &mut fields.sum),
-                "bucketCounts" => (8, &mut fields.bucket_counts),
-                "explicitBounds" => (9, &mut fields.explicit_bounds),
-                "resetHint" => (10, &mut fields.reset_hint),
-                "scale" => (11, &mut fields.scale),
-                "zeroCount" => (12, &mut fields.zero_count),
-                "zeroThreshold" => (13, &mut fields.zero_threshold),
-                "positive" => (14, &mut fields.positive),
-                "negative" => (15, &mut fields.negative),
-                "exemplars" => (16, &mut fields.exemplars),
-                "description" => (17, &mut fields.description),
-                "unit" => (18, &mut fields.unit),
-                "isMonotonic" => (19, &mut fields.is_monotonic),
-                "startTime" => (20, &mut fields.start_time),
-                _ => {
-                    r.skip().ok()?;
-                    continue;
-                }
+        for (key, value) in members(record).unwrap_or_default() {
+            let field = match &*key {
+                "name" => &mut fields.name,
+                "value" => &mut fields.value,
+                "time" => &mut fields.time,
+                "attributes" => &mut fields.attributes,
+                "type" => &mut fields.kind,
+                "aggregationTemporality" => &mut fields.aggregation_temporality,
+                "count" => &mut fields.count,
+                "sum" => &mut fields.sum,
+                "bucketCounts" => &mut fields.bucket_counts,
+                "explicitBounds" => &mut fields.explicit_bounds,
+                "resetHint" => &mut fields.reset_hint,
+                "scale" => &mut fields.scale,
+                "zeroCount" => &mut fields.zero_count,
+                "zeroThreshold" => &mut fields.zero_threshold,
+                "positive" => &mut fields.positive,
+                "negative" => &mut fields.negative,
+                "exemplars" => &mut fields.exemplars,
+                "description" => &mut fields.description,
+                "unit" => &mut fields.unit,
+                "isMonotonic" => &mut fields.is_monotonic,
+                "startTime" => &mut fields.start_time,
+                _ => continue,
             };
-            if seen & 1 << i != 0 {
-                return None;
-            }
-            seen |= 1 << i;
-            *field = Some(Json::read(text, &mut r)?).filter(|value| !value.is_null());
+            *field = Some(value);
         }
-        r.end().then_some(fields)
+        fields
     }
 }
 
-/// The type of the family of a row of `fields`, as the module's table gives it.
+/// The type of the family of a record of `fields`, as the module's table gives it.
 fn metric_type(fields: &Fields) -> Result<MetricType, String> {
     let kind = match fields.kind {
         None => return Ok(MetricType::Unknown),
-        Some(kind) => kind.as_str().ok_or("a row's type is a string in the field type")?,
+        Some(kind) => string(kind).ok_or("a record's type is a string in the field type")?,
     };
-    let cumulative = fields.aggregation_temporality.and_then(Json::as_i64) == Some(2);
+    let cumulative = fields.aggregation_temporality.and_then(temporality) == Some(2);
     Ok(match &*kind {
         "gauge" => MetricType::Gauge,
-        "sum" if fields.is_monotonic.and_then(Json::next) == Some(Next::Bool(true)) => MetricType::Counter,
+        "sum"
+            if fields
+                .is_monotonic
+                .is_some_and(|v| matches!(v.read(), Read::Bool(true))) =>
+        {
+            MetricType::Counter
+        }
         "sum" => MetricType::Gauge,
         "histogram" | "exponentialHistogram" if cumulative => MetricType::Histogram,
         "histogram" | "exponentialHistogram" => MetricType::GaugeHistogram,
@@ -408,11 +404,11 @@ fn metric_type(fields: &Fields) -> Result<MetricType, String> {
 }
 
 /// The text of a string field, empty when it is none or no string.
-fn text(value: Option<Json<'_>>) -> Cow<'_, str> {
-    value.and_then(Json::as_str).unwrap_or_default()
+fn text(value: Option<RowValue<'_>>) -> Cow<'_, str> {
+    value.and_then(string).unwrap_or_default()
 }
 
-/// The metadata of `name`'s family, from the row of `fields`.
+/// The metadata of `name`'s family, from the record of `fields`.
 fn metadata(fields: &Fields, name: &str) -> Result<MetricMetadata, String> {
     Ok(MetricMetadata {
         r#type: metric_type(fields)? as i32,
@@ -424,19 +420,19 @@ fn metadata(fields: &Fields, name: &str) -> Result<MetricMetadata, String> {
 
 /// A sample's value.
 fn sample(fields: &Fields) -> Result<f64, String> {
-    (fields.value.and_then(Json::as_f64))
-        .ok_or_else(|| "a sample's value is a number in the field value; a NaN or an infinity arrives as none".into())
+    (fields.value.and_then(number)).ok_or_else(|| "a sample's value is a number in the field value".into())
 }
 
 /// The label value of an attribute, none when it is null or the empty string, as Prometheus reads a label with no
-/// value. `what` names the attribute in a refusal.
-fn label_value(value: Json<'_>, what: impl FnOnce() -> String) -> Result<Option<String>, String> {
-    let value = match value.next() {
-        Some(Next::Null) => return Ok(None),
-        Some(Next::Bool(b)) => b.to_string(),
-        Some(given @ (Next::Str(_) | Next::Number(_))) => super::splunk::text(given)
-            .ok_or_else(|| format!("{} is a number no double holds, and a label's value is text", what()))?,
-        _ => return Err(format!("{} is no string, and a label's value is one", what())),
+/// value. A scalar is its text as the record's JSON shows it. `what` names the attribute in a refusal.
+fn label_value(value: RowValue<'_>, what: impl FnOnce() -> String) -> Result<Option<String>, String> {
+    let value = match value.read() {
+        Read::Null => return Ok(None),
+        Read::Bool(b) => b.to_string(),
+        Read::I64(i) | Read::Duration(i) => i.to_string(),
+        Read::F64(f) => format!("{f:?}"),
+        Read::Array(_) | Read::Object(_) => return Err(format!("{} is no string, and a label's value is one", what())),
+        text => text.text().expect("a string, a datetime or bytes").into_owned(),
     };
     Ok(Some(value).filter(|v| !v.is_empty()))
 }
@@ -444,9 +440,9 @@ fn label_value(value: Json<'_>, what: impl FnOnce() -> String) -> Result<Option<
 /// The most runes Prometheus stores in an exemplar's label names and values together.
 const EXEMPLAR_LABEL_RUNES: usize = 128;
 
-/// The exemplars of `items` Prometheus stores, each at its own time or else at `time`, the row's. Prometheus drops an
-/// exemplar it cannot store and keeps its sample, so one that is not an exemplar is left out, not refused.
-fn exemplars(items: Vec<Json<'_>>, time: i64) -> Vec<Exemplar> {
+/// The exemplars of `items` Prometheus stores, each at its own time or else at `time`, the record's. Prometheus drops
+/// an exemplar it cannot store and keeps its sample, so one that is not an exemplar is left out, not refused.
+fn exemplars(items: Vec<RowValue<'_>>, time: i64) -> Vec<Exemplar> {
     items.into_iter().filter_map(|item| exemplar(item, time)).collect()
 }
 
@@ -454,17 +450,16 @@ fn exemplars(items: Vec<Json<'_>>, time: i64) -> Vec<Exemplar> {
 /// shares. None when it has no value or time Prometheus reads, or its trace and span alone pass
 /// [`EXEMPLAR_LABEL_RUNES`]. An attribute that is no label, or names the trace or span label again, is left out, and
 /// so are all of them where they would pass that limit: the trace and span are what an exemplar is for.
-fn exemplar(item: Json<'_>, time: i64) -> Option<Exemplar> {
-    let item = item.members()?;
-    let timestamp = match member(&item, "time").filter(|time| !time.is_null()) {
+fn exemplar(item: RowValue<'_>, time: i64) -> Option<Exemplar> {
+    let item = members(item)?;
+    let timestamp = match member(&item, "time") {
         None => time,
-        Some(text) => crate::ops::timeparse::parse_auto(&text.as_str()?)?.div_euclid(1000),
+        Some(at) => datetime(at)?,
     };
-    // A NaN value, which Prometheus holds, arrives as none.
-    let value = member(&item, "value").and_then(Json::as_f64)?;
+    let value = member(&item, "value").and_then(number)?;
     let mut ids = Vec::new();
     for (field, name) in [("traceId", "trace_id"), ("spanId", "span_id")] {
-        if let Some(id) = member(&item, field).and_then(Json::as_str)
+        if let Some(id) = member(&item, field).and_then(string)
             && !id.is_empty()
         {
             ids.push(Label {
@@ -474,7 +469,7 @@ fn exemplar(item: Json<'_>, time: i64) -> Option<Exemplar> {
         }
     }
     let mut attributes = Vec::new();
-    if let Some(object) = member(&item, "filteredAttributes").and_then(Json::members) {
+    if let Some(object) = member(&item, "filteredAttributes").and_then(members) {
         for (name, value) in object {
             if name.is_empty() || ids.iter().any(|id| id.name == name) {
                 continue;
@@ -522,21 +517,21 @@ fn labels_hash(labels: &[Label]) -> u64 {
 }
 
 /// A count in `field`: a number, not negative.
-fn count(value: Json<'_>, field: &str) -> Result<f64, String> {
-    match value.as_f64() {
-        Some(count) if count >= 0.0 => Ok(count),
-        Some(_) => Err(format!("a histogram's {field} is negative, and a count is not")),
-        None => Err(format!(
-            "a histogram's {field} is a number; a NaN or an infinity arrives as none"
+fn count(value: RowValue<'_>, field: &str) -> Result<f64, String> {
+    match number(value) {
+        Some(count) if count >= 0.0 && count.is_finite() => Ok(count),
+        Some(count) => Err(format!(
+            "a histogram's {field} is {count}, and a count is a number of zero or more"
         )),
+        None => Err(format!("a histogram's {field} is a number")),
     }
 }
 
 /// The counts of the array in `field`, none when it is absent.
-fn counts(value: Option<Json<'_>>, field: &str) -> Result<Vec<f64>, String> {
-    match value.filter(|value| !value.is_null()) {
+fn counts(value: Option<RowValue<'_>>, field: &str) -> Result<Vec<f64>, String> {
+    match value {
         None => Ok(Vec::new()),
-        Some(value) => (value.items())
+        Some(value) => (items(value))
             .ok_or_else(|| format!("a histogram's {field} is an array of counts"))?
             .into_iter()
             .map(|c| count(c, field))
@@ -544,18 +539,17 @@ fn counts(value: Option<Json<'_>>, field: &str) -> Result<Vec<f64>, String> {
     }
 }
 
-/// Whether a histogram is cumulative, as its `aggregationTemporality` says: 2 for a cumulative one, none for a gauge
-/// histogram.
+/// Whether a sum or histogram is cumulative, as its `aggregationTemporality` says: it is when that is 2. A gauge
+/// histogram, or a sum that does not say, has none, and is not cumulative.
 fn cumulative(fields: &Fields) -> Result<bool, String> {
-    match fields.aggregation_temporality.map(Json::as_i64) {
+    match fields.aggregation_temporality.map(temporality) {
         None => Ok(false),
         Some(Some(2)) => Ok(true),
         Some(Some(1)) => Err(
-            "this histogram is a delta, and the destination sends no delta histogram; a cumulative one has \
-             aggregationTemporality 2"
+            "this point is a delta, and the destination sends no delta; a cumulative one has aggregationTemporality 2"
                 .into(),
         ),
-        Some(_) => Err("a histogram's aggregationTemporality is 2, cumulative, or none, a gauge histogram's".into()),
+        Some(_) => Err("a point's aggregationTemporality is 2 (cumulative) or absent".into()),
     }
 }
 
@@ -567,9 +561,7 @@ fn count_and_sum(fields: &Fields) -> Result<(f64, f64), String> {
             .ok_or("a histogram's count is a number in the field count")?,
         "count",
     )?;
-    // A staleness marker's sum is a NaN, which arrives as none.
-    let sum = (fields.sum.and_then(Json::as_f64))
-        .ok_or("a histogram's sum is a number in the field sum; a NaN or an infinity arrives as none")?;
+    let sum = (fields.sum.and_then(number)).ok_or("a histogram's sum is a number in the field sum")?;
     Ok((count, sum))
 }
 
@@ -584,7 +576,7 @@ fn reset_hint(fields: &Fields) -> Result<ResetHint, String> {
             ResetHint::Gauge
         });
     };
-    let given = match hint.as_str().as_deref() {
+    let given = match string(hint).as_deref() {
         Some("yes") => ResetHint::Yes,
         Some("no") => ResetHint::No,
         _ => return Err("a histogram's resetHint is \"yes\", \"no\" or none".into()),
@@ -607,7 +599,9 @@ fn histogram(fields: &Fields) -> Result<Histogram, String> {
     let zero_count = (fields.zero_count).map_or(Ok(0.0), |z| self::count(z, "zeroCount"))?;
     let zero_threshold = match fields.zero_threshold {
         None => 0.0,
-        Some(threshold) => threshold.as_f64().ok_or("a histogram's zeroThreshold is a number")?,
+        Some(threshold) => {
+            (number(threshold).filter(|t| t.is_finite())).ok_or("a histogram's zeroThreshold is a number")?
+        }
     };
     Ok(Histogram {
         count: Some(HistogramCount::Float(count)),
@@ -622,7 +616,7 @@ fn histogram(fields: &Fields) -> Result<Histogram, String> {
 /// An exponential histogram, its schema `scale` downscaled to the finest Prometheus takes.
 fn exponential(fields: &Fields) -> Result<Histogram, String> {
     let mut h = histogram(fields)?;
-    let scale = (fields.scale.and_then(Json::as_i64))
+    let scale = (fields.scale.and_then(integer::<i64>))
         .ok_or("an exponential histogram's scale is an integer in the field scale")?;
     if scale < COARSEST_SCHEMA {
         return Err(format!(
@@ -639,19 +633,18 @@ fn exponential(fields: &Fields) -> Result<Histogram, String> {
 
 /// One side of an exponential histogram, `{offset, bucketCounts}` in OTLP's buckets, as Prometheus's spans and the
 /// count of each bucket they cover, its buckets merged `by` schemas coarser.
-fn side(value: Option<Json<'_>>, field: &str, by: u32) -> Result<(Vec<BucketSpan>, Vec<f64>), String> {
-    let (offset, counts) = match value.filter(|value| !value.is_null()) {
+fn side(value: Option<RowValue<'_>>, field: &str, by: u32) -> Result<(Vec<BucketSpan>, Vec<f64>), String> {
+    let (offset, counts) = match value {
         None => return Ok((Vec::new(), Vec::new())),
         Some(side) => {
-            let side = (side.members())
+            let side = members(side)
                 .ok_or_else(|| format!("a histogram's {field} is an object of offset and bucketCounts"))?;
-            let offset = match member(&side, "offset").filter(|offset| !offset.is_null()) {
+            let offset = match member(&side, "offset") {
                 None => 0,
-                Some(offset) => offset
-                    .as_i64()
-                    // OTLP's offset is 32 bits, which keeps each index within an i64.
-                    .filter(|offset| i32::try_from(*offset).is_ok())
-                    .ok_or_else(|| format!("a histogram's {field}.offset is a 32-bit integer"))?,
+                // OTLP's offset is 32 bits, which keeps each index within an i64.
+                Some(offset) => integer::<i32>(offset)
+                    .ok_or_else(|| format!("a histogram's {field}.offset is a 32-bit integer"))?
+                    .into(),
             };
             (
                 offset,
@@ -674,22 +667,22 @@ fn side(value: Option<Json<'_>>, field: &str, by: u32) -> Result<(Vec<BucketSpan
     spans(first + 1, &merged)
 }
 
-/// A sample of a classic histogram: its suffix to the row's name, its `le` label if a bucket's, and its value.
+/// A sample of a classic histogram: its suffix to the record's name, its `le` label if a bucket's, and its value.
 type ClassicSample = (&'static str, Option<String>, f64);
 
 /// A histogram of explicit buckets as Prometheus's classic series, and its bounds.
 fn classic(fields: &Fields) -> Result<(Vec<ClassicSample>, Vec<f64>), String> {
     cumulative(fields)?;
     let (count, sum) = count_and_sum(fields)?;
-    let bounds = match fields.explicit_bounds.and_then(Json::items) {
+    let bounds = match fields.explicit_bounds.and_then(items) {
         Some(bounds) => bounds
             .into_iter()
-            .map(Json::as_f64)
+            .map(number)
             .collect::<Option<Vec<f64>>>()
-            .ok_or("a histogram's explicitBounds are numbers; a NaN or an infinity arrives as none")?,
+            .ok_or("a histogram's explicitBounds are numbers")?,
         _ => return Err("a histogram's bounds are an array in the field explicitBounds".into()),
     };
-    if bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if bounds.iter().any(|b| !b.is_finite()) || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("a histogram's explicitBounds increase, each past the one before".into());
     }
     let counts = counts(fields.bucket_counts, "bucketCounts")?;
@@ -713,7 +706,6 @@ fn classic(fields: &Fields) -> Result<(Vec<ClassicSample>, Vec<f64>), String> {
     samples.push(("_count", None, count));
     Ok((samples, bounds))
 }
-
 /// The spans over `counts`, bucket `start` the first, and the count of each bucket they cover. Prometheus leaves
 /// out empty buckets at either end, and starts a new span past more than two in a row.
 fn spans(start: i64, counts: &[f64]) -> Result<(Vec<BucketSpan>, Vec<f64>), String> {
@@ -775,135 +767,421 @@ fn integral(mut h: Histogram) -> Histogram {
     h
 }
 
-impl RemoteWrite {
-    /// The series `items` send, as 1.0 has them: each series' points oldest first, one `TimeSeries` for each run of
-    /// samples or of histograms among them, the series in the order they came. Each point carries its row's start
-    /// time where 2.0 sends one.
-    fn timeseries(&self, items: &[Item]) -> Vec<TimeSeries> {
-        let start_of = |item: &Item| match self.version {
-            RemoteWriteVersion::V1 => 0,
-            RemoteWriteVersion::V2 => item.start,
-        };
-        // Each series' points, the series in the order they came.
-        let mut order: Vec<&Labels> = Vec::new();
-        let mut series: HashMap<&Labels, Vec<(i64, i64, &SeriesPoint)>> = HashMap::new();
-        for item in items {
-            for point in &item.points {
-                series
-                    .entry(&point.labels)
-                    .or_insert_with(|| {
-                        order.push(&point.labels);
-                        Vec::new()
-                    })
-                    .push((item.time, start_of(item), point));
-            }
+/// The payload transform encodes of `record` for a Prometheus destination, or why the destination could never send
+/// it.
+///
+/// `name` a non-empty string, `time` a datetime, and `attributes` absent, null, or an object whose values are
+/// scalars. An attribute that is null or the empty string is no label, as Prometheus reads a label with no value. A
+/// NaN or an infinity is sent as it is, and a NaN keeps its bits.
+///
+/// A sample has `value` a number. A histogram has `count` and `sum` numbers, and `aggregationTemporality` 2 for a
+/// cumulative histogram or none for a gauge histogram.
+///
+/// An exponential histogram has `scale` an integer from -4 up, `positive` and `negative` each none or
+/// `{offset, bucketCounts}`, `zeroCount` and `zeroThreshold` numbers or none for 0, and `resetHint` `"yes"` or
+/// `"no"` on a cumulative one, or none. Its counts are sent as integers when every one is whole, else as floats.
+///
+/// A `histogram` has `explicitBounds` increasing and one more `bucketCounts`, and no `le` attribute, which its
+/// `_bucket` series uses.
+///
+/// `exemplars` is absent, null, or an array of objects, each with `value` a number, `time` a datetime or none for
+/// the record's, `traceId` and `spanId` strings, and `filteredAttributes` an object of labels whose values are
+/// scalars. What is not is left out, as [`exemplars`] says, and never refuses the record. A record of no `type`,
+/// `gauge` or `sum` with `value` none and some exemplars sends those alone.
+///
+/// A record of `time`, `value`, `count` and `exemplars` all none or empty is its family's metadata alone, and sends no
+/// series. Its `type` is none or one the module's table names. A point's record whose `description` or `unit` is a
+/// non-empty string carries its family's metadata too. Each of `description` and `unit` is none or a string; one
+/// that is no string reads as none.
+///
+/// `startTime` is a datetime, or none; one that is no datetime reads as none.
+///
+/// Other fields are not read.
+pub(crate) fn payload(record: RowValue) -> Result<Vec<u8>, String> {
+    row(record).map(|row| row.encode_to_vec())
+}
+
+fn row(record: RowValue) -> Result<Row, String> {
+    let fields = Fields::read(record);
+    let name = match fields.name.and_then(string) {
+        Some(name) if !name.is_empty() => name.into_owned(),
+        _ => return Err("a record's name is a non-empty string in the field name".into()),
+    };
+    let exemplar_items = fields.exemplars.and_then(items).unwrap_or_default();
+    // Only a record of no time and no data is metadata: one with a time and nothing at it is a point missing its value,
+    // and a histogram with no time is a point missing its time.
+    if fields.time.is_none() && fields.value.is_none() && fields.count.is_none() && exemplar_items.is_empty() {
+        return Ok(Row {
+            points: Vec::new(),
+            time: METADATA_TIME,
+            start: 0,
+            metadata: Some(metadata(&fields, &name)?),
+        });
+    }
+    enum Shape {
+        Sample(f64),
+        /// Exemplars and no sample.
+        Alone,
+        Histogram(Box<Histogram>),
+        Classic(Vec<ClassicSample>, Vec<f64>),
+    }
+    let time = (fields.time.and_then(datetime))
+        .ok_or("a record's time is a datetime from the year 0 to 9999 in the field time")?;
+    let start = fields.start_time.and_then(datetime).unwrap_or(0);
+    let exemplars = exemplars(exemplar_items, time);
+    // A Prometheus receiver gives a series' exemplars with no sample as a record of no value.
+    let exemplars_alone = fields.value.is_none() && !exemplars.is_empty();
+    let sample_shape = |fields: &Fields| {
+        if exemplars_alone {
+            Ok(Shape::Alone)
+        } else {
+            sample(fields).map(Shape::Sample)
         }
-        let mut timeseries: Vec<TimeSeries> = Vec::new();
-        for labels in order {
-            let mut points = series.remove(labels).expect("each series in the order has its points");
-            // Stable, so points at one time go in the order they came.
-            points.sort_by_key(|(time, _, _)| *time);
-            let is_sample = |point: &Point| matches!(point, Point::Sample(_));
-            // Whether the last entry holds samples, none while it holds exemplars alone. Exemplars alone join any
-            // entry.
-            let mut kind: Option<bool> = None;
-            let start = timeseries.len();
-            for &(timestamp, started, p) in &points {
-                let this = p.point.as_ref().map(is_sample);
-                let joins = timeseries.len() > start
-                    && match (kind, this) {
-                        (Some(last), Some(this)) => last == this,
-                        _ => true,
-                    };
-                if !joins {
-                    kind = None;
-                    timeseries.push(TimeSeries {
-                        labels: (labels.iter())
-                            .map(|(name, value)| Label {
-                                name: name.clone(),
-                                value: value.clone(),
-                            })
-                            .collect(),
-                        samples: Vec::new(),
-                        exemplars: Vec::new(),
-                        histograms: Vec::new(),
-                    });
-                }
-                kind = kind.or(this);
-                let entry = timeseries.last_mut().expect("an entry was pushed for the first point");
-                match &p.point {
-                    None => {}
-                    Some(Point::Sample(value)) => entry.samples.push(Sample {
-                        value: *value,
-                        timestamp,
-                        start_timestamp: started,
-                    }),
-                    Some(Point::Histogram(h)) => entry.histograms.push(Histogram {
-                        start_timestamp: started,
-                        ..Histogram::clone(h)
-                    }),
-                }
-                entry.exemplars.extend_from_slice(&p.exemplars);
+    };
+    let shape = match fields.kind.map(string) {
+        None => sample_shape(&fields)?,
+        Some(Some(kind)) => match &*kind {
+            "gauge" => sample_shape(&fields)?,
+            "sum" => {
+                cumulative(&fields)?;
+                sample_shape(&fields)?
             }
-            for entry in &mut timeseries[start..] {
-                // Prometheus keeps an exemplar at its series' newest time only when it comes no earlier in this order.
-                entry.exemplars.sort_by(|a, b| {
-                    (a.timestamp.cmp(&b.timestamp))
-                        .then(a.value.total_cmp(&b.value))
-                        .then_with(|| labels_hash(&a.labels).cmp(&labels_hash(&b.labels)))
+            "exponentialHistogram" => Shape::Histogram(Box::new(exponential(&fields)?)),
+            "histogram" => {
+                let (samples, bounds) = classic(&fields)?;
+                Shape::Classic(samples, bounds)
+            }
+            "summary" => {
+                return Err(
+                    "a summary goes to Prometheus as its quantile, _sum and _count series, each a sample".into(),
+                );
+            }
+            kind => {
+                return Err(format!(
+                    "a record's type is gauge, sum, histogram or exponentialHistogram, and {kind:?} is none of them"
+                ));
+            }
+        },
+        Some(None) => return Err("a record's type is a string in the field type".into()),
+    };
+    let metadata = if text(fields.description).is_empty() && text(fields.unit).is_empty() {
+        None
+    } else {
+        Some(metadata(&fields, &name)?)
+    };
+    let mut labels = vec![Label {
+        name: NAME_LABEL.to_string(),
+        value: name.clone(),
+    }];
+    if let Some(attributes) = fields.attributes {
+        let attributes = members(attributes).ok_or("a record's attributes are an object of its labels")?;
+        for (key, value) in attributes {
+            if key.is_empty() {
+                return Err("an attribute's name is empty, and a label's name is not".into());
+            }
+            if key == NAME_LABEL {
+                return Err("the attribute __name__ would name the series, which the field name does".into());
+            }
+            if let Some(value) = label_value(value, || format!("the attribute {key:?}"))? {
+                labels.push(Label {
+                    name: key.into_owned(),
+                    value,
                 });
             }
         }
-        timeseries
+    }
+    let encoded = |mut labels: Vec<Label>| {
+        labels.sort_unstable_by(|a, b| (&a.name, &a.value).cmp(&(&b.name, &b.value)));
+        Bytes::from(Labels { labels }.encode_to_vec())
+    };
+    let points = match shape {
+        Shape::Sample(value) => vec![SeriesPoint {
+            labels: encoded(labels),
+            point: Some(Point::Sample(value)),
+            exemplars,
+        }],
+        Shape::Alone => vec![SeriesPoint {
+            labels: encoded(labels),
+            point: None,
+            exemplars,
+        }],
+        Shape::Histogram(mut h) => {
+            h.timestamp = time;
+            vec![SeriesPoint {
+                labels: encoded(labels),
+                point: Some(Point::Histogram(h)),
+                exemplars,
+            }]
+        }
+        Shape::Classic(samples, bounds) => {
+            if labels.iter().any(|l| l.name == BUCKET_LABEL) {
+                return Err(
+                    "a histogram's attribute le would clash with the label le its _bucket series ends each bucket \
+                     with"
+                        .into(),
+                );
+            }
+            let mut points: Vec<SeriesPoint> = (samples.into_iter())
+                .map(|(suffix, end, value)| {
+                    let mut labels = labels.clone();
+                    labels[0].value = format!("{name}{suffix}");
+                    labels.extend(end.map(|end| Label {
+                        name: BUCKET_LABEL.to_string(),
+                        value: end,
+                    }));
+                    SeriesPoint {
+                        labels: encoded(labels),
+                        point: Some(Point::Sample(value)),
+                        exemplars: Vec::new(),
+                    }
+                })
+                .collect();
+            // The buckets lead the samples, the first ending at the first bound and the last at +Inf.
+            for exemplar in exemplars {
+                let bucket = bounds.partition_point(|&bound| bound < exemplar.value);
+                points[bucket].exemplars.push(exemplar);
+            }
+            points
+        }
+    };
+    Ok(Row {
+        points,
+        time,
+        start,
+        metadata,
+    })
+}
+
+/// What a point holds on its sender beside its bytes, while a request is built of it: its place among its series'
+/// points, and its series' in the request. Without it, a sender of one-label samples would hold about 9
+/// times its bytes, which the count would miss.
+const POINT_HELD: usize = 128;
+
+/// What `row` adds to a request: each point's labels with their framing, the point's, a sample's or a histogram's
+/// fixed fields and each of its buckets and spans at most, and each exemplar's fixed fields and labels. Its
+/// metadata's strings with their framing and its type's, though a request sends its family's once. Each point counts
+/// [`POINT_HELD`] too, so a request of small points holds no more than its bytes say.
+fn size(row: &Row) -> usize {
+    let label = |name: &str, value: &str| name.len() + value.len() + 6;
+    let metadata = (row.metadata.as_ref()).map_or(0, |m| m.metric_family_name.len() + m.help.len() + m.unit.len() + 10);
+    let points: usize = (row.points.iter())
+        .map(|p| {
+            let point = match &p.point {
+                None => 0,
+                Some(Point::Sample(_)) => 24,
+                Some(Point::Histogram(h)) => {
+                    let buckets = h.positive_deltas.len()
+                        + h.positive_counts.len()
+                        + h.negative_deltas.len()
+                        + h.negative_counts.len();
+                    let spans = h.positive_spans.len() + h.negative_spans.len();
+                    64 + 9 * (buckets + spans)
+                }
+            };
+            let exemplars: usize = (p.exemplars.iter())
+                .map(|e| 24 + e.labels.iter().map(|l| label(&l.name, &l.value)).sum::<usize>())
+                .sum();
+            // Each label's framing, at most 6 bytes of it, is in the labels' bytes.
+            p.labels.len() + point + exemplars + POINT_HELD
+        })
+        .sum();
+    metadata + points
+}
+
+/// The samples, histograms and exemplars `row` sends.
+fn sent(row: &Row) -> [u32; 3] {
+    let mut sent = [0u32; 3];
+    for point in &row.points {
+        match point.point {
+            Some(Point::Sample(_)) => sent[0] += 1,
+            Some(Point::Histogram(_)) => sent[1] += 1,
+            None => {}
+        }
+        sent[2] += u32::try_from(point.exemplars.len()).expect("a record holds far fewer than 2^32 exemplars");
+    }
+    sent
+}
+
+/// A point of a series as a request sends it.
+struct Entry {
+    /// Milliseconds since the epoch.
+    time: i64,
+    /// 0 where the request carries none.
+    start: i64,
+    point: Option<Point>,
+    exemplars: Vec<Exemplar>,
+}
+
+/// What a request carries, read from its items' payloads: each series' labels and points, the series in the order
+/// they came, and the items' metadata in their order, each marked whether it is a record's of metadata alone.
+#[derive(Default)]
+struct Gathered {
+    series: Vec<(Bytes, Vec<Entry>)>,
+    metadata: Vec<(bool, MetricMetadata)>,
+}
+
+impl RemoteWrite {
+    fn gather(&self, items: &[Item]) -> Gathered {
+        let mut gathered = Gathered::default();
+        let mut at: HashMap<Bytes, usize> = HashMap::new();
+        for item in items {
+            // Decoded from `Bytes`, its labels are slices of the payload, not copies.
+            let row = Row::decode(item.payload.clone()).expect("a payload decoded when the destination took it");
+            if let Some(metadata) = row.metadata {
+                gathered.metadata.push((row.time == METADATA_TIME, metadata));
+            }
+            let start = match self.version {
+                RemoteWriteVersion::V1 => 0,
+                RemoteWriteVersion::V2 => row.start,
+            };
+            for point in row.points {
+                let i = match at.get(&point.labels) {
+                    Some(&i) => i,
+                    None => {
+                        at.insert(point.labels.clone(), gathered.series.len());
+                        gathered.series.push((point.labels, Vec::new()));
+                        gathered.series.len() - 1
+                    }
+                };
+                gathered.series[i].1.push(Entry {
+                    time: row.time,
+                    start,
+                    point: point.point,
+                    exemplars: point.exemplars,
+                });
+            }
+        }
+        gathered
+    }
+}
+
+/// A series' points as 1.0 sends them, but for its labels: oldest first, one `TimeSeries` for each run of samples or
+/// of histograms among them, each run's exemplars in the order Prometheus keeps them.
+fn runs(mut entries: Vec<Entry>) -> Vec<TimeSeries> {
+    // Stable, so points at one time go in the order they came.
+    entries.sort_by_key(|entry| entry.time);
+    let is_sample = |point: &Point| matches!(point, Point::Sample(_));
+    let mut runs: Vec<TimeSeries> = Vec::new();
+    // Whether the last run holds samples, none while it holds exemplars alone. Exemplars alone join any run.
+    let mut kind: Option<bool> = None;
+    for entry in entries {
+        let this = entry.point.as_ref().map(is_sample);
+        let joins = !runs.is_empty()
+            && match (kind, this) {
+                (Some(last), Some(this)) => last == this,
+                _ => true,
+            };
+        if !joins {
+            kind = None;
+            runs.push(TimeSeries::default());
+        }
+        kind = kind.or(this);
+        let run = runs.last_mut().expect("a run was pushed for the first point");
+        match entry.point {
+            None => {}
+            Some(Point::Sample(value)) => run.samples.push(Sample {
+                value,
+                timestamp: entry.time,
+                start_timestamp: entry.start,
+            }),
+            Some(Point::Histogram(h)) => run.histograms.push(Histogram {
+                start_timestamp: entry.start,
+                ..*h
+            }),
+        }
+        run.exemplars.extend(entry.exemplars);
+    }
+    for run in &mut runs {
+        // Prometheus keeps an exemplar at its series' newest time only when it comes no earlier in this order.
+        run.exemplars.sort_by(|a, b| {
+            (a.timestamp.cmp(&b.timestamp))
+                .then(a.value.total_cmp(&b.value))
+                .then_with(|| labels_hash(&a.labels).cmp(&labels_hash(&b.labels)))
+        });
+    }
+    runs
+}
+
+impl RemoteWrite {
+    /// `gathered` as a 1.0 `WriteRequest`, written into `request`. Each run of a series is a `TimeSeries`, its labels
+    /// as its payload holds them. Each family's metadata is written once, and a record of metadata alone supplies it
+    /// before a point does.
+    fn v1(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
+        for (labels, entries) in gathered.series {
+            for run in runs(entries) {
+                // A message's fields may come in any order and in parts, so its labels go ahead of the rest.
+                prost::encoding::encode_key(1, prost::encoding::WireType::LengthDelimited, &mut request);
+                prost::encoding::encode_varint((labels.len() + run.encoded_len()) as u64, &mut request);
+                request.extend_from_slice(&labels);
+                run.encode(&mut request).expect("a Vec grows to hold what is encoded");
+            }
+        }
+        let mut families: HashSet<String> = HashSet::new();
+        let (alone, points): (Vec<_>, Vec<_>) = gathered.metadata.into_iter().partition(|(alone, _)| *alone);
+        let metadata = (alone.into_iter().chain(points))
+            .map(|(_, metadata)| metadata)
+            .filter(|m| families.insert(m.metric_family_name.clone()))
+            .collect();
+        (WriteRequest {
+            timeseries: Vec::new(),
+            metadata,
+        })
+        .encode(&mut request)
+        .expect("a Vec grows to hold what is encoded");
+        request
     }
 
-    /// `timeseries` as a 2.0 request, its strings each once in its table, and each series carrying its family's
-    /// metadata where this destination knows it, `items`' own the latest.
-    fn v2(&self, items: &[Item], timeseries: Vec<TimeSeries>) -> RequestV2 {
-        let mut families = self.families.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table. Each series carries its
+    /// family's metadata where this destination knows it, and metadata the request holds wins over what it remembers.
+    fn v2(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
+        let mut families = self.families.lock();
         // The request's own metadata goes whatever the remembered families' bounds evict.
         let mut own: HashMap<&str, &MetricMetadata> = HashMap::new();
-        for metadata in items.iter().filter_map(|item| item.metadata.as_ref()) {
+        for (_, metadata) in &gathered.metadata {
             families.remember(metadata);
             own.insert(&metadata.metric_family_name, metadata);
         }
         let known = |family: &str| own.get(family).copied().or_else(|| families.by_name.get(family));
         let mut symbols = Symbols::default();
-        let timeseries = (timeseries.into_iter())
-            .map(|series| {
-                let metadata = (series.labels.iter())
-                    .find(|l| l.name == NAME_LABEL)
-                    .and_then(|name| family_of(known, &name.value))
-                    .map(|m| MetadataV2 {
-                        r#type: m.r#type,
-                        help_ref: symbols.of(&m.help),
-                        unit_ref: symbols.of(&m.unit),
-                    });
-                TimeSeriesV2 {
-                    labels_refs: symbols.labels(&series.labels),
-                    samples: series.samples,
-                    histograms: series.histograms,
-                    exemplars: (series.exemplars.into_iter())
+        for (labels, entries) in gathered.series {
+            let labels = Labels::decode(labels).expect("labels this destination encoded").labels;
+            let metadata = (labels.iter())
+                .find(|l| l.name == NAME_LABEL)
+                .and_then(|name| family_of(known, &name.value))
+                .map(|m| MetadataV2 {
+                    r#type: m.r#type,
+                    help_ref: symbols.of(&m.help),
+                    unit_ref: symbols.of(&m.unit),
+                });
+            let labels_refs = symbols.labels(&labels);
+            for run in runs(entries) {
+                let series = TimeSeriesV2 {
+                    labels_refs: labels_refs.clone(),
+                    samples: run.samples,
+                    histograms: run.histograms,
+                    exemplars: (run.exemplars.into_iter())
                         .map(|e| ExemplarV2 {
                             labels_refs: symbols.labels(&e.labels),
                             value: e.value,
                             timestamp: e.timestamp,
                         })
                         .collect(),
-                    metadata,
-                }
-            })
-            .collect();
-        RequestV2 {
-            symbols: symbols.table,
-            timeseries,
+                    metadata: metadata.clone(),
+                };
+                prost::encoding::message::encode(5, &series, &mut request);
+            }
         }
+        // The table goes after the series that name its strings: a message's fields may come in any order.
+        (RequestV2 {
+            symbols: symbols.table,
+            timeseries: Vec::new(),
+        })
+        .encode(&mut request)
+        .expect("a Vec grows to hold what is encoded");
+        request
     }
 }
 
-/// Counts what a 2.0 store's answer says it wrote short of what `items` sent, kind by kind. A store writes a request
-/// in part when it refuses some of it without refusing the request, and does not say which, so the rest is not sent
-/// again: that would write twice what it wrote.
 /// Whether a 2.0 store's answer says it wrote any sample, histogram or exemplar of the request.
 fn wrote_any(response: &Response) -> bool {
     WRITTEN
@@ -911,23 +1189,14 @@ fn wrote_any(response: &Response) -> bool {
         .any(|h| response.header(h).and_then(|v| v.trim().parse::<u64>().ok()) > Some(0))
 }
 
+/// Counts what a 2.0 store's answer says it wrote short of what `items` sent, kind by kind. A store writes a request
+/// in part when it refuses some of it without refusing the request, and does not say which, so the rest is not sent
+/// again: that would write twice what it wrote.
+///
 /// `missing` stands for a count the store leaves out: `None` where that says nothing of the kind, as on a success, and
 /// `Some(0)` on a refusal, which wrote none of a kind it does not count.
 fn note_unwritten(unwritten: &Unwritten, response: &Response, items: &[Item], missing: Option<u64>) {
-    let (mut samples, mut histograms, mut exemplars) = (0u64, 0u64, 0u64);
-    for point in items.iter().flat_map(|item| &item.points) {
-        match point.point {
-            Some(Point::Sample(_)) => samples += 1,
-            Some(Point::Histogram(_)) => histograms += 1,
-            None => {}
-        }
-        exemplars += point.exemplars.len() as u64;
-    }
-    for (header, kind, sent) in [
-        (WRITTEN[0], "sample", samples),
-        (WRITTEN[1], "histogram", histograms),
-        (WRITTEN[2], "exemplar", exemplars),
-    ] {
+    for (i, (header, kind)) in WRITTEN.into_iter().zip(["sample", "histogram", "exemplar"]).enumerate() {
         let Some(written) = response
             .header(header)
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -935,6 +1204,7 @@ fn note_unwritten(unwritten: &Unwritten, response: &Response, items: &[Item], mi
         else {
             continue;
         };
+        let sent: u64 = items.iter().map(|item| u64::from(item.sent[i])).sum();
         if written < sent {
             unwritten.note(kind, sent - written, || {
                 format!("the store wrote {written} of {sent} {kind}(s) of a request")
@@ -1004,6 +1274,12 @@ impl Symbols {
 impl Protocol for RemoteWrite {
     type Item = Item;
 
+    const COPIES: usize = 3;
+
+    fn item_heap(&self, item: &Item) -> usize {
+        crate::core::buffer::allocated(item.payload.len())
+    }
+
     fn name(&self) -> &'static str {
         "prometheus"
     }
@@ -1012,220 +1288,27 @@ impl Protocol for RemoteWrite {
         &self.path
     }
 
-    /// A store refuses a point older than its series' newest, so a batch goes oldest first across its requests, its
-    /// metadata alone before all.
-    fn order(&self) -> Option<Order<Item>> {
-        Some(|a, b| a.time.cmp(&b.time))
-    }
-
-    /// `name` a non-empty string, `time` a datetime, and `attributes` absent, null, or an object whose values are
-    /// strings, numbers or booleans. An attribute that is null or the empty string is no label, as Prometheus reads a
-    /// label with no value. JSON holds no NaN or infinity, so a number that was one arrives as none.
-    ///
-    /// A sample has `value` a number. A histogram has `count` and `sum` numbers, and `aggregationTemporality` 2 for a
-    /// cumulative histogram or none for a gauge histogram.
-    ///
-    /// An exponential histogram has `scale` an integer from -4 up, `positive` and `negative` each none or
-    /// `{offset, bucketCounts}`, `zeroCount` and `zeroThreshold` numbers or none for 0, and `resetHint` `"yes"` or
-    /// `"no"` on a cumulative one, or none. Its counts are sent as integers when every one is whole, else as floats.
-    ///
-    /// A `histogram` has `explicitBounds` increasing and one more `bucketCounts`, and no `le` attribute, which its
-    /// `_bucket` series uses.
-    ///
-    /// `exemplars` is absent, null, or an array of objects, each with `value` a number, `time` a datetime or none for
-    /// the row's, `traceId` and `spanId` strings, and `filteredAttributes` an object of labels whose values are
-    /// strings, numbers or booleans. What is not is left out, as [`exemplars`] says, and never refuses the row. A row
-    /// of no `type`, `gauge` or `sum` with `value` none and some exemplars sends those alone.
-    ///
-    /// A row of `time`, `value` and `exemplars` all none or empty is its family's metadata alone, and sends no series.
-    /// Its `type` is none or one the module's table names. A point's row whose `description` or `unit` is a non-empty
-    /// string carries its family's metadata too. Each of `description` and `unit` is none or a string; one that is
-    /// no string reads as none.
-    ///
-    /// `startTime` is a datetime, or none; one that is no datetime reads as none.
-    ///
-    /// Other fields are not read.
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let fields = Fields::read(&row.value)
-            .ok_or("a Prometheus destination sends a record, and this row is no JSON object")?;
-        let name = match fields.name.and_then(Json::as_str) {
-            Some(name) if !name.is_empty() => name.into_owned(),
-            _ => return Err("a row's name is a non-empty string in the field name".into()),
-        };
-        let exemplar_items = fields.exemplars.and_then(Json::items).unwrap_or_default();
-        // Only a row of no time is metadata: one with a time and nothing at it is a point missing its value.
-        if fields.time.is_none() && fields.value.is_none() && exemplar_items.is_empty() {
-            return Ok(Item {
-                points: Vec::new(),
-                time: METADATA_TIME,
-                start: 0,
-                metadata: Some(metadata(&fields, &name)?),
-            });
-        }
-        enum Shape {
-            Sample(f64),
-            /// Exemplars and no sample.
-            Alone,
-            Histogram(Box<Histogram>),
-            Classic(Vec<ClassicSample>, Vec<f64>),
-        }
-        let datetime = |field: Option<Json<'_>>| {
-            let text = field?.as_str()?;
-            crate::ops::timeparse::parse_auto(&text).map(|us| us.div_euclid(1000))
-        };
-        let time =
-            datetime(fields.time).ok_or("a row's time is a datetime from the year 0 to 9999 in the field time")?;
-        let start = datetime(fields.start_time).unwrap_or(0);
-        let exemplars = exemplars(exemplar_items, time);
-        // A Prometheus receiver gives a series' exemplars with no sample as a row of no value.
-        let exemplars_alone = fields.value.is_none() && !exemplars.is_empty();
-        let sample_shape = |fields: &Fields| {
-            if exemplars_alone {
-                Ok(Shape::Alone)
-            } else {
-                sample(fields).map(Shape::Sample)
-            }
-        };
-        let shape = match fields.kind.map(Json::as_str) {
-            None => sample_shape(&fields)?,
-            Some(Some(kind)) => match &*kind {
-                "gauge" | "sum" => sample_shape(&fields)?,
-                "exponentialHistogram" => Shape::Histogram(Box::new(exponential(&fields)?)),
-                "histogram" => {
-                    let (samples, bounds) = classic(&fields)?;
-                    Shape::Classic(samples, bounds)
-                }
-                "summary" => {
-                    return Err(
-                        "a summary goes to Prometheus as its quantile, _sum and _count series, each a sample".into(),
-                    );
-                }
-                kind => {
-                    return Err(format!(
-                        "a row's type is gauge, sum, histogram or exponentialHistogram, and {kind:?} is none of them"
-                    ));
-                }
-            },
-            Some(None) => return Err("a row's type is a string in the field type".into()),
-        };
-        let metadata = if text(fields.description).is_empty() && text(fields.unit).is_empty() {
-            None
-        } else {
-            Some(metadata(&fields, &name)?)
-        };
-        let mut labels = vec![(NAME_LABEL.to_string(), name.clone())];
-        if let Some(attributes) = fields.attributes {
-            let attributes = attributes
-                .members()
-                .ok_or("a row's attributes are an object of its labels")?;
-            for (key, value) in attributes {
-                if key.is_empty() {
-                    return Err("an attribute's name is empty, and a label's name is not".into());
-                }
-                if key == NAME_LABEL {
-                    return Err("the attribute __name__ would name the series, which the field name does".into());
-                }
-                if let Some(value) = label_value(value, || format!("the attribute {key:?}"))? {
-                    labels.push((key.into_owned(), value));
-                }
-            }
-        }
-        let one = |mut labels: Labels, point, exemplars| {
-            labels.sort_unstable();
-            vec![SeriesPoint {
-                labels,
-                point,
-                exemplars,
-            }]
-        };
-        let points = match shape {
-            Shape::Sample(value) => one(labels, Some(Point::Sample(value)), exemplars),
-            Shape::Alone => one(labels, None, exemplars),
-            Shape::Histogram(mut h) => {
-                h.timestamp = time;
-                one(labels, Some(Point::Histogram(h)), exemplars)
-            }
-            Shape::Classic(samples, bounds) => {
-                if labels.iter().any(|(key, _)| key == BUCKET_LABEL) {
-                    return Err(
-                        "a histogram's attribute le would clash with the label le its _bucket series ends each \
-                         bucket with"
-                            .into(),
-                    );
-                }
-                let mut points: Vec<SeriesPoint> = (samples.into_iter())
-                    .map(|(suffix, end, value)| {
-                        let mut labels = labels.clone();
-                        labels[0].1 = format!("{name}{suffix}");
-                        labels.extend(end.map(|end| (BUCKET_LABEL.to_string(), end)));
-                        labels.sort_unstable();
-                        SeriesPoint {
-                            labels,
-                            point: Some(Point::Sample(value)),
-                            exemplars: Vec::new(),
-                        }
-                    })
-                    .collect();
-                // The buckets lead the samples, the first ending at the first bound and the last at +Inf.
-                for exemplar in exemplars {
-                    let bucket = bounds.partition_point(|&bound| bound < exemplar.value);
-                    points[bucket].exemplars.push(exemplar);
-                }
-                points
-            }
-        };
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
+        let decoded =
+            Row::decode(row.payload).map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
         Ok(Item {
-            points,
-            time,
-            start,
-            metadata,
+            payload: Bytes::copy_from_slice(row.payload),
+            size: size(&decoded),
+            sent: sent(&decoded),
         })
     }
 
-    /// Each point's labels' bytes with each one's framing, the point's: a sample's, or a histogram's fixed fields
-    /// and each of its buckets and spans at most, and each exemplar's fixed fields and labels. Its metadata's strings'
-    /// bytes with their framing and its type's, though a request sends its family's once.
     fn size(&self, item: &Item, _previous: Option<&Item>) -> usize {
-        let label = |name: &str, value: &str| name.len() + value.len() + 6;
-        let metadata =
-            (item.metadata.as_ref()).map_or(0, |m| m.metric_family_name.len() + m.help.len() + m.unit.len() + 10);
-        let points: usize = (item.points.iter())
-            .map(|p| {
-                let point = match &p.point {
-                    None => 0,
-                    Some(Point::Sample(_)) => 24,
-                    Some(Point::Histogram(h)) => {
-                        let buckets = h.positive_deltas.len()
-                            + h.positive_counts.len()
-                            + h.negative_deltas.len()
-                            + h.negative_counts.len();
-                        let spans = h.positive_spans.len() + h.negative_spans.len();
-                        64 + 9 * (buckets + spans)
-                    }
-                };
-                let exemplars: usize = (p.exemplars.iter())
-                    .map(|e| 24 + e.labels.iter().map(|l| label(&l.name, &l.value)).sum::<usize>())
-                    .sum();
-                p.labels.iter().map(|(n, v)| label(n, v)).sum::<usize>() + point + exemplars
-            })
-            .sum();
-        metadata + points
+        item.size
     }
 
     fn body(&self, items: &[Item]) -> Vec<u8> {
-        let timeseries = self.timeseries(items);
+        let gathered = self.gather(items);
+        // Sized once, not grown by doubling, which at each step holds the old buffer and one twice its size.
+        let request = Vec::with_capacity(items.iter().map(|item| item.size).sum());
         let request = match self.version {
-            RemoteWriteVersion::V1 => {
-                // Each family's metadata, the first of the batch's order.
-                let mut families: HashSet<&str> = HashSet::new();
-                let metadata = (items.iter())
-                    .filter_map(|item| item.metadata.as_ref())
-                    .filter(|m| families.insert(&m.metric_family_name))
-                    .cloned()
-                    .collect();
-                WriteRequest { timeseries, metadata }.encode_to_vec()
-            }
-            RemoteWriteVersion::V2 => self.v2(items, timeseries).encode_to_vec(),
+            RemoteWriteVersion::V1 => self.v1(gathered, request),
+            RemoteWriteVersion::V2 => self.v2(gathered, request),
         };
         snap::raw::Encoder::new()
             .compress_vec(&request)
@@ -1235,12 +1318,15 @@ impl Protocol for RemoteWrite {
     fn read(&self, response: &Response, items: &[Self::Item]) -> Result<Outcome, IoError> {
         let count = items.len();
         match response.status {
-            // A 2.0 receiver names what it wrote, if only none. A 1.0 one that reads the request as 1.0's finds nothing
-            // in it and says nothing; Prometheus' own sender takes a 2xx that wrote nothing as a failure too.
+            // A 2.0 receiver names what it wrote, if only none, except in a 202, which says it has not counted yet. A
+            // 1.0 one that reads the request as 1.0's finds nothing in it and says nothing, so the 2.0 spec says a sender
+            // should take any other 2xx that names nothing as a 415, Unsupported Media Type.
             200..=299
-                if self.version == RemoteWriteVersion::V2 && !WRITTEN.iter().any(|h| response.header(h).is_some()) =>
+                if self.version == RemoteWriteVersion::V2
+                    && response.status != 202
+                    && !WRITTEN.iter().any(|h| response.header(h).is_some()) =>
             {
-                Err(IoError::transient(format!(
+                Err(IoError::rejected(format!(
                     "the store took a remote_write 2.0 request without saying what it wrote, as a store of only 1.0 \
                      does; set this destination's version to 1.0: {}",
                     response.describe()
@@ -1280,18 +1366,11 @@ impl Protocol for RemoteWrite {
                 split: Some(response.describe()),
                 ..Outcome::default()
             }),
-            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::transient(format!(
+            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::rejected(format!(
                 "the store does not take remote_write 2.0; set this destination's version to 1.0: {}",
                 response.describe()
             ))),
-            401 | 403 => Err(IoError::transient(format!(
-                "the store refused this destination's credentials: {}",
-                response.describe()
-            ))),
-            _ => Err(IoError::transient(format!(
-                "the store answered {}",
-                response.describe()
-            ))),
+            _ => Err(response.failure("the store")),
         }
     }
 }
@@ -1299,6 +1378,9 @@ impl Protocol for RemoteWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::id::DestId;
+    use crate::format::row_value::variant_of;
+    use crate::io::OwnedRecord;
     use crate::io::Payload;
 
     fn protocol() -> RemoteWrite {
@@ -1314,22 +1396,38 @@ mod tests {
         }
     }
 
-    fn row(json: &str) -> OwnedRecord {
-        OwnedRecord {
-            value: json.as_bytes().to_vec(),
-            payload: Payload::Record,
-            ..OwnedRecord::default()
-        }
+    /// The record `json` as this destination's payload holds it.
+    fn read(json: &str) -> Result<Row, String> {
+        super::row(RowValue::Variant(variant_of(json).get()))
     }
 
-    fn admit(json: &str) -> Result<Item, String> {
-        protocol().admit(&row(json))
+    fn item(json: &str) -> Result<Item, String> {
+        read(json).map(|row| taken(&row))
+    }
+
+    /// `row` as the destination holds it, taken from its payload.
+    fn taken(row: &Row) -> Item {
+        let record = OwnedRecord {
+            value: row.encode_to_vec(),
+            payload: Payload::RemoteWrite,
+            ..OwnedRecord::default()
+        };
+        protocol()
+            .item(Sent::of(&record))
+            .expect("a payload this destination encoded")
+    }
+
+    /// A point's labels, each its name and value.
+    fn labels_of(point: &SeriesPoint) -> Vec<(String, String)> {
+        (Labels::decode(point.labels.clone()).unwrap().labels.into_iter())
+            .map(|l| (l.name, l.value))
+            .collect()
     }
 
     /// `n` rows of one sample each.
     fn samples(n: usize) -> Vec<Item> {
         (0..n)
-            .map(|i| admit(&format!(r#"{{{T},"name":"s{i}","value":1}}"#)).unwrap())
+            .map(|i| item(&format!(r#"{{{T},"name":"s{i}","value":1}}"#)).unwrap())
             .collect()
     }
 
@@ -1349,38 +1447,34 @@ mod tests {
 
     #[test]
     fn a_row_is_a_sample_of_its_series_labels_sorted() {
-        let item = admit(
+        let row = read(
             r#"{"time":"2026-10-11T18:00:00.123000Z","name":"up","value":1,"attributes":{"job":"api","instance":"a:9100"}}"#,
         )
         .unwrap();
+        let label = |name: &str, value: &str| (name.to_string(), value.to_string());
         assert_eq!(
-            item,
-            Item {
-                points: vec![SeriesPoint {
-                    labels: vec![
-                        ("__name__".into(), "up".into()),
-                        ("instance".into(), "a:9100".into()),
-                        ("job".into(), "api".into()),
-                    ],
-                    point: Some(Point::Sample(1.0)),
-                    exemplars: Vec::new(),
-                }],
-                time: 1_791_741_600_123,
-                start: 0,
-                metadata: None,
-            }
+            labels_of(&row.points[0]),
+            [
+                label("__name__", "up"),
+                label("instance", "a:9100"),
+                label("job", "api")
+            ]
         );
+        assert_eq!(row.points.len(), 1);
+        assert_eq!(row.points[0].point, Some(Point::Sample(1.0)));
+        assert!(row.points[0].exemplars.is_empty());
+        assert_eq!((row.time, row.start, row.metadata), (1_791_741_600_123, 0, None));
     }
 
     #[test]
     fn rows_of_one_series_are_one_series_oldest_first() {
         let a = |t: &str, v: f64| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","value":{v:?},"attributes":{{"a":"1"}}}}"#
             ))
             .unwrap()
         };
-        let b = admit(r#"{"time":"2026-10-11T18:00:00.000000Z","name":"y","value":2.5}"#).unwrap();
+        let b = item(r#"{"time":"2026-10-11T18:00:00.000000Z","name":"y","value":2.5}"#).unwrap();
         let request = sent(&[
             a("2026-10-11T18:00:02.000000Z", 3.0),
             b,
@@ -1396,9 +1490,9 @@ mod tests {
 
     #[test]
     fn labels_sort_by_their_bytes_and_a_time_reads_without_a_fraction() {
-        let item = admit(r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"attributes":{"Job":"a","job":"b"}}"#)
-            .unwrap();
-        let names: Vec<&str> = item.points[0].labels.iter().map(|(n, _)| n.as_str()).collect();
+        let item =
+            read(r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"attributes":{"Job":"a","job":"b"}}"#).unwrap();
+        let names: Vec<String> = labels_of(&item.points[0]).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["Job", "__name__", "job"]);
         assert_eq!(item.time, 1_791_741_600_000);
     }
@@ -1406,7 +1500,7 @@ mod tests {
     #[test]
     fn samples_of_one_series_at_one_time_go_in_the_order_they_came() {
         let at = |v: f64| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"2026-10-11T18:00:00Z","name":"x","value":{v:?}}}"#
             ))
             .unwrap()
@@ -1418,43 +1512,24 @@ mod tests {
 
     #[test]
     fn an_attribute_with_no_value_is_no_label_and_a_scalar_is_its_text() {
-        let item = admit(
+        let item = read(
             r#"{"time":"2026-10-11T18:00:00.000000Z","name":"x","value":1,"attributes":{"a":"","b":null,"c":2,"d":true}}"#,
         )
         .unwrap();
-        let names: Vec<(&str, &str)> = item.points[0]
-            .labels
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
+        let labels = labels_of(&item.points[0]);
+        let names: Vec<(&str, &str)> = labels.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         assert_eq!(names, [("__name__", "x"), ("c", "2"), ("d", "true")]);
     }
 
     #[test]
-    fn an_attribute_given_twice_holds_its_last_value() {
-        let item = admit(
-            r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"attributes":{"a":"1","b":"2","a":"3","b":null}}"#,
-        )
-        .unwrap();
-        let names: Vec<(&str, &str)> = item.points[0]
-            .labels
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(names, [("__name__", "x"), ("a", "3")]);
-    }
-
-    #[test]
-    fn a_row_naming_a_field_twice_or_running_on_past_its_object_is_no_json_object() {
-        for json in [
-            r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"value":2}"#,
-            r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":null,"value":2}"#,
-            r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1} 2"#,
-            r#"[1]"#,
-        ] {
-            let refused = admit(json).err().unwrap_or_default();
-            assert!(refused.contains("no JSON object"), "{json}: {refused}");
-        }
+    fn a_payload_this_destination_did_not_encode_is_refused() {
+        let record = OwnedRecord {
+            value: vec![0x0a, 0x05, 0x01],
+            payload: Payload::RemoteWrite,
+            ..OwnedRecord::default()
+        };
+        let refused = protocol().item(Sent::of(&record)).err().unwrap_or_default();
+        assert!(refused.contains("no record it encoded"), "{refused}");
     }
 
     #[test]
@@ -1463,8 +1538,17 @@ mod tests {
         for (json, why) in [
             (format!(r#"{{{t},"value":1}}"#), "name"),
             (format!(r#"{{{t},"name":"","value":1}}"#), "name"),
-            (format!(r#"{{{t},"name":"x"}}"#), "NaN"),
-            (format!(r#"{{{t},"name":"x","value":"1"}}"#), "value"),
+            (format!(r#"{{{t},"name":"x"}}"#), "value"),
+            (
+                format!(r#"{{{t},"name":"x","type":"sum","aggregationTemporality":1,"value":1}}"#),
+                "delta",
+            ),
+            (
+                r#"{"name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":1,"scale":0}"#
+                    .to_string(),
+                "field time",
+            ),
+            (format!(r#"{{{t},"name":"x","value":"one"}}"#), "value"),
             (r#"{"name":"x","value":1,"time":17}"#.to_string(), "time"),
             (
                 format!(r#"{{{t},"name":"x","value":1,"attributes":{{"a":[1]}}}}"#),
@@ -1476,24 +1560,93 @@ mod tests {
             ),
             (format!(r#"{{{t},"name":"x","value":1,"attributes":"a"}}"#), "object"),
             (
-                format!(r#"{{{t},"name":"x","value":1,"attributes":{{"__name__":null}}}}"#),
-                "__name__",
-            ),
-            (
-                format!(r#"{{{t},"name":"x","value":1,"attributes":{{"":null}}}}"#),
+                format!(r#"{{{t},"name":"x","value":1,"attributes":{{"":"a"}}}}"#),
                 "empty",
             ),
-            ("not json".to_string(), "JSON"),
         ] {
-            let refused = admit(&json).unwrap_err();
+            let refused = item(&json).unwrap_err();
             assert!(refused.contains(why), "{json}: {refused}");
         }
     }
 
     const T: &str = r#""time":"2026-10-11T18:00:00Z""#;
 
+    /// `json` as the destination reads it, each string `"$i"` in it the double `doubles[i]`: what JSON cannot hold,
+    /// such as NaN.
+    fn read_with(json: &str, doubles: &[f64]) -> Result<Row, String> {
+        use crate::core::variant::{self, Encoded, Value, begin_array, begin_object, end, put_f64, put_key};
+        fn put(v: Encoded, doubles: &[f64], out: &mut Vec<u8>) {
+            match variant::read(v) {
+                Value::Str(s) if s.starts_with('$') => put_f64(out, doubles[s[1..].parse::<usize>().unwrap()]),
+                Value::Array(items) => {
+                    let open = begin_array(out);
+                    let n = items.map(|item| put(item, doubles, out)).count();
+                    end(out, open, n);
+                }
+                Value::Object(entries) => {
+                    let open = begin_object(out);
+                    let n = (entries.map(|(key, value)| {
+                        put_key(out, key);
+                        put(value, doubles, out);
+                    }))
+                    .count();
+                    end(out, open, n);
+                }
+                _ => out.extend(v.bytes()),
+            }
+        }
+        let mut record = Vec::new();
+        put(variant_of(json).get(), doubles, &mut record);
+        super::row(RowValue::Variant(Encoded::check(&record)))
+    }
+
+    /// A NaN or an infinity is sent as it is, and a staleness marker keeps its bits, as Prometheus reads it by them.
+    #[test]
+    fn a_staleness_marker_and_an_infinity_are_sent_as_they_are() {
+        for value in [crate::io::prometheus::STALE, f64::INFINITY] {
+            let row = read_with(&format!(r#"{{"name":"up",{T},"value":"$0"}}"#), &[value]).unwrap();
+            let sent = match row.points[0].point {
+                Some(Point::Sample(sent)) => sent,
+                _ => panic!("{row:?} is no sample"),
+            };
+            assert_eq!(sent.to_bits(), value.to_bits());
+        }
+    }
+
+    /// A NaN or infinite bound is refused, as bounds that do not increase are: the last bucket is +Inf's alone. An
+    /// infinite count is refused too.
+    #[test]
+    fn a_bound_or_count_that_is_not_finite_is_refused() {
+        let refused = |count: f64, bound: f64| {
+            let json = format!(
+                r#"{{"name":"x","type":"histogram",{T},"count":"$0","sum":1.0,"explicitBounds":[1.0,"$1"],
+                "bucketCounts":[0,0,1]}}"#
+            );
+            read_with(&json, &[count, bound]).unwrap_err()
+        };
+        for bound in [f64::NAN, f64::INFINITY] {
+            let why = refused(1.0, bound);
+            assert!(why.contains("explicitBounds increase"), "{bound}: {why}");
+        }
+        let why = refused(f64::INFINITY, 2.0);
+        assert!(why.contains("count"), "{why}");
+    }
+
+    /// A NaN or infinite zeroThreshold is refused, as one that is no number is.
+    #[test]
+    fn a_zero_threshold_that_is_not_finite_is_refused() {
+        for threshold in [f64::NAN, f64::INFINITY] {
+            let json = format!(
+                r#"{{"name":"x","type":"exponentialHistogram",{T},"aggregationTemporality":2,"count":1.0,"sum":1.0,
+                "zeroThreshold":"$0","scale":0,"positive":{{"offset":0,"bucketCounts":[1]}}}}"#
+            );
+            let why = read_with(&json, &[threshold]).unwrap_err();
+            assert!(why.contains("zeroThreshold"), "{threshold}: {why}");
+        }
+    }
+
     fn histogram(json: &str) -> Histogram {
-        match admit(json).unwrap().points.remove(0).point {
+        match read(json).unwrap().points.remove(0).point {
             Some(Point::Histogram(h)) => *h,
             _ => panic!("{json} is no histogram"),
         }
@@ -1590,7 +1743,7 @@ mod tests {
 
     #[test]
     fn a_histogram_of_explicit_buckets_is_sent_as_classic_series() {
-        let request = sent(&[admit(&format!(
+        let request = sent(&[item(&format!(
             r#"{{{T},"name":"x","type":"histogram","aggregationTemporality":2,"count":3,"sum":4.5,
             "attributes":{{"job":"a"}},"explicitBounds":[0.1,1,2.5],"bucketCounts":[0,2,0,1]}}"#
         ))
@@ -1624,7 +1777,7 @@ mod tests {
 
     #[test]
     fn an_otlp_explicit_histogram_point_is_sent_as_classic_series() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","description":"d","unit":"s","type":"histogram","metadata":null,
             "aggregationTemporality":null,"isMonotonic":null,"startTime":"2026-10-11T17:00:00Z","attributes":{{}},
             "flags":0,"value":null,"count":2.5,"sum":2,"min":0.5,"max":2,"bucketCounts":[1.5,1],
@@ -1647,7 +1800,7 @@ mod tests {
     #[test]
     fn rows_of_one_classic_histogram_are_its_series_oldest_first() {
         let at = |t: &str, n: u32| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","type":"histogram","aggregationTemporality":2,"count":{n},"sum":1,
                 "explicitBounds":[],"bucketCounts":[{n}]}}"#
             ))
@@ -1693,7 +1846,7 @@ mod tests {
 
     #[test]
     fn an_otlp_point_with_fields_beyond_the_record_is_sent() {
-        let item = admit(&format!(
+        let item = read(&format!(
             r#"{{{T},"name":"x","description":"d","unit":"s","type":"exponentialHistogram","metadata":null,
             "aggregationTemporality":2,"isMonotonic":null,"startTime":"2026-10-11T17:00:00Z","attributes":{{"a":"1"}},
             "flags":0,"value":null,"count":1,"sum":2,"min":2,"max":2,"bucketCounts":null,"explicitBounds":null,
@@ -1701,9 +1854,12 @@ mod tests {
             "quantileValues":null,"exemplars":[]}}"#
         ))
         .unwrap();
-        let SeriesPoint { labels, point, .. } = item.points.into_iter().next().unwrap();
-        assert_eq!(labels, [("__name__".into(), "x".into()), ("a".into(), "1".into())]);
-        let Some(Point::Histogram(h)) = point else {
+        let point = item.points.into_iter().next().unwrap();
+        assert_eq!(
+            labels_of(&point),
+            [("__name__".into(), "x".into()), ("a".into(), "1".into())]
+        );
+        let Some(Point::Histogram(h)) = point.point else {
             panic!("no histogram")
         };
         assert_eq!((h.positive_spans, h.positive_deltas), (vec![span(2, 1)], vec![1]));
@@ -1722,14 +1878,14 @@ mod tests {
     }
 
     fn exponential_at(t: &str) -> Item {
-        admit(&format!(
+        item(&format!(
             r#"{{"time":"{t}","name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":1,"scale":0,"zeroCount":1}}"#
         ))
         .unwrap()
     }
 
     fn gauge_at(t: &str) -> Item {
-        admit(&format!(r#"{{"time":"{t}","name":"x","type":"gauge","value":1}}"#)).unwrap()
+        item(&format!(r#"{{"time":"{t}","name":"x","type":"gauge","value":1}}"#)).unwrap()
     }
 
     #[test]
@@ -1763,11 +1919,11 @@ mod tests {
 
     #[test]
     fn a_histogram_is_sized_by_its_buckets() {
-        let small = admit(&format!(
+        let small = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","count":0,"sum":0,"scale":0}}"#
         ))
         .unwrap();
-        let large = admit(&format!(
+        let large = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","count":3,"sum":0,"scale":0,
             "positive":{{"offset":0,"bucketCounts":[1,0,0,0,1,0,0,0,1]}}}}"#
         ))
@@ -1806,9 +1962,9 @@ mod tests {
             (format!(r#"{{{T},"name":"x","type":1,"value":1}}"#), "type"),
             (e(r#","aggregationTemporality":1"#), "delta"),
             (e(r#","aggregationTemporality":0"#), "aggregationTemporality"),
-            (e(r#","sum":null"#), "NaN"),
+            (e(r#","sum":null"#), "field sum"),
             (e(r#","count":null"#), "count"),
-            (e(r#","count":-1"#), "negative"),
+            (e(r#","count":-1"#), "zero or more"),
             (e(r#","scale":-5"#), "-5"),
             (e(r#","scale":null"#), "scale"),
             (
@@ -1828,7 +1984,10 @@ mod tests {
                 c(r#","aggregationTemporality":1,"explicitBounds":[1],"bucketCounts":[0,1]"#),
                 "delta",
             ),
-            (c(r#","explicitBounds":[1],"bucketCounts":[0,1],"sum":null"#), "NaN"),
+            (
+                c(r#","explicitBounds":[1],"bucketCounts":[0,1],"sum":null"#),
+                "field sum",
+            ),
             (c(r#","explicitBounds":[1],"bucketCounts":[0,1],"count":null"#), "count"),
             (e(r#","resetHint":"maybe""#), "resetHint"),
             (e(r#","resetHint":true"#), "resetHint"),
@@ -1843,7 +2002,7 @@ mod tests {
             (c(r#","explicitBounds":[1,1],"bucketCounts":[0,1,0]"#), "increase"),
             (c(r#","explicitBounds":[1,2],"bucketCounts":[0,1]"#), "one more"),
         ] {
-            let refused = admit(&json).unwrap_err();
+            let refused = item(&json).unwrap_err();
             assert!(refused.contains(why), "{json}: {refused}");
         }
     }
@@ -1863,7 +2022,7 @@ mod tests {
 
     #[test]
     fn a_sample_row_carries_its_exemplars_their_labels_sorted() {
-        let item = admit(&format!(
+        let item = read(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"time":"2026-10-11T17:59:59.5Z","value":0.25,
             "traceId":"t1","spanId":"s1","filteredAttributes":{{"user":"u","a":"b"}}}}]}}"#
         ))
@@ -1882,7 +2041,7 @@ mod tests {
     /// An OTLP exemplar: an integer value, hex ids, attributes of every scalar type, and no time but the point's.
     #[test]
     fn an_otlp_exemplar_is_sent_at_its_point_s_time() {
-        let item = admit(&format!(
+        let item = read(&format!(
             r#"{{{T},"name":"x","type":"sum","value":3,"exemplars":[{{"value":7,
             "traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174",
             "filteredAttributes":{{"n":2,"ok":true,"none":null,"empty":""}}}}]}}"#
@@ -1905,7 +2064,7 @@ mod tests {
 
     #[test]
     fn a_native_histogram_row_carries_its_exemplars() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":3,"scale":0,
             "positive":{{"offset":1,"bucketCounts":[1]}},"exemplars":[{{"value":3,"traceId":"t"}}]}}"#
         ))
@@ -1922,17 +2081,18 @@ mod tests {
     /// As Prometheus exposes a classic histogram's exemplars: each on the bucket that holds its value.
     #[test]
     fn a_classic_histogram_s_exemplars_go_on_the_buckets_holding_them() {
-        let item = admit(&format!(
+        let item = read(&format!(
             r#"{{{T},"name":"x","type":"histogram","aggregationTemporality":2,"count":3,"sum":12,
             "explicitBounds":[1,5],"bucketCounts":[1,1,1],
             "exemplars":[{{"value":1}},{{"value":4}},{{"value":7}},{{"value":-2}}]}}"#
         ))
         .unwrap();
         // Each series' label values, and its exemplars' values.
-        let by_series: Vec<(Vec<&str>, Vec<f64>)> = (item.points.iter())
-            .map(|p| {
+        let labels: Vec<Vec<(String, String)>> = item.points.iter().map(labels_of).collect();
+        let by_series: Vec<(Vec<&str>, Vec<f64>)> = (item.points.iter().zip(&labels))
+            .map(|(p, labels)| {
                 (
-                    p.labels.iter().map(|(_, v)| v.as_str()).collect(),
+                    labels.iter().map(|(_, v)| v.as_str()).collect(),
                     p.exemplars.iter().map(|e| e.value).collect(),
                 )
             })
@@ -1952,18 +2112,18 @@ mod tests {
     /// A Prometheus receiver gives a series with exemplars and no sample as a row of no value.
     #[test]
     fn a_row_of_exemplars_alone_sends_no_sample() {
-        let alone = admit(&format!(
+        let alone = read(&format!(
             r#"{{{T},"name":"x","value":null,"exemplars":[{{"time":"2026-10-11T18:00:02Z","value":2}},
             {{"time":"2026-10-11T18:00:01Z","value":1}}]}}"#
         ))
         .unwrap();
         assert_eq!(alone.points[0].point, None);
-        let gauge = admit(&format!(
+        let gauge = read(&format!(
             r#"{{{T},"name":"x","type":"gauge","exemplars":[{{"value":1}}]}}"#
         ))
         .unwrap();
         assert_eq!(gauge.points[0].point, None);
-        let request = sent(&[alone]);
+        let request = sent(&[taken(&alone)]);
         let series = &request.timeseries[0];
         assert!(series.samples.is_empty() && series.histograms.is_empty());
         let times: Vec<i64> = series.exemplars.iter().map(|e| e.timestamp).collect();
@@ -1973,7 +2133,7 @@ mod tests {
     /// Exemplars alone split no run: they ride in the entry beside them.
     #[test]
     fn exemplars_alone_join_the_entry_beside_them() {
-        let at = |t: &str, body: &str| admit(&format!(r#"{{"time":"{t}","name":"x",{body}}}"#)).unwrap();
+        let at = |t: &str, body: &str| item(&format!(r#"{{"time":"{t}","name":"x",{body}}}"#)).unwrap();
         let exemplars = r#""exemplars":[{"value":1}]"#;
         let histogram = r#""type":"exponentialHistogram","aggregationTemporality":2,"count":0,"sum":0,"scale":0"#;
         let request = sent(&[
@@ -1993,7 +2153,7 @@ mod tests {
     #[test]
     fn a_series_holds_the_exemplars_of_its_rows_oldest_first() {
         let at = |t: &str, e: &str| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","value":1,"exemplars":[{{"time":"{e}","value":1}}]}}"#
             ))
             .unwrap()
@@ -2010,7 +2170,7 @@ mod tests {
     /// Prometheus drops an exemplar at its series' newest time whose value is lower than the newest one's.
     #[test]
     fn exemplars_at_one_time_go_lowest_value_first() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":7}},{{"value":3}}]}}"#
         ))
         .unwrap();
@@ -2031,7 +2191,7 @@ mod tests {
 
     #[test]
     fn exemplars_at_one_time_and_value_go_in_their_labels_hash_order() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"a"}},{{"value":1,"traceId":"b"}},
             {{"value":1,"traceId":"c"}}]}}"#
         ))
@@ -2044,14 +2204,33 @@ mod tests {
 
     #[test]
     fn an_exemplar_is_sized_by_its_labels() {
-        let bare = admit(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
-        let with = admit(&format!(
+        let bare = item(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
+        let with = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"abcd"}}]}}"#
         ))
         .unwrap();
         assert_eq!(
             protocol().size(&with, None) - protocol().size(&bare, None),
             24 + "trace_id".len() + 4 + 6
+        );
+    }
+
+    /// The Prometheus destination reads a row as the OTLP destination does: a number as text, an enum by its name, an
+    /// integer as text.
+    #[test]
+    fn a_row_reads_as_the_otlp_destination_reads_it() {
+        let sample = read(&format!(r#"{{{T},"name":"x","value":"Infinity"}}"#)).unwrap();
+        assert_eq!(sample.points[0].point, Some(Point::Sample(f64::INFINITY)));
+        let histogram = |temporality: &str, scale: &str| {
+            item(&format!(
+                r#"{{{T},"name":"x","type":"exponentialHistogram","aggregationTemporality":{temporality},"count":1,"sum":1,"scale":{scale}}}"#
+            ))
+            .unwrap()
+            .payload
+        };
+        assert_eq!(
+            histogram(r#""AGGREGATION_TEMPORALITY_CUMULATIVE""#, r#""0""#),
+            histogram("2", "0")
         );
     }
 
@@ -2063,12 +2242,12 @@ mod tests {
             e("[1]"),
             e("[{}]"),
             e(r#"[{"value":null}]"#),
-            e(r#"[{"value":"1"}]"#),
+            e(r#"[{"value":"one"}]"#),
             e(r#"[{"value":1,"time":17}]"#),
             e(r#"[{"value":1,"time":"soon"}]"#),
             e(&format!(r#"[{{"value":1,"traceId":"{}"}}]"#, "a".repeat(121))),
         ] {
-            let item = admit(&json).unwrap();
+            let item = read(&json).unwrap();
             assert_eq!(item.points[0].point, Some(Point::Sample(1.0)), "{json}");
             assert!(item.points[0].exemplars.is_empty(), "{json}");
         }
@@ -2077,7 +2256,7 @@ mod tests {
     #[test]
     fn an_attribute_that_is_no_label_is_left_out_of_its_exemplar() {
         let labels = |attributes: &str| {
-            let item = admit(&format!(
+            let item = read(&format!(
                 r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"t","filteredAttributes":{attributes}}}]}}"#
             ))
             .unwrap();
@@ -2101,7 +2280,7 @@ mod tests {
         let trace = "5b8efff798038103d269b633813fc60c";
         let span = "eee19b7ec3c1b174";
         let at = |route: &str| {
-            let item = admit(&format!(
+            let item = read(&format!(
                 r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"{trace}","spanId":"{span}",
                 "filteredAttributes":{{"route":"{route}"}}}}]}}"#
             ))
@@ -2118,13 +2297,13 @@ mod tests {
     fn a_row_of_no_value_and_no_exemplar_is_refused() {
         for exemplars in ["[]", "null", r#"[{"value":null}]"#] {
             let json = format!(r#"{{{T},"name":"x","exemplars":{exemplars}}}"#);
-            assert!(admit(&json).unwrap_err().contains("NaN"), "{json}");
+            assert!(item(&json).unwrap_err().contains("field value"), "{json}");
         }
     }
 
     /// The metadata a row carries, as it is sent.
     fn metadata_of(json: &str) -> MetricMetadata {
-        admit(json).unwrap().metadata.expect("the row carries metadata")
+        read(json).unwrap().metadata.expect("the row carries metadata")
     }
 
     #[test]
@@ -2160,25 +2339,25 @@ mod tests {
 
     #[test]
     fn a_family_of_a_type_prometheus_has_none_of_is_refused_naming_why() {
-        let refused = admit(r#"{"name":"x","type":"set"}"#).unwrap_err();
+        let refused = item(r#"{"name":"x","type":"set"}"#).unwrap_err();
         assert!(refused.contains("\"set\""), "{refused}");
-        let refused = admit(r#"{"name":"x","type":1}"#).unwrap_err();
+        let refused = item(r#"{"name":"x","type":1}"#).unwrap_err();
         assert!(refused.contains("type"), "{refused}");
-        let refused = admit(r#"{"type":"gauge"}"#).unwrap_err();
+        let refused = item(r#"{"type":"gauge"}"#).unwrap_err();
         assert!(refused.contains("name"), "{refused}");
     }
 
     /// As a Prometheus receiver gives a family's metadata: its own record, of no time and no value.
     #[test]
     fn a_row_of_metadata_alone_sends_no_series() {
-        let item = admit(
+        let item = read(
             r#"{"time":null,"value":null,"name":"http_requests","description":"Requests served.","unit":"requests",
             "type":"sum","isMonotonic":true,"aggregationTemporality":2,"exemplars":[]}"#,
         )
         .unwrap();
         assert!(item.points.is_empty());
         assert_eq!(item.time, METADATA_TIME);
-        let request = sent(&[item]);
+        let request = sent(&[taken(&item)]);
         assert!(request.timeseries.is_empty());
         assert_eq!(
             request.metadata,
@@ -2195,16 +2374,8 @@ mod tests {
     }
 
     #[test]
-    fn metadata_goes_before_every_point() {
-        let order = protocol().order().unwrap();
-        let alone = admit(r#"{"name":"x"}"#).unwrap();
-        let point = admit(r#"{"time":"0001-01-01T00:00:00Z","name":"x","value":1}"#).unwrap();
-        assert_eq!(order(&alone, &point), std::cmp::Ordering::Less);
-    }
-
-    #[test]
     fn a_point_with_a_description_or_unit_carries_its_family_s_metadata() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","description":"d","type":"histogram","aggregationTemporality":2,"count":1,"sum":1,
             "explicitBounds":[],"bucketCounts":[1]}}"#
         ))
@@ -2224,22 +2395,22 @@ mod tests {
         assert_eq!((unit.unit.as_str(), unit.r#type), ("s", MetricType::Unknown as i32));
         for fields in ["", r#","description":"","unit":"""#, r#","description":7"#] {
             let json = format!(r#"{{{T},"name":"y","value":1{fields}}}"#);
-            assert_eq!(admit(&json).unwrap().metadata, None, "{json}");
+            assert_eq!(read(&json).unwrap().metadata, None, "{json}");
         }
     }
 
     /// A row of a time and nothing at it is a point missing its value, not metadata.
     #[test]
     fn a_row_of_a_time_and_no_value_is_no_metadata() {
-        let refused = admit(&format!(r#"{{{T},"name":"x","description":"d"}}"#)).unwrap_err();
-        assert!(refused.contains("NaN"), "{refused}");
+        let refused = item(&format!(r#"{{{T},"name":"x","description":"d"}}"#)).unwrap_err();
+        assert!(refused.contains("field value"), "{refused}");
     }
 
     #[test]
     fn a_request_sends_each_family_s_metadata_once_the_first_in_its_order() {
-        let first = admit(r#"{"name":"x","description":"first","type":"gauge"}"#).unwrap();
-        let second = admit(&format!(r#"{{{T},"name":"x","description":"second","value":1}}"#)).unwrap();
-        let other = admit(r#"{"name":"y","unit":"s"}"#).unwrap();
+        let first = item(r#"{"name":"x","description":"first","type":"gauge"}"#).unwrap();
+        let second = item(&format!(r#"{{{T},"name":"x","description":"second","value":1}}"#)).unwrap();
+        let other = item(r#"{"name":"y","unit":"s"}"#).unwrap();
         let request = sent(&[first, second, other]);
         let families: Vec<(&str, &str)> = (request.metadata.iter())
             .map(|m| (m.metric_family_name.as_str(), m.help.as_str()))
@@ -2248,10 +2419,37 @@ mod tests {
         assert_eq!(request.timeseries.len(), 1);
     }
 
+    /// A delivery unit takes its requests' copies with its rows: each point's item, and its place in each copy of the
+    /// body.
+    #[test]
+    fn a_delivery_unit_takes_its_requests_copies_of_each_point() {
+        let row = OwnedRecord {
+            value: read(&format!(r#"{{{T},"name":"m","value":1,"attributes":{{"l":"v"}}}}"#))
+                .unwrap()
+                .encode_to_vec(),
+            payload: Payload::RemoteWrite,
+            ..OwnedRecord::default()
+        };
+        let held = protocol().held(Sent::of(&row));
+        let item = protocol().item(Sent::of(&row)).unwrap();
+        assert_eq!(
+            held,
+            2 * std::mem::size_of::<Item>()
+                + crate::core::buffer::allocated(row.value.len())
+                + RemoteWrite::COPIES * protocol().size(&item, None),
+            "its item, and what it adds to each copy of the body"
+        );
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
+        let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders(vec![make()], 1);
+        let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");
+        assert_eq!(cost(&[row.clone(), row]), 2 * held);
+    }
+
     #[test]
     fn metadata_is_sized_by_its_strings() {
-        let bare = admit(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
-        let with = admit(&format!(
+        let bare = item(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
+        let with = item(&format!(
             r#"{{{T},"name":"x","value":1,"description":"help","unit":"s"}}"#
         ))
         .unwrap();
@@ -2259,7 +2457,7 @@ mod tests {
             protocol().size(&with, None) - protocol().size(&bare, None),
             "x".len() + 4 + 1 + 10
         );
-        let alone = admit(r#"{"name":"abc","description":"de"}"#).unwrap();
+        let alone = item(r#"{"name":"abc","description":"de"}"#).unwrap();
         assert_eq!(protocol().size(&alone, None), 3 + 2 + 10);
     }
 
@@ -2283,8 +2481,12 @@ mod tests {
         for status in [400, 409, 413, 422] {
             assert!(read(status).unwrap().split.is_some(), "{status}");
         }
-        for status in [401, 403, 404] {
-            assert!(read(status).is_err(), "{status}");
+        // Each holds until someone changes the credential or the destination, so the request is refused.
+        for status in [401, 403, 404, 415] {
+            assert!(read(status).unwrap_err().is_rejection(), "{status}");
+        }
+        for status in [0, 301, 600] {
+            assert!(!read(status).unwrap_err().is_rejection(), "{status}");
         }
     }
 
@@ -2345,7 +2547,7 @@ mod tests {
             r#"{"time":"1970-01-01T00:00:02Z","name":"temp","value":2,"attributes":{"job":"api"}}"#,
         ]
         .iter()
-        .map(|json| protocol.admit(&row(json)).unwrap())
+        .map(|json| item(json).unwrap())
         .collect();
         let (request, series) = sent_v2(&protocol, &items);
         assert_eq!(request.symbols, ["", "__name__", "up", "job", "api", "temp"]);
@@ -2376,11 +2578,11 @@ mod tests {
     #[test]
     fn a_2_0_series_carries_its_familys_latest_metadata_from_an_earlier_request() {
         let protocol = protocol_of(RemoteWriteVersion::V2);
-        let admit = |json: &str| protocol.admit(&row(json)).unwrap();
+        let item = |json: &str| self::item(json).unwrap();
         let metadata = [
-            admit(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Old."}"#),
-            admit(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Served."}"#),
-            admit(r#"{"name":"latency","type":"histogram","aggregationTemporality":2,"unit":"seconds"}"#),
+            item(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Old."}"#),
+            item(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Served."}"#),
+            item(r#"{"name":"latency","type":"histogram","aggregationTemporality":2,"unit":"seconds"}"#),
         ];
         let (alone, series) = sent_v2(&protocol, &metadata);
         assert!(
@@ -2394,7 +2596,7 @@ mod tests {
             "count":1,"sum":0.5,"explicitBounds":[1],"bucketCounts":[1,0]}"#,
         ]
         .iter()
-        .map(|json| admit(json))
+        .map(|json| item(json))
         .collect();
         let (_, series) = sent_v2(&protocol, &points);
         let metadata: Vec<_> = (series.iter())
@@ -2420,14 +2622,10 @@ mod tests {
     fn a_2_0_destination_remembers_a_bounded_number_of_families() {
         let protocol = protocol_of(RemoteWriteVersion::V2);
         let items: Vec<Item> = (0..=FAMILIES)
-            .map(|i| {
-                protocol
-                    .admit(&row(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)))
-                    .unwrap()
-            })
+            .map(|i| item(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)).unwrap())
             .collect();
         protocol.body(&items);
-        let families = protocol.families.lock().unwrap();
+        let families = protocol.families.lock();
         assert_eq!(families.by_name.len(), FAMILIES);
         assert!(
             families.by_name.contains_key(&format!("f{FAMILIES}")),
@@ -2442,11 +2640,11 @@ mod tests {
         let items: Vec<Item> = (0..20)
             .map(|i| {
                 let json = format!(r#"{{"name":"f{i}","type":"gauge","description":"{help}"}}"#);
-                protocol.admit(&row(&json)).unwrap()
+                item(&json).unwrap()
             })
             .collect();
         protocol.body(&items);
-        let families = protocol.families.lock().unwrap();
+        let families = protocol.families.lock();
         assert!(families.bytes <= FAMILY_BYTES, "{}", families.bytes);
         assert!(families.by_name.len() < 20);
         assert!(families.by_name.contains_key("f19"), "the latest family is remembered");
@@ -2462,24 +2660,25 @@ mod tests {
         let help = "h".repeat(FAMILY_BYTES + 1);
         let json =
             format!(r#"{{"time":"1970-01-01T00:00:02Z","name":"up","value":1,"type":"gauge","description":"{help}"}}"#);
-        let (_, series) = sent_v2(&protocol, &[protocol.admit(&row(&json)).unwrap()]);
+        let (_, series) = sent_v2(&protocol, &[item(&json).unwrap()]);
         assert_eq!(series[0].2.as_ref().map(|m| m.1.len()), Some(FAMILY_BYTES + 1));
-        assert!(
-            protocol.families.lock().unwrap().by_name.is_empty(),
-            "too large to remember"
-        );
+        assert!(protocol.families.lock().by_name.is_empty(), "too large to remember");
     }
 
     #[test]
-    fn a_2_0_answer_that_says_nothing_written_stalls_the_destination_naming_1_0() {
+    fn a_2_0_answer_other_than_202_that_says_nothing_written_refuses_the_request_naming_1_0() {
         let answer = |headers: &[(&str, &str)]| Response {
             status: 204,
             headers: (headers.iter()).map(|(n, v)| (n.to_string(), v.to_string())).collect(),
             body: Vec::new(),
         };
         let v2 = protocol_of(RemoteWriteVersion::V2);
-        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap().to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         for header in WRITTEN {
             assert!(
                 v2.read(&answer(&[(header, "0")]), &samples(1)).unwrap().is_clean(),
@@ -2490,16 +2689,28 @@ mod tests {
             protocol().read(&answer(&[]), &samples(1)).unwrap().is_clean(),
             "1.0 has no such headers"
         );
+        let accepted = Response {
+            status: 202,
+            ..answer(&[])
+        };
+        assert!(
+            v2.read(&accepted, &samples(1)).unwrap().is_clean(),
+            "a 202 has not counted yet"
+        );
     }
 
     #[test]
     fn a_2_0_store_writing_part_of_a_request_counts_the_rest_unwritten() {
         let registry = Arc::new(crate::metrics::Metrics::new());
-        let unwritten = Unwritten::new(crate::metrics::MetricsHandle::new(registry.clone(), "egress-7"), 7, "d");
+        let unwritten = Unwritten::new(
+            crate::metrics::MetricsHandle::new(registry.clone(), "egress-7"),
+            DestId::new(7),
+            "d",
+        );
         let v2 = protocol_of(RemoteWriteVersion::V2).with_unwritten(unwritten);
         let mut items = samples(3);
         items.push(
-            admit(&format!(
+            item(&format!(
                 r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"time":"2026-10-11T17:59:59.5Z"}}]}}"#
             ))
             .unwrap(),
@@ -2528,7 +2739,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_refusing_2_0_stalls_the_destination_naming_1_0() {
+    fn a_store_refusing_2_0_refuses_the_request_naming_1_0() {
         let response = Response {
             status: 415,
             headers: Vec::new(),
@@ -2537,9 +2748,12 @@ mod tests {
         let why = protocol_of(RemoteWriteVersion::V2)
             .read(&response, &samples(1))
             .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+            .unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         let why = protocol().read(&response, &samples(1)).err().unwrap().to_string();
         assert!(!why.contains("2.0"), "{why}");
     }

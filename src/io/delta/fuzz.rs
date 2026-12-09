@@ -39,10 +39,13 @@ use super::tests::{Fault, Table, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::log::{FileAction, Name, file_key};
-use crate::io::parquet::{Chunk, Columns, REST};
+use crate::io::parquet::{Chunk, Columns};
+use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..1201;
@@ -64,6 +67,12 @@ const COVERED: &[&str] = &[
     "type open struct",
     "new table",
     "existing table",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed byte",
     "narrowed short",
     "narrowed integer",
@@ -150,6 +159,8 @@ const COVERED: &[&str] = &[
     "widened",
     "type changes kept",
     "other widen",
+    "partition on a key",
+    "partition on a key the row lacks",
     "identity generated",
     "identity written",
     "identity written refused",
@@ -189,6 +200,8 @@ const COVERED: &[&str] = &[
     "default unreadable",
     "default written",
     "default partition value",
+    "default on a valueless field",
+    "default partition on a valueless field",
     "other default change",
     "default changed refused",
     "in-commit timestamps enabled",
@@ -202,7 +215,8 @@ const COVERED: &[&str] = &[
     "commit ok",
     "commit conflict",
     "commit unknown",
-    "commit transient",
+    "commit unfit",
+    "table read again",
     "footer",
     "other add",
     "other remove",
@@ -319,29 +333,53 @@ fn fields(rng: &mut Rng, most: usize, depth: usize) -> Vec<(String, DataType)> {
         .collect()
 }
 
-fn record(rng: &mut Rng) -> DataType {
-    let open = rng.chance(4);
+fn record(rng: &mut Rng, other_keys: &OtherKeys) -> DataType {
+    // Under `each` an open record is drawn more often: only an open record has keys.
+    let open = rng.chance(4) || (*other_keys == OtherKeys::Each && rng.chance(2));
     if open {
         reach("type open struct");
     }
     DataType::Struct(fields(rng, 5, 0), open)
 }
 
-/// The record's top-level columns and their types, `rest` last when it is open.
-fn top_level(record: &DataType) -> Vec<(String, DataType)> {
+/// The record's top-level columns and their types, its other keys' column last when it is open and writes them.
+fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType)> {
     let DataType::Struct(fields, open) = record else {
         return Vec::new();
     };
     let mut columns = fields.clone();
-    if *open {
-        columns.push((REST.to_string(), DataType::Str));
+    if let (true, OtherKeys::Column(name)) = (*open, other_keys) {
+        columns.push((name.to_string(), DataType::Str));
     }
     columns
 }
 
+/// What a seed's writer writes of an object's other keys.
+fn other_keys(rng: &mut Rng) -> OtherKeys {
+    match rng.below(3) {
+        0 => {
+            reach("other keys in rest");
+            OtherKeys::default()
+        }
+        1 => {
+            reach("other keys named");
+            OtherKeys::Column("extra".into())
+        }
+        // Neither adds a column the partitioning draws from, so the seeds draw the same partitioning either way.
+        _ if rng.chance(2) => {
+            reach("other keys each");
+            OtherKeys::Each
+        }
+        _ => {
+            reach("other keys dropped");
+            OtherKeys::Drop
+        }
+    }
+}
+
 /// Up to three distinct names of the record's columns, sometimes one it does not have.
-fn partition_by(rng: &mut Rng, record: &DataType) -> Vec<String> {
-    let columns = top_level(record);
+fn partition_by(rng: &mut Rng, record: &DataType, other_keys: &OtherKeys) -> Vec<String> {
+    let columns = top_level(record, other_keys);
     let mut by: Vec<String> = Vec::new();
     if columns.is_empty() {
         return by;
@@ -360,8 +398,8 @@ fn partition_by(rng: &mut Rng, record: &DataType) -> Vec<String> {
 
 /// Whether the writer must refuse to partition `record` by `by`: a name that is no top-level column, or one of a
 /// type no partition value is written of.
-fn partitioning_refused(record: &DataType, by: &[String]) -> bool {
-    let columns = top_level(record);
+fn partitioning_refused(record: &DataType, other_keys: &OtherKeys, by: &[String]) -> bool {
+    let columns = top_level(record, other_keys);
     by.iter().any(|name| {
         !columns.iter().any(|(n, t)| {
             n == name
@@ -442,7 +480,13 @@ fn protocol(rng: &mut Rng) -> (Value, bool) {
 
 /// Random table properties, and whether the writer must refuse them. An `iceberg` table is IcebergCompatV2, and
 /// mostly maps its columns as one must.
-fn configuration(rng: &mut Rng, metadata: &mut Value, record: &DataType, iceberg: bool) -> bool {
+fn configuration(
+    rng: &mut Rng,
+    metadata: &mut Value,
+    record: &DataType,
+    other_keys: &OtherKeys,
+    iceberg: bool,
+) -> bool {
     let mut refused = false;
     let set = |metadata: &mut Value, key: &str, value: &str| {
         metadata["configuration"][key] = json!(value);
@@ -459,6 +503,7 @@ fn configuration(rng: &mut Rng, metadata: &mut Value, record: &DataType, iceberg
         1 | 2 => {
             let mapped = schema::table_schema(
                 record,
+                other_keys,
                 None,
                 Mapping::Name {
                     max_column_id: 0,
@@ -716,12 +761,12 @@ fn narrow_text(kind: &Kind, text: &str) -> bool {
 /// Err when a column `committer`'s table holds narrower is not written as that type.
 /// Makes a long column of `metadata`'s that the record writes an identity column, or adds one it does not write, as an
 /// engine that generates their values made it. Gives whether the writer must refuse the table.
-fn identity_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
+fn identity_column(rng: &mut Rng, metadata: &mut Value, record: &DataType, other_keys: &OtherKeys) -> bool {
     let Some(mut schema) = (metadata["schemaString"].as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
         return false;
     };
-    let longs: Vec<String> = (top_level(record).into_iter())
+    let longs: Vec<String> = (top_level(record, other_keys).into_iter())
         .filter(|(_, t)| *t == DataType::I64)
         .map(|(n, _)| n)
         .collect();
@@ -915,7 +960,7 @@ impl Defaulting {
                 }
                 Kind::Binary => {
                     let v: &[u8] = rng.pick(&[&[][..], &[0, 255][..], &[0xab][..]]);
-                    let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+                    let hex = BytesForm::Hex.text(v);
                     (format!("X'{hex}'"), Arc::new(BinaryArray::from(vec![v])))
                 }
             }
@@ -977,16 +1022,29 @@ impl Defaulting {
 }
 
 /// Adds a column of `metadata`'s that the record does not write, with a default: a literal of its type, or one the
-/// writer cannot read. Gives the column where the writer must write its default, and whether it must refuse the table.
-fn default_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> (Option<Defaulting>, bool) {
+/// writer cannot read. The column is named `name`, a top-level field of the record that never holds a value, when `name`
+/// is given, and otherwise a name the record lacks. Gives the column where the writer must write its default, and
+/// whether it must refuse the table.
+fn default_column(
+    rng: &mut Rng,
+    metadata: &mut Value,
+    name: Option<&str>,
+    record: &DataType,
+    other_keys: &OtherKeys,
+) -> (Option<Defaulting>, bool) {
     const NAME: &str = "dflt";
     let Some(mut schema) = (metadata["schemaString"].as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
         return (None, false);
     };
-    if top_level(record).iter().any(|(n, _)| n == NAME) {
+    let valueless = name.is_some();
+    let name = name.unwrap_or(NAME);
+    let held = |fields: &Value| (fields.as_array()).is_some_and(|f| f.iter().any(|f| f["name"] == name));
+    let writes = |(n, t): &(String, DataType)| n == name && parquet::holds_values(t);
+    if top_level(record, other_keys).iter().any(writes) || held(&schema["fields"]) {
         return (None, false);
     }
+    let each = *other_keys == OtherKeys::Each;
     let delta = *rng.pick(&[
         "boolean",
         "byte",
@@ -1001,7 +1059,8 @@ fn default_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> (Op
         "string",
         "binary",
     ]);
-    let mut field = json!({"name": NAME, "type": delta, "nullable": true, "metadata": {}});
+    let delta = if each && rng.chance(2) { "string" } else { delta };
+    let mut field = json!({"name": name, "type": delta, "nullable": true, "metadata": {}});
     let max = &metadata["configuration"]["delta.columnMapping.maxColumnId"];
     if let Some(max) = max.as_str().and_then(|m| m.parse::<i64>().ok()) {
         field["metadata"]["delta.columnMapping.id"] = json!(max + 1);
@@ -1017,7 +1076,7 @@ fn default_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> (Op
     } else {
         reach(format!("default {delta}"));
         let default = Defaulting {
-            name: NAME.to_string(),
+            name: name.to_string(),
             ..Defaulting::of(rng, delta)
         };
         field["metadata"]["CURRENT_DEFAULT"] = json!(default.sql);
@@ -1034,11 +1093,12 @@ fn default_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> (Op
         }
     }
     // A binary column partitions no table this writer writes.
-    if rng.chance(4) && delta != "binary" {
+    let partitioned = rng.chance(4) || (each && rng.chance(2)) || (valueless && !rng.chance(4));
+    if partitioned && delta != "binary" {
         metadata["partitionColumns"]
             .as_array_mut()
             .expect("partition columns")
-            .push(json!(NAME));
+            .push(json!(name));
     }
     schema["fields"]
         .as_array_mut()
@@ -1099,7 +1159,7 @@ fn identity_values(start: i64, step: i64, mark: Option<i64>, n: usize) -> Option
 
 /// Each column the table gives an id is written with it as its field id, at any depth.
 /// Err when a top-level column the record holds a variant in is not written as the table holds it: Parquet's variant
-/// group for a `variant`, JSON text for a `string`.
+/// group for a `variant`, the variant as a string for a `string` column.
 fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) -> Result<(), String> {
     let DataType::Struct(fields, _) = record else {
         return Ok(());
@@ -1366,36 +1426,10 @@ fn column(rng: &mut Rng, pool: &mut BufferPool, t: &DataType, rows: usize) -> Op
     Some(column)
 }
 
-/// `s` with `URLEncoder`'s escapes undone.
-fn url_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-            }
-            b => out.push(b),
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// A URI path's escapes undone.
-fn uri_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
+/// Returns `s` with its percent escapes undone, and each `+` read as a space when `plus` is true, as `URLEncoder`
+/// writes `+`. `None` when an escape is bad or the bytes are not UTF-8.
+fn decoded(s: &str, plus: bool) -> Option<String> {
+    String::from_utf8(crate::ops::webops::percent_decode(s.as_bytes(), plus, false)?).ok()
 }
 
 /// The table's state as its actions replay.
@@ -1440,10 +1474,16 @@ struct Expected {
 /// One seed's table and what has been seen of it.
 struct Run {
     rng: Rng,
+    /// A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
+    /// reached before the move existed.
+    apart: Rng,
     table: Table,
     log: Log,
     record: DataType,
+    other_keys: OtherKeys,
     partition_by: Vec<String>,
+    /// What the writer may change of the table.
+    changes: TableChanges,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
     history: BTreeMap<i64, Vec<u8>>,
@@ -1473,16 +1513,33 @@ struct Run {
 /// Runs seed `seed`. Err names the property it breaks.
 fn run(seed: u64) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
-    let record = record(&mut rng);
-    let partition_by = partition_by(&mut rng, &record);
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
+    let other_keys = other_keys(&mut Rng::seeded(!seed));
+    let record = record(&mut rng, &other_keys);
+    let partition_by = partition_by(&mut rng, &record, &other_keys);
+    // Drawn apart too.
+    let mut apart = Rng::seeded(seed.rotate_left(17));
+    let changes = TableChanges {
+        auto_create: !apart.chance(5),
+        evolve_schema: !apart.chance(5),
+    };
+    if !changes.auto_create {
+        reach("auto-create off");
+    }
+    if !changes.evolve_schema {
+        reach("evolve schema off");
+    }
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
         rng,
+        apart,
         log,
         table,
         record,
+        other_keys,
         partition_by,
+        changes,
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
@@ -1499,7 +1556,7 @@ fn run(seed: u64) -> Result<(), String> {
     };
     let must_refuse = run.existing()?;
     run.harvest()?;
-    let opened = run.open()?;
+    let opened = run.open(None)?;
     if !opened {
         return run.finish();
     }
@@ -1514,18 +1571,49 @@ fn run(seed: u64) -> Result<(), String> {
             16 => run.other_checkpoint()?,
             _ => {
                 reach("restart");
-                run.open()?;
+                run.open(None)?;
             }
         }
         run.harvest()?;
     }
+    run.key_arrives()?;
     run.finish()
 }
 
 impl Run {
+    /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
+    /// the row and commits nothing.
+    fn key_arrives(&mut self) -> Result<(), String> {
+        let DataType::Struct(fields, true) = &self.record else {
+            return Ok(());
+        };
+        let before = self.latest();
+        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+            return Ok(());
+        };
+        let mut widened = fields.clone();
+        widened.push(("zz_new_key".into(), DataType::Variant));
+        match committer.widen(&DataType::Struct(widened, true)).map_err(String::from) {
+            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+                reach("new key added")
+            }
+            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+                if self.latest() != before {
+                    return Err(format!("refusing a new key ({why}) appended commits"));
+                }
+                reach("new key refused");
+            }
+            Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            // Another writer's change refuses any row first.
+            Err(why) if why.starts_with("another ") => {}
+            Err(why) => return Err(format!("a new key was refused: {why}")),
+        }
+        self.harvest()
+    }
+
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
-        let refused = partitioning_refused(&self.record, &self.partition_by);
+        let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
         match refused {
             true => reach("partitioning refused"),
             false if !self.partition_by.is_empty() => reach("partitioned"),
@@ -1542,8 +1630,8 @@ impl Run {
             return Ok(self.partitioning_refused());
         }
         let earlier = earlier(rng, &self.record);
-        let by = partition_by(rng, &earlier);
-        let Ok(body) = create(&earlier, &by) else {
+        let by = partition_by(rng, &earlier, &self.other_keys);
+        let Ok(body) = create(&earlier, &self.other_keys, &by) else {
             reach("new table");
             return Ok(self.partitioning_refused());
         };
@@ -1565,7 +1653,7 @@ impl Run {
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, iceberg);
+                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -1595,13 +1683,29 @@ impl Run {
             .find_map(|a| a.get_mut("metaData"))
             .expect("a create holds metaData");
         if (writer == 6 || features.contains(&json!("identityColumns"))) && self.rng.chance(2) {
-            refused |= identity_column(&mut self.rng, metadata, &self.record);
+            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.other_keys);
         }
         if self.rng.chance(8) {
             refused |= unhonoured(&mut self.rng, metadata);
         }
-        if self.rng.chance(4) {
-            let (default, refuses) = default_column(&mut self.rng, metadata, &self.record);
+        // Under `each`, a column with a default may be one a row's key fills, and a partition on that column reads the
+        // key.
+        let drawn = self.rng.chance(4) || (self.other_keys == OtherKeys::Each && self.rng.chance(2));
+        // A field that never holds a value writes no column, so a column of its name takes the default. The draw uses
+        // the stream of its own, so the seeds reach what they reached before the move existed.
+        let top = top_level(&self.record, &self.other_keys);
+        let valueless: Vec<&str> = (top.iter())
+            .filter(|(_, t)| !parquet::holds_values(t))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let valueless =
+            (!drawn && !valueless.is_empty() && !self.apart.chance(3)).then(|| *self.apart.pick(&valueless));
+        if drawn || valueless.is_some() {
+            let rng = if drawn { &mut self.rng } else { &mut self.apart };
+            let (default, refuses) = default_column(rng, metadata, valueless, &self.record, &self.other_keys);
+            if valueless.is_some() && default.is_some() {
+                reach("default on a valueless field");
+            }
             if default.is_some() && features.contains(&json!("allowColumnDefaults")) {
                 reach("writer allowColumnDefaults");
             }
@@ -1676,7 +1780,7 @@ impl Run {
                     m["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
                 }
                 if let Some(info) = action.get_mut("commitInfo") {
-                    info["inCommitTimestamp"] = json!(now_ms() + ahead);
+                    info["inCommitTimestamp"] = json!(now_millis() + ahead);
                 }
             }
         }
@@ -1708,9 +1812,10 @@ impl Run {
         self.history.keys().next_back().copied().unwrap_or(-1)
     }
 
-    /// Opens the writer, as a destination start does, a fault armed now and then. Gives whether it opened; a refusal
-    /// must leave the log as it was.
-    fn open(&mut self) -> Result<bool, String> {
+    /// Opens the writer, as a destination start does, or reads the table again for the writer `from`, as the file
+    /// writer does after a commit is refused as unfit. It arms a fault now and then, and returns whether it opened; a
+    /// refusal must leave the log as it was.
+    fn open(&mut self, from: Option<DeltaCommitter>) -> Result<bool, String> {
         if self.rng.chance(3) {
             self.arm();
         }
@@ -1721,10 +1826,40 @@ impl Run {
             matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
+        let missing = self.load().is_err();
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = self.table.open(&self.record, &by);
+        let opened = match from {
+            Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
+            None => (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes),
+        };
         self.harvest()?;
         match opened {
+            // A table it may not change keeps its log, and one it may not create is refused for that.
+            _ if missing && !self.changes.auto_create => {
+                let Err(why) = opened else {
+                    return Err("the writer opened a missing table with auto-create off".into());
+                };
+                if self.latest() != before {
+                    return Err(format!("refusing a missing table ({why}) appended commits"));
+                }
+                // A record Parquet cannot hold is refused first.
+                if why.contains("`auto-create` is off") {
+                    reach("auto-create refused");
+                }
+                self.committer = None;
+                Ok(false)
+            }
+            Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
+                Err("the writer changed the table's schema with evolve schema off".into())
+            }
+            Err(why) if why.contains("`evolve schema` is off") => {
+                if self.changes.evolve_schema {
+                    return Err(format!("refused for evolve schema, which is on: {why}"));
+                }
+                reach("evolve schema refused");
+                self.committer = None;
+                Ok(false)
+            }
             Ok(_) if no_max && self.latest() != before => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }
@@ -1766,7 +1901,7 @@ impl Run {
 
     /// Writes the create whose answer was lost, where none is.
     fn land(&mut self) {
-        let late = self.table.store.late.lock().unwrap().take();
+        let late = self.table.store.late.lock().take();
         if let Some((path, payload)) = late {
             // A version the bucket held and no longer does was expired by cleanup, past what any reader reads.
             if let Name::Commit(version) = Name::of(path.filename().unwrap_or_default())
@@ -1808,14 +1943,23 @@ impl Run {
             Err(CommitError::Conflict) => "commit conflict",
             Err(CommitError::Unknown(_)) => "commit unknown",
             Err(CommitError::Transient(_)) => "commit transient",
+            Err(CommitError::Unfit(_)) => "commit unfit",
         });
-        if matches!(&committed, Err(CommitError::Transient(why)) if why.contains("changed the default")) {
+        if matches!(&committed, Err(CommitError::Unfit(why)) if why.contains("changed the default")) {
             reach("default changed refused");
         }
         match committed {
             Ok(()) => {
                 for file in &files {
                     self.acked.insert(key(file));
+                }
+            }
+            // As the file writer does, but the fuzzer has no files to delete: the table is read again, and the batches
+            // are written again.
+            Err(CommitError::Unfit(_)) => {
+                let committer = self.committer.take();
+                if self.open(committer)? {
+                    reach("table read again");
                 }
             }
             Err(_) => self.pending = Some(files),
@@ -1828,12 +1972,15 @@ impl Run {
     fn files(&mut self) -> Result<Vec<DataFile>, String> {
         let committer = self.committer.as_ref().expect("a writer is open");
         let rows = 1 + self.rng.below(3);
-        let columns = top_level(&self.record);
+        let columns = top_level(&self.record, &self.other_keys);
         let mut pool = BufferPool::new();
         let mut built: Vec<(String, Column)> = Vec::new();
         let mut types: Vec<(String, DataType)> = Vec::new();
         for partition in &committer.partitions {
-            let Some((name, t)) = columns.iter().find(|(n, _)| *n == partition.name && n != REST) else {
+            let Some((name, t)) = columns
+                .iter()
+                .find(|(n, _)| *n == partition.name && self.other_keys != OtherKeys::Column(n.as_str().into()))
+            else {
                 continue;
             };
             if built.iter().any(|(n, _)| n == name) {
@@ -1843,6 +1990,36 @@ impl Run {
                 built.push((name.clone(), c));
                 types.push((name.clone(), t.clone()));
             }
+        }
+        // Under `each`, a partition on a string column the record lacks reads the row's key named like the column, as
+        // a string.
+        let keyed = (self.default.as_ref())
+            .filter(|d| d.delta == "string" && committer.partitions.iter().any(|p| p.name == d.name))
+            .filter(|_| self.other_keys == OtherKeys::Each && matches!(self.record, DataType::Struct(_, true)))
+            .filter(|d| !columns.iter().any(|(n, _)| *n == d.name))
+            .map(|d| d.name.clone());
+        let mut keys: Vec<Option<&str>> = vec![None; rows];
+        if let Some(name) = &keyed {
+            let texts: Vec<Option<String>> = keys
+                .iter_mut()
+                .map(|key| match self.rng.below(5) {
+                    0 => None,
+                    1 => Some("{}".to_string()),
+                    2 => Some(json!({ name: null }).to_string()),
+                    _ => {
+                        // A key that is a string is written as itself, any other key as its JSON.
+                        let (json, text) =
+                            *self
+                                .rng
+                                .pick(&[(r#""us""#, "us"), (r#""x y""#, "x y"), ("5", "5"), ("true", "true")]);
+                        *key = Some(text);
+                        Some(format!("{{{}:{json}}}", json!(name)))
+                    }
+                })
+                .collect();
+            let texts: Vec<Option<&str>> = texts.iter().map(Option::as_deref).collect();
+            built.push((parquet::OTHER_KEYS.into(), str_col(&mut pool, &texts)));
+            types.push((parquet::OTHER_KEYS.into(), DataType::Str));
         }
         if built.is_empty() {
             built.push(("zz".into(), Column::alloc(&mut pool, &DataType::I64, rows)));
@@ -1896,13 +2073,26 @@ impl Run {
                 let value = match value {
                     NULL_PARTITION if text == NULL_PARTITION => text.clone(),
                     NULL_PARTITION => String::new(),
-                    value => url_decode(value).unwrap_or_default(),
+                    value => decoded(value, true).unwrap_or_default(),
                 };
-                if url_decode(name).as_deref() != Some(column.name.as_str()) || value != *text {
+                if decoded(name, true).as_deref() != Some(column.name.as_str()) || value != *text {
                     return Err(format!("the directory {segment} is not {}={text:?}", column.name));
                 }
             }
             for (column, (_, text)) in committer.partitions.iter().zip(&partition.values) {
+                if let Some(key) = keys[row as usize].filter(|_| keyed.as_ref() == Some(&column.name)) {
+                    if text != key {
+                        return Err(format!(
+                            "{}'s partition value is {text:?}, and the row's key is {key}",
+                            column.name
+                        ));
+                    }
+                    reach("partition on a key");
+                    continue;
+                }
+                if keyed.as_ref() == Some(&column.name) {
+                    reach("partition on a key the row lacks");
+                }
                 if let Some(default) = (self.default.as_ref()).filter(|d| d.name == column.name && d.current(committer))
                 {
                     let expected = default.partition_text();
@@ -1913,6 +2103,9 @@ impl Run {
                         ));
                     }
                     reach("default partition value");
+                    if columns.iter().any(|(n, _)| *n == column.name) {
+                        reach("default partition on a valueless field");
+                    }
                 }
                 if !text.is_empty() && !narrow_text(&column.kind, text) {
                     return Err(format!(
@@ -2016,7 +2209,7 @@ impl Run {
         let rng = &mut self.rng;
         let mut lines = vec![json!({"commitInfo": {"operation": "WRITE", "engineInfo": OTHER}})];
         if snapshot.in_commit_timestamps() {
-            let now = now_ms();
+            let now = now_millis();
             lines[0]["commitInfo"]["inCommitTimestamp"] =
                 json!(snapshot.in_commit_timestamp.map_or(now, |t| now.max(t + 1)));
         }
@@ -2111,7 +2304,7 @@ impl Run {
             5 if !self.other_files.is_empty() => {
                 reach("other remove");
                 let path = self.other_files.remove(rng.below(self.other_files.len()));
-                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_ms(), "dataChange": true}}));
+                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
             }
             6 => {
                 reach("other checkpointInterval");
@@ -2156,7 +2349,10 @@ impl Run {
             }
             8 if self.dropped.is_some() => {
                 reach("other restore column");
-                schema.fields.push(self.dropped.take().expect("checked above"));
+                let field = self.dropped.take().expect("checked above");
+                if !schema.fields.iter().any(|f| f.name.eq_ignore_ascii_case(&field.name)) {
+                    schema.fields.push(field);
+                }
                 metadata.schema_string = schema.to_json();
                 lines.push(json!({"metaData": metadata}));
             }
@@ -2227,7 +2423,7 @@ impl Run {
         })?;
         for entry in &entries {
             if let Name::Commit(version) = Name::of(&entry.name) {
-                let Some(bytes) = self.log.get(&entry.name)? else {
+                let Some((bytes, _held)) = self.log.get(&entry.name)? else {
                     continue;
                 };
                 match self.history.get(&version) {
@@ -2280,7 +2476,7 @@ impl Run {
         for action in checkpoint::top_level(&self.log, name, size)? {
             replay.apply(action);
         }
-        let bytes = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
+        let (bytes, _held) = self.log.get(name)?.ok_or_else(|| format!("{name} is gone"))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .and_then(|b| b.build())
             .map_err(|e| format!("{name}: {e}"))?;
@@ -2494,7 +2690,9 @@ impl Run {
     /// row's, and this writer's files hold one for each column the record does not write. This writer's commits never
     /// lower a mark.
     fn check_identity(&self) -> Result<(), String> {
-        let written: Vec<String> = top_level(&self.record).into_iter().map(|(n, _)| n).collect();
+        let written: Vec<String> = (top_level(&self.record, &self.other_keys).into_iter())
+            .map(|(n, _)| n)
+            .collect();
         let mut seen: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut schema = StructType { fields: Vec::new() };
         for (version, bytes) in &self.history {
@@ -2633,7 +2831,7 @@ impl Run {
                         *added.entry(key.clone()).or_default() += 1;
                         if let Some(expected) = self.ours.get(&key) {
                             let add: Value = serde_json::from_str(json.get()).unwrap();
-                            if uri_decode(&key).as_deref() != Some(expected.relative.as_str()) {
+                            if decoded(&key, false).as_deref() != Some(expected.relative.as_str()) {
                                 return Err(format!("commit {version} adds {key}, not {}", expected.relative));
                             }
                             if add["partitionValues"] != expected.partition_values {

@@ -9,16 +9,18 @@
 //! `tests/tls/up.sh` provides the broker. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips
 //! -- see `tests/live/mod.rs`.
 
+use crate::harness::{ASSIGNED_WITHIN, KAFKA_POLL, fake, wait_assigned, wait_for};
 use crate::live;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::format::encoding::Encoding;
-use smeltr::io::kafka::{KafkaDestination, KafkaSource, total_partitions};
-use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::plan::topology::{HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls};
-use std::borrow::Cow;
+use smeltr::io::kafka::KafkaSource;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls,
+};
+use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
@@ -26,7 +28,7 @@ use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
 /// Hand `rows` to `dest` as one batch.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    dest.deliver(0, Cow::Owned(rows)).unwrap();
+    dest.send(0, &rows).unwrap();
 }
 
 /// The name the certificate is held under.
@@ -80,15 +82,13 @@ fn tls_props() -> KafkaProps {
     }
 }
 
-fn source(brokers: &str, tls: Option<Tls>) -> KafkaSourceConfig {
+fn source(brokers: &str) -> KafkaSourceConfig {
     KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
-        fetch_bytes: smeltr::config_file::FetchBytes::MIN,
+        service: smeltr::io::settings::KafkaService::Kafka,
+        fetch_bytes: smeltr::io::settings::LEAST_FETCH_BYTES,
         brokers: brokers.to_string(),
         topics: vec![topic()],
         group_id: "smeltr-tls-tests".to_string(),
-        tls,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -99,28 +99,20 @@ fn source(brokers: &str, tls: Option<Tls>) -> KafkaSourceConfig {
     }
 }
 
-/// Through smeltr's own path, not a hand-built client: `KafkaSource::new` and `total_partitions` each configure
-/// their own client, and a regression that dropped the TLS settings from one of them would connect as nobody while a
-/// test that assembled its own `ClientConfig` still passed.
-///
-/// `total_partitions` decides how many readers a source gets, so a source it cannot count is one the deployment
-/// mis-sizes.
+/// Through smeltr's own path, not a hand-built client: a regression that dropped the TLS settings from the source's
+/// client would connect without TLS while a test that assembled its own `ClientConfig` still passed.
 #[test]
 fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     let name = "a_source_under_a_certificate_connects_through_the_paths_deploy_uses";
     let Some((brokers, tls, secrets)) = rig(name) else {
         return;
     };
-    let config = source(&brokers, Some(tls));
+    let config = source(&brokers);
 
-    // `up.sh` gave the topic two partitions: a refused connection returns `None`, and an auto-created topic would
-    // have one, so the count is what tells a real answer from either.
-    assert_eq!(
-        total_partitions(&config, &secrets),
-        Some(2),
-        "counting partitions needs a completed mutual-TLS handshake"
-    );
-    KafkaSource::new(&config, &secrets).expect("open a source under a certificate");
+    let mut source = KafkaSource::new(&config, Some(&tls), &secrets).expect("open a source under a certificate");
+    // `up.sh` gave the topic two partitions, and an auto-created topic would have one: being assigned both needs a
+    // completed mutual-TLS handshake.
+    wait_assigned(&mut source, 2);
 }
 
 /// The producer is the other call site that configures a client, and the reason both go through one function. A
@@ -133,22 +125,33 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
     };
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        tls: Some(tls),
         brokers,
         props: tls_props(),
         default_topic: topic(),
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        compression: smeltr::plan::topology::Compression::None,
-        acks: smeltr::plan::topology::Acks::All,
-        // `flush` fails once a record sits undelivered this long. Short, so a refused handshake fails fast.
-        stall_after: Duration::from_secs(10),
-        buffer_bytes: 16 * 1024 * 1024,
+        service: smeltr::io::settings::KafkaService::Kafka,
+        compression: smeltr::io::settings::Compression::None,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         avro: None,
     };
-    let mut dest = KafkaDestination::new(&config, 0, metrics(), &secrets).expect("open a destination");
+    let destination = DestinationConfig {
+        tls: Some(tls),
+        ..crate::harness::destination(DestinationKind::Kafka(config))
+    };
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics(),
+        &secrets,
+        None,
+    )
+    .expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
-    dest.flush()
-        .expect("delivering a record needs a completed mutual-TLS handshake");
+    let done = crate::harness::fake::answered(&dest, 1).expect("the destination answers");
+    assert!(
+        done[0].undelivered.is_none(),
+        "delivering a record needs a completed mutual-TLS handshake: {:?}",
+        done[0].undelivered
+    );
 }
 
 /// Without this the test above could pass against a broker that asked for no certificate, which is the one way a
@@ -193,9 +196,15 @@ fn trust_alone_is_refused_by_a_broker_that_demands_a_certificate() {
         senders: Default::default(),
     };
 
-    assert_eq!(
-        total_partitions(&source(&brokers, Some(trust_only)), &HeldSecrets::default()),
-        None,
-        "a client presenting no certificate counted partitions on a broker that demands one"
+    let mut source =
+        KafkaSource::new(&source(&brokers), Some(&trust_only), &HeldSecrets::default()).expect("open the source");
+    let refused = wait_for("the broker to refuse the source", ASSIGNED_WITHIN, || {
+        let _ = fake::poll(&mut source, 1, 1 << 20, KAFKA_POLL);
+        source.connection_error()
+    })
+    .unwrap();
+    assert!(
+        source.assigned_partitions().is_empty(),
+        "a client presenting no certificate was assigned partitions on a broker that demands one: {refused}"
     );
 }

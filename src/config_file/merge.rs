@@ -9,33 +9,33 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
 
-use super::bundle::{GROUPS_DIR, LOOKUP_TABLES_FILE, SECTION_FILES, SHARED_DIR};
+use super::bundle::{GROUPS_DIR, LOOKUP_TABLES_FILE, PIPELINES_DIR, SCHEMAS_DIR, SECTION_FILES, SHARED_DIR};
 
 /// One side of a merge: `main`, or the branch being brought current with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Side {
+pub(crate) enum Side {
     Main,
     Work,
 }
 
 /// An object both sides changed, each to something different. A version is `None` on a side that does not have it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObjectConflict {
-    pub id: String,
-    pub base: Option<String>,
-    pub main: Option<String>,
-    pub work: Option<String>,
+pub(crate) struct ObjectConflict {
+    pub(crate) id: String,
+    pub(crate) base: Option<String>,
+    pub(crate) main: Option<String>,
+    pub(crate) work: Option<String>,
     /// The bundle-relative file `main`'s version names: a lookup table's content. The chosen side's file comes with
     /// it, so a table never points at the other side's content.
-    pub main_names: Option<String>,
+    main_names: Option<String>,
     /// The same for the branch's version.
-    pub work_names: Option<String>,
+    work_names: Option<String>,
 }
 
 impl ObjectConflict {
     /// The file `side`'s version names, if any.
-    pub fn names(&self, side: Side) -> Option<&str> {
+    pub(crate) fn names(&self, side: Side) -> Option<&str> {
         match side {
             Side::Main => self.main_names.as_deref(),
             Side::Work => self.work_names.as_deref(),
@@ -43,7 +43,7 @@ impl ObjectConflict {
     }
 }
 
-pub enum SectionMerge {
+pub(crate) enum SectionMerge {
     /// Merged by object. `merged` is the file once every conflict has a choice, and `None` until then.
     Objects {
         conflicts: Vec<ObjectConflict>,
@@ -55,22 +55,32 @@ pub enum SectionMerge {
 }
 
 /// Whether `path`, relative to the repository, is a section file directly under a group's or `shared/`'s bundle.
-pub fn is_section_file(path: &str) -> bool {
-    let (bundle, file) = match path.rsplit_once('/') {
-        Some(split) => split,
-        None => return false,
-    };
-    let in_bundle = bundle == SHARED_DIR
-        || bundle
-            .strip_prefix(GROUPS_DIR)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|group| !group.is_empty() && !group.contains('/'));
-    in_bundle && SECTION_FILES.contains(&file)
+pub(crate) fn is_section_file(path: &str) -> bool {
+    in_bundle(path).is_some_and(|file| SECTION_FILES.contains(&file))
+}
+
+/// Whether `path`, relative to the repository, is one pipeline's or one schema's file in a group's or `shared/`'s
+/// bundle.
+pub(crate) fn is_object_file(path: &str) -> bool {
+    in_bundle(path)
+        .and_then(|file| file.split_once('/'))
+        .is_some_and(|(dir, name)| {
+            [PIPELINES_DIR, SCHEMAS_DIR].contains(&dir) && !name.contains('/') && name.ends_with(".json")
+        })
+}
+
+/// The part of `path` inside the bundle of the group or of `shared/` that holds it, or `None` if no bundle does.
+fn in_bundle(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix(SHARED_DIR).and_then(|rest| rest.strip_prefix('/')) {
+        return Some(rest);
+    }
+    let (group, rest) = path.strip_prefix(GROUPS_DIR)?.strip_prefix('/')?.split_once('/')?;
+    (!group.is_empty()).then_some(rest)
 }
 
 /// Three-way merge of one section file. `file` is its name in the bundle (`sources.json`); `choice` answers for an
 /// object both sides changed, by id. A file both sides added merges against an empty base.
-pub fn merge_section(
+pub(crate) fn merge_section(
     file: &str,
     base: Option<&[u8]>,
     main: Option<&[u8]>,
@@ -148,7 +158,7 @@ pub fn merge_section(
 /// side changed is that side's version, and an object both changed holds, in each top-level field, what the side that
 /// changed the field made of it. A line merge can do otherwise and call it clean -- an edit lined up with a copy of
 /// the lines it changed lands in another object -- so a text merge that does not keep this is not taken.
-pub fn text_merge_keeps_each_side(base: &[u8], main: &[u8], work: &[u8], merged: &[u8]) -> bool {
+pub(crate) fn text_merge_keeps_each_side(base: &[u8], main: &[u8], work: &[u8], merged: &[u8]) -> bool {
     let (Some(base), Some(main), Some(work), Some(merged)) = (
         objects(Some(base)),
         objects(Some(main)),
@@ -495,6 +505,22 @@ mod tests {
             ("shared/system.json", false),
         ] {
             assert_eq!(is_section_file(path), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn object_files_are_the_pipelines_and_schemas_of_a_bundle() {
+        for (path, want) in [
+            ("shared/pipelines/orders.json", true),
+            ("groups/west/schemas/http.json", true),
+            ("groups/west/pipelines/nested/orders.json", false),
+            ("groups/west/pipelines/orders.csv", false),
+            ("groups/west/lookups/orders.json", false),
+            ("groups/pipelines/orders.json", false),
+            ("pipelines/orders.json", false),
+            ("shared/routes.json", false),
+        ] {
+            assert_eq!(is_object_file(path), want, "{path}");
         }
     }
 }

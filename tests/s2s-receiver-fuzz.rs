@@ -11,18 +11,21 @@
 //! them, and says which records the receiver must give. A deterministic PRNG over a seed range, from `harness::fuzz`:
 //! a failure names its seed, and the fuzzer checks that its seeds reached every option it knows.
 
+use smeltr::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use smeltr::io::line_breaker::{self, BREAK_SLACK, LineBreaker};
+use smeltr::io::settings::{HecReceiverConfig, Receiver, S2sReceiverConfig};
 use smeltr::io::{Source, SourceFields, SourceRecord};
-use smeltr::plan::topology::{HecReceiverConfig, Receiver, S2sReceiverConfig, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
 use crate::harness::sender::{self, Speaks};
@@ -1596,7 +1599,7 @@ impl Heard {
         let error = if self.next.is_some_and(|next| next != first) || first > last {
             Some(format!("acked {first}..={last}, after {:?}", self.through))
         } else {
-            let undelivered = undelivered.lock().unwrap();
+            let undelivered = undelivered.lock();
             (first..=last)
                 .find(|id| undelivered.get(id).is_some_and(|n| *n > 0))
                 .map(|id| format!("acked {first}..={last}, though a record holding {id}'s bytes was not delivered"))
@@ -1684,10 +1687,10 @@ fn forward(
             Some(std::thread::spawn(move || {
                 loop {
                     match read_ack(&mut tcp) {
-                        Ok(Some(range)) => heard.lock().unwrap().take(range, &undelivered),
+                        Ok(Some(range)) => heard.lock().take(range, &undelivered),
                         Ok(None) => return,
                         Err(e) => {
-                            heard.lock().unwrap().error.get_or_insert(e);
+                            heard.lock().error.get_or_insert(e);
                             return;
                         }
                     }
@@ -1712,14 +1715,14 @@ fn forward(
     if plan.must_ack {
         let (_, last) = plan.ids.expect("ids were sent");
         let deadline = Instant::now() + Duration::from_secs(60);
-        while heard.lock().unwrap().through.is_none_or(|through| through < last) {
+        while heard.lock().through.is_none_or(|through| through < last) {
             if Instant::now() > deadline {
-                return Err(format!("acked through {:?} of {last}", heard.lock().unwrap().through));
+                return Err(format!("acked through {:?} of {last}", heard.lock().through));
             }
             match reader {
                 Some(_) => std::thread::sleep(Duration::from_millis(5)),
                 None => match read_ack(&mut wire)? {
-                    Some(range) => heard.lock().unwrap().take(range, undelivered),
+                    Some(range) => heard.lock().take(range, undelivered),
                     None => return Err("closed the connection before acking every id".into()),
                 },
             }
@@ -1730,7 +1733,7 @@ fn forward(
         Some(reader) => reader.join().unwrap(),
         None if acks => {
             while let Some(range) = read_ack(&mut wire)? {
-                heard.lock().unwrap().take(range, undelivered);
+                heard.lock().take(range, undelivered);
             }
         }
         None => {
@@ -1745,7 +1748,7 @@ fn forward(
             }
         }
     }
-    let heard = heard.lock().unwrap();
+    let heard = heard.lock();
     match &heard.error {
         Some(error) => Err(error.clone()),
         None => Ok(()),
@@ -1793,7 +1796,7 @@ fn check_connection(
     let drained = receiver::drain(source, Duration::from_millis(20), quiet, deadline, |batch| {
         let finished = forwarder.is_finished();
         let ids = matching.take(batch, SourceMeta::S2S_RECEIVER)?;
-        let mut held = undelivered.lock().unwrap();
+        let mut held = undelivered.lock();
         for id in ids {
             *held.get_mut(&id).unwrap() -= 1;
         }
@@ -1833,10 +1836,7 @@ impl<'a> Matching<'a> {
         let mut ids = Vec::new();
         for (record, object) in batch.iter().zip(meta.objects(batch, Some("s2s"))) {
             let raw = record.bytes().unwrap();
-            let filed: Vec<(String, Vec<u8>)> = (record.headers.iter().flatten())
-                .filter(|(key, _)| key != "fields")
-                .cloned()
-                .collect();
+            let filed = crate::harness::filed(record);
             let fields = object.get("fields").filter(|f| !f.is_null()).cloned();
             let Some(queue) = self.queues.iter_mut().find(|queue| {
                 queue.front().is_some_and(|next| {
@@ -2541,7 +2541,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warned {
                 fields.0
             );
             eprintln!("{warning}");
-            self.0.lock().unwrap().push(warning);
+            self.0.lock().push(warning);
         }
     }
 }
@@ -2668,7 +2668,7 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
     let mut received: Vec<Vec<(Vec<u8>, SourceFields)>> = plans.iter().map(|_| Vec::new()).collect();
     let mut take_all = |received: &mut Vec<Vec<(Vec<u8>, SourceFields)>>| {
         for (source, received) in receivers.iter_mut().zip(received.iter_mut()) {
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
             commit(source, &batch);
             let fields = SourceMeta::S2S_RECEIVER.objects(&batch, Some("s2s"));
             received.extend(batch.iter().map(|r| r.bytes().unwrap().to_vec()).zip(fields));
@@ -2702,7 +2702,7 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
         if panicked.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(format!("{what}: a receiver panicked"));
         }
-        let warned = std::mem::take(&mut *warnings.lock().unwrap());
+        let warned = std::mem::take(&mut *warnings.lock());
         if !warned.is_empty() {
             return Err(format!("{what}: the receivers warned: {warned:#?}"));
         }

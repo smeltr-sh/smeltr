@@ -12,15 +12,15 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// xorshift64*. A state of 0 gives 0 forever, so `seeded` is the way to start one from any seed.
-pub struct Rng(pub u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     /// A generator for `seed`, 0 included.
-    pub fn seeded(seed: u64) -> Rng {
+    pub(crate) fn seeded(seed: u64) -> Rng {
         Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1)
     }
 
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -30,28 +30,28 @@ impl Rng {
     }
 
     /// In `0..n`. `n` must not be 0.
-    pub fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next_u64() % n as u64) as usize
     }
 
     /// An index into a list of `len`, or `None` when it is empty. It draws once either way, so a list whose length
     /// timing decides leaves the draws after it as they were.
-    pub fn index(&mut self, len: usize) -> Option<usize> {
+    pub(crate) fn index(&mut self, len: usize) -> Option<usize> {
         let x = self.next_u64();
         (len > 0).then(|| (x % len as u64) as usize)
     }
 
-    pub fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
         &xs[self.below(xs.len())]
     }
 
-    pub fn chance(&mut self, one_in: usize) -> bool {
+    pub(crate) fn chance(&mut self, one_in: usize) -> bool {
         self.below(one_in) == 0
     }
 }
 
 /// `SMELTR_FUZZ_SEED` is set: one seed is replayed, so what holds only over a range is not checked.
-pub fn replaying() -> bool {
+pub(crate) fn replaying() -> bool {
     env_u64("SMELTR_FUZZ_SEED").is_some()
 }
 
@@ -60,7 +60,7 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 /// The seeds to run: `default`, or what `SMELTR_FUZZ_SEED` or `SMELTR_FUZZ_SEEDS` asks for in its place.
-pub fn seeds(default: Range<u64>) -> Range<u64> {
+pub(crate) fn seeds(default: Range<u64>) -> Range<u64> {
     if let Some(n) = env_u64("SMELTR_FUZZ_SEED") {
         return n..n + 1;
     }
@@ -72,24 +72,91 @@ pub fn seeds(default: Range<u64>) -> Range<u64> {
 
 /// Runs `check` on each of `seeds(default)` and fails naming every seed that returned an error or panicked, not only
 /// the first.
-pub fn run(default: Range<u64>, mut check: impl FnMut(u64) -> Result<(), String>) {
+pub(crate) fn run(default: Range<u64>, mut check: impl FnMut(u64) -> Result<(), String>) {
     let seeds = seeds(default);
     let total = seeds.end - seeds.start;
+    let failures: Vec<String> = seeds.filter_map(|seed| outcome(seed, &mut check).err()).collect();
+    assert_passed(total, &failures);
+}
+
+/// Runs `check` on each of `seeds(default)` as [`run`] does, but on every hardware thread at once, so the seeds must
+/// share nothing. Returns what each seed answered, in seed order, once every seed has passed.
+pub(crate) fn run_parallel<T: Send>(default: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
+    run_parallel_on(hardware_threads(), default, check)
+}
+
+/// [`run_parallel`] on `threads` threads, which may be more than the hardware has: for seeds that spend most of their
+/// time waiting.
+pub(crate) fn run_parallel_on<T: Send>(
+    threads: usize,
+    default: Range<u64>,
+    check: impl Fn(u64) -> Result<T, String> + Sync,
+) -> Vec<T> {
+    parallel(threads, seeds(default), check)
+}
+
+/// How many threads this machine runs at once.
+pub(crate) fn hardware_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Runs `check` on exactly `seeds`, on `threads` threads, as [`run_parallel_on`] does, whatever `SMELTR_FUZZ_SEED`
+/// and `SMELTR_FUZZ_SEEDS` ask for.
+fn parallel<T: Send>(threads: usize, seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
+    let total = seeds.end - seeds.start;
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let mut outcomes: Vec<(u64, Result<T, String>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut ran = Vec::new();
+                    loop {
+                        let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if seed >= seeds.end {
+                            return ran;
+                        }
+                        ran.push((seed, outcome(seed, &check)));
+                    }
+                })
+            })
+            .collect();
+        // A seed's panic is caught in `outcome`, so a worker ends only by running out of seeds.
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a worker panicked"))
+            .collect()
+    });
+    outcomes.sort_by_key(|(seed, _)| *seed);
+    let mut passed = Vec::new();
     let mut failures = Vec::new();
-    for seed in seeds {
-        match catch_unwind(AssertUnwindSafe(|| check(seed))) {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => failures.push(format!("seed {seed}: {why}")),
-            Err(panic) => {
-                let why = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("");
-                failures.push(format!("seed {seed} panicked: {why}"));
-            }
+    for (_, outcome) in outcomes {
+        match outcome {
+            Ok(value) => passed.push(value),
+            Err(why) => failures.push(why),
         }
     }
+    assert_passed(total, &failures);
+    passed
+}
+
+/// What `check` answered for `seed`, or why it failed, which names the seed.
+fn outcome<T>(seed: u64, check: impl FnOnce(u64) -> Result<T, String>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(|| check(seed))) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(why)) => Err(format!("seed {seed}: {why}")),
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            Err(format!("seed {seed} panicked: {why}"))
+        }
+    }
+}
+
+/// Fails when `failures`, from `total` seeds, is not empty, naming each.
+fn assert_passed(total: u64, failures: &[String]) {
     assert!(
         failures.is_empty(),
         "{} of {total} seeds failed:\n{}",
@@ -99,34 +166,78 @@ pub fn run(default: Range<u64>, mut check: impl FnMut(u64) -> Result<(), String>
 }
 
 /// The options a fuzzer knows, and which of them its seeds reached.
-pub struct Coverage {
+pub(crate) struct Coverage {
     expected: BTreeSet<String>,
     reached: BTreeSet<String>,
 }
 
 impl Coverage {
-    pub fn new<S: Into<String>>(expected: impl IntoIterator<Item = S>) -> Coverage {
+    pub(crate) fn new<S: Into<String>>(expected: impl IntoIterator<Item = S>) -> Coverage {
         Coverage {
             expected: expected.into_iter().map(Into::into).collect(),
             reached: BTreeSet::new(),
         }
     }
 
-    pub fn reach(&mut self, name: impl Into<String>) {
+    pub(crate) fn reach(&mut self, name: impl Into<String>) {
         self.reached.insert(name.into());
     }
 
     /// The options no seed reached, in order.
-    pub fn missed(&self) -> Vec<&str> {
+    pub(crate) fn missed(&self) -> Vec<&str> {
         self.expected.difference(&self.reached).map(String::as_str).collect()
     }
 
     /// Fails naming each option no seed reached. A replayed seed is not expected to reach them all.
-    pub fn assert_complete(&self) {
+    pub(crate) fn assert_complete(&self) {
         if replaying() {
             return;
         }
         let missed = self.missed();
         assert!(missed.is_empty(), "no seed reached {}", missed.join(", "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parallel_run_runs_the_seeds_the_environment_asks_for() {
+        assert_eq!(run_parallel(0..5, Ok), seeds(0..5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_parallel_run_answers_what_each_seed_answered_in_seed_order() {
+        assert_eq!(
+            parallel(hardware_threads(), 0..20, |seed| Ok(seed * 2)),
+            (0..20).map(|s| s * 2).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_parallel_run_runs_its_seeds_at_once() {
+        // Uses more threads than any machine this runs on has, as for seeds that wait. The barrier opens only when
+        // every seed waits on it at once, so this passes only if the seeds run at once; otherwise it hangs.
+        let threads = hardware_threads() + 8;
+        let together = std::sync::Barrier::new(threads);
+        parallel(threads, 0..threads as u64, |_| Ok(together.wait()));
+    }
+
+    #[test]
+    fn a_parallel_run_fails_naming_every_seed_that_failed_or_panicked() {
+        let run = catch_unwind(|| {
+            parallel(hardware_threads(), 0..6, |seed| match seed {
+                1 | 3 => Err("wrong".to_string()),
+                4 => panic!("broke"),
+                _ => Ok(()),
+            })
+        });
+        let failed = run.unwrap_err();
+        let why = failed.downcast_ref::<String>().unwrap();
+        assert!(why.starts_with("3 of 6 seeds failed"), "{why}");
+        for seed in ["seed 1: wrong", "seed 3: wrong", "seed 4 panicked: broke"] {
+            assert!(why.contains(seed), "{seed} in {why}");
+        }
     }
 }

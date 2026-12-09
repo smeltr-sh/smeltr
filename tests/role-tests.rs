@@ -90,12 +90,10 @@ fn an_enrolled_worker_needs_neither_an_enrollment_code_nor_a_group() {
     // A worker that demands a code exits during startup, which the test above shows finishing well inside a second.
     // So this waits only long enough to outlast startup, and stops the moment the child settles it by exiting -- a
     // fixed sleep paid the whole wait even when the answer arrived immediately.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
-    let mut status = None;
-    while status.is_none() && std::time::Instant::now() < deadline {
-        status = child.try_wait().expect("poll smeltr");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let status = crate::harness::wait_for("the worker to exit", std::time::Duration::from_millis(750), || {
+        child.try_wait().expect("poll smeltr")
+    })
+    .ok();
     let still_running = status.is_none();
     let _ = child.kill();
     let _ = child.wait();
@@ -134,20 +132,20 @@ fn a_worker_without_a_leader_url_refuses_to_start() {
 fn needs_an_enrollment_code_is_exactly_the_absence_of_a_credential() {
     let dir = temp_dir("predicate");
     assert!(
-        smeltr::worker::needs_an_enrollment_code(&dir),
+        smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "an empty state dir has never enrolled"
     );
 
     std::fs::write(dir.join("credential.token"), "a-persisted-token").unwrap();
     assert!(
-        !smeltr::worker::needs_an_enrollment_code(&dir),
+        !smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "a persisted credential is what authenticates a worker from then on"
     );
 
     // A blank file is what a truncated write leaves behind, not a credential.
     std::fs::write(dir.join("credential.token"), "   \n").unwrap();
     assert!(
-        smeltr::worker::needs_an_enrollment_code(&dir),
+        smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "a blank credential file must not count as enrolled"
     );
 }

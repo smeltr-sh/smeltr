@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,68 +6,62 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpDestinationDto {
-    /// The whole address each request is POSTed to.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub zone_urls: BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     #[serde(default, skip_serializing_if = "RequestBodyDto::is_default")]
-    pub body: RequestBodyDto,
+    pub(crate) body: RequestBodyDto,
     /// `"json"` (default), `"text"` or `"bytes"`; bytes are not a JSON array's element.
     #[serde(default, skip_serializing_if = "FormatDto::is_default")]
-    pub format: FormatDto,
+    pub(crate) format: FormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub compression: CompressionDto,
+    field: Option<String>,
+    /// What `"text"` under `"lines"` does with a row that holds a line break. Absent is `"escape"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newlines: Option<NewlinesDto>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     /// Header name -> the credential holding its value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub credentials: BTreeMap<String, SecretRefDto>,
+    credentials: BTreeMap<String, SecretRefDto>,
     #[serde(flatten)]
-    pub tls: TlsDto,
+    tls: TlsDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
-    pub in_flight: InFlight,
+    pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "HttpRequestBytes::is_default")]
-    pub max_request_bytes: HttpRequestBytes,
-    /// Unset means the default, or one whole request if that is larger.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buffer_bytes: Option<BufferBytes>,
+    pub(crate) max_request_bytes: HttpRequestBytes,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub stall_after_secs: StallAfter,
+    pub(crate) stall_after_secs: StallAfter,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for HttpDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
-            body: _,
+            address,
+            body,
             format,
             field,
+            newlines,
             compression,
             headers,
             credentials,
             tls,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
             stall_after_secs,
             unknown: _,
         } = self;
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: Some(zone_urls),
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -75,7 +69,6 @@ impl DestinationSpec for HttpDestinationDto {
                 request_limits: (RequestBytes::MIN, RequestBytes::MAX),
                 request_what: "a request size",
                 limit_why: "a request is held whole in memory until the service answers it",
-                buffer_bytes: *buffer_bytes,
                 stall_after: *stall_after_secs,
             },
             errors,
@@ -86,8 +79,14 @@ impl DestinationSpec for HttpDestinationDto {
             field,
             errors,
         );
+        if newlines.is_some() && (*format != FormatDto::Text || *body != RequestBodyDto::Lines) {
+            errors.at("newlines").push(format!(
+                "destination {:?} names `newlines`, which only the \"text\" format under the body \"lines\" reads",
+                d.id
+            ));
+        }
         refuse_avro(*format, &d.id, errors);
-        check_http_compression(&d.id, compression, errors);
+        compression.check(&d.id, errors);
         check_http_headers(
             &format!("destination {:?}", d.id),
             headers,
@@ -98,52 +97,39 @@ impl DestinationSpec for HttpDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             body,
             format,
             field,
+            newlines,
             compression,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Http(HttpDestinationConfig {
-            zone_urls: zone_urls
-                .iter()
-                .map(|(zone, url)| (zone.clone(), as_parsed(url)))
-                .collect(),
             body: match body {
                 RequestBodyDto::Lines => RequestBody::Lines,
                 RequestBodyDto::JsonArray => RequestBody::JsonArray,
                 RequestBodyDto::Single => RequestBody::Single,
             },
             payload: to_payload(*format, field),
-            compression: compression.to_plan(),
+            newlines: to_newlines(*newlines),
+            gzip: compression.gzip(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            ..to_http_core(
-                as_parsed(url),
-                to_tls(tls, of, Side::Client),
-                in_flight,
-                max_request_bytes.0,
-                *buffer_bytes,
-                stall_after_secs,
-            )
+            ..to_http_core(address.to_address(), in_flight, max_request_bytes.0)
         })
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
@@ -158,7 +144,7 @@ impl DestinationSpec for HttpDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

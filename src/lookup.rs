@@ -20,12 +20,15 @@ use std::path::{Path, PathBuf};
 use ipnetwork::IpNetwork;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 
+use crate::config_file::LookupPath;
 use crate::core::batch::Batch;
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
 use crate::core::id::SlotId;
 use crate::format::csv_scan;
+use crate::format::spread::sniff_scalar;
+use crate::format::tag::{Suggestion, Tag};
 use crate::ops::convert::{parse_bool, parse_f64, parse_i64};
 use crate::ops::timeparse;
 use crate::plan::compile::Output;
@@ -81,6 +84,69 @@ const SECTIONS: usize = 7;
 /// it with, so it is checked cell by cell.
 const FITS: [(u32, DataType); 3] = [(1, DataType::I64), (2, DataType::F64), (4, DataType::Bool)];
 const ALL_FIT: u32 = 1 | 2 | 4;
+
+/// Clears from `fit` the bit of each `FITS` type `cell` does not read as.
+fn narrow(fit: &mut u32, cell: &str) {
+    for (bit, ty) in &FITS {
+        if *fit & bit != 0 && !fits(cell, ty, None) {
+            *fit &= !bit;
+        }
+    }
+}
+
+/// Whether `ty` is one of the `FITS` types `fit` holds.
+fn fits_all(fit: u32, ty: &DataType) -> bool {
+    FITS.iter().any(|(bit, t)| t == ty && fit & bit != 0)
+}
+
+/// A column's or path's guessed type, built from every value it holds: the type the values suggest, as a preview
+/// suggests one (`tag::Suggestion`), when every value reads as it, so a compile never refuses a guess; otherwise `str`.
+/// A guess is never a datetime, whose fit depends on the format a lookup reads it with.
+pub(crate) struct Guess {
+    seen: Suggestion,
+    fit: u32,
+}
+
+impl Default for Guess {
+    fn default() -> Guess {
+        Guess {
+            seen: Suggestion::default(),
+            fit: ALL_FIT,
+        }
+    }
+}
+
+impl Guess {
+    /// Adds a CSV cell, whose text suggests the type it reads as.
+    fn saw_text(&mut self, cell: &str) {
+        // No type is left that every cell reads as, so the guess is `str` and no later cell can change it.
+        if self.fit == 0 {
+            return;
+        }
+        narrow(&mut self.fit, cell);
+        self.seen.saw(&sniff_scalar(cell.trim().as_bytes()));
+    }
+
+    /// Adds an MMDB value, which has a type of its own.
+    pub(crate) fn saw(&mut self, value: &Tag<'_>) {
+        self.seen.saw(value);
+    }
+
+    /// The guessed type.
+    pub(crate) fn ty(&self) -> DataType {
+        match self.seen.suggest() {
+            ty if fits_all(self.fit, &ty) => ty,
+            _ => DataType::Str,
+        }
+    }
+}
+
+/// A column of a lookup file, or a path in its records, and the type its values are guessed to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guessed {
+    pub name: String,
+    pub ty: DataType,
+}
 /// Magic, match kind, key column, width, rows, text length, each section's length, the 64-bit ones as two words,
 /// then the CRC-32 of everything after the header: damage that stays in bounds still changes it.
 const HEADER_WORDS: usize = 2 + 4 + 2 + 2 * SECTIONS + 1;
@@ -318,7 +384,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 impl RowTable {
     /// A table already in memory: `LookupSource::Inline`'s.
-    pub fn build(
+    pub(crate) fn build(
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
         key_column: &str,
@@ -340,7 +406,7 @@ impl RowTable {
     /// in errors. `stored` is the file's place in the lookup store, when it has one: its index is kept beside it. A
     /// file is a whole document read once, so the first line names the columns, unlike `ParserKind::Csv` over `_raw`,
     /// where every line is a record. Quoting is `format::csv_scan`'s RFC 4180.
-    pub fn from_csv(
+    pub(crate) fn from_csv(
         shown: &str,
         file: memmap2::Mmap,
         stored: Option<&Path>,
@@ -358,7 +424,7 @@ impl RowTable {
         {
             return RowTable::open(headers, Some(file), index, match_kind, key);
         }
-        let lines = csv_rows(shown, &file[rest..], delimiter)?;
+        let lines = csv_rows(shown, &file, rest, delimiter)?;
         let mut cells = CellsBuilder::default();
         for (i, fields) in lines.enumerate() {
             let fields = fields?;
@@ -370,18 +436,14 @@ impl RowTable {
         let built = index(match_kind, key, headers.len(), &file, cells)?;
         // A store that refuses the index costs every later compile a build, not this one its table.
         // Every compile that opens the file meets the same refusal, so it is said once per change and on the interval.
-        static NOT_KEPT: std::sync::Mutex<crate::logs::Relog> = std::sync::Mutex::new(crate::logs::Relog::new());
+        static NOT_KEPT: crate::sync::Mutex<crate::logs::Relog> = crate::sync::Mutex::new(crate::logs::Relog::new());
         let index = match kept.map(|at| store::derive(&at, &built)) {
             Some(Ok(index)) => {
-                NOT_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                NOT_KEPT.lock().clear();
                 index
             }
             Some(Err(e)) => {
-                if let Some(error) = NOT_KEPT
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .fail_due(e.to_string())
-                {
+                if let Some(error) = NOT_KEPT.lock().fail_due(e.to_string()) {
                     tracing::warn!(name: "index_not_kept", target: "pipelines", file = shown, error, "a lookup file's index could not be stored, so it is built again at every compile");
                 }
                 anon(&built)?
@@ -424,24 +486,24 @@ impl RowTable {
         View::of(text, &self.index, &self.layout, self.match_kind, self.regex.as_ref()).expect("checked at open")
     }
 
-    pub fn column(&self, name: &str) -> Option<usize> {
+    pub(crate) fn column(&self, name: &str) -> Option<usize> {
         self.headers.iter().position(|h| h == name)
     }
 
     /// Every cell of column `col`, top to bottom.
-    pub fn cells(&self, col: usize) -> impl Iterator<Item = &str> {
+    pub(crate) fn cells(&self, col: usize) -> impl Iterator<Item = &str> {
         let cells = self.view().cells;
         (0..self.layout.rows).map(move |r| std::str::from_utf8(cells.get(r, col)).unwrap_or("\u{fffd}"))
     }
 
-    pub fn row_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> usize {
         self.layout.rows
     }
 
     /// Whether every cell of column `col` is known to read as `ty`, without reading them. `false` says nothing.
-    pub fn all_fit(&self, col: usize, ty: &DataType) -> bool {
-        let fit = self.view().types[col];
-        FITS.iter().any(|(bit, t)| t == ty && fit & bit != 0)
+    pub(crate) fn all_fit(&self, col: usize, ty: &DataType) -> bool {
+        fits_all(self.view().types[col], ty)
     }
 }
 
@@ -639,12 +701,7 @@ fn index(
         .map(|col| {
             let mut fit = ALL_FIT;
             for row in 0..rows as usize {
-                let cell = std::str::from_utf8(view.get(row, col)).unwrap_or_default();
-                for (bit, ty) in &FITS {
-                    if fit & bit != 0 && !fits(cell, ty, None) {
-                        fit &= !bit;
-                    }
-                }
+                narrow(&mut fit, std::str::from_utf8(view.get(row, col)).unwrap_or_default());
                 if fit == 0 {
                     break;
                 }
@@ -733,28 +790,11 @@ fn check_width(row: usize, fields: usize, width: usize) -> Result<(), LookupErro
     )))
 }
 
-/// Resolve a lookup table's `path` as its config wrote it, against the bundle that declared it.
-///
-/// A lookup table's `path` is an arbitrary string in the config file, and the file's contents come straight back out
-/// through the table's output fields. Without this, anyone who can write a pipeline could read any file the process
-/// can — `/etc/passwd` parses as a perfectly good colon-delimited table — turning "can edit a pipeline" into "can
-/// read the secrets encryption key, the TLS key, and every other tenant's config".
-///
-/// The file travels in the repository beside the config naming it, so the same text has to work at whatever absolute
-/// path the leader and each worker checked the commit out to. It resolves against `at` -- the directory of the
-/// `lookup-tables.json` that declared this table, so a table in `shared/` names a file in `shared/` and a group's
-/// names one in its own subtree -- and must stay inside that bundle's `lookups/`, where the GUI's upload endpoint
-/// writes these files.
-///
-/// Both sides are canonicalized before comparing, so `..` segments and symlinks out of `lookups/` are resolved away
-/// rather than trusted — the same reason `leader::git::repo_path` validates before joining. A missing file is
-/// "couldn't read", not a policy error: the author's mistake is a typo.
-///
-/// An absolute path is refused: a table's file is committed beside the config that names it, so there is no lookup
-/// file a deployment holds and the commit does not.
-pub fn resolve_lookup_path(path: &str, at: &Path) -> Result<PathBuf, LookupError> {
-    check_relative(path)?;
-    let real = std::fs::canonicalize(at.join(path))
+/// Resolve a lookup table's `path` as its config wrote it, against `at`, the directory of the `lookup-tables.json` that
+/// declared the table. The file is canonicalized and must stay inside `at`'s `lookups/`, so a link there cannot lead
+/// out of it. A missing file is reported as unreadable, not as a refused path: the likeliest cause is a typo.
+pub(crate) fn resolve_lookup_path(path: &LookupPath, at: &Path) -> Result<PathBuf, LookupError> {
+    let real = std::fs::canonicalize(at.join(&**path))
         .map_err(|e| LookupError(format!("couldn't read lookup file `{path}`: {e}")))?;
     let root = std::fs::canonicalize(at)
         .map_err(|e| LookupError(format!("couldn't read the bundle directory {}: {e}", at.display())))?;
@@ -770,61 +810,67 @@ pub fn resolve_lookup_path(path: &str, at: &Path) -> Result<PathBuf, LookupError
     )))
 }
 
-/// A lookup path names a file inside the bundle that declared the table, so an absolute one names a file that
-/// travels with nothing. Checked wherever a path is resolved, on disk or in a commit.
-pub fn check_relative(path: &str) -> Result<(), LookupError> {
-    if Path::new(path).is_absolute() {
-        return Err(LookupError(format!(
-            "lookup file `{path}` is an absolute path. A table's file is committed beside the config that names \
-             it, so name it relative to that bundle -- `lookups/<name>` is what an upload hands back"
-        )));
-    }
-    Ok(())
-}
-
-/// A lookup table file's headers, every row checked and none kept: what an upload needs to know of a table that may
-/// be gigabytes.
-pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<String>, LookupError> {
+/// A lookup table file's columns, each with the type its cells are guessed to have, every row checked and none kept:
+/// what an upload needs to know of a table that may be gigabytes.
+pub fn csv_columns(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<Guessed>, LookupError> {
     let (headers, rest) = csv_header(shown, bytes, delimiter)?;
-    for line in csv_rows(shown, &bytes[rest..], delimiter)? {
-        line?;
-    }
-    Ok(headers)
-}
-
-/// A lookup file's headers, from its first line that is not blank, and where the rest begins. Only that line is read.
-fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, usize), LookupError> {
-    let mut at = 0;
-    while at < bytes.len() {
-        let end = bytes[at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |n| at + n + 1);
-        let line = std::str::from_utf8(&bytes[at..end])
-            .map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
-        if !line.trim().is_empty() {
-            let fields = csv_scan::split_line(line.as_bytes(), delimiter)
-                .ok_or_else(|| LookupError(format!("lookup file `{shown}` line 1: malformed quoting")))?;
-            return Ok((fields.iter().map(|f| f.text.to_string()).collect(), end));
+    let mut guesses: Vec<Guess> = headers.iter().map(|_| Guess::default()).collect();
+    for line in csv_rows(shown, bytes, rest, delimiter)? {
+        for (guess, field) in guesses.iter_mut().zip(&line?) {
+            guess.saw_text(&field.text);
         }
-        at = end;
     }
-    Err(LookupError(format!("lookup file `{shown}` is empty")))
+    Ok(headers
+        .into_iter()
+        .zip(guesses)
+        .map(|(name, guess)| Guessed { name, ty: guess.ty() })
+        .collect())
 }
 
-/// A lookup file's lines after its header, `rows`, each split into its fields. Blank lines are skipped.
+/// A lookup file's headers, from its first record that is not blank, and where the rest begins: the byte, and the
+/// line it is on. Only that record is read.
+fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, Rest), LookupError> {
+    // A spreadsheet's "CSV UTF-8" export starts with a byte order mark, which is not part of the first column's name.
+    let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut records = csv_scan::Records::new(&bytes[bom..], 1, delimiter);
+    let Some((line, fields)) = records.next() else {
+        return Err(LookupError(format!("lookup file `{shown}` is empty")));
+    };
+    let Some(fields) = fields else {
+        std::str::from_utf8(&bytes[bom..])
+            .map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
+        return Err(LookupError(format!(
+            "lookup file `{shown}` line {line}: malformed quoting"
+        )));
+    };
+    let rest = Rest {
+        at: (bom + records.at).min(bytes.len()),
+        line: records.line,
+    };
+    Ok((fields.iter().map(|f| f.text.to_string()).collect(), rest))
+}
+
+/// Where a lookup file's rows begin: the byte, and the line it is on.
+#[derive(Clone, Copy)]
+struct Rest {
+    at: usize,
+    line: usize,
+}
+
+/// A lookup file's records from `rest`, each split into its fields. Blank records are skipped.
 fn csv_rows<'b>(
     shown: &str,
-    rows: &'b [u8],
+    bytes: &'b [u8],
+    rest: Rest,
     delimiter: u8,
 ) -> Result<impl Iterator<Item = Result<Vec<csv_scan::Field<'b>>, LookupError>>, LookupError> {
-    let text =
+    let rows = &bytes[rest.at..];
+    let rows =
         std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
     let shown = shown.to_string();
-    let lines = text.lines().filter(|l| !l.trim().is_empty()).enumerate();
-    Ok(lines.map(move |(n, line)| {
-        csv_scan::split_line(line.as_bytes(), delimiter)
-            .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {}: malformed quoting", n + 2)))
+    let records = csv_scan::Records::of_text(rows, rest.line, delimiter);
+    Ok(records.map(move |(line, fields)| {
+        fields.ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
     }))
 }
 
@@ -832,17 +878,17 @@ fn csv_rows<'b>(
 /// value, in `outputs` order. `None` writes null.
 #[derive(Clone, Debug)]
 pub struct Lookup {
-    pub table: std::sync::Arc<Table>,
-    pub multiplicity: Multiplicity,
-    pub defaults: Vec<Option<String>>,
+    pub(crate) table: std::sync::Arc<Table>,
+    pub(crate) multiplicity: Multiplicity,
+    pub(crate) defaults: Vec<Option<String>>,
 }
 
 /// Whether `text` reads as a value of `ty`, by the same reading the convert pass after a call gives it: a declared parser field's
 /// for a number or bool, `parseTime`'s for a datetime. `Str` takes anything. The bundle loader asks this of a
 /// default and the compiler of every cell in a typed row-table column, so what a worker converts always fits.
-pub fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
+pub(crate) fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool {
     match ty {
-        DataType::Str => true,
+        DataType::Str | DataType::Variant => true,
         DataType::I64 => parse_i64(text).is_some(),
         DataType::F64 => parse_f64(text).is_some(),
         DataType::Bool => parse_bool(text).is_some(),
@@ -857,7 +903,7 @@ pub fn fits(text: &str, ty: &DataType, time_source: Option<&TimeSource>) -> bool
 /// A loaded, ready-to-query table — `LookupSource` after compile-time loading, the same "resolve once, never touch the
 /// filesystem again" shape a Grok parse's `matcher: Option<Arc<Matcher>>` already has.
 #[derive(Debug)]
-pub enum Table {
+pub(crate) enum Table {
     Row(RowTable),
     Mmdb(mmdb::MmdbTable),
 }
@@ -901,15 +947,14 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
 }
 
 /// Accumulates one output field's column, in whichever shape `Multiplicity` calls for: `Scalar` pushes at most one
-/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements are
-/// held as text until `finish`, since a batch can match more rows than it has and the child column is sized by its
-/// element count.
+/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements go
+/// into a child column that grows with them, since a row can match several rows of the table, so a batch can yield
+/// more elements than it has rows.
 enum OutBuilder {
     Scalar(StrBuilder),
     Array {
-        /// Every element's bytes, back to back, and where each ends.
-        data: Vec<u8>,
-        ends: Vec<u32>,
+        elements: StrBuilder,
+        /// Where each row's elements start in `elements`, then where the last row's end.
         offsets: Vec<u32>,
     },
 }
@@ -918,8 +963,7 @@ impl OutBuilder {
     fn new(pool: &mut BufferPool, rows: usize, all: bool) -> OutBuilder {
         if all {
             OutBuilder::Array {
-                data: Vec::new(),
-                ends: Vec::new(),
+                elements: StrBuilder::growing_with(pool, VarType::Str, rows, 0),
                 offsets: vec![0u32; rows + 1],
             }
         } else {
@@ -936,46 +980,34 @@ impl OutBuilder {
     }
 
     /// Ends one row for an `Array` builder: `values` is every matched row's text for this field, in match order
-    /// (already `Best`/`First`/ `All`-filtered by the caller); an empty slice with `default` set pushes that one value
-    /// instead, matching `Scalar`'s own miss behavior — otherwise the row's array is simply empty (present, not null:
-    /// "an absent value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
-    fn push_array_row(&mut self, row: usize, values: &[&[u8]], default: Option<&[u8]>) {
-        let OutBuilder::Array { data, ends, offsets } = self else {
+    /// (already `Best`/`First`/`All`-filtered by the caller); with no values and `default` set, it pushes that one
+    /// value instead, as `Scalar` does on a miss; otherwise the row's array is empty (present, not null: "an absent
+    /// value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
+    fn push_array_row<'v>(
+        &mut self,
+        pool: &mut BufferPool,
+        row: usize,
+        values: impl ExactSizeIterator<Item = &'v [u8]>,
+        default: Option<&'v [u8]>,
+    ) {
+        let OutBuilder::Array { elements, offsets } = self else {
             unreachable!("Array/Scalar never mixed for one field");
         };
-        let mut push = |v: &[u8]| {
-            data.extend_from_slice(v);
-            ends.push(data.len() as u32);
-        };
-        if values.is_empty() {
-            if let Some(d) = default {
-                push(d);
-            }
-        } else {
-            for v in values {
-                push(v);
-            }
+        let miss = default.filter(|_| values.len() == 0);
+        let count = u32::try_from(values.len() + usize::from(miss.is_some())).ok();
+        for v in values.chain(miss) {
+            elements.push_grow(pool, v);
         }
-        offsets[row + 1] = offsets[row]
-            + if values.is_empty() {
-                u32::from(default.is_some())
-            } else {
-                values.len() as u32
-            };
+        offsets[row + 1] = count
+            .and_then(|n| offsets[row].checked_add(n))
+            .expect("a list column holds at most u32::MAX elements");
     }
 
     /// `live[r]` false makes row `r` null: a row the guard masks takes nothing, not an empty array.
     fn finish(self, pool: &mut BufferPool, live: &[bool]) -> Column {
         match self {
             OutBuilder::Scalar(b) => b.finish(),
-            OutBuilder::Array { data, ends, offsets } => {
-                let mut child = StrBuilder::new(pool, VarType::Str, ends.len());
-                child.reserve(pool, data.len());
-                let mut start = 0;
-                for &end in &ends {
-                    child.push(&data[start..end as usize]);
-                    start = end as usize;
-                }
+            OutBuilder::Array { elements, offsets } => {
                 let rows = offsets.len() - 1;
                 let mut buf = pool.take(offsets.len() * 4);
                 buf.as_mut_slice::<u32>().copy_from_slice(&offsets);
@@ -983,7 +1015,7 @@ impl OutBuilder {
                 for (r, &l) in live.iter().enumerate() {
                     validity.set_valid(r, l);
                 }
-                Column::list_from_parts(buf, child.finish(), validity, rows)
+                Column::list_from_parts(buf, elements.finish_growing(), validity, rows)
             }
         }
     }
@@ -993,7 +1025,7 @@ impl OutBuilder {
 /// multiplicity, and write each of `outputs`' matched column or path, as text, straight into its own slot. A row with
 /// no match writes that output's own default, or null (an empty array under `All`), never an exception, as an absent
 /// JSON key does. Only the rows `live` selects (`spread::selected`) are looked up.
-pub fn run(
+pub(crate) fn run(
     input: SlotId,
     lookup: &Lookup,
     outputs: &[Output],
@@ -1039,7 +1071,7 @@ pub fn run(
         if !live {
             for builder in &mut builders {
                 match all {
-                    true => builder.push_array_row(row, &[], None),
+                    true => builder.push_array_row(pool, row, std::iter::empty(), None),
                     false => builder.push_scalar(pool, None),
                 }
             }
@@ -1060,8 +1092,8 @@ pub fn run(
                     };
                     let default = defaults[i].as_deref().map(str::as_bytes);
                     if all {
-                        let values: Vec<&[u8]> = indices.iter().map(|&r| t.cells.get(r, col_idx)).collect();
-                        builder.push_array_row(row, &values, default);
+                        let values = indices.iter().map(|&r| t.cells.get(r, col_idx));
+                        builder.push_array_row(pool, row, values, default);
                     } else {
                         let value = indices.first().map(|&r| t.cells.get(r, col_idx)).or(default);
                         builder.push_scalar(pool, value);
@@ -1085,8 +1117,7 @@ pub fn run(
                         // Multiplicity is moot for Mmdb (its trie finds at most one record) -- `plan::compile` rejects
                         // `All` for this source as a compile error, so this arm is unreachable in practice; kept
                         // exhaustive rather than assumed away.
-                        let texts: Vec<&[u8]> = value.into_iter().collect();
-                        builder.push_array_row(row, &texts, default);
+                        builder.push_array_row(pool, row, value.into_iter(), default);
                     } else {
                         builder.push_scalar(pool, value.or(default));
                     }
@@ -1106,6 +1137,7 @@ mod tests {
     use super::*;
     use crate::core::batch::{SLOT_RAW, raw_layout};
     use crate::core::column::{StrBuilder as SB, VarType as VT};
+    use crate::core::id::Id;
     use Multiplicity::{All, Best};
 
     fn seed_str_slot(pool: &mut BufferPool, batch: &mut Batch, slot: SlotId, values: &[Option<&str>]) {
@@ -1191,6 +1223,54 @@ mod tests {
         let t = csv("t.csv", b"code,message\n200,ok\n404,not found\n").unwrap();
         assert_eq!(t.headers, vec!["code", "message"]);
         assert_eq!(rows_of(&t), vec![vec!["200", "ok"], vec!["404", "not found"]]);
+    }
+
+    #[test]
+    fn a_csv_s_byte_order_mark_is_not_part_of_its_first_column() {
+        let text = b"\xEF\xBB\xBFip,region\n10.0.0.1,east\n";
+        let t = RowTable::from_csv("t.csv", mapped(text), None, b',', "ip", MatchKind::Exact).unwrap();
+        assert_eq!(t.headers, vec!["ip", "region"]);
+        assert_eq!(
+            csv_columns("t.csv", b"\xEF\xBB\xBFip,region\n", b',')
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>(),
+            vec!["ip", "region"]
+        );
+    }
+
+    /// A quoted cell may hold a line end, and an error names the line its record starts on, blank lines counted.
+    #[test]
+    fn a_quoted_cell_may_hold_a_line_end() {
+        let t = csv("t.csv", b"k,note\r\na,\"line one\r\nline two\"\r\nb,x\r\n").unwrap();
+        assert_eq!(rows_of(&t), vec![vec!["a", "line one\r\nline two"], vec!["b", "x"]]);
+        let err = csv_columns("t.csv", b"k,v\n\n\"a\nb\",1\n\nc,\"open\n", b',').unwrap_err();
+        assert_eq!(err.0, "lookup file `t.csv` line 6: malformed quoting");
+    }
+
+    /// A column is guessed the type all its cells read as, and `str` when any cell, a blank one included, does not
+    /// read as it, or when no cell suggests a type.
+    #[test]
+    fn a_csv_column_is_guessed_the_type_every_cell_reads_as() {
+        let text = b"s,i,f,b,zip,gap,mixed\na,1,1.5,true,00501,1,1\nb,-2,2,false,12345,,x\n";
+        let guessed: Vec<(String, DataType)> = csv_columns("t.csv", text, b',')
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.ty))
+            .collect();
+        let want = [
+            ("s", DataType::Str),
+            ("i", DataType::I64),
+            ("f", DataType::F64),
+            ("b", DataType::Bool),
+            ("zip", DataType::Str),
+            ("gap", DataType::Str),
+            ("mixed", DataType::Str),
+        ];
+        assert_eq!(guessed, want.map(|(n, t)| (n.to_string(), t)));
+        let only_header = csv_columns("t.csv", b"k\n", b',').unwrap();
+        assert_eq!(only_header[0].ty, DataType::Str, "no cell suggests nothing");
     }
 
     #[test]
@@ -1308,7 +1388,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
         run_on(
             &table,
             Best,
@@ -1341,7 +1421,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
 
         let mut b = Column::alloc(&mut pool, &DataType::Bool, 1);
         bits::set_row(b.bool_mut().unwrap().values, 0, true);
@@ -1391,7 +1471,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
         run_on(&table, All, &[("zone", out_slot, None)], &mut batch, &mut pool);
         let col = batch.peek(out_slot);
         assert_eq!(col.data_type(), DataType::Array(Box::new(DataType::Str)));
@@ -1406,6 +1486,24 @@ mod tests {
         );
         assert_eq!(list_row(col, 1), Vec::<String>::new());
         batch.reclaim(&mut pool);
+    }
+
+    /// An `All` output's elements are charged to the pool's budget as they are pushed, not only once the column is
+    /// done.
+    #[test]
+    fn an_all_output_s_elements_are_charged_as_they_are_pushed() {
+        let budget = crate::core::buffer::MemoryBudget::new(64 << 20);
+        let mut pool = BufferPool::with_budget(budget.clone());
+        let mut out = OutBuilder::new(&mut pool, 2, true);
+        let cell = [b'x'; 1024];
+        let values = vec![&cell[..]; 1024];
+        out.push_array_row(&mut pool, 0, values.into_iter(), None);
+        assert!(budget.used() >= 1 << 20, "{} bytes charged", budget.used());
+        out.push_array_row(&mut pool, 1, std::iter::empty(), Some(b"miss"));
+        let col = out.finish(&mut pool, &[true, true]);
+        assert_eq!(list_row(&col, 0).len(), 1024);
+        assert_eq!(list_row(&col, 1), ["miss"]);
+        col.reclaim(&mut pool);
     }
 
     /// Row `row` of an `Array(Str)` column as text.
@@ -1434,7 +1532,7 @@ mod tests {
             seed_str_slot(&mut pool, &mut batch, SLOT_RAW, &[Some("10.1.2.3"), Some("172.16.0.1")]);
             let t = RowTable::build(vec!["net".into(), "zone".into()], rows.clone(), "net", MatchKind::Cidr).unwrap();
             let table = std::sync::Arc::new(Table::Row(t));
-            let out_slot: SlotId = raw_layout().len();
+            let out_slot: SlotId = SlotId::at(raw_layout().len());
             run_on(&table, multiplicity, &[("zone", out_slot, None)], &mut batch, &mut pool);
             let col = batch.peek(out_slot);
             let got: Vec<String> = if multiplicity == Multiplicity::All {
@@ -1476,7 +1574,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
         run_on(&table, All, &[("zone", out_slot, None)], &mut batch, &mut pool);
         let col = batch.peek(out_slot);
         assert_eq!(list_row(col, 0), ["wide", "site", "any6"]);
@@ -1507,7 +1605,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
         run_on(
             &table,
             Best,
@@ -1538,7 +1636,7 @@ mod tests {
         )
         .unwrap();
         let table = std::sync::Arc::new(Table::Row(t));
-        let out_slot: SlotId = raw_layout().len();
+        let out_slot: SlotId = SlotId::at(raw_layout().len());
         run_on(&table, Best, &[("agent", out_slot, None)], &mut batch, &mut pool);
         assert_eq!(batch.peek(out_slot).var().unwrap().get(0), b"Chrome Mobile");
         batch.reclaim(&mut pool);
@@ -1558,8 +1656,8 @@ mod tests {
         )))
         .unwrap();
         let table = std::sync::Arc::new(Table::Mmdb(m));
-        let country_slot: SlotId = raw_layout().len();
-        let city_slot = country_slot + 1;
+        let country_slot: SlotId = SlotId::at(raw_layout().len());
+        let city_slot = SlotId::at(country_slot.index() + 1);
         run_on(
             &table,
             Multiplicity::Best,
@@ -1582,6 +1680,10 @@ mod tests {
 
     // -- allowed roots -------------------------------------------------------
 
+    fn in_lookups(path: &str) -> LookupPath {
+        LookupPath::try_from(path.to_string()).unwrap()
+    }
+
     fn temp_dir_for(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("smeltr-roots-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1598,7 +1700,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the upload endpoint creates this directory the same way");
         let file = dir.join("allowed-roots-probe.csv");
         std::fs::write(&file, "a\n1\n").unwrap();
-        let resolved = resolve_lookup_path("lookups/allowed-roots-probe.csv", &bundle);
+        let resolved = resolve_lookup_path(&in_lookups("lookups/allowed-roots-probe.csv"), &bundle);
         std::fs::remove_file(&file).ok();
         resolved.expect("a lookup file where uploads land must resolve");
     }
@@ -1609,23 +1711,9 @@ mod tests {
     fn a_missing_file_reports_that_rather_than_a_policy_error() {
         let bundle = temp_dir_for("missing");
         std::fs::create_dir_all(&bundle).unwrap();
-        let err = resolve_lookup_path("lookups/nope.csv", &bundle).expect_err("a missing file is an error");
+        let err =
+            resolve_lookup_path(&in_lookups("lookups/nope.csv"), &bundle).expect_err("a missing file is an error");
         assert!(err.0.contains("couldn't read lookup file"), "{}", err.0);
-    }
-
-    /// A table's file is committed beside the config that names it, so there is no lookup file a deployment holds
-    /// and the commit does not.
-    #[test]
-    fn an_absolute_path_is_refused() {
-        let bundle = temp_dir_for("absolute");
-        std::fs::create_dir_all(&bundle).unwrap();
-        let file = bundle.join("geo.csv");
-        std::fs::write(&file, "a\n1\n").unwrap();
-
-        let err = resolve_lookup_path(file.to_str().unwrap(), &bundle)
-            .expect_err("absolute is refused however readable the file is");
-        assert!(err.0.contains("absolute path"), "{}", err.0);
-        assert!(err.0.contains("lookups/<name>"), "{}", err.0);
     }
 
     /// A stored file's index is built once and kept beside it; a later table maps it, and one that does not read
@@ -1696,28 +1784,11 @@ mod tests {
             std::fs::write(root.join("lookups").join("geo.csv"), "a\n1\n").unwrap();
         }
 
-        let on_leader = resolve_lookup_path("lookups/geo.csv", &leader).unwrap();
-        let on_worker = resolve_lookup_path("lookups/geo.csv", &worker).unwrap();
+        let on_leader = resolve_lookup_path(&in_lookups("lookups/geo.csv"), &leader).unwrap();
+        let on_worker = resolve_lookup_path(&in_lookups("lookups/geo.csv"), &worker).unwrap();
         assert_ne!(on_leader, on_worker, "two checkouts, two files");
         assert!(on_leader.starts_with(std::fs::canonicalize(&leader).unwrap()));
         assert!(on_worker.starts_with(std::fs::canonicalize(&worker).unwrap()));
-    }
-
-    /// The confinement a relative path gets: the `lookups/` of its own bundle, the `at` directory `resolve_lookup_path`
-    /// was given. A shared table naming `../groups/west/secret.csv` is refused even though both are inside the same
-    /// repository.
-    #[test]
-    fn a_relative_path_that_climbs_out_of_its_bundle_is_refused() {
-        let repo = temp_dir_for("climb");
-        let shared = repo.join("shared");
-        let group = repo.join("groups").join("west");
-        std::fs::create_dir_all(&shared).unwrap();
-        std::fs::create_dir_all(&group).unwrap();
-        std::fs::write(group.join("secret.csv"), "a\n1\n").unwrap();
-
-        let err = resolve_lookup_path("../groups/west/secret.csv", &shared)
-            .expect_err("a relative path is confined by the bundle that declared it");
-        assert!(err.0.contains("outside the `lookups/` folder"), "{}", err.0);
     }
 
     /// A file in `lookups/` that is a link to one elsewhere in the bundle -- among the samples, say -- is refused:
@@ -1733,7 +1804,8 @@ mod tests {
         std::fs::remove_file(&link).ok();
         std::os::unix::fs::symlink("../samples/users.csv", &link).unwrap();
 
-        let err = resolve_lookup_path("lookups/users.csv", &bundle).expect_err("the link leads out of lookups/");
+        let err =
+            resolve_lookup_path(&in_lookups("lookups/users.csv"), &bundle).expect_err("the link leads out of lookups/");
         assert!(err.0.contains("outside the `lookups/` folder"), "{}", err.0);
     }
 }

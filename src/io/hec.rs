@@ -5,41 +5,88 @@
 //! else as its JSON. What the envelope files the event under rides with the record as its `__source` fields. The raw
 //! endpoint takes a record per line, each filed under what the request's query names.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::framing::Framed;
+use super::{Meta, RecordChunk, SourceColumn, elastic_receiver, otlp};
+use crate::core::column::DataType;
 use crate::format::json_scan::{Malformed, Next, Reader};
 
 /// Where a HEC receiver answers whether it takes requests, as Splunk does.
-pub const HEALTH_PATH: &str = "/services/collector/health";
+pub(crate) const HEALTH_PATH: &str = "/services/collector/health";
 
 /// What an event is filed under, each by the `__source` field it is read as: `SourceRecord::headers` carries them.
 /// `host`, `source`, `sourcetype` and `index` are text; `time` is microseconds since the epoch as decimal text; and
 /// `fields` is in `core::variant`'s encoding.
-pub type Filed = Vec<(String, Vec<u8>)>;
+pub(crate) type Filed = Vec<(String, Vec<u8>)>;
 
 /// The keys of [`Filed`] that are text, as the envelope and the raw endpoint's query name them.
-pub const NAMED: [&str; 4] = ["host", "source", "sourcetype", "index"];
-pub const TIME: &str = "time";
-pub const FIELDS: &str = "fields";
+pub(crate) const NAMED: [&str; 4] = ["host", "source", "sourcetype", "index"];
+pub(crate) const TIME: &str = "time";
+/// The key an OTLP or remote_write request's payload files its content type under, by which transform decodes it.
+pub(crate) const CONTENT_TYPE: &str = "content-type";
+pub(crate) const FIELDS: &str = "fields";
+
+/// Each key of [`Filed`], as the `__source` field it is read as. The content type is read by transform's decoding,
+/// not by a pipeline.
+const FILED_AS: [(&str, &str, DataType); 13] = [
+    ("host", "__source.host", DataType::Str),
+    ("source", "__source.source", DataType::Str),
+    ("sourcetype", "__source.sourcetype", DataType::Str),
+    ("index", "__source.index", DataType::Str),
+    (TIME, "__source.time", DataType::DateTime),
+    (FIELDS, "__source.fields", DataType::Variant),
+    (elastic_receiver::ID, "__source.id", DataType::Str),
+    (elastic_receiver::PIPELINE, "__source.pipeline", DataType::Str),
+    (otlp::RESOURCE, "__source.resource", DataType::Variant),
+    (otlp::SCOPE_NAME, "__source.scope.name", DataType::Str),
+    (otlp::SCOPE_VERSION, "__source.scope.version", DataType::Str),
+    (otlp::SCOPE_ATTRIBUTES, "__source.scope.attributes", DataType::Variant),
+    (CONTENT_TYPE, CONTENT_TYPE, DataType::Str),
+];
+
+/// `chunk` with what each of its rows is filed under, `filed`, as its `__source` fields: a field for each key any row
+/// is filed under, null in a row filed under no such key.
+pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> RecordChunk {
+    fn at<'a>(filed: &'a Filed, key: &str) -> Option<&'a [u8]> {
+        filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+    }
+    for (key, name, data_type) in &FILED_AS {
+        if !filed.iter().any(|f| at(f, key).is_some()) {
+            continue;
+        }
+        let values = filed.iter().map(|under| match (at(under, key), data_type) {
+            (None, _) => Meta::Null,
+            (Some(time), DataType::DateTime) => {
+                (std::str::from_utf8(time).ok().and_then(|t| t.parse().ok())).map_or(Meta::Null, Meta::Time)
+            }
+            (Some(object), DataType::Variant) => Meta::Variant(object, false),
+            (Some(text), _) => Meta::Str(text),
+        });
+        chunk = chunk.with_source(SourceColumn::of(name, data_type.clone(), values));
+    }
+    chunk
+}
 
 /// Why HEC refuses a body: its code, its text, and the envelope it refuses, counted from 0.
 #[derive(Debug, PartialEq)]
-pub struct Invalid {
-    pub code: u16,
-    pub text: &'static str,
-    pub event: Option<usize>,
+pub(crate) struct Invalid {
+    pub(crate) code: u16,
+    pub(crate) text: &'static str,
+    pub(crate) event: Option<usize>,
 }
 
 impl Invalid {
-    pub const NO_DATA: Invalid = Invalid {
+    pub(crate) const NO_DATA: Invalid = Invalid {
         code: 5,
         text: "No data",
         event: None,
     };
 
-    pub const NO_CHANNEL: Invalid = Invalid {
+    pub(crate) const NO_CHANNEL: Invalid = Invalid {
         code: 10,
         text: "Data channel is missing",
         event: None,
@@ -58,63 +105,61 @@ impl Invalid {
     }
 }
 
-/// The envelopes of an event endpoint's body, cut one at a time as they are taken.
-#[derive(Debug)]
-pub struct Events {
-    body: String,
-    /// Where the next envelope starts.
-    at: usize,
-    /// The number of the next envelope.
-    n: usize,
+/// The payloads framed from an event endpoint's body when it was read, and what each is filed under.
+pub(crate) struct Events {
+    framed: Framed,
+    filed: Vec<Filed>,
 }
 
 impl Events {
     /// `body`'s envelopes, or why HEC refuses it. Every envelope is read here, so none of a refused body is taken.
-    pub fn new(body: Vec<u8>) -> Result<Events, Invalid> {
+    pub(crate) fn new(body: Vec<u8>) -> Result<Events, Invalid> {
         let body = match String::from_utf8(body) {
             Ok(body) => body,
             // The envelopes before the first byte that is no UTF-8 read; the one holding it does not.
             Err(e) => {
                 let valid = e.utf8_error().valid_up_to();
                 let text = std::str::from_utf8(&e.as_bytes()[..valid]).expect("UTF-8 up to here");
-                return Err(Invalid::format(read_all(text)?));
+                return Err(Invalid::format(read_all(text, &mut Framed::default())?.len()));
             }
         };
-        match read_all(&body)? {
-            0 => Err(Invalid::NO_DATA),
-            _ => Ok(Events { body, at: 0, n: 0 }),
+        let mut framed = Framed::default();
+        match read_all(&body, &mut framed)? {
+            filed if filed.is_empty() => Err(Invalid::NO_DATA),
+            filed => Ok(Events { framed, filed }),
         }
     }
 
-    /// The next envelope's record and what it is filed under.
-    pub fn next_record(&mut self) -> Option<(Vec<u8>, Filed)> {
-        let mut r = Reader::of_str(&self.body[self.at..]);
-        let next = cut(&mut r, self.n)?;
-        self.at += r.at();
-        self.n += 1;
-        Some(next.expect("every envelope was read when the request was"))
+    /// The payloads framed, and what each is filed under, in order.
+    pub(super) fn into_parts(self) -> (Framed, Vec<Filed>) {
+        (self.framed, self.filed)
     }
 }
 
-/// How many envelopes `text` holds, each read, or why HEC refuses the first it cannot take.
-fn read_all(text: &str) -> Result<usize, Invalid> {
+/// Frames into `out` the payloads of the envelopes `text` holds, and answers what each is filed under, or why HEC
+/// refuses the first it cannot take.
+fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Filed>, Invalid> {
     let mut r = Reader::of_str(text);
-    let mut n = 0;
-    while let Some(envelope) = cut(&mut r, n) {
-        envelope?;
-        n += 1;
+    let mut filed = Vec::new();
+    while let Some(envelope) = cut(&mut r, filed.len()) {
+        let (record, under) = envelope?;
+        out.push(&record);
+        filed.push(under);
     }
-    Ok(n)
+    Ok(filed)
 }
+
+/// An envelope's payload, as the body writes it or with its string unescaped, and what it is filed under.
+type Envelope<'d> = (Cow<'d, [u8]>, Filed);
 
 /// The envelope `r` is at, numbered `n`. `None` once only whitespace is left.
-fn cut(r: &mut Reader, n: usize) -> Option<Result<(Vec<u8>, Filed), Invalid>> {
+fn cut<'d>(r: &mut Reader<'d>, n: usize) -> Option<Result<Envelope<'d>, Invalid>> {
     (!r.end()).then(|| envelope(r, n))
 }
 
 /// An envelope's members, each as the document writes it. The whole envelope is read before any member is judged,
 /// so a body that is no JSON is refused as such whatever it names.
-fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
+fn envelope<'d>(r: &mut Reader<'d>, n: usize) -> Result<Envelope<'d>, Invalid> {
     let bad = |_: Malformed| Invalid::format(n);
     if r.value().map_err(bad)? != Next::Object {
         return Err(Invalid::format(n));
@@ -141,7 +186,12 @@ fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
         }
         seen |= 1 << member;
         match member {
-            0 => event = Some(raw(r).map_err(bad)?),
+            0 => {
+                event = Some(match r.string().map_err(bad)? {
+                    Some(text) => Event::Text(text),
+                    None => Event::Json(raw(r).map_err(bad)?),
+                })
+            }
             1 => time = Some(raw(r).map_err(bad)?),
             2 => {
                 let mut encoded = Vec::new();
@@ -151,12 +201,11 @@ fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
             i => named[i - 3] = Some(raw(r).map_err(bad)?),
         }
     }
-    let event = event
-        .filter(|e| *e != "null")
-        .ok_or_else(|| Invalid::at(12, "Event field is required", n))?;
-    let record = match Reader::of_str(event).value() {
-        Ok(Next::Str(text)) => text.into_owned().into_bytes(),
-        _ => event.as_bytes().to_vec(),
+    let record = match event {
+        Some(Event::Text(Cow::Borrowed(text))) => Cow::Borrowed(text.as_bytes()),
+        Some(Event::Text(Cow::Owned(text))) => Cow::Owned(text.into_bytes()),
+        Some(Event::Json(json)) if json != "null" => Cow::Borrowed(json.as_bytes()),
+        _ => return Err(Invalid::at(12, "Event field is required", n)),
     };
     if record.is_empty() {
         return Err(Invalid::at(13, "Event field cannot be blank", n));
@@ -177,13 +226,19 @@ fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
         filed.push((TIME.to_string(), micros.to_string().into_bytes()));
     }
     match fields {
-        Some(fields) if crate::core::variant::is_object(&fields) => filed.push((FIELDS.to_string(), fields)),
+        Some(fields) if fields[0] == crate::core::variant::OBJECT => filed.push((FIELDS.to_string(), fields)),
         Some(fields) if fields[0] != crate::core::variant::NULL => {
             return Err(Invalid::at(15, "Error in handling indexed fields", n));
         }
         _ => {}
     }
     Ok((record, filed))
+}
+
+/// An envelope's `event`: a string's text, or anything else as the document writes it.
+enum Event<'d> {
+    Text(Cow<'d, str>),
+    Json(&'d str),
 }
 
 /// The value `r` is at, as the document writes it.
@@ -199,7 +254,7 @@ fn epoch_micros(time: &str) -> Option<i64> {
 }
 
 /// What the raw endpoint's query files every line of a request under. A `time` that is not Unix seconds files none.
-pub fn raw_filed(query: &HashMap<String, String>) -> Filed {
+pub(crate) fn raw_filed(query: &HashMap<String, String>) -> Filed {
     let mut filed: Filed = NAMED
         .into_iter()
         .filter_map(|key| Some((key.to_string(), query.get(key)?.clone().into_bytes())))
@@ -213,10 +268,10 @@ pub fn raw_filed(query: &HashMap<String, String>) -> Filed {
 
 /// The most channels a receiver keeps `ackId`s for. A request on a new channel past it first forgets the channels idle
 /// past [`CHANNEL_IDLE`], and is answered busy if that leaves no room.
-pub const MAX_CHANNELS: usize = 10_000;
+const MAX_CHANNELS: usize = 10_000;
 
 /// How long a channel nobody sends on or asks after is kept.
-pub const CHANNEL_IDLE: Duration = Duration::from_secs(10 * 60);
+const CHANNEL_IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How often a receiver with no room for a new channel looks for idle ones to forget. Looking reads every channel,
 /// under the lock the reader takes too.
@@ -225,14 +280,18 @@ const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// The most delivered `ackId`s a receiver keeps, across its channels, for senders to ask after. Past it the channel
 /// holding the most forgets its oldest, so a sender that never asks costs only itself, and a sender asking after one
 /// forgotten hears `false` and sends its request again: a duplicate, never a loss.
-pub const MAX_DELIVERED: usize = 1_000_000;
+const MAX_DELIVERED: usize = 1_000_000;
+
+/// The most bytes a receiver's `ackId`s hold: for each delivered ID, what a B-tree takes per ID at its emptiest, with
+/// its share of the nodes above it; and for each channel, its name and state.
+pub(crate) const ACKS_HELD: usize = MAX_DELIVERED * 24 + MAX_CHANNELS * 256;
 
 /// The `ackId`s a receiver has given, by channel. Each is pending until its request is delivered, then delivered until
 /// its sender asks after it. One no channel here knows is never delivered: it was given by another worker, or by this
 /// one before it restarted, and its sender sends it again. A channel's IDs start at a random number, so an ID another
 /// worker, or an earlier life of this channel, gave is not mistaken for one of this channel's.
 #[derive(Default)]
-pub struct Acks {
+pub(crate) struct Acks {
     channels: HashMap<Arc<str>, Channel>,
     /// Delivered IDs, across every channel.
     delivered: usize,
@@ -250,7 +309,7 @@ struct Channel {
 impl Acks {
     /// A new `ackId` on `channel`, or `None` when this receiver keeps as many channels as it may, or cannot draw a
     /// channel's first ID.
-    pub fn give(&mut self, channel: &Arc<str>, now: Instant) -> Option<u64> {
+    pub(crate) fn give(&mut self, channel: &Arc<str>, now: Instant) -> Option<u64> {
         if !self.channels.contains_key(channel) && self.channels.len() >= MAX_CHANNELS {
             if self.swept.is_some_and(|at| now.duration_since(at) < SWEEP_EVERY) {
                 return None;
@@ -282,7 +341,7 @@ impl Acks {
         Some(open.next - 1)
     }
 
-    pub fn deliver(&mut self, channel: &str, id: u64) {
+    pub(crate) fn deliver(&mut self, channel: &str, id: u64) {
         let Some((name, _)) = self.channels.get_key_value(channel) else {
             return;
         };
@@ -321,16 +380,15 @@ impl Acks {
             .is_some_and(|f| f.delivered.pop_first().is_some())
     }
 
-    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after.
-    pub fn ask(&mut self, channel: &str, ids: &[u64], now: Instant) -> Vec<(u64, bool)> {
+    /// Whether each of `ids` on `channel` is delivered. One that is, is forgotten once asked after, so `ids` names each
+    /// ID once: a second asking would turn its `true` false.
+    pub(crate) fn ask(&mut self, channel: &str, ids: &[u64], now: Instant) -> Vec<(u64, bool)> {
         let mut open = self.channels.get_mut(channel);
         if let Some(open) = open.as_deref_mut() {
             open.used = now;
         }
-        // An ID asked after twice in one ask is answered once, so its second asking cannot turn its `true` false.
-        let asked: Vec<(u64, bool)> = (ids.iter().copied().collect::<BTreeSet<u64>>())
-            .into_iter()
-            .map(|id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
+        let asked: Vec<(u64, bool)> = (ids.iter())
+            .map(|&id| (id, open.as_deref_mut().is_some_and(|c| c.delivered.remove(&id))))
             .collect();
         self.delivered -= asked.iter().filter(|(_, done)| *done).count();
         asked
@@ -348,7 +406,7 @@ fn first_id() -> Option<u64> {
 }
 
 /// The channel a request names in `X-Splunk-Request-Channel` or its `channel` query, or why HEC refuses it.
-pub fn channel(header: Option<&[u8]>, query: Option<&str>) -> Result<Option<Arc<str>>, Invalid> {
+pub(crate) fn channel(header: Option<&[u8]>, query: Option<&str>) -> Result<Option<Arc<str>>, Invalid> {
     match header.or(query.map(str::as_bytes)).map(<[u8]>::trim_ascii) {
         None => Ok(None),
         Some(named)
@@ -373,10 +431,8 @@ mod tests {
     use super::*;
 
     fn all(body: &str) -> Result<Vec<(String, Filed)>, Invalid> {
-        let mut events = Events::new(body.as_bytes().to_vec())?;
-        Ok(std::iter::from_fn(|| events.next_record())
-            .map(|(record, filed)| (String::from_utf8(record).unwrap(), filed))
-            .collect())
+        let (framed, filed) = Events::new(body.as_bytes().to_vec())?.into_parts();
+        Ok(framed.strings().into_iter().zip(filed).collect())
     }
 
     fn text(filed: &Filed, key: &str) -> Option<String> {
@@ -411,7 +467,7 @@ mod tests {
     fn indexed_fields_are_carried_as_a_variant() {
         let read = all(r#"{"event":"e","fields":{"env":"prod","tags":["a","b"]}}"#).unwrap();
         let (_, encoded) = read[0].1.iter().find(|(k, _)| k == FIELDS).unwrap();
-        let env = crate::core::variant::member(encoded, "env").unwrap();
+        let env = crate::core::variant::member(crate::core::variant::Encoded::check(encoded), "env").unwrap();
         assert!(matches!(
             crate::core::variant::read(env),
             crate::core::variant::Value::Str("prod")
@@ -445,7 +501,7 @@ mod tests {
         let mut body = br#"{"event":"a"} {"event":""#.to_vec();
         body.extend_from_slice(b"\xff\"}");
         assert_eq!(
-            Events::new(body).unwrap_err(),
+            Events::new(body).err().expect("refused"),
             Invalid::format(1),
             "the envelope holding what is no UTF-8"
         );
@@ -512,16 +568,6 @@ mod tests {
             [(first, false), (first + 1, true)]
         );
         assert_eq!(acks.delivered, MAX_DELIVERED - 2);
-    }
-
-    #[test]
-    fn an_id_asked_after_twice_in_one_ask_reads_true_once() {
-        let (mut acks, now) = (Acks::default(), Instant::now());
-        let c: Arc<str> = Arc::from("c");
-        let id = acks.give(&c, now).unwrap();
-        acks.deliver("c", id);
-        assert_eq!(acks.ask("c", &[id, id], now), [(id, true)]);
-        assert_eq!(acks.delivered, 0);
     }
 
     #[test]

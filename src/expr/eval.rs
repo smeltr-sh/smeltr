@@ -14,19 +14,19 @@ use crate::core::ctx::Ctx;
 use crate::core::error::Read;
 use crate::expr::ast::Value;
 use crate::expr::ir::{Ir, IrKind, Layer};
-use crate::ops::arrayops::{Piece, build_from_pieces};
 use crate::ops::logic::take_met;
 use crate::ops::objectops::ObjectOp;
+use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::ops::{BinOp, OpKernel, UnOp, convert, table};
 
 /// A borrow of a batch column or an owned intermediate.
-pub enum Val<'a> {
+enum Val<'a> {
     Ref(&'a Column),
     Owned(Column),
 }
 
 impl<'a> Val<'a> {
-    pub fn as_col(&self) -> &Column {
+    fn as_col(&self) -> &Column {
         match self {
             Val::Ref(c) => c,
             Val::Owned(c) => c,
@@ -34,7 +34,7 @@ impl<'a> Val<'a> {
     }
 
     /// Return an owned intermediate to the pool; a borrow belongs to the batch.
-    pub fn release(self, ctx: &mut Ctx) {
+    fn release(self, ctx: &mut Ctx) {
         if let Val::Owned(c) = self {
             c.reclaim(ctx.pool);
         }
@@ -286,7 +286,7 @@ fn unclaimed_of(col: &Column, rows: usize, ctx: &mut Ctx) -> Column {
     let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
     for row in 0..rows {
         match v.validity.is_valid(row).then(|| v.get(row)) {
-            Some(bytes) if crate::core::variant::is_object(bytes) => b.push_grow(ctx.pool, bytes),
+            Some(v) if crate::core::variant::is_object(v) => b.push_encoded(ctx.pool, v),
             _ => b.push_null(),
         }
     }
@@ -358,7 +358,9 @@ fn eval_object_op(op: ObjectOp, args: &[Ir], ty: &DataType, batch: &Batch, ctx: 
             o::entries(ctx, cols[0], &value_ty.unwrap_or(DataType::Null))
         }
         ObjectOp::FromEntries => o::from_entries(ctx, cols[0]),
-        ObjectOp::Omit => unreachable!("`omit` lowers to an object and a merge of its unclaimed fields"),
+        ObjectOp::Omit | ObjectOp::Declared | ObjectOp::Undeclared => {
+            unreachable!("`omit`, `declared` and `undeclared` lower to objects")
+        }
         ObjectOp::Get => o::get(ctx, cols[0], cols[1]),
     };
     for v in vals {

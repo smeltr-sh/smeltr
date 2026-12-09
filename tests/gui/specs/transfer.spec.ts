@@ -3,6 +3,7 @@
 //
 // A fresh browser edits branch `work` in the `shared` scope, which is where `api` arranges things too.
 import { test, expect, goto } from '../fleet';
+import { pasted } from '../samples';
 
 const ON = '?branch=work';
 const SHARED = '/api/areas/shared';
@@ -43,23 +44,27 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
   await api.put(`${SHARED}/samples/lines${ON}`, {
     id: 'lines',
     name: 'lines',
-    columns: [{ name: '_raw', type: 'str' }],
-    records: [{ _raw: '10.0.0.1 allow' }],
+    ...pasted([{ _raw: '10.0.0.1 allow' }]),
   });
   await api.put(`${SHARED}/tests/firewall-lines${ON}`, {
     name: 'firewall lines',
     pipeline: 'firewall',
     sample: 'lines',
-    lockedAt: 0,
     fields: [],
     rows: [0],
   });
 
+  // A pipeline is exported from the Pipelines list, beside Import; its editor has no Export.
+  await goto(admin, leader, '#/build/pipelines/firewall');
+  await expect(admin.getByRole('button', { name: 'Raw JSON' })).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Export', exact: true })).toHaveCount(0);
+
   await goto(admin, leader, '#/build/pipelines');
   await admin
     .getByRole('row', { name: /Firewall/ })
-    .getByRole('button', { name: 'Export' })
+    .getByRole('button', { name: /^More actions for/ })
     .click();
+  await admin.getByRole('button', { name: 'Export', exact: true }).click();
   const dialog = admin.getByRole('dialog', { name: /export Firewall/ });
   // A pipeline and a route show by name: their ids are keys nobody chose.
   const row = (kind: string, name: string) =>

@@ -59,14 +59,14 @@ struct Layout<'a> {
 
 /// The function a call of `unpack` with these arguments expands to, taking the bytes. `Err` says which argument is
 /// wrong.
-pub fn function(args: &[Expr], span: Span) -> Result<Function, String> {
+pub(crate) fn function(args: &[Expr], span: Span) -> Result<Function, String> {
     let layout = layout(UNPACK, args)?;
     expand(&unpack_source(&layout), span)
 }
 
 /// The function a call of `pack` with these arguments expands to, taking the value. `Err` says which argument is
 /// wrong.
-pub fn pack_function(args: &[Expr], span: Span) -> Result<Function, String> {
+pub(crate) fn pack_function(args: &[Expr], span: Span) -> Result<Function, String> {
     let layout = layout(PACK, args)?;
     expand(&pack_source(&layout), span)
 }
@@ -383,7 +383,7 @@ fn literal(s: &str) -> String {
 }
 
 /// Sets every span in `stmt` to `span`, the call's, so an error in the expansion points at the call.
-fn at_span(stmt: &mut Stmt, span: Span) {
+pub(crate) fn at_span(stmt: &mut Stmt, span: Span) {
     fn expr(e: &mut Expr, span: Span) {
         e.span = span;
         for c in e.children_mut() {
@@ -392,6 +392,9 @@ fn at_span(stmt: &mut Stmt, span: Span) {
     }
     for e in stmt.exprs_mut() {
         expr(e, span);
+    }
+    for s in stmt.spans_mut() {
+        *s = span;
     }
     for b in stmt.blocks_mut() {
         for s in b {

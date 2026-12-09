@@ -13,15 +13,16 @@ use crate::core::buffer::{self, BufferPool};
 use crate::core::column::{Column, DataType, Validity};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
-use crate::core::id::{FunctionId, SlotId};
+use crate::core::id::{DestId, FunctionId, Id, SlotId};
+use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
 use crate::plan::compile::Plan;
 use crate::plan::config::CompileError;
+use crate::plan::fields::SourceMeta;
 use crate::plan::output::{RowFilter, run_to_json_marked};
 use crate::plan::resolve::Origin;
-use crate::plan::topology::SourceMeta;
 use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
@@ -39,11 +40,6 @@ pub struct PreviewRequest {
     /// Show `__`-prefixed control variables in the output.
     #[serde(default)]
     pub show_internal: bool,
-    /// What `now()` reads, in unix microseconds. A test re-runs against the instant it was locked at, because
-    /// `now()` and a reference-less `parseTime` put the clock into the output -- two runs of one pipeline over one
-    /// sample agree only if they are given one instant. An ordinary preview sends none and reads the clock.
-    #[serde(default)]
-    pub at_micros: Option<i64>,
     /// A Bool over the pipeline's output, typed as a filter on a destination capture is: only the rows it is true
     /// for are returned. One that does not compile fails the preview at the `filter` stage.
     #[serde(default)]
@@ -52,9 +48,10 @@ pub struct PreviewRequest {
     /// field's every value for the whole run and compares them, which costs about one more run.
     #[serde(default)]
     pub attribution: bool,
-    /// Also return the rows shown as a sample holds them (`Preview::as_sample`), to be saved as one.
+    /// Also return these rows and fields of the output as a sample holds them (`Preview::as_sample`), to be saved as
+    /// one.
     #[serde(default)]
-    pub as_sample: bool,
+    pub as_sample: Option<ShownCut>,
     /// Also return the dictionary of what the pipeline writes (`Preview::dictionary`): its fields and an Elasticsearch
     /// mapping.
     #[serde(default)]
@@ -67,43 +64,61 @@ pub struct PreviewRequest {
     /// instead of running the sample, and `Preview::capture_filter` holds the answer.
     #[serde(default)]
     pub capture_filter: Option<CaptureFilterRequest>,
+    /// A test of this pipeline over this sample, by id: the preview compares its rows against what the test locked
+    /// (`Preview::verdict`).
+    #[serde(default)]
+    pub test: Option<String>,
+    /// The test `test` names, as the handler read it. Absent when the preview runs over another sample than the
+    /// test's.
+    #[serde(skip)]
+    pub locked: Option<config_file::TestDto>,
+}
+
+/// The fields and rows on screen: what a saved sample keeps of the output.
+#[derive(serde::Deserialize)]
+pub struct ShownCut {
+    /// Leaf names, as the records grid names its columns. `None` keeps every field the rows hold.
+    #[serde(default)]
+    fields: Option<Vec<String>>,
+    /// By `RowOut::row`.
+    rows: Vec<u32>,
 }
 
 /// A capture filter's text, and the destination, by its id, it would run at.
 #[derive(serde::Deserialize)]
 pub struct CaptureFilterRequest {
-    pub text: String,
-    pub destination: String,
+    text: String,
+    destination: String,
 }
 
 /// The routes delivering to a destination a capture filter there passes over, each with why: it does not compile
 /// against that route's output (`runtime`). `reads` is how many it runs on.
 #[derive(Default, serde::Serialize)]
-pub struct CaptureFilterCheck {
-    pub reads: usize,
-    pub skips: Vec<RouteSkip>,
+struct CaptureFilterCheck {
+    reads: usize,
+    skips: Vec<RouteSkip>,
 }
 
 #[derive(serde::Serialize)]
-pub struct RouteSkip {
+struct RouteSkip {
     /// The route's name (`LoadedSystem::route_names`).
-    pub route: String,
-    pub error: String,
+    route: String,
+    error: String,
 }
 
 /// A `.` an author has just typed: the expression's text, the dot's byte offset in it, and where the expression sits,
 /// which decides what its names read.
 #[derive(serde::Deserialize)]
 pub struct AfterDotRequest {
-    pub text: String,
-    pub dot: usize,
-    pub at: DotAt,
+    text: String,
+    dot: usize,
+    at: DotAt,
 }
 
 /// Where an expression sits: its names read the record as it is there.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DotAt {
+enum DotAt {
     /// At the start of a step of the request's pipeline, by the step's id.
     Step(String),
     /// A source's record as it arrives, by the source's id: a route's condition, or a capture filter at the source.
@@ -117,28 +132,28 @@ pub enum DotAt {
 /// What may follow a `.`: the type of what it follows where it sits, as the engine spells it, an object's fields, and
 /// each function a call there may name. `ty` is absent where it does not resolve.
 #[derive(serde::Serialize)]
-pub struct AfterDot {
+struct AfterDot {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ty: Option<String>,
-    pub fields: Vec<(String, String)>,
-    pub methods: Vec<plan::dot::Method>,
+    ty: Option<String>,
+    fields: Vec<(String, String)>,
+    pub(crate) methods: Vec<plan::dot::Method>,
 }
 
 /// A field a schema the pipeline produces types otherwise than the rows hold it: what its warning says, the field's
 /// path, and the type the schemas agree on, which a declaration of it can take.
 #[derive(Debug, serde::Serialize)]
-pub struct SchemaFix {
-    pub message: String,
-    pub path: String,
+struct SchemaFix {
+    message: String,
+    path: String,
     #[serde(rename = "type")]
-    pub ty: config_file::DataTypeDto,
+    pub(crate) ty: config_file::DataTypeDto,
 }
 
 #[derive(Default, serde::Serialize)]
 pub struct Preview {
     pub stage: Option<&'static str>,
     /// Every pipeline name in the config, even on a compile failure.
-    pub pipeline_names: Vec<String>,
+    pipeline_names: Vec<String>,
     pub rows: Vec<RowOut>,
     /// How many rows there were before the request's filter. Absent with no filter.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,9 +161,9 @@ pub struct Preview {
     /// What each parser step produced, in the order they ran, for an editor proposing a declaration. Recorded as
     /// the parse decided, so it is what the parser did rather than a second reading of the records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parsers: Vec<ParserOut>,
+    parsers: Vec<ParserOut>,
     /// Each grok step's fields, as the pipeline types them, by step id. Empty when the pipeline did not compile.
-    pub parsed_fields: BTreeMap<String, Vec<config_file::FieldDto>>,
+    pub(crate) parsed_fields: BTreeMap<String, Vec<config_file::FieldDto>>,
     /// The dictionary of what the pipeline writes (`plan::dictionary`), when asked. Absent when it did not compile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dictionary: Option<DictionaryOut>,
@@ -160,7 +175,7 @@ pub struct Preview {
     pub schema_findings: u32,
     /// The warnings a field's declared type answers, each with that type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fixes: Vec<SchemaFix>,
+    fixes: Vec<SchemaFix>,
     /// The fields the schemas the pipeline produces require or recommend and its rows lack, which the editor shows
     /// as columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -168,29 +183,23 @@ pub struct Preview {
     /// The answer to `PreviewRequest::after_dot`. Absent where the dot follows no value: it is in a string, a comment
     /// or a number.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub after_dot: Option<AfterDot>,
+    after_dot: Option<AfterDot>,
     /// The answer to `PreviewRequest::capture_filter`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub capture_filter: Option<CaptureFilterCheck>,
+    capture_filter: Option<CaptureFilterCheck>,
     /// Answers `PreviewRequest::as_sample`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub as_sample: Option<AsSample>,
-}
-
-/// A sample's columns and records, without its name, and the row each record is in the preview, so a caller can keep
-/// the records of the rows it shows.
-#[derive(serde::Serialize)]
-pub struct AsSample {
-    pub columns: Vec<crate::heartbeat::CaptureColumn>,
-    pub records: Vec<crate::io::RecordObject>,
-    pub rows: Vec<u32>,
+    as_sample: Option<crate::heartbeat::CaptureBatch>,
+    /// What these rows make of `PreviewRequest::test`: the run on screen is the test's run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<config_file::Verdict>,
 }
 
 /// The record by its compiled types alone, and with the sample's output filling what only a row knows. `sampled` is
 /// absent with no sample.
 #[derive(serde::Serialize)]
 pub struct DictionaryOut {
-    pub compiled: Dictionary,
+    compiled: Dictionary,
     pub sampled: Option<Dictionary>,
 }
 
@@ -198,11 +207,11 @@ pub struct DictionaryOut {
 #[derive(serde::Serialize)]
 pub struct Dictionary {
     pub fields: Vec<(String, String)>,
-    pub elasticsearch: serde_json::Value,
+    elasticsearch: serde_json::Value,
 }
 
 impl Dictionary {
-    pub fn of(record: &crate::core::column::DataType) -> Self {
+    fn of(record: &crate::core::column::DataType) -> Self {
         Dictionary {
             fields: plan::dictionary::fields(record),
             elasticsearch: crate::io::elastic_mapping::mapping(record, &Default::default()),
@@ -214,31 +223,31 @@ impl Dictionary {
 /// introduced them.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ParserOut {
-    pub fields: Vec<FieldOut>,
+struct ParserOut {
+    fields: Vec<FieldOut>,
 }
 
 /// One field the parse produced. `present` of `rows` is coverage; `kinds` is what the rows disagreed about, and is
 /// why `suggested` is what it is.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FieldOut {
-    pub name: String,
+struct FieldOut {
+    name: String,
     /// Whether a declaration already named it.
-    pub declared: bool,
+    declared: bool,
     /// A declared field's type, or the declaration an undeclared field's values suggest, spelled as a declaration
     /// spells it.
-    pub suggested: String,
-    pub rows: u32,
-    pub present: u32,
+    suggested: String,
+    rows: u32,
+    present: u32,
     /// Every kind the rows held, largest first, as (type, rows). One entry is a field they agreed on.
-    pub kinds: Vec<(String, u32)>,
+    kinds: Vec<(String, u32)>,
     /// Rows that would not coerce to a declared type. Zero unless `declared`.
     #[serde(skip_serializing_if = "is_zero")]
-    pub failed: u32,
+    failed: u32,
     /// Rows whose value read as a time (`TagCounts::times`): every present row is a field to declare a `datetime`.
     #[serde(skip_serializing_if = "is_zero")]
-    pub times: u32,
+    times: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -313,8 +322,8 @@ pub struct RowOut {
 #[derive(serde::Serialize)]
 pub struct ExceptionOut {
     /// The answer the exception's kind takes: `ignore`, `tag`, `drop`, `deliver` or `block`.
-    pub answer: &'static str,
-    pub message: String,
+    pub(crate) answer: &'static str,
+    pub(crate) message: String,
     /// The step that raised it, by id. Absent for one raised reading the record, before any step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
@@ -323,7 +332,7 @@ pub struct ExceptionOut {
 // -- route preview ------------------------------------------------------
 //
 // Where a sample's records would go: which routes match, what each matched pipeline produces, and which
-// destinations the delivery rules choose. `runtime::preview_routes` runs the transform's own routing and
+// destinations the delivery rules choose. `runtime::preview::preview_routes` runs the transform's own routing and
 // serialization and stops where it would dispatch, so nothing here opens a connection or stands in for a
 // destination.
 //
@@ -342,11 +351,10 @@ pub struct RoutePreviewRequest {
     /// capture at a destination. A sample that names one keeps its own.
     #[serde(default)]
     pub source: Option<String>,
-    /// What `now()` reads, in unix microseconds. A run re-run against the instant it was locked at agrees with the
-    /// first, because `now()` and a reference-less `parseTime` put the clock into the output -- two runs over one
-    /// sample agree only if they are given one instant. An ordinary preview sends none and reads the clock.
+    /// An end-to-end test over this sample, by id: the preview compares what it routed against what the test locked
+    /// (`RoutePreview::verdict`).
     #[serde(default)]
-    pub at_micros: Option<i64>,
+    pub test: Option<String>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -364,52 +372,51 @@ pub struct RoutePreview {
     /// `route_pipelines`.
     pub route_names: Vec<String>,
     /// Destination names by id.
-    pub destination_names: HashMap<u32, String>,
+    destination_names: HashMap<DestId, String>,
     /// The answer to `Unmatched`, with each destination by its author's id. Absent only on failure.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unmatched: Option<config_file::AnswerDto>,
+    unmatched: Option<config_file::AnswerDto>,
     pub rows: Vec<RoutePreviewRow>,
-    /// How the columns the sample was captured under differ from what its source declares now: the rows are read as
-    /// the source declares.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    /// What this run made of the test the request names (`RoutePreviewRequest::test`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<config_file::Verdict>,
 }
 
 #[derive(serde::Serialize)]
 pub struct RoutePreviewRow {
-    pub row: usize,
+    row: usize,
     /// Every route whose condition selected this record.
-    pub matched: Vec<usize>,
+    matched: Vec<usize>,
     /// What each matched route made of it.
     pub through: Vec<RoutePreviewThrough>,
     /// Why this record stopped short, where it did: `PreviewedRow::refused`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub refused: Option<String>,
+    refused: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 pub struct RoutePreviewThrough {
-    pub route: usize,
+    route: usize,
     /// What this route made of the record. More than one when the pipeline unrolls an array; none when it was
     /// dropped or blocked.
     pub documents: Vec<RoutePreviewDocument>,
-    pub exceptions: Vec<RoutePreviewException>,
+    exceptions: Vec<RoutePreviewException>,
     /// The joined answer to them: `ignore`, `tag`, `drop`, `deliver` or `block`.
-    pub answer: &'static str,
+    answer: &'static str,
 }
 
 #[derive(serde::Serialize)]
-pub struct RoutePreviewException {
-    pub kind: &'static str,
-    pub message: String,
+struct RoutePreviewException {
+    kind: &'static str,
+    message: String,
 }
 
 #[derive(serde::Serialize)]
 pub struct RoutePreviewDocument {
     pub document: String,
-    pub destinations: Vec<u32>,
+    destinations: Vec<DestId>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub destination: std::collections::BTreeMap<&'static str, String>,
+    destination: std::collections::BTreeMap<&'static str, String>,
 }
 
 /// A sample's records as a source's meta reads them.
@@ -417,133 +424,26 @@ pub struct SampleRead {
     pub records: Vec<crate::io::SourceRecord>,
     /// Each record's `_raw` as the sample holds it, already decoded; a record with none, its bytes read as UTF-8.
     pub texts: Vec<String>,
-    /// A sentence for each way the sample's columns differ from the meta's record.
-    pub warnings: Vec<String>,
 }
 
-/// `records`, a sample's, as `meta` reads them, and a sentence for each way `columns`, what they were captured as,
-/// differ from `meta`'s record. A column `meta` no longer declares is left out, one it declares and the sample lacks
-/// reads null, and a column whose type changed reads under the new type, its failed marks dropped: a value that
-/// failed one type is judged afresh by another. A sample with no columns is read as it stands.
-///
-/// Only a record's own fields are compared: an internal one (`plan::tree::is_internal`) is the engine's, not its
-/// source's. Where `meta` is a source's, the source sets its own internal fields, so the sample's are not read; where
-/// it is the sample's own (`SourceMeta::of_columns`), they are columns of the record like any other.
-pub fn read_sample(
-    meta: &SourceMeta,
-    columns: &[crate::heartbeat::CaptureColumn],
-    records: &[crate::io::RecordObject],
-) -> Result<SampleRead, String> {
-    let from_source = !meta.source_fields().is_empty();
-    let head = |name: &str| {
-        crate::plan::tree::segments(name)
-            .next()
-            .map(std::borrow::Cow::into_owned)
-    };
-    let own = |name: &str| !head(name).is_some_and(|h| crate::plan::tree::is_internal(&h));
-    let captured: Vec<_> = columns.iter().filter(|c| own(&c.name)).collect();
-    let declared = meta.record_fields();
-    // An open record keeps a top-level field no declared field claims.
-    let kept = |name: &str| meta.is_open() && !declared.iter().any(|(d, _)| head(d) == head(name));
-    let mut warnings = Vec::new();
-    let mut gone = Vec::new();
-    let mut retyped = Vec::new();
-    if !captured.is_empty() {
-        for c in &captured {
-            match declared.iter().find(|(name, _)| *name == c.name) {
-                None if c.name == crate::plan::tree::UNCLAIMED || kept(&c.name) => {}
-                None => {
-                    warnings.push(format!(
-                        "`{}` was captured, and its source no longer declares it, so it is left out",
-                        c.name
-                    ));
-                    gone.push(c.name.as_str());
-                }
-                Some((_, now)) if now.spell() != c.ty && c.name != crate::plan::tree::UNCLAIMED => {
-                    warnings.push(format!(
-                        "`{}` was captured as {} and its source now declares it {}",
-                        c.name,
-                        c.ty,
-                        now.spell()
-                    ));
-                    retyped.push(c.name.as_str());
-                }
-                Some(_) => {}
+/// `table`, a sample's, as `meta` reads it (`SourceMeta::read_table`): each field `meta` declares is read from the
+/// row under `meta`'s type for it, whatever the sample was captured under.
+pub fn read_sample(meta: &SourceMeta, table: &crate::heartbeat::CaptureBatch) -> Result<SampleRead, String> {
+    let read = meta.read_table(table)?;
+    let raw = plan::fields::Entry::Field("_raw".into());
+    let texts = (table.rows.iter().zip(&read))
+        .map(|(row, read)| {
+            let cells = crate::io::Cells {
+                columns: &table.columns,
+                row,
+            };
+            match cells.of(&raw, &[]) {
+                Ok(Some(text)) if text.is_string() => text.as_str().unwrap_or_default().to_string(),
+                _ => String::from_utf8_lossy(meta.read_bytes(read).unwrap_or_default()).into_owned(),
             }
-        }
-        for (name, _) in declared
-            .iter()
-            .filter(|(n, _)| *n != crate::plan::tree::UNCLAIMED && own(n))
-        {
-            if !captured.iter().any(|c| c.name == *name) {
-                warnings.push(format!("`{name}` is declared and was not captured, so it reads null"));
-            }
-        }
-    }
-    let objects: Vec<crate::io::RecordObject> = records
-        .iter()
-        .map(|r| {
-            let mut object = r.clone();
-            if from_source {
-                object.retain(|key, _| !crate::plan::tree::is_internal(key));
-            }
-            for name in &gone {
-                remove_at(&mut object, name);
-            }
-            let mut failed = crate::io::take_mistyped(&mut object);
-            failed.retain(|f| !gone.contains(&f.as_str()) && !retyped.contains(&f.as_str()));
-            if !failed.is_empty() {
-                let (outer, inner) = crate::io::MISTYPED_FIELDS
-                    .split_once('.')
-                    .expect("the failed list nests one level");
-                if let serde_json::Value::Object(tag) = object
-                    .entry(outer)
-                    .or_insert_with(|| serde_json::Value::Object(Default::default()))
-                {
-                    tag.insert(inner.to_string(), serde_json::json!(failed));
-                }
-            }
-            object
         })
         .collect();
-    let sources: Vec<_> = records.iter().map(config_file::record_source).collect();
-    let stored: Vec<_> = objects.iter().zip(&sources).collect();
-    let read = meta.read_stored(&stored)?;
-    let texts = records
-        .iter()
-        .zip(&read)
-        .map(|(r, read)| match r.get("_raw") {
-            Some(serde_json::Value::String(text)) => text.clone(),
-            _ => String::from_utf8_lossy(meta.read_bytes(read).unwrap_or_default()).into_owned(),
-        })
-        .collect();
-    Ok(SampleRead {
-        records: read,
-        texts,
-        warnings,
-    })
-}
-
-/// Remove the value at `path`, a record field's name, from `object`, and each object it leaves empty.
-fn remove_at(object: &mut crate::io::RecordObject, path: &str) {
-    fn remove(object: &mut crate::io::RecordObject, keys: &[std::borrow::Cow<'_, str>]) {
-        match keys {
-            [] => {}
-            [last] => {
-                object.remove(last.as_ref());
-            }
-            [key, rest @ ..] => {
-                if let Some(serde_json::Value::Object(inner)) = object.get_mut(key.as_ref()) {
-                    remove(inner, rest);
-                    if inner.is_empty() {
-                        object.remove(key.as_ref());
-                    }
-                }
-            }
-        }
-    }
-    let keys: Vec<_> = crate::plan::tree::segments(path).collect();
-    remove(object, &keys);
+    Ok(SampleRead { records: read, texts })
 }
 
 /// Every lookup table `config` declares, mapped to `at` -- the ordinary case, a bundle read from one place with no
@@ -555,11 +455,16 @@ pub fn single_origin_declared_at(config: &str, at: &config_file::BundleAt) -> co
         .unwrap_or_default()
 }
 
+/// What `now()` reads in a run over `table`: the instant its rows were taken, so a preview and a test of them read one
+/// instant. Rows that say none, saved before samples carried it, read the clock.
+fn taken_at(table: &crate::heartbeat::CaptureBatch) -> DateTime {
+    table.instant().unwrap_or_else(DateTime::now)
+}
+
 pub fn run_route_preview(
     config: &str,
     sample: config_file::SampleDto,
     declared_at: config_file::DeclaredAt,
-    at_micros: Option<i64>,
 ) -> Envelope<RoutePreview> {
     let Some(source_name) = sample.source.clone() else {
         return Envelope::refused(Refusal::invalid(
@@ -593,24 +498,20 @@ pub fn run_route_preview(
 
     // A sample's byte records hold their text already decoded, so nothing decodes. A record with no coordinates gets
     // the empty ones a pasted record has; the source's own `SourceMeta` decides whether a route may read them at all.
-    let SampleRead {
-        records,
-        texts,
-        warnings,
-    } = match read_sample(&compiled.meta_for(source.id), &sample.columns, &sample.records) {
+    let SampleRead { records, texts } = match read_sample(&compiled.meta_for(source.id), &sample.table) {
         Ok(read) => read,
         Err(e) => return Envelope::refused(Refusal::invalid(e)),
     };
 
-    let previewed = crate::runtime::preview_routes_at(
+    let previewed = crate::runtime::preview::preview_routes_at(
         &compiled,
-        &crate::runtime::Sample {
+        &crate::runtime::preview::Sample {
             source,
             records: &records,
             texts: &texts,
         },
-        crate::runtime::preview_memory_budget(),
-        at_micros.unwrap_or_else(crate::core::ctx::wall_clock_micros),
+        crate::runtime::preview::preview_memory_budget(),
+        taken_at(&sample.table),
     );
 
     // By id, not by position: `load` assigns pipeline ids from its own map, and reading the list positionally
@@ -639,7 +540,6 @@ pub fn run_route_preview(
             .map(|d| (d.id, d.name.clone()))
             .collect(),
         unmatched: Some(system.answer_by_name(system.topology.on_exception.answer(&ExceptionKind::Unmatched))),
-        warnings,
         rows: previewed
             .into_iter()
             .map(|row| RoutePreviewRow {
@@ -670,6 +570,7 @@ pub fn run_route_preview(
                 refused: row.refused,
             })
             .collect(),
+        verdict: None,
     })
 }
 
@@ -693,7 +594,7 @@ pub fn format_code(req: FormatRequest) -> Envelope<Formatted> {
 fn at_destination(
     system: &config_file::LoadedSystem,
     name: &str,
-) -> Result<(plan::topology::CompiledTopology, crate::core::id::DestId), String> {
+) -> Result<(crate::topology::CompiledTopology, crate::core::id::DestId), String> {
     let dest = (system.topology.destinations.iter())
         .find(|d| d.name == *name)
         .ok_or_else(|| format!("this config has no destination {name:?}"))?
@@ -710,11 +611,11 @@ fn at_destination(
 /// Route `r`'s pipeline, compiled over what its source gives, and that metadata.
 fn route_plan(
     system: &config_file::LoadedSystem,
-    r: &plan::topology::RouteConfig,
+    r: &crate::topology::RouteConfig,
 ) -> Result<(plan::compile::Plan, SourceMeta), String> {
     let meta = (system.topology.sources.iter())
         .find(|s| s.id == r.source)
-        .map(|s| s.kind.meta())
+        .map(|s| s.meta())
         .unwrap_or(SourceMeta::NONE);
     let p = (system.pipelines.iter())
         .find(|p| p.id == r.pipeline)
@@ -762,11 +663,11 @@ fn after_dot(
     };
     // What `e` is over a route's pipeline's output. The pipeline compiles on its own: a half-typed expression after it
     // is not in it.
-    let over_output = |r: &plan::topology::RouteConfig, e: &crate::expr::ast::Expr| {
+    let over_output = |r: &crate::topology::RouteConfig, e: &crate::expr::ast::Expr| {
         let (plan, meta) = route_plan(system, r).ok()?;
         type_in(
             e,
-            &plan::topology::output_symbols(&plan, &r.on_exception.tag_field, &meta),
+            &crate::topology::output_symbols(&plan, &r.on_exception.tag_field, &meta),
         )
     };
     let ty = match &asked.at {
@@ -785,7 +686,7 @@ fn after_dot(
             let source = (system.topology.sources.iter())
                 .find(|s| s.name == *id)
                 .ok_or_else(|| format!("this config has no source {id:?}"))?;
-            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.kind.meta()));
+            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.meta()));
             expr.and_then(|e| type_in(&e, &syms))
         }
         DotAt::When(route) => {
@@ -820,8 +721,7 @@ fn after_dot(
 pub fn run_preview(
     req: PreviewRequest,
     declared_at: config_file::DeclaredAt,
-    columns: &[crate::heartbeat::CaptureColumn],
-    records: Vec<crate::io::RecordObject>,
+    table: &crate::heartbeat::CaptureBatch,
 ) -> Envelope<Preview> {
     let system = match config_file::load_str_at(&req.config, &declared_at) {
         Ok(system) => system,
@@ -850,7 +750,7 @@ pub fn run_preview(
     }
 
     if let Some(asked) = &req.after_dot {
-        return match after_dot(asked, &system, req.pipeline.as_deref(), columns) {
+        return match after_dot(asked, &system, req.pipeline.as_deref(), &table.columns) {
             Ok(after_dot) => Envelope::ok(Preview {
                 pipeline_names,
                 after_dot,
@@ -879,15 +779,14 @@ pub fn run_preview(
     // A pipeline preview is of the pipeline alone, over the columns its sample was captured under, each read from the
     // record as it was stored, `__source` fields included. Not the metadata of a source that routes to this pipeline,
     // which would make `__source.topic` compile here and read null against records that never carried one.
-    let meta = match SourceMeta::of_columns(columns) {
+    let meta = match SourceMeta::of_columns(&table.columns) {
         Ok(meta) => meta,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
     };
     let SampleRead {
         records: sourced,
         texts,
-        ..
-    } = match read_sample(&meta, columns, &records) {
+    } = match read_sample(&meta, table) {
         Ok(read) => read,
         Err(e) => return Preview::failed("sample", vec![ApiError::new(e)], pipeline_names),
     };
@@ -921,7 +820,7 @@ pub fn run_preview(
     let filter = match &req.filter {
         None => None,
         Some(src) => {
-            match plan::topology::output_condition(src, "a preview filter", &plan, &on_exception.tag_field, &meta) {
+            match crate::topology::output_condition(src, "a preview filter", &plan, &on_exception.tag_field, &meta) {
                 Ok((ir, patterns)) => Some(RowFilter { ir, patterns }),
                 Err(e) => {
                     // Text that does not parse is no expression, so the find box searches for it as written.
@@ -935,7 +834,7 @@ pub fn run_preview(
             }
         }
     };
-    if records.is_empty() {
+    if table.rows.is_empty() {
         let (found, fixes, missing) = schema_warnings(system.produced_by(pipeline_cfg.id), &plan, &record, first);
         warnings.extend(found.iter().map(warn));
         return Envelope::ok(Preview {
@@ -944,6 +843,7 @@ pub fn run_preview(
             after_dot: None,
             capture_filter: None,
             as_sample: None,
+            verdict: None,
             rows: vec![],
             unfiltered: filter.as_ref().map(|_| 0),
             parsers: vec![],
@@ -959,46 +859,44 @@ pub fn run_preview(
         });
     }
 
-    let mut pool = BufferPool::with_budget(crate::runtime::preview_memory_budget());
+    let mut pool = BufferPool::with_budget(crate::runtime::preview::preview_memory_budget());
     let mut errors = ErrorSink::new();
     // Outside the budget guard, like the errors: a refusal still leaves whatever the parse got to say.
     let mut tally = crate::core::tally::FieldTally::new();
-    let at_micros = req.at_micros;
+    let at = taken_at(table);
 
     // Budgeted: the leader is also what serves the GUI, the config API and every worker's heartbeat, and a pipeline
     // that unrolls an array asks for far more than the sample weighs.
     let previewed = buffer::catch_over_budget(|| {
-        let mut batch = Batch::new(&plan.delivery_layout(), records.len(), 0);
+        let mut batch = Batch::new(&plan.delivery_layout(), table.rows.len(), 0);
 
         // A byte record's `_raw` is text (`core::batch`), and a sample's records are text by the time they are
         // stored -- a paste arrives as text and a capture decodes with its source's encoding, so nothing decodes here.
-        let text: Vec<std::borrow::Cow<'_, str>> =
-            texts.iter().map(|t| std::borrow::Cow::Borrowed(t.as_str())).collect();
+        let raw = meta
+            .raw_record()
+            .then(|| crate::io::str_column(&mut pool, texts.iter().map(|t| Some(t.as_bytes()))));
         // Each record's `__source` fields are its own columns, so no source names the batch.
-        meta.ingest(&mut batch, &sourced, &text, None, |_| true, &mut pool);
+        meta.ingest(&mut batch, &sourced, raw, None, None, &mut pool);
 
-        let mut ctx = match at_micros {
-            Some(at) => Ctx::at(&mut pool, &mut errors, at),
-            None => Ctx::new(&mut pool, &mut errors),
+        let mut dropped_by = vec![None; table.rows.len()];
+        let mut ctx = Ctx::at(&mut pool, &mut errors, at).tallying(&mut tally);
+        if req.attribution {
+            ctx = ctx.noting_drops(&mut dropped_by);
         }
-        .tallying(&mut tally);
         let rows = run_to_json_marked(
             &plan,
             on_exception,
             &mut batch,
             &mut ctx,
-            req.show_internal,
+            req.show_internal || req.locked.is_some(),
             filter.as_ref(),
         );
-        // An unroll makes rows of its own, which no longer line up with the sample's.
-        let touched = (req.attribution && batch.rows() == records.len()).then(|| touched(&plan, &batch));
-        let sample = req.as_sample.then(|| {
-            let made = crate::leader::capture::output_fields(
-                at_micros.unwrap_or_else(crate::core::ctx::wall_clock_micros),
-                &pipeline_id,
-                req.sample.as_deref(),
-            );
-            as_sample(&plan, &on_exception.tag_field, &batch, &rows, &made)
+        // An unroll makes rows of its own, which no longer line up with the sample's, so it stops the noting.
+        let lined_up = ctx.dropped_by.is_some();
+        let touched = lined_up.then(|| touched(&plan, &batch, dropped_by));
+        let sample = req.as_sample.as_ref().map(|cut| {
+            let made = crate::leader::capture::output_fields(at, &pipeline_id, req.sample.as_deref());
+            as_sample(&plan, &on_exception.tag_field, &batch, &rows, cut, &made)
         });
         batch.reclaim(&mut pool);
         (rows, touched, sample)
@@ -1073,6 +971,25 @@ pub fn run_preview(
 
     // The dictionary is of every row: a filter chooses what is shown, not what the pipeline writes.
     let sampled = plan::dictionary::with_sample(&record, rows.iter().filter_map(|(r, _)| r.json.as_ref()));
+    // Every row, as a test runs, whatever the filter keeps on screen.
+    let verdict = req.locked.as_ref().map(|test| {
+        let run = config_file::Run {
+            made: (rows.iter())
+                .map(|(r, _)| config_file::Made {
+                    row: r.row as usize,
+                    document: r.json.clone(),
+                    sent: None,
+                })
+                .collect(),
+            types: plan::dictionary::fields(&sampled).into_iter().collect(),
+        };
+        config_file::compare(test, table.rows.len(), &run)
+    });
+    if req.locked.is_some() && !req.show_internal {
+        for object in rows.iter_mut().filter_map(|(r, _)| r.json.as_mut()?.as_object_mut()) {
+            object.retain(|key, _| !crate::plan::tree::is_internal(key));
+        }
+    }
     let (found, fixes, missing) = schema_warnings(system.produced_by(pipeline_cfg.id), &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
@@ -1099,6 +1016,7 @@ pub fn run_preview(
         fixes,
         missing,
         as_sample,
+        verdict,
     })
 }
 
@@ -1112,7 +1030,7 @@ fn parsed_fields(plan: &Plan) -> BTreeMap<String, Vec<config_file::FieldDto>> {
             ..
         } = &i.op
             && matches!(kind, plan::config::ParserKind::Grok(_))
-            && let Some(step) = plan.step_ids.get(i.function as usize)
+            && let Some(step) = plan.step_ids.get(i.function)
         {
             let field = |o: &plan::compile::Output| config_file::FieldDto {
                 name: o.name.clone(),
@@ -1134,51 +1052,65 @@ fn type_dto(ty: &DataType, time_source: Option<&plan::config::TimeSource>) -> co
     }
 }
 
-/// The rows of `batch` that `plan` finished and `rows` shows, as a sample holds them: each as a capture at a
-/// destination takes it, with no `__destination` fields, since the row was not sent to a destination. In row order,
-/// each with its row.
+/// The rows and fields of `batch` that `cut` names, as a sample holds them: each row as a capture takes it, typed as
+/// `plan` finished it. In row order.
 fn as_sample(
     plan: &Plan,
     tag_field: &str,
     batch: &Batch,
     rows: &[plan::output::PreviewRow],
+    cut: &ShownCut,
     made: &[(crate::heartbeat::CaptureColumn, serde_json::Value)],
-) -> AsSample {
-    let finished = crate::worker::capture::Finished::of(plan, tag_field);
+) -> crate::heartbeat::CaptureBatch {
+    let finished = crate::worker::capture::rows::Finished::of(plan, tag_field);
     let mut taken = Vec::new();
-    let mut numbers = Vec::new();
-    for shown in rows.iter().filter(|r| r.matched) {
+    for shown in rows.iter().filter(|r| cut.rows.contains(&r.row)) {
         let Some(doc) = &shown.json else {
             continue;
         };
-        let mut object = crate::worker::capture::tapped_object(doc);
-        // Drop the `__` fields a preview that shows them wrote into the document: the document as sent to a destination
-        // has none.
+        let document: serde_json::Value = serde_json::from_slice(doc).expect("serializer produced valid JSON");
+        let mut object = match &cut.fields {
+            Some(fields) => config_file::kept(&document, fields),
+            None => document.as_object().cloned().unwrap_or_default(),
+        };
+        // A `__` field is the plan's, which `finished` reads from the batch.
         object.retain(|key, _| !tree::is_internal(key));
         let (columns, row) = finished.row(batch, shown.row as usize, object);
         taken.push(crate::heartbeat::CaptureBatch {
             columns,
             rows: vec![row],
         });
-        numbers.push(shown.row);
     }
-    // How the output was made stands in for how its input was captured, because these records are no longer a capture.
-    let mut columns = config_file::sample_columns(&taken);
-    columns.retain(|c| !c.name.starts_with("__capture."));
-    columns.extend(made.iter().map(|(c, _)| c.clone()));
-    let mut capture = serde_json::Map::new();
+    let mut table = config_file::sample_table(&taken);
+    // The fields on screen, and no others: a field the pipeline writes but no row shown holds is not one. How the
+    // output was made stands in for how its input was captured.
+    let holds = |i: usize| table.rows.iter().any(|row| !row.values[i].is_null());
+    let keep: Vec<bool> = (table.columns.iter().enumerate())
+        .map(|(i, c)| {
+            !c.name.starts_with("__capture.")
+                && (cut.fields.as_ref().is_none_or(|f| f.iter().any(|f| under(f, &c.name)))
+                    || (!tree::is_internal(&c.name) && holds(i)))
+        })
+        .collect();
+    table.keep_columns(&keep);
+    // A `__` column can hold an object, as `__source.headers` does, whose leaves show as fields of their own.
+    if let Some(fields) = &cut.fields {
+        for (i, column) in table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| tree::is_internal(&c.name))
+        {
+            for row in &mut table.rows {
+                row.values[i] = config_file::kept_under(&row.values[i], &column.name, fields).unwrap_or_default();
+            }
+        }
+    }
     for (column, value) in made {
-        capture.insert(column.name["__capture.".len()..].to_string(), value.clone());
+        table.columns.push(column.clone());
+        table.rows.iter_mut().for_each(|row| row.values.push(value.clone()));
     }
-    let mut records: Vec<_> = taken.iter().flat_map(config_file::sample_records).collect();
-    for record in &mut records {
-        record.insert("__capture".to_string(), serde_json::Value::Object(capture.clone()));
-    }
-    AsSample {
-        columns,
-        records,
-        rows: numbers,
-    }
+    table
 }
 
 /// The schemas the pipeline produces (`schema::check`) as `record`, the fields `plan` writes, breaks them, in three
@@ -1234,18 +1166,17 @@ fn keep_bindings(plan: &mut Plan) {
 }
 
 /// What each step did to each row, read from a run of a plan `keep_bindings` kept: a step that binds a name changed it
-/// on a row where the new value differs from the one bound before, and a step that binds `__live` dropped a row it
-/// turns false. A value is compared whole, so a step that changes one field of an object changed the object.
+/// on a row where the new value differs from the one bound before. A value is compared whole, so a step that changes
+/// one field of an object changed the object. Which step dropped each row, the run noted (`Ctx::noting_drops`).
 struct Touched<'p> {
     /// Per row, each name a step changed, with the step, in the order they ran.
     changed: Vec<Vec<(&'p str, FunctionId)>>,
     dropped_by: Vec<Option<FunctionId>>,
 }
 
-fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
+fn touched<'p>(plan: &'p Plan, batch: &Batch, dropped_by: Vec<Option<FunctionId>>) -> Touched<'p> {
     let rows = batch.rows();
     let mut changed = vec![Vec::new(); rows];
-    let mut dropped_by = vec![None; rows];
     // Every binding of a name in the order the compiler made it: a copy, made when there were `at` slots, comes
     // before the slot numbered `at`.
     let mut bindings: Vec<(usize, &'p str, SlotId, Option<FunctionId>)> = plan
@@ -1257,7 +1188,7 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
                 Origin::Function(f) => Some(f),
                 _ => None,
             };
-            (2 * o.slot + 1, o.name.as_str(), o.slot, step)
+            (2 * o.slot.index() + 1, o.name.as_str(), o.slot, step)
         })
         .chain(
             plan.aliases
@@ -1272,22 +1203,6 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
         let Some(step) = step else {
             continue;
         };
-        if name == "__live" {
-            let live = |slot: Option<SlotId>, row: usize| {
-                slot.is_none_or(|s| {
-                    batch
-                        .peek(s)
-                        .bool()
-                        .is_ok_and(|b| b.validity.is_valid(row) && bits::get_row(b.values, row))
-                })
-            };
-            for (row, dropped) in dropped_by.iter_mut().enumerate() {
-                if dropped.is_none() && live(before, row) && !live(Some(slot), row) {
-                    *dropped = Some(step);
-                }
-            }
-            continue;
-        }
         let now = batch.peek(slot);
         let differs = match before.map(|s| batch.peek(s)) {
             // A first binding changed the rows it gives a value. An object's every row is one.
@@ -1297,10 +1212,13 @@ fn touched<'p>(plan: &'p Plan, batch: &Batch) -> Touched<'p> {
             None => vec![true; rows],
             Some(was) => differs(was, now).unwrap_or_else(|| {
                 // Unclaimed fields serialize as an object's own keys, under no name.
-                let field = if name.ends_with('*') { tree::UNCLAIMED } else { "v" };
+                let place = match name.ends_with('*') {
+                    true => tree::Place::Unclaimed(String::new()),
+                    false => tree::Place::Leaf("v".to_string()),
+                };
                 let (was, now) = (
-                    RecordView::from_named([(field, was)]),
-                    RecordView::from_named([(field, now)]),
+                    RecordView::from_places([(place.clone(), was)]),
+                    RecordView::from_places([(place, now)]),
                 );
                 (0..rows).map(|row| was.row(row) != now.row(row)).collect()
             }),
@@ -1364,7 +1282,7 @@ fn differs(was: &Column, now: &Column) -> Option<Vec<bool>> {
 /// step named by the step of the pipeline it is in: a called pipeline's steps by the call (`calls_of`).
 fn attribute(calls: &HashMap<String, String>, plan: &Plan, touched: Touched<'_>, rows: &mut [(RowOut, bool)]) {
     let step = |f: FunctionId| {
-        let id = plan.step_ids.get(f as usize)?;
+        let id = plan.step_ids.get(f)?;
         Some(calls.get(id).unwrap_or(id).clone())
     };
     let claimed: HashSet<String> = plan.tree.leaves().into_iter().map(|(name, _)| name).collect();
@@ -1507,15 +1425,8 @@ pub fn run_test(
         verdict: None,
         error: None,
     };
-    match run_made(
-        test.pipeline.as_deref(),
-        &test.sample,
-        test.locked_at,
-        config,
-        sample,
-        declared_at,
-    ) {
-        Ok((rows_in, made)) => result.verdict = Some(config_file::compare(test, rows_in, &made)),
+    match run_made(test.pipeline.as_deref(), &test.sample, config, sample, declared_at) {
+        Ok((rows_in, run)) => result.verdict = Some(config_file::compare(test, rows_in, &run)),
         Err(message) => result.error = Some(message),
     }
     result
@@ -1529,99 +1440,88 @@ pub fn lock_test(
     sample: Result<Option<config_file::SampleDto>, String>,
     declared_at: &config_file::DeclaredAt,
 ) -> Result<config_file::Locked, String> {
-    let (rows_in, made) = run_made(
-        lock.pipeline.as_deref(),
-        &lock.sample,
-        lock.locked_at,
-        config,
-        sample,
-        declared_at,
-    )?;
-    Ok(lock.locked(rows_in, &made))
+    let (rows_in, run) = run_made(lock.pipeline.as_deref(), &lock.sample, config, sample, declared_at)?;
+    Ok(lock.locked(rows_in, &run))
 }
 
-/// How many records the sample `sample_id` holds, and every document a test's run over it makes at `locked_at`:
-/// `pipeline`'s preview, or with none the route preview.
+/// How many records the sample `sample_id` holds, and what a test's run over it makes: `pipeline`'s preview, or with
+/// none the route preview.
 fn run_made(
     pipeline: Option<&str>,
     sample_id: &str,
-    locked_at: i64,
     config: &str,
     sample: Result<Option<config_file::SampleDto>, String>,
     declared_at: &config_file::DeclaredAt,
-) -> Result<(usize, Vec<config_file::Made>), String> {
+) -> Result<(usize, config_file::Run), String> {
     let sample =
         sample?.ok_or_else(|| format!("this test runs over the sample {sample_id:?}, which is not on this branch"))?;
-    let rows_in = sample.records.len();
-    let made = match pipeline {
-        Some(pipeline) => run_pipeline_actual(
-            pipeline,
-            config,
-            locked_at,
-            declared_at.clone(),
-            &sample.columns,
-            sample.records,
-        ),
-        None => run_route_actual(config, locked_at, declared_at.clone(), sample),
+    let rows_in = sample.table.rows.len();
+    let run = match pipeline {
+        Some(pipeline) => run_pipeline_actual(pipeline, config, declared_at.clone(), &sample.table),
+        None => run_route_actual(config, declared_at.clone(), sample),
     }?;
-    Ok((rows_in, made))
+    Ok((rows_in, run))
 }
 
-/// A pipeline test's run: the pipeline preview over the sample's records, pinned to the instant the test locked.
+/// A pipeline test's run: the pipeline preview over the sample's records, as the editor shows it, its `__` fields too,
+/// each field typed as its dictionary types it.
 pub fn run_pipeline_actual(
     pipeline: &str,
     config: &str,
-    locked_at: i64,
     declared_at: config_file::DeclaredAt,
-    columns: &[crate::heartbeat::CaptureColumn],
-    records: Vec<crate::io::RecordObject>,
-) -> Result<Vec<config_file::Made>, String> {
+    table: &crate::heartbeat::CaptureBatch,
+) -> Result<config_file::Run, String> {
     let previewed = run_preview(
         PreviewRequest {
             config: config.to_string(),
             pipeline: Some(pipeline.to_string()),
             sample: None,
-            show_internal: false,
-            at_micros: Some(locked_at),
+            show_internal: true,
             filter: None,
             attribution: false,
-            as_sample: false,
-            dictionary: false,
+            as_sample: None,
+            dictionary: true,
             after_dot: None,
             capture_filter: None,
+            test: None,
+            locked: None,
         },
         declared_at,
-        columns,
-        records,
+        table,
     );
     if let Some(why) = previewed.why_failed() {
         return Err(why);
     }
-    Ok(previewed
-        .body
-        .rows
-        .into_iter()
+    let types = (previewed.body.dictionary.and_then(|d| d.sampled))
+        .map(|d| d.fields.into_iter().collect())
+        .unwrap_or_default();
+    let made = (previewed.body.rows.into_iter())
         .map(|r| config_file::Made {
             row: r.row as usize,
             document: r.json,
             sent: None,
         })
-        .collect())
+        .collect();
+    Ok(config_file::Run { made, types })
 }
 
-/// An end-to-end test's run: the route preview over the sample, flattened per record, per route that carried it, per
-/// document, each document with where it went. A record that made no document is one entry making none, so a test
-/// can check that too.
+/// An end-to-end test's run: the route preview over the sample, as [`route_run`] holds it.
 pub fn run_route_actual(
     config: &str,
-    locked_at: i64,
     declared_at: config_file::DeclaredAt,
     sample: config_file::SampleDto,
-) -> Result<Vec<config_file::Made>, String> {
-    let resp = run_route_preview(config, sample, declared_at, Some(locked_at));
+) -> Result<config_file::Run, String> {
+    let resp = run_route_preview(config, sample, declared_at);
     if let Some(why) = resp.why_failed() {
         return Err(why);
     }
+    route_run(&resp)
+}
+
+/// What a route preview made, as an end-to-end test compares it: per record, per route that carried it, per document,
+/// each document with where it went, and each field typed as its JSON spells it. A record that made no document is one entry
+/// making none, so a test can check that too.
+pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
     if let Some(row) = resp.rows.iter().find(|r| r.refused.is_some()) {
         return Err(format!(
             "record {}: {}",
@@ -1662,7 +1562,11 @@ pub fn run_route_actual(
             });
         }
     }
-    Ok(made)
+    // A document is sent as JSON, so its types are what its JSON says, as a destination reads it.
+    let open = DataType::Struct(Vec::new(), true);
+    let sent = plan::dictionary::with_sample(&open, made.iter().filter_map(|m| m.document.as_ref()));
+    let types = plan::dictionary::fields(&sent).into_iter().collect();
+    Ok(config_file::Run { made, types })
 }
 
 #[cfg(test)]
@@ -1708,6 +1612,19 @@ mod tests {
             )
     }
 
+    fn cells(table: &crate::heartbeat::CaptureBatch, row: usize) -> crate::io::Cells<'_> {
+        crate::io::Cells {
+            columns: &table.columns,
+            row: &table.rows[row],
+        }
+    }
+
+    /// What row `row` of `table` holds at `path`, null where it holds nothing.
+    fn cell(table: &crate::heartbeat::CaptureBatch, row: usize, path: &str) -> serde_json::Value {
+        let held = cells(table, row).of(&plan::fields::Entry::Field(path.to_string().into()), &[]);
+        held.unwrap().map(|v| v.into_owned()).unwrap_or_default()
+    }
+
     fn warnings_of(config: String, columns: &[crate::heartbeat::CaptureColumn]) -> Vec<(Option<String>, String)> {
         (previewed(config, columns).warnings.iter())
             .map(|w| (w.step.clone(), w.message.clone()))
@@ -1721,17 +1638,20 @@ mod tests {
                 pipeline: Some("p".into()),
                 sample: None,
                 show_internal: false,
-                at_micros: None,
                 filter: None,
                 attribution: false,
-                as_sample: false,
+                as_sample: None,
                 dictionary: false,
                 after_dot: None,
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            columns,
-            Vec::new(),
+            &crate::heartbeat::CaptureBatch {
+                columns: columns.to_vec(),
+                rows: Vec::new(),
+            },
         )
         .body
     }
@@ -1843,9 +1763,16 @@ mod tests {
         );
     }
 
-    /// The rows a preview shows save as the sample a destination capture of the pipeline would hold: only the rows
-    /// its filter leaves, each typed as the pipeline writes it, with the `__` fields the pipeline holds and none a
-    /// destination is given. Another pipeline's preview reads it under those types.
+    /// What a sample keeps of the output: `fields` on `rows`.
+    fn shown(fields: &[&str], rows: &[u32]) -> Option<ShownCut> {
+        Some(ShownCut {
+            fields: Some(fields.iter().map(|f| f.to_string()).collect()),
+            rows: rows.to_vec(),
+        })
+    }
+
+    /// The rows and fields on screen save as a sample, each typed as the pipeline writes it: a `__` field shown is
+    /// kept, and a field not shown is not. Another pipeline's preview reads it under those types.
     #[test]
     fn the_rows_a_preview_shows_save_as_a_sample_typed_as_the_pipeline_writes_them() {
         let records = ["http://a/x", "http://b/y"]
@@ -1857,17 +1784,17 @@ mod tests {
                 pipeline: Some("p".into()),
                 sample: None,
                 show_internal: true,
-                at_micros: None,
-                filter: Some(r#"u.path == "/x""#.into()),
+                filter: None,
                 attribution: false,
-                as_sample: true,
+                as_sample: shown(&["x", "u.path", "__source.bytes"], &[0]),
                 dictionary: false,
                 after_dot: None,
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            &[],
-            records,
+            &crate::heartbeat::CaptureBatch::pasted(records),
         );
         assert!(
             previewed.succeeded(),
@@ -1875,22 +1802,154 @@ mod tests {
             previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
         );
         let sample = previewed.body.as_sample.unwrap();
-        assert_eq!(sample.records.len(), 1, "only the row the filter leaves");
-        assert_eq!(sample.rows, [0]);
-        assert_eq!(sample.records[0]["x"], serde_json::json!(1));
-        assert_eq!(sample.records[0]["u"]["path"], serde_json::json!("/x"));
+        assert_eq!(sample.rows.len(), 1, "only the row shown");
+        assert_eq!(cell(&sample, 0, "x"), serde_json::json!(1));
+        assert_eq!(cell(&sample, 0, "u.path"), serde_json::json!("/x"));
         let x = sample.columns.iter().find(|c| c.name == "x").unwrap();
         assert_eq!(x.ty, "i64", "typed as the pipeline writes it");
-        let named = |name: &str| sample.columns.iter().any(|c| c.name.starts_with(name));
-        assert!(
-            named("__source."),
-            "the `__` fields the pipeline holds, as a capture carries them"
-        );
-        assert!(!named("__destination") && !named("__live"), "{:?}", sample.columns);
+        let named: Vec<_> = (sample.columns.iter())
+            .map(|c| c.name.as_str())
+            .filter(|name| !name.starts_with("__capture."))
+            .collect();
+        assert_eq!(named, ["u.path", "x", "__source.bytes"], "the fields shown");
 
         let meta = SourceMeta::of_columns(&sample.columns).unwrap();
-        let read = read_sample(&meta, &sample.columns, &sample.records).unwrap();
-        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        read_sample(&meta, &sample).expect("the sample reads back by its own columns");
+    }
+
+    /// The preview of pipeline `p`, its steps `steps`, over records whose `_raw` is each of `raws`, with attribution
+    /// and the `__` fields shown.
+    fn attributed(steps: &str, raws: &[&str]) -> Preview {
+        let config = compiling().replace(
+            r#"{"id":"u","type":"code","body":"u = parseUrl(_raw); n = 1;"},
+            {"id":"s","type":"code","body":"x = 1;"}"#,
+            steps,
+        );
+        let batch = crate::heartbeat::CaptureBatch {
+            columns: vec![crate::heartbeat::CaptureColumn {
+                name: "_raw".into(),
+                ty: crate::core::column::DataType::Str.spell(),
+            }],
+            rows: (raws.iter())
+                .map(|text| crate::heartbeat::CapturedRow {
+                    values: vec![serde_json::json!(text)],
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let previewed = run_preview(
+            PreviewRequest {
+                config,
+                pipeline: Some("p".into()),
+                sample: None,
+                show_internal: true,
+                filter: None,
+                attribution: true,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &batch,
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        previewed.body
+    }
+
+    /// Attribution names the step each row left the pipeline by, a `drop()` inside a `try` included. A pipeline's own
+    /// `__live` is a field like any other, and drops nothing.
+    #[test]
+    fn a_dropped_row_names_the_step_that_dropped_it() {
+        let steps = r#"{"id":"a","type":"code","body":"if (_raw == \"a\") drop();"},
+            {"id":"b","type":"code","body":"try { if (_raw == \"b\") { drop(); } x = 1; } catch { x = 2; }"},
+            {"id":"c","type":"code","body":"__live = false;"}"#;
+        let rows = attributed(steps, &["a", "b", "c"]).rows;
+        let dropped: Vec<Option<&str>> = rows.iter().map(|r| r.dropped_by.as_deref()).collect();
+        assert_eq!(dropped, [Some("a"), Some("b"), None]);
+        let json = rows[2].json.as_ref().unwrap();
+        assert_eq!(
+            (&json["x"], &json["__live"]),
+            (&serde_json::json!(1), &serde_json::json!(false))
+        );
+    }
+
+    /// A pipeline's own `__live` is compared with what it held before, as any field is, and never with the pipeline's
+    /// mask, which is true on a row still in the pipeline: writing `true` still counts as a change.
+    #[test]
+    fn a_pipelines_own_live_is_attributed_like_any_field() {
+        let steps = r#"{"id":"a","type":"code","body":"if (_raw == \"a\") drop();"},
+            {"id":"b","type":"code","body":"__live = true;"}"#;
+        let rows = attributed(steps, &["a", "b"]).rows;
+        assert_eq!(rows[0].dropped_by.as_deref(), Some("a"));
+        let steps = rows[1].steps.as_ref().expect("row 1 changed");
+        assert_eq!(steps.get("__live").map(Vec::as_slice), Some(&["b".to_string()][..]));
+    }
+
+    /// An unroll numbers the rows afresh, so a drop after it is not attributed, and the preview still runs.
+    #[test]
+    fn a_drop_after_an_unroll_is_not_attributed() {
+        let steps = r#"{"id":"a","type":"code","body":"a = [1, 2, 3]; unroll(a, true); if (a > 1) drop();"}"#;
+        let rows = attributed(steps, &["x"]).rows;
+        assert_eq!(rows.len(), 3, "{:?}", rows.iter().map(|r| &r.json).collect::<Vec<_>>());
+        assert!(rows.iter().all(|r| r.dropped_by.is_none() && r.steps.is_none()));
+    }
+
+    /// A header shown saves as a sample, and a header not shown does not: `__source.headers` is one column whose
+    /// leaves show as fields of their own.
+    #[test]
+    fn a_shown_header_saves_as_a_sample_and_a_hidden_one_does_not() {
+        let column = |name: &str, ty: crate::core::column::DataType| crate::heartbeat::CaptureColumn {
+            name: name.into(),
+            ty: ty.spell(),
+        };
+        let batch = crate::heartbeat::CaptureBatch {
+            columns: vec![
+                column("_raw", crate::core::column::DataType::Str),
+                column("__source.headers", crate::core::column::DataType::Variant),
+            ],
+            rows: vec![crate::heartbeat::CapturedRow {
+                values: vec![
+                    serde_json::json!("http://a/x"),
+                    serde_json::json!({ "trace": "t1", "hidden": "h" }),
+                ],
+                ..Default::default()
+            }],
+        };
+        let previewed = run_preview(
+            PreviewRequest {
+                config: compiling(),
+                pipeline: Some("p".into()),
+                sample: None,
+                show_internal: true,
+                filter: None,
+                attribution: false,
+                as_sample: shown(&["x", "__source.headers.trace"], &[0]),
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &batch,
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        let sample = previewed.body.as_sample.unwrap();
+        assert_eq!(
+            cell(&sample, 0, "__source.headers"),
+            serde_json::json!({ "trace": "t1" })
+        );
     }
 
     /// A JSON or key-value parse converts a key a produced schema types as it lays it: a value that does not fit is
@@ -1918,17 +1977,17 @@ mod tests {
                     pipeline: Some("p".into()),
                     sample: None,
                     show_internal: false,
-                    at_micros: None,
                     filter: None,
                     attribution: false,
-                    as_sample: true,
+                    as_sample: shown(&["time", "user.name", "other"], &[0, 1]),
                     dictionary: false,
                     after_dot: None,
                     capture_filter: None,
+                    test: None,
+                    locked: None,
                 },
                 Default::default(),
-                &[],
-                records,
+                &crate::heartbeat::CaptureBatch::pasted(records),
             );
             let errors: Vec<_> = previewed.errors.iter().map(|e| &e.message).collect();
             assert!(previewed.succeeded(), "{body}: {errors:?}");
@@ -1941,15 +2000,11 @@ mod tests {
             });
             assert!(refused, "{body}: {}", rows[1]["exceptions"]);
             let sample = previewed.body.as_sample.unwrap();
-            let first = &sample.records[0];
-            assert_eq!(first["time"], serde_json::json!(42), "{body}: {first:?}");
-            assert_eq!(first["user"]["name"], serde_json::json!("7"), "{body}: {first:?}");
-            assert_eq!(first["other"], serde_json::json!("5"), "{body}: no schema types it");
-            assert!(
-                sample.records[1].get("time").is_none_or(|t| t.is_null()),
-                "{body}: {:?}",
-                sample.records[1]
-            );
+            let first = |path: &str| cell(&sample, 0, path);
+            assert_eq!(first("time"), serde_json::json!(42), "{body}");
+            assert_eq!(first("user.name"), serde_json::json!("7"), "{body}");
+            assert_eq!(first("other"), serde_json::json!("5"), "{body}: no schema types it");
+            assert!(cell(&sample, 1, "time").is_null(), "{body}");
         }
     }
 
@@ -1961,45 +2016,129 @@ mod tests {
             name: name.into(),
             ty: ty.into(),
         };
-        let columns = [
-            column("_raw", "str"),
-            column("__capture.timestamp", "datetime"),
-            column("__capture.source", "str"),
-        ];
-        let captured = serde_json::json!({
-            "_raw": "http://a/x",
-            "__capture": {"timestamp": "2026-10-25T13:57:12.000000Z", "source": "orders-west"},
-        });
+        let captured = crate::heartbeat::CaptureBatch {
+            columns: vec![
+                column("_raw", "str"),
+                column("__capture.timestamp", "datetime"),
+                column("__capture.source", "str"),
+            ],
+            rows: vec![crate::heartbeat::CapturedRow {
+                values: vec![
+                    "http://a/x".into(),
+                    "2026-10-25T13:57:12.000000Z".into(),
+                    "orders-west".into(),
+                ],
+                ..Default::default()
+            }],
+        };
         let previewed = run_preview(
             PreviewRequest {
                 config: compiling(),
                 pipeline: Some("p".into()),
                 sample: Some("orders".into()),
                 show_internal: false,
-                at_micros: Some(1_700_000_000_000_000),
                 filter: None,
                 attribution: false,
-                as_sample: true,
+                as_sample: shown(&["x"], &[0]),
                 dictionary: false,
                 after_dot: None,
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            &columns,
-            vec![captured.as_object().unwrap().clone()],
+            &captured,
         );
         let sample = previewed.body.as_sample.unwrap();
         assert_eq!(
-            sample.records[0]["__capture"],
-            serde_json::json!({"timestamp": "2023-11-14T22:13:20.000000Z", "pipeline": "p", "sample": "orders"}),
+            serde_json::Value::Object(cells(&sample, 0).under("__capture")),
+            serde_json::json!({"timestamp": "2026-10-25T13:57:12.000000Z", "pipeline": "p", "sample": "orders"}),
+            "the output was made at the instant its input was taken",
         );
         let named: Vec<_> = sample.columns.iter().map(|c| c.name.as_str()).collect();
         assert!(!named.contains(&"__capture.source"), "{named:?}");
         assert!(named.contains(&"__capture.pipeline"), "{named:?}");
 
         let meta = SourceMeta::of_columns(&sample.columns).unwrap();
-        let read = read_sample(&meta, &sample.columns, &sample.records).unwrap();
-        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        read_sample(&meta, &sample).expect("the sample reads back by its own columns");
+    }
+
+    /// A pipeline over a saved sample of another pipeline's output writes under an object that output holds: a
+    /// lookup adds `destination.geo.country_iso_code`, a write changes one field, a delete removes one, and the
+    /// object's other fields stay.
+    #[test]
+    fn a_pipeline_on_a_saved_output_sample_writes_under_its_objects() {
+        let config = r#"{"version":1,
+            "lookupTables":[{"id":"countries","type":"inline","headers":["ip","country_iso_code"],"rows":[["8.8.8.8","US"]]}],
+            "pipelines":[
+                {"id":"ecs","name":"ECS","steps":[{"id":"e","type":"code","body":
+                    "destination = {ip: _raw, port: 443, geo: {city_name: \"Ashburn\"}}; event = {kind: \"event\"};"}]},
+                {"id":"geo","name":"Geo","steps":[
+                    {"id":"l","type":"lookup","input":"destination.ip","table":"countries","matchKind":"exact",
+                     "keyColumn":"ip","into":"destination.geo","outputs":["country_iso_code"]},
+                    {"id":"w","type":"code","body":"destination.port = 8443; event.kind = null; event.category = \"network\";"}]}]}"#;
+        let request = |pipeline: &str, as_sample: Option<ShownCut>| PreviewRequest {
+            config: config.into(),
+            pipeline: Some(pipeline.into()),
+            sample: None,
+            show_internal: false,
+            filter: None,
+            attribution: false,
+            as_sample,
+            dictionary: false,
+            after_dot: None,
+            capture_filter: None,
+            test: None,
+            locked: None,
+        };
+        let messages = |p: &Envelope<Preview>| p.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>();
+        let raw = serde_json::json!({ "_raw": "8.8.8.8" }).as_object().unwrap().clone();
+        let saved = run_preview(
+            request(
+                "ecs",
+                shown(
+                    &[
+                        "destination.ip",
+                        "destination.port",
+                        "destination.geo.city_name",
+                        "event.kind",
+                    ],
+                    &[0],
+                ),
+            ),
+            Default::default(),
+            &crate::heartbeat::CaptureBatch::pasted(vec![raw]),
+        );
+        assert!(saved.succeeded(), "{:?}", messages(&saved));
+        let sample = saved.body.as_sample.unwrap();
+        let meta = SourceMeta::of_columns(&sample.columns).unwrap();
+        let declared: Vec<_> = meta.fields().map(|(name, _)| name).collect();
+        for leaf in [
+            "destination.ip",
+            "destination.port",
+            "destination.geo.city_name",
+            "event.kind",
+        ] {
+            assert!(declared.contains(&leaf), "{leaf}: {declared:?}");
+        }
+        assert!(
+            !declared.contains(&"destination"),
+            "an object is its leaves: {declared:?}"
+        );
+
+        let previewed = run_preview(request("geo", None), Default::default(), &sample);
+        assert!(previewed.succeeded(), "{:?}", messages(&previewed));
+        assert!(previewed.body.warnings.is_empty(), "{:?}", messages(&previewed));
+        let row = previewed.body.rows[0].json.as_ref().unwrap();
+        assert_eq!(
+            row["destination"],
+            serde_json::json!({
+                "ip": "8.8.8.8",
+                "port": 8443,
+                "geo": {"city_name": "Ashburn", "country_iso_code": "US"},
+            })
+        );
+        assert_eq!(row["event"], serde_json::json!({"category": "network"}));
     }
 
     fn after(text: &str, at: DotAt) -> Option<AfterDot> {
@@ -2013,10 +2152,9 @@ mod tests {
                 pipeline: Some("p".into()),
                 sample: None,
                 show_internal: false,
-                at_micros: None,
                 filter: None,
                 attribution: false,
-                as_sample: false,
+                as_sample: None,
                 dictionary: false,
                 after_dot: Some(AfterDotRequest {
                     dot: text.len() - 1,
@@ -2024,10 +2162,11 @@ mod tests {
                     at,
                 }),
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            &[],
-            Vec::new(),
+            &Default::default(),
         );
         assert!(
             previewed.succeeded(),
@@ -2110,20 +2249,20 @@ mod tests {
                     pipeline: None,
                     sample: None,
                     show_internal: false,
-                    at_micros: None,
                     filter: None,
                     attribution: false,
-                    as_sample: false,
+                    as_sample: None,
                     dictionary: false,
                     after_dot: None,
                     capture_filter: Some(CaptureFilterRequest {
                         text: text.into(),
                         destination: "both".into(),
                     }),
+                    test: None,
+                    locked: None,
                 },
                 Default::default(),
-                &[],
-                Vec::new(),
+                &Default::default(),
             );
             assert!(previewed.succeeded());
             previewed.body.capture_filter.unwrap()
@@ -2150,10 +2289,9 @@ mod tests {
                 pipeline: None,
                 sample: None,
                 show_internal: false,
-                at_micros: None,
                 filter: None,
                 attribution: false,
-                as_sample: false,
+                as_sample: None,
                 dictionary: false,
                 after_dot: Some(AfterDotRequest {
                     text: "_raw.".into(),
@@ -2161,10 +2299,11 @@ mod tests {
                     at: DotAt::Source("nope".into()),
                 }),
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            &[],
-            Vec::new(),
+            &Default::default(),
         );
         assert!(!previewed.succeeded());
     }
@@ -2191,17 +2330,17 @@ mod tests {
                 pipeline: Some("p".into()),
                 sample: None,
                 show_internal: true,
-                at_micros: None,
                 filter: None,
                 attribution: false,
-                as_sample: false,
+                as_sample: None,
                 dictionary: false,
                 after_dot: None,
                 capture_filter: None,
+                test: None,
+                locked: None,
             },
             Default::default(),
-            &[],
-            vec![record],
+            &crate::heartbeat::CaptureBatch::pasted(vec![record]),
         );
         assert!(previewed.succeeded(), "{:?}", previewed.errors);
         assert_eq!(previewed.body.rows.len(), 40);

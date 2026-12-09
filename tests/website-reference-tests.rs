@@ -17,8 +17,8 @@ use smeltr::ops::stdfuncs;
 use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::PipelineConfig;
+use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::{run_to_json, run_to_json_marked};
-use smeltr::plan::topology::{Placement, SourceMeta};
 
 use crate::harness;
 use crate::harness::receiver::free_loopback;
@@ -1416,20 +1416,51 @@ struct ConnectorReference {
 fn dto_keys(enum_name: &str) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
     let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config_file");
     let mut text = std::fs::read_to_string(config.join("dto.rs")).unwrap();
-    for kinds in ["load/source", "load/destination"] {
+    text.push_str(&std::fs::read_to_string(config.join("load/clouds.rs")).unwrap());
+    for kinds in ["load/source", "load/destination", "load/clouds"] {
         for file in std::fs::read_dir(config.join(kinds)).unwrap() {
             text.push_str(&std::fs::read_to_string(file.unwrap().path()).unwrap());
         }
     }
-    let body = |head: &str| -> Vec<&str> {
-        // A unit struct, such as `NoUnknownKeys`, has no fields and so no keys.
-        if text.contains(&head.replace(" {", ";")) {
+    // A Windows checkout has CRLF endings, and the alias regex's `$` matches only before `\n`.
+    let text = text.replace("\r\n", "\n").replace("pub(crate) ", "pub ");
+    // `pub type S3ListSourceDto = ObjectSourceDto<BucketDto, S3AccessDto, ListingDto>;`
+    let alias = regex::Regex::new(r"(?m)^pub type (\w+) = (\w+)<(.+)>;$").unwrap();
+    let body = |head: &str| -> Vec<String> {
+        // A unit or empty struct, such as `NoUnknownKeys`, has no fields and so no keys.
+        if text.contains(&head.replace(" {", ";")) || text.contains(&head.replace(" {", " {}")) {
             return Vec::new();
         }
-        let start = text
-            .find(head)
+        let lines = |head: &str| -> Option<Vec<String>> {
+            let start = text.find(head)?;
+            Some(
+                text[start..]
+                    .lines()
+                    .skip(1)
+                    .take_while(|l| *l != "}")
+                    .map(str::to_string)
+                    .collect(),
+            )
+        };
+        if let Some(lines) = lines(head) {
+            return lines;
+        }
+        // A generic struct under an alias: its fields, with each type parameter read as the alias names it.
+        let name = head.trim_start_matches("pub struct ").trim_end_matches(" {");
+        let c = (alias.captures_iter(&text).find(|c| &c[1] == name))
             .unwrap_or_else(|| panic!("no `{head}` in the config DTOs"));
-        text[start..].lines().skip(1).take_while(|l| *l != "}").collect()
+        let generic = format!("pub struct {}<", &c[2]);
+        let start = text
+            .find(&generic)
+            .unwrap_or_else(|| panic!("no `{generic}` in the config DTOs"));
+        let params = text[start + generic.len()..].split('>').next().unwrap();
+        let args: std::collections::BTreeMap<String, String> = (params.split(',').map(|p| format!(": {},", p.trim())))
+            .zip(c[3].split(',').map(|a| format!(": {},", a.trim())))
+            .collect();
+        let lines = lines(&format!("{generic}{params}> {{")).unwrap();
+        (lines.into_iter())
+            .map(|l| args.iter().fold(l, |l, (param, arg)| l.replace(param, arg)))
+            .collect()
     };
     let camel = |snake: &str| -> String {
         let mut out = String::new();
@@ -1483,8 +1514,8 @@ fn dto_keys(enum_name: &str) -> std::collections::BTreeMap<String, std::collecti
         }
         out
     }
-    let owned = |head: &str| body(head).into_iter().map(str::to_string).collect::<Vec<_>>();
     let lines = body(&format!("pub enum {enum_name} {{"));
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let variant = regex::Regex::new(r"^    (\w+) \{(.*)$").unwrap();
     // `Postgres(SqlSourceDto),`: the struct's own fields, under the variant's tag.
     let newtype = regex::Regex::new(r"^    (\w+)\((\w+)\),$").unwrap();
@@ -1500,9 +1531,9 @@ fn dto_keys(enum_name: &str) -> std::collections::BTreeMap<String, std::collecti
             let tag = (attrs.filter_map(|l| rename.captures(l)).next())
                 .map(|r| r[1].to_string())
                 .unwrap_or_else(|| c[1][..1].to_lowercase() + &c[1][1..]);
-            let lines = owned(&format!("pub struct {} {{", &c[2]));
+            let lines = body(&format!("pub struct {} {{", &c[2]));
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            out.insert(tag, keys(&lines, 4, &field, &rename, &camel, &owned));
+            out.insert(tag, keys(&lines, 4, &field, &rename, &camel, &body));
             i += 1;
             continue;
         }
@@ -1515,7 +1546,7 @@ fn dto_keys(enum_name: &str) -> std::collections::BTreeMap<String, std::collecti
         let inline = c[2].trim().trim_end_matches(',').trim_end_matches('}').trim();
         let fields = if inline.is_empty() {
             let end = (i..lines.len()).find(|&j| lines[j].starts_with("    },")).unwrap();
-            let fields = keys(&lines[i + 1..end], 8, &field, &rename, &camel, &owned);
+            let fields = keys(&lines[i + 1..end], 8, &field, &rename, &camel, &body);
             i = end;
             fields
         } else {
@@ -1987,6 +2018,9 @@ fn every_startup_example_is_read() {
         }),
         ("worker.runtime.thread_limit", || c::worker_thread_limit().to_string()),
         ("worker.runtime.memory", || format!("{:?}", c::worker_memory_bytes())),
+        ("worker.runtime.exit_after_blocked_secs", || {
+            format!("{:?}", c::worker_exit_after_blocked_secs())
+        }),
         ("worker.heartbeat.stop_after_unreachable_secs", || {
             format!("{:?}", c::worker_stop_after_unreachable_secs())
         }),
@@ -2030,6 +2064,7 @@ fn every_startup_example_is_read() {
             // SAFETY: nextest runs each test in its own process, and no other thread here reads the environment.
             unsafe { std::env::set_var(&s.env, value) };
             let got = read();
+            // SAFETY: as for `set_var` above.
             unsafe { std::env::remove_var(&s.env) };
             // An example the reader ignores would read as the default; one that names the default is no example. The
             // thread limit's default is this machine's core count, which an example may name.
@@ -2154,6 +2189,10 @@ fn the_startup_settings_match_the_engine() {
         ),
         ("worker.runtime.memory", c::worker_memory_bytes().map(|n| n.to_string())),
         (
+            "worker.runtime.exit_after_blocked_secs",
+            c::worker_exit_after_blocked_secs().map(|n| n.to_string()),
+        ),
+        (
             "worker.heartbeat.stop_after_unreachable_secs",
             c::worker_stop_after_unreachable_secs().map(|n| n.to_string()),
         ),
@@ -2240,7 +2279,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         let mut words = text.split_whitespace();
         smeltr::config_file::bytes::parse(&format!("{} {}", words.next()?, words.next()?)).ok()
     };
-    use smeltr::config_file::FetchBytes;
+    use smeltr::io::settings::LEAST_FETCH_BYTES;
     use smeltr::worker as m;
     let engine: std::collections::BTreeMap<&str, (Option<usize>, Option<usize>)> = [
         ("processes", (Some(2 * m::BASELINE_BYTES), None)),
@@ -2248,18 +2287,12 @@ fn the_worker_sizing_table_matches_the_engine() {
             "transform",
             (Some(m::LEAST_COLUMNAR_BYTES), Some(m::COLUMNAR_BYTES_PER_THREAD)),
         ),
-        ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::TICK_MAX_BYTES))),
-        ("kafka", (Some(FetchBytes::MIN), Some(FetchBytes::MAX))),
-        ("receiver", (None, Some(smeltr::io::receiver::INBOX_BYTES))),
-        (
-            "objectRecord",
-            (Some(smeltr::io::object_source::MAX_RECORD_BYTES as usize), None),
-        ),
-        (
-            "apiAnswer",
-            (Some(2 * smeltr::io::api::MAX_ANSWER_BYTES as usize), None),
-        ),
-        ("sqlResult", (Some(smeltr::io::sql_source::MAX_RESULT_BYTES), None)),
+        ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
+        ("kafka", (Some(LEAST_FETCH_BYTES), Some(m::FETCH_BYTES_PER_THREAD))),
+        ("receiver", (None, None)),
+        ("objectRecord", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),
+        ("apiAnswer", (Some(smeltr::io::api::RESERVE as usize), None)),
+        ("sqlResult", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),
         ("buffer", (None, None)),
         ("senders", (Some(m::SENDER_BYTES), None)),
         ("objectBuffer", (None, None)),
@@ -2304,4 +2337,233 @@ fn the_worker_sizing_table_matches_the_engine() {
         source_kinds
     );
     assert_eq!(kinds_of(&["buffer", "objectBuffer"]), listed(&destinations.kinds));
+}
+
+/// A JSON value that refuses any object writing one key twice. Ordinary parsing keeps the last of the two, so a page
+/// built from the file silently loses what the first one held.
+#[derive(Debug)]
+struct NoDuplicateKeys;
+
+impl<'de> serde::Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoDuplicateKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoDuplicateKeys {
+    type Value = NoDuplicateKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            map.next_value::<NoDuplicateKeys>()?;
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!("the key `{key}` is written twice")));
+            }
+        }
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<NoDuplicateKeys>()?.is_some() {}
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+}
+
+/// No JSON file the site builds from writes a key twice in one object, such as two `fixes` lists in one release's
+/// notes.
+#[test]
+fn no_website_json_file_writes_a_key_twice() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib");
+    let mut dirs = vec![dir.clone()];
+    let mut checked = 0;
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("read {}: {e}", d.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // TypeScript's config is not site data, and it holds comments, which JSON does not.
+            if path.extension().is_none_or(|e| e != "json") || path.ends_with("tsconfig.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            serde_json::from_str::<NoDuplicateKeys>(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no JSON files under {}", dir.display());
+}
+
+/// The check finds a key written twice however deep it is, and passes one written once.
+#[test]
+fn a_key_written_twice_is_found() {
+    let twice = r#"[{"version": "1.4.0", "fixes": [], "fixes": []}]"#;
+    let err = serde_json::from_str::<NoDuplicateKeys>(twice).expect_err("a duplicate key is refused");
+    assert!(err.to_string().contains("the key `fixes` is written twice"), "{err}");
+    serde_json::from_str::<NoDuplicateKeys>(r#"[{"fixes": [{"fixes": 1}]}, {"fixes": null}]"#)
+        .unwrap_or_else(|e| panic!("keys written once each are refused: {e}"));
+}
+
+/// A release's notes, as `website/src/lib/releases.json` holds them, read for the pull requests each names.
+#[derive(serde::Deserialize)]
+struct ReleaseNotes {
+    version: String,
+    #[serde(default)]
+    features: Vec<NoteGroup>,
+    #[serde(default)]
+    fixes: Vec<NoteGroup>,
+    #[serde(default)]
+    highlights: Vec<Highlight>,
+}
+
+#[derive(serde::Deserialize)]
+struct NoteGroup {
+    title: String,
+    items: Vec<Note>,
+}
+
+#[derive(serde::Deserialize)]
+struct Highlight {
+    title: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    text: String,
+    #[serde(default)]
+    prs: Vec<u32>,
+}
+
+/// The first release whose notes each name their pull requests. The notes of earlier releases were published
+/// without them.
+const FIRST_RELEASE_WITH_PRS: [u32; 3] = [1, 4, 0];
+
+/// The text of each note, from `FIRST_RELEASE_WITH_PRS` on, that names no pull request.
+fn notes_without_prs(releases: &[ReleaseNotes]) -> Vec<&str> {
+    releases
+        .iter()
+        .filter(|r| {
+            let parts: Vec<u32> = r
+                .version
+                .split('.')
+                .map(|p| p.parse().expect("a version is numbers"))
+                .collect();
+            parts.as_slice() >= FIRST_RELEASE_WITH_PRS.as_slice()
+        })
+        .flat_map(|r| r.features.iter().chain(&r.fixes))
+        .flat_map(|g| &g.items)
+        .filter(|n| n.prs.is_empty())
+        .map(|n| n.text.as_str())
+        .collect()
+}
+
+/// Every release note names the pull requests that made its change, so a reader can follow it to them.
+#[test]
+fn every_release_note_names_its_pull_requests() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/releases.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let missing = notes_without_prs(&releases);
+    assert!(
+        missing.is_empty(),
+        "these notes in {} name no pull request in `prs`; add their numbers: {missing:#?}",
+        path.display()
+    );
+}
+
+/// Each title written twice in one list of a release: its highlights, its feature groups or its fix groups. The
+/// release page keys each list by title, so a title written twice fails the page.
+fn repeated_titles(releases: &[ReleaseNotes]) -> Vec<String> {
+    let mut repeated = Vec::new();
+    for r in releases {
+        let lists: [(&str, Vec<&str>); 3] = [
+            ("highlights", r.highlights.iter().map(|h| h.title.as_str()).collect()),
+            ("features", r.features.iter().map(|g| g.title.as_str()).collect()),
+            ("fixes", r.fixes.iter().map(|g| g.title.as_str()).collect()),
+        ];
+        for (list, titles) in lists {
+            let mut seen = std::collections::HashSet::new();
+            for title in titles.into_iter().filter(|t| !seen.insert(*t)) {
+                repeated.push(format!("{} {list}: {title}", r.version));
+            }
+        }
+    }
+    repeated
+}
+
+/// No release writes one title twice in a list, so its page renders.
+#[test]
+fn every_title_in_a_release_list_is_written_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/releases.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let repeated = repeated_titles(&releases);
+    assert!(
+        repeated.is_empty(),
+        "these titles in {} are written twice in one list; join their groups: {repeated:#?}",
+        path.display()
+    );
+}
+
+/// A title written twice in one list is found, and the same title in two lists is not.
+#[test]
+fn a_title_written_twice_in_a_list_is_found() {
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(
+        r#"[
+            {"version": "1.4.0",
+             "features": [{"title": "a", "items": []}],
+             "fixes": [{"title": "a", "items": []}, {"title": "b", "items": []}, {"title": "a", "items": []}]}
+        ]"#,
+    )
+    .expect("the notes parse");
+    assert_eq!(repeated_titles(&releases), ["1.4.0 fixes: a"]);
+}
+
+/// A note with no `prs`, or an empty list, is found from the first release with them on, and not before it.
+#[test]
+fn a_note_without_pull_requests_is_found() {
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(
+        r#"[
+            {"version": "1.10.0", "fixes": [{"title": "a", "items": [{"text": "none"}, {"text": "linked", "prs": [7]}]}]},
+            {"version": "1.4.0", "features": [{"title": "b", "items": [{"text": "empty", "prs": []}]}]},
+            {"version": "1.3.1", "fixes": [{"title": "c", "items": [{"text": "older"}]}]}
+        ]"#,
+    )
+    .expect("the notes parse");
+    assert_eq!(notes_without_prs(&releases), ["none", "empty"]);
+}
+
+/// A note's key spelt wrong, such as `pr` for `prs`, is refused rather than read as naming none.
+#[test]
+fn a_note_with_an_unknown_key_is_refused() {
+    let err = serde_json::from_str::<Note>(r#"{"text": "a", "pr": [1]}"#)
+        .err()
+        .expect("an unknown key is refused");
+    assert!(err.to_string().contains("unknown field `pr`"), "{err}");
 }

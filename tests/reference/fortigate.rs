@@ -7,7 +7,7 @@
 //! takes the header off, the key-value parser splits the body, a lookup on
 //! the source IP adds the asset's owner and criticality, and the mapping
 //! moves the vendor's names onto ECS ones. The keys the mapping does not
-//! use go under `fortinet.`, which is where `rest($)` puts them in
+//! use go under `fortinet.`, which is where `undeclared($)` puts them in
 //! `docs/examples.md`.
 
 use super::{Clock, Pipeline, mix, pick};
@@ -58,7 +58,10 @@ fn host_ip(k: u64) -> String {
     format!("10.{}.{}.{}", 10 + k % 5, 1 + k / 100, 10 + k % 100)
 }
 
-/// Asset `k`'s inventory row: ip, hostname, owner, criticality, os.
+/// The inventory's columns, in [`asset`]'s order.
+const ASSET_COLUMNS: &[&str] = &["ip", "hostname", "owner", "criticality", "os"];
+
+/// Asset `k`'s inventory row, its columns [`ASSET_COLUMNS`].
 fn asset(k: u64) -> [String; 5] {
     let r = mix(k ^ 0xA55E_7000);
     let site = SITES[(k % 5) as usize];
@@ -79,16 +82,6 @@ fn asset(k: u64) -> [String; 5] {
         }
         .to_string(),
     ]
-}
-
-/// The inventory as the CSV file the table reads.
-fn assets_csv() -> String {
-    let mut csv = String::from("ip,hostname,owner,criticality,os\n");
-    for k in 0..ASSETS {
-        csv.push_str(&asset(k).join(","));
-        csv.push('\n');
-    }
-    csv
 }
 
 // -- the record ---------------------------------------------------------------
@@ -392,7 +385,7 @@ const DECLARED: &[(&str, &str)] = &[
 ];
 
 /// Every other key the four record kinds carry, moved under `fortinet.`.
-/// `rest($)` gathers whatever the mapping did not move; a rename step moves
+/// `undeclared($)` gathers whatever the mapping did not move; a rename step moves
 /// only a field the pipeline knows, so these are declared as the text a
 /// key-value pair is, and a key a later FortiOS adds lands at the
 /// document's top level instead.
@@ -450,7 +443,7 @@ const REST: &[&str] = &[
     "incidentserialno",
 ];
 
-fn steps() -> Vec<serde_json::Value> {
+pub fn steps() -> Vec<serde_json::Value> {
     let evals = [
         ("@timestamp", "parseTime(`${date} ${time}`)"),
         ("event.dataset", "`fortinet.${type}`"),
@@ -526,14 +519,32 @@ fn steps() -> Vec<serde_json::Value> {
     ]
 }
 
-/// The bundle, after writing the inventory file it names.
+/// The lookup files, each by its name under `lookups/`: the inventory as the CSV smeltr reads, and as the JSON
+/// object Logstash's `translate` filter reads.
+pub fn files() -> Vec<(&'static str, Vec<u8>)> {
+    let rows: Vec<Vec<String>> = (0..ASSETS).map(|k| asset(k).to_vec()).collect();
+    vec![
+        (
+            "assets.csv",
+            super::csv(&ASSET_COLUMNS.join(","), rows.iter().cloned()).into_bytes(),
+        ),
+        ("assets.json", super::keyed(ASSET_COLUMNS, &rows)),
+    ]
+}
+
+/// The table over the inventory's CSV, naming its file as `lookups/<name>`.
+pub fn tables() -> Vec<serde_json::Value> {
+    vec![serde_json::json!({
+        "id": "assets", "type": "csv", "path": "lookups/assets.csv", "delimiter": ",",
+        "headers": ASSET_COLUMNS,
+    })]
+}
+
 fn bundle() -> String {
-    let path = super::lookup_file("assets.csv", assets_csv().as_bytes());
-    let table = serde_json::json!({
-        "id": "assets", "type": "csv", "path": path, "delimiter": ",",
-        "headers": ["ip", "hostname", "owner", "criticality", "os"],
-    });
-    super::bundle(steps(), vec![table])
+    for (name, contents) in files() {
+        super::lookup_file(name, &contents);
+    }
+    super::bundle(steps(), tables())
 }
 
 // -- the check ----------------------------------------------------------------

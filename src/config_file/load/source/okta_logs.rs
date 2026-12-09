@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -6,30 +6,30 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct OktaLogsSourceDto {
     /// The org's address, as `https://acme.okta.com`.
-    pub org: String,
+    org: String,
     /// The credential holding an API token with read access to the System Log. A source names a token or a
     /// service app, never both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<SecretRefDto>,
+    token: Option<SecretRefDto>,
     /// The service app's client id, when the source signs in as a service app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
+    client_id: Option<String>,
     /// The credential holding the service app's private key, a PEM RSA key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_key: Option<SecretRefDto>,
+    private_key: Option<SecretRefDto>,
     /// Which of the service app's keys `privateKey` is, for an app with several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
+    key_id: Option<String>,
     #[serde(flatten)]
-    pub tls: TlsDto,
+    tls: TlsDto,
     #[serde(default, skip_serializing_if = "PollIntervalSecs::is_default")]
-    pub poll_interval_secs: PollIntervalSecs,
+    poll_interval_secs: PollIntervalSecs,
     /// `"everything"` (default) reads what Okta lists with no start, its last seven days; `"new"` reads what
     /// happens from the first poll on.
     #[serde(default, skip_serializing_if = "ListStartDto::is_default")]
-    pub start: ListStartDto,
+    pub(crate) start: ListStartDto,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl SourceSpec for OktaLogsSourceDto {
@@ -55,21 +55,21 @@ impl SourceSpec for OktaLogsSourceDto {
         let service_app = client_id.is_some() || private_key.is_some();
         match (token, service_app) {
             (Some(_), true) => errors.at("token").push(format!(
-                "{what} names both a token and a service app; give the token, or clientId and privateKey"
+                "{what} names both a `token` and a service app; give the `token`, or `client id` and `private key`"
             )),
             (None, false) => errors.at("token").push(format!(
-                "{what} names no sign-in; give a token, or a service app's clientId and privateKey"
+                "{what} names no sign-in; give a `token`, or a service app's `client id` and `private key`"
             )),
             (None, true) => {
                 if client_id.is_none() {
                     errors.at("clientId").push(format!(
-                        "{what} names a service app's private key and no client id; give its clientId"
+                        "{what} names a service app's `private key` and no `client id`; give its `client id`"
                     ));
                 }
                 if private_key.is_none() {
                     errors.at("privateKey").push(format!(
-                        "{what} names a service app's client id and no private key; give the credential \
-                             holding it as privateKey"
+                        "{what} names a service app's `client id` and no `private key`; give the \
+                             credential holding it as `private key`"
                     ));
                 }
             }
@@ -77,12 +77,12 @@ impl SourceSpec for OktaLogsSourceDto {
         }
         if key_id.is_some() && !service_app {
             errors.at("keyId").push(format!(
-                "{what} names a keyId with no service app; give it beside clientId and privateKey, or drop it"
+                "{what} names a `key id` with no service app; give it beside `client id` and `private key`, or drop it"
             ));
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             org,
@@ -90,12 +90,12 @@ impl SourceSpec for OktaLogsSourceDto {
             client_id,
             private_key,
             key_id,
-            tls,
+            tls: _,
             poll_interval_secs,
             start,
         } = self;
-        SourceKind::Api(crate::plan::topology::ApiSourceConfig {
-            api: crate::plan::topology::Api::OktaLogs(crate::plan::topology::OktaLogsConfig {
+        SourceKind::Api(crate::io::settings::ApiSourceConfig {
+            api: crate::io::settings::Api::OktaLogs(crate::io::settings::OktaLogsConfig {
                 org: org.trim().trim_end_matches('/').to_string(),
                 sign_in: match (token, client_id, private_key) {
                     (Some(token), _, _) => OktaSignIn::Token(to_secret_ref(token)),
@@ -115,7 +115,6 @@ impl SourceSpec for OktaLogsSourceDto {
                     ListStartDto::New => ListStart::New,
                 },
             }),
-            tls: to_tls(tls, of, Side::Client),
             poll_interval: Duration::from_secs(poll_interval_secs.0),
         })
     }

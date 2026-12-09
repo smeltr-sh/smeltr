@@ -26,12 +26,14 @@
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
-  import { CHART_RANGES, chartRange, type SourceGap } from './map';
+  import { chartRange, type SourceGap } from './map';
   import {
     conditionLabel,
     errorMessage,
     errorText,
+    getSourceChart,
     getSourcePast,
     getStats,
     putSourcePreset,
@@ -43,6 +45,7 @@
     type PipelineStatsDto,
     type Preset,
     type RouteEdge,
+    type SourceChartResponse,
     type SourcePastResponse,
     type SpreadDto,
     type StatsResponse,
@@ -59,8 +62,7 @@
   import PresetPicker from './PresetPicker.svelte';
   import Sparkline from './Sparkline.svelte';
   import WarningList from './WarningList.svelte';
-  import ChipPicker from './ChipPicker.svelte';
-  import ClockIcon from './ClockIcon.svelte';
+  import RangePicker from './RangePicker.svelte';
   import { byteUnit, bytes } from './bytes';
   import WidenIcon from './WidenIcon.svelte';
   import Figure from './Figure.svelte';
@@ -146,7 +148,6 @@
 
   /** What the answer is drawn over. */
   let chart = $derived(chartRange(range));
-  let rangeOpen = $state(false);
 
   /** Workers on one page of the Buffers tab: a fleet's worth would bury the busiest. A wide panel
    * has room for more of them. */
@@ -219,7 +220,7 @@
     steps:
       "In the order they run. The bar is each step's share of the time; the counts are the rows it dropped or errored.",
     routes:
-      "A route's condition picks rows from its source; each delivery's condition picks which of them go to that destination. Conditions can overlap, so a source's matches can add up past what it read.",
+      "A route's condition picks rows from its source; each delivery's condition picks which of them go to that destination. On a source, Matched and Share count the rows each route picked over the range in the heading. Conditions can overlap, so matches can add up past what the source read.",
   };
   const WARNINGS_HELP =
     'Rows below normal warnings of the past year. Until it is marked, the one that is up stays a warning. Mark it Outage to turn it into info until it ends, or Normal to turn it into info and learn the level the source reads now. A warning is learned only if it is marked Normal.';
@@ -310,6 +311,7 @@
       to: w.endedMillis ?? null,
       label: conditionLabel(w.condition),
       failed: w.severity === 'failed',
+      reason: w.reason,
     })),
     // Some warnings keep no history, so the chart can mark them only while they hold.
     ...(reading?.warnings ?? [])
@@ -324,6 +326,37 @@
         failed: w.severity === 'failed',
       })),
   ]);
+
+  /** The width of the warning under the pointer on a source's rows chart, and that width's rate and
+   * range over the chart, to draw over it. */
+  let warnedWidth = $state<number | null>(null);
+  let overlay = $state<SourceChartResponse | null>(null);
+  $effect(() => {
+    const window = warnedWidth;
+    const [from, to] = [rateTimes[0], rateTimes[rateTimes.length - 1]];
+    if (window === null || node.kind !== 'source' || from === undefined) {
+      overlay = null;
+      return;
+    }
+    let current = true;
+    getSourceChart(
+      node.group,
+      node.authorId,
+      from,
+      to + (answer?.bucketMillis ?? 0),
+      undefined,
+      window,
+    )
+      .then((got) => {
+        if (current) overlay = got.ok ? got : null;
+      })
+      .catch(() => {
+        if (current) overlay = null;
+      });
+    return () => {
+      current = false;
+    };
+  });
 
   /** The overview's figure. A pipeline has no reading of its own, so its figure is the last
    * finished bucket of its spread. */
@@ -450,7 +483,7 @@
   {#each failures as w (w.condition)}
     <p class="banner alarm">
       {conditionLabel(w.condition)}
-      <Help label={conditionLabel(w.condition)}>{w.message}</Help>
+      <Help label={conditionLabel(w.condition)}><Ticked text={w.message} /></Help>
     </p>
   {/each}
   {#if queue && queue.nearCapacity > 0}
@@ -462,7 +495,7 @@
   {#each lesser as w (w.condition)}
     <p class="banner warn">
       {conditionLabel(w.condition)}
-      <Help label={conditionLabel(w.condition)}>{w.message}</Help>
+      <Help label={conditionLabel(w.condition)}><Ticked text={w.message} /></Help>
     </p>
   {/each}
   {#if stale && failures.length + lesser.length === 0 && !queue?.nearCapacity}
@@ -515,7 +548,7 @@
   {:else if answer && !answer.ok}
     <ul class="problems">
       {#each answer.errors as e}
-        <li>{e.message}</li>
+        <li><Ticked text={e.message} /></li>
       {/each}
     </ul>
   {:else if shown === 'overview'}
@@ -554,7 +587,7 @@
       {/if}
     </Figures>
     <section>
-      <h3 class="with-range"><span>Over the last {chart.label}</span>{@render rangePicker()}</h3>
+      <h3 class="with-range"><span>Over the last {chart.spoken}</span>{@render rangePicker()}</h3>
       <div class="charts">
         {#each charts as c (c.title)}
           <div>
@@ -624,7 +657,7 @@
       <Figure label="Read over the window">{rows(source.polled)}</Figure>
     </Figures>
     <section>
-      <h3 class="with-range"><span>Over the last {chart.label}</span>{@render rangePicker()}</h3>
+      <h3 class="with-range"><span>Over the last {chart.spoken}</span>{@render rangePicker()}</h3>
       <div class="charts stacked">
         <div>
           <h4>Kafka lag</h4>
@@ -687,7 +720,7 @@
     {#if pipeline.perRow}
       <section>
         <h3 class="with-range">
-          <span>Time per row, over the last {chart.label}</span>{@render rangePicker()}
+          <span>Time per row, over the last {chart.spoken}</span>{@render rangePicker()}
         </h3>
         {@render overWindow('µs', slotsOf(pipeline.perRow))}
       </section>
@@ -706,7 +739,7 @@
           pick={pickPreset}
         />
         <h3 class="with-range against">
-          <span>Rows per second, over the last {chart.label}</span>{@render rangePicker()}
+          <span>Rows per second, over the last {chart.spoken}</span>{@render rangePicker()}
         </h3>
         {#if past.judgedFromMillis !== undefined}
           <p class="dim small learning">{LEARNING.judged}</p>
@@ -765,9 +798,11 @@
     />
   {:else if shown === 'routes'}
     <section>
-      <h3>
-        Routes
-        <Help label="Routes">{HELP.routes}</Help>
+      <h3 class:with-range={source}>
+        <span
+          >Routes{#if source}, over the last {chart.spoken}{/if}
+          <Help label="Routes">{HELP.routes}</Help></span
+        >{#if source}{@render rangePicker()}{/if}
       </h3>
       {#if routes.length === 0}
         <p class="dim small">
@@ -916,20 +951,7 @@
 {/snippet}
 
 {#snippet rangePicker()}
-  <ChipPicker kind="row" compact ariaLabel="Chart range" title="Chart range" bind:open={rangeOpen}>
-    {#snippet face()}<ClockIcon />{/snippet}
-    {#each CHART_RANGES as r (r.range)}
-      <button
-        type="button"
-        class="pick"
-        class:on={r.range === chart.range}
-        onclick={() => {
-          rangeOpen = false;
-          location.hash = rangeHash(r.range);
-        }}>{r.label}</button
-      >
-    {/each}
-  </ChipPicker>
+  <RangePicker range={chart.range} onpick={(r) => (location.hash = rangeHash(r))} />
 {/snippet}
 
 {#snippet overWindow(
@@ -938,7 +960,16 @@
   band?: ReturnType<typeof expectedSlots>,
 )}
   {#if points.some((p) => p !== null)}
-    <Sparkline series={[{ label, color: 'var(--ink)', points }]} {band} times={rateTimes} {marks} />
+    <Sparkline
+      series={[{ label, color: 'var(--ink)', points }]}
+      {band}
+      times={rateTimes}
+      {marks}
+      overlay={label === 'rows/s' ? overlay : null}
+      onmark={label === 'rows/s'
+        ? (m) => (warnedWidth = m?.reason?.kind === 'width' ? m.reason.windowMillis : null)
+        : undefined}
+    />
     <div class="axis mono dim" aria-hidden="true">
       <span>{chart.label} ago</span><span>now</span>
     </div>
@@ -1046,7 +1077,7 @@
   }
 
   @container panel (min-width: 40rem) {
-    .charts :global(.sparkline svg) {
+    .charts :global(.sparkline > svg) {
       height: 140px;
     }
   }

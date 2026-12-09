@@ -2,8 +2,8 @@
 //! answer: it gives up on a request refused whole, and reads each item of one it answers to learn which documents were
 //! created. So each answer must be shaped as Elasticsearch's, item by item, and each document an item says was created
 //! must arrive once, as it was sent, filed under the index, id and pipeline its action or its request names. A receiver
-//! holds no stored document and keeps no index, so it creates every `index` and `create` of an object, whatever index
-//! and id it names.
+//! holds no stored document and keeps no index, so it creates every `index` and `create`, whatever its document holds
+//! and whatever index and id it names.
 //!
 //! Each seed opens a receiver under settings an operator could save and sends it random requests, to every path it
 //! serves and to paths beside them: bulk bodies of every action, whole or spoiled, under every way of presenting a
@@ -18,12 +18,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
+use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -60,7 +61,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery: bool) -> Box<dyn Source> {
     let Settings {
         listen,
         tokens,
@@ -78,7 +79,8 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
             *max_request_bytes,
             pki,
         );
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         receiver::opened(config, &secrets)
     }
 }
@@ -167,12 +169,19 @@ const PATH_INDEXES: &[(&str, &str)] = &[
 /// A pipeline a query names, as sent and as read.
 const QUERY_PIPELINES: &[(&str, &str)] = &[("tidy", "tidy"), ("geo+ip", "geo ip"), ("%C3%A9t%C3%A9", "été")];
 
-/// Query keys a client sends that a receiver does not read: Filebeat's `filter_path` trims Elasticsearch's answer to
-/// what it reads, which a receiver's whole answer holds.
-const QUERY_EXTRAS: &[&str] = &[
-    "refresh=true",
-    "timeout=1m",
-    "filter_path=errors,items.*.error,items.*.status",
+/// Query keys a client sends that a receiver does not read.
+const QUERY_EXTRAS: &[&str] = &["refresh=true", "timeout=1m"];
+
+/// A `filter_path` a client sends, and whether it keeps only `errors` and each item's status and error: true for
+/// Filebeat's and the Elasticsearch destination's, false for one a receiver does not read, which leaves the answer
+/// whole.
+const FILTER_PATHS: &[(&str, bool)] = &[
+    ("errors,items.*.error,items.*.status", true),
+    (
+        "errors,items.*.status,items.*.error.type,items.*.error.reason,items.*.failure_store",
+        true,
+    ),
+    ("-took", false),
 ];
 
 const AUTHORIZATIONS: &[&str] = &[
@@ -215,7 +224,7 @@ const BODIES: &[&str] = &[
     "an empty body",
     "a body of blank lines",
     "a body past the limit",
-    "a body of more actions than it answers",
+    "an index past 255 bytes",
 ];
 
 /// Each action, by what it is given.
@@ -228,7 +237,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("delete", "delete"),
 ];
 
-/// Document lines Elasticsearch does not index.
+/// Document lines that are not a JSON object, which a receiver takes as sent as it takes any other.
 const NOT_OBJECTS: &[&[u8]] = &[
     b"[1,2]",
     b"\"text\"",
@@ -321,8 +330,9 @@ enum Expected {
     Error(u16, &'static str, Option<String>),
     Cluster,
     License,
-    /// Each action answered, and the records taken.
-    Bulk(Vec<Item>, Vec<Taken>),
+    /// Each action answered, the records taken, and whether the answer keeps only `errors` and each item's status and
+    /// error.
+    Bulk(Vec<Item>, Vec<Taken>, bool),
 }
 
 /// One request a sender makes, and what the receiver must answer it.
@@ -581,7 +591,19 @@ fn action(
         id: id.map(str::to_string),
         failed,
     };
+    let taken = |raw| Taken {
+        raw,
+        index: index.clone(),
+        id: id.map(str::to_string),
+        pipeline: own_pipeline.or(query_pipeline).map(str::to_string),
+    };
     match label {
+        "index of a document not an object" | "create of a document not an object" => {
+            let document = *rng.pick(NOT_OBJECTS);
+            lines.line(rng, document);
+            // Read back lossily, as `read_back` reads what arrives.
+            (item(None), Some(taken(String::from_utf8_lossy(document).into_owned())))
+        }
         "index of an object" | "create of an object" => {
             let around = rng.chance(5);
             if around {
@@ -592,31 +614,16 @@ fn action(
                 false => object(rng, 0),
             };
             lines.line(rng, document.as_bytes());
-            let taken = Taken {
-                raw: document,
-                index: index.clone(),
-                id: id.map(str::to_string),
-                pipeline: own_pipeline.or(query_pipeline).map(str::to_string),
-            };
-            (item(None), Some(taken))
+            (item(None), Some(taken(document)))
         }
         "update" => {
             let document = format!(r#"{{"doc":{}}}"#, object(rng, 1));
             lines.line(rng, document.as_bytes());
             (item(Some("illegal_argument_exception")), None)
         }
-        "delete" => (item(Some("illegal_argument_exception")), None),
-        _ => {
-            let document = *rng.pick(NOT_OBJECTS);
-            lines.line(rng, document);
-            (item(Some("document_parsing_exception")), None)
-        }
+        _ => (item(Some("illegal_argument_exception")), None),
     }
 }
-
-/// Newlines enough that answering them holds more than a receiver holds: each line may be an action, answered in up to
-/// 256 bytes (`elastic_receiver::ANSWER_BYTES`).
-const TOO_MANY_LINES: usize = smeltr::io::receiver::INBOX_BYTES / 256 + 1;
 
 /// A random request to `settings`'s receiver, and what it must answer: the route, then the token, then the request's
 /// size and framing, then what its body reads as, as the receiver takes them in that order.
@@ -701,6 +708,7 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
     let mut headers = Vec::new();
     let (mut body, mut read, mut encoding, mut refused_reading) =
         (Vec::new(), Ok((Vec::new(), Vec::new())), None, None);
+    let mut filtered = false;
     if serves == Serves::Bulk {
         let mut query = Vec::new();
         let query_pipeline = rng.chance(4).then(|| *rng.pick(QUERY_PIPELINES));
@@ -711,13 +719,18 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
             query.push(rng.pick(QUERY_EXTRAS).to_string());
             labels.at(Stage::Items, "a query key the receiver does not read");
         }
+        let filter_path = rng.chance(4).then(|| *rng.pick(FILTER_PATHS));
+        if let Some((filter_path, _)) = filter_path {
+            query.push(format!("filter_path={filter_path}"));
+            labels.at(Stage::Items, format!("filter_path {filter_path}"));
+        }
+        filtered = filter_path.is_some_and(|(_, filtered)| filtered);
         if !query.is_empty() {
             path = format!("{path}?{}", query.join("&"));
         }
         let query_pipeline = query_pipeline.map(|(_, read)| read);
         let kind = match (well_sent, rng.below(BODIES.len())) {
             (true, _) => rng.below(2),
-            (false, 5) if max <= TOO_MANY_LINES => 0,
             (false, kind) => kind,
         };
         // A body past the limit is refused for its size, before what it reads as.
@@ -739,10 +752,10 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
                 (body.into_bytes(), Err(Expected::Error(413, "content_too_long", None)))
             }
             _ => {
-                let why = Some("fewer actions".to_string());
+                let body = format!("{{\"create\":{{\"_index\":\"{}\"}}}}\n{{}}\n", "i".repeat(256));
                 (
-                    vec![b'\n'; TOO_MANY_LINES],
-                    Err(Expected::Error(413, "content_too_long", why)),
+                    body.into_bytes(),
+                    Err(Expected::Error(400, "action_request_validation_exception", None)),
                 )
             }
         };
@@ -803,7 +816,7 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
             Serves::Nothing => (Expected::Error(404, "resource_not_found_exception", None), Stage::Token),
             Serves::Bulk => match (refused_reading, read) {
                 (Some(refused), _) => (refused, Stage::Read),
-                (None, Ok((items, taken))) => (Expected::Bulk(items, taken), Stage::Items),
+                (None, Ok((items, taken))) => (Expected::Bulk(items, taken, filtered), Stage::Items),
                 (None, Err(refused)) => (refused, Stage::Body),
             },
         };
@@ -915,19 +928,26 @@ fn check_answer(sent: &Sent, answer: &Answer, made: &mut BTreeSet<String>) -> Re
         // A client checks the major version it sends to, and a Beat the license it sends under.
         Expected::Cluster if json["version"]["number"].as_str().is_some_and(|v| v.starts_with("8.")) => Ok(()),
         Expected::License if json["license"]["status"] == "active" => Ok(()),
-        Expected::Bulk(items, _) => check_items(items, &json, answer, made),
+        Expected::Bulk(items, _, filtered) => check_items(items, *filtered, &json, answer, made),
         expected => Err(format!("answered {json}, not {expected:?}")),
     }
 }
 
-/// Why a bulk answer `json` does not answer `items`, or `Ok`.
-fn check_items(items: &[Item], json: &Value, answer: &Answer, made: &mut BTreeSet<String>) -> Result<(), String> {
+/// Why a bulk answer `json` does not answer `items`, or `Ok`. A `filtered` answer keeps only `errors` and each item's
+/// status and error.
+fn check_items(
+    items: &[Item],
+    filtered: bool,
+    json: &Value,
+    answer: &Answer,
+    made: &mut BTreeSet<String>,
+) -> Result<(), String> {
     if !answer.head.contains("\r\ncontent-type: application/json") {
         return Err(format!("a bulk answer not of JSON: {:?}", answer.head));
     }
     let errors = items.iter().any(|item| item.failed.is_some());
     let answered = json["items"].as_array().cloned().unwrap_or_default();
-    if !json["took"].is_u64() || json["errors"] != errors || answered.len() != items.len() {
+    if json["took"].is_u64() == filtered || json["errors"] != errors || answered.len() != items.len() {
         return Err(format!("answered {json}, not {} items, errors {errors}", items.len()));
     }
     for (n, (item, answered)) in items.iter().zip(&answered).enumerate() {
@@ -939,6 +959,17 @@ fn check_items(items: &[Item], json: &Value, answer: &Answer, made: &mut BTreeSe
         else {
             return wrong("not answered as its action");
         };
+        if filtered {
+            let kept = |key: &String| key == "status" || key == "error" && item.failed.is_some();
+            let status = if item.failed.is_some() { 400 } else { 201 };
+            if result["status"] != status || item.failed.is_some_and(|kind| result["error"]["type"] != kind) {
+                return wrong("not answered as it must be");
+            }
+            if !result.as_object().is_some_and(|fields| fields.keys().all(kept)) {
+                return wrong("answered with more than its status and error");
+            }
+            continue;
+        }
         if result["_index"] != item.index.as_str() {
             return wrong("answered under another index");
         }
@@ -1018,7 +1049,8 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
                 .map(String::from),
             )
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..201, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -1040,7 +1072,9 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut source = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..12).map(|_| random_request(&mut rng, &settings, &mut cov)).collect();
         let sending = Arc::new(sent);
         let (connect, tls) = (settings.connect, settings.tls);
@@ -1051,22 +1085,13 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
                 .map(|sent| exchange(connect, tls, &senders_pki, sent))
                 .collect::<Vec<_>>()
         });
-        // A bulk request is answered once its documents are committed, so they are taken as they arrive.
         let remote = settings.connect.ip().to_string();
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = Vec::new();
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            commit(&mut source, &batch);
-            records.extend(read_back(&batch, &remote)?);
-        }
-        let answers = sender.join().unwrap();
-        let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(50)).unwrap();
-        commit(&mut source, &batch);
-        records.extend(read_back(&batch, &remote)?);
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records.extend(read_back(batch, &remote)?);
+                Ok(())
+            })?;
 
         let mut made = BTreeSet::new();
         let mut expected_records = Vec::new();
@@ -1095,7 +1120,7 @@ fn every_setting_answers_random_bulk_requests_as_elasticsearch_does() {
                     cov.reach(label.clone());
                 }
             }
-            if let Expected::Bulk(_, taken) = &sent.expected {
+            if let Expected::Bulk(_, taken, _) = &sent.expected {
                 if !taken.is_empty() {
                     cov.reach("records of a request answered");
                 }
@@ -1446,7 +1471,7 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
             "{sender:?} under {:?}, listening on {}, told {told:?}",
             settings.tls, settings.listen
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-es-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;

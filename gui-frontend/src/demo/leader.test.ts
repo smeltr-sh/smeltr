@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pastedTable } from '../capture';
 import {
   DEMO_REFUSAL,
   DemoLeader,
@@ -21,14 +22,13 @@ describe('keyOf', () => {
 });
 
 describe('shifted', () => {
-  it('moves milliseconds by size, and seconds and microseconds by their key', () => {
+  it('moves milliseconds by size, and seconds by their key', () => {
     const day = 86_400_000;
     expect(
       shifted(
         {
           lastSeenMillis: RECORDED,
           lastSave: RECORDED / 1000,
-          lockedAt: RECORDED * 1000,
           rate: 29.3,
           offset: RECORDED / 1000,
         },
@@ -37,7 +37,6 @@ describe('shifted', () => {
     ).toEqual({
       lastSeenMillis: RECORDED + day,
       lastSave: RECORDED / 1000 + 86_400,
-      lockedAt: (RECORDED + day) * 1000,
       rate: 29.3,
       offset: RECORDED / 1000,
     });
@@ -127,10 +126,6 @@ function recording(): Recorded {
             rows: [row('w1', 'a'), row('w2', 'b'), row('w1', 'c'), row('w2', 'd')],
           },
         ],
-        sample: {
-          columns: [{ name: '_raw', type: 'str' }],
-          records: [{ _raw: 'a' }, { _raw: 'b' }, { _raw: 'c' }, { _raw: 'd' }],
-        },
       },
     },
     parts: {},
@@ -149,7 +144,7 @@ describe('DemoLeader', () => {
       return new Response(JSON.stringify({ ok: true, errors: [] }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    const sources = [{ id: 'syslog', type: 'syslogReceiver', port: 5514 }];
+    const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
     const saved = await leader.answer(
       'PUT',
       at('/api/areas/network/sources?branch=mine'),
@@ -194,9 +189,9 @@ describe('DemoLeader', () => {
     const records = async () =>
       (
         (await leader.answer('GET', at(`/api/captures/${session}/records`), null)).body as {
-          records: { worker?: string; record: Record<string, unknown> }[];
+          rows: { worker?: string }[];
         }
-      ).records;
+      ).rows;
     expect((await status()).done).toBe(false);
     now += 60_000;
     const done = await status();
@@ -217,6 +212,28 @@ describe('DemoLeader', () => {
     expect((tests.body as { tests: unknown[] }).tests).toEqual([{ id: 't' }]);
     const none = await leader.answer('GET', at('/api/areas/apps/tests?branch=mine'), null);
     expect((none.body as { tests: unknown[] }).tests).toEqual([]);
+  });
+
+  it("reads a CSV table's columns from the header row of the file the recording read", async () => {
+    const r = recording();
+    r.answers['/api/areas/network/lookups/file?branch=main&path=lookups%2Fsites.csv'] = config({
+      text: 'cidr;site\n10.0.0.0/8;hq\n',
+    });
+    const leader = demoLeader(r, () => RECORDED);
+    const read = await leader.answer(
+      'GET',
+      at(
+        '/api/areas/network/lookups/columns?branch=mine&path=lookups%2Fsites.csv&type=csv&delimiter=%3B',
+      ),
+      null,
+    );
+    expect((read.body as { columns: string[] }).columns).toEqual(['cidr', 'site']);
+    const missing = await leader.answer(
+      'GET',
+      at('/api/areas/network/lookups/columns?branch=main&path=lookups%2Fnone.csv&type=csv'),
+      null,
+    );
+    expect((missing.body as { ok: boolean }).ok).toBe(false);
   });
 
   it('asks the service for the schema releases it carries', async () => {
@@ -243,6 +260,25 @@ describe('DemoLeader', () => {
     expect(asked[1]).toMatchObject({ kind: 'pipeline', groups: [{ id: 'network' }] });
   });
 
+  it('passes on whether a preview asks for the field dictionary', async () => {
+    const asked: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      asked.push({ url, body: JSON.parse(init.body as string) });
+      return new Response(JSON.stringify({ ok: true, errors: [] }));
+    });
+    const leader = demoLeader(recording(), () => RECORDED);
+    const preview = (dictionary?: boolean) =>
+      leader.answer(
+        'POST',
+        at('/api/areas/network/preview/pipeline?branch=main'),
+        JSON.stringify({ config: '{"version":1}', pipeline: null, sample: null, dictionary }),
+      );
+    await preview(true);
+    await preview();
+    expect(asked.map((a) => a.url)).toEqual(['http://service/preview', 'http://service/preview']);
+    expect(asked.map((a) => a.body.dictionary)).toEqual([true, false]);
+  });
+
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {
     const asked: { url: string; body: Record<string, unknown> }[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -262,7 +298,6 @@ describe('DemoLeader', () => {
       name: 't',
       pipeline: 'p',
       sample: 's',
-      lockedAt: 0,
       rowsIn: 1,
       expected: [],
     };
@@ -323,7 +358,7 @@ describe('DemoLeader', () => {
   it("answers a visitor's branch read at its own commit or at main's", async () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
     const leader = demoLeader(recording(), () => RECORDED);
-    const sources = [{ id: 'syslog', type: 'syslogReceiver', port: 5514 }];
+    const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
     const saved = await leader.answer(
       'PUT',
       at('/api/areas/network/sources?branch=mine'),
@@ -418,21 +453,19 @@ describe('DemoLeader', () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
     const r = recording();
     r.captures['network/destination/es'] = {
-      ...r.captures['network/source/fw'],
-      sample: {
-        columns: [{ name: 'event', type: 'str' }],
-        records: [{ event: 'a' }, { event: 'b' }],
-      },
+      batches: [
+        {
+          columns: [
+            { name: 'event', type: 'str' },
+            { name: '__capture.group', type: 'str', value: 'recorded' },
+          ],
+          rows: [
+            { values: ['a'], worker: 'w1' },
+            { values: ['b'], worker: 'w1' },
+          ],
+        },
+      ],
     };
-    r.captures['network/destination/es'].batches = [
-      {
-        columns: [{ name: 'event', type: 'str' }],
-        rows: [
-          { values: ['a'], worker: 'w1' },
-          { values: ['b'], worker: 'w1' },
-        ],
-      },
-    ];
     let now = RECORDED;
     const leader = demoLeader(r, () => now);
     const started = (await leader.answer(
@@ -453,7 +486,18 @@ describe('DemoLeader', () => {
       at('/api/areas/network/samples/sent?branch=mine'),
       null,
     );
-    expect(sample.body).toMatchObject({ sample: { records: [{ event: 'a' }, { event: 'b' }] } });
+    expect(sample.body).toMatchObject({
+      sample: {
+        columns: [
+          { name: 'event' },
+          { name: '__capture.timestamp' },
+          { name: '__capture.destination', value: 'es' },
+          { name: '__capture.group', value: 'network' },
+          { name: '__capture.config' },
+        ],
+        rows: [{ values: ['a'] }, { values: ['b'] }],
+      },
+    });
   });
   it('starts a branch at main, lists it before its first save, and deletes it', async () => {
     const leader = demoLeader(recording(), () => RECORDED);
@@ -792,7 +836,7 @@ describe('DemoLeader', () => {
   });
   it('answers a sample read at a commit the tab holds, as a review reads both ends of a change', async () => {
     const r = recording();
-    const sample = { id: 's1', name: 'one', records: [{ _raw: 'a' }] };
+    const sample = { id: 's1', name: 'one', ...pastedTable([{ _raw: 'a' }]) };
     r.answers['/api/areas/network/samples/s1?branch=main'] = config({ sample });
     const leader = demoLeader(r, () => RECORDED);
     const read = await leader.answer(
@@ -804,7 +848,7 @@ describe('DemoLeader', () => {
 
     // A test is read by the file it is stored in, whose name is its id slugged.
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
-    const test = { name: 'Proto as text', sample: 's1', lockedAt: 0, rowsIn: 1, expected: [] };
+    const test = { name: 'Proto as text', sample: 's1', rowsIn: 1, expected: [] };
     await leader.answer(
       'PUT',
       at(`/api/areas/network/tests/${encodeURIComponent('Proto as text')}?branch=mine`),

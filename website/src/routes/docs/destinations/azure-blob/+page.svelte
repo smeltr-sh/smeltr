@@ -33,7 +33,7 @@
   <ProductScreenshot
     source="azure-blob-destination-form"
     height={2500}
-    crop={{ x: 608, y: 578, width: 1664, height: 1344 }}
+    crop={{ x: 608, y: 396, width: 1664, height: 1708 }}
     alt="The Azure Blob Storage form on the Destinations page: id archive, account acmelogs, container events, format ndjson."
     caption="The same destination on the Destinations page."
   />
@@ -94,9 +94,9 @@
       >&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
     >, and finishes it when it reaches <code>maxObjectBytes</code> on disk, when
     <code>fileIntervalSecs</code>
-    passes, when <code>bufferBytes</code> fills on the worker, or when a 65th blob opens and this one
-    was written least recently. A batch is acknowledged once every blob holding its records has landed.
-    Two blobs never share a key, so records written again after a failure make new blobs.
+    passes, when its share of the worker's memory fills, or when a 65th blob opens and this one was written
+    least recently. A batch is acknowledged once every blob holding its records has been written. Two
+    blobs never share a key, so records written again after a failure make new blobs.
   </p>
 
   <h2 id="verify">Verify</h2>

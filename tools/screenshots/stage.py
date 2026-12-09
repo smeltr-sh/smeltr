@@ -32,7 +32,7 @@ TRAFFIC_PIDS = os.path.join(DIR, ".traffic.pid")
 # samples and tables made. A recording is of these generators only when both are the current build's.
 TRAFFIC_FINGERPRINT = os.path.join(DIR, ".traffic.fingerprint")
 STAGED_FINGERPRINT = os.path.join(STATE, "fingerprint")
-BINARY = os.path.join(REPO, os.environ.get("CARGO_TARGET_DIR", "target"), "release", "smeltr")
+BINARY = os.path.join(REPO, os.environ.get("CARGO_TARGET_DIR", "target"), "optimized", "smeltr")
 PACE = float(os.environ.get("PACE", "1"))
 
 # A throwaway leader on loopback: these open nothing a run does not create and then discard.
@@ -334,13 +334,12 @@ def upload_directory(c, branch, scope):
                  content_type=f"multipart/form-data; boundary={boundary}")
     if not res.get("ok"):
         raise api.ApiError(f"upload refused: {res}")
-    return {"id": "directory", "type": "csv", "path": res["path"], "delimiter": ",", "headers": res.get("headers", [])}
+    return {"id": "directory", "type": "csv", "path": res["path"], "delimiter": ",", "fields": bundle.DIRECTORY_FIELDS}
 
 
 def lock_tests(c, branch, scope, tests):
-    at = int(time.time() * 1e6)
     for name, pipeline, sample, fields in tests:
-        c.lock_test(branch, scope, name, pipeline, sample, fields, at)
+        c.lock_test(branch, scope, name, pipeline, sample, fields)
 
 
 def groups():

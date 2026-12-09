@@ -7,6 +7,7 @@
 -->
 <script module lang="ts">
   import type { NumberedStep, Step } from './pipeline';
+  import type { Difference } from './api';
 
   /** One row: a record on either side of what was done to it. */
   export type GridRow = {
@@ -24,7 +25,7 @@
 
   /** A chip in the find box: the rows it keeps. */
   export type FindChip =
-    | { kind: 'failing' | 'dropped' | 'changed' }
+    | { kind: 'failing' | 'dropped' | 'changed' | 'differs' }
     | { kind: 'has'; path: string }
     | {
         kind: 'rows';
@@ -45,11 +46,26 @@
     return c.note ? (c.text ? `${c.text} ${c.note}` : c.note) : c.text;
   }
 
+  /** The test on screen. When it is `ready`, on its sample's run, the grid shows what the test checks, one
+   * time; after that the fields and rows are the reader's. `rowOf` numbers a row as the test does; without it, a row
+   * is numbered by its key. */
+  export type TestOnScreen = {
+    test: string;
+    ready: boolean;
+    rowOf?: (row: GridRow) => number;
+    /** Each test row's documents in the order a test lists them: the key of the row that shows each, or none where it
+     * is not on screen. Without it, each row is one document. */
+    documents?: Map<number, (number | undefined)[]>;
+    /** Where the leader's run of the test over the steps on screen differs from what it locks. */
+    differences?: Difference[];
+  };
+
   /** The steps that touched a field, in the order they ran, each with its number in the step list. */
   export type Touched = (path: string) => NumberedStep[];
 </script>
 
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { untrack, type Snippet } from 'svelte';
   import StateMark from './StateMark.svelte';
@@ -67,6 +83,7 @@
   import FoldAllButton from './FoldAllButton.svelte';
   import { TableSort } from './sort.svelte';
   import { formatDiffValue } from './diff';
+  import { rowDifferences, type RowDifference } from './testDiff';
   import { RECOMMENDED_NAMED } from './schemas';
   import ShowAll from './ShowAll.svelte';
   import {
@@ -79,7 +96,15 @@
     typeAt,
     type Declared,
   } from './recordDiff';
-  import { isInternal, type DictionaryOut, type MissingField, type PreviewResult } from './api';
+  import {
+    getTest,
+    isInternal,
+    type DictionaryOut,
+    type MissingField,
+    type PreviewResult,
+    type TestDto,
+    testFields,
+  } from './api';
 
   let {
     rows,
@@ -94,6 +119,7 @@
     onjump,
     onassign,
     leads = [],
+    test,
     bar,
     above,
     actions,
@@ -124,6 +150,7 @@
     onassign?: (path: string) => void;
     /** Columns ahead of the fields. */
     leads?: LeadColumn[];
+    test?: TestOnScreen;
     /** Ahead of the Fields menu, on the bar over the grid. */
     bar?: Snippet;
     /** Between the find box and the grid. */
@@ -264,8 +291,9 @@
     for (const path of paths) chosenFields.set(path, show);
   }
 
-  // The field choice is the reader's own, remembered per grid in this browser.
-  const fieldsKey = (key: string) => `smeltr-workspace-fields:${key}`;
+  // The field choice is the reader's own, remembered per grid in this browser. Showing a test's fields is no choice
+  // of the reader's, so a test's are kept apart from the reader's.
+  const fieldsKey = (key: string) => `smeltr-workspace-fields:${key}${test ? ' test' : ''}`;
   $effect(() => {
     const key = fieldsKey(remember);
     untrack(() => {
@@ -469,6 +497,67 @@
     chips = [];
   }
 
+  let testRead = $state<TestDto | null>(null);
+  let showedTest = false;
+  /** The fields the test checks that the rows no longer hold. */
+  let gone = $state<string[]>([]);
+  /** How many of `gone` are named before "N more". */
+  const GONE_LISTED = 3;
+  let allGone = $state(false);
+  // `test` is a new object whenever it gets ready, which is no new test to read.
+  let read = '';
+  $effect(() => {
+    const id = test?.test;
+    // Once the test is closed, `read` is cleared so the test is read afresh when opened again: closing put the rows
+    // and fields back.
+    if (!id) read = '';
+    if (!id || id === read) return;
+    read = id;
+    // When another test is chosen, the grid shows it.
+    testRead = null;
+    showedTest = false;
+    gone = [];
+    void getTest(id).then((res) => {
+      if (read === id) testRead = res.test ?? null;
+    });
+  });
+  $effect(() => {
+    if (showedTest || !testRead || !test?.ready || !rows) return;
+    showedTest = true;
+    const [dto, rowOf] = [testRead, test.rowOf ?? ((row: GridRow) => row.key)];
+    untrack(() => showTest(dto, rowOf));
+  });
+
+  /** How each row on screen differs from what the test locks, by key, once the leader has run the test over it. */
+  let diffs = $derived.by((): Map<number, RowDifference> | null => {
+    if (!test?.ready || !test.differences || !rows) return null;
+    return rowDifferences(
+      test.differences,
+      test.documents ?? new Map(rows.map((row) => [row.key, [row.key]])),
+    );
+  });
+
+  /** Shows what `test` checks: its fields the rows still hold and nothing else, and a chip keeping its rows unless it
+   * checks every row. A field it checks that the rows no longer hold is left out and named; if it was renamed, the
+   * reader chooses it under its new name. */
+  function showTest(test: TestDto, rowOf: (row: GridRow) => number) {
+    clearFind();
+    chosenFields.clear();
+    const fields = testFields(test);
+    const held = new Set(fields.filter((f) => allColumns.includes(f)));
+    gone = fields.filter((f) => !held.has(f));
+    for (const { path } of menuFields) chosenFields.set(path, held.has(path));
+    const checked = new Set(test.shown.map((s) => s.row));
+    if (rows?.every((row) => checked.has(rowOf(row)))) return;
+    addChip({
+      kind: 'rows',
+      key: `test ${test.id}`,
+      label: `Checked by ${test.name}`,
+      failing: false,
+      keeps: (row) => checked.has(rowOf(row)),
+    });
+  }
+
   /** The rows the find box keeps and the fields shown: what `actions` is given, for a caller acting from
    * outside the grid. */
   export function onScreen(): { rows: GridRow[]; fields: string[] } {
@@ -507,6 +596,7 @@
     if (c.kind === 'rows') return c.keeps(row);
     if (c.kind === 'failing') return row.exceptions.length > 0;
     if (c.kind === 'dropped') return row.dropped;
+    if (c.kind === 'differs') return diffs?.has(row.key) ?? false;
     return rowChanged(i);
   }
 
@@ -516,6 +606,7 @@
     failing: 'Failing',
     dropped: '⌫ Dropped',
     changed: '~ Changed by a step',
+    differs: 'Differs from the test',
   } as const;
 
   // What the find box offers: the kinds of row a chip keeps, with how many there are, narrowed to what is typed.
@@ -527,6 +618,7 @@
       failing: () => failingCount,
       dropped: () => all.filter((r) => r.dropped).length,
       changed: () => all.filter((_, i) => rowChanged(i)).length,
+      differs: () => diffs?.size ?? 0,
     };
     return (Object.keys(CHIP_LABELS) as (keyof typeof CHIP_LABELS)[])
       .filter((kind) => !chips.some((c) => c.kind === kind))
@@ -637,8 +729,7 @@
           ? 'Search the output, or filter with an expression such as status >= 500'
           : 'Search the output'}
       >
-        {#snippet before()}<span aria-hidden="true">⌕</span
-          >{#each chips as c (chipKey(c))}<RemovableChip
+        {#snippet before()}{#each chips as c (chipKey(c))}<RemovableChip
               removeLabel={`remove ${chipKey(c)}`}
               onremove={() => toggleChip(c)}
               ><span class="find-chip"
@@ -674,6 +765,16 @@
         >
       {/if}
       <span class="grow"></span>
+      {#if test?.ready && gone.length > 0}
+        {@const listed = allGone ? gone : gone.slice(0, GONE_LISTED)}
+        <span class="critical"
+          >Fields no longer in the rows: {listed.join(', ')}{#if listed.length < gone.length},
+            <ShowAll
+              more={gone.length - listed.length}
+              onshowall={() => (allGone = true)}
+            />{/if}</span
+        >
+      {/if}
       {@render actions?.(
         gridOrder.map((i) => rows![i]),
         columns,
@@ -757,7 +858,13 @@
                 {@const m = rowsMaps[i]}
                 {@const open = expanded.has(row.key)}
                 {@const failing = row.exceptions.length > 0}
-                <tr class="grid-row" class:dropped={row.dropped} class:open class:failing>
+                <tr
+                  class="grid-row"
+                  class:dropped={row.dropped}
+                  class:open
+                  class:failing
+                  class:differs={diffs?.has(row.key)}
+                >
                   <td class="fold-cell">
                     <button
                       type="button"
@@ -800,6 +907,7 @@
 
                 {#if open}
                   {@const marks = rowMarks(m)}
+                  {@const differs = diffs?.get(row.key)}
                   <!-- Named apart from its row, which is named by its fold button. -->
                   <tr
                     class="expanded-row"
@@ -828,13 +936,14 @@
                             <span class="badge dropped-badge">dropped</span>
                           {/if}
                         </div>
+                        {#each differs?.notes ?? [] as note}
+                          <p class="differs-note">{note}</p>
+                        {/each}
                         {#each row.exceptions as a}
                           <p class="exception">
-                            {#if a.by}<button
-                                type="button"
-                                class="link-button"
-                                onclick={a.by.onjump}>{a.by.label}</button
-                              >{': '}{/if}{a.message}
+                            {#if a.by}<button type="button" class="link" onclick={a.by.onjump}
+                                >{a.by.label}</button
+                              >{': '}{/if}<Ticked text={a.message} />
                           </p>
                         {/each}
                       </div>
@@ -848,6 +957,7 @@
                           fullPaths={view.fullPaths}
                           showTypes={view.showTypes}
                           touched={touched?.(row.key)}
+                          locked={differs?.fields}
                           {onjump}
                         />
                         {#each lackingBySchema as [schema, { required, recommended }] (schema)}
@@ -901,10 +1011,12 @@
 <style>
   /* The sample and what is shown of it on one row, and the search on the next: the search has a
      row of its own to be read in. */
+  /* On a narrow screen the bar's controls wrap to a second line rather than run off it. */
   .output-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.7rem;
+    gap: 0.5rem 0.7rem;
   }
 
   .output-bar + .output-bar {
@@ -930,6 +1042,10 @@
     align-items: center;
     gap: 0.7rem;
     margin-top: 0.5rem;
+  }
+  /* On a line of buttons, centered as they are. */
+  .output-actions .critical {
+    margin: 0;
   }
 
   .results {
@@ -1054,6 +1170,15 @@
   }
 
   .grid-row.failing .index-cell {
+    color: var(--error);
+  }
+
+  /* A row that differs from what the open test locks: a rule, so the run's own colors stay readable. */
+  .grid-row.differs .index-cell {
+    box-shadow: inset 3px 0 0 var(--error);
+  }
+
+  .differs-note {
     color: var(--error);
   }
 

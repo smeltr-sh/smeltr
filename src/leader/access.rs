@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 /// The area every group draws on.
-pub const SHARED: &str = "shared";
+const SHARED: &str = "shared";
 
 /// What a person may do in one area. Ordered: each level includes every level before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -185,6 +185,16 @@ impl Access {
     /// Whether `need` is held in `area`.
     pub fn allows(&self, area: &str, need: Level) -> bool {
         self.level(area).is_some_and(|held| held >= need)
+    }
+
+    /// The areas `self` reads, or `None` when it reads every one.
+    pub(crate) fn viewed(&self) -> Option<Vec<String>> {
+        match self {
+            Access::Administrator => None,
+            Access::Areas(areas) => Some(areas.keys().cloned().collect()),
+            // An agent reads every area its person reads: its permissions cap its level there, not which areas.
+            Access::Agent { held, .. } => held.viewed(),
+        }
     }
 
     /// Whether `need` is held in at least one area.

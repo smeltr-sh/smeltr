@@ -11,12 +11,14 @@
   import Advanced from './Advanced.svelte';
   import Help from './Help.svelte';
   import Field from './Field.svelte';
+  import CompressionLevel from './CompressionLevel.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import KafkaPropsEditor from './KafkaPropsEditor.svelte';
   import PropsEditor from './PropsEditor.svelte';
   import ZoneUrls from './ZoneUrls.svelte';
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
+  import RequestCompression, { compressionModified } from './RequestCompression.svelte';
   import Toggle from './Toggle.svelte';
   import {
     batchedFormat,
@@ -31,6 +33,7 @@
   import TlsFields from './TlsFields.svelte';
   import IcebergFields from './IcebergFields.svelte';
   import DeltaFields from './DeltaFields.svelte';
+  import OtherKeysField from './OtherKeysField.svelte';
   import SchemaRegistryFields from './SchemaRegistryFields.svelte';
   import {
     LIMITS,
@@ -38,20 +41,17 @@
     type SecretDto,
     type BulkAction,
     type Compression,
-    type SchemaRegistry,
-    type HttpCompression,
     type OtlpSignal,
     type Acks,
     type KafkaFacts,
+    type Newlines,
     COMPRESSIONS,
     ACKS,
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
-    BUFFER_HELP,
   } from './api';
-  import { numberOrUnset } from './page';
-  import BytesInput from './BytesInput.svelte';
-  import { byteCount, exactBytes } from './bytes';
+  import LimitedInput from './LimitedInput.svelte';
+  import { exactBytes } from './bytes';
   import {
     httpModified,
     isCloud,
@@ -61,6 +61,8 @@
     prefixOf,
     OBJECT_PREFIX,
     sendsCredential,
+    setFormat,
+    type Formatted,
   } from './destinations';
 
   let {
@@ -92,9 +94,10 @@
     return (
       hasProps(d) ||
       (d.compression ?? 'none') !== 'none' ||
+      d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      d.idempotent === true ||
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -103,8 +106,8 @@
     return (
       accessModified('eventHubs', d) ||
       (d.compression ?? 'none') !== 'none' ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      d.compressionLevel !== undefined ||
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -112,6 +115,7 @@
     if (d.type !== 'elasticsearch') return false;
     return (
       d.idField !== undefined ||
+      compressionModified(d) ||
       d.zoneUrls !== undefined ||
       d.sniff === true ||
       requestDeliveryModified(d, 'maxBulkBytes', LIMITS.maxBulkBytes.default)
@@ -121,22 +125,11 @@
   function splunkModified(d: DestinationDto): boolean {
     if (d.type !== 'splunkHec') return false;
     return (
+      compressionModified(d) ||
       d.zoneUrls !== undefined ||
       requestDeliveryModified(d, 'maxRequestBytes', LIMITS.maxRequestBytes.default)
     );
   }
-
-  /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
-   * the `newlines` only `bytes` reads, the `variant` only `parquet` reads, the `schemaRegistry` only a stream's `avro` registers in, and the
-   * `compression` an Avro file has no `lz4` of. */
-  type Formatted = {
-    format?: string;
-    field?: string;
-    newlines?: string;
-    variant?: string;
-    schemaRegistry?: SchemaRegistry;
-    compression?: Compression;
-  };
 
   const STREAM_FORMATS = ['json', 'text', 'bytes'] as const;
   /** A Kafka or Event Hubs destination's: Avro registers its schema in a schema registry. */
@@ -187,8 +180,10 @@
         <select
           value={destination.compression ?? 'none'}
           onchange={(e) => {
-            if (destination.type === 'kafka')
+            if (destination.type === 'kafka') {
               destination.compression = e.currentTarget.value as Compression;
+              delete destination.compressionLevel;
+            }
           }}
         >
           {#each COMPRESSIONS as codec (codec)}
@@ -196,6 +191,11 @@
           {/each}
         </select>
       </Field>
+      <CompressionLevel
+        value={destination}
+        codec={destination.compression ?? 'none'}
+        by="librdkafka"
+      />
       <Field optional field="acks" label="acks">
         {#snippet help()}
           How many replicas must hold a batch before it counts as delivered. Choose all unless you
@@ -203,7 +203,8 @@
           already counted as delivered.
         {/snippet}
         <select
-          value={destination.acks ?? 'all'}
+          value={destination.idempotent ? 'all' : (destination.acks ?? 'all')}
+          disabled={destination.idempotent === true}
           onchange={(e) => {
             if (destination.type !== 'kafka') return;
             const v = e.currentTarget.value as Acks;
@@ -216,32 +217,34 @@
           {/each}
         </select>
       </Field>
+      <Field optional field="idempotent" label="idempotent">
+        {#snippet help()}
+          Keeps each partition's records in order, and stops the client's own retries from writing a
+          record twice. Needs acks all, and sends at most five requests at a time to each broker,
+          which slows delivery to a distant broker.
+        {/snippet}
+        <Toggle
+          bind:checked={
+            () => destination.type === 'kafka' && destination.idempotent === true,
+            (on) => {
+              if (destination.type !== 'kafka') return;
+              if (on) {
+                destination.idempotent = true;
+                delete destination.acks;
+              } else delete destination.idempotent;
+            }
+          }
+          ariaLabel="idempotent"
+        />
+      </Field>
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => {
-            if (destination.type === 'kafka')
-              destination.stallAfterSecs = numberOrUnset(e.currentTarget);
-          }}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'kafka') destination.bufferBytes = n;
-          }}
+        <LimitedInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'kafka' && (destination.stallAfterSecs = n)}
         />
       </Field>
       <KafkaPropsEditor value={destination} {secrets} {kafka} hasTls={tlsSet(destination)} />
@@ -281,40 +284,29 @@
         <select
           value={destination.compression ?? 'none'}
           onchange={(e) => {
-            if (destination.type === 'eventHubs')
+            if (destination.type === 'eventHubs') {
               destination.compression = e.currentTarget.value as 'none' | 'gzip';
+              delete destination.compressionLevel;
+            }
           }}
         >
           <option value="none">none</option>
           <option value="gzip">gzip</option>
         </select>
       </Field>
+      <CompressionLevel
+        value={destination}
+        codec={destination.compression ?? 'none'}
+        by="librdkafka"
+      />
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => {
-            if (destination.type === 'eventHubs')
-              destination.stallAfterSecs = numberOrUnset(e.currentTarget);
-          }}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'eventHubs') destination.bufferBytes = n;
-          }}
+        <LimitedInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'eventHubs' && (destination.stallAfterSecs = n)}
         />
       </Field>
     </Advanced>
@@ -349,7 +341,7 @@
     <Advanced label="Advanced" modified={logAnalyticsModified(l)}>
       <TlsFields value={l} farEnd="destination" />
       <ConnectorAccess store="logAnalytics" value={l} show="advanced" />
-      <RequestDelivery value={l} sizeDefault={LIMITS.logAnalyticsRequestBytes.default}>
+      <RequestDelivery value={l} sizeLimit={LIMITS.logAnalyticsRequestBytes}>
         {#snippet sizeHelp()}
           A request is sent as soon as it reaches this size. The service refuses a request over {exactBytes(
             LIMITS.logAnalyticsRequestBytes.default,
@@ -403,11 +395,12 @@
           placeholder="__destination.id"
         />
       </Field>
+      <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}
         size="maxBulkBytes"
         sizeLabel="bulk size"
-        sizeDefault={LIMITS.maxBulkBytes.default}
+        sizeLimit={LIMITS.maxBulkBytes}
         requests="Bulk requests"
       >
         {#snippet sizeHelp()}
@@ -564,9 +557,10 @@
     </Field>
     <TlsFields value={destination} farEnd="destination" />
     <Advanced label="Advanced" modified={splunkModified(destination)}>
+      <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}
-        sizeDefault={LIMITS.maxRequestBytes.default}
+        sizeLimit={LIMITS.maxRequestBytes}
         including="its acknowledgement included"
       >
         {#snippet sizeHelp()}
@@ -684,6 +678,9 @@
                 placeholder={fieldDefault}
               />
             </Field>
+            {#if batchedFormat(h) === 'text'}
+              {@render newlinesField(h)}
+            {/if}
           </Nested>
         {/if}
       {/if}
@@ -714,42 +711,27 @@
     <Advanced label="Advanced" modified={httpModified(h)}>
       <TlsFields value={h} farEnd="destination" />
       {#if h.type === 'http' || h.type === 'otlp'}
-        <Field field="compression" label="compression">
-          {#snippet help()}
-            Each request body is sent gzipped, with <code>Content-Encoding: gzip</code>; the service
-            must accept it.
-          {/snippet}
-          <select
-            value={h.compression ?? 'none'}
-            onchange={(e) => {
-              const v = e.currentTarget.value as HttpCompression;
-              if (v === 'none') delete h.compression;
-              else h.compression = v;
-            }}
-          >
-            <option value="none">none</option>
-            <option value="gzip">gzip</option>
-          </select>
-        </Field>
+        <RequestCompression value={h} />
       {/if}
       <RequestDelivery
         value={h}
-        sizeDefault={(h.type === 'http' ? LIMITS.httpRequestBytes : LIMITS.maxRequestBytes).default}
-        concurrent={h.type !== 'prometheus'}
+        sizeLimit={h.type === 'http' ? LIMITS.httpRequestBytes : LIMITS.maxRequestBytes}
       >
         {#snippet sizeHelp()}
           A request is sent as soon as it reaches this size. Keep it under the largest body the
           service accepts, or it refuses the request.
         {/snippet}
       </RequestDelivery>
-      {#if h.type === 'http'}
-        <ZoneUrls
-          value={h}
-          sends={sendsCredential(h)}
-          placeholder="https://collector-a.internal/ingest"
-          help={zoneHelp}
-        />
-      {/if}
+      <ZoneUrls
+        value={h}
+        sends={sendsCredential(h)}
+        placeholder={h.type === 'prometheus'
+          ? 'https://prometheus-a.internal/api/v1/write'
+          : h.type === 'otlp'
+            ? 'https://otel-collector-a.internal:4318'
+            : 'https://collector-a.internal/ingest'}
+        help={zoneHelp}
+      />
     </Advanced>
   {:else if destination.type === 'iceberg'}
     <IcebergFields value={destination} {secrets} />
@@ -805,28 +787,9 @@
       />
     </Field>
     {@render formatFields(o, OBJECT_FORMATS, 'ndjson', objectFormatHelp)}
-    {#if o.format === 'bytes'}
+    {#if o.format === 'text' || o.format === 'bytes'}
       <Nested>
-        <Field field="newlines" label="newlines">
-          {#snippet help()}
-            <code>escape</code>: <code>\</code>, newline and carriage return are written
-            <code>\\</code>, <code>\n</code> and <code>\r</code>, which an SQS/S3 source with
-            framing
-            <code>escapedLines</code> reverses. <code>refuse</code>: a row holding a line break is
-            refused.
-          {/snippet}
-          <select
-            value={o.newlines ?? 'escape'}
-            onchange={(e) => {
-              const v = e.currentTarget.value;
-              if (v === 'refuse') o.newlines = v;
-              else delete o.newlines;
-            }}
-          >
-            <option value="escape">escape</option>
-            <option value="refuse">refuse</option>
-          </select>
-        </Field>
+        {@render newlinesField(o)}
       </Nested>
     {/if}
     {#if o.format === 'parquet'}
@@ -848,6 +811,7 @@
             <option value="native">native</option>
           </select>
         </Field>
+        <OtherKeysField value={o} />
       </Nested>
     {/if}
     {#if isCloud(o)}
@@ -882,6 +846,7 @@
             const v = e.currentTarget.value as Compression;
             if (v === 'gzip') delete o.compression;
             else o.compression = v;
+            delete o.compressionLevel;
           }}
         >
           {#each COMPRESSIONS.filter((c) => o.format !== 'avro' || c !== 'lz4') as codec (codec)}
@@ -891,6 +856,11 @@
           {/each}
         </select>
       </Field>
+      <CompressionLevel
+        value={o}
+        codec={o.compression ?? 'gzip'}
+        by={o.format === 'parquet' ? 'parquet' : 'smeltr'}
+      />
       {#if isCloud(o)}
         <Field field="storageClass" label="storage class">
           {#snippet help()}
@@ -914,12 +884,10 @@
         {#snippet help()}
           How many parts of one file upload at once.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.inFlight.min}
-          max={LIMITS.inFlight.max}
-          value={o.inFlight ?? LIMITS.inFlight.default}
-          oninput={(e) => (o.inFlight = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.inFlight}
+          limit={LIMITS.inFlight}
+          onchange={(n) => (o.inFlight = n)}
         />
       </Field>
       <Field optional field="maxObjectBytes" label="largest file">
@@ -927,21 +895,11 @@
           The largest file this destination writes, compressed. Set it to what the tools that read
           the files handle best.
         {/snippet}
-        <BytesInput
+        <LimitedInput
+          bytes
           value={o.maxObjectBytes}
-          fallback={LIMITS.maxObjectBytes.default}
+          limit={LIMITS.maxObjectBytes}
           onchange={(n) => (o.maxObjectBytes = n)}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={o.bufferBytes}
-          fallback={LIMITS.objectBufferBytes.default}
-          auto
-          onchange={(n) => (o.bufferBytes = n)}
         />
       </Field>
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
@@ -950,12 +908,12 @@
           stall. {#if o.type === 'sftp'}At least {SFTP_MIN_STALL_AFTER} on SFTP, so a sign-in finishes
             within it.{/if}
         {/snippet}
-        <input
-          type="number"
-          min={o.type === 'sftp' ? SFTP_MIN_STALL_AFTER : LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={o.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          oninput={(e) => (o.stallAfterSecs = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.stallAfterSecs}
+          limit={o.type === 'sftp'
+            ? { ...LIMITS.stallAfterSecs, min: SFTP_MIN_STALL_AFTER }
+            : LIMITS.stallAfterSecs}
+          onchange={(n) => (o.stallAfterSecs = n)}
         />
       </Field>
       <Field
@@ -973,16 +931,35 @@
           destination is held open for up to this long, and after a crash reads up to this long of
           records again.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.fileIntervalSecs.min}
-          max={LIMITS.fileIntervalSecs.max}
-          value={o.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-          oninput={(e) => (o.fileIntervalSecs = numberOrUnset(e.currentTarget))}
+        <LimitedInput
+          value={o.fileIntervalSecs}
+          limit={LIMITS.fileIntervalSecs}
+          onchange={(n) => (o.fileIntervalSecs = n)}
         />
       </Field>
     </Advanced>
   {/if}
+{/snippet}
+
+<!-- What a row written as one line does when it holds a line break. -->
+{#snippet newlinesField(d: { newlines?: Newlines })}
+  <Field field="newlines" label="newlines">
+    {#snippet help()}
+      <code>escape</code>: keeps each row on one line by writing a newline as <code>\n</code>, a
+      carriage return as <code>\r</code> and a backslash as <code>\\</code>. <code>refuse</code>:
+      refuses a row that holds a line break.
+    {/snippet}
+    <select
+      value={d.newlines ?? 'escape'}
+      onchange={(e) => {
+        if (e.currentTarget.value === 'refuse') d.newlines = 'refuse';
+        else delete d.newlines;
+      }}
+    >
+      <option value="escape">escape</option>
+      <option value="refuse">refuse</option>
+    </select>
+  </Field>
 {/snippet}
 
 {#snippet formatFields(
@@ -995,21 +972,13 @@
   <Field field="format" label="format" help={formatHelp}>
     <select
       value={d.format ?? fallback}
-      onchange={(e) => {
-        const v = e.currentTarget.value;
-        // text and bytes default their field apart, so one named for either does not carry to the other.
-        if (v !== (d.format ?? fallback)) delete d.field;
-        if (v === fallback) delete d.format;
-        else d.format = v;
-        // Only bytes reads newlines; the load refuses it beside any other format.
-        if (v !== 'bytes') delete d.newlines;
-        // Only parquet reads variant.
-        if (v !== 'parquet') delete d.variant;
-        // Only a stream's Avro registers in a schema registry, and an Avro file has no lz4.
-        if (v !== 'avro') delete d.schemaRegistry;
-        else if (formats === AVRO_STREAM_FORMATS) d.schemaRegistry ??= { url: '' };
-        if (v === 'avro' && d.compression === 'lz4') delete d.compression;
-      }}
+      onchange={(e) =>
+        setFormat(
+          d,
+          e.currentTarget.value,
+          fallback,
+          formats === OBJECT_FORMATS ? 'file' : 'stream',
+        )}
     >
       {#each formats as f (f)}<option value={f}>{f}</option>{/each}
     </select>
@@ -1017,6 +986,11 @@
   {#if d.format === 'avro' && d.schemaRegistry}
     <Nested>
       <SchemaRegistryFields registry={d.schemaRegistry} {secrets} />
+      <OtherKeysField value={d} />
+    </Nested>
+  {:else if d.format === 'avro' || d.format === 'csv'}
+    <Nested>
+      <OtherKeysField value={d} />
     </Nested>
   {/if}
   {#if d.format === 'text' || d.format === 'bytes'}

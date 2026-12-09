@@ -1,302 +1,258 @@
 # Runtime stages
 
-A system of the [design document](../smeltr-design.md).
+A system of the [design document](../smeltr-design.md). Its terms are in
+[definitions](../definitions.md).
 
-A deployment inside a worker is four stages joined by bounded queues. Each
-stage's concurrency is set by one thing the others cannot change. A full
-queue is the only backpressure, and the reader it reaches blocks.
+A deployment inside a worker moves each batch through five stages. A source
+receives a stream and frames it into payloads, and a destination sends
+payloads, each over as many connections as its system gives it. Transform,
+between them, does all the work on records. A
+reader for each source and an egress for each destination keep the books: what
+is in flight, what to send again, what to commit. Acknowledgments flow back
+the same way: destination, egress, reader, then the commit to the source.
+Bounded queues join the stages, and each destination's budget bounds what is
+handed to it: a full queue or a full budget is the only backpressure. A
+filled source's batches take no queue: transform threads fill them from the
+source once its reader's gate has room, and the reader keeps only their books.
+Kafka, receivers, logs and metrics are filled sources. Every other source's
+reader polls its batches into the queue.
 
-```text
-ingest         one reader per source
-   |  batch: records + ack tokens            one bounded queue per source
-transform      one pool, sized by cores
-   |  one delivery unit per destination      one bounded queue per destination
-egress         one thread per destination
-   |  completion: what landed, what was refused
-commit         one tracker per source, on the reader
+```mermaid
+flowchart LR
+  S[source] -->|batches| R[reader]
+  R -->|bounded queue| T[transform]
+  S -->|filled batches, filled source| T
+  T -.->|filled| R
+  T -->|budget has room| D[destination]
+  D -.->|answers| E[egress]
+  E -.->|acknowledged| R
+  E -.->|refused| T
+  T -.->|finished| R
+  R -.->|commit| S
 ```
+
+| stage | threads | does | scales by |
+|---|---|---|---|
+| source | its own, as many as its connections need, and transform threads for a filled source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a filled source |
+| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a filled source, gives transform room to fill and serves the source | nothing: one thread |
+| transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
+| egress | one per destination | paces what is handed over, prepares a hand-over that would wait, hands over again what was not delivered, reports what was | nothing: one thread |
+| destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
 
 Every path a record takes through these stages, and what each one commits,
 is drawn in [`data-paths.md`](../data-paths.md).
 
-## Concurrency and sizing
+## What each stage touches, and how it scales
 
-Four stages, because each one's concurrency is set by something the others
-cannot influence:
+- A source decompresses the stream it receives and frames it into payloads.
+  It hands over the payloads and where each came from, and nothing else.
+  A source whose system gives typed values, as a query does, hands over
+  those columns.
+- Only transform reads what is inside a payload, and only transform touches
+  a record. A reader and an egress handle a batch as a whole, so what a batch
+  costs them does not grow with its records.
+- Transform encodes the payloads a destination sends. The destination's own
+  threads frame them, compress them and send them. A file destination
+  writing Parquet encodes it itself, since a Parquet file is built from the
+  columns of many batches.
+- A source and a destination work one stream at a time, so they scale by
+  connections. Transform scales by hardware threads. A reader and an egress
+  do not scale: each is one thread. Each delivery unit is handed to its
+  destination on the transform thread that made it, so hand-overs scale with
+  transform.
 
-| stage | limit |
-|---|---|
-| ingest | the source's shards, divided across workers by the source's own protocol, or one worker the leader holds a single-worker source for, or the connections and datagrams senders send to a receiver |
-| transform | cores |
-| egress | the destination's own capacity |
+## Source
 
-Sizing is part of this system, not a separate one. "How many threads" is
-three questions, one per stage, and a worker's finite envelope is the sum.
+A source hands over a batch and, when told, commits it. A source whose reader
+polls it holds what it has received in an inbox until its reader takes it, and
+hands over a batch once it holds a batch's worth or its oldest record has
+waited a moment, so records arriving a few at a time still make whole batches. What divides a source's
+input among workers is one of three things:
 
-## Ingest
+| kind | who divides the input | when it has no room |
+|---|---|---|
+| shared | the source's own protocol, among a group's members | stops fetching its shards and keeps its membership |
+| single-worker | the leader, which holds the source for one worker ([control plane](control-plane.md#holds)) | stops reading |
+| receiver | the senders, or a balancer in front of the group | answers busy at once, or stops reading a streaming connection |
 
-Ingest owns the reader. A shard is whatever unit of parallelism the source
-defines. A poll is bounded by bytes with rows as a backstop, and a record
-larger than the cap comes back alone. Backpressure reaches ingest as a full
-queue, and its response is to **block**: stop supplying, stay connected, keep
-whatever membership the source protocol requires. A stalled destination never
-costs a source its membership.
+Sources of one group and connection share one client, so a worker pays for
+one membership however many sources read through it. The client's thread
+serves only the group: rebalances, commits, pauses and wake-ups. A source has
+a fill queue for each transform thread, and each shard it is assigned forwards
+what it fetched to one fill queue, always the same one. A transform thread
+fills a batch from the fill queues: one thread at a time takes from a fill
+queue. A fill records what each shard read under the batch's id before it lets
+the fill queue go. So a shard's batches commit in order, and threads filling
+from different fill queues never wait on each other. A source nobody fills
+stops fetching once its fill queues are full, keeping what it fetched. A fill
+drops a record of a shard not yet placed, and one past its shard's stop. A fill
+stops at a record naming an Avro schema the source has not asked its registry
+for. The reader asks on its next turn, as it pauses a shard at its stop.
+A shared client sizes what it fetches at once
+to the memory its records were measured to take for each byte fetched. When
+they take more than it was sized for, it stops fetching until every batch its
+sources handed over has committed, then closes and is built again for what
+was measured, so it reads on from what committed. Every source on it waits for
+the slowest of them. A single-worker source hands over its progress after
+each commit, and whichever worker holds it next resumes from there.
 
-A source whose protocol divides its shards among a group's members joins the
-group through a client the worker shares with every source of the same
-group and connection. The worker pays for one connection, one membership
-and one fetch queue however many sources read through it, and hands each
-record to its own source's inbox, where its reader takes it. A full inbox and
-a blocked source pause only that source's shards. The shared client keeps
-the membership on its own, so a reader that stops reading for the group's
-poll interval has its source taken out of the subscription, and its shards
-go to members that read. Two sources reading one shard in one group would
-each see part of it, so the second is refused and says why.
-A source may name its shards by a pattern. The worker lists the cluster's
-shards on a timer and subscribes to those the pattern matches, so routing
-sees only shards by name. A pattern leaves a shard another source already
-reads to that source and reads the rest; a source that names a shard
-outright is still refused when another source reads it.
+A receiver answers a request once it is in the inbox, so a sender never waits
+on a destination; a stop delivers what the inbox holds, and a crash loses
+it. Set to answer after delivery, it answers once every batch holding the
+request's records is done, and a protocol whose answer is its acknowledgement
+always does. An S2S receiver is the exception for one case. A Splunk forwarder
+sends no more of a line while its window, the bytes it has sent and not had
+acknowledged, is full, so the receiver acknowledges a line longer than the
+window before the line ends, and a stop or crash before then loses it. A
+receiver counts everything it holds against one ceiling.
 
-```mermaid
-flowchart LR
-  B[(brokers)] --> C[shared client]
-  C -->|by topic| I1[inbox] --> R1[reader 1]
-  C -->|by topic| I2[inbox] --> R2[reader 2]
-  R1 & R2 -->|commit| C
-```
+## Reader
 
-A source whose input has no protocol to divide it, such as a bucket read by
-listing it, is **single-worker**. The leader holds it for one worker of the
-group ([control plane](control-plane.md#holds)), and its reader on every other
-worker reads nothing. After each commit the source hands over its progress,
-and whichever worker holds it next resumes from there. That progress waits
-in a bounded queue until the leader takes it, and a full queue stops the
-worker's single-worker readers until it drains.
+A reader blocks when its queue is full: it stops its source, stays connected,
+and keeps whatever membership the source's protocol requires. A stalled
+destination never costs a source its membership.
 
-A source the sender connects to is a **receiver**. Every worker of the group
-listens on its port, and the sender, or a balancer in front of the group,
-puts each connection on one of them. A sender drops what it sent once it is
-answered. A receiver answers a request once it is in the inbox, so a sender
-never waits on a destination, and a stop hands over what the inbox holds
-before it ends; a crash loses it. Set to answer after delivery, a receiver
-answers only once commit has retired the request's last record. Until then the
-sender holds the only other copy, and a worker that stops with a request held
-never answers it, so the sender sends it again. A protocol whose answer is
-its acknowledgement, as a forwarder's is, always answers after delivery. A protocol with acknowledgement IDs lets the sender take an ID at
-once instead and ask about it later; the ID reads acknowledged only once commit
-has retired the request, and a worker that stops forgets its IDs, so the
-sender sends again. The worker that gave an ID is the only one that can
-report it, so a balancer keeps a sender's asks on that worker. A receiver
-holds what its reader has not taken in an inbox, and counts everything it
-holds against one ceiling: the inbox, the bodies it is reading, and what each
-connection of a streaming protocol holds between requests. A full or blocked
-receiver answers a new request busy at once; a streaming connection stops
-reading instead, and its sender's window fills.
+A filled source's reader polls nothing. A transform thread takes room at the
+source's gate before it fills a batch, and tells the reader of the batch
+before any of its delivery units. The gate refuses past the depth that stops
+a reader's polls, and each batch the reader retires gives its room back. On
+each turn the reader serves the source: what only the thread that holds the
+source may do, such as placing a partition or asking a registry for a
+schema.
+
+The reader runs the source's commit tracker, the only component that knows
+the at-least-once rule: a batch is committed once transform has finished with
+it and every delivery unit of it is acknowledged. Transform tells the reader
+of each delivery unit before handing it to egress, and egress tells the
+reader once it is acknowledged, on the same channel, so the reader never
+reads an acknowledgment before the delivery unit it answers. A delivery unit
+with records refused goes back to transform, which answers for them first.
+A done batch goes back to its source by its id, and the source commits what
+the batch read by its own rule. Kafka, API and SQL sources commit in order,
+so a batch that finishes early waits for its elders. An object source and a
+receiver that answers after delivery settle each object or request on its
+own, once every batch holding its records is done. Smeltr's own logs and
+metrics, and a receiver that answers on receipt, commit nothing. With no
+commit, a record the worker holds is the only copy, so at-least-once ends at
+the source's edge.
 
 ## Transform
 
-Transform is stateless per batch and CPU-bound: routing, pipeline
-execution, serialization. It is the only stage running user-authored logic, so
-panic isolation lives here. One batch fans out to as many delivery units as
-destinations it touched, serialized once. A capture taps a batch at both
-ends of transform: as its records arrive, before any pipeline, and as each
-route's pipeline finished its rows, before they are handed to egress. A batch a
-block holds never runs again, so while it is held a capture of its source is
-shown the records that blocked instead, each with why.
+Transform is stateless per batch. It is the only stage running user-authored
+logic, so panic isolation lives here. Each source's batches reach transform on
+a lane. Whatever gives a lane work wakes it, and a transform thread takes the
+lane woken first, so a thread does not look at every lane.
+One batch fans out to delivery units for each destination it touched, encoded
+once. A capture taps a batch at both ends of transform: as its records
+arrive, and as each route's pipeline finishes its records.
 
-A batch runs through transform in slices, one after another. A pipeline runs
-each step over all its input before the next step, so once that input
-outgrows a core's L2 cache every step reads it back from main memory. Each
-slice holds about half the L2 one hardware thread of the worker's CPU has to
-itself, read from the CPU when the worker starts. A batch stays whole on
-either side: it is polled, delivered and committed once, whatever its slices.
+A batch runs through transform in slices sized to the L2 cache one hardware
+thread has to itself, since a pipeline runs each step over all its input
+before the next. A batch stays whole on either side: it is read, delivered
+and committed once, whatever its slices.
+
+A route selects a pipeline for a source's records. Routes have no order: every
+route sees every record of its source, and a record two routes match runs both
+pipelines. Delivery belongs to the route as a list of rules over the pipeline's
+output; rules are additive, so a record matching two goes to both.
+Every record a pipeline finishes is delivered, dropped by a drop its author
+chose, or answered as `Unmatched`
+([exception taxonomy](exception-taxonomy.md)).
 
 ## Egress
 
-Egress is one thread per destination, owning that destination's client and
-draining a queue every reader pushes to. Retry belongs to egress: it keeps
-each unit until acknowledged and re-sends it itself, so a reader carries
-offsets and nothing else. A destination that names which of a batch's rows
-did not land has only those sent again: the rest of the batch is released,
-and the batch is acknowledged once they land. A batch the destination would not
-take is sent again alone. A destination that fails as a whole sends again every
-unit not yet acknowledged. A unit that failed waits its own backoff, doubling
-with each failure, so the batches that land beside it do not wait on it; only a
-destination where nothing lands backs off as a whole. The destination counts as
-recovered once every unit that failed has landed. A destination's limit is its
-share of the pool when the worker sizes it, else the `bufferBytes` it states or
-its kind's default.
-One that writes files holds up to its limit, since it acknowledges a batch
-only once the file holding it commits. Every other destination is paced:
-egress sets a target, the rate its acknowledgments come back at times the
-least round trip they take, with a gain over it while the rate still grows
-and a short probe above and below it after, and never over the limit. The
-target is at least two batches, so the link does not idle while an
-acknowledgment comes back. Once the least round trip is ten seconds old, the
-target is one batch until one sent alone comes back, which is the round trip
-measured again. When a destination asks to be sent less (a 429, a 503, or a
-bulk item refused because its queue is full), the target is capped at a fixed
-fraction of what it had in flight then, at most once a round trip, and the
-cap is raised at each probe the destination takes without asking again. The
-target is the queue's budget, and a batch's bytes stay in it until the
-destination acknowledges the batch, so the target bounds what is in flight
-too. A sample taken while the source was not pressing on the queue may
-raise the estimate but never lower it, so a quiet source does not shrink a
-fast link's target, and a slow link
-stops the queue growing where more bytes would buy no more throughput. A link
-measured to carry the limit or more, on average over five minutes of
-delivering, when the worker sized the limit from memory, is info: memory,
-not the link, is what bounds the destination.
+Retry belongs to egress: it keeps each delivery unit until acknowledged and
+hands it over again itself, so a reader carries offsets and nothing else. A
+destination that names which records were not delivered has only those sent
+again. A delivery unit that failed waits its own backoff, so the ones
+delivered beside it do not wait on it; only a destination where nothing is
+delivered backs off as a whole.
+
+Egress paces each destination with BBR (Bottleneck Bandwidth and Round-trip
+propagation time), as the IETF draft
+[draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)
+specifies it, with a batch for a packet and for the send quantum.
+The destination's budget is the congestion window: a delivery unit is handed
+over once the window has room for it, or nothing is in flight. The window is
+four batches or more when the destination's limit allows, and never over the
+limit; a limit under one batch still gives one batch. A delivery
+unit is made before it takes room, so the next one is ready while the last is
+on the wire. An answer that asks to be
+sent less (429, 503, or a full queue) counts as loss. Its rows come back to
+egress as soon as it is answered and go again after the wait the destination
+asked for, so the model hears a throttle within the round trip that drew it, as
+TCP hears a loss. A destination that delivers a batch in order waits a throttle
+out itself, since its rows cannot go back behind those after them.
+
+Every destination is handed each delivery unit by the transform thread that
+made it, as soon as the budget has room for it. The budget is the only gate. A
+hand-over never waits on the network: one that would, such as an Avro record
+whose schema is not yet registered, is left to the egress thread, which
+prepares it and hands it over. The egress thread answers for what was handed
+over: it polls the destination, gives the pacing model each round trip, gives
+the memory back, reports to the reader, and hands over again what was not
+delivered. A round trip starts when its hand-over
+starts, on whichever thread runs it, so an answer that comes before the
+hand-over returns still measures one.
 
 ```mermaid
 flowchart LR
-  A[acknowledgments] --> R[rate, windowed max]
-  A --> T[round trip, windowed min]
-  A --> S[asked to be sent less]
-  R --> X[target: rate x round trip x gain]
-  T --> X
-  S -->|caps it: cut once a round trip, raised at each probe it does not ask in| X
-  X -->|clamped: two batches to the limit| B[queue budget]
-  B --> D[destination in-flight bound]
+  T[transform thread] -->|budget has room| D[destination]
+  T -->|would wait| E[egress thread]
+  E -->|prepared| D
+  D -.->|answers| E
+  E -.->|acknowledged| R[reader]
+  E -.->|refused| T
+  E -->|not delivered: wait, hand over again| D
 ```
 
-## Commit
+A full budget refuses a batch at once and never holds the thread that asked.
+The refused batch waits, and its lane waits for room. Once the wait outlasts the destination's stall threshold, the
+source's reader is told, which stops the source. So a stalled destination stops every source
+feeding it and nothing else.
 
-Commit is one tracker per source, running on the reader, and the only
-component that knows the at-least-once rule: a batch's ack tokens are recorded
-once every destination it reached has acknowledged it. It tracks at poll time,
-in poll order, and retires a prefix, so a batch that finishes early waits for
-its elders. A source picks one of three commit shapes: a watermark, where
-recording a position asserts everything before it is done; per-record
-acknowledgment, where completion order is irrelevant; or none, for a source
-that cannot be told anything, such as a UDP stream or the smeltr metrics
-source. With no commit, a record the worker holds is the only copy, so
-at-least-once ends at the source's edge and a batch is done once delivered or
-abandoned.
+## Destination
+
+A destination is handed a delivery unit whole, after the batch has run
+clean. Its own threads send it without waiting, and it reports what was
+delivered and each record refused as it learns of them. It builds without
+reaching its system, so a deployment starts during an outage and reports it
+as a connection error. A payload on its way out carries the topic or index
+it is bound for, an identity and a partition key; the last two are separate
+on purpose.
 
 ## Queues are the memory budget
 
-Bounded queues are the only backpressure mechanism. The logs buffer is the one
-bounded queue that is not: it drops rather than backpressuring, because a
-report of a stall must not be stalled by it. With no memory to fit, every boundary has a fixed cap,
-so flow memory is linear in the number of sources and destinations and an
-operator sizes a container from the sum. One exception: a budget on the memory transform takes to turn one
-batch into another, checked on allocation, because that is the one allocation
-no queue cap can see. Each transform thread keeps as many buffers as the
-most demanding of its recent batches needed, charged to the budget while
-idle, so the next batch reuses them rather than allocating again. Together
-the threads keep at most half the budget idle, since a thread the budget
-refuses can free only its own.
-Each bound reports what it holds beside its ceiling, and each process what it
-holds in all, so the sum can be checked against a running worker.
+A worker sets aside every reserve, and shares the rest through two memory banks
+([definitions](../definitions.md#memory)), one for sources and one for egress
+queues, so a source never stops a queue from draining. A destination reserves
+one batch, and its queue borrows above it. The records the captures a worker
+serves hold are charged to the sources' bank, above a reserve of the most one
+capture may hold. A delivery unit
+takes one grant for its rows and what sending them holds, so it is queued only
+with room for its own sending.
+`memory_bank` states the bank's rules. Pacing keeps each queue to its share of
+its bank, so a busy destination takes what idle ones leave. A delivery
+unit too large for its account goes in parts that fit; a record too large alone
+meets the `Unprocessable` answer. A file destination is not paced: it commits
+its files when what it holds reaches its share less `COMMIT_ROOM`, and never
+under half its share. Its open files hold their encoded records and their
+codecs' state in half its share, the half its account charges for them, or in
+twice what one file's codecs hold where that is more. Past half its share, they
+hold memory no account charges. While they fill that room,
+the open file holding the most bytes uploads what it has encoded so far, and
+with nothing to upload it is closed early. So many partitions behind a codec
+with a large state are written as more, smaller files.
 
-A worker that knows its memory sizes the caps to it instead. What the bundle
-and the operator fix is set aside: the worker's processes, each source's cap, the
-lanes, every destination buffer the bundle states, and the columnar budget
-when it is set. The columnar budget, the fetch queues the bundle leaves unset
-and one pool share the rest, so a larger container holds more in flight with
-no change to the bundle. The columnar budget stops at a fixed amount per
-transform thread, past which a thread no longer waits on it, and leaves the
-rest to the queues.
-
-Each destination queue the bundle leaves unset holds one batch as its reserve
-and borrows above it from the pool as far as its paced budget asks. Alone, a
-queue may take the whole pool. A queue the pool refused is wanting for a
-moment after; while any queue wants, each may hold only an equal share of the
-pool, and one above it gives back as its acknowledgments come in, never by
-taking back what is in flight. So a busy destination takes what idle ones
-leave, a slow one holds little, and memory follows the traffic rather than
-the count of destinations. A full pool refuses an offer as a full queue does,
-and the batch waits on its lane. A stalled destination's target falls to one
-batch, and an empty queue always takes one batch, so every destination moves.
-A destination that grew alone and then stalls keeps what it has in flight
-until that is acknowledged or given up, and the others share the rest
-meanwhile.
-
-Receivers share a pool of their own the same way. Each holds one request of
-the largest it reads as its reserve, so every receiver takes a request
-whatever the others hold, and borrows above it up to its ceiling.
-
-Each lane and each reserve holds whole batches whatever the traffic, so they
-grow with the count of sources and destinations. When they would take more
-than half the memory, the worker cuts its batches smaller, down to a floor
-below which the work per batch outweighs the batch. The senders a destination
-starts with are held whatever the traffic too. A paced destination starts
-another sender when all its senders are busy. Each sender borrows what it
-holds from the pool before it starts and keeps it while the destination
-lives, and the target is held to what the pool lends beyond the senders. A
-sender gone idle hands back what its allocator holds free.
-
-```mermaid
-flowchart LR
-  T[transform threads] -->|offer| Q1[queue: reserve]
-  T -->|offer| Q2[queue: reserve]
-  Q1 -. above reserve, to its budget and share .-> P[(pool)]
-  Q2 -. above reserve, to its budget and share .-> P
-  Q1 -->|acknowledged| P
-```
-
-Its memory is what its startup configuration names, or else most of its
-container's limit, or of the host's memory without one. The rest is left to
-what runs beside it: a leader in the same process, or the host's own.
-
-## A stalled destination stops every source feeding it and nothing else
-
-A full queue refuses a batch at once and never holds the thread that offered
-it. The batch waits on its lane, the pool passes that lane over until the
-queue has room, and the lane's reader is told it is held once the wait has
-outlasted the destination's stall threshold. A source that does not feed the
-destination never notices.
-
-## Sources, destinations, routes
-
-Kafka is the primary implementation and must not be the only shape the runtime
-can express, so a source and a destination are two small traits. A source
-hands back a batch and later commits it; it declares the metadata fields its
-records carry and the encoding they arrive in. A destination is handed a
-batch's rows once, whole, after the batch has run clean; it delivers without
-waiting, and reports completions and individual refusals as it learns of them.
-A Kafka source builds without reaching its broker. A Kafka destination asks
-its broker for its topic's message ceiling at build, within one bounded wait,
-and builds with librdkafka's sizes when there is no answer. So a deployment
-starts during a broker outage and reports it as a connection error. A Kafka
-source places each partition its group hands it: at the group's committed
-offset, or else at its start, a timestamp resolved then.
-Its stop, when set, ends each partition before the first record at or past
-it. Each commit carries the start its offset descends from and the time of
-the deployed commit that placed it. A partition whose commit carries another
-start, placed under an older deployed commit, moves to the config's start
-and commits it at once, so changing a source's start moves every partition
-there once. A commit without that record is read on and gains it. A row on its way out carries its value,
-the topic or index it is bound for, a document identity and a partition key;
-the last two are separate on purpose.
-
-A route selects a pipeline for a source's rows. Routes have no order: every
-route sees every row of its source, and a row two routes match runs both
-pipelines. Keeping two routes apart is their conditions' job. A row no route took
-meets the group's `Unmatched` answer ([exception taxonomy](exception-taxonomy.md)). Delivery belongs to the
-route as an ordered list of rules over the pipeline's output; rules are
-additive, so a row matching two goes to both. A row no rule takes meets its
-route's `Unmatched` answer, laid over the group's, so every row a pipeline
-finishes is delivered, dropped by a drop its author chose, or answered as
-`Unmatched`. A bundle may name any number
-of destinations, and a rule can deliver a row to any of them. A tagged row
-carries the tag field its route or group names and is routed by the same
-rules. A pipeline sets internal variables with a reserved prefix; they
-are never serialized and egress reads them back as the delivery's topic and
-identity.
-
-The intended shape past one team is tiers: one deployment normalizes onto a
-Kafka topic and another fans out from it. Nothing in the engine knows this;
-the second hop is an ordinary deployment whose source is the first's output.
-
-No async runtime anywhere in the data plane.
+Transform has one budget of its own, checked on allocation: the memory it
+takes to turn one batch into another, which no queue cap can see. The logs
+buffer is the one queue that drops when full, because a report of a stall
+must not be stalled by it.
 
 ## Seams
 
 The [compiler](compiler.md)'s plan is what transform runs. The
 [exception taxonomy](exception-taxonomy.md) decides what each stage does with a bad
-row or batch. Every stage records into the [observability](observability.md)
+record or batch. Every stage records into the [observability](observability.md)
 registry. The [control plane](control-plane.md) starts and stops the whole
-assembly wholesale.
+assembly.

@@ -201,7 +201,7 @@
               >{/if}
             {#if records !== null}<Button
                 type="button"
-                class={['count link-button', f.count === 0 && 'none']}
+                class={['count link', f.count === 0 && 'none']}
                 aria-label={`records with ${fromRecord(f.path)}`}
                 disabled={f.count === 0 ? 'No records have this field.' : ''}
                 onclick={(e) => {
@@ -225,7 +225,7 @@
                 {@const shows = detailed.has(c.path)}
                 <button
                   type="button"
-                  class="toggle"
+                  class="link dim"
                   title={shows ? 'Hide details' : 'Show details'}
                   aria-label={shows ? 'Hide details' : 'Show details'}
                   aria-expanded={shows}
@@ -284,9 +284,9 @@
           {/each}
         {/if}
         {#if setListed.length < matches.length && which !== 'unset'}
-          <button type="button" class="more" onclick={() => (all = true)}
-            >{matches.length - listed.length} more</button
-          >
+          <div class="more">
+            <ShowAll more={matches.length - listed.length} onshowall={() => (all = true)} />
+          </div>
         {/if}
       </div>
       {#if unset && unsetAt}
@@ -303,7 +303,7 @@
           {@const d = dictionary}
           {@const dict = includeSampled && d.sampled ? d.sampled : d.compiled}
           <ChipPicker kind="columns" align="left" bind:open={exportOpen}>
-            {#snippet face()}Export mapping ▾{/snippet}
+            {#snippet face()}Export Elasticsearch mapping ▾{/snippet}
             {#snippet children()}
               <div class="export">
                 {#if d.sampled}<label class="inline-checkbox">
@@ -367,15 +367,6 @@
 
   .req {
     font-size: var(--text-micro);
-  }
-
-  .toggle {
-    border: none;
-    background: none;
-    padding: 0;
-    font: inherit;
-    color: var(--dim);
-    cursor: pointer;
   }
 
   /* A field's documentation, under its row and indented to its path. */
@@ -479,13 +470,8 @@
   }
 
   .more {
-    border: none;
-    background: none;
     padding: 0.2rem 1.85rem;
-    font: inherit;
     font-size: var(--text-label);
-    color: var(--dim);
-    cursor: pointer;
   }
 
   .export {

@@ -4,21 +4,21 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::api::{Answer, Api, First, Page, Records, at_micros, next_link};
-use super::http_api::array_at;
+use super::api::{Answer, Api, First, Page, at_micros, next_link};
+use super::framing::{Body, Framing};
+use crate::io::settings::{ListStart, OktaLogsConfig};
 use crate::logs::stamp;
-use crate::plan::topology::{ListStart, OktaLogsConfig};
 
 /// The most events Okta returns in one page.
 const PAGE: &str = "1000";
 
-pub struct OktaLogs {
+pub(crate) struct OktaLogs {
     logs: reqwest::Url,
     start: ListStart,
 }
 
 impl OktaLogs {
-    pub fn new(config: &OktaLogsConfig) -> Result<Self, String> {
+    pub(crate) fn new(config: &OktaLogsConfig) -> Result<Self, String> {
         let url = config.logs_url();
         Ok(OktaLogs {
             logs: reqwest::Url::parse(&url).map_err(|e| format!("{url:?} is not a URL: {e}"))?,
@@ -58,10 +58,14 @@ impl Api for OktaLogs {
 
     fn read(&mut self, url: &str, answer: Answer) -> Result<Page, String> {
         let next = next_link(url, &answer)?;
-        let records = match array_at(&answer.body, "")? {
-            Some(open) => Records::array(answer.body, open),
-            None => Records::none(),
+        // A page of nothing new is `[]`, which holds nothing, so it gives no payload.
+        let body = if answer.body.trim_ascii() == b"[]" {
+            Vec::new()
+        } else {
+            answer.body
         };
+        let longest = body.len();
+        let records = Body::new(Framing::Object, longest, body)?;
         Ok(Page {
             records,
             cursor: next.clone(),
@@ -86,7 +90,7 @@ impl Api for OktaLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::topology::{OktaSignIn, SecretRef};
+    use crate::io::settings::{OktaSignIn, SecretRef};
 
     fn okta(start: ListStart) -> OktaLogs {
         OktaLogs::new(&OktaLogsConfig {
@@ -147,13 +151,14 @@ mod tests {
             .unwrap();
         let next = "https://acme.okta.com/api/v1/logs?after=def";
         assert_eq!((page.cursor.as_deref(), page.next.as_deref()), (Some(next), Some(next)));
+        // The page is one payload, which a pipeline unrolls.
         let mut records = page.records;
-        assert_eq!(records.next_record().unwrap(), br#"{"uuid":"a"}"#);
-        assert_eq!(records.next_record().unwrap(), br#"{"uuid":"b"}"#);
-        assert_eq!(records.next_record(), None);
+        assert_eq!(records.next_payload().unwrap(), br#"[{"uuid":"a"}, {"uuid":"b"}]"#);
+        assert_eq!(records.next_payload(), None);
 
-        let empty = api.read(next, answer("[]", Some(next))).unwrap();
+        let mut empty = api.read(next, answer(" [] ", Some(next))).unwrap();
         assert_eq!(empty.cursor.as_deref(), Some(next));
+        assert_eq!(empty.records.next_payload(), None);
     }
 
     #[test]
@@ -166,13 +171,6 @@ mod tests {
         ] {
             assert!(api.first(Some(cursor), at(1)).is_err(), "{cursor}");
         }
-    }
-
-    #[test]
-    fn an_answer_that_is_not_an_array_is_an_error() {
-        let mut api = okta(ListStart::Everything);
-        let url = "https://acme.okta.com/api/v1/logs";
-        assert!(api.read(url, answer(r#"{"errorCode":"E0000011"}"#, None)).is_err());
     }
 
     #[test]

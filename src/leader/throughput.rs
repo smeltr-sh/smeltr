@@ -60,8 +60,10 @@
 //! normal is learned again each hour, since it moves slowly, and each reading once per [`BUCKET`] against it, since
 //! nothing it reads changes in between.
 
+use crate::core::time::millis;
+use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::marks::Marks;
@@ -75,21 +77,21 @@ mod week;
 use week::{Week, Weekly};
 
 /// The width above normal is judged at, and the one a source's rate is shown at where no other is called for.
-pub const WINDOW: Duration = Duration::from_secs(30 * 60);
+pub(crate) const WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// The resolution history is judged at: the finest every tier the history spans can be read at.
 pub(super) const BUCKET: Tier = Tier::FiveMinutes;
 
 /// One width a source is judged at: its window, and how many days of past windows its range is learned from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Width {
-    pub window: Duration,
+struct Width {
+    window: Duration,
     history_days: i64,
 }
 
 impl Width {
     fn ms(self) -> i64 {
-        self.window.as_millis() as i64
+        millis(self.window)
     }
 
     fn buckets(self) -> i64 {
@@ -99,7 +101,7 @@ impl Width {
 
 /// Narrowest first. The short widths learn from a week, which holds two thousand windows of each. A week holds only
 /// seven days that do not overlap, too few to cut one in two thousand, so the long widths learn from four.
-pub const WIDTHS: [Width; 4] = [
+const WIDTHS: [Width; 4] = [
     Width {
         window: Duration::from_secs(5 * 60),
         history_days: 7,
@@ -127,7 +129,7 @@ const USUAL_MIN_DAYS: usize = 3;
 /// How far back a source's rows must reach, from its first or from a reset, before it is judged at all: a week, so each
 /// weekday is learned once before one can warn. Judged sooner, a new source's first quiet weekend is set against its
 /// weekdays, warns, and so is never learned.
-pub const JUDGED_AFTER_MS: i64 = 7 * DAY_MS;
+const JUDGED_AFTER_MS: i64 = 7 * DAY_MS;
 
 /// How far either side of the same time of day a past window may end and still count as the same time of day.
 const NEIGHBORHOOD: Duration = Duration::from_secs(30 * 60);
@@ -141,7 +143,7 @@ const TAIL: f64 = 0.0005;
 /// one is seen. An editor picks one for a source and one for its senders (`marks::Picked`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Preset {
+pub(crate) enum Preset {
     Fast,
     Sensitive,
     Balanced,
@@ -153,14 +155,14 @@ pub enum Preset {
 /// The preset a source is judged at, and the one its senders are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Presets {
-    pub rows: Preset,
-    pub senders: Preset,
+pub(crate) struct Presets {
+    pub(crate) rows: Preset,
+    pub(crate) senders: Preset,
 }
 
 impl Presets {
     /// The preset a source is judged at, or one of its senders where there is a `sender`.
-    pub fn of(self, sender: Option<&Sender>) -> Preset {
+    pub(crate) fn of(self, sender: Option<&Sender>) -> Preset {
         match sender {
             Some(_) => self.senders,
             None => self.rows,
@@ -228,67 +230,67 @@ const GAP_WATCH_MS: i64 = 28 * DAY_MS;
 
 /// The range: how many rows one source normally reads in one window at this time of day.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Band {
-    pub low: f64,
-    pub high: f64,
+pub(crate) struct Band {
+    pub(crate) low: f64,
+    pub(crate) high: f64,
 }
 
 /// One source's reading at the end of one bucket, or one of its senders'.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
-    pub group: String,
-    pub source: String,
+    pub(crate) group: String,
+    pub(crate) source: String,
     /// The sender read, or `None` for the source's rows as a whole.
-    pub sender: Option<Sender>,
-    pub ended_ms: i64,
+    pub(crate) sender: Option<Sender>,
+    pub(crate) ended_ms: i64,
     /// Each width that judges the source now, narrowest first.
-    pub judged: Vec<Judged>,
-    pub outside: Option<Outside>,
+    pub(crate) judged: Vec<Judged>,
+    pub(crate) outside: Option<Outside>,
     /// The gap's reading, where the gap judges the source.
-    pub gap: Option<Gap>,
+    pub(crate) gap: Option<Gap>,
 }
 
 /// The gap's reading: how long the source has gone without a row, against the longest quiet spell it learned.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Gap {
+pub(crate) struct Gap {
     /// Since its last row, or since the last bucket no worker reported it in, or since it was last stopped, whichever
     /// is latest.
-    pub silence_ms: i64,
+    pub(crate) silence_ms: i64,
     /// The longest quiet spell it learned.
-    pub longest_ms: i64,
+    pub(crate) longest_ms: i64,
     /// The longest quiet spell it may make before it is below normal: [`GAP_MARGIN`] times the longest it learned,
     /// lengthened while it has been watched less than a year.
-    pub edge_ms: i64,
+    pub(crate) edge_ms: i64,
 }
 
 impl Gap {
     /// The quiet spell under way is longer than the source may make.
-    pub fn below(&self) -> bool {
+    pub(crate) fn below(&self) -> bool {
         self.silence_ms > self.edge_ms
     }
 }
 
 /// One width's reading: the rows of its window that ended with the reading, and its range.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Judged {
-    pub window: Duration,
-    pub rows: f64,
-    pub band: Band,
+pub(crate) struct Judged {
+    pub(crate) window: Duration,
+    pub(crate) rows: f64,
+    pub(crate) band: Band,
     /// This reading and those before it its [`Preset`] waits for were each below their range.
-    pub below: bool,
+    pub(crate) below: bool,
     /// This reading and those before it its [`Preset`] waits for were each above their range, at [`WINDOW`], the one
     /// width above normal is judged at.
-    pub above: bool,
+    pub(crate) above: bool,
 }
 
 impl Judged {
     /// This reading alone is below its range.
-    pub fn under(&self) -> bool {
+    pub(crate) fn under(&self) -> bool {
         self.rows < self.band.low
     }
 
     /// The rows and range as rows per second.
-    pub fn per_second(&self) -> (f64, Band) {
+    pub(crate) fn per_second(&self) -> (f64, Band) {
         let seconds = self.window.as_secs_f64();
         (
             self.rows / seconds,
@@ -300,9 +302,26 @@ impl Judged {
     }
 }
 
+/// Why a below-normal warning began, as the warning keeps it (`RegistryStore::keep_reasons`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub(crate) enum Reason {
+    /// Its rows per second over the width `window_millis` long that warned, against that width's range then.
+    #[serde(rename_all = "camelCase")]
+    Width {
+        window_millis: i64,
+        per_second: f64,
+        low: f64,
+        high: f64,
+    },
+    /// It went `silence_millis` without a row, longer than the `edge_millis` it may.
+    #[serde(rename_all = "camelCase")]
+    Gap { silence_millis: i64, edge_millis: i64 },
+}
+
 /// Which side of its normal a source is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Outside {
+pub(crate) enum Outside {
     Below,
     Above,
 }
@@ -310,7 +329,7 @@ pub enum Outside {
 impl Reading {
     /// The width a reader is shown: the narrowest that reads the source outside its range now, else [`WINDOW`], else
     /// the narrowest that judges it. None while none judges it.
-    pub fn shown(&self) -> Option<&Judged> {
+    pub(crate) fn shown(&self) -> Option<&Judged> {
         let side = |j: &&Judged| match self.outside {
             Some(Outside::Below) => j.under(),
             Some(Outside::Above) => j.above,
@@ -321,6 +340,35 @@ impl Reading {
             .find(side)
             .or_else(|| self.judged.iter().find(|j| j.window == WINDOW))
             .or_else(|| self.judged.first())
+    }
+
+    /// Why it is below normal: the narrowest width that waited out its readings below its range, else the narrowest
+    /// below it now, else the gap. None while it is not below, or is held below while nothing judges it.
+    pub(crate) fn reason(&self) -> Option<Reason> {
+        if self.outside != Some(Outside::Below) {
+            return None;
+        }
+        let width = self
+            .judged
+            .iter()
+            .find(|j| j.below)
+            .or_else(|| self.judged.iter().find(|j| j.under()));
+        match (width, self.gap.filter(Gap::below)) {
+            (Some(j), _) => {
+                let (per_second, band) = j.per_second();
+                Some(Reason::Width {
+                    window_millis: millis(j.window),
+                    per_second,
+                    low: band.low,
+                    high: band.high,
+                })
+            }
+            (None, Some(gap)) => Some(Reason::Gap {
+                silence_millis: gap.silence_ms,
+                edge_millis: gap.edge_ms,
+            }),
+            (None, None) => None,
+        }
     }
 }
 
@@ -340,7 +388,7 @@ fn outside(judged: &[Judged], gap: Option<&Gap>, below_held: bool) -> Option<Out
 
 /// The last answer, what it was computed for, and the normal it was judged against. A new five-minute bucket or a
 /// new mark is a new question, and a new hour or a new mark a new normal. One caller computes a new answer at a
-/// time; the rest read the last meanwhile.
+/// time; the rest wait for it.
 #[derive(Default)]
 pub struct Readings {
     last: Mutex<Option<Answer>>,
@@ -359,9 +407,9 @@ impl Readings {
     /// Every source with enough history to judge, as of `now_ms`. Waits for every heartbeat sent before
     /// `now_ms - heartbeat_interval` to land in the window it judges.
     ///
-    /// While another caller computes the new answer, this returns the last one rather than wait for it. Only a
-    /// caller with no answer at all to fall back on waits.
-    pub fn at(
+    /// While another caller computes the new answer, this waits for it: a catalog given the last answer would be
+    /// newer than the one given the new answer, and would end every issue the new answer had just started.
+    fn at(
         &self,
         store: &RegistryStore,
         now_ms: i64,
@@ -372,13 +420,7 @@ impl Readings {
         if let Some(fresh) = self.fresh(ended_ms, learning) {
             return fresh;
         }
-        let _computing = match self.computing.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => match self.last() {
-                Some(last) => return last,
-                None => self.computing.lock().unwrap_or_else(|e| e.into_inner()),
-            },
-        };
+        let _computing = self.computing.lock();
         // Whoever held the lock before may have just computed this very answer.
         if let Some(fresh) = self.fresh(ended_ms, learning) {
             return fresh;
@@ -386,13 +428,13 @@ impl Readings {
         record_swings(store, ended_ms, heartbeat_interval);
         let learned = self.learned_at(store, ended_ms, learning);
         let readings = Arc::new(compute(store, ended_ms, learning, &learned));
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((ended_ms, learning.clone(), readings.clone()));
+        *self.last.lock() = Some((ended_ms, learning.clone(), readings.clone()));
         readings
     }
 
     /// The answer for the window ending at `ended_ms` learned with `learning`, if that is the one held.
     fn fresh(&self, ended_ms: i64, learning: &Marks) -> Option<Arc<Vec<Reading>>> {
-        match self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        match self.last.lock().as_ref() {
             Some((at, held, readings)) if *at == ended_ms && held == learning => Some(readings.clone()),
             _ => None,
         }
@@ -400,25 +442,21 @@ impl Readings {
 
     /// The answer held, whatever it was computed for.
     fn last(&self) -> Option<Arc<Vec<Reading>>> {
-        self.last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(_, _, readings)| readings.clone())
+        self.last.lock().as_ref().map(|(_, _, readings)| readings.clone())
     }
 
     /// Every source's normal and gap as of the hour `ended_ms` is in, learned again when that hour or `learning` is
     /// new.
     fn learned_at(&self, store: &RegistryStore, ended_ms: i64, learning: &Marks) -> Arc<Learned> {
         let as_of = Tier::OneHour.align(ended_ms);
-        let mut held = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.learned.lock();
         if let Some((at, with, learned)) = held.as_ref()
             && *at == as_of
             && with == learning
         {
             return learned.clone();
         }
-        let mut pick = self.pick.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pick = self.pick.lock();
         let learned = Arc::new(learn(store, as_of, learning, pick.clone()));
         // What was learned is kept for the hour, and the senders picked for the day, only once some source has a normal
         // or a gap that judges it. Until then a fleet whose history was just written is learned again, and judged, at
@@ -433,19 +471,19 @@ impl Readings {
 
 impl Readings {
     /// What was last learned, if anything was: the senders picked, and each one's normal.
-    pub fn learned(&self) -> Option<Arc<Learned>> {
-        let held = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn learned(&self) -> Option<Arc<Learned>> {
+        let held = self.learned.lock();
         held.as_ref().map(|(_, _, learned)| learned.clone())
     }
 }
 
 /// The end of the window judged at `now_ms`: the last bucket every heartbeat sent before then has landed in.
 fn ended(now_ms: i64, heartbeat_interval: Duration) -> i64 {
-    BUCKET.align(now_ms - heartbeat_interval.as_millis() as i64)
+    BUCKET.align(now_ms - millis(heartbeat_interval))
 }
 
 /// A count of rows, rounded, with its thousands set apart as a reader writes them.
-pub fn grouped(rows: f64) -> String {
+pub(crate) fn grouped(rows: f64) -> String {
     let digits = (rows.max(0.0).round() as u64).to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, d) in digits.chars().enumerate() {
@@ -476,6 +514,19 @@ impl Normal {
         Some(Band {
             low: (1.0 - margin) * ((usual + 1.0) * self.low - 1.0).max(0.0),
             high: (1.0 + margin) * ((usual + 1.0) * self.high - 1.0),
+        })
+    }
+
+    /// [`Self::band`] as rows per second of the width's window, for a point from `from_ms` to `ended_ms`. `None` where
+    /// `band` is.
+    fn point(&self, from_ms: i64, ended_ms: i64) -> Option<ExpectedPoint> {
+        let band = self.band(ended_ms)?;
+        let seconds = self.width.window.as_secs_f64();
+        Some(ExpectedPoint {
+            from_millis: from_ms,
+            to_millis: ended_ms,
+            low: band.low / seconds,
+            high: band.high / seconds,
         })
     }
 }
@@ -539,23 +590,23 @@ type Normals = HashMap<(String, String), Vec<Normal>>;
 /// What every source is judged against as of one hour: its normal at each count width, and its gap; and each
 /// sender watched, with its normal at each width.
 #[derive(Default)]
-pub struct Learned {
+pub(crate) struct Learned {
     widths: Normals,
     gaps: HashMap<SourceKey, GapNormal>,
-    pub pick: Arc<Pick>,
+    pub(crate) pick: Arc<Pick>,
     senders: HashMap<SenderKey, Vec<Normal>>,
 }
 
 impl Learned {
     /// How long `group`'s `source` may go without a row before the gap warns ([`Gap::edge_ms`]), while the gap judges
     /// it.
-    pub fn quiet_limit_ms(&self, group: &str, source: &str) -> Option<i64> {
+    pub(crate) fn quiet_limit_ms(&self, group: &str, source: &str) -> Option<i64> {
         let (_, edge_ms) = self.gaps.get(&(group.to_string(), source.to_string()))?.judged?;
         Some(edge_ms)
     }
 
     /// Each sender watched, by its source.
-    pub fn watched(&self, group: &str, source: &str) -> Vec<SenderKey> {
+    pub(crate) fn watched(&self, group: &str, source: &str) -> Vec<SenderKey> {
         let mut out: Vec<SenderKey> = self
             .senders
             .keys()
@@ -566,26 +617,16 @@ impl Learned {
         out
     }
 
-    /// `key`'s range, as rows per second, at each [`BUCKET`] of `rows`, by the narrowest width that judges it there.
-    pub fn expected(&self, key: &SenderKey, rows: impl Iterator<Item = i64>) -> Vec<ExpectedPoint> {
-        let Some(normals) = self.senders.get(key) else {
+    /// `key`'s range, as rows per second, at each [`BUCKET`] of `rows`, by the width [`drawn_width`] gives a
+    /// [`BUCKET`]-wide point. Every point is set against the one normal held here, learned as of the start of the hour
+    /// it was learned in.
+    pub(crate) fn expected(&self, key: &SenderKey, rows: impl Iterator<Item = i64>) -> Vec<ExpectedPoint> {
+        let step = BUCKET.bucket_ms();
+        let width = drawn_width(step);
+        let Some(normal) = self.senders.get(key).and_then(|n| n.iter().find(|n| n.width == width)) else {
             return Vec::new();
         };
-        let step = BUCKET.bucket_ms();
-        rows.filter_map(|at| {
-            let ended_ms = at + step;
-            normals.iter().find_map(|normal| {
-                let band = normal.band(ended_ms)?;
-                let seconds = normal.width.window.as_secs_f64();
-                Some(ExpectedPoint {
-                    from_millis: at,
-                    to_millis: ended_ms,
-                    low: band.low / seconds,
-                    high: band.high / seconds,
-                })
-            })
-        })
-        .collect()
+        rows.filter_map(|at| normal.point(at, at + step)).collect()
     }
 }
 
@@ -913,7 +954,7 @@ impl Warned {
             .into_iter()
             .filter(|s| s.condition == Condition::SourceRowsBelow)
             .collect();
-        Warned::new(group, source, None, stops, below, learning)
+        Warned::new(Subject::source(group, source), stops, below, learning)
     }
 
     /// [`Warned::of`] for each of `senders`, each source's warnings read once. A source's below-normal warnings count
@@ -935,7 +976,9 @@ impl Warned {
                         .iter()
                         .filter(|s| match s.condition {
                             Condition::SourceRowsAbove => false,
-                            Condition::SourceRowsBelow => !learning.said_normal(group, source, None, s.started_millis),
+                            Condition::SourceRowsBelow => {
+                                !learning.said_normal(Subject::source(group, source), s.started_millis)
+                            }
                             _ => true,
                         })
                         .map(|s| (s.started_millis, s.ended_millis))
@@ -945,21 +988,20 @@ impl Warned {
                     .unwrap_or_else(|e| unreadable(e, group, source));
                 (
                     key.clone(),
-                    Warned::new(group, source, Some(sender), stops.clone(), below, learning),
+                    Warned::new(
+                        Subject::new(group, source, Some(sender)),
+                        stops.clone(),
+                        below,
+                        learning,
+                    ),
                 )
             })
             .collect()
     }
 
     /// [`Warned::of`] for `group`'s `source`, or for its `sender`.
-    fn of_subject(
-        store: &RegistryStore,
-        group: &str,
-        source: &str,
-        sender: Option<&Sender>,
-        since_ms: i64,
-        learning: &Marks,
-    ) -> Warned {
+    fn of_subject(store: &RegistryStore, subject: Subject, since_ms: i64, learning: &Marks) -> Warned {
+        let Subject { group, source, sender } = subject;
         let Some(sender) = sender else {
             return Warned::of(store, group, source, since_ms, learning);
         };
@@ -976,14 +1018,8 @@ impl Warned {
     }
 
     /// `group`'s `source`'s spans, or its `sender`'s, from its `stops` and its `below`-normal warnings.
-    fn new(
-        group: &str,
-        source: &str,
-        sender: Option<&Sender>,
-        stops: Spans,
-        below: Vec<warnings::WarningSpan>,
-        learning: &Marks,
-    ) -> Warned {
+    fn new(subject: Subject, stops: Spans, below: Vec<warnings::WarningSpan>, learning: &Marks) -> Warned {
+        let Subject { group, source, .. } = subject;
         let reset_from = learning.reset_from(group, source);
         let reset = reset_from.map(|from| (i64::MIN, Some(from)));
         // A reset ends the warning: the normal it was judged against is forgotten.
@@ -994,7 +1030,7 @@ impl Warned {
             .min();
         let (normal, below): (Vec<_>, Vec<_>) = below
             .iter()
-            .partition(|s| learning.said_normal(group, source, sender, s.started_millis));
+            .partition(|s| learning.said_normal(subject, s.started_millis));
         let spans = |warnings: Vec<&warnings::WarningSpan>| -> Spans {
             warnings
                 .into_iter()
@@ -1050,24 +1086,24 @@ const LONGEST_LISTED: usize = 10;
 /// ([`marks::Marks::answers`]), its longest quiet spells, and the preset it is judged at.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Past {
+pub(crate) struct Past {
     /// Its below-normal warnings, newest first: each from when it began, which names it, until it ended, or until now
     /// while it holds.
-    pub warnings: Vec<PastSpan>,
+    pub(crate) warnings: Vec<PastSpan>,
     /// Its longest quiet spells, longest first. None for a sender, which the gap does not judge.
-    pub silences: Vec<PastSpan>,
-    pub preset: Preset,
+    pub(crate) silences: Vec<PastSpan>,
+    pub(crate) preset: Preset,
     /// When its rows will reach back [`JUDGED_AFTER_MS`] from its first or from its history's reset, and so it will be
     /// judged, while that is still to come.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub judged_from_millis: Option<i64>,
+    pub(crate) judged_from_millis: Option<i64>,
     /// When it will have the weeks of rows its weekdays are told apart from ([`Week`]), while that is still to come:
     /// until then every day of its week is judged alike.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub weekdays_from_millis: Option<i64>,
+    pub(crate) weekdays_from_millis: Option<i64>,
     /// How long it may go without a row before it warns, while the gap judges it ([`Learned::quiet_limit_ms`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub quiet_limit_millis: Option<i64>,
+    pub(crate) quiet_limit_millis: Option<i64>,
 }
 
 impl Default for Past {
@@ -1088,29 +1124,31 @@ impl Default for Past {
 /// normal.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PastSpan {
-    pub from_millis: i64,
-    pub to_millis: i64,
-    pub learned: bool,
+pub(crate) struct PastSpan {
+    from_millis: i64,
+    to_millis: i64,
+    learned: bool,
     /// It is the warning that holds, and runs until now.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub holds: bool,
+    holds: bool,
     /// Who answered what it was, if anyone did: Normal where it is `learned`, else Outage.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub marked_by: Option<String>,
+    marked_by: Option<String>,
+    /// Why it began, where it kept why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
 }
 
 /// `group`'s `source`'s [`Past`], or its `sender`'s, as of `now_ms`.
-pub fn past(
+pub(crate) fn past(
     store: &RegistryStore,
-    group: &str,
-    source: &str,
-    sender: Option<&Sender>,
+    subject: Subject,
     now_ms: i64,
     learning: &Marks,
 ) -> Result<Past, super::store::StoreError> {
     let year = now_ms - YEAR_MS;
-    let warned = Warned::of_subject(store, group, source, sender, year, learning);
+    let warned = Warned::of_subject(store, subject, year, learning);
+    let Subject { group, source, sender } = subject;
     let preset = learning.presets_of(group, source).of(sender);
     let span = |from_millis: i64, to_millis: i64| PastSpan {
         from_millis,
@@ -1118,6 +1156,7 @@ pub fn past(
         learned: !warned.span_during(to_millis, to_millis - from_millis),
         holds: false,
         marked_by: None,
+        reason: None,
     };
     let (below, mut silences) = match sender {
         Some(sender) => (warnings::sender_spans(store, group, source, sender, year)?, Vec::new()),
@@ -1133,7 +1172,7 @@ pub fn past(
     // The weeks the weekdays are told apart from reach past every time a source is judged from. A day more is read, so
     // a source with rows all through them has its first before them.
     let weeks = week::WEEKS * 7 * DAY_MS;
-    let first = rows_of(store, group, source, sender, now_ms - weeks - DAY_MS)?
+    let first = rows_of(store, subject, now_ms - weeks - DAY_MS)?
         .and_then(|rows| rows.into_keys().next())
         .map(|first| first.max(learning.reset_from(group, source).unwrap_or(first)));
     let ahead = |after: i64| first.map(|first| first + after).filter(|&at| at > now_ms);
@@ -1144,11 +1183,10 @@ pub fn past(
             .map(|s| PastSpan {
                 from_millis: s.started_millis,
                 to_millis: s.ended_millis.unwrap_or(now_ms),
-                learned: learning.said_normal(group, source, sender, s.started_millis),
+                learned: learning.said_normal(subject, s.started_millis),
                 holds: s.ended_millis.is_none(),
-                marked_by: learning
-                    .answer(group, source, sender, Some(s.started_millis))
-                    .map(|m| m.by.clone()),
+                marked_by: learning.answer(subject, Some(s.started_millis)).map(|m| m.by.clone()),
+                reason: s.reason,
             })
             .collect(),
         silences: silences
@@ -1380,110 +1418,173 @@ fn summed(series: impl Iterator<Item = (String, SubjectPoints)>, into: Tier) -> 
 /// A source's rows, or one of its sender's, against its range, as [`chart`] draws them.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Chart {
+pub(crate) struct Chart {
     /// How wide each point is.
-    pub point_millis: i64,
+    point_millis: i64,
     /// Rows per second in each point, by when it began. A point nothing was kept for has none.
-    pub points: Vec<(i64, f64)>,
-    pub expected: Vec<ExpectedPoint>,
+    points: Vec<(i64, f64)>,
+    expected: Vec<ExpectedPoint>,
 }
 
-/// `group`'s `source`'s rows, or its `sender`'s, from the point `from_ms` is in until `to_ms`, against its range
+/// A source, or one of its senders: whose rows, range and warnings the leader reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Subject<'a> {
+    pub(crate) group: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) sender: Option<&'a Sender>,
+}
+
+impl<'a> Subject<'a> {
+    pub(crate) const fn new(group: &'a str, source: &'a str, sender: Option<&'a Sender>) -> Self {
+        Subject { group, source, sender }
+    }
+
+    /// `group`'s `source` itself, none of its senders.
+    pub(crate) const fn source(group: &'a str, source: &'a str) -> Self {
+        Subject::new(group, source, None)
+    }
+}
+
+/// `subject`'s rows from the point `shown_ms` starts in to the end of `shown_ms`, against its range
 /// ([`expected_over`]), as of `now_ms`. Its points are as wide as a chart of that span draws them
 /// ([`super::series::chart_point_ms`]), and no finer than the rows kept from then: five minutes for the past four
 /// weeks, an hour before.
-#[allow(clippy::too_many_arguments)]
-pub fn chart(
+///
+/// Given the `window_ms` of one of [`WIDTHS`], each point is instead the rate over that width ending where the point
+/// ends, against that width's range, as that width judged it; its points are then no wider than the width. A point
+/// whose width reaches a bucket nothing was kept for in five minutes has none.
+pub(crate) fn chart(
     store: &RegistryStore,
-    group: &str,
-    source: &str,
-    sender: Option<&Sender>,
-    from_ms: i64,
-    to_ms: i64,
+    subject: Subject,
+    shown_ms: std::ops::Range<i64>,
     now_ms: i64,
+    window_ms: Option<i64>,
     learning: &Marks,
 ) -> Result<Chart, super::store::StoreError> {
+    let (from_ms, to_ms) = (shown_ms.start, shown_ms.end);
     let kept = match now_ms - from_ms <= Tier::FiveMinutes.retention_ms() {
         true => BUCKET.bucket_ms(),
         false => Tier::OneHour.bucket_ms(),
     };
+    let width = window_ms.and_then(|ms| WIDTHS.into_iter().find(|w| w.ms() == ms));
     let span = Duration::from_millis(to_ms.saturating_sub(from_ms).max(0) as u64);
     let point_ms = super::series::chart_point_ms(span).max(kept);
+    let point_ms = width.map_or(point_ms, |w| point_ms.min(w.ms()).max(kept));
     let since = from_ms.div_euclid(point_ms) * point_ms;
+    let read_from = since - width.map_or(0, Width::ms);
+    let Subject { group, source, sender } = subject;
     let rows = match sender {
-        Some(_) => rows_of(store, group, source, sender, since)?,
+        Some(_) => rows_of(store, subject, read_from)?,
+        None => history(store, Tier::OneHour.and_finer(), BUCKET, read_from)?
+            .remove(&(group.to_string(), source.to_string())),
+    }
+    .unwrap_or_default();
+    let points = match width {
         None => {
-            history(store, Tier::OneHour.and_finer(), BUCKET, since)?.remove(&(group.to_string(), source.to_string()))
+            let mut points: BTreeMap<i64, f64> = BTreeMap::new();
+            for (&at, &n) in rows.range(since..to_ms) {
+                *points.entry(at.div_euclid(point_ms) * point_ms).or_default() += n;
+            }
+            let seconds = point_ms as f64 / 1000.0;
+            points.into_iter().map(|(at, n)| (at, n / seconds)).collect()
+        }
+        Some(width) => {
+            let read = Rows::of(&rows, read_from, to_ms.div_euclid(point_ms) * point_ms + point_ms);
+            let seconds = width.window.as_secs_f64();
+            (since..to_ms)
+                .step_by(point_ms as usize)
+                .filter_map(|at| Some((at, read.window(at + point_ms, width)? / seconds)))
+                .collect()
         }
     };
-    let mut points: BTreeMap<i64, f64> = BTreeMap::new();
-    for (&at, &n) in rows.iter().flat_map(|rows| rows.range(since..to_ms)) {
-        *points.entry(at.div_euclid(point_ms) * point_ms).or_default() += n;
-    }
-    let seconds = point_ms as f64 / 1000.0;
+    let drawn = Drawn {
+        since_ms: since,
+        now_ms: to_ms.min(now_ms),
+        point_ms,
+    };
+    let expected = match width {
+        Some(width) => expected_at(store, subject, drawn, width, learning)?,
+        None => expected_over(store, subject, drawn, learning)?,
+    };
     Ok(Chart {
         point_millis: point_ms,
-        points: points.into_iter().map(|(at, n)| (at, n / seconds)).collect(),
-        expected: expected_over(
-            store,
-            group,
-            source,
-            sender,
-            since,
-            to_ms.min(now_ms),
-            point_ms,
-            learning,
-        )?,
+        points,
+        expected,
     })
 }
 
 /// What one source was expected to read per second from `from_millis` to `to_millis`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExpectedPoint {
-    pub from_millis: i64,
-    pub to_millis: i64,
-    pub low: f64,
-    pub high: f64,
+pub(crate) struct ExpectedPoint {
+    from_millis: i64,
+    to_millis: i64,
+    low: f64,
+    high: f64,
 }
 
-/// `group`'s `source`'s range, or its `sender`'s, as rows per second, for each point of a chart drawn in points
-/// `point_ms` wide ([`super::series::chart_point_ms`]), from the point `since_ms` is in to the point `now_ms` is in. A
-/// point's range is the one judged at the widest width no wider than it, as of its hour. For a source's point finer
-/// than five minutes, it is the source's swings at the point's own width ([`record_swings`]); a sender's rows are kept
-/// no finer than five minutes, so its chart is drawn no finer. A point where that width does not judge it has none.
-/// The range reads only past days, so the point still filling has one too.
-#[allow(clippy::too_many_arguments)]
-pub fn expected_over(
+/// The points a chart draws: each `point_ms` wide ([`super::series::chart_point_ms`]), from the point `since_ms` is in
+/// to the point `now_ms` is in.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Drawn {
+    pub(crate) since_ms: i64,
+    pub(crate) now_ms: i64,
+    pub(crate) point_ms: i64,
+}
+
+/// `subject`'s range, as rows per second, for each point of `drawn`. A point's range is
+/// the one judged at the widest width no wider than it, as of its hour. For a source's point finer than five minutes,
+/// it is the source's swings at the point's own width ([`record_swings`]); a sender's rows are kept no finer than five
+/// minutes, so its chart is drawn no finer. A point where that width does not judge it has none. The range reads only
+/// past days, so the point still filling has one too.
+pub(crate) fn expected_over(
     store: &RegistryStore,
-    group: &str,
-    source: &str,
-    sender: Option<&Sender>,
-    since_ms: i64,
-    now_ms: i64,
-    point_ms: i64,
+    subject: Subject,
+    drawn: Drawn,
     learning: &Marks,
 ) -> Result<Vec<ExpectedPoint>, super::store::StoreError> {
-    if point_ms < BUCKET.bucket_ms() {
-        return match sender {
+    if drawn.point_ms < BUCKET.bucket_ms() {
+        return match subject.sender {
             Some(_) => Ok(Vec::new()),
-            None => swung_over(store, group, source, since_ms, now_ms, point_ms, learning),
+            None => swung_over(store, subject.group, subject.source, drawn, learning),
         };
     }
-    let width = WIDTHS
+    expected_at(store, subject, drawn, drawn_width(drawn.point_ms), learning)
+}
+
+/// The width whose range is drawn behind a point `point_ms` wide: the widest no wider than it, or the narrowest. Every
+/// chart picks its width here, so two charts with points of one width draw one width's range. A source or sender that
+/// width does not judge at a point has no range there.
+fn drawn_width(point_ms: i64) -> Width {
+    WIDTHS
         .into_iter()
         .rev()
         .find(|w| w.ms() <= point_ms)
-        .unwrap_or(WIDTHS[0]);
+        .unwrap_or(WIDTHS[0])
+}
+
+/// [`expected_over`] at `width`, whatever its points' width.
+fn expected_at(
+    store: &RegistryStore,
+    subject: Subject,
+    Drawn {
+        since_ms,
+        now_ms,
+        point_ms,
+    }: Drawn,
+    width: Width,
+    learning: &Marks,
+) -> Result<Vec<ExpectedPoint>, super::store::StoreError> {
+    let Subject { group, source, sender } = subject;
     let step = point_ms;
     let first = since_ms.div_euclid(step) * step + step;
     let last = now_ms.div_euclid(step) * step + step;
     let oldest = Tier::OneHour.align(first) - lookback_ms();
-    let Some(of) = rows_of(store, group, source, sender, oldest)? else {
+    let Some(of) = rows_of(store, subject, oldest)? else {
         return Ok(Vec::new());
     };
     let rows = Rows::of(&of, oldest, last);
-    let warned = Warned::of_subject(store, group, source, sender, oldest, learning);
+    let warned = Warned::of_subject(store, subject, oldest, learning);
     let preset = learning.presets_of(group, source).of(sender);
     let mut normals: HashMap<i64, Option<Normal>> = HashMap::new();
     // A week holds all day.
@@ -1498,26 +1599,16 @@ pub fn expected_over(
                 .or_insert_with(|| Week::learn(&rows, &warned, as_of));
             normal(&rows, &warned, as_of, width, preset, week)
         });
-        if let Some(band) = normal.as_ref().and_then(|n| n.band(ended_ms)) {
-            let seconds = width.window.as_secs_f64();
-            out.push(ExpectedPoint {
-                from_millis: ended_ms - step,
-                to_millis: ended_ms,
-                low: band.low / seconds,
-                high: band.high / seconds,
-            });
-        }
+        out.extend(normal.as_ref().and_then(|n| n.point(ended_ms - step, ended_ms)));
         ended_ms += step;
     }
     Ok(out)
 }
 
 /// `group`'s `source`'s rows, or its `sender`'s, in each [`BUCKET`] since `since_ms`; None while it has none.
-pub fn rows_of(
+fn rows_of(
     store: &RegistryStore,
-    group: &str,
-    source: &str,
-    sender: Option<&Sender>,
+    Subject { group, source, sender }: Subject,
     since_ms: i64,
 ) -> Result<Option<BTreeMap<i64, f64>>, super::store::StoreError> {
     Ok(match sender {
@@ -1530,18 +1621,20 @@ pub fn rows_of(
 }
 
 /// [`expected_over`] for a chart finer than [`BUCKET`]: each bucket's range is how far the source's rate at
-/// `width_ms` swung in the buckets near that time of day on past days, a [`TAIL`] of them cut from each end.
+/// `drawn`'s point width swung in the buckets near that time of day on past days, a [`TAIL`] of them cut from each end.
 fn swung_over(
     store: &RegistryStore,
     group: &str,
     source: &str,
-    since_ms: i64,
-    now_ms: i64,
-    width_ms: i64,
+    Drawn {
+        since_ms,
+        now_ms,
+        point_ms: width_ms,
+    }: Drawn,
     learning: &Marks,
 ) -> Result<Vec<ExpectedPoint>, super::store::StoreError> {
     let width = BUCKET.bucket_ms();
-    let across = NEIGHBORHOOD.as_millis() as i64 / width;
+    let across = millis(NEIGHBORHOOD) / width;
     let first = BUCKET.align(since_ms);
     let oldest = first - USUAL_DAYS * DAY_MS - across * width;
     let warned = Warned::of(store, group, source, oldest, learning);
@@ -1610,7 +1703,7 @@ fn swung_band(held: impl Fn(i64) -> Option<Band>, ended_ms: i64, step_ms: i64, a
 
 /// The widths a source's swing is kept at: those a chart finer than [`BUCKET`] draws its points at
 /// ([`super::series::chart_point_ms`]).
-pub const SWING_WIDTHS: [Tier; 2] = [Tier::TenSeconds, Tier::OneMinute];
+const SWING_WIDTHS: [Tier; 2] = [Tier::TenSeconds, Tier::OneMinute];
 
 /// How far back from the window's end a swing is still recorded. The ten-second tier holds an hour; this leaves
 /// `maintain` a margin before it rolls the oldest of it up.
@@ -1647,7 +1740,7 @@ fn record_swings(store: &RegistryStore, ended_ms: i64, heartbeat_interval: Durat
     let swings: Vec<Swing> = fine
         .into_iter()
         .flat_map(|((group, source), slots)| {
-            swings_of(&slots, from, until, heartbeat_interval.as_millis() as i64)
+            swings_of(&slots, from, until, millis(heartbeat_interval))
                 .into_iter()
                 .map(move |(width_ms, bucket_ms, low, high)| Swing {
                     group: group.clone(),
@@ -1847,6 +1940,59 @@ mod tests {
         }
     }
 
+    /// A stop's warning says why it began: its rate over a width that waited out its readings, against that width's
+    /// range. The warning keeps it, and its source's past lists it.
+    #[test]
+    fn a_warning_keeps_why_it_began() {
+        let stopped = store_with(7, |at| Some(if at >= END - 12 * FIVE { 0.0 } else { 100.0 }));
+        let reason = reading_at(&stopped, END, &Marks::default()).unwrap().reason().unwrap();
+        assert!(
+            matches!(reason, Reason::Width { per_second, low, .. } if per_second == 0.0 && low > 0.0),
+            "{reason:?}"
+        );
+        let subject = serde_json::to_string(&("g", "s")).unwrap();
+        let fact = vec![("sourceRowsBelow".to_string(), subject.clone())];
+        stopped.sync_fact_clock(&[], &fact, END - FIVE).unwrap();
+        let kept = serde_json::to_string(&reason).unwrap();
+        stopped
+            .keep_reasons(&[("sourceRowsBelow".to_string(), subject, kept)])
+            .unwrap();
+        let past = past(&stopped, SUBJECT, END, &Marks::default()).unwrap();
+        assert_eq!(past.warnings[0].reason, Some(reason));
+    }
+
+    /// Drawn at a width, a chart's points are the rate over that width, against that width's range.
+    #[test]
+    fn a_chart_at_a_width_draws_its_rate_against_its_range() {
+        let store = store_with(7, |at| Some(if at >= END - 6 * FIVE { 80.0 } else { 100.0 }));
+        let half_hour = millis(WINDOW);
+        let at = chart(
+            &store,
+            Subject::source("g", "s"),
+            END - 2 * HOUR..END,
+            END,
+            Some(half_hour),
+            &Marks::default(),
+        )
+        .unwrap();
+        assert_eq!(at.point_millis, FIVE);
+        assert_eq!(at.points.first(), Some(&(END - 2 * HOUR, 600.0 / 1800.0)));
+        assert_eq!(
+            at.points.last(),
+            Some(&(END - FIVE, 480.0 / 1800.0)),
+            "the last half hour, all of it low"
+        );
+        let seconds = 1800.0;
+        assert!(
+            at.expected
+                .iter()
+                .all(|e| e.low * seconds == 420.0 && e.high * seconds == 780.0),
+            "{:?}",
+            at.expected
+        );
+        assert!(!at.expected.is_empty());
+    }
+
     /// At Off a stop is judged as at Balanced, so it reads below its range, but it never warns.
     #[test]
     fn a_source_at_off_is_judged_but_never_warns() {
@@ -1993,7 +2139,7 @@ mod tests {
     #[test]
     fn a_sources_warning_said_normal_is_learned_by_its_senders() {
         let (store, dropped) = two_senders_dropped();
-        warned(&store, "source_rows_below", dropped, Some(dropped + HOUR));
+        warned(&store, "sourceRowsBelow", dropped, Some(dropped + HOUR));
         let key = ("g".to_string(), "s".to_string(), fw("fw-07"));
         let stops = |learning: &Marks| {
             Warned::of_senders(&store, [&key], dropped - DAY_MS, learning)
@@ -2010,8 +2156,9 @@ mod tests {
     #[test]
     fn a_senders_past_lists_its_own_warnings() {
         let (store, dropped) = two_senders_dropped();
-        let past_of =
-            |sender: &str, learning: &Marks| past(&store, "g", "s", Some(&fw(sender)), END, learning).unwrap();
+        let past_of = |sender: &str, learning: &Marks| {
+            past(&store, Subject::new("g", "s", Some(&fw(sender))), END, learning).unwrap()
+        };
         let unmarked = past_of("fw-01", &Marks::default());
         assert_eq!(
             (unmarked.warnings, unmarked.silences, unmarked.preset),
@@ -2022,6 +2169,7 @@ mod tests {
                     learned: false,
                     holds: true,
                     marked_by: None,
+                    reason: None,
                 }],
                 Vec::new(),
                 Presets::default().senders,
@@ -2045,7 +2193,7 @@ mod tests {
         // Its first row two days before `END`.
         let new = store_with(1, |_| Some(100.0));
         let learning = |store: &RegistryStore, learning: &Marks| {
-            let past = past(store, "g", "s", None, END, learning).unwrap();
+            let past = past(store, SUBJECT, END, learning).unwrap();
             (past.judged_from_millis, past.weekdays_from_millis)
         };
         assert_eq!(
@@ -2067,12 +2215,10 @@ mod tests {
         let (store, dropped) = two_senders_dropped();
         let hour = chart(
             &store,
-            "g",
-            "s",
-            Some(&fw("fw-01")),
-            END - HOUR,
+            Subject::new("g", "s", Some(&fw("fw-01"))),
+            END - HOUR..END,
             END,
-            END,
+            None,
             &Marks::default(),
         )
         .unwrap();
@@ -2085,17 +2231,55 @@ mod tests {
         );
         let before = chart(
             &store,
-            "g",
-            "s",
-            Some(&fw("fw-01")),
-            dropped - DAY_MS,
-            dropped,
+            Subject::new("g", "s", Some(&fw("fw-01"))),
+            dropped - DAY_MS..dropped,
             END,
+            None,
             &Marks::default(),
         )
         .unwrap();
         assert!(before.points.iter().all(|&(_, rows)| rows == 10.0 / 300.0));
         assert!(!before.expected.is_empty(), "eleven days before have a range");
+    }
+
+    /// The Senders tab's row and a sender's own chart draw the range of one width behind a five-minute point: the
+    /// five-minute width. A sender too sparse for it has none from either; a steady one has the same from both.
+    #[test]
+    fn a_senders_row_and_chart_draw_the_same_range() {
+        let store = store_with(7, |_| Some(100.0));
+        // Two rows in five minutes is under the five-minute width's gate, though twelve in thirty minutes is over the
+        // thirty-minute width's: a chart that picked a wider width would draw a range here.
+        send(&store, 7, "sparse", |_| Some(2));
+        send(&store, 7, "steady", |_| Some(20));
+        let learned = learn(&store, END, &Marks::default(), None);
+        let drawn = Drawn {
+            since_ms: END,
+            now_ms: END + 1000,
+            point_ms: FIVE,
+        };
+        let both = |value: &str| {
+            let key = ("g".to_string(), "s".to_string(), fw(value));
+            let row = learned.expected(&key, std::iter::once(END));
+            let chart = expected_over(
+                &store,
+                Subject::new("g", "s", Some(&fw(value))),
+                drawn,
+                &Marks::default(),
+            );
+            (row, chart.unwrap())
+        };
+        let (row, chart) = both("sparse");
+        assert!(
+            learned.senders[&("g".to_string(), "s".to_string(), fw("sparse"))]
+                .iter()
+                .any(|n| n.band(END + FIVE).is_some()),
+            "a wider width judges it"
+        );
+        assert!(row.is_empty(), "{row:?}");
+        assert!(chart.is_empty(), "{chart:?}");
+        let (row, chart) = both("steady");
+        assert_eq!(row.len(), 1);
+        assert_eq!(row, chart);
     }
 
     /// A source's senders are judged at their own preset, whatever the source's is.
@@ -2331,6 +2515,22 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &other));
     }
 
+    #[test]
+    fn a_reading_asked_while_another_is_computed_waits_for_it() {
+        let store = store_with(7, |_| Some(100.0));
+        let readings = Readings::default();
+        let none = Marks::default();
+        let old = readings.at(&store, END + 60_000, Duration::from_secs(1), &none);
+        let computing = readings.computing.lock();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| readings.at(&store, END + FIVE + 60_000, Duration::from_secs(1), &none));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!asked.is_finished());
+            drop(computing);
+            assert!(!Arc::ptr_eq(&asked.join().unwrap(), &old));
+        });
+    }
+
     fn reset_at(from_millis: i64) -> Marks {
         Marks {
             reset: vec![marks::Reset {
@@ -2378,7 +2578,7 @@ mod tests {
         let r = reading(&store).unwrap();
         assert_eq!(r.judged[0].band.low, 0.0, "learned, the outage sets the low edge");
         assert_eq!(r.outside, None);
-        warned(&store, "source_unreachable", outage, Some(outage + 2 * HOUR));
+        warned(&store, "sourceUnreachable", outage, Some(outage + 2 * HOUR));
         let r = reading(&store).unwrap();
         assert_eq!(r.judged[0].band.low, 70.0);
         assert_eq!(r.outside, Some(Outside::Below));
@@ -2387,7 +2587,7 @@ mod tests {
     #[test]
     fn a_window_that_holds_a_stop_is_not_judged() {
         let (store, _) = outage_and_stop();
-        warned(&store, "source_unreachable", END - 4 * FIVE, Some(END - FIVE));
+        warned(&store, "sourceUnreachable", END - 4 * FIVE, Some(END - FIVE));
         let r = reading(&store).unwrap();
         assert_eq!(windows(&r), [5], "only the five minutes since the stop ended");
         assert_eq!(r.outside, None, "and the three before it held the stop");
@@ -2406,7 +2606,7 @@ mod tests {
         // waits.
         let ended = outage + 2 * HOUR;
         let started = outage + 5 * FIVE;
-        warned(&store, "source_rows_below", started, Some(ended));
+        warned(&store, "sourceRowsBelow", started, Some(ended));
         let first = started - Preset::longest_wait() * FIVE;
         for width in WIDTHS {
             let w = width.ms();
@@ -2437,7 +2637,7 @@ mod tests {
         let high = |store: &RegistryStore| reading(store).unwrap().judged[0].band.high;
         let learned = high(&store);
         assert!(learned > 130.0);
-        warned(&store, "source_rows_above", burst, Some(burst + 2 * HOUR));
+        warned(&store, "sourceRowsAbove", burst, Some(burst + 2 * HOUR));
         assert_eq!(high(&store), learned);
     }
 
@@ -2446,7 +2646,7 @@ mod tests {
         let store = store_with(7, |at| Some(if at >= END - DAY_MS { 0.0 } else { 100.0 }));
         let reset = reset_at(END - DAY_MS);
         assert_eq!(reading_at(&store, END, &reset), None);
-        warned(&store, "source_rows_below", END - DAY_MS + 3 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - DAY_MS + 3 * FIVE, None);
         let r = reading_at(&store, END, &reset).unwrap();
         assert_eq!(r.outside, Some(Outside::Below));
         assert_eq!(r.shown(), None);
@@ -2456,7 +2656,7 @@ mod tests {
     fn a_held_below_warning_is_judged_against_the_days_learned_before_it() {
         let dropped = END - 6 * DAY_MS;
         let store = store_with(29, |at| Some(if at >= dropped { 30.0 } else { 100.0 }));
-        warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
+        warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
         let r = reading(&store).unwrap();
         assert_eq!(r.outside, Some(Outside::Below));
         assert_eq!(
@@ -2477,7 +2677,7 @@ mod tests {
                 100.0
             })
         });
-        warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
+        warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
         assert_eq!(reading(&store).unwrap().outside, None);
     }
 
@@ -2487,8 +2687,8 @@ mod tests {
     fn a_held_below_warning_marked_normal_teaches_its_level_and_ends() {
         for dropped in [END - 6 * HOUR, END - 6 * DAY_MS] {
             let store = store_with(29, |at| Some(if at >= dropped { 30.0 } else { 100.0 }));
-            warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
-            let held = past(&store, "g", "s", None, END, &Marks::default()).unwrap().warnings[0].clone();
+            warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
+            let held = past(&store, SUBJECT, END, &Marks::default()).unwrap().warnings[0].clone();
             assert_eq!(
                 (held.from_millis, held.to_millis, held.learned),
                 (dropped + 4 * FIVE, END, false)
@@ -2496,7 +2696,7 @@ mod tests {
             let normal = said(None, held.from_millis);
             assert_eq!(reading_at(&store, END, &normal).unwrap().outside, None);
             assert!(
-                past(&store, "g", "s", None, END + HOUR, &normal).unwrap().warnings[0].learned,
+                past(&store, SUBJECT, END + HOUR, &normal).unwrap().warnings[0].learned,
                 "the warning is learned whole, including the windows after it was marked"
             );
         }
@@ -2505,14 +2705,14 @@ mod tests {
     #[test]
     fn a_reset_ends_a_held_below_warning() {
         let store = store_with(7, |at| Some(if at >= END - DAY_MS { 0.0 } else { 100.0 }));
-        warned(&store, "source_rows_below", END - DAY_MS + 3 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - DAY_MS + 3 * FIVE, None);
         assert_eq!(reading_at(&store, END, &reset_at(END - HOUR)), None);
     }
 
     #[test]
     fn a_below_warning_ends_on_a_reading_inside_the_range() {
         let store = store_with(7, |_| Some(100.0));
-        warned(&store, "source_rows_below", END - HOUR, None);
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
         assert_eq!(reading(&store).unwrap().outside, None);
     }
 
@@ -2525,7 +2725,7 @@ mod tests {
             _ => Some(100.0),
         });
         assert_eq!(reading(&store).unwrap().outside, None, "never raised");
-        warned(&store, "source_rows_below", END - 6 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - 6 * FIVE, None);
         let r = reading(&store).unwrap();
         assert_eq!(windows(&r), [5]);
         assert_eq!(r.outside, Some(Outside::Below));
@@ -2572,8 +2772,16 @@ mod tests {
         );
     }
 
+    /// Source `s` of group `g`, which most of these tests read.
+    const SUBJECT: Subject = Subject::source("g", "s");
+
     fn expected(store: &RegistryStore, since_ms: i64, point_ms: i64) -> Vec<ExpectedPoint> {
-        expected_over(store, "g", "s", None, since_ms, END + 1000, point_ms, &Marks::default()).unwrap()
+        let drawn = Drawn {
+            since_ms,
+            now_ms: END + 1000,
+            point_ms,
+        };
+        expected_over(store, SUBJECT, drawn, &Marks::default()).unwrap()
     }
 
     #[test]
@@ -2614,7 +2822,7 @@ mod tests {
     #[test]
     fn a_chart_range_leaves_out_a_stop() {
         let (store, outage) = outage_and_stop();
-        warned(&store, "source_unreachable", outage, Some(outage + 2 * HOUR));
+        warned(&store, "sourceUnreachable", outage, Some(outage + 2 * HOUR));
         for p in expected(&store, END - HOUR, FIVE) {
             assert_eq!(p.low, 70.0 / 300.0, "at {}", p.from_millis);
         }
@@ -2625,12 +2833,12 @@ mod tests {
         let store = store_with(7, |_| Some(100.0));
         let none = expected_over(
             &store,
-            "g",
-            "other",
-            None,
-            END - HOUR,
-            END + 1000,
-            BUCKET.bucket_ms(),
+            Subject::source("g", "other"),
+            Drawn {
+                since_ms: END - HOUR,
+                now_ms: END + 1000,
+                point_ms: BUCKET.bucket_ms(),
+            },
             &Marks::default(),
         );
         assert_eq!(none.unwrap(), Vec::new());
@@ -2719,8 +2927,7 @@ mod tests {
     fn a_fine_chart_has_the_range_its_points_swung_in() {
         let store = swung_since(END - 8 * DAY_MS);
         for (width, band) in [(10_000, (4.0, 16.0)), (60_000, (8.0, 12.0))] {
-            let points =
-                expected_over(&store, "g", "s", None, END - HOUR, END + 1000, width, &Marks::default()).unwrap();
+            let points = expected(&store, END - HOUR, width);
             assert_eq!(points.len(), 13);
             assert!(points.iter().all(|p| (p.low, p.high) == band), "at {width}: {points:?}");
         }
@@ -2729,9 +2936,7 @@ mod tests {
     /// As the wider widths, a fine chart has no range until the source's swings reach back a week.
     #[test]
     fn a_fine_chart_has_no_range_until_its_swings_reach_back_a_week() {
-        let fine = |store: &RegistryStore| {
-            expected_over(store, "g", "s", None, END - HOUR, END + 1000, 10_000, &Marks::default()).unwrap()
-        };
+        let fine = |store: &RegistryStore| expected(store, END - HOUR, 10_000);
         assert_eq!(fine(&swung_since(END - JUDGED_AFTER_MS - HOUR)).len(), 13);
         let half = fine(&swung_since(END - JUDGED_AFTER_MS - HOUR / 2));
         assert_eq!(half.first().map(|p| p.from_millis), Some(END - HOUR / 2));
@@ -2855,9 +3060,9 @@ mod tests {
     #[test]
     fn the_gap_counts_a_quiet_spell_from_a_stops_end() {
         let store = sparse(35, END - 12 * HOUR);
-        warned(&store, "source_unreachable", END - 3 * HOUR, Some(END - HOUR));
+        warned(&store, "sourceUnreachable", END - 3 * HOUR, Some(END - HOUR));
         assert_eq!(reading(&store).unwrap().gap.unwrap().silence_ms, HOUR);
-        warned(&store, "source_blocked", END - HOUR, None);
+        warned(&store, "sourceBlocked", END - HOUR, None);
         assert_eq!(
             reading(&store).and_then(|r| r.gap),
             None,
@@ -2879,12 +3084,7 @@ mod tests {
         let longest =
             |store: &RegistryStore, learning: &Marks| reading_at(store, END, learning).unwrap().gap.unwrap().longest_ms;
         assert_eq!(longest(&store, &Marks::default()), 107 * FIVE);
-        warned(
-            &store,
-            "source_rows_below",
-            long + 3 * HOUR,
-            Some(long + 6 * HOUR + FIVE),
-        );
+        warned(&store, "sourceRowsBelow", long + 3 * HOUR, Some(long + 6 * HOUR + FIVE));
         assert_eq!(longest(&store, &Marks::default()), 35 * FIVE);
         assert_eq!(longest(&store, &said(None, long + 3 * HOUR)), 107 * FIVE);
     }
@@ -2893,7 +3093,7 @@ mod tests {
     fn a_warning_the_gap_raised_ends_at_the_first_row() {
         let silent = END - 12 * HOUR;
         let store = sparse(35, silent);
-        warned(&store, "source_rows_below", END - HOUR, None);
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
         let key = serde_json::to_string(&[("group", "g"), ("source", "s"), ("worker", "w")]).unwrap();
         store.record_delta(ROWS_IN_METRIC, &key, END, 1.0).unwrap();
         let r = reading_at(&store, END + FIVE, &Marks::default()).unwrap();
@@ -2908,7 +3108,7 @@ mod tests {
 
         // Neither a bucket nobody reported nor a stop's end is a row: the warning holds through each.
         let held = |store: &RegistryStore| {
-            warned(store, "source_rows_below", END - HOUR, None);
+            warned(store, "sourceRowsBelow", END - HOUR, None);
             reading_at(store, END, &Marks::default()).unwrap().outside
         };
         let skipped = store_with(35, |at| {
@@ -2916,7 +3116,7 @@ mod tests {
         });
         assert_eq!(held(&skipped), Some(Outside::Below));
         let stopped = sparse(35, silent);
-        warned(&stopped, "source_unreachable", END - 2 * HOUR, Some(END - HOUR));
+        warned(&stopped, "sourceUnreachable", END - 2 * HOUR, Some(END - HOUR));
         assert_eq!(held(&stopped), Some(Outside::Below));
     }
 
@@ -2931,7 +3131,7 @@ mod tests {
                     0.0
                 })
             });
-            warned(&store, "source_rows_below", END - HOUR, None);
+            warned(&store, "sourceRowsBelow", END - HOUR, None);
             let gap = reading_at(&store, END - FIVE, &Marks::default()).unwrap().gap.unwrap();
             assert!(
                 gap.below() && gap.edge_ms > DAY_MS,
@@ -2960,7 +3160,7 @@ mod tests {
     #[test]
     fn a_warning_the_gap_did_not_read_below_holds_through_a_row() {
         let store = sparse(35, END);
-        warned(&store, "source_rows_below", END - 5 * HOUR, None);
+        warned(&store, "sourceRowsBelow", END - 5 * HOUR, None);
         let r = reading(&store).unwrap();
         assert!(!r.gap.unwrap().below());
         assert_eq!(
@@ -2974,15 +3174,16 @@ mod tests {
     fn past_lists_the_warnings_and_the_longest_quiet_spells_with_what_is_learned() {
         let store = sparse(35, END - 12 * HOUR);
         reading(&store);
-        warned(&store, "source_rows_below", END - 9 * DAY_MS, Some(END - 8 * DAY_MS));
-        warned(&store, "source_rows_below", END - HOUR, None);
-        let past = past(&store, "g", "s", None, END, &Marks::default()).unwrap();
+        warned(&store, "sourceRowsBelow", END - 9 * DAY_MS, Some(END - 8 * DAY_MS));
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
+        let past = past(&store, SUBJECT, END, &Marks::default()).unwrap();
         let span = |from_millis, to_millis| PastSpan {
             from_millis,
             to_millis,
             learned: false,
             holds: false,
             marked_by: None,
+            reason: None,
         };
         assert_eq!(
             past.warnings,

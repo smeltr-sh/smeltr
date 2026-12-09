@@ -5,12 +5,13 @@
 //! never from the body: a caller naming themselves in JSON is naming nothing.
 //!
 //! An account signs in with a password, through an OpenID provider, or with a key (`key_accounts_api`). A local
-//! account is an administrator. An OIDC account holds what its roles give (`roles_api`), which the roster reports
-//! beside it. A key account holds the roles it is given here, or everything when it is made an administrator.
+//! account holds the roles it is given here. An OIDC account holds the roles its provider's groups give it
+//! (`roles_api`), which the roster reports beside it. A key account holds the roles it is given here, or
+//! everything when it is made an administrator.
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use std::time::Duration;
@@ -108,7 +109,7 @@ pub fn account_error(e: AccountError) -> Response {
     refuse(status, &e.to_string())
 }
 
-fn unavailable(e: StoreError) -> Response {
+pub(crate) fn unavailable(e: StoreError) -> Response {
     store_unavailable_because("an account operation could not be completed", &e)
 }
 
@@ -235,13 +236,14 @@ async fn create_user(auth: &Auth, actor: &Actor, username: &str, display_name: &
         Err(response) => return *response,
     };
     if let Err(e) = outcome {
-        accounts::record(
-            auth.store.as_ref(),
+        accounts::record_async(
+            auth.store.clone(),
             actor,
             "account-create",
             &created_username,
             "refused",
-        );
+        )
+        .await;
         return account_error(e);
     }
     (
@@ -318,7 +320,7 @@ pub async fn patch_account(
         match store_call(move || store.change_access(&target, &roles, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, "account-access", &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, "account-access", &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,
@@ -330,14 +332,14 @@ pub async fn patch_account(
             Ok(name) => name,
             Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
         };
+        let event = accounts::event_for(&actor, "account-rename", &id, "ok");
         let store = auth.store.clone();
         let target = id.clone();
-        match store_call(move || store.set_display_name(&target, &name)).await {
+        match store_call(move || store.set_display_name(&target, &name, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return account_error(e),
             Err(response) => return *response,
         }
-        accounts::record(auth.store.as_ref(), &actor, "account-rename", &id, "ok");
     }
 
     if let Some(enabled) = request.enabled {
@@ -348,7 +350,7 @@ pub async fn patch_account(
         match store_call(move || store.set_user_enabled(&target, enabled, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, action, &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, action, &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,
@@ -462,32 +464,6 @@ pub async fn delete_account(
     Envelope::ok(serde_json::json!({})).into_response()
 }
 
-/// `GET /api/security-events`: what has happened to accounts, newest first.
-pub async fn list_security_events(State(auth): State<Auth>, headers: HeaderMap) -> Response {
-    let _ = headers;
-    const LIMIT: usize = 500;
-    let store = auth.store.clone();
-    match store_call(move || store.list_security_events(LIMIT)).await {
-        Ok(events) => {
-            let events: Vec<_> = events
-                .into_iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "id": e.id,
-                        "at": e.at,
-                        "actor": e.actor,
-                        "action": e.action,
-                        "target": e.target,
-                        "outcome": e.outcome,
-                    })
-                })
-                .collect();
-            Envelope::ok(serde_json::json!({ "events": events })).into_response()
-        }
-        Err(response) => *response,
-    }
-}
-
 /// A display name, checked. `Err` carries the sentence to answer with.
 ///
 /// Unicode is fine -- it is what a person is called. What delimits a git author line is not: a name reaches
@@ -497,8 +473,8 @@ pub fn display_name(raw: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return Err("a display name is between 1 and 128 characters");
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("a display name holds no control characters");
+    if trimmed.chars().any(unprintable) {
+        return Err("a display name holds no control or invisible characters");
     }
     if trimmed.contains(['<', '>']) {
         return Err("a display name holds no angle brackets");
@@ -506,9 +482,121 @@ pub fn display_name(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+/// A character that shows nothing of its own: a control, or one that only steers how the text around it is laid
+/// out. A right-to-left override in a name would make the roster show something other than it holds.
+pub(crate) fn unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for what it expects to happen.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn audit_store(label: &str) -> std::sync::Arc<smeltr::leader::store::Store> {
+        let key = std::env::temp_dir().join(format!("smeltr-audited-{label}-{}.key", std::process::id()));
+        std::sync::Arc::new(smeltr::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap())
+    }
+
+    /// Waits until `tap` has heard the security event `action` on `subject`, and returns every event it has heard by
+    /// then.
+    async fn heard_until(tap: &smeltr::logs::Tap, action: &str, subject: &str) -> Vec<(String, String, String)> {
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let mut heard = Vec::new();
+        while !heard.iter().any(|(_, a, s)| a == action && s == subject) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {action} on {subject}: {heard:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            heard.extend(crate::accounts_fuzz::recorded(tap));
+        }
+        heard
+    }
+
+    /// A change's security event is still said when its request is dropped while the change runs on the blocking pool.
+    #[tokio::test]
+    async fn a_blocking_change_whose_request_was_dropped_is_still_audited() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("blocking");
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            let change = blocking(move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                Ok::<_, StoreError>(())
+            });
+            let event = accounts::event_for(&Actor::system(), "branch-delete", "dropped", "ok");
+            accounts::audited(store, change, move |_| Some(event)).await
+        });
+        let started = tokio::task::spawn_blocking(move || running.recv_timeout(DEADLINE));
+        started.await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        heard_until(&tap, "branch-delete", "dropped").await;
+    }
+
+    /// A change's security event is still said when its request is dropped while the change awaits something.
+    #[tokio::test]
+    async fn an_async_change_whose_request_was_dropped_is_still_audited() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("async");
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(async move {
+            let change = async move {
+                started.send(()).unwrap();
+                released.await.unwrap();
+                Ok::<_, StoreError>(())
+            };
+            let event = accounts::event_for(&Actor::system(), "git-sync", "dropped", "ok");
+            accounts::audited(store, change, move |_| Some(event)).await
+        });
+        tokio::time::timeout(DEADLINE, running).await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        heard_until(&tap, "git-sync", "dropped").await;
+    }
+
+    /// A change that fails says nothing, and neither does one whose result calls for no event.
+    #[tokio::test]
+    async fn a_failed_change_or_one_that_calls_for_no_event_says_nothing() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("nothing");
+        let event = |subject: &str| accounts::event_for(&Actor::system(), "branch-overwrite", subject, "ok");
+        let (failed, refused) = (event("failed"), event("refused"));
+        let failing = async { Err::<(), String>("the change failed".into()) };
+        assert!(
+            accounts::audited(store.clone(), failing, move |_| Some(failed))
+                .await
+                .is_err()
+        );
+        let refusing = async { Ok::<_, StoreError>(true) };
+        let asked = accounts::audited(store.clone(), refusing, move |refused_by_host| {
+            (!refused_by_host).then_some(refused)
+        });
+        assert!(asked.await.unwrap());
+        let done = async { Ok::<_, StoreError>(()) };
+        let marker = event("marker");
+        accounts::audited(store, done, move |_| Some(marker)).await.unwrap();
+
+        let heard = heard_until(&tap, "branch-overwrite", "marker").await;
+        assert!(
+            heard
+                .iter()
+                .all(|(_, _, subject)| subject != "failed" && subject != "refused"),
+            "{heard:?}"
+        );
+    }
 
     #[test]
     fn a_display_name_takes_any_script() {
@@ -518,8 +606,8 @@ mod tests {
 
     /// A newline in a display name would end the author line of a commit and start whatever came next.
     #[test]
-    fn a_display_name_holds_no_control_characters() {
-        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b"] {
+    fn a_display_name_holds_no_control_or_invisible_characters() {
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b", "a\u{202E}b", "a\u{200B}b"] {
             assert!(display_name(bad).is_err(), "{bad:?}");
         }
     }
@@ -667,9 +755,9 @@ pub async fn put_session_settings(
     // enforce one pair while the store, and the next restart, held the other.
     let _ordered = auth.settings_writes.lock().await;
 
-    // Durable first, carrying the audit row in the same transaction: a leader that enforced a deadline it would
-    // forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
-    // without the row saying who made it.
+    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
+    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
+    // without a line saying who made it.
     let event = accounts::event_for(
         &actor,
         "session-timeouts",

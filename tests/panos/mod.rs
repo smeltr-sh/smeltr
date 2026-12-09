@@ -10,9 +10,7 @@
 //! body, three enrichment lookups, and the field mapping that turns
 //! vendor names into ECS ones.
 
-#![allow(dead_code)]
-
-use crate::reference::{Clock, mix, people};
+use crate::reference::{Clock, csv, keyed, lookup_file, mix, mmdb, people};
 
 pub mod threat;
 
@@ -284,10 +282,6 @@ pub fn record(i: u64, at: &Clock) -> String {
 
 // -- the lookup tables --------------------------------------------------------
 
-fn inline(id: &str, (headers, rows): (Vec<&str>, Vec<Vec<String>>)) -> serde_json::Value {
-    serde_json::json!({"id": id, "type": "inline", "headers": headers, "rows": rows})
-}
-
 /// `10.<n>.0.0/16` to the site that owns it, and the DMZ. A CIDR match,
 /// which is what asset enrichment actually is.
 pub fn sites() -> (Vec<&'static str>, Vec<Vec<String>>) {
@@ -314,6 +308,36 @@ pub fn apps() -> (Vec<&'static str>, Vec<Vec<String>>) {
         })
         .collect();
     (vec!["name", "category", "subcategory", "risk"], rows)
+}
+
+/// The lookup files, each by its name under `lookups/`: the sites as a MaxMind DB, which every engine reads by CIDR,
+/// and the directory and the App-IDs as the CSV smeltr reads and the JSON object Logstash's `translate` filter reads.
+pub fn files() -> Vec<(&'static str, Vec<u8>)> {
+    let (people, directory) = people::directory();
+    let (app, apps) = apps();
+    vec![
+        (
+            "sites.mmdb",
+            mmdb::of_table("Smeltr-Sites", "The company's sites", sites()),
+        ),
+        (
+            "directory.csv",
+            csv(&people.join(","), directory.iter().cloned()).into_bytes(),
+        ),
+        ("directory.json", keyed(&people, &directory)),
+        ("apps.csv", csv(&app.join(","), apps.iter().cloned()).into_bytes()),
+        ("apps.json", keyed(&app, &apps)),
+    ]
+}
+
+/// The tables over [`files`], each naming its file as `lookups/<name>`.
+pub fn tables() -> Vec<serde_json::Value> {
+    let file = |id: &str, name: &str| serde_json::json!({"id": id, "type": "csv", "path": format!("lookups/{name}"), "delimiter": ","});
+    vec![
+        serde_json::json!({"id": "sites", "type": "mmdb", "path": "lookups/sites.mmdb"}),
+        file("users", "directory.csv"),
+        file("apps", "apps.csv"),
+    ]
 }
 
 // -- the pipeline -------------------------------------------------------------
@@ -392,7 +416,7 @@ fn lookup_steps() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
             "id": "site", "type": "lookup", "input": "source_address", "table": "sites",
-            "matchKind": "cidr", "multiplicity": "best", "keyColumn": "network",
+            "matchKind": "cidr", "multiplicity": "best",
             "outputs": [
                 {"source": "site", "field": "source.site"},
                 {"source": "tier", "field": "source.tier"},
@@ -497,7 +521,7 @@ fn ecs_steps() -> Vec<serde_json::Value> {
     ]
 }
 
-fn steps(stage: Stage) -> Vec<serde_json::Value> {
+pub fn steps(stage: Stage) -> Vec<serde_json::Value> {
     let mut v = Vec::new();
     if stage >= Stage::Grok {
         v.push(grok_step());
@@ -514,25 +538,10 @@ fn steps(stage: Stage) -> Vec<serde_json::Value> {
     v
 }
 
-/// The bundle at `stage`. The source and destination are declared so the
-/// compiler sees a real topology; the profile substitutes `Generator` and
-/// `Counter` for them, so nothing here opens a socket.
+/// The bundle at `stage`, its lookup files written where its tables name them.
 pub fn bundle(stage: Stage) -> String {
-    serde_json::json!({
-        "version": 1,
-        "sources": [{
-            "id": "panw", "type": "kafka", "brokers": "127.0.0.1:1",
-            "topics": ["panw-traffic"], "groupId": "panos-profile", "encoding": "utf-8",
-        }],
-        "destinations": [{
-            "id": "ecs", "type": "kafka", "brokers": "127.0.0.1:1", "defaultTopic": "ecs-traffic",
-        }],
-        "lookupTables": [inline("sites", sites()), inline("users", people::directory()), inline("apps", apps())],
-        "pipelines": [{ "id": "p", "name": "panos-to-ecs", "steps": steps(stage) }],
-        "routes": [{
-            "id": "r", "source": "panw", "condition": null, "pipeline": "p",
-            "deliver": [{"to": ["ecs"]}],
-        }],
-    })
-    .to_string()
+    for (name, contents) in files() {
+        lookup_file(name, &contents);
+    }
+    crate::reference::bundle(steps(stage), tables())
 }

@@ -7,20 +7,26 @@
 //!
 //! Point it at `POSTGRES_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
+use crate::harness::{
+    self,
+    fake::{self, Batches},
+};
 use crate::live;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::core::column::DataType;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
-use smeltr::io::sql::{Dialect, Poll, Query, Statement};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{SecretRef, Tls};
+use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
-use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta, Tls};
+use smeltr::io::{Progress, RecordObject, Source, SourceRecord};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -59,16 +65,16 @@ fn driver_with(host: &str, port: u16, user: &str, encrypted: Encrypted, authorit
             version: 1,
         }),
         encrypted,
-        tls: authorities.map(|authorities| Tls {
-            of: "source \"pg\"".to_string(),
-            certificate: None,
-            authorities: Some(authorities),
-            trust_public: false,
-            side: Side::Client,
-            senders: Default::default(),
-        }),
     };
-    PostgresDriver::new(connection, &secrets).expect("a driver")
+    let tls = authorities.map(|authorities| Tls {
+        of: "source \"pg\"".to_string(),
+        certificate: None,
+        authorities: Some(authorities),
+        trust_public: false,
+        side: Side::Client,
+        senders: Default::default(),
+    });
+    PostgresDriver::new(connection, tls.as_ref(), &secrets).expect("a driver")
 }
 
 /// The database's owner, for writing the rows a source reads.
@@ -135,36 +141,39 @@ fn config(query: &str, mode: Mode, fields: &[(&str, DataType)]) -> SqlSourceConf
 }
 
 fn source(host: &str, port: u16, config: SqlSourceConfig) -> SqlSource<PostgresDriver> {
-    SqlSource::new(driver(host, port, READER), config)
+    SqlSource::new(
+        driver(host, port, READER),
+        config,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
-fn records(source: &mut SqlSource<PostgresDriver>) -> Vec<SourceRecord> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+fn records(source: &mut dyn Source) -> Batches {
+    harness::wait_for("records", Duration::from_secs(30), || {
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         if let Some(e) = source.connection_error() {
             panic!("the poll failed: {e}");
         }
-        if !got.is_empty() {
-            return got;
-        }
-        assert!(Instant::now() < deadline, "no records within 30s");
-    }
+        (!got.is_empty()).then_some(got)
+    })
+    .unwrap()
 }
 
-/// Commits every record of `records`.
-fn commit(source: &mut SqlSource<PostgresDriver>, records: &[SourceRecord]) {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).expect("committed");
+/// Polls, each poll sending nothing, as `quiet` says, until one fails, and answers its error.
+fn failure(source: &mut dyn Source, quiet: &str) -> String {
+    harness::wait_for("a poll to fail", Duration::from_secs(30), || {
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
+        assert!(got.is_empty(), "{quiet}");
+        source.connection_error()
+    })
+    .unwrap()
+}
+
+/// Marks every batch of `read` done.
+fn commit(source: &mut SqlSource<PostgresDriver>, read: &Batches) {
+    source.commit(&read.ids).expect("committed");
 }
 
 /// Each record's object, as a pipeline with no steps would see it.
@@ -172,7 +181,7 @@ fn objects(fields: &[(&str, DataType)], records: &[SourceRecord]) -> Vec<RecordO
     let meta = SourceMeta::NONE
         .declaring(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect())
         .expect("a record");
-    records.iter().map(|r| meta.record_object(r, "")).collect()
+    records.iter().map(|r| meta.record_object(r)).collect()
 }
 
 fn ids(objects: &[RecordObject]) -> Vec<i64> {
@@ -398,17 +407,12 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
     assert!(progress.removed.is_empty());
 
     owner.run(&format!("DELETE FROM {table} WHERE id = 3;"));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let removed = loop {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+    let removed = harness::wait_for("the deletion in progress", Duration::from_secs(30), || {
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a deletion sends no record");
-        if let Some(Progress { removed, .. }) = s.take_progress() {
-            break removed;
-        }
-        assert!(Instant::now() < deadline, "the deletion never showed in progress");
-    };
+        s.take_progress().map(|Progress { removed, .. }| removed)
+    })
+    .unwrap();
     assert_eq!(removed.len(), 1, "{removed:?}");
     assert!(removed[0].contains('3'), "the gone row's key: {removed:?}");
 }
@@ -455,7 +459,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
         sql: query.clone(),
         binds: Vec::new(),
     };
-    let err = as_owner.run(&statement, &[]).expect_err("a write is refused");
+    let err = as_owner.run(&statement, &[], &held()).expect_err("a write is refused");
     assert!(
         err.contains("read-only transaction"),
         "PostgreSQL's read-only error: {err}"
@@ -469,14 +473,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
     // Through the source, whose statement holds the query inside its own.
     let fields = [("id", DataType::I64)];
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
-        assert!(got.is_empty(), "a write sends no record");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
+    failure(&mut s, "a write sends no record");
     assert_eq!(
         owner.one(&format!("SELECT count(*) FROM {table}")),
         "2",
@@ -490,8 +487,7 @@ fn plain_statement(query: &str) -> Statement {
         &Query::parse(query, Dialect::Postgres).expect("a query"),
         &Poll {
             position: &[],
-            after: false,
-            start: false,
+            from: ReadFrom::Beginning,
             settle_secs: None,
             batch: 1000,
             fields: &[],
@@ -509,13 +505,13 @@ fn require_tls_verifies_the_server_and_binds_the_channel_to_its_certificate() {
     let certificate = Owner::connect(&host, port).one("SELECT pg_read_file('server.crt')");
     let one = plain_statement("SELECT 1 AS one");
     let mut unverified = driver_with(&host, port, READER, Encrypted::Require, None);
-    let err = unverified.run(&one, &[]).expect_err("an unverified server");
+    let err = unverified.run(&one, &[], &held()).expect_err("an unverified server");
     assert!(err.contains("invalid peer certificate"), "{err}");
 
     // The certificate is signed with SHA-384, so a binding hashed any other way fails the sign-in.
     let mut verified = driver_with(&host, port, READER, Encrypted::Require, Some(certificate));
     verified
-        .run(&one, &[])
+        .run(&one, &[], &held())
         .expect("a server its root signed, the channel bound");
 }
 
@@ -619,13 +615,13 @@ fn an_array_and_an_object_arrive_as_their_declared_types() {
     let counts = chunk.column(2).list().unwrap();
     assert_eq!(counts.child.i64().unwrap().values, [3, 4]);
 
-    let doc_column = chunk.column(3);
-    assert_eq!(doc_column.data_type(), doc);
+    // `doc` is declared as its leaves, `doc.at` and `doc.name`, each read from inside the column's value.
     assert_eq!(
-        doc_column.field("at").unwrap().datetime().unwrap().values[0],
+        chunk.column(3).datetime().unwrap().values[0],
         1_704_067_201_000_000,
         "a time inside JSON is parsed as one"
     );
+    assert_eq!(chunk.column(4).var().unwrap().get(0), b"ann");
 }
 
 #[test]
@@ -651,15 +647,7 @@ fn a_column_smeltr_cannot_read_arrives_as_its_text() {
         start: Start::Beginning,
     });
     let mut s = source(&host, port, config(&query, mode, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
-        assert!(got.is_empty(), "a position read only as text sends nothing");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
-    let e = s.connection_error().unwrap();
+    let e = failure(&mut s, "a position read only as text sends nothing");
     assert!(e.contains("`price` is of a type smeltr reads only as text"), "{e}");
 }
 
@@ -693,15 +681,7 @@ fn an_array_of_two_dimensions_arrives_nested_and_a_far_date_fails_the_poll() {
     let fields = [("id", DataType::I64), ("day", DataType::DateTime)];
     let query = format!("SELECT id, day FROM {table}");
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
-        assert!(got.is_empty(), "a date smeltr cannot hold sends nothing");
-        assert!(Instant::now() < deadline, "the poll never failed");
-    }
-    let e = s.connection_error().unwrap();
+    let e = failure(&mut s, "a date smeltr cannot hold sends nothing");
     assert!(e.contains("a date past the range smeltr holds"), "{e}");
 }
 
@@ -750,50 +730,34 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     })
     .to_string();
     let system = smeltr::config_file::load_str(&json).expect("loads");
-    let kind = system.topology.sources[0].kind.clone();
+    let source = system.topology.sources[0].clone();
+    let kind = &source.kind;
     assert!(kind.single_worker().is_some(), "one worker reads it");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("postgres-password".to_string(), 1, PASSWORD.to_string())]);
     let open = || {
         smeltr::io::build_source(
-            &kind,
+            &source,
             &Arc::new(smeltr::metrics::Metrics::new()),
             &Arc::new(smeltr::metrics::Subjects::default()),
             &secrets,
-            None,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         )
         .expect("opens")
     };
-    let read = |source: &mut Box<dyn Source>| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let got = source
-                .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-                .expect("a poll");
-            if let Some(e) = source.connection_error() {
-                panic!("the poll failed: {e}");
-            }
-            if !got.is_empty() {
-                return got;
-            }
-            assert!(Instant::now() < deadline, "no records within 30s");
-        }
-    };
-    let meta = kind.meta();
+    let meta = source.meta();
     let mut first = open();
-    let got = read(&mut first);
-    let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r, "")).collect();
+    let got = records(first.as_mut());
+    let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
-    assert_eq!(&*got[0].topic, format!("{host}:{port}/{DATABASE}"), "__source.database");
+    assert_eq!(
+        &*got[0].text("__source.topic").unwrap(),
+        format!("{host}:{port}/{DATABASE}"),
+        "__source.database"
+    );
 
-    let mut offsets = CommitMap::new();
-    for r in &got {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    first.commit(&offsets).expect("committed");
+    first.commit(&got.ids).expect("committed");
     let progress = first.take_progress().expect("progress");
     drop(first);
 
@@ -802,8 +766,8 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     ));
     let mut second = open();
     second.resume(progress).expect("resumed");
-    let got = read(&mut second);
-    let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r, "")).collect();
+    let got = records(second.as_mut());
+    let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(
         rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(),
         ["mo"],
@@ -833,7 +797,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "query": query, "mode": mode, "fields": fields, "batch": batch
         }))
         .unwrap();
-        let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+        let captures = crate::harness::captures();
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
             session: "s1".to_string(),
@@ -847,13 +811,13 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             max_bytes: 1 << 20,
             deadline_secs: 30,
         }]);
-        smeltr::worker::capture::run_cold_capture(
+        smeltr::worker::capture::cold::run_cold_capture(
             &captures,
             &admitted[0],
             &Arc::new(smeltr::metrics::Metrics::new()),
             &secrets,
         );
-        captures.finished("w1").pop().expect("a report")
+        captures.reports("w1").pop().expect("a report")
     };
     let whole = format!("SELECT id, name, doc FROM {table}");
     let run = |mode, fields, batch| run_query(&whole, mode, fields, batch);
@@ -993,4 +957,11 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
         started.elapsed() < std::time::Duration::from_secs(10),
         "not its deadline"
     );
+}
+
+/// A grant for a driver's results, with nothing to borrow above its account's reserve.
+fn held() -> smeltr::io::sql_source::DriverGrant {
+    smeltr::io::sql_source::DriverGrant::of(
+        &smeltr::memory_bank::MemoryBank::new(0).open(smeltr::io::PAYLOAD_RESERVE as usize),
+    )
 }

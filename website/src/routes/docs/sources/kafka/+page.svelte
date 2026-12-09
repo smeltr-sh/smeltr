@@ -43,8 +43,8 @@
   <pre><code>{@html highlight(json(examples.kafkaSource))}</code></pre>
   <ProductScreenshot
     source="kafka-source-form"
-    height={2100}
-    crop={{ x: 608, y: 243, width: 1664, height: 1614 }}
+    height={2600}
+    crop={{ x: 608, y: 348, width: 1664, height: 1904 }}
     alt="The Kafka form on the Sources page: id events-in, broker localhost:9092, topic smeltr-events-in."
     caption="The same source in the Sources page's add dialog."
   />
@@ -109,6 +109,17 @@
       Check the group's saved positions and the topic's retention. To read old records again, <a
         href="#move">move</a
       > the source.
+    </dd>
+    <dt><strong>Slower than the network allows</strong></dt>
+    <dd>
+      We recommend setting the brokers' <a
+        href="https://kafka.apache.org/44/configuration/broker-configs/#brokerconfigs_socket.send.buffer.bytes"
+        ><code>socket.send.buffer.bytes</code></a
+      >
+      to <code>-1</code>, so that Linux tunes the buffer itself, up to its
+      <a href="https://docs.kernel.org/networking/ip-sysctl.html#tcp-variables"
+        ><code>tcp_wmem</code></a
+      >.
     </dd>
   </dl>
 

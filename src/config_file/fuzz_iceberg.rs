@@ -14,11 +14,13 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::dto::{BufferBytes, ObjectBytes};
-use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
-use super::test_fixtures::example_json;
+use super::dto::{ObjectBytes, StallAfter};
+use super::fuzz_loader::{
+    self, Fuzzed, Pool, ROLES_ANYWHERE, TABLE_CHANGES, Verdict, garbage_value, parse, random_text, random_value,
+    table_bundle,
+};
 use crate::fuzz::Rng;
-use crate::plan::topology::{CatalogSignIn, DestinationKind, MAX_SENDERS};
+use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const TABLE: &str = "table";
@@ -201,17 +203,14 @@ const OBJECT_BYTES: Pool = &[
     ("68719476737", true),
 ];
 
-const BUFFER_BYTES: Pool = &[
-    ("4194304", false),
-    (r#""256 MiB""#, false),
-    (r#""1 GiB""#, false),
-    (r#""32 TiB""#, false),
-    ("4194303", true),
+const STALL_AFTERS: Pool = &[
+    ("1", false),
+    ("30", false),
+    ("120", false),
+    ("3600", false),
     ("0", true),
-    (r#""33 TiB""#, true),
+    ("3601", true),
 ];
-
-const STALL_AFTERS: Pool = &[("1", false), ("30", false), ("120", false), ("0", true), ("121", true)];
 
 const FILE_INTERVALS: Pool = &[
     ("5", false),
@@ -391,6 +390,14 @@ fn known(rng: &mut Rng) -> Case {
     {
         refused.insert("authEndpoint");
     }
+    let drawn = rng.chance(3);
+    let beside = [
+        ("accessKeyId", key_id.is_some()),
+        ("secretAccessKey", secret_key.is_some()),
+        ("externalId", external_id.is_some()),
+    ];
+    let roles_anywhere =
+        fuzz_loader::draw_roles_anywhere(rng, drawn, clean, false, role.is_some(), &beside, &mut refused);
 
     let (warehouse, namespace, table) = (
         rng.chance(2).then(|| take(rng, WAREHOUSES)),
@@ -432,6 +439,9 @@ fn known(rng: &mut Rng) -> Case {
             fields.insert(key.into(), v);
         }
     }
+    for (key, value) in roles_anywhere {
+        fields.insert(key.into(), value);
+    }
 
     let (mut unreadable, mut duplicate) = (false, false);
     if rng.chance(2) {
@@ -461,10 +471,12 @@ fn known(rng: &mut Rng) -> Case {
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
-        ("bufferBytes", BUFFER_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ]
+    .into_iter()
+    .chain(TABLE_CHANGES)
+    {
         if rng.chance(2) {
             let (v, bad) = take(rng, pool);
             fields.insert(key.into(), v);
@@ -474,9 +486,10 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
+    let routed = rng.chance(2);
     Case {
         dest,
-        routed: rng.chance(2),
+        routed,
         refused: Some(refused),
         duplicate: duplicate && !unreadable,
     }
@@ -542,7 +555,7 @@ fn garbage(rng: &mut Rng) -> Case {
     let declared: Pool = &[(r#""lake-client""#, false), (r#"" ""#, true)];
     let terms: Vec<String> = TERMS.iter().map(|(t, ..)| Value::from(*t).to_string()).collect();
     let density = 1 + rng.below(6);
-    for (key, pool) in [
+    let rows = [
         ("catalog", address),
         ("warehouse", WAREHOUSES),
         ("namespace", NAMESPACES),
@@ -561,13 +574,18 @@ fn garbage(rng: &mut Rng) -> Case {
         ("secretAccessKey", SECRETS),
         ("roleArn", ROLES),
         ("externalId", EXTERNAL_IDS),
+    ]
+    .into_iter()
+    .chain(ROLES_ANYWHERE)
+    .chain([
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
-        ("bufferBytes", BUFFER_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
-    ] {
+    ])
+    .chain(TABLE_CHANGES);
+    for (key, pool) in rows {
         // The fields every table names are there most of the time, so the rules past their absence are reached.
         let required = matches!(key, "catalog" | "namespace" | "table");
         if (required && !rng.chance(8)) || rng.chance(3) {
@@ -604,18 +622,7 @@ fn garbage(rng: &mut Rng) -> Case {
 
 /// The example bundle with `case`'s destination in it and, when it is routed, a route delivering to it.
 fn bundle(case: &Case) -> String {
-    let mut file = parse(example_json());
-    file["destinations"].as_array_mut().unwrap().push(case.dest.clone());
-    if case.routed {
-        let catch_all = file["routes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|r| r["id"] == "catch-all")
-            .unwrap();
-        catch_all["deliver"][0]["to"].as_array_mut().unwrap().push(TABLE.into());
-    }
-    file.to_string()
+    table_bundle(&case.dest, case.routed)
 }
 
 /// The string a field of the generated destination holds, trimmed.
@@ -687,27 +694,26 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
         "secretAccessKey",
         "roleArn",
         "externalId",
+        "rolesAnywhereCertificate",
+        "trustAnchorArn",
+        "profileArn",
     ];
     if c.storage.is_some() != access.iter().any(|k| case.dest.get(*k).is_some()) {
         return Err(format!("built storage {:?}", c.storage));
     }
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
-        && (BufferBytes::MIN..=BufferBytes::OBJECT_MAX).contains(&c.buffer_bytes)
-        && (1..=120).contains(&c.stall_after.as_secs())
+        && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())
         && (5..=3600).contains(&c.file_interval.as_secs());
     if !in_range {
-        return Err(format!("built limits out of range: {c:?}"));
+        return Err(format!("built limits out of range: {dest:?}"));
     }
     let named = case.dest.get("certificate").is_some();
-    if c.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
-        return Err(format!("named a certificate {named}, built {:?}", c.tls));
+    if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
+        return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
-    if dest.kind.stall_after() != c.stall_after || dest.kind.buffer_bytes() != c.buffer_bytes {
-        return Err("the kind reports other limits than its config".to_string());
-    }
     let compiled = system
         .compile_topology()
         .map_err(|e| format!("the accepted bundle does not compile: {e:?}"))?;
@@ -718,7 +724,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 25] = [
+const OPTIONS: [&str; 29] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -738,12 +744,16 @@ const OPTIONS: [&str; 25] = [
     "secretAccessKey",
     "roleArn",
     "externalId",
+    "rolesAnywhereCertificate",
+    "trustAnchorArn",
+    "profileArn",
     "compression",
     "inFlight",
     "maxObjectBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "fileIntervalSecs",
+    "autoCreate",
+    "evolveSchema",
 ];
 
 /// How the accepted or refused destination signs in to its catalog, by the fields it names.
@@ -785,9 +795,9 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
 
 #[test]
 fn known_iceberg_configs_get_the_verdict_their_check_gives() {
-    // Every field the rules refuse at, which is every option but compression, whose every value is one.
+    // Every field the rules refuse at, which is every option but those every value of the right type is one of.
     let refusals = (OPTIONS.iter())
-        .filter(|o| **o != "compression")
+        .filter(|o| !matches!(**o, "compression" | "autoCreate" | "evolveSchema"))
         .map(|o| format!("refused at {o}"));
     let verdicts = ["none", "bearer", "client credentials", "aws"]
         .into_iter()

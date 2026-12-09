@@ -7,14 +7,15 @@
 //! A record is the event as JSON -- the fields as fields, not a sentence to parse at the other end.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::io::{CommitMap, IoError, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Source, SourceRecord};
 use crate::logs::{Event, Tap, Value};
+use crate::sync::Mutex;
 
 /// The `__source.topic` every logs record carries, so a route can select them like any other source's.
-pub const LOGS_TOPIC: &str = "__smeltr_logs";
+const LOGS_TOPIC: &str = "__smeltr_logs";
 
 /// How this source is configured. Nothing to reach and nothing to authenticate: what it reads is already here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,14 +26,18 @@ pub struct LogsSourceConfig {
 }
 
 /// The finest level any logs source carries. Below it is trace, which describes the pipelines themselves.
-pub(crate) const CARRIED_AT_MOST: tracing::Level = tracing::Level::DEBUG;
+const CARRIED_AT_MOST: tracing::Level = tracing::Level::DEBUG;
 
-/// An ordinary `Source` whose "waiting for data" is the buffer filling.
-pub struct LogsSource {
+/// An ordinary `Source` whose "waiting for data" is the buffer filling. Transform threads fill its batches.
+pub struct LogsSource(Arc<Logs>);
+
+/// What a logs source reads, shared with the transform threads that fill its batches.
+struct Logs {
     tap: Tap,
     min_level: tracing::Level,
-    next_offset: i64,
-    topic: Arc<str>,
+    /// Held while a batch is taken, so batches take the logs in the order the logs were written.
+    taking: Mutex<()>,
+    fillers: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl LogsSource {
@@ -51,40 +56,25 @@ impl LogsSource {
                  and above"
             );
         }
-        LogsSource {
+        LogsSource(Arc::new(Logs {
             tap,
             min_level,
-            next_offset: 0,
-            topic: Arc::from(LOGS_TOPIC),
-        }
+            taking: Mutex::new(()),
+            fillers: OnceLock::new(),
+        }))
     }
 }
 
-impl Source for LogsSource {
-    fn poll_batch(
-        &mut self,
-        max_rows: usize,
-        max_bytes: usize,
-        timeout: Duration,
-    ) -> Result<Vec<SourceRecord>, IoError> {
-        // Everything this thread says while reading is console-only. Without it, a poll that reports a problem
+impl Logs {
+    /// Up to `max_rows` logs and `max_bytes` of them, the first whatever its size, without waiting.
+    fn take(&self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+        // Everything this thread says while reading is console-only. Without it, a read that reports a problem
         // hands itself that report to carry, and carrying it is what produces the next one.
         crate::logs::while_delivering(|| {
-            let mut taken = self.tap.drain(max_rows);
-            // Nothing this source carries waits too: otherwise, at trace, its own per-poll lines would skip the sleep.
-            if !taken.iter().any(|e| e.level <= self.min_level) {
-                // No logs is the steady state of a healthy process, so this is the common path, and
-                // returning straight away would spin a reader thread against an empty buffer for the life of the
-                // deployment. Waiting is this source's poll.
-                std::thread::sleep(timeout);
-                if taken.is_empty() {
-                    taken = self.tap.drain(max_rows);
-                }
-            }
-
-            let mut out = crate::io::RecordChunkBuilder::new();
+            let _taking = self.taking.lock();
+            let mut out = crate::io::RecordChunkBuilder::new(&[], 0);
             let mut bytes = 0usize;
-            let mut taken = taken.into_iter();
+            let mut taken = self.tap.drain(max_rows).into_iter();
             for event in taken.by_ref() {
                 if event.level > self.min_level {
                     continue;
@@ -93,20 +83,65 @@ impl Source for LogsSource {
                 if !out.is_empty() && bytes + raw.len() > max_bytes {
                     // Past the budget, so this batch ends here. `max_rows` was the only bound the queue could
                     // apply, and a row's size is knowable only once it is encoded, so overshooting is ordinary
-                    // rather than exceptional -- which is why it costs a poll rather than the events.
+                    // rather than exceptional -- which is why it costs a batch rather than the events.
                     self.tap.put_back(std::iter::once(event).chain(taken).collect());
                     break;
                 }
                 bytes += raw.len();
-                out.push(&raw, self.next_offset, 0, self.topic.clone(), None);
-                self.next_offset += 1;
+                out.push(&[&raw], &[]);
             }
-            Ok(out.finish())
+            let topic = crate::io::Meta::Str(LOGS_TOPIC.as_bytes());
+            out.into_chunk().with_constant("__source.topic", topic).into_records()
         })
+    }
+}
+
+impl crate::io::Fill for Logs {
+    fn fill(&self, _batch: BatchId, max_rows: usize, max_bytes: usize) -> crate::io::Filled {
+        crate::io::Filled {
+            records: self.take(max_rows, max_bytes),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.fillers.set(wake);
+    }
+}
+
+impl Source for LogsSource {
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
+        let records = self.0.take(max_rows, max_bytes);
+        if !records.is_empty() {
+            return Ok(records);
+        }
+        // No logs is the steady state of a healthy process, so this is the common path, and returning straight away
+        // would spin a reader thread against an empty buffer for the life of the deployment. Waiting is this source's
+        // poll.
+        std::thread::sleep(timeout);
+        Ok(self.0.take(max_rows, max_bytes))
     }
 
     /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
+        Ok(())
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        Some(self.0.clone())
+    }
+
+    /// Nothing tells it when a log is said, so each turn of its reader has the transform threads look.
+    fn serve(&mut self) -> Result<(), IoError> {
+        if let Some(wake) = self.0.fillers.get() {
+            wake();
+        }
         Ok(())
     }
 }
@@ -179,7 +214,7 @@ fn millis(event: &Event) -> i64 {
     event
         .timestamp
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(crate::core::time::millis)
         .unwrap_or_default()
 }
 
@@ -252,12 +287,12 @@ mod tests {
     /// debug and above, and says so.
     #[test]
     fn a_logs_source_never_carries_trace() {
-        let _taps = crate::logs::TAPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _taps = crate::logs::TAPS_LOCK.lock();
         let said = crate::logs::said(|| {
             let source = LogsSource::new(LogsSourceConfig {
                 min_level: tracing::Level::TRACE,
             });
-            assert_eq!(source.min_level, tracing::Level::DEBUG);
+            assert_eq!(source.0.min_level, tracing::Level::DEBUG);
         });
         assert!(
             said.iter()
@@ -268,7 +303,7 @@ mod tests {
     /// Two logs sources read side by side, and each sees the whole stream.
     #[test]
     fn two_logs_sources_each_read_every_event() {
-        let _taps = crate::logs::TAPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _taps = crate::logs::TAPS_LOCK.lock();
         // Every ceiling collects ERROR, so opening one raises no warning.
         let cfg = LogsSourceConfig {
             min_level: tracing::Level::ERROR,
@@ -289,12 +324,50 @@ mod tests {
             seq: 0,
         }]);
         for source in [&mut first, &mut second] {
-            let got = source.poll_batch(64, 1 << 20, Duration::ZERO).expect("a poll");
+            let got = crate::fake::poll(source, 64, 1 << 20, Duration::ZERO).expect("a poll");
             assert!(
                 got.iter()
                     .any(|r| String::from_utf8_lossy(r.bytes().unwrap()).contains("two_sources_test")),
                 "a reader missed an event the other read"
             );
         }
+    }
+
+    /// Each turn of a logs source's reader wakes the transform threads that fill it, since nothing else says when a
+    /// log is said, and a fill takes what was said.
+    #[test]
+    fn a_logs_sources_reader_wakes_its_fillers_and_a_fill_takes_what_was_said() {
+        let _taps = crate::logs::TAPS_LOCK.lock();
+        let mut source = LogsSource::new(LogsSourceConfig {
+            min_level: tracing::Level::ERROR,
+        });
+        let fill = source.filler().expect("a logs source is filled");
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        fill.wake_with(Box::new({
+            let woken = woken.clone();
+            move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        source.serve().unwrap();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        crate::logs::mirror([Event {
+            timestamp: std::time::SystemTime::now(),
+            level: tracing::Level::ERROR,
+            class: Some("logs".into()),
+            r#type: "filled_test".into(),
+            service: None,
+            message: "said once".into(),
+            fields: Vec::new(),
+            worker: None,
+            thread: None,
+            local_only: false,
+            seq: 0,
+        }]);
+        let got = fill.fill(crate::io::next_batch_id(), 64, 1 << 20).records;
+        assert!(
+            got.iter()
+                .any(|r| String::from_utf8_lossy(r.bytes().unwrap()).contains("filled_test"))
+        );
     }
 }

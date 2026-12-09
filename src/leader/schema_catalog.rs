@@ -9,12 +9,12 @@ use serde_json::Value;
 use crate::config_file::SchemaDto;
 use crate::io::line_breaker::{LineBreaker, PER_LINE};
 use crate::io::raw_object;
-use crate::schema::{json_schema, standard};
+use crate::schema::{MOST_SCHEMA_BYTES, json_schema, standard};
 
 /// What a schema is read from: a file in a format a standard publishes.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum ReadFormat {
+enum ReadFormat {
     /// A JSON Schema document (`schema::json_schema`).
     JsonSchema,
     /// ECS's `fields.csv` or `ecs_flat.yml` (`schema::ecs`).
@@ -32,59 +32,53 @@ pub enum ReadFormat {
 #[serde(rename_all = "camelCase")]
 pub struct ReadRequest {
     #[serde(default)]
-    pub id: String,
-    pub format: ReadFormat,
+    id: String,
+    format: ReadFormat,
     /// The file, as text.
     #[serde(default)]
-    pub text: String,
+    text: String,
     /// Read a release of ECS or OCSF smeltr carries (`schema::standard`) rather than `text`.
     #[serde(default)]
-    pub built_in: bool,
+    built_in: bool,
     /// The release `built_in` reads, by its version; the newest where empty.
     #[serde(default)]
-    pub release: String,
+    release: String,
     /// Whose requirements an ECS schema's fields take.
     #[serde(default)]
-    pub requirements: crate::schema::ecs::Requirements,
+    pub(crate) requirements: crate::schema::ecs::Requirements,
     /// The OCSF class to read.
     #[serde(default)]
-    pub class: String,
+    class: String,
     /// How much of an OCSF class to read.
     #[serde(default)]
-    pub cut: crate::schema::ocsf::Cut,
+    pub(crate) cut: crate::schema::ocsf::Cut,
     /// The OpenTelemetry signal whose records an `otlp` schema holds.
     #[serde(default)]
-    pub signal: crate::plan::topology::Signal,
+    signal: crate::plan::fields::Signal,
     /// Which column of a CSV holds what; unsaid, its header says.
     #[serde(default)]
-    pub columns: Option<crate::schema::csv::Columns>,
+    pub(crate) columns: Option<crate::schema::csv::Columns>,
     /// The type of each value of a CSV's type column the reader does not know of itself.
     #[serde(default)]
-    pub types: std::collections::BTreeMap<String, String>,
+    types: std::collections::BTreeMap<String, String>,
     /// Answer what a CSV holds, for its columns and types to be chosen, rather than read it.
     #[serde(default)]
-    pub preview: bool,
+    preview: bool,
 }
 
 /// A schema read from a file, as a bundle declares one, or, asked for, what a CSV holds before it is read.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct ReadSchema {
-    pub schema: SchemaDto,
+    schema: SchemaDto,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<crate::schema::csv::Preview>,
+    pub(crate) preview: Option<crate::schema::csv::Preview>,
 }
 
 /// The schema `req`'s file declares, checked as a bundle's would be.
 pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
     let json = || serde_json::from_str::<Value>(&req.text).map_err(|e| format!("the file is not JSON: {e}"));
     let fields = match req.format {
-        ReadFormat::JsonSchema => {
-            let schema = json_schema::read(&req.id, &json()?)?;
-            return Ok(ReadSchema {
-                schema: crate::schema::to_dto(&schema),
-                preview: None,
-            });
-        }
+        ReadFormat::JsonSchema => return declared(json_schema::read(&req.id, &json()?, MOST_SCHEMA_BYTES)?),
         ReadFormat::Ecs => {
             let text = if req.built_in {
                 carried("ECS", &req.release, [standard::ecs_version()])?;
@@ -102,10 +96,12 @@ pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
                 }
                 false => json()?,
             };
-            let fields = crate::schema::ocsf::read(&doc, &req.class, &req.cut)?;
-            let mut read = declared(&req.id, "", fields)?;
-            read.schema.description = crate::schema::ocsf::described(&doc, &req.class, &req.cut);
-            return Ok(read);
+            return declared(SchemaDto {
+                id: req.id.clone(),
+                description: crate::schema::ocsf::described(&doc, &req.class, &req.cut),
+                fields: crate::schema::ocsf::read(&doc, &req.class, &req.cut, MOST_SCHEMA_BYTES)?,
+                ..SchemaDto::default()
+            });
         }
         ReadFormat::Otlp => crate::schema::otlp::read(req.signal),
         _ if req.built_in => return Err("only ECS and OCSF are built in".to_string()),
@@ -117,7 +113,11 @@ pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
         }
         ReadFormat::Csv => crate::schema::csv::read(&req.text, req.columns.as_ref(), &req.types)?,
     };
-    declared(&req.id, "", fields)
+    declared(SchemaDto {
+        id: req.id.clone(),
+        fields,
+        ..SchemaDto::default()
+    })
 }
 
 /// The release of `standard` a built-in read takes: the one `named`, or the newest where `named` is empty.
@@ -140,18 +140,18 @@ fn carried<'a>(
 /// `ReadRequest::built_in` and `ReadRequest::release`.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Standards {
-    pub ecs: Vec<Release>,
-    pub ocsf: Vec<Release>,
+    ecs: Vec<Release>,
+    ocsf: Vec<Release>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
-pub struct Release {
-    pub version: String,
+struct Release {
+    version: String,
     /// Where the release is published.
-    pub source: String,
+    source: String,
     /// OCSF's classes, one of which a schema is read from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub classes: Vec<standard::OcsfClass>,
+    pub(crate) classes: Vec<standard::OcsfClass>,
 }
 
 pub fn standards() -> Standards {
@@ -174,14 +174,8 @@ pub fn standards() -> Standards {
     }
 }
 
-/// The schema `id` of `fields`, checked as a bundle's would be.
-fn declared(id: &str, title: &str, fields: Vec<crate::config_file::SchemaFieldDto>) -> Result<ReadSchema, String> {
-    let schema = SchemaDto {
-        id: id.to_string(),
-        title: title.to_string(),
-        description: String::new(),
-        fields,
-    };
+/// `schema`, checked as a bundle's would be.
+fn declared(schema: SchemaDto) -> Result<ReadSchema, String> {
     crate::schema::read(&schema)?;
     Ok(ReadSchema { schema, preview: None })
 }
@@ -189,7 +183,7 @@ fn declared(id: &str, title: &str, fields: Vec<crate::config_file::SchemaFieldDt
 /// What a schema is exported as.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum ExportFormat {
+enum ExportFormat {
     /// A JSON Schema document.
     JsonSchema,
     /// The body of `PUT /<index>` for an index whose documents fit it (`io::elastic_mapping`).
@@ -198,14 +192,14 @@ pub enum ExportFormat {
 
 #[derive(serde::Deserialize)]
 pub struct ExportRequest {
-    pub schema: SchemaDto,
-    pub format: ExportFormat,
+    schema: SchemaDto,
+    format: ExportFormat,
 }
 
 /// A schema written in an export format.
 #[derive(Default, serde::Serialize)]
 pub struct ExportedSchema {
-    pub document: Value,
+    document: Value,
 }
 
 /// `req`'s schema, written as its format has it.
@@ -289,7 +283,12 @@ pub fn from_rows(id: &str, title: &str, rows: &[crate::leader::preview::RowOut])
     if fields.is_empty() {
         return Err("the importer wrote no rows".to_string());
     }
-    declared(id, title, fields)
+    declared(SchemaDto {
+        id: id.to_string(),
+        title: title.to_string(),
+        fields,
+        ..SchemaDto::default()
+    })
 }
 
 /// What breaks a schema in `file`, a group's bundle merged with `shared/`: each pipeline's rows against the schemas it
@@ -300,7 +299,7 @@ pub fn findings(
     declared_at: &crate::config_file::DeclaredAt,
     base: Option<(crate::config_file::FileConfig, crate::config_file::DeclaredAt)>,
 ) -> Result<Vec<crate::config_file::SchemaFinding>, String> {
-    let base = base.and_then(|(file, declared_at)| crate::config_file::validate_at(file, &declared_at).ok());
+    let base = base.and_then(|(file, declared_at)| crate::config_file::validate(file, &declared_at).ok());
     let (misfits, was) = match base
         .as_ref()
         .and_then(|system| Some((system, system.compiled.as_ref()?)))
@@ -308,7 +307,7 @@ pub fn findings(
         Some((system, compiled)) => (system.schema_misfits(compiled), system.schema_findings(compiled)),
         None => Default::default(),
     };
-    let system = crate::config_file::validate_at(file, declared_at).map_err(|e| e.to_string())?;
+    let system = crate::config_file::validate(file, declared_at).map_err(|e| e.to_string())?;
     let compiled = system.compiled.as_ref().ok_or("the bundle does not compile")?;
     Ok((system.schema_findings_beyond(compiled, &misfits).into_iter())
         .filter(|f| !was.contains(f))
@@ -480,7 +479,7 @@ mod tests {
         assert_eq!(schema.id, "spans");
         assert_eq!(
             schema.fields,
-            crate::schema::otlp::read(crate::plan::topology::Signal::Traces)
+            crate::schema::otlp::read(crate::plan::fields::Signal::Traces)
         );
     }
 
@@ -606,7 +605,11 @@ mod tests {
             serde_json::from_value(json!({ "config": config.to_string(), "pipeline": "bq" })).unwrap();
         let text = include_str!("../../tests/fixtures/bigquery-table.json");
         let records = records_of(text, Some(r"(\x00)")).unwrap();
-        let preview = crate::leader::preview::run_preview(req, Default::default(), &[], records);
+        let preview = crate::leader::preview::run_preview(
+            req,
+            Default::default(),
+            &crate::heartbeat::CaptureBatch::pasted(records),
+        );
         assert!(preview.succeeded(), "{:?}", preview.errors);
         let schema = from_rows("web", "Web", &preview.body.rows).unwrap().schema;
         let field = |path: &str| {

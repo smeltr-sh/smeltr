@@ -144,7 +144,7 @@ fn traced(rng: &mut Rng, delivering: bool) -> (Event, SystemTime) {
 
 fn millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(crate::core::time::millis)
         .unwrap_or_default()
 }
 
@@ -222,7 +222,6 @@ struct Reader {
     /// When it opened, between these two: nothing mirrored that was said before is handed to it. No event here is said
     /// between them, so which side of its opening each falls on is known.
     opened: (SystemTime, SystemTime),
-    next_offset: i64,
 }
 
 impl Reader {
@@ -237,7 +236,7 @@ impl Reader {
 
 #[test]
 fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch() {
-    let _taps = crate::logs::TAPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _taps = crate::logs::TAPS_LOCK.lock();
     let ceiling = crate::logs::max_level();
     let mut cov = Coverage::new(
         (LEVELS.iter().map(|(_, l)| format!("a reader at {l}")))
@@ -285,7 +284,6 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                     min_level: min_level.min(super::CARRIED_AT_MOST),
                     queue: VecDeque::new(),
                     opened,
-                    next_offset: 0,
                 });
             }
             // A burst now and then fills a queue.
@@ -352,10 +350,9 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                         "round {round}, reader {r} at {}, max_rows {max_rows}, max_bytes {max_bytes}",
                         reader.min_level
                     );
-                    let batch = reader
-                        .source
-                        .poll_batch(max_rows, max_bytes, Duration::ZERO)
-                        .map_err(|e| format!("{what}: {e}"))?;
+                    // Filled, since transform threads fill a logs source's batches.
+                    let fill = reader.source.filler().expect("a logs source is filled");
+                    let batch = fill.fill(crate::io::next_batch_id(), max_rows, max_bytes).records;
                     // What the reader must carry: of the oldest it holds, up to its rows, the ones at its level, until
                     // the next would pass its bytes, which goes back with all after it.
                     if max_rows == 0 {
@@ -414,14 +411,10 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                         if !event.fields.is_empty() && event.fields.iter().all(|(_, v)| unwritable(v)) {
                             cov.reach("an event with fields of which none can be written");
                         }
-                        if record.offset != reader.next_offset || &*record.topic != LOGS_TOPIC || record.partition != 0
-                        {
-                            return Err(format!(
-                                "{what}: a record at {}/{}/{}, not at offset {}",
-                                record.topic, record.partition, record.offset, reader.next_offset
-                            ));
+                        let topic = record.text("__source.topic");
+                        if topic.as_deref() != Some(LOGS_TOPIC) {
+                            return Err(format!("{what}: a record of the topic {topic:?}"));
                         }
-                        reader.next_offset += 1;
                     }
                 }
             }

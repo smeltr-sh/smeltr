@@ -5,6 +5,7 @@
 // loader accepts, tag for tag.
 
 import type { OnboardProposal } from './api';
+import type { ByteSpan } from './errorMarks';
 import type { PipelineNames } from './pipelineNames';
 
 /** A field's declared type. `object` is a `Struct` and `arrayOfObjects` is
@@ -57,11 +58,10 @@ export function declaredTypeGroups(skips: boolean): TypeKey[][] {
 /** An object's own field takes a named type only. */
 export const OBJECT_FIELD_TYPE_GROUPS: TypeKey[][] = [PICKED_NAMED];
 
-/** A lookup output holds one value. `skip` is for a known table's column grid, where it leaves the column out. */
-export function lookupTypeGroups(grid: boolean): TypeKey[][] {
-  const one: TypeKey[] = ['str', 'i64', 'f64', 'bool', 'datetime'];
-  return grid ? [one, ['skip']] : [one];
-}
+/** A CSV or inline table's column holds one value, of a scalar type or `variant`, the type of a column given none. */
+export const LOOKUP_COLUMN_TYPE_GROUPS: TypeKey[][] = [
+  ['str', 'i64', 'f64', 'bool', 'datetime', 'variant'],
+];
 
 export function typeKey(ty: DataTypeSpec): TypeKey {
   switch (ty.kind) {
@@ -167,11 +167,11 @@ export const PROPOSED_FORMAT_NAMES: Record<NonNullable<OnboardProposal['format']
   combinedLog: 'combined access log',
 };
 
-/** Dots are Key/value's only way to nest, and a grok capture name is a path
- * by habit; a JSON or CSV key is one key. */
+/** A name the author types is a path, as in code: a CSV column, a grok
+ * capture. Dots are Key/value's only way to nest. A JSON key is data, one key. */
 export const SPLIT_DOTS_DEFAULT: Record<ParserKind['type'], boolean> = {
   json: false,
-  csv: false,
+  csv: true,
   keyValue: true,
   grok: true,
 };
@@ -200,21 +200,6 @@ export const MULTIPLICITY_LABELS: Record<Multiplicity, string> = {
   first: 'First match (fastest, table order)',
   all: 'All matches',
 };
-
-/** One matched table column (or, for MMDB, a dotted record path) mapped to
- * an output field, with its own miss default. An empty `default` is null
- * on a miss, never the empty string. */
-/** A lookup output's type: one value, so a named type or a datetime. `str` is the default and is not written. */
-export type LookupOutputType = Extract<DataTypeSpec, { kind: 'named' } | { kind: 'datetime' }>;
-
-export const STR_OUTPUT: LookupOutputType = { kind: 'named', name: 'str' };
-
-export interface LookupOutput {
-  source: string;
-  field: string;
-  default: string;
-  ty: LookupOutputType;
-}
 
 interface FunctionCommon {
   id: string;
@@ -246,7 +231,10 @@ export type Step =
       matchKind: MatchKind;
       multiplicity: Multiplicity;
       keyColumn: string;
-      outputs: LookupOutput[];
+      /** The object the outputs go under; `$`, the record. */
+      into: string;
+      /** Each column, or MMDB path, written at its own path under `into`. */
+      outputs: string[];
     })
   | (FunctionCommon & { type: 'unroll'; field: string; keepParentFields: boolean })
   | (FunctionCommon & {
@@ -338,6 +326,7 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
         matchKind: 'exact',
         multiplicity: 'best',
         keyColumn: '',
+        into: '$',
         outputs: [],
       };
     case 'unroll':
@@ -354,7 +343,7 @@ export function newStep(type: StepType, parseInput = '_raw'): Step {
   }
 }
 
-function dataTypeDto(ty: DataTypeSpec): unknown {
+export function dataTypeDto(ty: DataTypeSpec): unknown {
   if (ty.kind === 'named') return ty.name;
   if (ty.kind === 'skip') return 'skip';
   if (ty.kind === 'datetime')
@@ -434,12 +423,8 @@ export function stepToDto(step: Step): unknown {
         matchKind: step.matchKind,
         multiplicity: step.multiplicity,
         keyColumn: step.keyColumn,
-        outputs: step.outputs.map((o) => ({
-          source: o.source,
-          field: o.field,
-          default: o.default,
-          ...(o.ty.kind === 'named' && o.ty.name === 'str' ? {} : { type: dataTypeDto(o.ty) }),
-        })),
+        into: step.into.trim(),
+        outputs: step.outputs,
       };
     case 'unroll':
       return {
@@ -592,6 +577,61 @@ export function truncateSteps(steps: Step[], target: Step, includeTarget: boolea
   return null;
 }
 
+type IfStep = Extract<Step, { type: 'if' }>;
+
+/** Where a step sits: the list that holds it and its index there, and, inside a branch, the `if` that owns the list,
+ * which branch it is and where that `if` sits in turn. */
+export type Place = {
+  list: Step[];
+  index: number;
+  owner: { step: IfStep; branch: 'then' | 'else'; place: Place } | null;
+};
+
+/** Where `step` sits under `steps`, or `null` when it is not there. */
+export function placeOf(steps: Step[], step: Step, owner: Place['owner'] = null): Place | null {
+  for (let index = 0; index < steps.length; index++) {
+    const s = steps[index];
+    if (s === step) return { list: steps, index, owner };
+    if (s.type !== 'if') continue;
+    const here: Place = { list: steps, index, owner };
+    for (const branch of ['then', 'else'] as const) {
+      const found = placeOf(s[branch], step, { step: s, branch, place: here });
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** Moves `step` to `index` of `to`, as `index` counts before the step leaves its place. False, and nothing moves,
+ * where `to` is one of the branches inside the step, or the step is not under `steps`. */
+export function moveStep(steps: Step[], step: Step, to: Step[], index: number): boolean {
+  const from = placeOf(steps, step);
+  const inside = flatSteps([step]).some((s) => s.type === 'if' && (s.then === to || s.else === to));
+  if (!from || inside) return false;
+  from.list.splice(from.index, 1);
+  to.splice(from.list === to && from.index < index ? index - 1 : index, 0, step);
+  return true;
+}
+
+/** Moves `step` one place up (-1) or down (1) as an outline does: into an `if` it meets, through its `then` and
+ * `else`, and out past the `if` at either end. False where it is already first or last in the pipeline. */
+export function stepAside(steps: Step[], step: Step, by: -1 | 1): boolean {
+  const at = placeOf(steps, step);
+  if (!at) return false;
+  const { list, index, owner } = at;
+  const next = list[index + by];
+  if (next?.type === 'if') {
+    return moveStep(steps, step, by === 1 ? next.then : next.else, by === 1 ? 0 : next.else.length);
+  }
+  if (next) return moveStep(steps, step, list, by === 1 ? index + 2 : index - 1);
+  if (!owner) return false;
+  // At the end of a branch: on to the other branch, or out past the `if`.
+  const { step: parent, branch, place } = owner;
+  if (by === 1 && branch === 'then') return moveStep(steps, step, parent.else, 0);
+  if (by === -1 && branch === 'else') return moveStep(steps, step, parent.then, parent.then.length);
+  return moveStep(steps, step, place.list, by === 1 ? place.index + 1 : place.index);
+}
+
 /** Every step in the order an author reads them: an `if` before its branches, `then` before `else`. */
 export function flatSteps(steps: Step[]): Step[] {
   return steps.flatMap((s) =>
@@ -619,8 +659,9 @@ export function stepsRun(steps: Step[], target: Step, includeTarget: boolean): S
   return run;
 }
 
-/** Where the field a parser declares as `name` lands in the record: under the object its `into` names. */
-export function declaredPath(step: Extract<Step, { type: 'parser' }>, name: string): string {
+/** Where the field a parser declares, or a lookup writes, as `name` is in the record: under the object its `into`
+ * names. */
+export function declaredPath(step: { into: string }, name: string): string {
   const into = shownInto(step.into);
   return into ? `${into}.${name}` : name;
 }
@@ -654,14 +695,15 @@ export function stepName(step: Step, number: number, pipelineNames: PipelineName
 export type NumberedStep = { step: Step; number: number; name: string };
 
 /** What a step is made of, shown one line each, as a review compares them: an
- * eval's assignments, a rename's pairs, a removal's names, a code step's lines,
- * and any other step as a single line. */
-export function stepParts(step: Step, pipelineNames: PipelineNames): string[] {
+ * eval's assignments, a rename's pairs, a Remove step's names, a code step's lines,
+ * and any other step as a single line. An eval's targets and a rename's names
+ * are padded to `width`, which `partsWidth` gives to line up their `=` or `→`. */
+export function stepParts(step: Step, pipelineNames: PipelineNames, width = 0): string[] {
   switch (step.type) {
     case 'eval':
-      return step.assignments.map((a) => `${a.target || '…'} = ${a.expr || '…'}`);
+      return step.assignments.map((a) => `${(a.target || '…').padEnd(width)} = ${a.expr || '…'}`);
     case 'rename':
-      return step.pairs.map((p) => `${p.from || '…'} → ${p.to || '…'}`);
+      return step.pairs.map((p) => `${(p.from || '…').padEnd(width)} → ${p.to || '…'}`);
     case 'remove':
       return step.fields;
     case 'code':
@@ -671,8 +713,34 @@ export function stepParts(step: Step, pipelineNames: PipelineNames): string[] {
   }
 }
 
-/** What `step` does, in one line, a Call step naming the pipeline it runs by `pipelineNames`. */
+/** The width that lines up the `=` or `→` of every part `stepParts` gives `steps`. */
+export function partsWidth(steps: Step[]): number {
+  const lefts = steps.flatMap((s) =>
+    s.type === 'eval'
+      ? s.assignments.map((a) => a.target)
+      : s.type === 'rename'
+        ? s.pairs.map((p) => p.from)
+        : [],
+  );
+  return Math.max(0, ...lefts.map((l) => (l || '…').length));
+}
+
+/** The filter that limits `step` to some records, or `null` when it runs on every record. */
+export function stepFilter(step: Step): string | null {
+  if (step.type === 'if' || step.type === 'comment') return null;
+  const filter = step.filter.trim();
+  return filter === '' || filter === 'true' ? null : filter;
+}
+
+/** What `step` does, in one line, led by the filter that limits it to some records, a Call step naming the pipeline
+ * it runs by `pipelineNames`. */
 export function stepSummary(step: Step, pipelineNames: PipelineNames): string {
+  const filter = stepFilter(step);
+  return `${filter === null ? '' : `when ${filter}: `}${stepAction(step, pipelineNames)}`;
+}
+
+/** What `step` does, in one line, without its filter. */
+export function stepAction(step: Step, pipelineNames: PipelineNames): string {
   switch (step.type) {
     case 'if':
       return `if ${step.condition || '…'}`;
@@ -695,7 +763,7 @@ export function stepSummary(step: Step, pipelineNames: PipelineNames): string {
     case 'parser':
       return `${step.input || '_raw'} as ${PARSER_FORMAT_NAMES[step.kind.type]}${shownInto(step.into) ? ` into ${shownInto(step.into)}` : ''}${step.declared.length ? ` (${step.declared.length} declared)` : ''}`;
     case 'lookup':
-      return `${step.input || '…'} → ${step.outputs.map((o) => o.field || '…').join(', ') || '(no outputs)'}`;
+      return `${step.table || '…'}  ${step.input || '…'} → ${step.outputs.map((o) => declaredPath(step, o)).join(', ') || '(no outputs)'}`;
     case 'unroll':
       return `${step.field || '(no field)'}${step.keepParentFields ? ' (keeps parent fields)' : ''}`;
     case 'call':
@@ -967,20 +1035,9 @@ function dtoToStep(dto: unknown, where: string): Step {
     case 'lookup': {
       const id = str(o, 'id', where);
       const outputs = arr(o, 'outputs', where).map((out) => {
-        const oo = rec(out, `${where}.outputs`);
-        const ty =
-          oo.type === undefined ? STR_OUTPUT : dtoToDataType(oo.type, `${where}.outputs.type`);
-        if (ty.kind !== 'named' && ty.kind !== 'datetime') {
-          throw new PipelineJsonError(
-            `${where}.outputs.type: a lookup output is one value, not an array or an object`,
-          );
-        }
-        return {
-          source: str(oo, 'source', where),
-          field: str(oo, 'field', where),
-          default: optStr(oo, 'default'),
-          ty,
-        };
+        if (typeof out !== 'string')
+          throw new PipelineJsonError(`${where}: expected each of "outputs" to be a string`);
+        return out;
       });
       return {
         type: 'lookup',
@@ -993,6 +1050,7 @@ function dtoToStep(dto: unknown, where: string): Step {
             ? oneOf(o.multiplicity, MULTIPLICITIES, `${where}.multiplicity`)
             : 'best',
         keyColumn: optStr(o, 'keyColumn'),
+        into: typeof o.into === 'string' ? o.into : '$',
         outputs,
       };
     }
@@ -1060,10 +1118,12 @@ export interface PreviewError {
   step: string | null;
   function: number | null;
   assignmentIndex: number | null;
-  /** Which of the assignment's two boxes, `target` or `expr`, where the
-   * bundle's validation names one. A compile error names none: it is the
-   * expression's. */
+  /** The step's setting this is about, by its name in the file: one of the
+   * assignment's two boxes, `target` or `expr`, or `filter`, `condition` or
+   * `body`. */
   field?: string | null;
+  /** The part of `field`'s text at fault, where the compiler places it. */
+  span?: ByteSpan | null;
   message: string;
 }
 

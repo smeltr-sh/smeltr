@@ -8,10 +8,9 @@
 //! (including compile-time regex interning), and eval — agrees end to end.
 
 use smeltr::core::batch::Batch;
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use smeltr::core::column::{Column, DataType};
-use smeltr::core::id::FunctionId;
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{CompileError, PipelineConfig, Step};
 
@@ -23,7 +22,7 @@ fn compile_err(body: Vec<Step>) -> Vec<CompileError> {
         id: 0,
         name: "test".into(),
         body,
-        step_ids: Vec::new(),
+        step_ids: Default::default(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
@@ -629,6 +628,7 @@ fn regex_family_follows_javascript_end_to_end() {
         chars = split("abc", "");
         swapped = replaceFirst("2026-09", /(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>");
         wrapped = replaceFirst("abc", /b/, "[$&]");
+        suffixed = replaceAll("w=12", /w=(\d+)/, "$1px");
         "#,
     )]);
     let mut env = Env::new();
@@ -649,6 +649,7 @@ fn regex_family_follows_javascript_end_to_end() {
     assert_eq!(rows[0]["chars"], serde_json::json!(["a", "b", "c"]));
     assert_eq!(rows[0]["swapped"], "09/2026");
     assert_eq!(rows[0]["wrapped"], "a[b]c");
+    assert_eq!(rows[0]["suffixed"], "12px");
     b.reclaim(&mut env.pool);
 }
 
@@ -1311,7 +1312,7 @@ fn bracket_and_at_are_the_same_call_on_every_receiver() {
     let open = || vec![parser(0)];
     let closed = || vec![parser(0), code(1, "geo: {name: str} = geo as {name: str};")];
     let then = |mut steps: Vec<Step>, expr: &str| {
-        steps.push(code(steps.len() as FunctionId, &format!("out = {expr};")));
+        steps.push(code(u32::try_from(steps.len()).unwrap(), &format!("out = {expr};")));
         steps
     };
     // Each pair is the same call written both ways.

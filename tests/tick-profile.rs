@@ -1,7 +1,6 @@
 //! Where a batch's wall clock goes: polling the broker, running the
-//! pipeline, handing the result to the destination. Drives a real
-//! `runtime::Worker` over a real Kafka source and destination through
-//! `Worker::tick`, and reads the `smeltr_tick_*` phase counters the
+//! pipeline, handing the result to the destination. Drives
+//! `harness::tick::TickDriver` over a real Kafka source and destination, and reads the `smeltr_tick_*` phase counters the
 //! runtime records.
 //!
 //! Needs a broker (`KAFKA_TEST_BROKERS`) and skips otherwise. It prints a
@@ -13,22 +12,27 @@
 //! transform on separate threads over the same `step`s, so what this
 //! measures is each stage's cost, not the pair's overlap.
 
+use smeltr::core::id::DestId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::plan::topology::KafkaDestinationConfig;
-use smeltr::runtime::{DestinationTarget, Worker};
-use std::borrow::Cow;
+use smeltr::runtime::egress::Egress;
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
 fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
     smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test")
 }
 
+mod certs;
+#[allow(dead_code)]
+mod harness;
+#[allow(dead_code)]
 mod live;
 
 fn live_brokers(test_name: &str) -> Option<String> {
@@ -78,30 +82,37 @@ fn latin1_row(i: usize) -> Vec<u8> {
 }
 
 fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec<u8>) {
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.to_string(),
-            default_topic: topic.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
-        },
-        0,
+    let config = KafkaDestinationConfig {
+        payload: smeltr::plan::config::Payload::Record,
+        compression: smeltr::io::settings::Compression::None,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+        brokers: brokers.to_string(),
+        default_topic: topic.to_string(),
+        service: smeltr::io::settings::KafkaService::Kafka,
+        props: Default::default(),
+        avro: None,
+    };
+    let destination = DestinationConfig {
+        id: DestId::new(0),
+        name: "d".into(),
+        kind: DestinationKind::Kafka(config),
+        on_reject: smeltr::plan::config::Answer::Block,
+        tls: None,
+        stall_after: Duration::from_secs(30),
+    };
+    let dest = KafkaDestination::new(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .expect("producer");
     let rows: Vec<OwnedRecord> = (0..n)
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
-    dest.deliver(0, Cow::Owned(rows)).expect("deliver");
-    dest.flush().expect("flush");
+    dest.send(0, &rows).expect("deliver");
+    crate::harness::fake::answered(&dest, 1).expect("acknowledged");
 }
 
 /// A pipeline that parses and does a little work, so this measures more
@@ -197,14 +208,14 @@ impl Gate {
         }
     }
 
-    fn wait(&self, worker: &mut Worker) {
+    fn wait(&self, worker: &mut TickDriver) {
         use std::sync::atomic::Ordering;
         self.warmed.fetch_add(1, Ordering::SeqCst);
         while self.warmed.load(Ordering::SeqCst) < self.members {
             // The timeout is how late a member can see the last one arrive, and so how far apart the timed runs
             // can start. librdkafka counts whole milliseconds: less than one does not block, and the loop spins.
             worker
-                .reader
+                .reader()
                 .source
                 .keep_membership(Duration::from_millis(1))
                 .expect("keep membership");
@@ -221,35 +232,45 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     let registry = Arc::new(Metrics::new());
     let source = KafkaSource::new(
         match &system.topology.sources[0].kind {
-            smeltr::plan::topology::SourceKind::Kafka(k) => k,
+            smeltr::io::settings::SourceKind::Kafka(k) => k,
             _ => unreachable!(),
         },
+        system.topology.sources[0].tls.as_ref(),
         &Default::default(),
     )
     .expect("consumer");
 
+    // Each destination behind an egress queue, as a worker deploys it; kept until the profile ends.
+    let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "profile");
     let destinations = system
         .topology
         .destinations
         .iter()
-        .map(|d| DestinationTarget {
-            id: d.id,
-            name: d.name.clone(),
-            destination: smeltr::io::build_destination(
-                &d.kind,
-                d.id,
-                &d.name,
-                smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "profile"),
+        .map(|d| {
+            let destination = smeltr::io::build_destination(
+                d,
+                &crate::harness::queue_account(),
+                metrics.clone(),
                 &Default::default(),
                 None,
-            )
-            .expect("destination"),
-            on_reject: d.on_reject.clone(),
-            placement: d.kind.placement(),
+            );
+            let egress = Egress::start(
+                d.id,
+                &d.name,
+                destination.expect("destination"),
+                Duration::from_secs(30),
+                1 << 30,
+                crate::harness::account(1 << 30),
+                metrics.clone(),
+            );
+            let mut target = Target::of(d.id, egress).answering(d.on_reject.clone());
+            target.name = d.name.clone();
+            target.placement = d.kind.placement();
+            target
         })
         .collect();
 
-    let mut worker = Worker::new(
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         Box::new(source),
         topology,

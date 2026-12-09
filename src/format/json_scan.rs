@@ -61,7 +61,7 @@ pub struct Scratch<'d> {
     /// The keys of the object being copied at each depth.
     keys: Vec<Keys<Cow<'d, str>, ()>>,
     /// What the last document's read lost.
-    pub lost: Lost,
+    pub(crate) lost: Lost,
 }
 
 /// Parse `bytes` as one JSON document.
@@ -71,16 +71,11 @@ pub struct Scratch<'d> {
 pub fn parse_object<'d>(bytes: &'d [u8], scratch: &mut Scratch<'d>, sink: &mut impl Sink<'d>) -> bool {
     // One check of the whole row: checking each string costs more in calls than in bytes. Any byte that is not UTF-8
     // would fail the row anyway, inside a string or out.
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let Ok(text) = simdutf8::basic::from_utf8(bytes) else {
         scratch.lost = Lost::default();
         return false;
     };
-    let mut s = Scanner {
-        b: bytes,
-        t: text,
-        i: 0,
-        lost: Lost::default(),
-    };
+    let mut s = Scanner::of(text);
     s.skip_ws();
     let ok = s.peek() == Some(b'{') && scan_object(&mut s, scratch, sink, 0).is_ok() && {
         s.skip_ws();
@@ -100,6 +95,15 @@ struct Scanner<'a> {
 }
 
 impl<'a> Scanner<'a> {
+    fn of(t: &'a str) -> Scanner<'a> {
+        Scanner {
+            b: t.as_bytes(),
+            t,
+            i: 0,
+            lost: Lost::default(),
+        }
+    }
+
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.b.get(self.i).copied()
@@ -603,6 +607,13 @@ fn scan_number<'d>(s: &mut Scanner<'d>) -> Result<Tag<'d>, ()> {
     }
 }
 
+/// Returns the tag of `text` when the whole of `text` is one JSON number, with nothing around it, not even whitespace;
+/// otherwise `None`.
+pub(crate) fn number(text: &str) -> Option<Tag<'_>> {
+    let mut s = Scanner::of(text);
+    scan_number(&mut s).ok().filter(|_| s.i == text.len())
+}
+
 /// The number `s` is at, `-` or a digit, as its text, and whether it is float-shaped: a `.` or an exponent.
 fn number_text<'d>(s: &mut Scanner<'d>) -> Result<(&'d str, bool), ()> {
     let start = s.i;
@@ -651,7 +662,7 @@ fn number_text<'d>(s: &mut Scanner<'d>) -> Result<(&'d str, bool), ()> {
 /// the caller's own, such as an OTLP export or a HEC envelope, where `parse_object` hands a document's fields to a
 /// sink. It reads what `parse_object` reads, a trailing comma, raw control bytes and `\xHH` in a string among it, but
 /// a bare `NaN` or `Infinity` is no number here.
-pub struct Reader<'d> {
+pub(crate) struct Reader<'d> {
     s: Scanner<'d>,
     depth: u32,
     /// The container just opened has had no member yet, so its first takes no comma.
@@ -660,7 +671,7 @@ pub struct Reader<'d> {
 
 /// The document is no JSON, or nests past the bound.
 #[derive(Debug, PartialEq)]
-pub struct Malformed;
+pub(crate) struct Malformed;
 
 impl From<Malformed> for String {
     fn from(_: Malformed) -> String {
@@ -670,7 +681,7 @@ impl From<Malformed> for String {
 
 /// The value a reader is at. A container's opening is read: [`Reader::key`] or [`Reader::item`] reads on into it.
 #[derive(Debug, PartialEq)]
-pub enum Next<'d> {
+pub(crate) enum Next<'d> {
     Null,
     Bool(bool),
     /// A number as the document writes it, for the caller to read at the width it needs.
@@ -683,19 +694,16 @@ pub enum Next<'d> {
 impl<'d> Reader<'d> {
     /// `bytes`, at their first value. `Malformed` where they are not UTF-8: one check of the whole document, as
     /// `parse_object` makes.
-    pub fn new(bytes: &'d [u8]) -> Result<Reader<'d>, Malformed> {
-        Ok(Reader::of_str(std::str::from_utf8(bytes).map_err(|_| Malformed)?))
+    pub(crate) fn new(bytes: &'d [u8]) -> Result<Reader<'d>, Malformed> {
+        Ok(Reader::of_str(
+            simdutf8::basic::from_utf8(bytes).map_err(|_| Malformed)?,
+        ))
     }
 
     /// `text`, at its first value: for a document read in parts, each part from where the last one ended, without
     /// checking the whole again.
-    pub fn of_str(text: &'d str) -> Reader<'d> {
-        let s = Scanner {
-            b: text.as_bytes(),
-            t: text,
-            i: 0,
-            lost: Lost::default(),
-        };
+    pub(crate) fn of_str(text: &'d str) -> Reader<'d> {
+        let s = Scanner::of(text);
         Reader {
             s,
             depth: 0,
@@ -703,19 +711,14 @@ impl<'d> Reader<'d> {
         }
     }
 
-    /// The bytes read so far.
-    pub fn at(&self) -> usize {
-        self.s.i
-    }
-
     /// Whether nothing but whitespace is left.
-    pub fn end(&mut self) -> bool {
+    pub(crate) fn end(&mut self) -> bool {
         self.s.skip_ws();
         self.s.i == self.s.b.len()
     }
 
     /// The value the reader is at.
-    pub fn value(&mut self) -> Result<Next<'d>, Malformed> {
+    pub(crate) fn value(&mut self) -> Result<Next<'d>, Malformed> {
         self.s.skip_ws();
         let s = &mut self.s;
         let read = match s.peek() {
@@ -739,7 +742,7 @@ impl<'d> Reader<'d> {
     }
 
     /// The next key of the object open, with its `:` read, or `None` at the object's end.
-    pub fn key(&mut self) -> Result<Option<Cow<'d, str>>, Malformed> {
+    pub(crate) fn key(&mut self) -> Result<Option<Cow<'d, str>>, Malformed> {
         if !self.more(b'}')? {
             return Ok(None);
         }
@@ -754,7 +757,7 @@ impl<'d> Reader<'d> {
     }
 
     /// Whether the array open has another element, which [`Reader::value`] reads. `false` at the array's end.
-    pub fn item(&mut self) -> Result<bool, Malformed> {
+    pub(crate) fn item(&mut self) -> Result<bool, Malformed> {
         self.more(b']')
     }
 
@@ -781,7 +784,7 @@ impl<'d> Reader<'d> {
     }
 
     /// Whether the value the reader is at is `null`, read past it if so.
-    pub fn null(&mut self) -> Result<bool, Malformed> {
+    pub(crate) fn null(&mut self) -> Result<bool, Malformed> {
         self.s.skip_ws();
         if self.s.peek() != Some(b'n') {
             return Ok(false);
@@ -791,7 +794,7 @@ impl<'d> Reader<'d> {
     }
 
     /// Past the value the reader is at, whatever it holds.
-    pub fn skip(&mut self) -> Result<(), Malformed> {
+    pub(crate) fn skip(&mut self) -> Result<(), Malformed> {
         match self.value()? {
             Next::Object => {
                 while self.key()?.is_some() {
@@ -812,7 +815,7 @@ impl<'d> Reader<'d> {
     /// `null` member of an object is no entry, and of a key given twice the last value stands, in the first one's
     /// place. A `null` is a variant null. A number no f64 holds, `NaN`, `Infinity` or text that names no character
     /// refuses the value, which would otherwise lose it.
-    pub fn variant(&mut self, out: &mut Vec<u8>) -> Result<(), Malformed> {
+    pub(crate) fn variant(&mut self, out: &mut Vec<u8>) -> Result<(), Malformed> {
         self.s.skip_ws();
         (self.s.lost.non_finite, self.s.lost.replaced) = (false, false);
         let mut keys = Vec::new();
@@ -828,8 +831,17 @@ impl<'d> Reader<'d> {
         Ok(())
     }
 
+    /// The string the reader is at, read past it. `None`, with nothing read, where it is at another value.
+    pub(crate) fn string(&mut self) -> Result<Option<Cow<'d, str>>, Malformed> {
+        self.s.skip_ws();
+        if self.s.peek() != Some(b'"') {
+            return Ok(None);
+        }
+        scan_string(&mut self.s).map(Some).map_err(|()| Malformed)
+    }
+
     /// The value the reader is at, skipped, as the bytes the document writes it in.
-    pub fn raw(&mut self) -> Result<&'d [u8], Malformed> {
+    pub(crate) fn raw(&mut self) -> Result<&'d [u8], Malformed> {
         self.s.skip_ws();
         let start = self.s.i;
         self.skip()?;
@@ -840,6 +852,7 @@ impl<'d> Reader<'d> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::variant::Encoded;
     use crate::plan::tree;
 
     /// Every value at its name, flattened, last write winning per name: a sink that enters each object. A value is kept
@@ -902,7 +915,7 @@ mod tests {
     }
 
     fn decoded(got: Vec<(String, Vec<u8>)>) -> Vec<(String, Tag<'static>)> {
-        let decode = |b: Vec<u8>| tag::decode(Box::leak(b.into_boxed_slice())).expect("a value");
+        let decode = |b: Vec<u8>| tag::decode(Encoded::check(Box::leak(b.into_boxed_slice()))).expect("a value");
         got.into_iter().map(|(name, b)| (name, decode(b))).collect()
     }
 
@@ -934,7 +947,7 @@ mod tests {
             return None;
         }
         let bytes = Box::leak(sink.0.into_boxed_slice());
-        Some(sink.1.then(|| tag::decode(bytes)).flatten())
+        Some(sink.1.then(|| tag::decode(Encoded::check(bytes))).flatten())
     }
 
     #[test]
@@ -1202,12 +1215,7 @@ mod tests {
     #[test]
     fn a_string_with_no_escapes_borrows_from_the_input() {
         let borrowed = |text: &str| {
-            let mut s = Scanner {
-                b: text.as_bytes(),
-                t: text,
-                i: 0,
-                lost: Lost::default(),
-            };
+            let mut s = Scanner::of(text);
             matches!(scan_string(&mut s), Ok(Cow::Borrowed(_)))
         };
         assert_eq!(
@@ -1393,9 +1401,9 @@ mod tests {
 
     #[test]
     fn the_reader_copies_a_value_as_a_variant() {
-        fn shown(b: &[u8]) -> serde_json::Value {
+        fn shown(v: Encoded) -> serde_json::Value {
             use crate::core::variant::{self, Value as V};
-            match variant::read(b) {
+            match variant::read(v) {
                 V::Null => serde_json::Value::Null,
                 V::Bool(b) => b.into(),
                 V::I64(i) => i.into(),
@@ -1411,7 +1419,7 @@ mod tests {
             Reader::new(doc.as_bytes())
                 .unwrap()
                 .variant(&mut out)
-                .map(|()| shown(&out))
+                .map(|()| shown(Encoded::check(&out)))
         };
         assert_eq!(
             copied(r#"{"b":1,"a":[null,{}],"n":null,"b":2.5}"#),

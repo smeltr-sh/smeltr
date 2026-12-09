@@ -119,26 +119,19 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
-            "name": "fetchBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["128 MiB", "16 MiB", "256 MB"],
-            "what": "How much fetched input may wait in memory before it is processed. 4 MiB to 512 MiB."
-          },
-          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -254,7 +247,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["groupId", "fetchBytes", "encoding", "properties", "credentials"]
+            "settings": ["groupId", "encoding", "properties", "credentials"]
           }
         ]
       },
@@ -397,26 +390,19 @@
             ]
           },
           {
-            "name": "fetchBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["128 MiB", "16 MiB", "256 MB"],
-            "what": "How much fetched input may wait in memory before it is processed. 4 MiB to 512 MiB."
-          },
-          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -505,7 +491,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["authEndpoint", "fetchBytes", "encoding"]
+            "settings": ["authEndpoint", "encoding"]
           }
         ]
       },
@@ -616,21 +602,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -639,6 +625,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -647,7 +637,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -732,6 +722,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -747,15 +762,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -816,6 +831,12 @@
               "queueUrl",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -858,7 +879,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "AWSLogs/111122223333/CloudTrail/", "logs/2026/"],
-            "what": "Only objects whose key starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose key starts with it. Empty is the whole bucket."
           },
           {
             "name": "accessKeyId",
@@ -889,21 +910,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -912,6 +933,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -920,7 +945,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -995,7 +1020,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1020,6 +1045,27 @@
             "default": 60,
             "examples": [300, 30, 3600],
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
+          },
+          {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
           },
           {
             "name": "region",
@@ -1057,6 +1103,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -1072,15 +1143,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -1135,6 +1206,12 @@
               "prefix",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "format",
               "fields",
               "framing",
@@ -1153,6 +1230,7 @@
             "settings": [
               "start",
               "pollIntervalSecs",
+              "readWhen",
               "region",
               "endpoint",
               "roleArn",
@@ -1180,7 +1258,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "cloudaudit.googleapis.com/activity/", "logs/2026/"],
-            "what": "Only objects whose name starts with it. It does not start with `/`. Empty is the whole bucket."
+            "what": "Only objects whose name starts with it. Empty is the whole bucket."
           },
           {
             "name": "serviceAccountKey",
@@ -1198,21 +1276,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1221,6 +1299,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -1229,7 +1311,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -1304,7 +1386,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts an object, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1331,6 +1413,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`immediately`",
+            "examples": ["settled"],
+            "what": "When the source reads an object it lists. An object read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole objects or renames them into place."
+              },
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. An object still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the key's own cloud",
@@ -1342,15 +1445,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -1419,14 +1522,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "endpoint", "encoding"]
           }
         ]
       },
       {
         "type": "azureBlobList",
         "name": "Azure Blob Storage",
-        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it unchanged, since an append blob grows; one that changes after it is read is read again whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
+        "summary": "Reads each blob under a prefix of one container, found by listing it, split into records. A blob is read once two listings in a row find it the same, since an append blob grows. `readWhen` sets another wait. A blob that changes after it is read is read again, whole. One worker reads it. Use Azure Blob via Storage queue when the account can notify; otherwise delete or move each blob once it is delivered.",
         "settings": [
           {
             "name": "container",
@@ -1447,7 +1550,7 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "resourceId=/SUBSCRIPTIONS/", "logs/2026/"],
-            "what": "Only blobs whose name starts with it. It does not start with `/`. Empty is the whole container."
+            "what": "Only blobs whose name starts with it. Empty is the whole container."
           },
           {
             "name": "accessKey",
@@ -1512,21 +1615,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1535,6 +1638,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -1543,7 +1650,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -1618,7 +1725,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a blob, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1645,6 +1752,27 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a blob it lists. A blob read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole blobs or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A blob still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "endpoint",
             "type": "string",
             "absent": "the account's, in Azure's public cloud",
@@ -1666,15 +1794,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -1749,14 +1877,21 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "endpoint", "authEndpoint", "encoding"]
+            "settings": [
+              "start",
+              "pollIntervalSecs",
+              "readWhen",
+              "endpoint",
+              "authEndpoint",
+              "encoding"
+            ]
           }
         ]
       },
       {
         "type": "sftp",
         "name": "SFTP",
-        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it unchanged, since an upload may be under way; one that changes after it is read is read again whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
+        "summary": "Reads each file under a prefix of one directory on an SFTP server, its subdirectories included, found by listing it, split into records. A file is read once two listings in a row find it the same, since an upload may be under way. `readWhen` sets another wait. A file that changes after it is read is read again, whole. One worker reads it. A record's `__source.bucket` is the directory and its `__source.key` the file's path under it.",
         "settings": [
           {
             "name": "host",
@@ -1827,26 +1962,26 @@
             "type": "string",
             "default": "",
             "examples": ["app/", "incoming/", "logs/2026/"],
-            "what": "Only files whose path under `directory` starts with it. It does not start with `/`. Empty is every file under `directory`."
+            "what": "Only files whose path under `directory` starts with it. Empty is every file under `directory`."
           },
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How a file becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole file as one record, for a JSON document that a pipeline unrolls."
+                "what": "Gives the whole file as one record, for a JSON document that a pipeline unrolls. A file of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1855,6 +1990,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -1863,7 +2002,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -1915,7 +2054,7 @@
             "type": "string",
             "absent": "none",
             "examples": ["done/", "archive/2026/", "processed/app/"],
-            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`. It does not start with `/`, and ends in `/` when `prefix` does or is empty, and only then."
+            "what": "Where `move` puts a file under `directory`, in place of `prefix`. Only with `move`, and outside `prefix`."
           },
           {
             "name": "start",
@@ -1942,19 +2081,40 @@
             "what": "Seconds from the start of one listing to the start of the next. At least 1."
           },
           {
+            "name": "readWhen",
+            "type": "string",
+            "absent": "`unchanged`",
+            "examples": ["settled"],
+            "what": "When the source reads a file it lists. A file read while it is still being written is read only in part. With `keep`, it is read again whole once it changes, so the records already read arrive twice. With `delete` or `move`, it is removed once what was read is committed, so the source never reads the rest.",
+            "values": [
+              {
+                "value": "unchanged",
+                "what": "Reads it once two listings in a row find it the same."
+              },
+              {
+                "value": "immediately",
+                "what": "Reads it at once. For a writer that uploads whole files or renames them into place."
+              },
+              {
+                "value": "settled",
+                "what": "Reads it once a poll interval has passed since its last-modified time. A file still being written is read if the store's clock is a poll interval or more behind the worker's."
+              }
+            ]
+          },
+          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -2025,7 +2185,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["start", "pollIntervalSecs", "encoding"]
+            "settings": ["start", "pollIntervalSecs", "readWhen", "encoding"]
           }
         ]
       },
@@ -2114,21 +2274,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -2137,6 +2297,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -2145,7 +2309,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -2216,15 +2380,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -2345,21 +2509,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["object"],
             "what": "How an object becomes records.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -2368,6 +2532,10 @@
               {
                 "value": "fixed",
                 "what": "Reads the object as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
@@ -2376,7 +2544,7 @@
             "type": "string",
             "absent": "a record per line",
             "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
-            "what": "With `lines` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts XML events with no line ends between them. It needs a capture group and must not match the empty string."
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
           },
           {
             "name": "lengthPrefix",
@@ -2444,15 +2612,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["utf-8"],
-            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each record's encoding."
+                "what": "Detects each record's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every record as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -2691,32 +2859,89 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
-            "name": "records",
+            "name": "framing",
             "type": "string",
-            "default": "body",
-            "examples": ["array"],
-            "what": "Where an answer's records are.",
+            "absent": "object",
+            "examples": ["lines"],
+            "what": "How an answer becomes records.",
             "values": [
               {
-                "value": "body",
-                "what": "Gives the whole answer as one record."
-              },
-              {
                 "value": "lines",
-                "what": "Gives one record per line."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
-                "value": "array",
-                "what": "Gives one record per element of the JSON array at `recordsAt`."
+                "value": "object",
+                "what": "Gives the whole answer as one record. An answer of nothing but whitespace gives no record."
+              },
+              {
+                "value": "escapedLines",
+                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+              },
+              {
+                "value": "lengthPrefix",
+                "what": "Reads the answer as records, each carrying its own length where `lengthPrefix` says."
+              },
+              {
+                "value": "fixed",
+                "what": "Reads the answer as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
           {
-            "name": "recordsAt",
+            "name": "lineBreaker",
             "type": "string",
-            "absent": "the answer is the array",
-            "examples": ["/data", "/result/items"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `array` reads, such as `/data` or `/result/items`. An answer with nothing there, or `null`, holds no records. Only with `records` `array`."
+            "absent": "a record per line",
+            "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
+          },
+          {
+            "name": "lengthPrefix",
+            "type": "object",
+            "absent": "none",
+            "examples": [
+              {
+                "bytes": 4
+              },
+              {
+                "offset": 2,
+                "bytes": 2,
+                "order": "little",
+                "counts": "message"
+              }
+            ],
+            "what": "Where each record's length is, for framing `lengthPrefix`, and required there. `bytes` is the length's size, 1 to 8. `offset` is how many bytes of the record come before it, 0 if absent. `order` is `big`, the most significant byte first and the default, or `little`. `counts` is `rest`, the bytes after the length and the default, or `message`, the whole record, the length and what comes before it included (`message` is the value's name)."
+          },
+          {
+            "name": "fixedBytes",
+            "type": "integer",
+            "absent": "none",
+            "examples": [64, 512],
+            "what": "How many bytes every record is, for framing `fixed`, and required there."
+          },
+          {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
           },
           {
             "name": "followLinks",
@@ -2777,8 +3002,10 @@
               "privateKey",
               "tokenUrl",
               "issuer",
-              "records",
-              "recordsAt",
+              "framing",
+              "lineBreaker",
+              "lengthPrefix",
+              "fixedBytes",
               "followLinks",
               "sinceParam"
             ]
@@ -2794,7 +3021,8 @@
               "scope",
               "start",
               "sinceOverlapSecs",
-              "pollIntervalSecs"
+              "pollIntervalSecs",
+              "encoding"
             ]
           }
         ]
@@ -3410,39 +3638,96 @@
             "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`."
           },
           {
-            "name": "records",
+            "name": "framing",
             "type": "string",
-            "default": "body",
+            "absent": "object",
             "examples": ["lines"],
-            "what": "Where a request body's records are.",
+            "what": "How a request body becomes records.",
             "values": [
               {
-                "value": "body",
-                "what": "Gives the whole body as one record."
-              },
-              {
                 "value": "lines",
-                "what": "Gives one record per line."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
-                "value": "array",
-                "what": "Gives one record per element of the JSON array at `recordsAt`."
+                "value": "object",
+                "what": "Gives the whole body as one record. A body of nothing but whitespace gives no record."
+              },
+              {
+                "value": "escapedLines",
+                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+              },
+              {
+                "value": "lengthPrefix",
+                "what": "Reads the body as records, each carrying its own length where `lengthPrefix` says."
+              },
+              {
+                "value": "fixed",
+                "what": "Reads the body as records of `fixedBytes` bytes each."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
               }
             ]
           },
           {
-            "name": "recordsAt",
+            "name": "lineBreaker",
             "type": "string",
-            "absent": "the body is the array",
-            "examples": ["/events", "/records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `array` reads. A body with no array there is refused `400`. Only with `records` `array`."
+            "absent": "a record per line",
+            "examples": ["([\\r\\n]+)\\d{4}-", "</event>(\\s*)"],
+            "what": "With `lines` or `syslog` framing, and only then: where a record ends. Its first capture group is the break and is dropped: the bytes before it end a record, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how a record starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames XML events with no line ends between them. It needs a capture group and must not match the empty string."
+          },
+          {
+            "name": "lengthPrefix",
+            "type": "object",
+            "absent": "none",
+            "examples": [
+              {
+                "bytes": 4
+              },
+              {
+                "offset": 2,
+                "bytes": 2,
+                "order": "little",
+                "counts": "message"
+              }
+            ],
+            "what": "Where each record's length is, for framing `lengthPrefix`, and required there. `bytes` is the length's size, 1 to 8. `offset` is how many bytes of the record come before it, 0 if absent. `order` is `big`, the most significant byte first and the default, or `little`. `counts` is `rest`, the bytes after the length and the default, or `message`, the whole record, the length and what comes before it included (`message` is the value's name)."
+          },
+          {
+            "name": "fixedBytes",
+            "type": "integer",
+            "absent": "none",
+            "examples": [64, 512],
+            "what": "How many bytes every record is, for framing `fixed`, and required there."
+          },
+          {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
           },
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -3476,28 +3761,39 @@
         "fields": ["__source.name", "__source.type", "__source.remote", "__source.bytes"],
         "form": [
           {
-            "settings": ["port", "path", "tokens", "records", "recordsAt"]
+            "settings": [
+              "port",
+              "path",
+              "tokens",
+              "framing",
+              "lineBreaker",
+              "lengthPrefix",
+              "fixedBytes"
+            ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery", "encoding"]
           }
         ]
       },
       {
         "type": "hecReceiver",
         "name": "HEC receiver",
-        "summary": "Takes what Splunk HTTP Event Collector clients send to its port, at the paths Splunk serves: OpenTelemetry Collectors, Fluent Bit, logging libraries and other HEC clients. A Splunk forwarder's `httpout` posts S2S to `/services/collector/s2s`, which it takes; a forwarder sending with `tcpout` needs an S2S receiver. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. A request is answered `Success` only once every destination has its events. A sender whose token has `acknowledgement` names a channel and is given an `ackId` at once instead; `/services/collector/ack` reports it `true` once every destination has its events. Only the worker that gave an ID can report it, so a balancer must keep a channel on one worker. A full or blocked receiver answers code `9` with `Retry-After` at once. Each event is a record, filed under the `__source` fields its envelope names.",
+        "summary": "Takes what Splunk HTTP Event Collector clients send to its port, at the paths Splunk serves: OpenTelemetry Collectors, Fluent Bit, logging libraries and other HEC clients. A Splunk forwarder's `httpout` posts S2S to `/services/collector/s2s`, which it takes; a forwarder sending with `tcpout` needs an S2S receiver. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. A request is answered `Success` only once every destination has its records. A sender whose token has `acknowledgement` names a channel and is given an `ackId` at once instead; `/services/collector/ack` reports it `true` once every destination has its records. Only the worker that gave an ID can report it, so a balancer must keep a channel on one worker. A full or blocked receiver answers code `9` with `Retry-After` at once. Each event is a record, filed under the `__source` fields its envelope names.",
         "settings": [
           {
             "name": "port",
@@ -3578,9 +3874,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -3628,19 +3924,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
-              "sourcetypes",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["sourcetypes", "answerAfterDelivery"]
           }
         ]
       },
@@ -3724,14 +4022,14 @@
                 }
               }
             ],
-            "what": "Each sourcetype's name to its `lineBreaker`, where an event ends. Its first capture group is the break and is dropped: the bytes before it end an event, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how an event starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` cuts a stream of XML events with no line ends between them. It needs a capture group and must not match the empty string. A sourcetype not named, or named with no `lineBreaker` or with `([\\r\\n]+)`, is an event per line, a line ending at `\\n`, `\\r\\n` or a lone `\\r`. An event that arrives already broken is one record as it came."
+            "what": "Each sourcetype's name to its `lineBreaker`, where an event ends. Its first capture group is the break and is dropped: the bytes before it end an event, line ends and all, and the bytes after it start the next. What follows the group is kept, so the pattern can say how an event starts: `([\\r\\n]+)\\d{4}-` keeps a stack trace with the line that logged it, and `</event>(\\s*)` frames a stream of XML events with no line ends between them. It needs a capture group and must not match the empty string. A sourcetype not named, or named with no `lineBreaker` or with `([\\r\\n]+)`, is an event per line, a line ending at `\\n`, `\\r\\n` or a lone `\\r`. An event that arrives already broken is one record as it came."
           },
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest frame it reads, and the most one record holds, between 2048 and 67108864."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest frame it reads, and the most one record holds, at least 2048."
           },
           {
             "name": "maxConnections",
@@ -3772,12 +4070,12 @@
             "settings": ["port", "tokens", "sourcetypes"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
@@ -3873,9 +4171,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -3920,174 +4218,28 @@
             "settings": ["port", "signal", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
-          }
-        ]
-      },
-      {
-        "type": "syslogReceiver",
-        "name": "Syslog receiver",
-        "summary": "Takes what syslog senders send to its port, over TCP or UDP: rsyslog, syslog-ng, network devices and appliances. Messages are RFC 5424 or RFC 3164. Over TCP each is framed by its octet count or ended by a newline (RFC 6587). With `lineBreaker` set, it ends where the pattern breaks instead of at a newline. With a `certificate`, TCP is served over TLS (RFC 5425). Over UDP each datagram is one message (RFC 5426), served without TLS. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. Syslog carries no token, so a receiver admits senders by the networks in `allowFrom`, by a certificate that chains to its `trustedAuthorities` or is named in `senderFingerprints`, or both; over UDP by `allowFrom` alone. Syslog has no acknowledgement: delivery is best-effort. What a connection carries when it is cut, and what a worker holds when it stops, is lost. A full or blocked receiver stops reading TCP, so the sender's TCP window fills and the sender buffers or drops by its own rules. It drops a datagram that arrives while it is full or blocked, and counts it in `smeltr_source_dropped_total`. Each message is a record whose `_raw` is the message as sent, its PRI header included; a pipeline parses the header.",
-        "settings": [
-          {
-            "name": "port",
-            "type": "integer",
-            "required": true,
-            "examples": [6514, 1514],
-            "what": "The port it listens on. Every worker of the group binds it, so no two receivers of one `transport` share one; a TCP and a UDP receiver may."
-          },
-          {
-            "name": "transport",
-            "type": "string",
-            "default": "tcp",
-            "examples": ["udp"],
-            "what": "What senders send over.",
-            "values": [
-              {
-                "value": "tcp",
-                "what": "Takes connections, under TLS when it names a `certificate`. A full receiver stops reading, which slows the sender."
-              },
-              {
-                "value": "udp",
-                "what": "Takes datagrams, one message each, for senders that send only UDP. No TLS, and nothing slows a sender: a datagram that arrives while the receiver is full or blocked is dropped and counted in `smeltr_source_dropped_total`. It needs `allowFrom`."
-              }
-            ]
-          },
-          {
-            "name": "allowFrom",
-            "type": "list of strings",
-            "absent": "every address TLS admits",
-            "examples": [["10.0.0.0/8"], ["10.20.0.0/16", "192.168.1.20", "fd00::/8"]],
-            "what": "The networks a sender may connect from: CIDR blocks such as `10.0.0.0/8`, or single addresses. A connection from anywhere else is closed before any of it is read, and a datagram from anywhere else is dropped. Without it, a TCP receiver needs `trustedAuthorities`, and admits every sender whose certificate chains to one of them. A UDP receiver needs it. A datagram's source address is whatever its sender writes, so over UDP it admits whoever can reach the port and claim an address in these networks."
-          },
-          {
-            "name": "certificate",
-            "type": "certificate",
-            "absent": "plain TCP",
-            "examples": ["syslog-tls"],
-            "what": "The certificate it serves TLS with (RFC 5425), named from the list on [Admin → Certificates](/docs/certificates). Workers serve its newest version. A UDP receiver takes none."
-          },
-          {
-            "name": "trustedAuthorities",
-            "type": "string",
-            "absent": "none",
-            "examples": [
-              "-----BEGIN CERTIFICATE-----\nMIIBhDCCASmgAwIBAgIUZAaV9QTvnJj88o800He588CBFRcwCgYIKoZIzj0EAwIw\nFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMB4XDTI2MTAyNjAxMDMxNFoXDTM2MTAy\nMzAxMDMxNFowFzEVMBMGA1UEAwwMQ29ycCBSb290IENBMFkwEwYHKoZIzj0CAQYI\nKoZIzj0DAQcDQgAEukst88OovYTRwnmDGBDPJ7t7A3JVqGBfy9kduBaRU+xhndjg\nb+ymdhWsxiSGfC00cCGWSP105sGhXy47N56DsaNTMFEwHQYDVR0OBBYEFHspfsHw\n15y915HXdMYei/PzHUS5MB8GA1UdIwQYMBaAFHspfsHw15y915HXdMYei/PzHUS5\nMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAKGwlZsJQTe61ott\nwyiBkaSP0nCAil4HYOLmNWtCeI4sAiEAhpB2e9BaMRTHOQsjDUx6GeQxmnUU9qON\nSfMq/AxFdOY=\n-----END CERTIFICATE-----"
-            ],
-            "what": "Trusted authorities a sender's certificate must chain to, as PEM. With any, every sender must present a certificate. A UDP receiver takes none."
-          },
-          {
-            "name": "senderFingerprints",
-            "type": "list of strings",
-            "absent": "none",
-            "examples": [
-              [
-                "sha-256:95:D0:AB:F2:0B:03:56:1B:05:63:45:81:60:EE:0E:13:28:0E:FB:DE:85:59:7E:16:97:99:24:0A:56:B3:FC:6C"
-              ]
-            ],
-            "what": "Senders it admits by their own certificate, whoever issued it: each the certificate's fingerprint as RFC 5425 writes one, `sha-256:` or `sha-1:` then its hash in hex bytes joined by colons. With any, every sender must present a certificate. The certificate's dates are not checked, so a sender stays admitted after its certificate expires until its fingerprint is removed. A UDP receiver takes none."
-          },
-          {
-            "name": "senderNames",
-            "type": "list of strings",
-            "absent": "none",
-            "examples": [["*.example.com", "syslog-1.example.org"]],
-            "what": "Of the senders whose certificate chains to `trustedAuthorities`, only those issued to one of these hosts: by the certificate's DNS names, or its common name where it has none. `*.example.com` stands for any one host in example.com. Needs `trustedAuthorities`. A UDP receiver takes none."
-          },
-          {
-            "name": "maxRequestBytes",
-            "type": "integer",
-            "default": 10485760,
-            "examples": [65536, 1048576],
-            "what": "The largest message it keeps, between 2048 and 67108864. A larger one is cut to this size."
-          },
-          {
-            "name": "maxConnections",
-            "type": "integer",
-            "absent": "as many as the worker's open-file limit leaves room for, shared with its other receivers",
-            "examples": [1000, 100000],
-            "what": "The most connections it holds open on each worker, between 1 and 1000000. When it holds that many, a new connection takes the place of the one idle longest, if that one has been idle a minute. Otherwise the new one is closed. TCP only."
-          },
-          {
-            "name": "maxConnectionsPerSender",
-            "type": "integer",
-            "absent": "as many as `maxConnections`",
-            "examples": [10],
-            "what": "The most connections it holds from one address, between 1 and `maxConnections`. Past it, a new connection takes the place of that address's connection idle longest, if that one has been idle a minute; otherwise the new one is closed. Absent, one sender may take them all. Behind a balancer or NAT every sender comes from one address, so this limits them all together: set it only against a sender that takes the room others need. TCP only."
-          },
-          {
-            "name": "idleTimeoutSecs",
-            "type": "integer",
-            "absent": "none",
-            "examples": [600],
-            "what": "Closes a connection that sends nothing this long while the receiver waits on it. Absent, an idle connection stays open as long as there is room. Some senders lose the first message they write to a connection the receiver closed. TCP only."
-          },
-          {
-            "name": "encoding",
-            "type": "string",
-            "default": "auto",
-            "examples": ["windows-1252"],
-            "what": "How a message's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8` or `windows-1252`. Syslog over TCP names no charset, and an older sender may write Latin-1.",
-            "values": [
-              {
-                "value": "auto",
-                "what": "Detects each message's encoding."
-              },
-              {
-                "value": "utf-8",
-                "what": "Decodes every message as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
-              },
-              {
-                "value": "none",
-                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
-              }
-            ]
-          },
-          {
-            "name": "lineBreaker",
-            "type": "string",
-            "absent": "a message per line",
-            "examples": ["(\\x00)", "()CEF:0\\|"],
-            "what": "Where a message ends. The first capture group is required and will be dropped. E.g. `(\\x00)` ends a message at a NUL, and `()CEF:0\\|` starts a new one at each CEF record. TCP only."
-          }
-        ],
-        "fields": ["__source.name", "__source.type", "__source.remote", "__source.bytes"],
-        "form": [
-          {
-            "settings": ["port", "transport", "allowFrom"]
           },
           {
             "section": "Advanced",
-            "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
-              "maxRequestBytes",
-              "maxConnections",
-              "maxConnectionsPerSender",
-              "idleTimeoutSecs",
-              "encoding",
-              "lineBreaker"
-            ]
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
       {
         "type": "socketReceiver",
         "name": "Socket receiver",
-        "summary": "Takes what senders send to its port over TCP or UDP, in a protocol of their own: lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut, and what a worker holds when it stops, is lost.",
+        "summary": "Takes what senders send to its port over TCP or UDP: syslog, or a protocol of their own such as lines, length-prefixed binary messages, or messages of a fixed size. Over TCP `framing` says where each message ends. Delivery is best-effort: what a connection carries when it is cut, and what a worker holds when it stops, is lost.",
         "settings": [
           {
             "name": "port",
@@ -4116,21 +4268,21 @@
           {
             "name": "framing",
             "type": "string",
-            "default": "lines",
+            "absent": "lines",
             "examples": ["lengthPrefix"],
-            "what": "Where one message ends and the next starts. TCP only: over UDP a datagram is a message.",
+            "what": "Where one message ends and the next starts. Over UDP a datagram is a message, so only `syslog` may be set there.",
             "values": [
               {
                 "value": "lines",
-                "what": "Gives one record per line, or per piece `lineBreaker` cuts."
+                "what": "Gives one record per line, or per piece `lineBreaker` frames."
               },
               {
                 "value": "object",
-                "what": "Gives all a sender sends before it hangs up as one record."
+                "what": "Gives all a sender sends before it hangs up as one record. A stream of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -4139,6 +4291,10 @@
               {
                 "value": "fixed",
                 "what": "Gives one record per `fixedBytes` bytes."
+              },
+              {
+                "value": "syslog",
+                "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it. A sender may mix them. Over UDP, one record per datagram, a line end that closes it dropped."
               }
             ]
           },
@@ -4147,7 +4303,7 @@
             "type": "string",
             "absent": "a message per line",
             "examples": ["(\\x00)", "()CEF:0\\|"],
-            "what": "Where a message ends, for framing `lines`. The first capture group is required and will be dropped. E.g. `(\\x00)` ends a message at a NUL. TCP only."
+            "what": "Where a message ends, for framing `lines` or `syslog`. The first capture group is required and will be dropped. E.g. `(\\x00)` ends a message at a NUL. TCP only."
           },
           {
             "name": "lengthPrefix",
@@ -4217,9 +4373,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
+            "default": 67108864,
             "examples": [65536, 1048576],
-            "what": "The largest message it keeps, between 2048 and 67108864. A larger one is cut to this size."
+            "what": "The largest message it keeps, at least 2048. A larger one is cut to this size."
           },
           {
             "name": "maxConnections",
@@ -4247,15 +4403,15 @@
             "type": "string",
             "default": "auto",
             "examples": ["none"],
-            "what": "How a message's bytes become `_raw`'s text: `auto`, `none`, or a WHATWG encoding label other than the replacement ones, such as `utf-8` or `windows-1252`. A binary protocol takes `none`.",
+            "what": "How a message's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8` or `windows-1252`. A binary protocol takes `none`.",
             "values": [
               {
                 "value": "auto",
-                "what": "Detects each message's encoding."
+                "what": "Detects each message's text encoding."
               },
               {
                 "value": "utf-8",
-                "what": "Decodes every message as UTF-8, as any other label decodes as its own encoding. Bytes that do not decode become U+FFFD."
+                "what": "Decodes every message as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
               },
               {
                 "value": "none",
@@ -4278,18 +4434,21 @@
             ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
-              "idleTimeoutSecs",
-              "encoding"
+              "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["encoding"]
           }
         ]
       },
@@ -4359,9 +4518,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`, which a sender may drop."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`, which a sender may drop."
           },
           {
             "name": "answerAfterDelivery",
@@ -4398,25 +4557,28 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
       {
         "type": "elasticReceiver",
         "name": "Elasticsearch receiver",
-        "summary": "Takes what Beats, Fluent Bit and other Elasticsearch clients send to Elasticsearch's Bulk API at its port. It serves `POST` and `PUT` of `/_bulk` and `/{index}/_bulk`. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. Each `index` or `create` action's document is a record, as sent, with the index, `_id` and `pipeline` its action names as `__source` fields. A request is answered only once every destination has its documents, with an item per action, so a sender that retries an unanswered request loses nothing. An `update` or `delete`, or a document that is not a JSON object, is answered `400` in its own item and not taken. A full or blocked receiver answers `429` with `Retry-After` at once, which a sender may retry. It serves no templates or lifecycle policies, so set `setup.template.enabled: false` and `setup.ilm.enabled: false` on a Beat.",
+        "summary": "Takes what Beats, Fluent Bit and other Elasticsearch clients send to Elasticsearch's Bulk API at its port. It serves `POST` and `PUT` of `/_bulk` and `/{index}/_bulk`. Every worker of the group listens, and a sender, or a balancer in front of the workers, picks one. Each `index` or `create` action's document is a record, as sent, with the index, `_id` and `pipeline` its action names as `__source` fields. A request is answered only once every destination has its records, with an item per action, so a sender that retries an unanswered request loses nothing. An `update` or `delete` is answered `400` in its own item and not taken. A full or blocked receiver answers `429` with `Retry-After` at once, which a sender may retry. It serves no templates or lifecycle policies, so set `setup.template.enabled: false` and `setup.ilm.enabled: false` on a Beat.",
         "settings": [
           {
             "name": "port",
@@ -4479,9 +4641,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`, so set a sender's bulk size below it."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`, so set a sender's bulk size below it."
           },
           {
             "name": "answerAfterDelivery",
@@ -4526,18 +4688,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       }
@@ -4628,15 +4793,15 @@
         "type": "string",
         "absent": "`escape`",
         "examples": ["refuse"],
-        "what": "What a `bytes` object does with a record holding a line break. Only with format `bytes`.",
+        "what": "Whether a `text` or `bytes` object has its newlines escaped or refused. Only with format `text` or `bytes`.",
         "values": [
           {
             "value": "escape",
-            "what": "Writes `\\`, newline and carriage return as `\\\\`, `\\n` and `\\r`, which a source with framing `escapedLines` reverses."
+            "what": "Keeps each record on one line by writing a newline as `\\n`, a carriage return as `\\r` and a backslash as `\\\\`."
           },
           {
             "value": "refuse",
-            "what": "Refuses the record."
+            "what": "Refuses a record that holds a line break."
           }
         ]
       },
@@ -4656,6 +4821,34 @@
             "what": "Native `variant`."
           }
         ]
+      },
+      {
+        "name": "otherKeys",
+        "type": "string",
+        "absent": "`column`",
+        "examples": ["drop"],
+        "what": "What is written of the keys an object holds that no field declares. Only with format `parquet`, `avro` or `csv`.",
+        "values": [
+          {
+            "value": "column",
+            "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+          },
+          {
+            "value": "each",
+            "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+          },
+          {
+            "value": "drop",
+            "what": "Leaves them out."
+          }
+        ]
+      },
+      {
+        "name": "otherKeysColumn",
+        "type": "string",
+        "absent": "`rest`",
+        "examples": ["extra"],
+        "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `parquet`, `avro` or `csv`."
       },
       {
         "name": "compression",
@@ -4687,6 +4880,13 @@
         ]
       },
       {
+        "name": "compressionLevel",
+        "type": "integer",
+        "absent": "the codec's default: 1 for gzip (6 in a parquet file), 3 for zstd",
+        "examples": [3],
+        "what": "How hard the codec works: a higher level is slower and compresses more. gzip takes 0 to 3, or 1 to 9 in a parquet file, and zstd 1 to 22. snappy, lz4 and none take no level."
+      },
+      {
         "name": "inFlight",
         "type": "integer",
         "default": 4,
@@ -4696,23 +4896,16 @@
       {
         "name": "maxObjectBytes",
         "type": "size",
-        "default": "64 MiB",
+        "default": "512 MiB",
         "examples": ["128 MiB", "2 GiB", "32 MB"],
         "what": "The largest file it writes, compressed. Set it to what the tools that read the files handle best. 64 KiB to 64 GiB."
-      },
-      {
-        "name": "bufferBytes",
-        "type": "size",
-        "absent": "256 MiB",
-        "examples": ["1 GiB", "4 GiB"],
-        "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
       },
       {
         "name": "stallAfterSecs",
         "type": "integer",
         "default": 30,
         "examples": [60, 120],
-        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 120, and at least 15 on SFTP."
+        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 3600, and at least 15 on SFTP."
       },
       {
         "name": "fileIntervalSecs",
@@ -4787,6 +4980,34 @@
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
           },
           {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
+          },
+          {
             "name": "field",
             "type": "string",
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
@@ -4846,6 +5067,13 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "the codec's default: 6 for gzip, 3 for zstd, 0 for lz4",
+            "examples": [9],
+            "what": "How hard the codec works: a higher level is slower and compresses more. gzip takes 1 to 9, zstd 1 to 12 and lz4 0 to 12. snappy and none take no level."
+          },
+          {
             "name": "acks",
             "type": "string",
             "default": "all",
@@ -4867,18 +5095,18 @@
             ]
           },
           {
+            "name": "idempotent",
+            "type": "bool",
+            "default": false,
+            "examples": [true],
+            "what": "Keeps each partition's records in order, and stops the client's own retries from writing a record twice. Needs acks all, and sends at most five requests at a time to each broker, which slows delivery to a distant broker."
+          },
+          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver before it counts as stalled. 1 to 120."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["256 MiB", "16 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
             "name": "properties",
@@ -4919,6 +5147,8 @@
               "defaultTopic",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field",
               "certificate",
               "trustedAuthorities",
@@ -4929,9 +5159,10 @@
             "section": "Delivery and client properties",
             "settings": [
               "compression",
+              "compressionLevel",
               "acks",
+              "idempotent",
               "stallAfterSecs",
-              "bufferBytes",
               "properties",
               "credentials"
             ]
@@ -5056,6 +5287,34 @@
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
           },
           {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
+          },
+          {
             "name": "field",
             "type": "string",
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
@@ -5080,18 +5339,18 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 6",
+            "examples": [9],
+            "what": "How hard gzip works: a higher level is slower and compresses more. 1 to 9; none takes no level."
+          },
+          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver before it counts as stalled. 1 to 120."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["256 MiB", "16 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           }
         ],
         "reads": ["__destination.topic"],
@@ -5107,12 +5366,14 @@
               "managedIdentityClientId",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field"
             ]
           },
           {
             "section": "Delivery",
-            "settings": ["authEndpoint", "compression", "stallAfterSecs", "bufferBytes"]
+            "settings": ["authEndpoint", "compression", "compressionLevel", "stallAfterSecs"]
           }
         ]
       },
@@ -5133,7 +5394,9 @@
             "type": "map",
             "absent": "none",
             "examples": [
-              { "us-east-1a": "https://es-a.example.com:9200" },
+              {
+                "us-east-1a": "https://es-a.example.com:9200"
+              },
               {
                 "us-east-1a": "https://es-a.example.com:9200",
                 "us-east-1b": "https://es-b.example.com:9200"
@@ -5226,7 +5489,31 @@
             "type": "string",
             "absent": "`__destination.id`",
             "examples": ["event.id", "request_id"],
-            "what": "The row field each document's ID is read from. A row with no ID gets one Elasticsearch generates."
+            "what": "The record field each document's ID is read from. A record with no ID gets one Elasticsearch generates."
+          },
+          {
+            "name": "compression",
+            "type": "string",
+            "default": "none",
+            "examples": ["gzip"],
+            "what": "How it compresses each request body.",
+            "values": [
+              {
+                "value": "none",
+                "what": "Sends it uncompressed."
+              },
+              {
+                "value": "gzip",
+                "what": "Compresses each body and sends it with `Content-Encoding: gzip`."
+              }
+            ]
+          },
+          {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
           },
           {
             "name": "inFlight",
@@ -5243,18 +5530,11 @@
             "what": "The most one bulk request carries. A record larger than this still goes as a single record. 64 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one bulk request if that is larger",
-            "examples": ["256 MiB", "128 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one bulk request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, every retry included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before it counts as stalled. 1 to 3600."
           },
           {
             "name": "sniff",
@@ -5290,9 +5570,10 @@
             "section": "Advanced",
             "settings": [
               "idField",
+              "compression",
+              "compressionLevel",
               "inFlight",
               "maxBulkBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls",
               "sniff",
@@ -5321,7 +5602,9 @@
             "type": "map",
             "absent": "none",
             "examples": [
-              { "us-east-1a": "https://splunk-a.example.com:8088" },
+              {
+                "us-east-1a": "https://splunk-a.example.com:8088"
+              },
               {
                 "us-east-1a": "https://splunk-a.example.com:8088",
                 "us-east-1b": "https://splunk-b.example.com:8088"
@@ -5456,6 +5739,30 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
+            "name": "compression",
+            "type": "string",
+            "default": "none",
+            "examples": ["gzip"],
+            "what": "How it compresses each request body.",
+            "values": [
+              {
+                "value": "none",
+                "what": "Sends it uncompressed."
+              },
+              {
+                "value": "gzip",
+                "what": "Compresses each body and sends it with `Content-Encoding: gzip`."
+              }
+            ]
+          },
+          {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -5470,18 +5777,11 @@
             "what": "The most one request carries. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, its acknowledgement included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, its acknowledgement included, before it counts as stalled. 1 to 3600."
           }
         ],
         "reads": ["__destination.index"],
@@ -5505,7 +5805,14 @@
           },
           {
             "section": "Advanced",
-            "settings": ["inFlight", "maxRequestBytes", "bufferBytes", "stallAfterSecs", "zoneUrls"]
+            "settings": [
+              "compression",
+              "compressionLevel",
+              "inFlight",
+              "maxRequestBytes",
+              "stallAfterSecs",
+              "zoneUrls"
+            ]
           }
         ]
       },
@@ -5529,7 +5836,9 @@
             "type": "map",
             "absent": "none",
             "examples": [
-              { "us-east-1a": "https://intake-a.example.com/v1/logs" },
+              {
+                "us-east-1a": "https://intake-a.example.com/v1/logs"
+              },
               {
                 "us-east-1a": "https://intake-a.example.com/v1/logs",
                 "us-east-1b": "https://intake-b.example.com/v1/logs"
@@ -5571,7 +5880,7 @@
               },
               {
                 "value": "text",
-                "what": "Writes one field's text, from `field`. Under body `lines` it writes each line break in the text as `\\n`; under `jsonArray` it writes each as a JSON string."
+                "what": "Writes one field's text, from `field`. Under body `lines` each record stays one line, with newlines escaped or refused; under `jsonArray` it writes each text as a JSON string."
               },
               {
                 "value": "bytes",
@@ -5585,6 +5894,23 @@
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
             "examples": ["message"],
             "what": "The field each `text` or `bytes` record writes. Only with format `text` or `bytes`."
+          },
+          {
+            "name": "newlines",
+            "type": "string",
+            "absent": "`escape`",
+            "examples": ["refuse"],
+            "what": "Whether `text` under body `lines` has its newlines escaped or refused. Only with format `text` and body `lines`.",
+            "values": [
+              {
+                "value": "escape",
+                "what": "Keeps each record on one line by writing a newline as `\\n`, a carriage return as `\\r` and a backslash as `\\\\`."
+              },
+              {
+                "value": "refuse",
+                "what": "Refuses a record that holds a line break."
+              }
+            ]
           },
           {
             "name": "headers",
@@ -5656,6 +5982,13 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -5670,24 +6003,17 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
         "form": [
           {
-            "settings": ["url", "body", "format", "field", "headers", "credentials"]
+            "settings": ["url", "body", "format", "field", "newlines", "headers", "credentials"]
           },
           {
             "section": "Advanced",
@@ -5696,9 +6022,9 @@
               "trustedAuthorities",
               "trustPublic",
               "compression",
+              "compressionLevel",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls"
             ]
@@ -5813,18 +6139,11 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 1 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -5849,7 +6168,6 @@
               "trustPublic",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs"
             ]
           }
@@ -5858,7 +6176,7 @@
       {
         "type": "prometheus",
         "name": "Prometheus remote_write",
-        "summary": "Sends each record as a sample over remote_write 1.0 or 2.0 to any store that takes it. A record is a sample in the record a Prometheus receiver gives: `name`, `value`, `time`, and `attributes`, its labels; or, with `type` `exponentialHistogram`, a native histogram, or with `histogram`, one of explicit bounds sent as a classic histogram, as a Prometheus receiver gives one or an OTLP receiver its point. A record's `exemplars` go as its series' exemplars. A record of no `time` and no `value` is a family's metadata. Records of one series in a request go oldest first. It sends one request at a time, so a series lands in order. A record that is no sample is refused naming why; a NaN or infinite value arrives as none, so such a record is refused.",
+        "summary": "Sends each record as a sample over remote_write 1.0 or 2.0 to any store that takes it. A record is a sample in the record a Prometheus receiver gives: `name`, `value`, `time`, and `attributes`, its labels; or, with `type` `exponentialHistogram`, a native histogram, or with `histogram`, one of explicit bounds sent as a classic histogram, as a Prometheus receiver gives one or an OTLP receiver its point. A record's `exemplars` go as its series' exemplars. A record of no `time` and no `value` is a family's metadata. Records of one series in a request go oldest first. Requests go side by side, so a store takes a series' samples that arrive out of order only within its out-of-order window. A record that is no sample is refused naming why; a NaN or infinite value arrives as none, so such a record is refused.",
         "settings": [
           {
             "name": "url",
@@ -5869,6 +6187,21 @@
               "https://mimir.example.com/api/v1/push"
             ],
             "what": "The store's remote_write endpoint, `http://` or `https://`. It sends a credential only over `https://`, or to localhost."
+          },
+          {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write"
+              },
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write",
+                "us-east-1b": "https://prometheus-b.example.com/api/v1/write"
+              }
+            ],
+            "what": "An address per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`."
           },
           {
             "name": "version",
@@ -5933,6 +6266,13 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
+            "name": "inFlight",
+            "type": "integer",
+            "default": 4,
+            "examples": [8, 1, 16],
+            "what": "How many requests it sends at once to start with. 1 to 64."
+          },
+          {
             "name": "maxRequestBytes",
             "type": "size",
             "default": "1 MiB",
@@ -5940,18 +6280,11 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -5965,9 +6298,10 @@
               "certificate",
               "trustedAuthorities",
               "trustPublic",
+              "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]
@@ -5983,6 +6317,21 @@
             "required": true,
             "examples": ["https://otel-collector.example.com:4318"],
             "what": "The OTLP endpoint, `http://` or `https://`. Each request goes to the signal's path added to this URL: `/v1/logs`, `/v1/metrics` or `/v1/traces`. It sends a credential only over `https://`, or to localhost."
+          },
+          {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318"
+              },
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318",
+                "us-east-1b": "https://otel-collector-b.example.com:4318"
+              }
+            ],
+            "what": "An endpoint per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`, with the signal's path added as it is to `url`."
           },
           {
             "name": "signal",
@@ -6072,6 +6421,13 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -6086,18 +6442,11 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to deliver, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6112,10 +6461,11 @@
               "trustedAuthorities",
               "trustPublic",
               "compression",
+              "compressionLevel",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]
@@ -6191,6 +6541,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -6248,11 +6623,19 @@
               "bucket",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "prefix",
               "format",
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6268,10 +6651,10 @@
               "authEndpoint",
               "kmsKeyId",
               "compression",
+              "compressionLevel",
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6353,6 +6736,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6363,10 +6748,10 @@
             "settings": [
               "endpoint",
               "compression",
+              "compressionLevel",
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6518,6 +6903,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6529,10 +6916,10 @@
               "endpoint",
               "authEndpoint",
               "compression",
+              "compressionLevel",
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6624,16 +7011,18 @@
               "format",
               "field",
               "newlines",
-              "variant"
+              "variant",
+              "otherKeys",
+              "otherKeysColumn"
             ]
           },
           {
             "section": "Delivery",
             "settings": [
               "compression",
+              "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6686,6 +7075,48 @@
               ["truncate(4, name)", "hour(ts)"]
             ],
             "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
+          },
+          {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
           },
           {
             "name": "token",
@@ -6799,6 +7230,31 @@
             "what": "The external id the role requires. Only with `roleArn`."
           },
           {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
+          },
+          {
             "name": "authEndpoint",
             "type": "string",
             "absent": "the region's own",
@@ -6861,6 +7317,13 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "the codec's default: 3 for zstd, 6 for gzip",
+            "examples": [9],
+            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level. A table's own `write.parquet.compression-level` wins over it."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -6870,23 +7333,16 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "256 MiB",
-            "examples": ["1 GiB", "4 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
           },
           {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",
@@ -6903,7 +7359,6 @@
               "catalog",
               "namespace",
               "table",
-              "partitionBy",
               "token",
               "clientId",
               "clientSecret",
@@ -6914,6 +7369,16 @@
             ]
           },
           {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
+            ]
+          },
+          {
             "section": "Catalog and storage",
             "settings": [
               "warehouse",
@@ -6921,6 +7386,12 @@
               "scope",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "region",
               "endpoint",
               "roleArn",
@@ -6932,9 +7403,9 @@
             "section": "Delivery",
             "settings": [
               "compression",
+              "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6982,6 +7453,48 @@
             "absent": "none, an unpartitioned table",
             "examples": [["host"], ["dt", "host"]],
             "what": "The top-level columns a table it creates is partitioned by. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
+          },
+          {
+            "name": "autoCreate",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a missing table is created from the route's record. With `false`, the destination refuses to start until the table exists."
+          },
+          {
+            "name": "evolveSchema",
+            "type": "bool",
+            "default": true,
+            "examples": [false],
+            "what": "Whether a column is added to the table for each field of the record that the table lacks. With `false`, the destination never changes the table's columns: it refuses to start while the record has a field the table lacks, and under `otherKeys` `each` refuses a row whose key the table has no column for."
           },
           {
             "name": "accessKeyId",
@@ -7039,6 +7552,31 @@
             "absent": "none",
             "examples": ["smeltr", "acme-7f3c2a"],
             "what": "The external id the role requires. Only with `roleArn`."
+          },
+          {
+            "name": "rolesAnywhereCertificate",
+            "type": "string",
+            "absent": "none",
+            "examples": ["worker-1", "onprem-docker"],
+            "what": "The certificate from Admin → Certificates that each worker signs in to IAM Roles Anywhere with. The worker then assumes `roleArn`, in place of an access key. Only with `trustAnchorArn` and `profileArn`. Its key is RSA, ECDSA P-256 or ML-DSA."
+          },
+          {
+            "name": "trustAnchorArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:trust-anchor/4f1c9a2e-0d6b-4c38-9f0e-2a7b5d3e8c11"
+            ],
+            "what": "The IAM Roles Anywhere trust anchor that the certificate chains to. Only with `rolesAnywhereCertificate`."
+          },
+          {
+            "name": "profileArn",
+            "type": "string",
+            "absent": "none",
+            "examples": [
+              "arn:aws:rolesanywhere:us-east-1:111122223333:profile/7a2e5c90-1b3d-4e6f-8a9b-0c1d2e3f4a5b"
+            ],
+            "what": "The IAM Roles Anywhere profile that the certificate signs in under. Only with `rolesAnywhereCertificate`."
           },
           {
             "name": "authEndpoint",
@@ -7103,6 +7641,13 @@
             ]
           },
           {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "the codec's default: 3 for zstd, 6 for gzip",
+            "examples": [9],
+            "what": "How hard the codec works: a higher level is slower and compresses more. zstd takes 1 to 22 and gzip 1 to 9. snappy, lz4 and none take no level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -7112,23 +7657,16 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "256 MiB",
-            "examples": ["1 GiB", "4 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
           },
           {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",
@@ -7144,12 +7682,27 @@
             "settings": [
               "location",
               "unityCatalog",
-              "partitionBy",
               "accessKeyId",
               "secretAccessKey",
+
+              "rolesAnywhereCertificate",
+
+              "trustAnchorArn",
+
+              "profileArn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
+            ]
+          },
+          {
+            "section": "Table",
+            "settings": [
+              "partitionBy",
+              "otherKeys",
+              "otherKeysColumn",
+              "autoCreate",
+              "evolveSchema"
             ]
           },
           {
@@ -7160,9 +7713,9 @@
             "section": "Delivery",
             "settings": [
               "compression",
+              "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]

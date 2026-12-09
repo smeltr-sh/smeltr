@@ -2,7 +2,7 @@
 //!
 //! Each seed draws a record, a partitioning, a sign-in, a namespace and table name, delivery limits, maybe a table
 //! an earlier record made, and faults for the catalog's commits. One or two writers then deliver batches of random
-//! rows, flushing now and then, until every batch is acknowledged. The table is read back from the catalog and the
+//! rows, committing now and then, until every batch is acknowledged. The table is read back from the catalog and the
 //! bucket and held to what was delivered:
 //!
 //! - a writer that cannot take the table, for a partition term its record cannot fill or a column of another type,
@@ -32,6 +32,8 @@ use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, StructArray};
+use futures_util::TryStreamExt;
+use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
 
 use super::tests::{Fake, Fault, serve};
@@ -43,21 +45,30 @@ use crate::format::json;
 use crate::format::record::RecordView;
 use crate::format::tag::{self, Tag};
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::iceberg::manifest::Status;
+use crate::iceberg_read_back as read_back;
 use crate::io::iceberg::metadata::{
-    ListType, Literal, NestedField, PartitionField, PartitionSpec, Primitive, StructType, Transform, Type,
+    ListType, NestedField, PartitionField, PartitionSpec, Primitive, StructType, Transform, Type,
 };
-use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
-use crate::io::{BatchCompletion, Destination, Dispatched, OwnedRecord};
-use crate::plan::topology::{Compression, SecretRef};
+use crate::io::settings::{Compression, DestinationConfig, SecretRef, TableChanges};
+use crate::io::{Destination, OwnedRecord};
+use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
 
+/// A file interval short enough that a table takes a commit while batches are still coming.
+const SHORT_INTERVAL: Duration = Duration::from_millis(20);
+
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
+    "open record, other keys Column(\"rest\")",
+    "open record, other keys Column(\"extra\")",
+    "open record, other keys Drop",
+    "open record, other keys Each",
+    "partition on a key",
+    "partition on a key the row lacks",
     "type bool",
     "type i64",
     "type f64",
@@ -85,6 +96,12 @@ const COVERED: &[&str] = &[
     "new table",
     "existing table",
     "existing table evolved",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed int",
     "narrowed float",
     "narrowed date",
@@ -124,6 +141,9 @@ const COVERED: &[&str] = &[
     "lacked nested",
     "lacked default",
     "lacked required default",
+    "lacked default on a valueless field",
+    "partition on a valueless field",
+    "default partition on a valueless field",
     "sign-in none",
     "sign-in bearer",
     "sign-in client credentials",
@@ -136,19 +156,22 @@ const COVERED: &[&str] = &[
     "compression snappy",
     "compression lz4",
     "compression zstd",
+    "compression level",
     "inFlight 1",
     "inFlight several",
     "maxObjectBytes small",
     "file rolled",
+    "file interval short",
     "writers 2",
     "row unfit",
     "batch all unfit",
     "batches several",
-    "flush between",
     "fault Lost",
     "fault Late",
     "fault Dropped",
     "fault Refused",
+    "manifests merged",
+    "manifest merging off",
 ];
 
 /// The types of a column the earlier table has and the record lacks.
@@ -335,10 +358,25 @@ fn leaves(columns: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
     leaves
 }
 
-fn record_of(columns: &[(&str, &str)]) -> DataType {
+fn record_of(columns: &[(&str, &str)], open: bool) -> DataType {
     let mut fields = vec![("id".to_string(), DataType::I64)];
     fields.extend(columns.iter().map(|(n, k)| (n.to_string(), data_type(k))));
-    DataType::Struct(fields, false)
+    DataType::Struct(fields, open)
+}
+
+/// Whether the seed's record is open, and what its writer writes of the other keys an open one holds.
+fn other_keys(rng: &mut Rng, reached: &mut Vec<String>) -> (bool, OtherKeys) {
+    if !rng.chance(2) {
+        return (false, OtherKeys::default());
+    }
+    let other_keys = match rng.below(4) {
+        0 => OtherKeys::default(),
+        1 => OtherKeys::Column("extra".into()),
+        2 => OtherKeys::Each,
+        _ => OtherKeys::Drop,
+    };
+    reached.push(format!("open record, other keys {other_keys:?}"));
+    (true, other_keys)
 }
 
 /// One value of a row, as it was delivered and as it reads back.
@@ -356,25 +394,26 @@ enum Val {
 }
 
 impl Val {
-    /// The value as a partition source holds it: a time is `timestamptz`, a duration a `long`.
-    fn literal(&self) -> Option<Literal> {
+    /// The value as a partition source holds it, in `iceberg`'s representation: a time is held as microseconds, a
+    /// duration as a `long`.
+    fn literal(&self) -> Option<PrimitiveLiteral> {
         Some(match self {
             Val::Null => return None,
-            Val::Bool(b) => Literal::Boolean(*b),
-            Val::Long(v) => Literal::Long(*v),
-            Val::Double(bits) => Literal::Double(f64::from_bits(*bits)),
-            Val::Micros(us) => Literal::Micros(*us),
-            Val::Str(s) => Literal::String(s.clone()),
+            Val::Bool(b) => PrimitiveLiteral::Boolean(*b),
+            Val::Long(v) | Val::Micros(v) => PrimitiveLiteral::Long(*v),
+            Val::Double(bits) => PrimitiveLiteral::Double(f64::from_bits(*bits).into()),
+            Val::Str(s) => PrimitiveLiteral::String(s.clone()),
             Val::Variant(_) => return None,
         })
     }
 }
 
-/// `v`, as `narrowed` reads it back from a column held as `kind`, as a partition source of that type holds it.
-fn literal_as(v: &Val, kind: &str) -> Option<Literal> {
+/// `v`, read back from a column narrowed to `kind`, as a partition source of that type holds it. A date
+/// is its days.
+fn literal_as(v: &Val, kind: &str) -> Option<PrimitiveLiteral> {
     Some(match (kind, v.literal()?) {
-        ("int", Literal::Long(n)) => Literal::Int(i32::try_from(n).ok()?),
-        ("date", Literal::Long(days)) => Literal::Date(i32::try_from(days).ok()?),
+        ("int" | "date", PrimitiveLiteral::Long(n)) => PrimitiveLiteral::Int(i32::try_from(n).ok()?),
+        ("float", PrimitiveLiteral::Double(f)) => PrimitiveLiteral::Float((f.0 as f32).into()),
         (_, literal) => literal,
     })
 }
@@ -478,7 +517,7 @@ fn variant_tag(rng: &mut Rng, depth: usize) -> Tag<'static> {
 }
 
 /// The variant `b` as `parquet_variant`'s reader writes what it reads of it: the type the spec holds each value in.
-fn spec_text(b: &[u8]) -> String {
+fn spec_text(b: variant::Encoded) -> String {
     match variant::read(b) {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
@@ -526,7 +565,6 @@ struct Batch {
     /// The rows the destination refuses: the unfit ones, and those with a value a column the table holds narrower
     /// cannot hold.
     refused: Vec<usize>,
-    flush: bool,
 }
 
 /// A chunk of `rows`' values of `leaves`, cut as egress cuts them, and the rows delivered from it. An unfit row
@@ -631,71 +669,51 @@ fn delivered(record: &DataType, leaves: &[(String, &str)], rows: &[Option<BTreeM
         .collect()
 }
 
-/// Hands `batches` to `d` as egress would, and waits until every one has landed. Answers the rows refused, by batch.
+/// Hands `batches` to `d` as egress would, each delivered before the next when `commit_each`, and waits until every one
+/// is delivered. Returns the rows refused, by batch.
 fn drive(
     d: &mut dyn Destination,
     record: &DataType,
     leaves: &[(String, &str)],
     batches: &[Batch],
+    commit_each: bool,
 ) -> Result<BTreeMap<u64, Vec<usize>>, String> {
     let mut refused: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut waiting = Vec::new();
-    let take = |done: Vec<BatchCompletion>, waiting: &mut Vec<u64>, refused: &mut BTreeMap<u64, Vec<usize>>| {
-        for c in done {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // Takes what has been delivered, and when `all`, waits until nothing is waiting.
+    let land = |d: &mut dyn Destination, waiting: &mut Vec<u64>, refused: &mut BTreeMap<_, Vec<_>>, all: bool| loop {
+        for c in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             refused
                 .entry(c.batch)
                 .or_default()
                 .extend(c.rejections.iter().map(|r| r.doc));
             waiting.retain(|b| *b != c.batch);
         }
-    };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    for batch in batches {
-        let rows = delivered(record, leaves, &batch.rows);
-        loop {
-            let (dispatched, now) = d
-                .deliver(batch.id, Cow::Borrowed(&rows))
-                .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
-            match dispatched {
-                Dispatched::NoRoom { .. } => {
-                    if Instant::now() > deadline {
-                        return Err(format!("batch {} never found room", batch.id));
-                    }
-                    let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-                    take(done, &mut waiting, &mut refused);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Dispatched::InFlight => {
-                    refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
-                    waiting.push(batch.id);
-                    break;
-                }
-                Dispatched::Complete => {
-                    refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
-                    break;
-                }
-            }
+        if !all || waiting.is_empty() {
+            return Ok::<_, String>(());
         }
-        if batch.flush {
-            d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
-        }
-        let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-        take(done, &mut waiting, &mut refused);
-    }
-    d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
-    while !waiting.is_empty() {
-        let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-        take(done, &mut waiting, &mut refused);
         if Instant::now() > deadline {
             return Err(format!("batches {waiting:?} never landed"));
         }
         std::thread::sleep(Duration::from_millis(5));
+    };
+    for batch in batches {
+        let rows = delivered(record, leaves, &batch.rows);
+        let now = d
+            .send(batch.id, &rows)
+            .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
+        refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
+        waiting.push(batch.id);
+        land(d, &mut waiting, &mut refused, commit_each)?;
     }
+    d.finish();
+    land(d, &mut waiting, &mut refused, true)?;
     Ok(refused)
 }
 
 /// A catalog client signed in as `config` says, with no proxy: the environment's would carry a loopback call away.
-fn client(config: &IcebergDestinationConfig, secrets: &HeldSecrets) -> Catalog {
+fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &HeldSecrets) -> Catalog {
     let auth = match &config.sign_in {
         CatalogSignIn::None => Auth::None,
         CatalogSignIn::Bearer(token) => Auth::Bearer(secrets.value(token).unwrap()),
@@ -718,32 +736,162 @@ fn client(config: &IcebergDestinationConfig, secrets: &HeldSecrets) -> Catalog {
         config.warehouse.clone(),
         auth,
         agent,
-        config.stall_after / 2,
+        d.stall_after / 2,
     )
+}
+
+/// Under `each`, partitions rows of `record` by `lacked_str`, a string column of `table` that `record` lacks. A row's
+/// partition is its key named `lacked_str`, as a string, or the column's write default where the row has no such key
+/// or holds null for it. Its rows are the same on every seed, one for each case; the seed draws only whether `table`
+/// holds `lacked_str` and whether that column has a write default.
+fn partition_by_key(table: &Schema, record: &DataType, reached: &mut Vec<String>) -> Result<(), String> {
+    use crate::io::files::Partitioner as _;
+    use arrow_array::{ArrayRef, RecordBatch, StringArray, new_null_array};
+    let Some(column) = table.fields.iter().find(|f| f.name == "lacked_str") else {
+        return Ok(());
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![PartitionField {
+            name: column.name.clone(),
+            transform: Transform::Identity,
+            source_id: column.id,
+            source_ids: None,
+            field_id: 1000,
+        }],
+    };
+    let partitioner = TablePartitioner::new(&spec, table)?.reading(record, &OtherKeys::Each);
+    let lacked = match column.other.get("write-default").and_then(|d| d.as_str()) {
+        Some(d) => format!("lacked_str={d}"),
+        None => "lacked_str=null".to_string(),
+    };
+    let rows: [(Option<&str>, &str); 5] = [
+        (None, &lacked),
+        (Some("{}"), &lacked),
+        (Some(r#"{"lacked_str":null}"#), &lacked),
+        (Some(r#"{"lacked_str":"us"}"#), "lacked_str=us"),
+        (Some(r#"{"lacked_str":5}"#), "lacked_str=5"),
+    ];
+    let schema = parquet::Schema::route(record)?;
+    let columns: Vec<ArrayRef> = (schema.arrow().fields().iter())
+        .map(|f| match f.name() == parquet::OTHER_KEYS {
+            true => Arc::new(StringArray::from(rows.iter().map(|(k, _)| *k).collect::<Vec<_>>())) as ArrayRef,
+            false => new_null_array(f.data_type(), rows.len()),
+        })
+        .collect();
+    let batch = RecordBatch::try_new(schema.arrow().clone(), columns).map_err(|e| e.to_string())?;
+    let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+    for (row, (key, want)) in rows.iter().enumerate() {
+        let record = OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row: row as u32,
+            }),
+            ..Default::default()
+        };
+        let path = partitioner.partition(&record)?.path;
+        if path != [*want] {
+            return Err(format!(
+                "a row whose other keys are {key:?} is partitioned as {path:?}, not {want}"
+            ));
+        }
+    }
+    reached.push("partition on a key".into());
+    reached.push("partition on a key the row lacks".into());
+    Ok(())
+}
+
+/// The committer of a writer of `record` to the table, as `destination` opens one, its files in `store`.
+fn committer(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<IcebergCommitter, IoError> {
+    let mut catalog = client(config, d, secrets);
+    let (loaded, schema) = open(&mut catalog, "d", config, record)?;
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    // An open record's other keys are a column of the table under the setting's name, or none.
+    let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+    let column = match (record, &config.other_keys) {
+        (DataType::Struct(_, true), OtherKeys::Column(c)) => Some(&**c),
+        _ => None,
+    };
+    let held = (["rest", "extra"].into_iter()).find(|n| names.contains(n));
+    if held != column {
+        return Err(refused(format!(
+            "the table holds {held:?} for the other keys, not {column:?}"
+        )));
+    }
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
+    IcebergCommitter::new(
+        catalog,
+        d,
+        config,
+        loaded.metadata,
+        schema,
+        Objects {
+            store: store.clone(),
+            runtime: runtime.clone(),
+            stall_after: d.stall_after,
+            memory: account.clone(),
+        },
+    )
+    .map_err(refused)
 }
 
 /// A writer of `record` to the table, as `destination` builds one, its files in `store`.
 fn writer(
     config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     record: &DataType,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
-    let mut catalog = client(config, secrets);
-    let (loaded, schema) = open(&mut catalog, "d", config, record)?;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let committer = IcebergCommitter::new(
-        catalog,
-        "d",
-        config,
-        loaded.metadata,
-        schema,
-        store.clone(),
-        runtime.clone(),
-    )
-    .map_err(refused)?;
-    assemble(config, "d", record, committer, store.clone(), runtime.clone())
+    let committer = committer(config, d, secrets, record, store, runtime)?;
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
+    assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
+}
+
+/// Under `each`, a row of `record` brings a key no column holds: a committer of the table adds its
+/// column, or with `evolve schema` off refuses the row and commits nothing.
+fn key_arrives(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    secrets: &HeldSecrets,
+    record: &DataType,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    fake: &Mutex<Fake>,
+) -> Result<&'static str, String> {
+    let DataType::Struct(fields, true) = record else {
+        return Err("a new key needs an open record".into());
+    };
+    let mut committer =
+        committer(config, d, secrets, record, store, runtime).map_err(|e| format!("reopening: {e:?}"))?;
+    let schemas = |fake: &Mutex<Fake>| fake.lock().table.as_ref().map(|t| t.schemas.clone());
+    let before = schemas(fake);
+    let mut widened = fields.clone();
+    widened.push(("zz_new_key".into(), DataType::Variant));
+    let added = |fake: &Mutex<Fake>| {
+        (fake.lock().table.as_ref())
+            .and_then(|t| t.schema().cloned())
+            .is_some_and(|s| s.fields.iter().any(|f| f.name == "zz_new_key"))
+    };
+    match committer.widen(config, record, &DataType::Struct(widened, true)) {
+        Ok(_) if config.changes.evolve_schema && added(fake) => Ok("new key added"),
+        Err(why) if !config.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+            match schemas(fake) == before {
+                true => Ok("new key refused"),
+                false => Err(format!("refusing a new key ({why}) changed the table's schemas")),
+            }
+        }
+        Ok(_) => Err("a new key added no column, or one with evolve schema off".into()),
+        Err(why) => Err(format!("a new key was refused: {why}")),
+    }
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -763,17 +911,13 @@ fn field_at<'a>(fields: &'a [NestedField], path: &[&str]) -> Option<&'a NestedFi
     }
 }
 
-/// The dotted path of the field `id` among `fields`.
-fn path_of(fields: &[NestedField], id: i32) -> Option<String> {
-    fields.iter().find_map(|f| {
-        if f.id == id {
-            return Some(f.name.clone());
-        }
-        match &f.field_type {
-            Type::Struct(s) => path_of(&s.fields, id).map(|p| format!("{}.{p}", f.name)),
-            _ => None,
-        }
-    })
+/// Returns a string column's write default as a row holds it; null for any other column and for a string column with
+/// no write default.
+fn write_default(field: &NestedField) -> Val {
+    match (&field.field_type, field.other.get("write-default")) {
+        (Type::Primitive(Primitive::String), Some(serde_json::Value::String(d))) => Val::Str(d.clone()),
+        _ => Val::Null,
+    }
 }
 
 /// The value at `path` of `row` in a Parquet file's batch.
@@ -794,7 +938,7 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Resul
     }
     Ok(match kind {
         "str" => Val::Str(array.as_string::<i32>().value(row).to_string()),
-        // As `spec_text`, where the table holds a variant; else its JSON text.
+        // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
             Some(v) => {
                 let (metadata, value) = (v.column(0).as_binary::<i32>(), v.column(1).as_binary::<i32>());
@@ -875,6 +1019,36 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
     Ok(())
 }
 
+/// Err when the table's manifests were merged though its properties turn merging off. A merged manifest carries the
+/// files of the manifests it replaced as existing.
+fn merged_as_asked(
+    table: &TableMetadata,
+    objects: &[(String, Vec<u8>)],
+    reached: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(snapshot) = table.current_snapshot() else {
+        return Ok(());
+    };
+    let bytes = (objects.iter())
+        .find(|(uri, _)| *uri == snapshot.manifest_list)
+        .ok_or(format!("{} is not in the bucket", snapshot.manifest_list))?;
+    let merged = manifest::read_manifest_list(&bytes.1)?
+        .iter()
+        .any(|m| m.existing_files_count.is_some_and(|n| n > 0));
+    let off = table
+        .properties
+        .get("commit.manifest-merge.enabled")
+        .is_some_and(|v| v == "false");
+    match (merged, off) {
+        (true, true) => Err("the table's manifests were merged, and its properties turn merging off".into()),
+        (true, false) => {
+            reached.push("manifests merged".into());
+            Ok(())
+        }
+        (false, _) => Ok(()),
+    }
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -884,15 +1058,32 @@ fn check_table(
     taken: &BTreeMap<i64, BTreeMap<String, Val>>,
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
-    let table = fake.lock().unwrap().table.clone().ok_or("no table was made")?;
+    let table = fake.lock().table.clone().ok_or("no table was made")?;
+    // smeltr's own schema, which says whether a column holds a variant.
     let schema = table.schema().ok_or("the table has no current schema")?;
+    let objects = runtime.block_on(async {
+        let mut objects = Vec::new();
+        for meta in store.list(None).try_collect::<Vec<_>>().await? {
+            let bytes = store.get(&meta.location).await?.bytes().await?;
+            objects.push((format!("s3://bucket/{}", meta.location), bytes.to_vec()));
+        }
+        Ok::<_, object_store::Error>(objects)
+    });
+    let objects = objects.map_err(|e| e.to_string())?;
+    merged_as_asked(&table, &objects, reached)?;
+    let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+    let read = read_back::read(&metadata, objects)?;
+    for gap in &read.gaps {
+        reached.push(format!("iceberg gap {gap:?}"));
+    }
+    let theirs = read.metadata.current_schema();
     for (leaf, _) in leaves {
-        let path: Vec<&str> = leaf.split('.').collect();
-        if field_at(&schema.fields, &path).is_none() {
+        if theirs.field_by_name(leaf).is_none() {
             return Err(format!("the table's schema has no column {leaf}"));
         }
     }
-    let spec = table.spec().ok_or("the table has no partition spec")?;
+    let spec = read.metadata.default_partition_spec();
+    let lineage = read.metadata.format_version() as u8 >= ROW_LINEAGE_VERSION;
     let get = |uri: &str| -> Result<Vec<u8>, String> {
         let key = uri
             .strip_prefix("s3://bucket/")
@@ -907,99 +1098,110 @@ fn check_table(
     let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
     // Each live file's row ids, where the table tracks row lineage: [first, end).
     let mut row_ids: Vec<(i64, i64, String)> = Vec::new();
-    if let Some(snapshot) = table.current_snapshot() {
-        let list = manifest::read_manifest_list(&get(&snapshot.manifest_list)?)?;
-        // Two live files of one partition from one commit: the first rolled at its size.
-        let mut written = std::collections::BTreeSet::new();
-        for m in &list {
-            for entry in manifest::read_manifest(&get(&m.manifest_path)?, m)? {
-                if entry.status == Status::Deleted {
-                    continue;
+    // Two live files of one partition from one commit: the first rolled at its size.
+    let mut written = std::collections::BTreeSet::new();
+    for entry in &read.files {
+        if !written.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
+            reached.push("file rolled".into());
+        }
+        if lineage {
+            let first = entry
+                .first_row_id
+                .ok_or(format!("{} has no first row id in a version 3 table", entry.path))?;
+            row_ids.push((
+                first,
+                first + i64::try_from(entry.record_count).unwrap(),
+                entry.path.clone(),
+            ));
+        }
+        if !entry.path.starts_with("s3://bucket/wh/t/data/") {
+            return Err(format!("a data file is at {}", entry.path));
+        }
+        // S3 keys are at most 1024 bytes.
+        if entry.path.len() - "s3://bucket/".len() > 1024 {
+            return Err(format!("a data file's key is {} bytes long", entry.path.len()));
+        }
+        if entry.path.contains("/partition-") {
+            reached.push("partition path shortened".into());
+        }
+        let bytes = get(&entry.path)?;
+        written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.path))?;
+        holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.path))?;
+        let rows = file_rows(bytes, leaves)?;
+        if rows.len() as u64 != entry.record_count {
+            return Err(format!(
+                "{} holds {} rows, and its manifest says {}",
+                entry.path,
+                rows.len(),
+                entry.record_count
+            ));
+        }
+        for row in &rows {
+            let Some(Val::Long(id)) = row.get("id") else {
+                return Err(format!("a row of {} has no id", entry.path));
+            };
+            *seen.entry(*id).or_default() += 1;
+            let Some(sent) = taken.get(id) else {
+                return Err(format!("row {id} was never taken, and is in {}", entry.path));
+            };
+            for (leaf, _) in leaves {
+                let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
+                if let Val::Variant(b) = &want {
+                    let path: Vec<&str> = leaf.split('.').collect();
+                    let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
+                    want = match held {
+                        Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
+                            reached.push("variant written as variant".into());
+                            match variant::read(variant::Encoded::check(b)) {
+                                Value::Null => Val::Null,
+                                _ => Val::Str(spec_text(variant::Encoded::check(b))),
+                            }
+                        }
+                        _ => {
+                            reached.push("variant written as text".into());
+                            let mut doc = Vec::new();
+                            match json::write_variant(variant::Encoded::check(b), &mut doc) {
+                                true => Val::Str(json::as_string(&doc).into_owned()),
+                                false => Val::Null,
+                            }
+                        }
+                    };
                 }
-                if !written.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
-                    reached.push("file rolled".into());
+                if row.get(leaf) != Some(&want) {
+                    return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
                 }
-                if table.format_version >= 3 {
-                    let first = entry
-                        .first_row_id
-                        .ok_or(format!("{} has no first row id in a version 3 table", entry.file_path))?;
-                    row_ids.push((first, first + entry.record_count, entry.file_path.clone()));
+            }
+            for (i, field) in spec.fields().iter().enumerate() {
+                let path = (theirs.name_by_field_id(field.source_id))
+                    .ok_or(format!("partition field {} has no source", field.name))?;
+                let source = match sent.get(path) {
+                    Some(v) => v.clone(),
+                    // Every leaf the record writes is sent, so a source missing from the row is a column the record
+                    // does not write, and the expected value is its write default.
+                    None => {
+                        let path: Vec<&str> = path.split('.').collect();
+                        let default = field_at(&schema.fields, &path).map_or(Val::Null, write_default);
+                        if default != Val::Null {
+                            reached.push("default partition on a valueless field".into());
+                        }
+                        default
+                    }
+                };
+                let kind = leaves.iter().find(|(leaf, _)| leaf == path).map_or("", |(_, k)| *k);
+                let (want, gap) = read_back::partition_value(&read.metadata, i, literal_as(&source, kind))?;
+                if let Some(gap) = gap {
+                    reached.push(format!("iceberg gap {gap:?}"));
                 }
-                if !entry.file_path.starts_with("s3://bucket/wh/t/data/") {
-                    return Err(format!("a data file is at {}", entry.file_path));
+                if want.is_none() {
+                    reached.push("partition null".into());
                 }
-                // S3 stores no longer key.
-                if entry.file_path.len() - "s3://bucket/".len() > 1024 {
-                    return Err(format!("a data file's key is {} bytes long", entry.file_path.len()));
-                }
-                if entry.file_path.contains("/partition-") {
-                    reached.push("partition path shortened".into());
-                }
-                let bytes = get(&entry.file_path)?;
-                written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.file_path))?;
-                holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.file_path))?;
-                let rows = file_rows(bytes, leaves)?;
-                if rows.len() as i64 != entry.record_count {
+                // A float's literal is ordered, so NaN equals itself.
+                let got = entry.partition.get(i).cloned().flatten();
+                if got != want {
                     return Err(format!(
-                        "{} holds {} rows, and its manifest says {}",
-                        entry.file_path,
-                        rows.len(),
-                        entry.record_count
+                        "row {id} is in {}, whose {} is {got:?}, and its own is {want:?}",
+                        entry.path, field.name
                     ));
-                }
-                for row in &rows {
-                    let Some(Val::Long(id)) = row.get("id") else {
-                        return Err(format!("a row of {} has no id", entry.file_path));
-                    };
-                    *seen.entry(*id).or_default() += 1;
-                    let Some(sent) = taken.get(id) else {
-                        return Err(format!("row {id} was never taken, and is in {}", entry.file_path));
-                    };
-                    for (leaf, _) in leaves {
-                        let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
-                        if let Val::Variant(b) = &want {
-                            let path: Vec<&str> = leaf.split('.').collect();
-                            let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
-                            want = match held {
-                                Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
-                                    reached.push("variant written as variant".into());
-                                    match variant::read(b) {
-                                        Value::Null => Val::Null,
-                                        _ => Val::Str(spec_text(b)),
-                                    }
-                                }
-                                _ => {
-                                    reached.push("variant written as text".into());
-                                    let mut doc = Vec::new();
-                                    match json::write_variant(b, &mut doc) {
-                                        true => Val::Str(String::from_utf8(doc).unwrap()),
-                                        false => Val::Null,
-                                    }
-                                }
-                            };
-                        }
-                        if row.get(leaf) != Some(&want) {
-                            return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
-                        }
-                    }
-                    for (i, field) in spec.fields.iter().enumerate() {
-                        let path = path_of(&schema.fields, field.source_id)
-                            .ok_or(format!("partition field {} has no source", field.name))?;
-                        let source = sent.get(&path).cloned().unwrap_or(Val::Null);
-                        let kind = leaves.iter().find(|(leaf, _)| *leaf == path).map_or("", |(_, k)| *k);
-                        let want = literal_as(&source, kind).and_then(|l| apply(&field.transform, &l));
-                        if want.is_none() {
-                            reached.push("partition null".into());
-                        }
-                        let got = entry.partition.get(i).cloned().flatten();
-                        // Compared as written, so NaN equals itself.
-                        if format!("{got:?}") != format!("{want:?}") {
-                            return Err(format!(
-                                "row {id} is in {}, whose {} is {got:?}, and its own is {want:?}",
-                                entry.file_path, field.name
-                            ));
-                        }
-                    }
                 }
             }
         }
@@ -1011,11 +1213,11 @@ fn check_table(
         }
     }
     if let Some((_, end, file)) = row_ids.last()
-        && table.next_row_id.is_some_and(|next| next < *end)
+        && read.metadata.next_row_id() < u64::try_from(*end).unwrap()
     {
         return Err(format!(
-            "{file} holds row ids up to {end}, past the table's next row id {:?}",
-            table.next_row_id
+            "{file} holds row ids up to {end}, past the table's next row id {}",
+            read.metadata.next_row_id()
         ));
     }
     if !row_ids.is_empty() {
@@ -1033,6 +1235,9 @@ fn check_table(
 /// One seed's run: what it reached, or what went wrong.
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
+    // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
+    // reached before the move existed.
+    let mut apart = Rng::seeded(seed.rotate_left(23));
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
     for _ in 0..1 + rng.below(5) {
@@ -1042,7 +1247,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     for (_, kind) in &columns {
         reached.push(format!("type {kind}"));
     }
-    let record = record_of(&columns);
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
+    let (open_record, other_keys) = other_keys(&mut Rng::seeded(!seed), reached);
+    let record = record_of(&columns, open_record);
     let leaves = leaves(&columns);
 
     let fake = Arc::new(Mutex::new(Fake::default()));
@@ -1090,19 +1297,38 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     let (compression, codec) = *rng.pick(&[
         (Compression::None, "none"),
-        (Compression::Gzip, "gzip"),
+        (Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)), "gzip"),
         (Compression::Snappy, "snappy"),
-        (Compression::Lz4, "lz4"),
-        (Compression::Zstd, "zstd"),
+        (Compression::Lz4(0), "lz4"),
+        (Compression::Zstd(3), "zstd"),
     ]);
     reached.push(format!("compression {codec}"));
+    let compression = match compression.level() {
+        Some(_) if codec != "lz4" && rng.chance(2) => {
+            reached.push("compression level".into());
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(crate::io::settings::GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
+        }
+        _ => compression,
+    };
     let in_flight = 1 + rng.below(4);
     reached.push(if in_flight == 1 {
         "inFlight 1".into()
     } else {
         "inFlight several".into()
     });
-    let max_object_bytes = *rng.pick(&[64 << 10, 100 << 10, 1 << 20, 64 << 20]);
+    // Every seventh seed writes wide rows to small files, so its files roll at their size. Chosen by the seed, not by a
+    // draw, so the seeds' other draws stay as they were.
+    let rolls = seed.is_multiple_of(7);
+    let max_object_bytes = match *rng.pick(&[64 << 10, 100 << 10, 1 << 20, 64 << 20]) {
+        _ if rolls => 64 << 10,
+        drawn => drawn,
+    };
     if max_object_bytes < 1 << 20 {
         reached.push("maxObjectBytes small".into());
     }
@@ -1123,7 +1349,17 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         partition_by.push(term);
     }
 
-    let config = IcebergDestinationConfig {
+    // A short interval commits while batches are still coming, so a table takes more than one commit. By the seed, not
+    // a draw, so the seeds' other draws stay as they were.
+    let file_interval = if seed.is_multiple_of(5) {
+        reached.push("file interval short".into());
+        SHORT_INTERVAL
+    } else {
+        Duration::from_secs(60)
+    };
+    let each = matches!(other_keys, OtherKeys::Each);
+    let mut config = IcebergDestinationConfig {
+        other_keys,
         catalog: url.clone(),
         warehouse,
         sign_in,
@@ -1132,23 +1368,40 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         partition_by: partition_by.clone(),
         storage: None,
         compression,
-        tls: None,
         in_flight,
         max_object_bytes,
-        buffer_bytes: (4 << 20) + rng.below(4 << 20),
+        file_interval,
+        // By the seed, not a draw, so the seeds' other draws stay as they were. Off more often under `each`, so some
+        // seed reaches a new key refused (`key_arrives`).
+        changes: TableChanges {
+            auto_create: seed % 7 != 3,
+            evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
+        },
+    };
+    let mut d = DestinationConfig {
+        id: crate::core::id::DestId::new(0),
+        name: "d".into(),
+        kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
+        on_reject: crate::plan::config::Answer::Block,
+        tls: None,
         stall_after: Duration::from_secs(5 + rng.below(6) as u64),
-        file_interval: Duration::from_secs(60),
     };
 
     // An earlier writer's table: its record a part of this one's, maybe with a column of another type, and no
     // partitioning.
     let mut evolution_refused = None;
+    // Whether the earlier table lacks a column of the record.
+    let mut evolve_needed = false;
     // The leaves the earlier table holds narrower, and as what.
     let mut narrow: BTreeMap<String, &'static str> = BTreeMap::new();
     // The ids of the columns the earlier table has and the record lacks, and whether each has a write default.
     let mut lacked: Vec<(i32, Held)> = Vec::new();
     let mut version_3 = false;
-    let existing = rng.chance(3);
+    // Under `each` an earlier table is drawn more often: it may hold a column the record lacks, which a row's key
+    // fills.
+    let existing = rng.chance(3) || (each && rng.chance(2));
+    // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
+    let mut commit_each = false;
     if existing {
         reached.push("existing table".into());
         let mut earlier: Vec<(&str, &str)> = columns.iter().copied().filter(|_| rng.chance(2)).collect();
@@ -1159,19 +1412,21 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             first.1 = if first.1 == "str" { "i64" } else { "str" };
             evolution_refused = Some(first.0);
         }
-        if earlier.len() < columns.len() {
+        evolve_needed = earlier.len() < columns.len();
+        if evolve_needed {
             reached.push("existing table evolved".into());
         }
         let earlier_config = IcebergDestinationConfig {
             partition_by: Vec::new(),
+            changes: TableChanges::ALL,
             ..config.clone()
         };
-        let mut catalog = client(&earlier_config, &secrets);
-        open(&mut catalog, "d", &earlier_config, &record_of(&earlier))
+        let mut catalog = client(&earlier_config, &d, &secrets);
+        open(&mut catalog, "d", &earlier_config, &record_of(&earlier, open_record))
             .map_err(|e| format!("the earlier table: {e:?}"))?;
         // As an engine of format version 3 made it, or upgraded it, its row ids already counted up to somewhere.
         if rng.chance(2) {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             table.format_version = 3;
             table.next_row_id = Some(rng.below(1000) as i64);
@@ -1180,7 +1435,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         }
         // As another engine made it: some of its columns narrower than the record types them.
         if evolution_refused.is_none() && (earlier.iter().any(|(_, k)| *k == "datetime") || !rng.chance(4)) {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let current = table.current_schema_id;
             let mut sources: Vec<(i32, &str)> = Vec::new();
@@ -1260,7 +1515,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         // As another engine evolved it: a column the record does not write, and one in a struct it does. Always at
         // version 3, which so few seeds reach that a draw can miss one of its types.
         if version_3 || rng.chance(2) {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let current = table.current_schema_id;
             let mut last = table.last_column_id;
@@ -1275,6 +1530,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 true => *rng.pick(LACKED_3),
                 false => *rng.pick(LACKED),
             };
+            let kind = if each && rng.chance(2) { "str" } else { kind };
             let id = next();
             let mut field_type = lacked_type(kind, &mut next);
             // A version 3 table's column may have a write default, which a struct's fields have too.
@@ -1326,9 +1582,54 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             }
             table.last_column_id = last;
         }
+        // A field that never holds a value writes no column, so a column of its name takes the write default. The draw
+        // uses the stream of its own, so the seeds reach what they reached before the move existed.
+        if columns.iter().any(|(_, k)| *k == "null") && apart.chance(2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let current = table.current_schema_id;
+            table.last_column_id += 1;
+            let id = table.last_column_id;
+            let schema = (table.schemas.iter_mut())
+                .find(|s| s.schema_id == current)
+                .ok_or("the earlier table has no current schema")?;
+            let defaulted = version_3 && !apart.chance(4);
+            let other = match defaulted {
+                true => [("write-default".to_string(), serde_json::json!("d"))].into(),
+                false => Default::default(),
+            };
+            schema.fields.push(NestedField {
+                id,
+                name: "nothing".into(),
+                required: defaulted && apart.chance(2),
+                field_type: Type::Primitive(Primitive::String),
+                doc: None,
+                other,
+            });
+            lacked.push((id, if defaulted { Held::Default } else { Held::Null }));
+            if defaulted {
+                reached.push("lacked default on a valueless field".into());
+            }
+            // Partitions the table by that column when the table is not already partitioned.
+            if table.default_spec_id == 0 && !apart.chance(4) {
+                table.partition_specs.push(PartitionSpec {
+                    spec_id: 1,
+                    fields: vec![PartitionField {
+                        source_ids: None,
+                        name: "nothing".into(),
+                        transform: Transform::Identity,
+                        source_id: id,
+                        field_id: 1000,
+                    }],
+                });
+                table.default_spec_id = 1;
+                table.last_partition_id = 1000;
+                reached.push("partition on a valueless field".into());
+            }
+        }
         // As another engine set it: how the table's files are written.
         if rng.chance(2) {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
             let mut set = |key: &str, value: &str| table.properties.insert(format!("write.{key}"), value.to_string());
             let codec = *rng.pick(&["zstd", "gzip", "snappy", "lz4", "uncompressed", "brotli"]);
@@ -1359,11 +1660,44 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push("table bloom filter".into());
             }
         }
+        // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's
+        // commits to reach it. By the seed, not a draw, so the seeds' other draws stay as they were.
+        if !seed.is_multiple_of(2) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let min_count = 2 + (seed / 2) % 3;
+            table
+                .properties
+                .insert("commit.manifest.min-count-to-merge".into(), min_count.to_string());
+            // Merging off with a count that would merge, so only the switch keeps the manifests unmerged.
+            if seed % 8 == 1 {
+                table
+                    .properties
+                    .insert("commit.manifest-merge.enabled".into(), "false".into());
+                reached.push("manifest merging off".into());
+            }
+            commit_each = true;
+        }
     } else {
         reached.push("new table".into());
     }
+    if !config.changes.auto_create {
+        reached.push("auto-create off".into());
+    }
+    if !config.changes.evolve_schema {
+        reached.push("evolve schema off".into());
+    }
+    // Whether the table may not take what the record needs: created, or its columns added. A column of another type
+    // is refused first.
+    let refused_change = match () {
+        _ if !existing && !config.changes.auto_create => Some(("auto-create refused", "`auto-create` is off")),
+        _ if existing && evolve_needed && evolution_refused.is_none() && !config.changes.evolve_schema => {
+            Some(("evolve schema refused", "`evolve schema` is off"))
+        }
+        _ => None,
+    };
     // A table that exists keeps its own partitioning.
-    let refused_by_terms = !existing && !fits;
+    let refused_by_terms = !existing && !fits && refused_change.is_none();
     if !existing && fits {
         for t in &partition_by {
             let (transform, path) = partition_term(t).map_err(|e| format!("drew an unreadable term: {e}"))?;
@@ -1378,24 +1712,29 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let faults: Vec<Fault> = (0..rng.below(4))
         .map(|_| *rng.pick(&[Fault::Lost, Fault::Late, Fault::Dropped, Fault::Refused]))
         .collect();
-    fake.lock().unwrap().faults = faults.clone();
+    fake.lock().faults = faults.clone();
 
+    if commit_each {
+        config.file_interval = SHORT_INTERVAL;
+        d.kind = crate::io::settings::DestinationKind::Iceberg(config.clone());
+    }
     let writers = if rng.chance(3) { 2 } else { 1 };
     let mut built = Vec::new();
     for _ in 0..writers {
-        match writer(&config, &secrets, &record, &store, &runtime) {
+        match writer(&config, &d, &secrets, &record, &store, &runtime) {
             Ok(d) => built.push(d),
-            Err(e) if refused_by_terms || evolution_refused.is_some() => {
+            Err(e) if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() => {
                 // Refused for what was drawn, and not for anything else that went wrong.
-                let (why, named) = match evolution_refused {
-                    Some(column) => ("evolution refused", e.message.contains(column)),
-                    None => ("partitioning refused", e.message.contains("partitionBy")),
+                let (why, named) = match (evolution_refused, refused_change) {
+                    (Some(column), _) => ("evolution refused", e.message.contains(column)),
+                    (None, Some((why, says))) => (why, e.message.contains(says)),
+                    (None, None) => ("partitioning refused", e.message.contains("`partition by`")),
                 };
                 if !named {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));
                 }
                 reached.push(why.into());
-                let fake = fake.lock().unwrap();
+                let fake = fake.lock();
                 if fake.table.as_ref().is_some_and(|t| t.current_snapshot().is_some()) {
                     return Err(format!("a refused writer committed: {e:?}"));
                 }
@@ -1404,13 +1743,18 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             Err(e) => return Err(format!("does not build: {e:?}")),
         }
     }
-    if refused_by_terms || evolution_refused.is_some() {
+    if refused_by_terms || evolution_refused.is_some() || refused_change.is_some() {
         return Err(format!(
-            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type"
+            "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type, or \
+             a table it may not change: {refused_change:?}"
         ));
     }
     if writers == 2 {
         reached.push("writers 2".into());
+    }
+    if matches!(config.other_keys, OtherKeys::Each) {
+        let table = (fake.lock().table.as_ref()).and_then(|t| t.schema().cloned());
+        partition_by_key(&table.ok_or("the table has no schema")?, &record, reached)?;
     }
 
     // Each writer's batches, ids unique across them. A row is None when it is unfit.
@@ -1418,7 +1762,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut taken: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
     let mut plans: Vec<Vec<Batch>> = Vec::new();
     let mut batch_id = 0;
-    let wide = rng.chance(3);
+    let wide = rng.chance(3) || rolls;
     for _ in 0..writers {
         let count = 1 + rng.below(4);
         if count > 1 {
@@ -1470,15 +1814,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             if all_unfit {
                 reached.push("batch all unfit".into());
             }
-            let flush = rng.chance(3);
-            if flush {
-                reached.push("flush between".into());
-            }
             batches.push(Batch {
                 id: batch_id,
                 rows,
                 refused,
-                flush,
             });
         }
         plans.push(batches);
@@ -1488,7 +1827,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         let handles: Vec<_> = (built.into_iter().zip(&plans))
             .map(|(mut d, batches)| {
                 let (record, leaves) = (&record, &leaves);
-                scope.spawn(move || drive(&mut d, record, leaves, batches))
+                scope.spawn(move || drive(&mut d, record, leaves, batches, commit_each))
             })
             .collect();
         handles
@@ -1513,7 +1852,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
-    let fake = fake.lock().unwrap();
+    if each && open_record {
+        // Its commits meet no fault, so the faults the rows met are counted as before.
+        let faults = std::mem::take(&mut fake.lock().faults);
+        reached.push(key_arrives(&config, &d, &secrets, &record, &store, &runtime, &fake)?.into());
+        fake.lock().faults = faults;
+    }
+    let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {
         return Err(format!(
             "a call for the table signed in as {wrong:?}, not {signed_as:?}"

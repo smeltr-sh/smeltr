@@ -1,36 +1,41 @@
-//! Every kind of destination: its struct, and what it answers about itself (`DestinationSpec`), one file each.
+//! Every kind of destination: its struct, and what it answers about itself (`DestinationSpec`), one file each. The
+//! object destinations share one generic struct, in `objects`.
 
-use super::*;
+use super::shared::*;
 
-mod azure_blob;
 mod delta;
 mod elasticsearch;
 mod event_hubs;
-mod gcs;
 mod http;
 mod iceberg;
 mod kafka;
 mod log_analytics;
+mod objects;
 mod otlp;
 mod prometheus;
-mod s3;
 mod sftp;
 mod splunk_hec;
 
 pub use self::{
-    azure_blob::AzureBlobDestinationDto, delta::DeltaDestinationDto, elasticsearch::ElasticsearchDestinationDto,
-    event_hubs::EventHubsDestinationDto, gcs::GcsDestinationDto, http::HttpDestinationDto,
-    iceberg::IcebergDestinationDto, kafka::KafkaDestinationDto, log_analytics::LogAnalyticsDestinationDto,
-    otlp::OtlpDestinationDto, prometheus::PrometheusDestinationDto, s3::S3DestinationDto, sftp::SftpDestinationDto,
+    delta::DeltaDestinationDto,
+    elasticsearch::ElasticsearchDestinationDto,
+    event_hubs::EventHubsDestinationDto,
+    http::HttpDestinationDto,
+    iceberg::IcebergDestinationDto,
+    kafka::KafkaDestinationDto,
+    log_analytics::LogAnalyticsDestinationDto,
+    objects::{AzureBlobDestinationDto, GcsDestinationDto, S3DestinationDto},
+    otlp::OtlpDestinationDto,
+    prometheus::PrometheusDestinationDto,
+    sftp::SftpDestinationDto,
     splunk_hec::SplunkHecDestinationDto,
 };
 
 /// What one kind of destination answers about itself. Each kind implements it in its own file, beside its struct.
 pub(super) trait DestinationSpec {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>);
-    /// What it loads as. `of` names it, as `destination "out"`, in the messages the loaded destination gives an
-    /// operator.
-    fn to_kind(&self, of: &str) -> DestinationKind;
+    /// The kind's own settings, as the worker reads them.
+    fn to_kind(&self) -> DestinationKind;
     /// Every address this destination reaches over HTTP: the service, and where it obtains credentials when that
     /// is configured apart, by the field naming each. Empty from a kind that is not reached over HTTP.
     fn urls(&self) -> Vec<(&'static str, &str)>;
@@ -39,10 +44,29 @@ pub(super) trait DestinationSpec {
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)>;
     /// `secrets`, for the leader to move one onto a new version. Exhaustive as `secrets` is.
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto>;
+    /// Every certificate from Admin -> Certificates this destination names, by the field naming it: its TLS's, and
+    /// any its access signs in with.
+    fn certificates(&self) -> Vec<(&'static str, String)> {
+        let tls = self.tls().and_then(|t| t.certificate).map(|c| ("certificate", c));
+        let access = self.access_certificates().into_iter();
+        tls.into_iter()
+            .chain(access.map(|(field, c)| (field, c.to_string())))
+            .collect()
+    }
+    /// The certificates from Admin -> Certificates this destination's access signs in with, by the field naming each.
+    /// Empty from a kind whose access names none.
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        Vec::new()
+    }
     /// The TLS this destination connects out under. `None` from a kind that speaks none.
     fn tls(&self) -> Option<TlsDto>;
-    /// Whether the bundle states this destination's `bufferBytes`. One it leaves out the worker sizes to its memory.
-    fn states_buffer(&self) -> bool;
+    /// `tls` as it loads (`DestinationConfig::tls`). `of` names the destination, as `destination "out"`, in the
+    /// messages its TLS gives an operator.
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        self.tls().and_then(|tls| to_tls(&tls, of, Side::Client))
+    }
+    /// How long one batch may take to deliver before it is a stall (`DestinationConfig::stall_after`).
+    fn stall_after(&self) -> std::time::Duration;
 }
 
 impl DestinationKindDto {
@@ -83,29 +107,29 @@ impl DestinationKindDto {
             DestinationKindDto::Delta(k) => k,
         }
     }
-
-    /// Whether the bundle states this destination's `bufferBytes`. One it leaves out the worker sizes to its memory.
-    pub fn states_buffer(&self) -> bool {
-        self.spec().states_buffer()
-    }
 }
 
 impl DestinationDto {
     /// Every address this destination reaches over HTTP: the service, and where it obtains credentials when that
     /// is configured apart, by the field naming each. Empty from a kind that is not reached over HTTP.
-    pub fn urls(&self) -> Vec<(&'static str, &str)> {
+    pub(crate) fn urls(&self) -> Vec<(&'static str, &str)> {
         self.kind.spec().urls()
     }
 
     /// Every credential this destination names, by the field naming it. Exhaustive on purpose: a kind added here
     /// must answer, or its credentials would go unnamed, unchecked at deploy and left behind on a version move.
-    pub fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
+    pub(crate) fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
         self.kind.spec().secrets()
     }
 
     /// `secrets`, for the leader to move one onto a new version. Exhaustive as `secrets` is.
-    pub fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto> {
+    pub(crate) fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto> {
         self.kind.spec_mut().secrets_mut()
+    }
+
+    /// Every certificate from Admin -> Certificates this destination names, by the field naming it.
+    pub fn certificates(&self) -> Vec<(&'static str, String)> {
+        self.kind.spec().certificates()
     }
 
     /// The TLS this destination connects out under. `None` from a kind that speaks none.

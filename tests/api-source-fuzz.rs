@@ -9,19 +9,25 @@
 //! Each draws from a deterministic PRNG over a seed range, from `harness::fuzz`: a failure names its seed, and each
 //! fuzzer checks that its seeds reached every option it knows.
 
+use smeltr::sync::Mutex;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    Api, ApiMethod, ApiRecords, ApiSourceConfig, AppProof, AppSignIn, HeldSecrets, HttpApiConfig, ListStart,
-    OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind, TokenAt,
+use smeltr::format::encoding::Encoding;
+use smeltr::io::framing::Framing;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn,
+    SecretRef, Since, SourceConfig, SourceKind, TokenAt,
 };
+use smeltr::io::{BatchId, Source, build_source};
 
+use crate::harness::check_decoded;
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 
 /// One request a service read.
@@ -106,7 +112,7 @@ impl Service {
                     headers,
                     body,
                 };
-                let (status, head, body) = (respond.lock().unwrap())(&request);
+                let (status, head, body) = (respond.lock())(&request);
                 let mut out = format!("HTTP/1.1 {status} X\r\n").into_bytes();
                 for (name, value) in head {
                     out.extend(format!("{name}: {value}\r\n").bytes());
@@ -163,7 +169,7 @@ struct Event {
 const TEXTS: &[&str] = &["", "plain", "été 🎉", "say \"hi\"", "tab\there", "{\"x\":[1,2]}"];
 
 /// One page the service answered with 200, and what each of its records must be.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Page {
     /// The source holder that asked it.
     holder: usize,
@@ -177,25 +183,54 @@ struct Page {
 /// Each record a page must be cut into, and the events it carries.
 type Cut = Vec<(Vec<u8>, Vec<u64>)>;
 
-/// What a sender of the source's records holds of one page: its records by offset.
-type Delivered = BTreeMap<(usize, i32), Vec<(i64, Vec<u8>)>>;
+/// The records each page handed out. A key is a holder and the page's place among the pages that holder read. Its
+/// entry is the page's records, in the order they were handed out.
+type Delivered = BTreeMap<(usize, i32), Vec<Vec<u8>>>;
 
-/// Polls `source` once, taking what it hands out into `delivered` under `holder`, and commits all, some or none of
-/// what has been delivered so far, as `rng` draws, into `committed`, by page.
+/// A holder of the source, which polls it. `at` is its number, and `pages` returns every page the service has answered
+/// so far.
+struct Holder<'a> {
+    at: usize,
+    pages: &'a dyn Fn() -> Vec<Page>,
+}
+
+/// What a sender of the source's records has done with the batches it holds.
+#[derive(Default)]
+struct Committed {
+    /// Batches not yet done, oldest first, with the page of each of their records.
+    held: Vec<(BatchId, Vec<(usize, i32)>)>,
+    /// How many records of each page are in a batch that is done.
+    records: BTreeMap<(usize, i32), usize>,
+}
+
+impl Committed {
+    /// Whether every one of `n` records of page `at` is in a batch that is done.
+    fn whole(&self, at: (usize, i32), n: usize) -> bool {
+        self.records.get(&at).is_some_and(|c| *c >= n)
+    }
+
+    /// A new holder knows none of the batches the old one handed out.
+    fn fail_over(&mut self) {
+        self.held.clear();
+    }
+}
+
+/// Polls `source`, built from `config`, once. It checks that each record the poll hands out decodes as `config`'s
+/// encoding reads it, takes them into `delivered` under `holder`, each under the page it was read from, and marks all,
+/// some or none of the batches it holds done, in any order, as `rng` draws.
 fn poll(
     rng: &mut Rng,
     source: &mut Box<dyn Source>,
-    holder: usize,
+    config: &SourceConfig,
+    Holder { at: holder, pages }: Holder<'_>,
     delivered: &mut Delivered,
-    committed: &mut BTreeMap<(usize, i32), i64>,
+    committed: &mut Committed,
     cov: &mut Coverage,
 ) -> Result<(), String> {
     let max_rows = 1 + rng.below(40);
     let bound = if rng.chance(2) { 100 } else { 1 << 16 };
     let max_bytes = 1 + rng.below(bound);
-    let batch = source
-        .poll_batch(max_rows, max_bytes, Duration::from_millis(30))
-        .map_err(|e| e.message)?;
+    let batch = fake::poll(source.as_mut(), max_rows, max_bytes, Duration::from_millis(30)).map_err(|e| e.message)?;
     let size: usize = batch.iter().map(|r| r.bytes().unwrap().len()).sum();
     if batch.len() > max_rows || (batch.len() > 1 && size > max_bytes) {
         return Err(format!(
@@ -203,45 +238,60 @@ fn poll(
             batch.len()
         ));
     }
-    for record in &batch {
-        let at = (holder, record.partition);
+    check_decoded(&batch, &config.meta(), config.encoding)?;
+    let read: Vec<Page> = pages()
+        .into_iter()
+        .filter(|p| p.holder == holder && p.readable)
+        .collect();
+    let mut at = (delivered.range((holder, 0)..(holder + 1, 0)).next_back()).map_or(0, |((_, p), _)| *p as usize);
+    let mut held = Vec::with_capacity(batch.len());
+    for record in batch.iter() {
+        let url = record.text("__source.url").ok_or("a record with no `__source.url`")?;
+        // The page it was read from: the one being handed out, or the next with its address, which a service may
+        // note as its path alone. A page with no records between two others hands out no record.
+        while (read.get(at)).is_some_and(|page| {
+            !url.ends_with(&page.url) || delivered.get(&(holder, at as i32)).map_or(0, Vec::len) == page.records.len()
+        }) {
+            at += 1;
+        }
+        if at == read.len() {
+            return Err(format!(
+                "holder {holder} handed a record of {url}, a page it never read"
+            ));
+        }
         delivered
-            .entry(at)
+            .entry((holder, at as i32))
             .or_default()
-            .push((record.offset, record.bytes().unwrap().to_vec()));
+            .push(record.bytes().unwrap().to_vec());
+        held.push((holder, at as i32));
     }
-    let mut offsets = CommitMap::new();
-    let commit = |record: &SourceRecord, offsets: &mut CommitMap| {
-        let o = offsets
-            .entry(TopicPartition::new(record.topic.clone(), record.partition))
-            .or_insert(record.offset);
-        *o = (*o).max(record.offset);
-    };
-    match (rng.below(4), rng.index(batch.len())) {
+    if let Some(&id) = batch.ids.first() {
+        committed.held.push((id, held));
+    }
+    let done: Vec<(BatchId, Vec<(usize, i32)>)> = match (rng.below(4), rng.index(committed.held.len())) {
         // A sender that has not delivered them yet.
-        (0, _) => cov.reach("a batch not yet committed"),
-        // A prefix, as a sender acknowledges in order.
-        (1, Some(part)) => {
-            cov.reach("a batch committed in part");
-            for record in &batch[..part] {
-                commit(record, &mut offsets);
-            }
+        (0, _) => {
+            cov.reach("a batch not yet committed");
+            Vec::new()
         }
-        _ => {
-            for record in &batch {
-                commit(record, &mut offsets);
+        // One, as senders that deliver side by side finish in any order.
+        (1, Some(at)) => {
+            if at + 1 < committed.held.len() {
+                cov.reach("a batch done before one handed out earlier");
             }
+            vec![committed.held.remove(at)]
+        }
+        _ => std::mem::take(&mut committed.held),
+    };
+    for (_, pages) in &done {
+        for at in pages {
+            *committed.records.entry(*at).or_default() += 1;
         }
     }
-    for (at, &offset) in &offsets {
-        let held = committed.entry((holder, at.partition)).or_insert(-1);
-        *held = (*held).max(offset);
-    }
-    source.commit(&offsets).map_err(|e| e.message)
+    let ids: Vec<BatchId> = done.iter().map(|(id, _)| *id).collect();
+    source.commit(&ids).map_err(|e| e.message)
 }
 
-/// The failures seed `seed` meets: for one seed in `every`, `count` of the `kinds`, each kind in turn; none for the
-/// rest. Failures cost the source a second's wait each, so only some seeds meet them.
 fn failures_in_turn(seed: u64, every: u64, count: usize, kinds: usize) -> Vec<usize> {
     if !seed.is_multiple_of(every) {
         return Vec::new();
@@ -261,15 +311,23 @@ fn add_events(rng: &mut Rng, events: &mut Vec<Event>, next_id: &mut u64) {
     }
 }
 
-/// The source `kind` builds with `secrets`, resumed from `progress` where one is given.
+/// The source `config` builds with `secrets`, resumed from `progress` where one is given.
 fn open(
-    kind: &SourceKind,
+    config: &SourceConfig,
     secrets: &HeldSecrets,
     progress: Option<smeltr::io::Progress>,
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(kind, &registry, &subjects, secrets, None).map_err(|e| e.message)?;
+    let mut source = build_source(
+        config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }
@@ -277,7 +335,7 @@ fn open(
 }
 
 /// Why what `delivered` holds is not what the service answered in `pages`, or `Ok`: each page of each holder, in the
-/// order the holder asked, handed out as its records, once each, by offset. A holder's last page may be cut short
+/// order the holder asked, handed out as its records, once each, in order. A holder's last page may be cut short
 /// where it failed over.
 fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<(), String> {
     for holder in 0..holders {
@@ -288,12 +346,7 @@ fn check_pages(pages: &[Page], delivered: &Delivered, holders: usize) -> Result<
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let last = partition + 1 == read.len();
-            for (i, (offset, bytes)) in got.iter().enumerate() {
-                if *offset != i as i64 {
-                    return Err(format!(
-                        "holder {holder}'s page {partition} handed offset {offset} as its {i}th"
-                    ));
-                }
+            for (i, bytes) in got.iter().enumerate() {
                 let Some((record, _)) = page.records.get(i) else {
                     return Err(format!(
                         "holder {holder}'s page {partition} at {} handed more than it holds",
@@ -352,7 +405,6 @@ const FAILURES: &[&str] = &[
     "a server error",
     "a redirect",
     "credentials refused",
-    "a page it cannot read",
 ];
 
 /// How long the source must wait after the failure of `kind`: what it asks, or the first backoff.
@@ -373,8 +425,7 @@ fn failure(kind: usize, base: &str) -> Answer {
         ),
         2 => (500, Vec::new(), b"it broke".to_vec()),
         3 => (301, vec![("Location".into(), format!("{base}/v1/moved"))], Vec::new()),
-        4 => (401, Vec::new(), b"{\"error\":\"no\"}".to_vec()),
-        _ => (200, Vec::new(), b"{\"data\": [1, 2".to_vec()),
+        _ => (401, Vec::new(), b"{\"error\":\"no\"}".to_vec()),
     }
 }
 
@@ -398,7 +449,7 @@ fn httpdate(at: SystemTime) -> String {
 /// What an HTTP API service holds and how it answers.
 struct GetService {
     events: Vec<Event>,
-    records: ApiRecords,
+    framing: Framing,
     /// Its `since` parameter, where the source names one.
     since: Option<String>,
     page_size: usize,
@@ -510,14 +561,6 @@ impl GetService {
             let resent = answer.0 == 401 && self.sign_in.as_ref().is_some_and(|s| s.answered);
             if !resent {
                 self.failed = Some((self.holder, millis(SystemTime::now()), asked_wait(kind)));
-            }
-            if kind == FAILURES.len() - 1 {
-                self.pages.push(Page {
-                    holder: self.holder,
-                    url,
-                    records: Vec::new(),
-                    readable: false,
-                });
             }
             return answer;
         }
@@ -740,8 +783,8 @@ impl GetService {
     /// `events` as the source is set to cut them, and the records it must cut.
     fn render(&mut self, events: &[&Event]) -> (Vec<u8>, Cut) {
         let text = |e: &Event| TEXTS[e.id as usize % TEXTS.len()];
-        match &self.records {
-            ApiRecords::Body => {
+        match &self.framing {
+            Framing::Object => {
                 let body: String = events.iter().map(|e| format!("event {} {}\n", e.id, text(e))).collect();
                 let body = if body.is_empty() && self.firsts.len().is_multiple_of(2) {
                     " \r\n".to_string()
@@ -749,18 +792,21 @@ impl GetService {
                     body
                 };
                 let ids = events.iter().map(|e| e.id).collect();
-                match body.trim().is_empty() {
+                // An answer of nothing but whitespace holds no record.
+                match body.trim_ascii().is_empty() {
                     true => (body.into_bytes(), Vec::new()),
                     false => (body.clone().into_bytes(), vec![(body.into_bytes(), ids)]),
                 }
             }
-            ApiRecords::Lines => {
+            Framing::Lines => {
                 let mut body = Vec::new();
                 let mut records = Vec::new();
                 for (i, e) in events.iter().enumerate() {
                     let line = format!("event {} {}", e.id, text(e));
                     if i % 4 == 3 {
+                        // A blank line is a record of its own, of no event.
                         body.extend(b"  \r\n");
+                        records.push((b"  ".to_vec(), Vec::new()));
                     }
                     body.extend(line.as_bytes());
                     body.extend(if e.id % 2 == 0 { &b"\r\n"[..] } else { b"\n" });
@@ -768,35 +814,8 @@ impl GetService {
                 }
                 (body, records)
             }
-            ApiRecords::Array(pointer) => {
-                let elements: Vec<String> = (events.iter())
-                    .map(|e| {
-                        format!(
-                            "{{\"id\": {}, \"text\": {}}}",
-                            e.id,
-                            serde_json::to_string(text(e)).unwrap()
-                        )
-                    })
-                    .collect();
-                let array = match elements.is_empty() && self.firsts.len().is_multiple_of(2) && !pointer.is_empty() {
-                    true => {
-                        self.labels.push("null where the records are");
-                        "null".to_string()
-                    }
-                    false => format!("[{}]", elements.join(",\n ")),
-                };
-                let body = match pointer.as_str() {
-                    "" => array,
-                    "/data" => format!("{{\"total\": {}, \"data\": {array}}}", events.len()),
-                    _ => format!("{{\"a/b\": {array}, \"after\": [9]}}"),
-                };
-                let records = elements
-                    .into_iter()
-                    .zip(events)
-                    .map(|(e, ev)| (e.into_bytes(), vec![ev.id]))
-                    .collect();
-                (body.into_bytes(), records)
-            }
+            // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
+            other => unreachable!("the fuzzer draws no {other:?}"),
         }
     }
 }
@@ -807,69 +826,62 @@ impl GetService {
 #[test]
 fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
     let mut cov = Coverage::new(
-        [
-            "records Body",
-            "records Lines",
-            "records at \"\"",
-            "records at \"/data\"",
-            "records at \"/a~1b\"",
-        ]
-        .into_iter()
-        .chain(["no since", "since from everything", "since from new", "an overlap"])
-        .chain(["links followed", "links not followed", "an address with a query"])
-        .chain([
-            "an absolute link",
-            "a link beside another",
-            "a link of several relations",
-        ])
-        .chain(["a GET", "a POST of nothing", "a POST of a body"])
-        .chain([
-            "no header or credential",
-            "a header or credential",
-            "several headers or credentials",
-        ])
-        .chain([
-            "no sign-in",
-            "a secret at a token URL",
-            "a secret through an issuer",
-            "a key at a token URL",
-            "a key through an issuer",
-            "a token with no lifetime",
-            "a token about to expire",
-            "a token of an hour",
-            "the token endpoint discovered",
-            "a secret in the header",
-            "a secret in the form",
-            "a token asked for again",
-            "a used token refused and replaced",
-        ])
-        .chain(FAILURES.iter().copied())
-        .chain([
-            "a link back to a page already asked",
-            "null where the records are",
-            "a batch not yet committed",
-            "a batch committed in part",
-            "a failover",
-            "a failover with pages not committed",
-            "a page of several events",
-            "a failure shown and then cleared",
-        ])
-        .map(String::from),
+        ["framing Object", "framing Lines"]
+            .into_iter()
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"])
+            .chain(["no since", "since from everything", "since from new", "an overlap"])
+            .chain(["links followed", "links not followed", "an address with a query"])
+            .chain([
+                "an absolute link",
+                "a link beside another",
+                "a link of several relations",
+            ])
+            .chain(["a GET", "a POST of nothing", "a POST of a body"])
+            .chain([
+                "no header or credential",
+                "a header or credential",
+                "several headers or credentials",
+            ])
+            .chain([
+                "no sign-in",
+                "a secret at a token URL",
+                "a secret through an issuer",
+                "a key at a token URL",
+                "a key through an issuer",
+                "a token with no lifetime",
+                "a token about to expire",
+                "a token of an hour",
+                "the token endpoint discovered",
+                "a secret in the header",
+                "a secret in the form",
+                "a token asked for again",
+                "a used token refused and replaced",
+            ])
+            .chain(FAILURES.iter().copied())
+            .chain([
+                "a link back to a page already asked",
+                "a batch not yet committed",
+                "a batch done before one handed out earlier",
+                "a failover",
+                "a failover with pages not committed",
+                "a page of several events",
+                "a failure shown and then cleared",
+            ])
+            .map(String::from),
     );
     fuzz::run(1..101, |seed| {
         let mut rng = Rng::seeded(seed);
         let mut failures = failures_in_turn(seed, 4, 1, FAILURES.len());
-        // Only records in an array can be unreadable.
-        let unreadable = failures.contains(&(FAILURES.len() - 1));
-        let records = match rng.below(5) {
-            n @ (0 | 1) if unreadable => ApiRecords::Array(["", "/data"][n].to_string()),
-            0 => ApiRecords::Body,
-            1 => ApiRecords::Lines,
-            n => ApiRecords::Array(["", "/data", "/a~1b"][n - 2].to_string()),
+        let framing = match rng.chance(2) {
+            true => Framing::Object,
+            false => Framing::Lines,
         };
-        cov.reach(match &records {
-            ApiRecords::Array(p) => format!("records at {p:?}"),
-            r => format!("records {r:?}"),
+        cov.reach(format!("framing {framing:?}"));
+        let encoding = *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]);
+        cov.reach(match encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
         });
         let since = match rng.below(3) {
             0 => None,
@@ -969,7 +981,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         });
         let state = Arc::new(Mutex::new(GetService {
             events: Vec::new(),
-            records: records.clone(),
+            framing: framing.clone(),
             since: since.as_ref().map(|s| s.param.clone()),
             page_size: 1 + rng.below(6),
             follow_links,
@@ -993,11 +1005,9 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             None => (None, None),
         };
         let fuzzed_sign_in = sign_in.as_ref().map(|s| (s.issuer, s.scope.clone(), s.key.is_some()));
-        state.lock().unwrap().sign_in = sign_in;
+        state.lock().sign_in = sign_in;
         let serving = state.clone();
-        let service = Service::new(Arc::new(Mutex::new(move |r: &Request| {
-            serving.lock().unwrap().answer(r)
-        })));
+        let service = Service::new(Arc::new(Mutex::new(move |r: &Request| serving.lock().answer(r))));
         let app_sign_in = fuzzed_sign_in.map(|(issuer, scope, key)| AppSignIn {
             client_id: "app".into(),
             token_at: match issuer {
@@ -1024,9 +1034,9 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             service.url,
             if query { "?limit=50&q=a%20b" } else { "" }
         );
-        state.lock().unwrap().url = url.clone();
+        state.lock().url = url.clone();
         let kind = SourceKind::Api(ApiSourceConfig {
-            api: Api::HttpApi(HttpApiConfig {
+            api: Api::HttpApi(Box::new(HttpApiConfig {
                 url: url.clone(),
                 method,
                 body,
@@ -1040,12 +1050,11 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                         (name.clone(), secret)
                     })
                     .collect(),
-                records: records.clone(),
+                framing: framing.clone(),
                 follow_links,
                 since: since.clone(),
                 sign_in: app_sign_in,
-            }),
-            tls: None,
+            })),
             poll_interval: Duration::from_millis(rng.below(80) as u64),
         });
         let mut secrets = HeldSecrets::default();
@@ -1063,32 +1072,47 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         // Some services hold nothing when the source first asks.
         let quiet_start = rng.chance(4);
         if !quiet_start {
-            add_events(&mut rng, &mut state.lock().unwrap().events, &mut next_id);
+            add_events(&mut rng, &mut state.lock().events, &mut next_id);
         }
-        let mut source = open(&kind, &secrets, None)?;
+        let config = SourceConfig {
+            encoding,
+            ..crate::harness::source(kind.clone())
+        };
+        let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
-        let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
+        let mut committed = Committed::default();
         let mut failed_shown = false;
         // What the leader holds of the source's progress: each poll hands on what it has delivered since the last.
         let mut stored = None;
         for round in 0..4 + rng.below(12) {
             if round > 0 || !quiet_start {
-                add_events(&mut rng, &mut state.lock().unwrap().events, &mut next_id);
+                add_events(&mut rng, &mut state.lock().events, &mut next_id);
             }
             if !failures.is_empty() && rng.chance(3) {
-                state.lock().unwrap().fail = failures.pop();
+                state.lock().fail = failures.pop();
             }
             if follow_links && rng.chance(10) {
-                state.lock().unwrap().loop_back = true;
+                state.lock().loop_back = true;
             }
             for _ in 0..1 + rng.below(4) {
-                poll(&mut rng, &mut source, holder, &mut delivered, &mut committed, &mut cov)?;
+                poll(
+                    &mut rng,
+                    &mut source,
+                    &config,
+                    Holder {
+                        at: holder,
+                        pages: &|| state.lock().pages.clone(),
+                    },
+                    &mut delivered,
+                    &mut committed,
+                    &mut cov,
+                )?;
                 stored = source.take_progress().or(stored);
                 let shown = source.connection_error();
                 if shown.is_some() {
                     failed_shown = true;
-                } else if failed_shown && state.lock().unwrap().pages.last().is_some_and(|p| p.readable) {
+                } else if failed_shown && state.lock().pages.last().is_some_and(|p| p.readable) {
                     cov.reach("a failure shown and then cleared");
                     failed_shown = false;
                 }
@@ -1097,16 +1121,13 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             if rng.chance(8) {
                 let read = state
                     .lock()
-                    .unwrap()
                     .pages
                     .iter()
                     .filter(|p| p.holder == holder && p.readable)
                     .count();
                 let whole = (0..read).all(|p| {
                     let handed = delivered.get(&(holder, p as i32)).map(Vec::len).unwrap_or(0);
-                    committed
-                        .get(&(holder, p as i32))
-                        .is_some_and(|c| *c + 1 >= handed as i64)
+                    committed.whole((holder, p as i32), handed)
                 });
                 cov.reach(if whole {
                     "a failover"
@@ -1115,20 +1136,32 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 });
                 drop(source);
                 holder += 1;
-                state.lock().unwrap().holder = holder;
+                state.lock().holder = holder;
                 resumed.push((
                     millis(SystemTime::now()),
                     stored.as_ref().and_then(|p| p.cursor.clone()),
                 ));
-                source = open(&kind, &secrets, stored.clone())?;
+                committed.fail_over();
+                source = open(&config, &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
         let deadline = Instant::now() + Duration::from_secs(10);
         let total = next_id;
         loop {
-            poll(&mut rng, &mut source, holder, &mut delivered, &mut committed, &mut cov)?;
-            let state = state.lock().unwrap();
+            poll(
+                &mut rng,
+                &mut source,
+                &config,
+                Holder {
+                    at: holder,
+                    pages: &|| state.lock().pages.clone(),
+                },
+                &mut delivered,
+                &mut committed,
+                &mut cov,
+            )?;
+            let state = state.lock();
             let expected = state.events.iter().filter(|e| match &since {
                 Some(s) if s.start == ListStart::New => {
                     e.at >= state.firsts.first().and_then(|f| f.2).unwrap_or(opened)
@@ -1148,7 +1181,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             }
         }
 
-        let state = state.lock().unwrap();
+        let state = state.lock();
         if let Some(wrong) = state.wrong.first() {
             return Err(wrong.clone());
         }
@@ -1210,7 +1243,6 @@ const OKTA_FAILURES: &[&str] = &[
     "rate limited until its reset",
     "refused for want of a role",
     "an Okta server error",
-    "an answer that is not an array",
     "a token refused",
 ];
 
@@ -1305,17 +1337,8 @@ impl OktaService {
                 ),
                 1 => (403, Vec::new(), br#"{"errorCode":"E0000006"}"#.to_vec()),
                 2 => (500, Vec::new(), b"{}".to_vec()),
-                3 => (200, Vec::new(), br#"{"errorCode":"E0000011"}"#.to_vec()),
                 _ => (401, Vec::new(), br#"{"errorCode":"E0000011"}"#.to_vec()),
             };
-            if kind == 3 {
-                self.pages.push(Page {
-                    holder: self.holder,
-                    url: request.target.clone(),
-                    records: Vec::new(),
-                    readable: false,
-                });
-            }
             head.extend(failed.1);
             return (failed.0, head, failed.2);
         }
@@ -1407,6 +1430,13 @@ impl OktaService {
                     .collect::<Vec<_>>()
                     .join(",\n  ")
             ),
+        };
+        // The page is one payload, which a pipeline unrolls; a page of nothing new gives none.
+        let ids: Vec<_> = records.into_iter().flat_map(|(_, ids)| ids).collect();
+        let records = if ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![(body.clone().into_bytes(), ids)]
         };
         self.pages.push(Page {
             holder: self.holder,
@@ -1608,7 +1638,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             "a page of nothing new",
             "a role named for a 403",
             "a batch not yet committed",
-            "a batch committed in part",
+            "a batch done before one handed out earlier",
             "a holder handing on every page but its last",
             "a holder handing on pages not committed",
             "a new holder asked for the nonce",
@@ -1683,10 +1713,8 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             labels: Vec::new(),
         }));
         let serving = state.clone();
-        let service = Service::new(Arc::new(Mutex::new(move |r: &Request| {
-            serving.lock().unwrap().answer(r)
-        })));
-        state.lock().unwrap().org = service.url.clone();
+        let service = Service::new(Arc::new(Mutex::new(move |r: &Request| serving.lock().answer(r))));
+        state.lock().org = service.url.clone();
         let kind = SourceKind::Api(ApiSourceConfig {
             api: Api::OktaLogs(OktaLogsConfig {
                 org: service.url.clone(),
@@ -1706,7 +1734,6 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 },
                 start,
             }),
-            tls: None,
             poll_interval: Duration::from_millis(rng.below(80) as u64),
         });
         let mut secrets = HeldSecrets::default();
@@ -1719,11 +1746,12 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
 
         let mut next_id = 0u64;
         let opened = millis(SystemTime::now());
-        add_events(&mut rng, &mut state.lock().unwrap().events, &mut next_id);
-        let mut source = open(&kind, &secrets, None)?;
+        add_events(&mut rng, &mut state.lock().events, &mut next_id);
+        let config = crate::harness::source(kind.clone());
+        let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
-        let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
+        let mut committed = Committed::default();
         let mut stored = None;
         // The highest event each holder handed on as delivered when it failed over.
         let mut handed_on: Vec<Option<u64>> = Vec::new();
@@ -1731,11 +1759,23 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                     source: &mut Box<dyn Source>,
                     holder: usize,
                     delivered: &mut Delivered,
-                    committed: &mut BTreeMap<(usize, i32), i64>,
+                    committed: &mut Committed,
                     stored: &mut Option<smeltr::io::Progress>,
                     cov: &mut Coverage|
          -> Result<(), String> {
-            poll(rng, source, holder, delivered, committed, cov)?;
+            let pages = || state.lock().pages.clone();
+            poll(
+                rng,
+                source,
+                &config,
+                Holder {
+                    at: holder,
+                    pages: &pages,
+                },
+                delivered,
+                committed,
+                cov,
+            )?;
             *stored = source.take_progress().or(stored.take());
             if let Some(shown) = source.connection_error()
                 && shown.contains("(403)")
@@ -1748,9 +1788,9 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             Ok(())
         };
         for _ in 0..4 + rng.below(12) {
-            add_events(&mut rng, &mut state.lock().unwrap().events, &mut next_id);
+            add_events(&mut rng, &mut state.lock().events, &mut next_id);
             {
-                let mut state = state.lock().unwrap();
+                let mut state = state.lock();
                 if !failures.is_empty() && rng.chance(3) {
                     state.fail = failures.pop();
                 }
@@ -1775,11 +1815,10 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             if rng.chance(8) {
                 // What this holder handed on: its pages before the first not wholly committed, and never its last,
                 // which the source may not have finished.
-                let held = state.lock().unwrap();
+                let held = state.lock();
                 let read: Vec<&Page> = held.pages.iter().filter(|p| p.holder == holder && p.readable).collect();
                 let whole = |(p, page): &(usize, &&Page)| {
-                    p + 1 < read.len()
-                        && committed.get(&(holder, *p as i32)).map_or(-1, |c| *c) + 1 >= page.records.len() as i64
+                    p + 1 < read.len() && committed.whole((holder, *p as i32), page.records.len())
                 };
                 let settled = read.iter().enumerate().take_while(|p| whole(p)).count();
                 let last = read[..settled]
@@ -1795,8 +1834,9 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 drop(held);
                 drop(source);
                 holder += 1;
-                state.lock().unwrap().holder = holder;
-                source = open(&kind, &secrets, stored.clone())?;
+                state.lock().holder = holder;
+                committed.fail_over();
+                source = open(&config, &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
@@ -1812,7 +1852,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 &mut stored,
                 &mut cov,
             )?;
-            let state = state.lock().unwrap();
+            let state = state.lock();
             let from = match start {
                 ListStart::New => state.firsts.first().and_then(|f| f.2).unwrap_or(opened),
                 ListStart::Everything => i64::MIN,
@@ -1836,7 +1876,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             }
         };
 
-        let state = state.lock().unwrap();
+        let state = state.lock();
         if let Some(wrong) = state.wrong.first() {
             return Err(wrong.clone());
         }

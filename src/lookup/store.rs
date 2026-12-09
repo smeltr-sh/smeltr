@@ -12,10 +12,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::LookupError;
+use crate::format::bytes_text::BytesForm;
 
 /// The store's folder inside a repository's git directory. Git leaves a folder it does not know alone, and neither
 /// clones nor fetches carry it.
-pub const STORE_DIR: &str = "lookup-store";
+pub(crate) const STORE_DIR: &str = "lookup-store";
 
 /// What a commit holds at a lookup file's path: the Git LFS pointer format, so that git tooling shows it as what it
 /// is. Smeltr does not speak the LFS protocol.
@@ -28,7 +29,7 @@ pub struct Pointer {
 
 impl Pointer {
     /// The pointer `text` is, or `None` when it is not one.
-    pub fn parse(text: &[u8]) -> Option<Pointer> {
+    fn parse(text: &[u8]) -> Option<Pointer> {
         let text = std::str::from_utf8(text).ok()?;
         let mut lines = text.lines();
         lines.next()?.strip_prefix("version https://git-lfs.github.com/spec/")?;
@@ -49,7 +50,7 @@ impl Pointer {
 }
 
 /// Whether `oid` is a SHA-256 in lowercase hex: what may name a file in the store, and nothing else may.
-pub fn is_oid(oid: &str) -> bool {
+pub(crate) fn is_oid(oid: &str) -> bool {
     oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -68,7 +69,7 @@ pub fn map(path: &Path) -> std::io::Result<memmap2::Mmap> {
 }
 
 /// The file at `path`, copied: for a file its author may change while a plan holds it, which a map must not see.
-pub fn copy(path: &Path) -> std::io::Result<memmap2::Mmap> {
+pub(crate) fn copy(path: &Path) -> std::io::Result<memmap2::Mmap> {
     let bytes = std::fs::read(path)?;
     if bytes.is_empty() {
         // Windows refuses to make an empty anonymous map read-only.
@@ -80,9 +81,26 @@ pub fn copy(path: &Path) -> std::io::Result<memmap2::Mmap> {
     copy.make_read_only()
 }
 
+/// The most bytes a Git LFS pointer may have: its spec requires fewer than 1024
+/// (<https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md>).
+const POINTER_MAX_BYTES: u64 = 1023;
+
+/// The pointer `commit` holds at `path`, or `None` when it holds nothing there; `named` is the file as the error
+/// calls it. A file larger than a pointer is refused unread, since it is committed as its bytes, which can be
+/// gigabytes.
+pub(crate) fn pointer_at(repo: &Path, commit: &str, path: &str, named: &str) -> Result<Option<Pointer>, LookupError> {
+    let failed = |e: crate::leader::git::GitError| LookupError(format!("couldn't read lookup file `{named}`: {e}"));
+    let tree = crate::leader::git::open_tree(repo, commit).map_err(failed)?;
+    match tree.size(path).map_err(failed)? {
+        None => Ok(None),
+        Some(size) if size > POINTER_MAX_BYTES => pointer_in(&[], named).map(Some),
+        Some(_) => pointer_in(&tree.read(path).map_err(failed)?.unwrap_or_default(), named).map(Some),
+    }
+}
+
 /// The pointer `blob`, the file committed at `named`'s path, is. A lookup file is committed as a pointer, by an upload
 /// or by git-lfs: committed as its bytes it would reach every clone of the repository, every worker's included.
-pub fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
+fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
     Pointer::parse(blob).ok_or_else(|| {
         LookupError(format!(
             "lookup file `{named}` is committed as its bytes, not as a Git LFS pointer. Commit it with git-lfs, or \
@@ -95,7 +113,7 @@ pub fn pointer_in(blob: &[u8], named: &str) -> Result<Pointer, LookupError> {
 pub const MAX_FILE_BYTES: u64 = 2 << 30;
 
 /// The ones of `pointers` that `repo`'s store lacks.
-pub fn missing<'a>(repo: &Path, pointers: impl IntoIterator<Item = &'a Pointer>) -> Vec<&'a Pointer> {
+pub(crate) fn missing<'a>(repo: &Path, pointers: impl IntoIterator<Item = &'a Pointer>) -> Vec<&'a Pointer> {
     pointers
         .into_iter()
         .filter(|pointer| !path_of(repo, &pointer.oid).exists())
@@ -104,7 +122,7 @@ pub fn missing<'a>(repo: &Path, pointers: impl IntoIterator<Item = &'a Pointer>)
 
 /// Fetch into `repo`'s store every one of `pointers` it lacks, each read from what `fetch` answers for it and checked
 /// against its pointer.
-pub fn fetch_missing<'a, R: std::io::Read>(
+pub(crate) fn fetch_missing<'a, R: std::io::Read>(
     repo: &Path,
     pointers: impl IntoIterator<Item = &'a Pointer>,
     mut fetch: impl FnMut(&Pointer) -> Result<R, String>,
@@ -158,7 +176,7 @@ impl Incoming {
             &mut self.digest,
             aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         );
-        let oid: String = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.finish().as_ref());
         let pointer = Pointer { oid, size: self.size };
         if let Some(expected) = expected
             && expected != &pointer
@@ -179,12 +197,10 @@ impl Incoming {
             Err(e) => Err(failed(e)),
         }
     }
-}
 
-impl Incoming {
     /// Name the file `name`, for a file derived from a stored one whose name says what from, and map it. A file of
     /// that name is replaced: it is being written again because it did not read back.
-    pub fn finish_as(mut self, name: &str) -> std::io::Result<memmap2::Mmap> {
+    fn finish_as(mut self, name: &str) -> std::io::Result<memmap2::Mmap> {
         drop(self.file.take());
         let at = self.dir.join(name);
         std::fs::rename(&self.temp, &at)?;
@@ -193,7 +209,7 @@ impl Incoming {
 }
 
 /// `bytes` put in a store as the file at `at`, a path inside it, and mapped.
-pub fn derive(at: &Path, bytes: &[u8]) -> std::io::Result<memmap2::Mmap> {
+pub(crate) fn derive(at: &Path, bytes: &[u8]) -> std::io::Result<memmap2::Mmap> {
     let (Some(repo), Some(name)) = (
         at.parent().and_then(Path::parent),
         at.file_name().and_then(|n| n.to_str()),
@@ -206,7 +222,7 @@ pub fn derive(at: &Path, bytes: &[u8]) -> std::io::Result<memmap2::Mmap> {
 }
 
 /// How the temporary files of the process `pid` are named.
-pub fn incoming_prefix(pid: u32) -> String {
+pub(crate) fn incoming_prefix(pid: u32) -> String {
     format!(".incoming-{pid}-")
 }
 
@@ -232,7 +248,7 @@ impl Drop for Incoming {
 
 /// Remove every file in `repo`'s store but those `keep` names. A file that will not go is left for the next call:
 /// Windows refuses to delete a file something still maps.
-pub fn keep_only(repo: &Path, keep: &std::collections::HashSet<String>) {
+pub(crate) fn keep_only(repo: &Path, keep: &std::collections::HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(repo.join(STORE_DIR)) else {
         return;
     };
@@ -253,7 +269,7 @@ pub fn keep_only(repo: &Path, keep: &std::collections::HashSet<String>) {
 /// Remove `oid` from `repo`'s store, and then every file derived from it. Derived files outlive a refused
 /// delete of the stored one, so it can be tried again; a derived file that will not go is an orphan, which
 /// `is_orphan` names.
-pub fn remove(repo: &Path, oid: &str) -> std::io::Result<()> {
+pub(crate) fn remove(repo: &Path, oid: &str) -> std::io::Result<()> {
     std::fs::remove_file(path_of(repo, oid))?;
     let derived = format!("{oid}.");
     for entry in std::fs::read_dir(repo.join(STORE_DIR))?.flatten() {
@@ -295,7 +311,7 @@ pub fn remove_damaged(repo: &Path) -> Vec<(String, std::io::Result<()>)> {
 }
 
 /// The SHA-256 of the file at `path`, in lowercase hex.
-fn hash_of(path: &Path) -> std::io::Result<String> {
+pub fn hash_of(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0; 1 << 20];
@@ -305,11 +321,11 @@ fn hash_of(path: &Path) -> std::io::Result<String> {
             n => digest.update(&buf[..n]),
         }
     }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(BytesForm::Hex.text(digest.finish().as_ref()))
 }
 
 /// Whether `name` in `repo`'s store is derived from a stored file that is gone.
-pub fn is_orphan(repo: &Path, name: &str) -> bool {
+pub(crate) fn is_orphan(repo: &Path, name: &str) -> bool {
     name.split_once('.')
         .is_some_and(|(oid, _)| is_oid(oid) && !path_of(repo, oid).exists())
 }
@@ -354,6 +370,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(&map(&path_of(&repo, &pointer.oid)).unwrap()[..], b"abc");
+        assert_eq!(hash_of(&path_of(&repo, &pointer.oid)).unwrap(), pointer.oid);
         assert_eq!(
             std::fs::read_dir(repo.join(STORE_DIR)).unwrap().count(),
             1,
@@ -382,6 +399,33 @@ mod tests {
         assert_eq!(pointer_in(pointer.text().as_bytes(), "t.csv").unwrap(), pointer);
         let err = pointer_in(b"ip,city\n", "t.csv").unwrap_err();
         assert!(err.0.contains("`t.csv`") && err.0.contains("git-lfs"), "{err}");
+    }
+
+    /// A file larger than a pointer is refused by its size, without being read: its bytes start as a pointer, and
+    /// reading them would take it for one.
+    #[test]
+    fn a_file_larger_than_a_pointer_is_refused_unread() {
+        use crate::leader::git;
+        let dir = repo("pointer-at");
+        let repo = git::repo_path(&dir);
+        git::init_bare_repo(&repo).unwrap();
+        let pointer = Pointer {
+            oid: "a".repeat(64),
+            size: 3,
+        };
+        let padded = format!("{}{}", pointer.text(), "x".repeat(POINTER_MAX_BYTES as usize));
+        let file = |path: &str, text: String| git::FileEdit {
+            path: path.to_string(),
+            content: Some(text.into_bytes()),
+        };
+        git::seed_first_commit(&repo, &[file("p", pointer.text()), file("big", padded)], "files").unwrap();
+        let main = git::main_head(&repo).unwrap();
+
+        assert_eq!(pointer_at(&repo, &main, "p", "p").unwrap(), Some(pointer));
+        let err = pointer_at(&repo, &main, "big", "big").unwrap_err();
+        assert!(err.0.contains("`big`") && err.0.contains("git-lfs"), "{err}");
+        assert_eq!(pointer_at(&repo, &main, "absent", "absent").unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

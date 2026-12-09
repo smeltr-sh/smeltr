@@ -13,10 +13,11 @@
 //! Live, the same draws, pointed at the emulators `just live-up` runs, read objects there through the real queue and
 //! store.
 
+use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -24,16 +25,21 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::PAYLOAD_RESERVE;
+use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::object_source::{MAX_RECORD_BYTES, Message, ObjectRef, ObjectSource, Queue};
-use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{
-    AfterCommit, Framing, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind,
+use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
+use smeltr::io::settings::{
+    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, ReadWhen, SecretRef, SourceConfig, SourceKind,
 };
+use smeltr::io::{BatchId, IoError, Source, SourceRecord};
+use smeltr::memory_bank::MemoryBank;
 
 use crate::harness::destination::{self, loads};
+use crate::harness::fake::{self, Batches};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::unique;
 use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
@@ -41,7 +47,7 @@ use crate::store_access::{
     compare_gcs, compare_s3, compare_sftp, connector_secrets, draw_access, held, refusals, text, uint,
 };
 
-const SEEDS: u64 = 700;
+const SEEDS: u64 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -121,6 +127,8 @@ const OPTIONS: &[&str] = &[
     "framing.lineBreaker",
     "framing.lengthPrefix",
     "framing.fixed",
+    "framing.syslog",
+    "syslog.octetCounted",
     "lengthPrefix.offset",
     "lengthPrefix.little",
     "lengthPrefix.message",
@@ -143,6 +151,9 @@ const OPTIONS: &[&str] = &[
     "prefix.partial",
     "pollIntervalSecs",
     "start.new",
+    "readWhen.immediately",
+    "readWhen.unchanged",
+    "readWhen.settled",
     "afterCommit.keep",
     "afterCommit.delete",
     "afterCommit.move",
@@ -162,6 +173,8 @@ const OPTIONS: &[&str] = &[
     "listing.decoy",
     "message.several",
     "message.announcesNone",
+    "delete.failed",
+    "delete.slow",
     "message.version",
     "s3.records",
     "s3.sns",
@@ -181,9 +194,7 @@ const OPTIONS: &[&str] = &[
     "broken.subscription",
     "broken.pubsubEndpoint",
     "broken.bucket",
-    "broken.prefix",
     "broken.pollIntervalSecs",
-    "broken.start",
     "broken.movePrefix",
     "broken.lineBreaker",
     "broken.lengthPrefix",
@@ -272,11 +283,12 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, only: Option<Kind>) ->
             draw_visibility(rng, cov, 600, &mut d);
         }
         Kind::S3List => {
-            d.insert("bucket".into(), json!(rng.pick(&["logs", "logs-2024", "a.b.c", "abc"])));
+            let bucket = *rng.pick(&["logs", "logs-2024", "a.b.c", "abc"]);
+            d.insert("bucket".into(), json!(padded(rng, cov, "bucket.padded", bucket)));
             draw_listing(rng, cov, &mut d);
         }
         Kind::GcsList => {
-            let bucket = *rng.pick(&["logs", "logs_eu"]);
+            let bucket = *rng.pick(&["logs", "logs_eu", "a.b.c"]);
             d.insert("bucket".into(), json!(padded(rng, cov, "bucket.padded", bucket)));
             draw_listing(rng, cov, &mut d);
         }
@@ -344,7 +356,7 @@ fn draw_visibility(rng: &mut Rng, cov: &mut Reached, max: u64, d: &mut Map<Strin
     }
 }
 
-/// A listing source's prefix, poll, start and what it does with an object once committed.
+/// A listing source's prefix, poll, start, when it reads an object and what it does with one once committed.
 fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let after = *rng.pick(&["keep", "delete", "move"]);
     // A move under a listing of the whole bucket would list what it moved again.
@@ -368,11 +380,16 @@ fn draw_listing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         let to = if prefix.ends_with('/') { "done/" } else { "done" };
         d.insert("movePrefix".into(), json!(to));
     }
-    if after == "keep" && rng.chance(3) {
+    if rng.chance(3) {
         cov.reach("start.new");
         d.insert("start".into(), json!("new"));
     } else if rng.chance(4) {
         d.insert("start".into(), json!("everything"));
+    }
+    if rng.chance(2) {
+        let when = *rng.pick(&["immediately", "unchanged", "settled"]);
+        cov.reach(format!("readWhen.{when}"));
+        d.insert("readWhen".into(), json!(when));
     }
 }
 
@@ -398,6 +415,7 @@ fn draw_framing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         "lineBreaker",
         "lengthPrefix",
         "fixed",
+        "syslog",
     ]);
     cov.reach(format!("framing.{framing}"));
     match framing {
@@ -453,8 +471,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         Kind::S3Sqs => breaks.extend(["queueUrl", "visibilitySecs"]),
         Kind::AzureBlobQueue => breaks.extend(["queueUrl", "visibilitySecs", "maxDeliveries", "queueName"]),
         Kind::GcsPubSub => breaks.extend(["subscription", "pubsubEndpoint", "visibilitySecs"]),
-        Kind::Sftp => breaks.extend(["prefix", "pollIntervalSecs", "start", "movePrefix"]),
-        _ => breaks.extend(["bucket", "prefix", "pollIntervalSecs", "start", "movePrefix"]),
+        Kind::Sftp => breaks.extend(["pollIntervalSecs", "movePrefix"]),
+        _ => breaks.extend(["bucket", "pollIntervalSecs", "movePrefix"]),
     }
     breaks.extend(access_breaks(kind.store()));
     let what = *rng.pick(&breaks);
@@ -598,41 +616,28 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             Some("pubsubEndpoint")
         }
         "bucket" => {
-            if kind == Kind::AzureBlobList {
-                set("container", json!(rng.pick(&["", "  "])));
-                Some("container")
-            } else {
-                let bad: &[&str] = if kind == Kind::S3List {
-                    &["", "s3://logs", "ab", "Logs", "-logs", "logs/in"]
-                } else {
-                    &["", "  "]
-                };
-                set("bucket", json!(rng.pick(bad)));
-                Some("bucket")
-            }
-        }
-        "prefix" => {
-            set("prefix", json!("/in/"));
-            if text(d, "afterCommit").as_deref() == Some("move") {
-                d.insert("movePrefix".into(), json!("done/"));
-            }
-            Some("prefix")
+            let (key, bad): (&str, &[&str]) = match kind {
+                Kind::S3List => ("bucket", &["", "  ", "s3://logs", "ab", "Logs", "-logs", "logs/in"]),
+                Kind::GcsList => ("bucket", &["", "  ", "gs://logs", "ab", "Logs", "logs_", "logs/in"]),
+                _ => (
+                    "container",
+                    &[
+                        "",
+                        "  ",
+                        "https://acme.blob.core.windows.net/logs",
+                        "ab",
+                        "Logs",
+                        "lo--gs",
+                        "logs_eu",
+                    ],
+                ),
+            };
+            set(key, json!(rng.pick(bad)));
+            Some(key)
         }
         "pollIntervalSecs" => {
             set("pollIntervalSecs", json!(0));
             Some("pollIntervalSecs")
-        }
-        "start" => {
-            set("start", json!("new"));
-            if rng.chance(2) {
-                d.insert("afterCommit".into(), json!("delete"));
-                d.remove("movePrefix");
-            } else {
-                d.insert("afterCommit".into(), json!("move"));
-                d.insert("prefix".into(), json!("in/"));
-                d.insert("movePrefix".into(), json!("done/"));
-            }
-            Some("start")
         }
         "movePrefix" => {
             let prefix = text(d, "prefix").unwrap_or_default();
@@ -643,23 +648,16 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                     None => d.remove("movePrefix"),
                 };
             };
-            match rng.below(8) {
+            match rng.below(6) {
                 0 => to(None),
                 1 => to(Some(" ")),
-                2 => to(Some("/done/")),
-                // A `/` on one and not the other.
-                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
-                    "done"
-                } else {
-                    "done/"
-                })),
                 // Under the prefix it lists, or the prefix under it.
-                4 if !prefix.is_empty() => to(Some(&format!(
+                2 if !prefix.is_empty() => to(Some(&format!(
                     "{prefix}done{}",
                     if prefix.ends_with('/') { "/" } else { "" }
                 ))),
-                4 => to(Some("done/")),
-                5 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
+                2 => to(Some("done/")),
+                3 => to(Some(if prefix.is_empty() || prefix.ends_with('/') {
                     "a/../b/"
                 } else {
                     "a/../b"
@@ -691,22 +689,33 @@ fn bundle(draw: &Draw) -> Value {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The source `json` loads as.
-fn loaded(json: &str) -> Result<(ObjectSourceConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(SourceConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.sources[0].kind {
-        SourceKind::Objects(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.sources[0] {
+        s @ SourceConfig {
+            kind: SourceKind::Objects(_),
+            ..
+        } => Ok((s.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `s` has as an object store source, as [`loaded`] has checked.
+fn object_source(s: &SourceConfig) -> &ObjectSourceConfig {
+    let SourceKind::Objects(c) = &s.kind else {
+        unreachable!("loaded only answers an object store source")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<ObjectSourceConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<SourceConfig>, String> {
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
-    Ok(config.map(|(c, _)| c))
+    Ok(config.map(|(s, _)| s))
 }
 
 /// `d`'s string `key`, trimmed as load trims it.
@@ -715,14 +724,15 @@ fn trimmed(d: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &ObjectSourceConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = object_source(loaded);
     let d = &draw.source;
     let mut cmp = Compare::default();
-    cmp.expect("tls", draw.tls, c.tls.is_some());
+    cmp.expect("tls", draw.tls, loaded.tls.is_some());
     cmp.expect("framing", expected_framing(d), &c.framing);
     cmp.expect("format", text(d, "format"), c.avro.as_ref().map(|_| "avro".to_string()));
     let label = text(d, "encoding").unwrap_or("auto".into());
-    cmp.expect("encoding", Encoding::for_label(&label), Some(c.encoding));
+    cmp.expect("encoding", Encoding::for_label(&label), Some(loaded.encoding));
     let visibility = if draw.kind.listed() {
         60
     } else {
@@ -766,6 +776,7 @@ fn check_loaded(draw: &Draw, c: &ObjectSourceConfig, named: &[SecretRef]) -> Res
             prefix,
             poll_interval,
             start,
+            read_when,
             after_commit,
         } => {
             cmp.expect("prefix", text(d, "prefix").unwrap_or_default(), prefix);
@@ -779,6 +790,14 @@ fn check_loaded(draw: &Draw, c: &ObjectSourceConfig, named: &[SecretRef]) -> Res
                 _ => ListStart::Everything,
             };
             cmp.expect("start", drawn_start, start);
+            let drawn_ready = match text(d, "readWhen").as_deref() {
+                Some("immediately") => ReadWhen::Immediately,
+                Some("unchanged") => ReadWhen::Unchanged,
+                Some("settled") => ReadWhen::Settled,
+                _ if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) => ReadWhen::Unchanged,
+                _ => ReadWhen::Immediately,
+            };
+            cmp.expect("readWhen", drawn_ready, read_when);
             let drawn_after = match text(d, "afterCommit").as_deref() {
                 Some("delete") => AfterCommit::Delete,
                 Some("move") => AfterCommit::Move {
@@ -834,6 +853,7 @@ fn expected_framing(d: &Map<String, Value>) -> Framing {
             })
         }
         (Some("fixed"), _) => Framing::Fixed(d["fixedBytes"].as_u64().expect("a drawn size") as usize),
+        (Some("syslog"), _) => Framing::Syslog(None),
         (_, Some(pattern)) => Framing::LineBreaker(LineBreaker(regex::bytes::Regex::new(&pattern).unwrap())),
         _ => Framing::Lines,
     }
@@ -1127,7 +1147,23 @@ fn body(rng: &mut Rng, cov: &mut Reached, framing: &Framing) -> (Vec<u8>, Vec<Ve
                 .collect();
             (frames.concat(), frames)
         }
-        Framing::Syslog(_) => unreachable!("an object source draws no syslog framing"),
+        Framing::Syslog(_) => {
+            let mut bytes = Vec::new();
+            let mut messages = Vec::new();
+            for _ in 0..n {
+                let message = format!("<{}>syslog {}", rng.below(192), rng.below(1_000_000)).into_bytes();
+                if rng.chance(2) {
+                    cov.reach("syslog.octetCounted");
+                    bytes.extend(format!("{} ", message.len()).into_bytes());
+                    bytes.extend(&message);
+                } else {
+                    bytes.extend(&message);
+                    bytes.push(b'\n');
+                }
+                messages.push(message);
+            }
+            (bytes, messages)
+        }
     }
 }
 
@@ -1386,7 +1422,7 @@ const OFFLINE: Pace = Pace {
     patience: Duration::from_secs(30),
 };
 
-/// A live listing lists once a second, and a steady one reads an object at the second listing that finds it.
+/// A live listing lists once a second, so a settled one reads an object once a second has passed since its last write.
 const LIVE: Pace = Pace {
     poll: Duration::from_millis(250),
     patience: Duration::from_secs(120),
@@ -1418,10 +1454,8 @@ impl Reading {
         }
     }
 
-    fn poll(&self, source: &mut dyn Source) -> Result<Vec<SourceRecord>, String> {
-        source
-            .poll_batch(self.max_rows, self.max_bytes, self.pace.poll)
-            .map_err(|e| format!("poll: {e:?}"))
+    fn poll(&self, source: &mut dyn Source) -> Result<Batches, String> {
+        fake::poll(source, self.max_rows, self.max_bytes, self.pace.poll).map_err(|e| format!("poll: {e:?}"))
     }
 
     /// One poll, which must read nothing: everything there was is read.
@@ -1432,56 +1466,60 @@ impl Reading {
         }
     }
 
-    /// Polls `source` until `want` records came, committing as drawn, and answers them.
+    /// Polls `source` until `want` records came, marking each batch done as it is read or, as drawn, every batch at
+    /// the end, newest first, and answers them.
     fn read(&self, source: &mut dyn Source, want: usize) -> Result<Vec<SourceRecord>, String> {
         let until = Instant::now() + self.pace.patience;
-        let mut records = Vec::new();
-        while records.len() < want {
+        let mut read = Batches::default();
+        while read.len() < want {
             if Instant::now() > until {
-                return Err(format!("only {} of {want} records came", records.len()));
+                return Err(format!("only {} of {want} records came", read.len()));
             }
             let batch = self.poll(source)?;
             if self.as_read {
-                commit(source, &batch)?;
+                commit(source, &batch.ids)?;
             }
-            records.extend(batch);
+            read.extend(batch);
         }
         if !self.as_read {
-            commit(source, &records)?;
+            read.ids.reverse();
+            commit(source, &read.ids)?;
         }
-        Ok(records)
+        Ok(read.records)
     }
 }
 
-/// The watermark the reader would commit for `records`.
-fn commit(source: &mut dyn Source, records: &[SourceRecord]) -> Result<(), String> {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).map_err(|e| format!("commit: {e:?}"))
+/// Marks `done` done, as the reader does once they are delivered.
+fn commit(source: &mut dyn Source, done: &[BatchId]) -> Result<(), String> {
+    source.commit(done).map_err(|e| format!("commit: {e:?}"))
 }
 
-/// Checks `records` are `objects`' records, each object's in order under its own topic and offsets, and nothing more.
+/// Checks `records` are `objects`' records, each object's in order at its own offsets, and nothing more.
 /// An Avro record is its record object as JSON, whose keys `serde_json` writes in order.
 fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Object]) -> Result<(), String> {
-    let mut got: BTreeMap<String, Vec<(i32, i64, Vec<u8>)>> = BTreeMap::new();
-    for r in records {
-        let bytes = match &c.avro {
-            Some(avro) => {
-                let json = avro.meta.record_json(r, "");
+    let mut got: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
+    // Decoded as transform decodes them.
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let decoded = (c.avro.as_ref()).map(|avro| {
+        let batch = (avro.meta).decode(records, None::<&[&str]>, Some(&avro.writers), None, &mut pool);
+        let json: Vec<Vec<u8>> = (0..records.len())
+            .map(|row| batch.record_json(&avro.meta, row))
+            .collect();
+        batch.batch.reclaim(&mut pool);
+        json
+    });
+    for (row, r) in records.iter().enumerate() {
+        let bytes = match &decoded {
+            Some(json) => {
                 let value: Value =
-                    serde_json::from_slice(&json).map_err(|e| format!("a record that is no JSON: {e}"))?;
+                    serde_json::from_slice(&json[row]).map_err(|e| format!("a record that is no JSON: {e}"))?;
                 serde_json::to_vec(&value).unwrap()
             }
             None => r.bytes().ok_or("a record with no bytes")?.to_vec(),
         };
-        got.entry(r.topic.to_string())
+        got.entry(crate::harness::object_of(r))
             .or_default()
-            .push((r.partition, r.offset, bytes));
+            .push((crate::harness::offset(r), bytes));
     }
     let mut want: BTreeMap<String, &Vec<Vec<u8>>> = BTreeMap::new();
     for o in objects.iter().filter(|o| !o.records.is_empty()) {
@@ -1493,15 +1531,11 @@ fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Ob
         return Err(format!("read the objects {got_topics:?}, wanted {want_topics:?}"));
     }
     for (topic, rows) in &got {
-        let partitions: BTreeSet<i32> = rows.iter().map(|r| r.0).collect();
-        if partitions.len() != 1 {
-            return Err(format!("{topic} came on the partitions {partitions:?}"));
-        }
-        let offsets: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        let offsets: Vec<i64> = rows.iter().map(|r| r.0).collect();
         if offsets != (0..rows.len() as i64).collect::<Vec<_>>() {
             return Err(format!("{topic} came at the offsets {offsets:?}"));
         }
-        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.2).collect();
+        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.1).collect();
         let wanted: Vec<&Vec<u8>> = want[topic].iter().collect();
         if bytes != wanted {
             let show = |b: &[&Vec<u8>]| -> Vec<String> {
@@ -1578,6 +1612,10 @@ trait Announcer {
 struct Calls {
     inbox: Vec<Message>,
     deleted: Vec<String>,
+    /// How many deletes fail before one succeeds.
+    deletes_failing: usize,
+    /// How long each delete takes.
+    delete_takes: Duration,
 }
 
 /// Hands out what is in its inbox once, and remembers every delete.
@@ -1590,7 +1628,7 @@ impl Queue for FakeQueue {
     }
 
     fn receive(&self, max: usize, _: Duration, _: Duration) -> Result<Vec<Message>, IoError> {
-        let mut calls = self.0.lock().unwrap();
+        let mut calls = self.0.lock();
         let n = calls.inbox.len().min(max);
         Ok(calls.inbox.drain(..n).collect())
     }
@@ -1600,10 +1638,26 @@ impl Queue for FakeQueue {
     }
 
     fn delete(&self, handles: &[String]) -> Vec<(String, String)> {
-        self.0.lock().unwrap().deleted.extend_from_slice(handles);
+        let takes = self.0.lock().delete_takes;
+        std::thread::sleep(takes);
+        let mut calls = self.0.lock();
+        if calls.deletes_failing > 0 {
+            calls.deletes_failing -= 1;
+            // Every other handle, so a batch partly fails.
+            let (refused, done): (Vec<_>, Vec<_>) = handles.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+            calls.deleted.extend(done.into_iter().map(|(_, h)| h.clone()));
+            return refused
+                .into_iter()
+                .map(|(_, h)| (h.clone(), "refused".to_string()))
+                .collect();
+        }
+        calls.deleted.extend_from_slice(handles);
         Vec::new()
     }
 }
+
+/// How long a slow delete takes: several of a reader's polls, so commits and polls go on while it runs.
+const SLOW_DELETE: Duration = Duration::from_millis(200);
 
 /// A [`FakeQueue`] each message goes on as its kind parsed it.
 #[derive(Default)]
@@ -1616,7 +1670,7 @@ impl Announcer for FakeAnnouncer {
     fn send(&mut self, _: &Note, objects: Vec<ObjectRef>) -> Result<(), String> {
         let handle = format!("m{}", self.sent.len());
         self.sent.insert(handle.clone());
-        self.queue.0.lock().unwrap().inbox.push(Message {
+        self.queue.0.lock().inbox.push(Message {
             handle,
             objects: Ok(objects),
         });
@@ -1624,7 +1678,7 @@ impl Announcer for FakeAnnouncer {
     }
 
     fn left(&mut self) -> Result<usize, String> {
-        let deleted: BTreeSet<String> = self.queue.0.lock().unwrap().deleted.iter().cloned().collect();
+        let deleted: BTreeSet<String> = self.queue.0.lock().deleted.iter().cloned().collect();
         Ok(self.sent.difference(&deleted).count())
     }
 
@@ -1644,6 +1698,13 @@ struct Backend<'a> {
 impl Backend<'_> {
     fn put(&self, bucket: &str, key: &str, bytes: &[u8]) -> Result<(), String> {
         put(self.stores[bucket].as_ref(), self.runtime, key, bytes)
+    }
+
+    /// When the store says `key` was last written.
+    fn modified(&self, bucket: &str, key: &str) -> Result<SystemTime, String> {
+        let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
+        let head = self.runtime.block_on(self.stores[bucket].head(&path));
+        Ok(head.map_err(|e| format!("head {key:?}: {e}"))?.last_modified.into())
     }
 
     /// Every key in `bucket`, with its bytes.
@@ -1797,6 +1858,16 @@ fn read_listing(
             o.key = format!("{prefix}old-{}", &o.key[prefix.len()..]);
             backend.put(&bucket, &o.key, &o.body)?;
         }
+        // A store that keeps only the second an object was written in may have written it anywhere in that second, so
+        // a source that starts within it reads the object. The source starts once each such second is past.
+        let mut past = SystemTime::now();
+        for o in &old {
+            let at = backend.modified(&bucket, &o.key)?;
+            if at.duration_since(UNIX_EPOCH).is_ok_and(|d| d.subsec_nanos() == 0) {
+                past = past.max(at + Duration::from_secs(1));
+            }
+        }
+        std::thread::sleep(past.duration_since(SystemTime::now()).unwrap_or_default());
     }
     let mut source = open()?;
     source
@@ -1804,10 +1875,9 @@ fn read_listing(
         .map_err(|e| format!("resume: {e:?}"))?;
     let reading = Reading::draw(rng, cov, pace);
     if *start == ListStart::New {
-        // The first listing records what is there as read, and says so with its cursor. A start at new objects keeps
-        // what it reads, so its listing hands out progress.
+        // The first listing fixes the start, and says so with its cursor.
         let until = Instant::now() + pace.patience;
-        while (source.take_progress()).is_none_or(|p| p.cursor.as_deref() != Some("listed")) {
+        while (source.take_progress()).is_none_or(|p| p.cursor.is_none()) {
             if Instant::now() > until {
                 return Err("the first listing never finished".into());
             }
@@ -1825,9 +1895,10 @@ fn read_listing(
     let records = reading.read(source.as_mut(), want)?;
     check_records(c, &records, &new)?;
 
-    // What the bucket must hold once each object read is committed.
+    // What the bucket must hold once each object read is committed. A start from new never reads the old ones.
     let mut after: BTreeMap<String, Vec<u8>> = decoys.clone();
-    for o in old.iter().chain(&new) {
+    after.extend(old.iter().map(|o| (o.key.clone(), o.body.clone())));
+    for o in &new {
         match after_commit {
             AfterCommit::Keep => {
                 after.insert(o.key.clone(), o.body.clone());
@@ -1916,12 +1987,22 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = object_source(&config);
 
     let (secrets, unheld) = held(&draw.source);
-    match (smeltr::io::object_source::open(&c, &secrets), unheld) {
+    match (
+        smeltr::io::object_source::open(
+            c,
+            config.tls.as_ref(),
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        ),
+        unheld,
+    ) {
         (Ok(_), false) => {}
         (Err(e), true) if format!("{e:?}").contains(UNSET_VARIABLE) => {}
         (Ok(_), true) => return Err(format!("built with a credential it does not hold\n{json}")),
@@ -1935,6 +2016,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             place,
             prefix,
             start,
+            read_when,
             after_commit,
             ..
         } = &c.queue
@@ -1943,32 +2025,52 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
         };
         // The listing `open` makes, over the in-memory store and listing as often as it is asked.
         let open = || {
-            let mut listing = smeltr::io::listing::Listing::new(
+            // A listing that waits holds an object back across listings or for its poll interval, which a zero
+            // interval would never let pass.
+            let poll = if *read_when == ReadWhen::Immediately {
+                Duration::ZERO
+            } else {
+                OFFLINE.poll
+            };
+            let settings = smeltr::io::listing::Settings {
+                poll_interval: poll,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
+            let listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                Duration::ZERO,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
+                &MemoryBank::new(1 << 30),
+                &crate::harness::ledgers(),
             )
             .map_err(|e| format!("no listing: {e:?}"))?;
-            if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
-                listing = listing.when_steady();
-            }
-            in_memory(Arc::new(listing), store.clone(), &c, runtime)
+            in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
             stores: BTreeMap::from([(list_root(place), store.clone() as Arc<dyn ObjectStore>)]),
             runtime,
             pace: OFFLINE,
         };
-        read_listing(&mut rng, reached, &c, backend, open)
+        read_listing(&mut rng, reached, c, backend, open)
     } else {
         let stores: BTreeMap<String, Arc<dyn ObjectStore>> = ["logs", "other"]
             .iter()
             .map(|b| (b.to_string(), Arc::new(InMemory::new()) as Arc<dyn ObjectStore>))
             .collect();
+        // Drawn apart, so the draws after them are the seed's as before.
+        let mut faults = Rng::seeded(seed ^ 0xde1e7e);
+        if faults.chance(4) {
+            reached.reach("delete.failed");
+            announcer.queue.0.lock().deletes_failing = 1 + faults.below(3);
+        }
+        if faults.chance(4) {
+            reached.reach("delete.slow");
+            announcer.queue.0.lock().delete_takes = SLOW_DELETE;
+        }
         let queue = announcer.queue.clone();
         let by_bucket = stores.clone();
         let (framing, visibility, avro) = (c.framing.clone(), c.visibility, c.avro.clone());
@@ -1981,17 +2083,18 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 runtime.clone(),
                 framing,
                 visibility,
-                MAX_RECORD_BYTES,
+                &MemoryBank::new(0),
+                PAYLOAD_RESERVE,
             )
             .map_err(|e| format!("no source: {e:?}"))?;
-            Ok(Box::new(reading(source, avro.as_ref())?) as Box<dyn Source>)
+            Ok(Box::new(reading(source, avro.as_ref())) as Box<dyn Source>)
         };
         let backend = Backend {
             stores,
             runtime,
             pace: OFFLINE,
         };
-        read_queue(&mut rng, reached, &c, backend, &mut announcer, open)
+        read_queue(&mut rng, reached, c, backend, &mut announcer, open)
     };
     read.map_err(|e| format!("{e}\n{json}"))
 }
@@ -2009,37 +2112,24 @@ fn in_memory(
         runtime.clone(),
         c.framing.clone(),
         c.visibility,
-        MAX_RECORD_BYTES,
+        &MemoryBank::new(0),
+        PAYLOAD_RESERVE,
     )
     .map_err(|e| format!("no source: {e:?}"))?;
-    Ok(Box::new(reading(source, c.avro.as_ref())?))
+    Ok(Box::new(reading(source, c.avro.as_ref())))
 }
 
 /// `source`, reading Avro where `avro` says, as `object_source::open` builds it.
-fn reading(source: ObjectSource, avro: Option<&smeltr::plan::topology::AvroRead>) -> Result<ObjectSource, String> {
-    Ok(match avro {
-        Some(avro) => source.reading_avro(
-            smeltr::io::avro::AvroReader::new(avro, None, &Default::default()).map_err(|e| format!("{e:?}"))?,
-        ),
+fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) -> ObjectSource {
+    match avro {
+        Some(_) => source.reading_avro(),
         None => source,
-    })
+    }
 }
 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
 
-const LIVE_SEEDS: u64 = 30;
-
-/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
-fn unique(prefix: &str) -> String {
-    // The count keeps apart two names asked for within one tick of a coarse clock.
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}-{nanos}-{n}")
-}
+const LIVE_SEEDS: u64 = 100;
 
 /// What a live seed made fresh for its draw: the buckets a queue kind's objects go in, and its queue.
 struct Made {
@@ -2052,36 +2142,49 @@ struct Made {
 fn live_fuzz(
     kind: Kind,
     address: &str,
-    mut make: impl FnMut(&mut Rng, &mut Map<String, Value>) -> Result<Made, String>,
+    make: impl Fn(&mut Rng, &mut Map<String, Value>) -> Result<Made, String> + Sync,
 ) {
     crate::certs::install_provider();
     let runtime = smeltr::io::objects::runtime().unwrap();
     let mut cov = Coverage::new(live_options(kind));
-    fuzz::run(0..LIVE_SEEDS, |seed| {
+    // Each seed makes its own buckets and queue, and waits on the emulator rather than computing.
+    let reached = fuzz::run_parallel(0..LIVE_SEEDS, |seed| {
         let mut reached = Reached::default();
         let mut rng = Rng::seeded(seed);
         let mut draw = draw(&mut rng, &mut reached, Target::Live(address), Some(kind));
         let mut made = make(&mut rng, &mut draw.source)?;
         let json = bundle(&draw).to_string();
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(|e| format!("{e}\n{json}"))?
             .expect("a live draw is never broken");
+        let c = object_source(&config);
         let (secrets, _) = held(&draw.source);
-        let stores = live_stores(&c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
-        let open = || smeltr::io::object_source::open(&c, &secrets).map_err(|e| format!("does not build: {e:?}"));
+        let stores = live_stores(c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
+        let open = || {
+            smeltr::io::object_source::open(
+                c,
+                config.tls.as_ref(),
+                &secrets,
+                &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
+            )
+            .map_err(|e| format!("does not build: {e:?}"))
+        };
         let backend = Backend {
             stores,
             runtime: &runtime,
             pace: LIVE,
         };
         match made.announcer.as_mut() {
-            Some(announcer) => read_queue(&mut rng, &mut reached, &c, backend, &mut **announcer, open),
-            None => read_listing(&mut rng, &mut reached, &c, backend, open),
+            Some(announcer) => read_queue(&mut rng, &mut reached, c, backend, &mut **announcer, open),
+            None => read_listing(&mut rng, &mut reached, c, backend, open),
         }
         .map_err(|e| format!("{e}\n{json}"))?;
-        reached.credit(&mut cov);
-        Ok(())
+        Ok(reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 
@@ -2117,6 +2220,9 @@ fn live_options(kind: Kind) -> Vec<String> {
             "afterCommit.delete",
             "afterCommit.move",
             "start.new",
+            "readWhen.immediately",
+            "readWhen.unchanged",
+            "readWhen.settled",
         ]);
     } else {
         options.push("message.announcesNone");
@@ -2152,7 +2258,7 @@ fn live_options(kind: Kind) -> Vec<String> {
 /// A writer to each of `buckets`, or to the one a listing lists, signed as `c`'s source is.
 fn live_stores(
     c: &ObjectSourceConfig,
-    secrets: &smeltr::plan::topology::HeldSecrets,
+    secrets: &smeltr::io::secrets::HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
     buckets: &[String],
 ) -> Result<BTreeMap<String, Arc<dyn ObjectStore>>, IoError> {
@@ -2489,16 +2595,16 @@ fn live_sftp_fuzz() {
     let runtime = smeltr::io::objects::runtime().unwrap();
     live_fuzz(Kind::Sftp, &format!("{host}:{port}"), |_, d| {
         // The server's upload directory is there already; one under it is made by putting a file in it.
-        let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+        let mut secrets = smeltr::io::secrets::HeldSecrets::default();
         secrets.set_stored([("sftp-password".to_string(), 1, SFTP_PASSWORD.to_string())]);
-        let upload = smeltr::plan::topology::SftpStore {
+        let upload = smeltr::io::settings::SftpStore {
             directory: "upload".to_string(),
-            access: smeltr::plan::topology::SftpAccess {
+            access: smeltr::io::settings::SftpAccess {
                 host: host.clone(),
                 port,
                 username: "smeltr".to_string(),
-                credential: smeltr::plan::topology::SftpCredential::Password(
-                    smeltr::plan::topology::SecretRef::LeaderStored {
+                credential: smeltr::io::settings::SftpCredential::Password(
+                    smeltr::io::settings::SecretRef::LeaderStored {
                         name: "sftp-password".to_string(),
                         version: 1,
                     },

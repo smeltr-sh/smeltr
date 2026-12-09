@@ -5,15 +5,16 @@
 //! a node that does not answer is passed over for [`DEAD_FOR`]. With no node to send to, a request goes to `url`, so
 //! sniffing never holds a row back that `url` alone would have delivered.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use crate::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::IoError;
 use super::http::{HttpTransport, Response, Transport};
+use crate::io::settings::Sniff;
 use crate::logs::Relog;
-use crate::plan::topology::Sniff;
 
 /// How often a working list is learned again. The default of Elastic's own clients.
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -102,12 +103,12 @@ impl Nodes {
         })
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> crate::sync::MutexGuard<'_, State> {
+        self.state.lock()
     }
 
     /// The address the next request goes to, learning the nodes first when that is due and `deadline` allows.
-    pub fn pick(&self, deadline: Instant) -> String {
+    fn pick(&self, deadline: Instant) -> String {
         self.learn_if_due(deadline);
         let mut state = self.state();
         let now = Instant::now();
@@ -272,7 +273,7 @@ impl Nodes {
             _ => {
                 return Err(format!(
                     "GET _nodes/http answered {status}: {}",
-                    super::discovery::said(body.as_bytes())
+                    super::http::said(body.as_bytes())
                 ));
             }
         }

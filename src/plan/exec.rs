@@ -9,18 +9,19 @@ use crate::core::buffer::{self, BufferPool, Scratch};
 use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
 use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
-use crate::core::id::{FunctionId, SlotId};
+use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
 use crate::expr::eval::{eval, eval_for_slot};
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
-use crate::ops::arrayops::{Piece, build_from_pieces};
-use crate::ops::convert::{self, parse_bool};
+use crate::ops::convert;
+use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
 
-/// Run every instruction, with `__live` primed all-true. `__source.offset` and `_raw` must already be in the batch.
+/// Run every instruction, with the pipeline's mask primed all-true. `__source.offset` and `_raw` must already be in
+/// the batch.
 pub fn run<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) {
     let rows = batch.rows();
     let live = all_true(ctx.pool, rows);
@@ -34,12 +35,12 @@ struct MetricsScope<'a> {
     metrics: Option<&'a MetricsHandle>,
 }
 
-/// `run` with `__live` primed to `initial_live` (a route's match mask): a row the route did not match starts already
-/// dropped.
+/// `run` with the pipeline's mask primed to `initial_live` (a route's match mask): a row the route did not match
+/// starts already dropped.
 ///
 /// With `metrics`, records `smeltr_function_calls_total` per instruction dispatched -- a loop body's included, so a step's
 /// count is how many waves its loop took -- `smeltr_function_seconds_total` per top-level instruction, `smeltr_rows_dropped_total`
-/// for a `Drop` step's instruction, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
+/// for the rows each `drop()` takes, and `smeltr_rows_errored_total` per `(function, kind)` over the exceptions this call
 /// added.
 pub fn run_scoped<'a>(
     plan: &'a Plan,
@@ -49,7 +50,14 @@ pub fn run_scoped<'a>(
     metrics: Option<&MetricsHandle>,
 ) {
     ctx.patterns = &plan.compiled_patterns;
-    batch.put(SLOT_LIVE, initial_live, ctx.pool);
+    let live = clearable(initial_live, ctx.pool);
+    batch.put(SLOT_LIVE, live, ctx.pool);
+    let pipeline_region = OpenRegion {
+        region: Region::Pipeline,
+        mask: SLOT_LIVE,
+        mark: ctx.errors.len(),
+    };
+    ctx.regions.push(Some(pipeline_region));
 
     // Positional, resolved to the author's own id at the wire (`Plan::id`).
     let pipeline = plan.id_label.as_str();
@@ -59,12 +67,6 @@ pub fn run_scoped<'a>(
     let own_start = ctx.errors.len();
 
     for instr in &plan.instrs {
-        // A `Drop` step's instruction is the one whose output slot is named `__live`.
-        let redefines_live = metrics.is_some() && plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
-        let live_before = match (redefines_live, instr.live) {
-            (true, Some(live)) => live_popcount(batch, live),
-            _ => 0,
-        };
         let started = metrics.map(|_| Instant::now());
         // One `Scratch` per top-level instruction: a loop's is charged for everything its trips hold.
         let scratch = Scratch::begin(ctx.pool.budget());
@@ -73,10 +75,6 @@ pub fn run_scoped<'a>(
         drop(scratch);
 
         if let Some(m) = metrics {
-            if redefines_live {
-                let dropped = live_before.saturating_sub(live_popcount(batch, instr.out));
-                incr_per_function(m, pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
-            }
             // A loop is timed here, at its own dispatch, and not inside: its body runs once per wave over a
             // handful of live rows, so per-wave timing cost more than the instruction it measured. One reading of
             // the whole loop per run says what that was trying to.
@@ -93,13 +91,18 @@ pub fn run_scoped<'a>(
         }
     }
 
+    let closed = ctx.regions.pop().flatten();
+    debug_assert!(
+        closed.is_some_and(|r| r.region == Region::Pipeline),
+        "the pipeline's region closes last"
+    );
     if let Some(m) = metrics {
         record_error_metrics(m, pipeline, ctx.errors, own_start);
     }
 }
 
 /// Run one instruction on `batch`: the pipeline's, or a loop's wave.
-fn run_instr(layout: &[DataType], instr: &Instr, batch: &mut Batch, ctx: &mut Ctx, scope: MetricsScope) {
+fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &mut Ctx, scope: MetricsScope) {
     ctx.function = instr.function;
     ctx.field = Some(instr.out);
     if let Some(dead) = instr.reuse {
@@ -126,7 +129,7 @@ fn run_instr(layout: &[DataType], instr: &Instr, batch: &mut Batch, ctx: &mut Ct
             outputs,
             call,
         } => {
-            let (input, taken) = (*input, spread::selected(batch, *guard, instr.live));
+            let (input, taken) = (*input, spread::selected(batch, *guard, pipeline_mask(ctx)));
             match call {
                 Call::Parse { kind, matcher, objects } => match kind {
                     ParserKind::Json { split_dots } => {
@@ -159,14 +162,14 @@ fn run_instr(layout: &[DataType], instr: &Instr, batch: &mut Batch, ctx: &mut Ct
             }
         }
         Op::Loop(l) => {
-            let taken = spread::selected(batch, instr.guard, instr.live);
+            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
             run_loop(layout, l, batch, ctx, &taken, scope)
         }
         Op::ArrayFold(l) => {
-            let taken = spread::selected(batch, instr.guard, instr.live);
+            let taken = spread::selected(batch, instr.guard, pipeline_mask(ctx));
             run_array_fold(layout, l, batch, ctx, &taken, scope)
         }
-        Op::Unroll { array, live, clear } => run_unroll(*array, *live, clear, instr.out, batch, layout, ctx),
+        Op::Unroll { array, clear } => run_unroll(*array, clear, instr.out, batch, layout, ctx),
         Op::Begin { region, mask } => {
             let col = match mask {
                 Some(mask) => clearable(eval(mask, batch, ctx), ctx.pool),
@@ -185,9 +188,21 @@ fn run_instr(layout: &[DataType], instr: &Instr, batch: &mut Batch, ctx: &mut Ct
             ctx.regions.pop().flatten().expect("a region is open");
         }
         Op::Leave { to, rows } => {
-            let leaving: Vec<u32> = (0..batch.rows() as u32)
-                .filter(|&r| row_is_live(batch, Some(*rows), r as usize))
-                .collect();
+            // A row a `drop()` took before has left already, so no `Leave` takes it again.
+            let taken = spread::selected(batch, Some(*rows), pipeline_mask(ctx));
+            let leaving: Vec<u32> = (0..batch.rows() as u32).filter(|&r| taken[r as usize]).collect();
+            let drops = *to == Region::Pipeline;
+            if drops {
+                if let Some(m) = scope.metrics {
+                    let dropped = leaving.len() as u64;
+                    incr_per_function(m, scope.pipeline, instr.function, "smeltr_rows_dropped_total", dropped);
+                }
+                if let Some(dropped_by) = ctx.dropped_by.as_deref_mut() {
+                    for &row in &leaving {
+                        dropped_by[row as usize] = Some(instr.function);
+                    }
+                }
+            }
             leave(batch, ctx, &leaving, Some(*to));
         }
         Op::Try(TryStep::Throw { caught, rows, handled }) => {
@@ -268,15 +283,6 @@ fn incr_per_function(metrics: &MetricsHandle, pipeline: &str, function: Function
         &[("pipeline", pipeline), ("function", function_label.as_str())],
         delta,
     );
-}
-
-fn live_popcount(batch: &Batch, slot: SlotId) -> u64 {
-    batch
-        .peek(slot)
-        .bool()
-        .ok()
-        .map(|b| bits::popcount(b.values) as u64)
-        .unwrap_or(0)
 }
 
 /// One step of a `try`, writing `out`. The mark is the error sink's length when the `try` began: the exceptions since it
@@ -398,36 +404,17 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
     }
 }
 
-/// One text column read as `ty`. A number or a datetime is the kernel `parseInt`, `parseFloat` or `parseTime` runs;
-/// a bool is the declared parser field's reading, `true` or `false`, which no kernel offers.
+/// One text column read as `ty`. A number or a bool is read as the coercion table reads text, the rule `lookup::fits`
+/// checked the table's cells and defaults by; a datetime is read as `parseTime` reads it.
 fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option<&TimeSource>) -> Column {
     match ty {
-        DataType::I64 => convert::parse_int(ctx, &[text]),
-        DataType::F64 => convert::parse_float(ctx, &[text]),
+        DataType::I64 | DataType::F64 | DataType::Bool | DataType::Variant => {
+            convert::coerce_with_refusals(ctx, text, ty).0
+        }
         DataType::DateTime => match time_source {
             Some(TimeSource::Format(fmt)) => convert::parse_time_with_format(ctx, text, fmt),
             _ => convert::parse_time(ctx, &[text]),
         },
-        DataType::Bool => {
-            let len = text.len();
-            let mut out = Column::alloc(ctx.pool, &DataType::Bool, len);
-            let b = out.bool_mut().expect("a Bool column");
-            b.validity.set_all_null();
-            if let Ok(v) = text.var() {
-                for i in 0..len {
-                    let parsed = v
-                        .validity
-                        .is_valid(i)
-                        .then(|| std::str::from_utf8(v.get(i)).ok().and_then(parse_bool))
-                        .flatten();
-                    if let Some(x) = parsed {
-                        bits::set_row(b.values, i, x);
-                        b.validity.set_valid(i, true);
-                    }
-                }
-            }
-            out
-        }
         _ => unreachable!("an output staged as text is a scalar"),
     }
 }
@@ -444,7 +431,7 @@ fn retract_masked(instr: &Instr, start: usize, batch: &Batch, ctx: &mut Ctx) {
         _ => instr.guard,
     };
     if ctx.errors.len() > start {
-        let taken = spread::selected(batch, guard, instr.live);
+        let taken = spread::selected(batch, guard, pipeline_mask(ctx));
         ctx.errors.retract_from(start, |row| taken[row as usize]);
     }
 }
@@ -483,6 +470,11 @@ fn skipped(instr: &Instr, batch: &Batch) -> Option<Vec<SlotId>> {
     (bits::popcount(&taken) == 0).then_some(written)
 }
 
+/// The pipeline's mask where `ctx` runs the pipeline's own batch. `None` in a loop's wave, whose rows are its own.
+fn pipeline_mask(ctx: &Ctx) -> Option<SlotId> {
+    ctx.regions.iter().all(Option::is_some).then_some(SLOT_LIVE)
+}
+
 /// Whether `row` is selected by `guard` (`None` selects every row).
 fn row_is_live(batch: &Batch, guard: Option<SlotId>, row: usize) -> bool {
     guard.is_none_or(|g| is_set(batch.peek(g), row))
@@ -502,12 +494,13 @@ fn record_error_metrics(
     errors: &crate::core::error::ErrorSink,
     err_start: usize,
 ) {
-    let mut counts: std::collections::HashMap<(FunctionId, &'static str), u64> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<(Option<FunctionId>, &'static str), u64> =
+        std::collections::HashMap::new();
     for a in &errors.entries()[err_start..] {
         *counts.entry((a.function, a.kind.label())).or_insert(0) += 1;
     }
     for ((function, kind), count) in counts {
-        let function_label = function.to_string();
+        let function_label = function.map_or_else(|| crate::core::error::DECODE_LABEL.to_string(), |f| f.to_string());
         metrics.incr(
             "smeltr_rows_errored_total",
             &[
@@ -527,7 +520,14 @@ fn record_error_metrics(
 /// which belongs to the `Code` block (`Ctx::loop_owner`), and marks each row it stops.
 ///
 /// With metrics, records `smeltr_rows_in_total` (batch width) and `smeltr_rows_out_total` (rows the guard let through).
-fn run_loop(layout: &[DataType], spec: &Loop, batch: &mut Batch, ctx: &mut Ctx, taken: &[bool], scope: MetricsScope) {
+fn run_loop(
+    layout: &Slots<DataType>,
+    spec: &Loop,
+    batch: &mut Batch,
+    ctx: &mut Ctx,
+    taken: &[bool],
+    scope: MetricsScope,
+) {
     let rows = batch.rows();
     // `run_wave` overwrites `ctx.function` per nested instruction.
     let function = ctx.function;
@@ -637,7 +637,7 @@ fn run_loop(layout: &[DataType], spec: &Loop, batch: &mut Batch, ctx: &mut Ctx, 
         for &i in &stalled {
             ctx.errors.raise(
                 active[i as usize] as usize,
-                function,
+                Some(function),
                 None,
                 ExceptionKind::LoopBudgetExceeded { trips },
             );
@@ -753,7 +753,7 @@ fn record_exits(
 /// Run a loop body against a wave. What the body marks is keyed to the wave's rows, and `active` maps each back to
 /// the row of the batch the loop runs over. Returns, in those rows, the rows that leave a region around the loop.
 fn run_wave(
-    layout: &[DataType],
+    layout: &Slots<DataType>,
     body: &[Instr],
     wave: &mut Batch,
     active: &[u32],
@@ -788,7 +788,7 @@ fn run_wave(
 ///
 /// Returns the batch, each row's span in it, and each pseudo-row's row.
 fn explode_array(
-    layout: &[DataType],
+    layout: &Slots<DataType>,
     batch: &Batch,
     array: SlotId,
     element_slot: SlotId,
@@ -842,13 +842,14 @@ fn explode_array(
 /// `_raw`) into each of its N output rows is quadratic in the fan-out of one record.
 fn run_unroll(
     array: SlotId,
-    live: SlotId,
     clear: &[SlotId],
     out: SlotId,
     batch: &mut Batch,
-    layout: &[DataType],
+    layout: &Slots<DataType>,
     ctx: &mut Ctx,
 ) {
+    // The rows are numbered afresh, so a step's drops after this cannot be noted against the rows before it.
+    ctx.dropped_by = None;
     let rows = batch.rows();
     let element_ty = match batch.peek(array).data_type() {
         DataType::Array(t) => *t,
@@ -858,13 +859,7 @@ fn run_unroll(
     let offsets: Vec<u32> = list.as_ref().map_or(vec![0; rows + 1], |l| l.offsets.to_vec());
     let null_row = |row: usize| list.as_ref().is_some_and(|l| !l.validity.is_valid(row));
 
-    let live_col = batch.peek(live).bool().ok();
-    let is_live_row = |row: usize| -> bool {
-        match &live_col {
-            Some(b) => b.validity.is_valid(row) && bits::get_row(b.values, row),
-            None => true,
-        }
-    };
+    let is_live_row = |row: usize| row_is_live(batch, Some(SLOT_LIVE), row);
 
     let mut survivors: Vec<u32> = Vec::new();
     let element_row: Vec<u32> = (0..rows)
@@ -918,7 +913,7 @@ fn run_unroll(
 /// `Op::ArrayFold`: the body runs once over the exploded batch, then each fold folds each row's span of the elements
 /// its write ran on. A masked-out row has no elements, and keeps its seeds.
 fn run_array_fold(
-    layout: &[DataType],
+    layout: &Slots<DataType>,
     spec: &ArrayFold,
     batch: &mut Batch,
     ctx: &mut Ctx,
@@ -1253,7 +1248,7 @@ fn fold_var(
     keep: &impl Fn(usize) -> bool,
     pool: &mut BufferPool,
 ) -> Column {
-    let sv = seed_col.var().unwrap();
+    let sv = seed_col.sealed_rows().unwrap();
     let mv = mapped.var().unwrap();
     let var_type = if matches!(mapped.data_type(), DataType::Bytes) {
         VarType::Bytes
@@ -1263,16 +1258,16 @@ fn fold_var(
     let mut b = StrBuilder::new(pool, var_type, rows);
     for row in 0..rows {
         let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
-        if !sv.validity.is_valid(row) {
+        if !sv.rows.validity.is_valid(row) {
             b.push_null();
             continue;
         }
         if !(start..end).any(keep) {
-            b.push_grow(pool, sv.get(row));
+            b.push_row_grow(pool, &sv, row);
             continue;
         }
         let mut valid = true;
-        let mut buf: Vec<u8> = sv.get(row).to_vec();
+        let mut buf: Vec<u8> = sv.rows.get(row).to_vec();
         for i in (start..end).filter(|&i| keep(i)) {
             if !mv.validity.is_valid(i) {
                 valid = false;
@@ -1319,6 +1314,28 @@ mod tests {
         let mut c = Column::alloc(p, &DataType::I64, values.len());
         c.i64_mut().unwrap().values.copy_from_slice(values);
         c
+    }
+
+    /// An exception raised while decoding, before any step runs, is counted under the function label `decode`.
+    #[test]
+    fn a_decode_exception_is_counted_under_the_decode_label() {
+        let registry = std::sync::Arc::new(crate::metrics::Metrics::new());
+        let metrics = MetricsHandle::new(registry.clone(), "transform-0");
+        let mut errors = ErrorSink::new();
+        errors.raise(0, None, None, crate::core::error::ExceptionKind::InvalidUtf8);
+
+        record_error_metrics(&metrics, "0", &errors, 0);
+
+        let errored = registry
+            .snapshot()
+            .into_iter()
+            .find(|s| s.key.name == "smeltr_rows_errored_total")
+            .expect("the exception is counted");
+        assert!(
+            errored.key.labels.contains(&("function", "decode".to_string())),
+            "{:?}",
+            errored.key.labels
+        );
     }
 
     /// An overflowing row of an `Add` fold is null and marked; the rows beside it keep their i64.

@@ -16,12 +16,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::format::encoding::Encoding;
+use smeltr::io::framing::Framing;
+use smeltr::io::settings::{ConnectionLimits, HttpReceiverConfig, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ApiRecords, ConnectionLimits, HttpReceiverConfig, Receiver, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
+use crate::harness::check_decoded;
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
+use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls};
 
 /// One receiver's settings, as an operator could save them.
 struct Settings {
@@ -33,7 +37,8 @@ struct Settings {
     max_request_bytes: usize,
     /// The path it takes requests at, as saved and as a sender writes it in a request.
     path: (&'static str, &'static str),
-    records: ApiRecords,
+    framing: Framing,
+    encoding: Encoding,
 }
 
 /// The limits a receiver is given, by the bound each is below.
@@ -55,18 +60,14 @@ const PATHS: &[(&str, &str)] = &[
     ("/logs-été", "/logs-%c3%a9t%c3%a9"),
 ];
 
-/// Where an array's records are, as a JSON pointer.
-const POINTERS: &[&str] = &["", "/data", "/a~1b", "/d~0x", "/items/1"];
-
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
     let port = receiver::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
-    let records = match rng.below(3) {
-        0 => ApiRecords::Body,
-        1 => ApiRecords::Lines,
-        _ => ApiRecords::Array(rng.pick(POINTERS).to_string()),
+    let framing = match rng.chance(2) {
+        true => Framing::Object,
+        false => Framing::Lines,
     };
     Settings {
         listen: SocketAddr::new(listen, port),
@@ -75,14 +76,21 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
         tls,
         max_request_bytes: receiver::random_limit(rng, 11),
         path: *rng.pick(PATHS),
-        records,
+        framing,
+        encoding: *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]),
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+/// Opens the receiver `settings` describe, and returns it with what its records carry.
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> (Box<dyn Source>, SourceMeta) {
     let http = Receiver::Http(HttpReceiverConfig {
         path: settings.path.0.to_string(),
-        records: settings.records.clone(),
+        framing: settings.framing.clone(),
     });
     let Settings {
         listen,
@@ -94,8 +102,11 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
     {
         let (mut config, secrets) =
             receiver::configured(http, *listen, *tls, tokens, "sender", *max_request_bytes, pki);
-        config.connections = limits;
-        receiver::opened(config, &secrets)
+        receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
+        config.encoding = settings.encoding;
+        let meta = config.meta();
+        (receiver::opened(config, &secrets), meta)
     }
 }
 
@@ -171,35 +182,6 @@ const LINE_BODIES: &[&str] = &[
     "a body at the limit",
     "a body past the limit",
 ];
-
-/// Bodies of a receiver that takes each element of an array.
-const ARRAY_BODIES: &[&str] = &[
-    "an array",
-    "an empty array",
-    "an array of nested values",
-    "an array spaced and broken over lines",
-    "a body that is not JSON",
-    "JSON cut short",
-    "JSON with bytes not UTF-8",
-    "no value at the pointer",
-    "null at the pointer",
-    "a value at the pointer that is not an array",
-    "a pointer naming a member of an array",
-    "a pointer stepping through a scalar",
-    "an empty body",
-    "a body at the limit",
-    "a body past the limit",
-];
-
-/// Whether the body of `ARRAY_BODIES` at `kind` can be made for a receiver taking the array at `pointer`: the top of a
-/// document is always a value, and only a pointer of two steps has a step partway.
-fn makes(kind: usize, pointer: &str) -> bool {
-    match ARRAY_BODIES[kind] {
-        "no value at the pointer" | "a pointer naming a member of an array" => !pointer.is_empty(),
-        "a pointer stepping through a scalar" => pointer.matches('/').count() > 1,
-        _ => true,
-    }
-}
 
 /// Ways of sending a gzip body: whole, or spoiled.
 const GZIPS: &[&str] = &[
@@ -311,33 +293,6 @@ fn bytes(rng: &mut Rng, lines: bool) -> Vec<u8> {
     bytes
 }
 
-/// A JSON document holding `array` where `pointer` points, as written, with members beside it.
-fn holding(rng: &mut Rng, pointer: &str, array: &str) -> String {
-    if pointer.is_empty() {
-        return array.to_string();
-    }
-    let mut inner = array.to_string();
-    let steps: Vec<&str> = pointer[1..].split('/').collect();
-    for step in steps.iter().rev() {
-        inner = match step.parse::<usize>() {
-            Ok(i) => {
-                let before: Vec<String> = (0..i).map(|_| value(rng, 2, false)).collect();
-                let mut items = before;
-                items.push(inner);
-                format!("[{}]", items.join(","))
-            }
-            Err(_) => {
-                let key = serde_json::to_string(&step.replace("~1", "/").replace("~0", "~")).unwrap();
-                match rng.chance(2) {
-                    true => format!("{{\"other\":[1,2],{key}:{inner}}}"),
-                    false => format!("{{{key} : {inner}, \"after\":{{\"x\":[]}}}}"),
-                }
-            }
-        };
-    }
-    inner
-}
-
 /// `body` led by whitespace to `max` bytes.
 fn filled(body: &[u8], max: usize) -> Vec<u8> {
     [vec![b' '; max - body.len()], body.to_vec()].concat()
@@ -346,18 +301,18 @@ fn filled(body: &[u8], max: usize) -> Vec<u8> {
 /// What a body reads as: the records taken from it, or the status it is refused with.
 type BodyRead = Result<Vec<Vec<u8>>, u16>;
 
-/// A random body for a receiver that cuts records as `records` says and reads at most `max` bytes, and what it reads
+/// A random body for a receiver that cuts records as `framing` says and reads at most `max` bytes, and what it reads
 /// as. Its label goes in `labels`, at the stage the receiver acts on it.
 fn random_body(
     rng: &mut Rng,
-    records: &ApiRecords,
+    framing: &Framing,
     max: usize,
     well_sent: bool,
     labels: &mut Labels,
 ) -> (Vec<u8>, BodyRead) {
     let past = vec![b'x'; max + 1];
-    match records {
-        ApiRecords::Body => {
+    match framing {
+        Framing::Object => {
             let kind = if well_sent && !rng.chance(3) {
                 rng.below(3)
             } else {
@@ -378,13 +333,14 @@ fn random_body(
                 5 => filled(b"x", max),
                 _ => past,
             };
-            let read = match body.trim_ascii().is_empty() {
+            // A body of nothing but whitespace holds no record.
+            let read = match body.iter().all(u8::is_ascii_whitespace) {
                 true => Ok(Vec::new()),
                 false => Ok(vec![body.clone()]),
             };
             (body, read)
         }
-        ApiRecords::Lines => {
+        Framing::Lines => {
             let kind = if well_sent && !rng.chance(3) {
                 rng.below(7)
             } else {
@@ -393,7 +349,12 @@ fn random_body(
             let past_limit = kind == LINE_BODIES.len() - 1;
             labels.at(if past_limit { Stage::Read } else { Stage::Body }, LINE_BODIES[kind]);
             match kind {
-                7 => return (b" \n\r\n\t\n".to_vec(), Ok(Vec::new())),
+                7 => {
+                    return (
+                        b" \n\r\n\t\n".to_vec(),
+                        Ok(vec![b" ".to_vec(), Vec::new(), b"\t".to_vec()]),
+                    );
+                }
                 8 => return (Vec::new(), Ok(Vec::new())),
                 9 => {
                     let line = [b"x".as_slice(), &vec![b' '; max - 2], b"x"].concat();
@@ -405,8 +366,16 @@ fn random_body(
             let (mut body, mut taken) = (Vec::new(), Vec::new());
             for _ in 0..1 + rng.below(8) {
                 if kind == 2 && rng.chance(2) {
-                    body.extend(*rng.pick(&[&b""[..], b"  ", b"\t", b"\r"]));
-                    body.extend(if rng.chance(2) { &b"\r\n"[..] } else { b"\n" });
+                    // A blank line is a record, less the CR its line end drops.
+                    let blank = *rng.pick(&[&b""[..], b"  ", b"\t", b"\r"]);
+                    body.extend(blank);
+                    let crlf = rng.chance(2);
+                    body.extend(if crlf { &b"\r\n"[..] } else { b"\n" });
+                    let blank = match crlf {
+                        true => blank,
+                        false => blank.strip_suffix(b"\r").unwrap_or(blank),
+                    };
+                    taken.push(blank.to_vec());
                 }
                 let line = match kind {
                     4 => format!("{}\r{}", rng.pick(TEXTS), rng.pick(TEXTS)).into_bytes(),
@@ -429,72 +398,8 @@ fn random_body(
             }
             (body, Ok(taken))
         }
-        ApiRecords::Array(pointer) => {
-            // Only a pointer of two steps can step through a scalar, and few receivers hold one, so one that does draws
-            // it often.
-            let kind = loop {
-                let kind = if makes(11, pointer) && rng.chance(4) {
-                    11
-                } else if well_sent && !rng.chance(3) {
-                    rng.below(4)
-                } else {
-                    rng.below(ARRAY_BODIES.len())
-                };
-                if makes(kind, pointer) {
-                    break kind;
-                }
-            };
-            let past_limit = kind == ARRAY_BODIES.len() - 1;
-            labels.at(if past_limit { Stage::Read } else { Stage::Body }, ARRAY_BODIES[kind]);
-            let elements: Vec<String> = match kind {
-                1 => Vec::new(),
-                2 => (0..1 + rng.below(5))
-                    .map(|_| match rng.chance(2) {
-                        true => format!("[{}]", value(rng, 1, false)),
-                        false => format!("{{\"k\":{}}}", value(rng, 1, false)),
-                    })
-                    .collect(),
-                _ => (0..1 + rng.below(5)).map(|_| value(rng, 1, kind == 3)).collect(),
-            };
-            let sep = match kind {
-                3 => *rng.pick(&[" , ", ",\n", "\r\n,\t"]),
-                _ => *rng.pick(&[",", ", "]),
-            };
-            let around = if kind == 3 { "\n  " } else { "" };
-            let array = format!("[{around}{}{around}]", elements.join(sep));
-            let taken: Vec<Vec<u8>> = elements.iter().map(|e| e.trim_ascii().as_bytes().to_vec()).collect();
-            match kind {
-                0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
-                4 => (b"not json".to_vec(), Err(400)),
-                5 => {
-                    let whole = holding(rng, pointer, &array);
-                    (whole.as_bytes()[..whole.len() - 1].to_vec(), Err(400))
-                }
-                6 => {
-                    let whole = holding(rng, pointer, "[\"\u{e9}\"]").into_bytes();
-                    let at = whole.iter().position(|b| *b == 0xc3).unwrap();
-                    let mut spoiled = whole.clone();
-                    spoiled[at] = 0xff;
-                    (spoiled, Err(400))
-                }
-                7 => (b"{\"elsewhere\":[1],\"items\":[]}".to_vec(), Err(400)),
-                8 => (holding(rng, pointer, "null").into_bytes(), Err(400)),
-                9 => {
-                    let other = *rng.pick(&["{}", "\"[1]\"", "7"]);
-                    (holding(rng, pointer, other).into_bytes(), Err(400))
-                }
-                // Every pointer here starts with a name.
-                10 => (holding(rng, "", &array).into_bytes(), Err(400)),
-                11 => {
-                    let first = &pointer[..pointer[1..].find('/').unwrap() + 1];
-                    let scalar = *rng.pick(&["7", "null", "\"[1]\"", "true"]);
-                    (holding(rng, first, scalar).into_bytes(), Err(400))
-                }
-                12 => (Vec::new(), Err(400)),
-                13 => (filled(holding(rng, pointer, &array).as_bytes(), max), Ok(taken)),
-                _ => (past, Ok(Vec::new())),
-            }
-        }
+        // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
+        other => unreachable!("the fuzzer draws no {other:?}"),
     }
 }
 
@@ -570,7 +475,7 @@ fn random_request(rng: &mut Rng, settings: &Settings) -> Sent {
     let chunked = serves == Serves::Records && rng.chance(4);
     if serves == Serves::Records {
         let read;
-        (body, read) = random_body(rng, &settings.records, max, well_sent, &mut labels);
+        (body, read) = random_body(rng, &settings.framing, max, well_sent, &mut labels);
         taken = read;
         let (encoding, gzip) = match well_sent {
             true => ENCODINGS[rng.below(4)],
@@ -741,8 +646,8 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             .chain((0..=3).map(|n| format!("tokens {n}")))
             .chain(RECEIVER_LIMITS.iter().map(|(_, name)| name.to_string()))
             .chain(PATHS.iter().map(|(_, sent)| format!("path {sent}")))
-            .chain(["records Body", "records Lines"].map(String::from))
-            .chain(POINTERS.iter().map(|p| format!("records at {p:?}")))
+            .chain(["framing Object", "framing Lines"].map(String::from))
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"].map(String::from))
             .chain(ROUTES.iter().map(|(method, route)| format!("{method} {route}")))
             .chain(
                 (Tls::ALL.into_iter().filter(|tls| tls.checks_sender())).flat_map(|tls| {
@@ -751,13 +656,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             )
             .chain(AUTHORIZATIONS.iter().map(|s| s.to_string()))
             .chain(ENCODINGS.iter().map(|(e, _)| format!("Content-Encoding {e:?}")))
-            .chain(
-                WHOLE_BODIES
-                    .iter()
-                    .chain(LINE_BODIES)
-                    .chain(ARRAY_BODIES)
-                    .map(|s| s.to_string()),
-            )
+            .chain(WHOLE_BODIES.iter().chain(LINE_BODIES).map(|s| s.to_string()))
             .chain(
                 [
                     "a body sent in chunks",
@@ -769,7 +668,8 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 .chain(GZIPS.iter().map(|s| s.to_string())),
             )
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..201, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -779,10 +679,12 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(format!("tls {:?}", settings.tls));
         cov.reach(format!("tokens {}", settings.tokens.len()));
         cov.reach(format!("path {}", settings.path.1));
-        cov.reach(match &settings.records {
-            ApiRecords::Array(pointer) => format!("records at {pointer:?}"),
-            records => format!("records {records:?}"),
+        cov.reach(match settings.encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
         });
+        cov.reach(format!("framing {:?}", settings.framing));
         let limit = RECEIVER_LIMITS
             .iter()
             .find(|(below, _)| settings.max_request_bytes < *below)
@@ -790,7 +692,9 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let (mut source, meta) = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..12).map(|_| random_request(&mut rng, &settings)).collect();
         let sending = Arc::new(sent);
         let (connect, tls) = (settings.connect, settings.tls);
@@ -801,22 +705,14 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 .map(|sent| exchange(connect, tls, &senders_pki, sent))
                 .collect::<Vec<_>>()
         });
-        // A request is answered once its records are committed, so they are taken as they arrive.
         let remote = settings.connect.ip().to_string();
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = Vec::new();
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            commit(&mut source, &batch);
-            records.extend(read_back(&batch, &remote)?);
-        }
-        let answers = sender.join().unwrap();
-        let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(50)).unwrap();
-        commit(&mut source, &batch);
-        records.extend(read_back(&batch, &remote)?);
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                check_decoded(batch, &meta, settings.encoding)?;
+                records.extend(read_back(batch, &remote)?);
+                Ok(())
+            })?;
 
         let mut expected_records = Vec::new();
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
@@ -826,7 +722,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 sent.method,
                 sent.path,
                 settings.path.0,
-                settings.records,
+                settings.framing,
                 settings.tls,
                 sent.presents,
                 sent.body.len(),
@@ -944,7 +840,6 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
     let ipv6 = receiver::ipv6();
     // Each format, and each way of cutting records that reads it.
     let pairs = [
-        ("json", "Array"),
         ("json", "Body"),
         ("json", "Lines"),
         ("json_lines", "Body"),
@@ -974,10 +869,9 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         // Each pair, under each way of serving TLS, within twenty-one seeds.
         let (format, records) = pairs[seed as usize % pairs.len()];
         settings.tls = [Tls::None, Tls::Served, Tls::Vouched][(seed as usize / pairs.len()) % 3];
-        settings.records = match records {
-            "Array" => ApiRecords::Array(String::new()),
-            "Body" => ApiRecords::Body,
-            _ => ApiRecords::Lines,
+        settings.framing = match records {
+            "Body" => Framing::Object,
+            _ => Framing::Lines,
         };
         // Authorities alone admit a sender that presents no token.
         if settings.tls == Tls::Vouched && rng.chance(2) {
@@ -994,9 +888,9 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         cov.reach(if told.gzip { "gzip on" } else { "gzip off" });
         let what = format!(
             "Fluent Bit under {:?}, listening on {} at {:?} cutting {:?}, told {told:?}",
-            settings.tls, settings.listen, settings.path.0, settings.records
+            settings.tls, settings.listen, settings.path.0, settings.framing
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let (mut source, meta) = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-http-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;
@@ -1032,6 +926,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(90);
         let take = |batch: &[SourceRecord]| {
+            check_decoded(batch, &meta, settings.encoding).map_err(|why| format!("{what}: {why}"))?;
             for record in read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))? {
                 for line in lines_of(&record).map_err(|why| format!("{what}: {why}"))? {
                     if !lines.contains(&line) {

@@ -4,46 +4,49 @@
 //! `es_rejected_execution_exception`, a circuit breaker) is re-sent alone; a permanent one (a mapping conflict, a
 //! malformed document) is a rejection.
 
-use super::http::{HttpTransport, Outcome, Protocol, Response, Unwritten, push_json_string};
-use super::{IoError, OwnedRecord};
+use super::elastic_nodes::{Nodes, Sniffing};
+use super::http::{self, HttpTransport, Outcome, Protocol, Response, Sent, Transport, Unwritten, push_json_string};
+use super::{Destination, IoError};
+
+use crate::format::json::json_string_len;
 use crate::format::json_scan::{Malformed, Next, Reader};
-use crate::plan::topology::BulkAction;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{BulkAction, DestinationConfig, ElasticDestinationConfig};
+use crate::metrics::MetricsHandle;
 
-/// One document waiting to be indexed, kept until the cluster confirms it. The bulk body is rebuilt from these on every
-/// attempt, because a retry must contain only the documents that failed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingDoc {
-    pub index: String,
-    /// The document's `_id`. `None` lets Elasticsearch generate one.
-    pub id: Option<String>,
-    pub body: Vec<u8>,
-}
-
-/// Builds the NDJSON body for `docs`: an action line and a document line each, newline-terminated.
+/// What one document adds to a bulk body: its action line and the document, each ending in a newline. Kept as the
+/// document's item until the cluster confirms it, so a retry joins the items that failed.
 ///
-/// Every `body` here holds no newline of its own -- `Elastic::admit` refuses one that does, since a line ending early
-/// would pair every action after it with the wrong document.
+/// `document` holds no newline: it is the record as transform's JSON writer wrote it, which escapes every line break.
 ///
 /// Under `Create` a re-send of an id already present comes back as a `version_conflict_engine_exception`, which
 /// `classify_response` counts as success.
-pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
-    let action: &[u8] = match action {
+pub fn bulk_item(action: BulkAction, index: &str, id: Option<&str>, document: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(action_len(action, index, id) + document.len() + 1);
+    out.extend_from_slice(opening(action));
+    push_json_string(&mut out, index);
+    if let Some(id) = id {
+        out.extend_from_slice(ID_KEY);
+        push_json_string(&mut out, id);
+    }
+    out.extend_from_slice(b"}}\n");
+    out.extend_from_slice(document);
+    out.push(b'\n');
+    out
+}
+
+const ID_KEY: &[u8] = br#","_id":"#;
+
+fn opening(action: BulkAction) -> &'static [u8] {
+    match action {
         BulkAction::Create => br#"{"create":{"_index":"#,
         BulkAction::Index => br#"{"index":{"_index":"#,
-    };
-    let mut out = Vec::new();
-    for d in docs {
-        out.extend_from_slice(action);
-        push_json_string(&mut out, &d.index);
-        if let Some(id) = &d.id {
-            out.extend_from_slice(br#","_id":"#);
-            push_json_string(&mut out, id);
-        }
-        out.extend_from_slice(b"}}\n");
-        out.extend_from_slice(&d.body);
-        out.push(b'\n');
     }
-    out
+}
+
+/// The length of the action line [`bulk_item`] writes, its newline included.
+fn action_len(action: BulkAction, index: &str, id: Option<&str>) -> usize {
+    opening(action).len() + json_string_len(index) + id.map_or(0, |id| ID_KEY.len() + json_string_len(id)) + 3
 }
 
 /// Reads one bulk response body and says what to do with each document. An item that cannot be found or parsed is
@@ -55,12 +58,8 @@ pub fn classify_response(body: &[u8], count: usize, action: BulkAction) -> Resul
 /// [`classify_response`]'s outcome, and how many documents a data stream's failure store took: each answered as
 /// written, though not to the index it was sent to.
 fn classify(body: &[u8], count: usize, action: BulkAction) -> Result<(Outcome, usize), IoError> {
-    let Bulk { errors, items } = bulk(body).map_err(|_| {
-        IoError::transient(format!(
-            "bulk response was not JSON: {}",
-            String::from_utf8_lossy(&body[..body.len().min(200)])
-        ))
-    })?;
+    let Bulk { errors, items } = bulk(body)
+        .map_err(|_| IoError::transient(format!("bulk response was not JSON: {}", crate::io::http::said(body))))?;
     let failure_stored = items.iter().flatten().flatten().filter(|a| a.failure_stored).count();
 
     if errors == Some(false) {
@@ -90,7 +89,7 @@ fn classify(body: &[u8], count: usize, action: BulkAction) -> Result<(Outcome, u
             // twice: the outcome the action exists to produce. Under `Index` nothing smeltr sent can conflict, so a 409
             // means something else is versioning the document.
             (409, Some("version_conflict_engine_exception")) if action == BulkAction::Create => {}
-            (429, _) | (503, _) => out.retryable.push(i),
+            (429 | 500..=599, _) => out.retryable.push(i),
             (_, Some(t))
                 if t == "es_rejected_execution_exception"
                     || t == "circuit_breaking_exception"
@@ -235,9 +234,9 @@ fn close(r: &mut Reader, next: &Next) -> Result<(), Malformed> {
 /// The Bulk API's request and answer. `default_index` takes a row with no `__destination.index`.
 #[derive(Clone, Debug)]
 pub struct Elastic {
-    pub default_index: String,
+    default_index: String,
     /// `Create` by default.
-    pub action: BulkAction,
+    action: BulkAction,
     /// Counts the documents a failure store took, where the destination reports on itself.
     unwritten: Option<Unwritten>,
 }
@@ -263,7 +262,13 @@ impl Elastic {
 }
 
 impl Protocol for Elastic {
-    type Item = PendingDoc;
+    type Item = Vec<u8>;
+
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, item: &Vec<u8>) -> usize {
+        crate::core::buffer::allocated(item.capacity())
+    }
 
     fn name(&self) -> &'static str {
         "elasticsearch"
@@ -276,33 +281,25 @@ impl Protocol for Elastic {
     }
 
     /// The placement is the index name.
-    fn admit(&self, row: &OwnedRecord) -> Result<PendingDoc, String> {
-        // A bulk request is newline-delimited, so a document holding one would end the line early and every
-        // action/document pair after it in the request would be read against the wrong partner. Refused rather than
-        // escaped: the body is the document Elasticsearch indexes, and nothing may rewrite it. A document that is
-        // merely not JSON needs no check here -- Elasticsearch reports that one per item, which arrives as an
-        // ordinary rejection.
-        if row.value.contains(&b'\n') {
-            return Err(
-                "record contains a newline; Elasticsearch's bulk API is newline-delimited and cannot carry one \
-                        inside a document"
-                    .into(),
-            );
-        }
-        Ok(PendingDoc {
-            index: row.placement.clone().unwrap_or_else(|| self.default_index.clone()),
-            // A null id leaves Elasticsearch to generate one.
-            id: row.doc_id.clone(),
-            body: row.value.clone(),
-        })
+    fn item(&self, row: Sent<'_>) -> Result<Vec<u8>, String> {
+        let index = row.placement.unwrap_or(&self.default_index);
+        // A null id leaves Elasticsearch to generate one.
+        Ok(bulk_item(self.action, index, row.doc_id, row.payload))
     }
 
-    fn size(&self, doc: &PendingDoc, _previous: Option<&PendingDoc>) -> usize {
-        doc.body.len()
+    /// What the item for `row` holds, worked out without copying the document.
+    fn held(&self, row: Sent<'_>) -> usize {
+        let index = row.placement.unwrap_or(&self.default_index);
+        let len = action_len(self.action, index, row.doc_id) + row.payload.len() + 1;
+        http::held_bytes::<Vec<u8>>(len, 0, Self::COPIES)
     }
 
-    fn body(&self, docs: &[PendingDoc]) -> Vec<u8> {
-        bulk_body(docs, self.action)
+    fn size(&self, item: &Vec<u8>, _previous: Option<&Vec<u8>>) -> usize {
+        item.len()
+    }
+
+    fn body(&self, items: &[Vec<u8>]) -> Vec<u8> {
+        items.concat()
     }
 
     /// Per-document failures live inside a 200 body. A 400 (a request the cluster could not read) or a 413 (one larger
@@ -330,10 +327,7 @@ impl Protocol for Elastic {
                 throttled: true,
                 ..Outcome::default()
             }),
-            _ => Err(IoError::transient(format!(
-                "elasticsearch bulk returned {}",
-                response.describe()
-            ))),
+            _ => Err(response.failure("the cluster")),
         }
     }
 }
@@ -341,7 +335,7 @@ impl Protocol for Elastic {
 /// The `Authorization` header value the destination's credential stands for: the credential as it is when it names
 /// its scheme (`ApiKey <base64>`, `Basic <base64>`), and `ApiKey <credential>` when it is the bare key Elasticsearch
 /// hands out.
-pub fn authorization(credential: String) -> String {
+fn authorization(credential: String) -> String {
     if credential.contains(' ') {
         credential
     } else {
@@ -357,6 +351,69 @@ pub fn transport(url: &str, auth: Option<String>, config: &ureq::config::Config)
     HttpTransport::new(url, "application/x-ndjson", headers, config)
 }
 
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
+pub(crate) fn open(
+    c: &ElasticDestinationConfig,
+    d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
+    metrics: MetricsHandle,
+    secrets: &HeldSecrets,
+) -> Result<Box<dyn Destination>, IoError> {
+    let name = d.name.as_str();
+    // A credential this worker cannot obtain is an error, never a silent unauthenticated connection.
+    let auth = match (&c.auth, &c.basic) {
+        (Some(reference), _) => Some(authorization(http::credential(
+            "elasticsearch destination",
+            "auth",
+            reference,
+            secrets,
+        )?)),
+        (None, Some((user, password))) => Some(http::basic(
+            "elasticsearch destination",
+            "password",
+            user,
+            password,
+            secrets,
+        )?),
+        (None, None) => None,
+    };
+    // What this destination presents and trusts, resolved once: every transport below shares it, so an
+    // certificate is parsed once rather than once per sender.
+    let config = http::agent_config(d.tls.as_ref(), secrets)?;
+    let protocol = Elastic::new(c.default_index.clone())
+        .with_action(c.action)
+        .with_unwritten(Unwritten::new(metrics.clone(), d.id, name));
+    let (url, gzip, made_auth, made_config) = (c.address.url.clone(), c.gzip, auth.clone(), config.clone());
+    let make = move || transport(&url, made_auth.clone(), &made_config).compressing(gzip);
+    Ok(match &c.sniff {
+        Some(sniff) => {
+            let nodes = Nodes::new(&c.address.url, sniff, auth.clone(), &config, name.to_string());
+            let sniffing = move || Sniffing::new(nodes.clone(), make());
+            sending(sniffing, protocol, c, d, account, metrics)
+        }
+        None => sending(make, protocol, c, d, account, metrics),
+    })
+}
+
+/// The destination speaking `protocol` over the transports `make` makes, each with its own connection: one for the
+/// requests it posts on its own thread, and one for each sender, up to `io::settings::MAX_SENDERS`. Delivery starts
+/// with `in_flight` senders; every other sender is made only when delivery earns it, so an unearned sender holds nothing.
+fn sending<T: Transport + 'static>(
+    make: impl FnMut() -> T + Send + 'static,
+    protocol: Elastic,
+    c: &ElasticDestinationConfig,
+    d: &DestinationConfig,
+    account: &std::sync::Arc<crate::memory_bank::MemoryAccount>,
+    metrics: MetricsHandle,
+) -> Box<dyn Destination> {
+    Box::new(
+        http::HttpDestinationBuilder::for_destination(protocol, d, metrics)
+            .with_max_request_bytes(c.max_bulk_bytes)
+            .with_senders_from(make, c.in_flight, account),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +426,25 @@ mod tests {
         );
         assert_eq!(authorization("ApiKey abc".into()), "ApiKey abc");
         assert_eq!(authorization("Basic dXNlcjpwYXNz".into()), "Basic dXNlcjpwYXNz");
+    }
+
+    /// What `held` says a row holds is what its item holds, under either action, with or without a placement, and with
+    /// an index or id that needs escaping.
+    #[test]
+    fn a_row_holds_what_its_item_holds() {
+        for action in [BulkAction::Create, BulkAction::Index] {
+            let elastic = Elastic::new("logs").with_action(action);
+            for placement in [None, Some("other-index"), Some("we\"ird\\")] {
+                for doc_id in [None, Some("id-1"), Some("a\u{1}b\tc")] {
+                    let row = Sent {
+                        payload: br#"{"a":1}"#,
+                        placement,
+                        doc_id,
+                    };
+                    let measured = http::held_by_item(&elastic, row);
+                    assert_eq!(elastic.held(row), measured, "{action:?} {placement:?} {doc_id:?}");
+                }
+            }
+        }
     }
 }

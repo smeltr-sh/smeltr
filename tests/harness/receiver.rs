@@ -4,16 +4,21 @@
 //!
 //! Each fuzzer keeps its settings beyond these, its requests, its checks and its live half.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{ConnectionLimits, HeldSecrets, Receiver, ReceiverConfig, SecretRef, SourceKind};
+use smeltr::core::error::ExceptionKind;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind};
+use smeltr::io::{Source, SourceRecord, build_source};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::certs::{self, Authority, Issued};
+use crate::harness::fake::{Batches, poll};
 use crate::harness::fuzz::Rng;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -105,23 +110,23 @@ impl Pki {
     /// What a receiver under `tls` names its senders by. Pinned, the trusted sender by SHA-1 and the receiver's own
     /// certificate, which no sender presents, by SHA-256; named, a host in a domain no sender is issued to and the
     /// trusted sender's host; misnamed, only hosts no sender is issued to.
-    pub fn senders(&self, tls: Tls) -> smeltr::plan::topology::Senders {
+    pub fn senders(&self, tls: Tls) -> smeltr::io::settings::Senders {
         use smeltr::io::senders::{Fingerprint, Hash};
 
         let der = |issued: &Issued| certs::certificates(&issued.certificate).remove(0);
         match tls {
-            Tls::Pinned => smeltr::plan::topology::Senders {
+            Tls::Pinned => smeltr::io::settings::Senders {
                 fingerprints: vec![
                     Fingerprint::of(Hash::Sha1, &der(&self.sender)),
                     Fingerprint::of(Hash::Sha256, &der(&self.server)),
                 ],
                 names: Vec::new(),
             },
-            Tls::Named => smeltr::plan::topology::Senders {
+            Tls::Named => smeltr::io::settings::Senders {
                 fingerprints: Vec::new(),
                 names: vec!["*.example.com".into(), "sender".into()],
             },
-            Tls::Misnamed => smeltr::plan::topology::Senders {
+            Tls::Misnamed => smeltr::io::settings::Senders {
                 fingerprints: Vec::new(),
                 names: vec!["*.example.com".into(), "other".into()],
             },
@@ -198,9 +203,40 @@ pub fn random_addresses(rng: &mut Rng, ipv6: bool) -> (IpAddr, IpAddr) {
     }
 }
 
+/// How many of its latest ports a process keeps locked. A test binds a port right after it picks it, long before it
+/// picks this many more, and a bound port is refused to others by the bind itself.
+pub const HELD_PORTS: usize = 64;
+
+/// The lock files of the latest [`HELD_PORTS`] ports this process picked, oldest first. A poisoned lock still holds
+/// its files, so it is taken as it is.
+static PICKED: Mutex<VecDeque<std::fs::File>> = Mutex::new(VecDeque::new());
+
+/// The file whose lock claims `port` for one test process.
+pub fn port_lock(port: u16) -> std::path::PathBuf {
+    std::env::temp_dir().join("smeltr-test-ports").join(port.to_string())
+}
+
+/// Whether this process now holds `port`'s lock, which no other process holds.
+fn claim(port: u16) -> bool {
+    let path = port_lock(port);
+    let _ = std::fs::create_dir_all(path.parent().expect("a directory"));
+    let Ok(file) = std::fs::File::create(path) else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    let mut picked = PICKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if picked.len() == HELD_PORTS {
+        picked.pop_front();
+    }
+    picked.push_back(file);
+    true
+}
+
 /// A port nothing holds at `at`, for TCP or UDP. It lies below the ports the OS hands out for port 0 (from 32768 on
 /// Linux, from 49152 on macOS and Windows), so a test that asks the OS for a port cannot take it before this one is
-/// bound.
+/// bound. This process holds its lock until it exits, so no other test process picks it before it is bound.
 pub fn free_port(at: IpAddr) -> u16 {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     // Not a fuzz seed: tests running side by side must not draw the same ports.
@@ -208,7 +244,10 @@ pub fn free_port(at: IpAddr) -> u16 {
     let mut rng = Rng::seeded(clock ^ u64::from(std::process::id()) ^ CALLS.fetch_add(1, Ordering::Relaxed));
     loop {
         let port = 20_000 + rng.below(12_768) as u16;
-        if std::net::TcpListener::bind((at, port)).is_ok() && std::net::UdpSocket::bind((at, port)).is_ok() {
+        if claim(port)
+            && std::net::TcpListener::bind((at, port)).is_ok()
+            && std::net::UdpSocket::bind((at, port)).is_ok()
+        {
             return port;
         }
     }
@@ -275,6 +314,9 @@ pub const CONNECTION_LIMITS: &[&str] = &[
     "an idleTimeoutSecs",
 ];
 
+/// How long [`holds_to_limits`] watches for further closes once a connection over the cap is closed.
+const CLOSES_SETTLE: Duration = Duration::from_millis(300);
+
 /// The idle timeout [`random_connection_limits`] gives.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -318,20 +360,22 @@ pub fn holds_to_limits(connect: SocketAddr, limits: &ConnectionLimits) -> Result
         // yet seen end. So with one more than the cap, at least one is closed and at least one kept, whichever the
         // receiver admitted first.
         let mut opened: Vec<TcpStream> = (0..=cap).map(|_| TcpStream::connect(connect).unwrap()).collect();
-        // Well within any idle timeout, so only the cap could close one.
-        std::thread::sleep(Duration::from_millis(300));
-        let closed_now = opened
-            .iter_mut()
-            .map(|c| closed(c, Duration::from_millis(1)))
-            .filter(|&c| c)
-            .count();
-        if closed_now == 0 {
-            return Err(format!(
-                "all {} connections were kept, one more than a cap of {cap}",
-                cap + 1
-            ));
-        }
-        if closed_now == cap + 1 {
+        // A cap comes with no idle timeout, so only the cap closes one.
+        let mut count_closed = || {
+            opened
+                .iter_mut()
+                .map(|c| closed(c, Duration::from_millis(1)))
+                .filter(|&c| c)
+                .count()
+        };
+        crate::harness::wait_for(
+            &format!("one of {} connections to close, one more than a cap of {cap}", cap + 1),
+            Duration::from_secs(10),
+            || Some(count_closed()).filter(|&n| n > 0),
+        )?;
+        // Then long enough for a receiver that closes them all to have closed the rest.
+        std::thread::sleep(CLOSES_SETTLE);
+        if count_closed() == cap + 1 {
             return Err(format!("all {} connections were closed, under a cap of {cap}", cap + 1));
         }
     }
@@ -356,7 +400,7 @@ pub fn configured(
     sender: &str,
     max_request_bytes: usize,
     pki: &Pki,
-) -> (ReceiverConfig, HeldSecrets) {
+) -> (SourceConfig, HeldSecrets) {
     let mut secrets = HeldSecrets::default();
     let stored: Vec<_> = (tokens.iter().enumerate())
         .map(|(i, token)| (format!("token{i}"), 1, token.clone()))
@@ -368,7 +412,7 @@ pub fn configured(
         value: pki.server.key.clone(),
         chain: Some(pki.server.certificate.clone()),
     }]);
-    let tls = (tls != Tls::None).then(|| smeltr::plan::topology::Tls {
+    let tls = (tls != Tls::None).then(|| smeltr::io::settings::Tls {
         of: "source \"receiver\"".into(),
         certificate: Some("receiver".into()),
         authorities: matches!(tls, Tls::Vouched | Tls::Named | Tls::Misnamed).then(|| pki.authority.pem.clone()),
@@ -388,30 +432,144 @@ pub fn configured(
                 (format!("{sender}{i}"), reference)
             })
             .collect(),
-        tls,
         max_request_bytes,
         answer_after_delivery: true,
         connections: Default::default(),
     };
+    let config = SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(config))
+    };
     (config, secrets)
 }
 
-/// `config` opened with `secrets`.
-pub fn opened(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+/// The receiver settings of `config`, which [`configured`] made a receiver.
+pub fn receiver_of(config: &mut SourceConfig) -> &mut ReceiverConfig {
+    let SourceKind::Receiver(receiver) = &mut config.kind else {
+        unreachable!("configured only makes a receiver")
+    };
+    receiver
 }
 
-/// Commits every record of `records`, as far as each partition's last.
-pub fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
+/// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.
+pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
+    let registry = Arc::new(smeltr::metrics::Metrics::new());
+    let subjects = Arc::new(smeltr::metrics::Subjects::default());
+    build_source(
+        &config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(smeltr::io::receiver::INBOX_BYTES),
+        &super::ledgers(),
+    )
+    .expect("opens")
+}
+
+/// At least `n` records polled from `source`, waiting up to ten seconds for them.
+pub fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Batches {
+    poll_rows(source, n, 100)
+}
+
+/// At least `n` records polled from `source`, at most `max_rows` a batch, waiting up to ten seconds for them.
+pub fn poll_rows(source: &mut Box<dyn Source>, n: usize, max_rows: usize) -> Batches {
+    let mut polled = Batches::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Each poll waits for records itself, so nothing waits between two.
+    while polled.len() < n {
+        assert!(Instant::now() < deadline, "only {} records arrived", polled.len());
+        polled.extend(poll(source.as_mut(), max_rows, 1 << 20, Duration::from_millis(100)).unwrap());
     }
-    source.commit(&done).unwrap();
+    polled
+}
+
+/// At least `n` records of `meta`'s receiver, decoded on transform from the requests polled from `source`, waiting up
+/// to ten seconds for them, with the batches that hold their requests.
+pub fn poll_decoded(source: &mut Box<dyn Source>, meta: &SourceMeta, n: usize) -> Batches {
+    let mut polled = Batches::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while polled.len() < n {
+        assert!(Instant::now() < deadline, "only {} records arrived", polled.len());
+        let requests = poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100)).unwrap();
+        let records = decoded(meta, &requests);
+        polled.extend(Batches {
+            ids: requests.ids,
+            records,
+        });
+    }
+    polled
+}
+
+/// The records `payloads`, requests of `meta`'s receiver, decode into on transform.
+pub fn decoded(meta: &SourceMeta, payloads: &[SourceRecord]) -> Vec<SourceRecord> {
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    meta.decode_requests(payloads, &mut pool)
+        .map_or_else(Vec::new, |(records, ..)| records)
+}
+
+/// Why the next request polled from `source`, of `meta`'s receiver, does not decode on transform, once committed.
+pub fn undecoded(source: &mut Box<dyn Source>, meta: &SourceMeta) -> String {
+    let payloads = poll_until(source, 1);
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let decoded = meta.decode(&payloads, None::<&[&str]>, None, None, &mut pool);
+    let why =
+        (decoded.noted.iter()).find_map(|(_, _, kind, why)| (*kind == ExceptionKind::Unparsable).then(|| why.clone()));
+    decoded.batch.reclaim(&mut pool);
+    commit(source, &payloads);
+    why.flatten().expect("a request that does not decode")
+}
+
+/// Commits every batch of `polled`.
+pub fn commit(source: &mut Box<dyn Source>, polled: &Batches) {
+    source.commit(&polled.ids).unwrap();
+}
+
+/// When a receiver answers a request, as [`answer_of`] gives it: once its records are delivered, or once they are in
+/// its inbox, the default.
+pub const ANSWERS: &[&str] = &["answer after delivery", "answer on receipt"];
+
+/// Whether seed `seed`'s receiver answers after delivery, and which of [`ANSWERS`] that is. By the seed, not a draw,
+/// so the seeds' other draws stay as they were.
+pub fn answer_of(seed: u64) -> (bool, &'static str) {
+    let after_delivery = seed.is_multiple_of(2);
+    (after_delivery, ANSWERS[usize::from(!after_delivery)])
+}
+
+/// Polls `source` while `sender` runs and once after it ends, hands `take` each batch, and answers what `sender`
+/// returned. A receiver that answers after delivery has each batch committed once taken, since its sender waits on
+/// that. One that answers on receipt has nothing committed until its sender has ended, so a request that waited on a
+/// commit leaves the sender waiting past `within`.
+pub fn take_while_sending<T>(
+    source: &mut Box<dyn Source>,
+    sender: std::thread::JoinHandle<T>,
+    after_delivery: bool,
+    within: Duration,
+    mut take: impl FnMut(&Batches) -> Result<(), String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + within;
+    let mut held = Vec::new();
+    loop {
+        let ended = sender.is_finished();
+        if !ended && Instant::now() > deadline {
+            return Err("the sender is still waiting".into());
+        }
+        // Once more after the sender ends, longer, for what its last request left.
+        let wait = Duration::from_millis(if ended { 50 } else { 10 });
+        let batch = poll(source.as_mut(), 10_000, 1 << 26, wait).unwrap();
+        take(&batch)?;
+        if after_delivery {
+            commit(source, &batch);
+        } else {
+            held.push(batch);
+        }
+        if ended {
+            break;
+        }
+    }
+    for batch in &held {
+        commit(source, batch);
+    }
+    Ok(sender.join().unwrap())
 }
 
 /// Polls `source`, waiting up to `wait` each time, and commits each batch once `take` has read it. `take` answers
@@ -426,7 +584,7 @@ pub fn drain(
 ) -> Result<bool, String> {
     let mut since: Option<Instant> = None;
     loop {
-        let batch = source.poll_batch(10_000, 1 << 26, wait).unwrap();
+        let batch = poll(source.as_mut(), 10_000, 1 << 26, wait).unwrap();
         let done = take(&batch)?;
         commit(source, &batch);
         since = match done {

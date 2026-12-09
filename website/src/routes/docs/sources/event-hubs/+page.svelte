@@ -44,7 +44,7 @@
   <ProductScreenshot
     source="event-hubs-source-form"
     height={2100}
-    crop={{ x: 608, y: 379, width: 1664, height: 1344 }}
+    crop={{ x: 608, y: 272, width: 1664, height: 1556 }}
     alt="The Azure Event Hubs form on the Sources page: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
     caption="The same source in the Sources page's add dialog, before you pick a connection string."
   />
@@ -111,8 +111,8 @@
   <p>
     The source reads through the namespace's Kafka endpoint, as the
     <a href="/docs/sources/kafka">Kafka source</a> does, over TLS, signed in with the connection string,
-    the service principal or the host's identity. Smeltr commits the consumer group's progress as it delivers
-    events, so a restarted worker resumes where its group left off.
+    the service principal or the host's identity. Smeltr commits the consumer group's progress as the
+    records it read are delivered, so a restarted worker resumes where its group left off.
   </p>
   <p>
     Event Hubs keeps events only for the hub's retention period, so a group that falls further

@@ -18,8 +18,11 @@
 //! Only tables in S3, or a store that speaks its API, are written. Storage is signed with what the destination names,
 //! else with what the catalog vends, renewed before it expires, else with the host's credentials.
 
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
+use crate::sync::Mutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
@@ -38,14 +41,19 @@ use super::transform::{TablePartitioner, literal_of, partition_name, partition_t
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, wait,
 };
-use crate::io::objects::{self, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
-use crate::io::table::{ROW_GROUP_BYTES, one_record};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{
+    AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
+};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
 use crate::io::vended::Vended;
-use crate::plan::topology::{CatalogSignIn, Compression, HeldSecrets, IcebergDestinationConfig, Records, S3Access};
+use crate::memory_bank::MemoryGrant;
+use crate::plan::config::OtherKeys;
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -63,17 +71,18 @@ const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 /// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
 /// new columns are added to it before any file is written. Err is transient: the catalog cannot be reached, or the
 /// table cannot take the record, which a restart asks again.
-pub fn destination(
+pub(crate) fn destination(
     config: &IcebergDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let record = one_record(records).map_err(refused)?;
     let runtime = objects::runtime()?;
-    let mut catalog = catalog(config, secrets, &runtime)?;
-    let (loaded, schema) = open(&mut catalog, subject, config, record)?;
+    let mut catalog = catalog(config, d, secrets, &runtime)?;
+    let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
     let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
     let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(
@@ -82,8 +91,7 @@ pub fn destination(
         &loaded.storage_credentials,
         &data,
         &meta,
-        secrets,
-        &runtime,
+        || self::catalog(config, d, secrets, &runtime),
     )?;
     let store = objects::s3_bucket(
         &access,
@@ -92,65 +100,84 @@ pub fn destination(
             credentials,
             access_point: None,
         }),
-        config.tls.as_ref(),
-        config.stall_after,
+        d.tls.as_ref(),
+        d.stall_after,
         secrets,
         &runtime,
     )?;
     let committer = IcebergCommitter::new(
         catalog,
-        subject,
+        d,
         config,
         loaded.metadata,
         schema,
-        store.clone(),
-        runtime.clone(),
+        Objects {
+            store: store.clone(),
+            runtime: runtime.clone(),
+            stall_after: d.stall_after,
+            memory: account.clone(),
+        },
     )
     .map_err(refused)?;
-    assemble(config, subject, record, committer, store, runtime)
+    assemble(config, d, account, record, committer, store, runtime)
 }
 
 /// The destination writing `record` into the table `committer` commits to, its files into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let partitioner = TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?;
-    let file_schema = parquet::Schema::new(record).map_err(refused)?;
-    let (written, defaults) = with_field_ids(file_schema.arrow(), &committer.schema).map_err(refused)?;
+    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
+        .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
-    let file_schema = (file_schema.with_written(written).with_defaults(defaults))
-        .with_annotations(parquet_annotations(&committer.schema));
-    let format = ParquetFormat::new(vec![file_schema], settings.options);
+    let committer = Arc::new(Mutex::new(committer));
+    let format = match config.other_keys {
+        OtherKeys::Each => {
+            let (table, config, route) = (committer.clone(), config.clone(), record.clone());
+            let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
+            ParquetFormat::widening(&[record], Box::new(widen), settings.options)
+        }
+        _ => {
+            let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
+            let file_schema = schema.and_then(|s| committer.lock().file_schema(s)).map_err(refused)?;
+            ParquetFormat::new(vec![file_schema], settings.options)
+        }
+    };
     let files = FileConfig {
-        format: Arc::new(format),
-        partitioner: Arc::new(partitioner),
+        layout: Layout {
+            format: Arc::new(format),
+            partitioner: Arc::new(partitioner),
+        },
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
+        stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
+        encoders: crate::startup_config::worker_thread_limit(),
     };
     Ok(FileDestination::new(
         "iceberg",
-        subject,
+        &d.name,
         files,
         store,
         runtime,
         Box::new(committer),
+        account.clone(),
     ))
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.
 fn catalog(
     config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<Catalog, IoError> {
@@ -177,20 +204,20 @@ fn catalog(
                 access.region = Some(region);
             }
             Auth::Signed(Arc::new(AwsSigner {
-                service: objects::Aws::new(&access, config.tls.as_ref(), secrets, runtime)?.service(signing_name),
+                service: objects::Aws::new(&access, d.tls.as_ref(), secrets, runtime)?.service(signing_name),
                 runtime: runtime.clone(),
-                within: config.stall_after / 2,
+                within: d.stall_after / 2,
             }))
         }
     };
-    let agent = crate::io::http::agent(crate::io::http::agent_config(config.tls.as_ref(), secrets)?);
+    let agent = crate::io::http::agent(crate::io::http::agent_config(d.tls.as_ref(), secrets)?);
     Ok(Catalog::new(
         config.catalog.clone(),
         config.warehouse.clone(),
         auth,
         agent,
         // A call that times out leaves room in the commit's budget to try again, and to look for a lost one.
-        config.stall_after / 2,
+        d.stall_after / 2,
     ))
 }
 
@@ -241,12 +268,13 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
+    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let loaded = match catalog.load_table(&config.namespace, &config.table)? {
         Some(loaded) => loaded,
-        None => create(catalog, subject, config, record)?,
+        None if config.changes.auto_create => create(catalog, subject, config, record)?,
+        None => return Err(refused(NOT_CREATED.into())),
     };
     let table = &loaded.metadata;
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     // A version 1 table upgrades in place, no file rewritten.
     if table.format_version == 1 {
         return Err(refused(format!(
@@ -302,7 +330,7 @@ impl WriteSettings {
         let bytes = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
             None => config.compression,
-            Some(name) => codec(name).unwrap_or_else(|| {
+            Some(name) => codec(name, config.compression).unwrap_or_else(|| {
                 tracing::warn!(name: "write", target: "destinations", table = config.table, codec = name,
                     "the table asks for a codec this writer has not, and its files take the destination's");
                 config.compression
@@ -339,11 +367,11 @@ fn codec_name(codec: Compression) -> &'static str {
     }
 }
 
-/// The codec Iceberg names `name`, where this writer has it.
-fn codec(name: &str) -> Option<Compression> {
-    use Compression as C;
-    [C::None, C::Gzip, C::Snappy, C::Lz4, C::Zstd]
-        .into_iter()
+/// The codec Iceberg names `name`, where this writer has it: at the destination's level when it is the destination's
+/// codec, else at its default.
+fn codec(name: &str, destination: Compression) -> Option<Compression> {
+    std::iter::once(destination)
+        .chain(Compression::ALL)
         .find(|c| codec_name(*c) == name || c.as_property() == name)
 }
 
@@ -356,7 +384,7 @@ fn create(
     record: &DataType,
 ) -> Result<Loaded, IoError> {
     let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
-    let fresh = table_schema(record, None, 0, FORMAT_VERSION).map_err(refused)?;
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
         ("format-version".to_string(), "2".to_string()),
@@ -369,6 +397,14 @@ fn create(
     Ok(created)
 }
 
+/// Why a table created for `record` could not take `partitionBy` as its spec; `None` when it could. Compile asks for
+/// it, so a save is refused whenever a creation would be. `None` too when the record makes no table at all, which
+/// compile reports on its own.
+pub(crate) fn partition_refusal(config: &IcebergDestinationConfig, record: &DataType) -> Option<String> {
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).ok()?;
+    spec_of(&config.partition_by, &fresh.schema).err()
+}
+
 /// The partition spec `terms` make over `schema`, its fields numbered from [`FIRST_PARTITION_ID`]. Err when a term
 /// names no primitive column of `schema`, or its transform cannot be applied to that column.
 fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
@@ -378,14 +414,14 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
         .map(|(term, field_id)| {
             let (transform, path) = partition_term(term)?;
             let source = column_id(&schema.fields, &path)
-                .ok_or_else(|| format!("partitionBy names {}, which the record lacks", path.join(".")))?;
+                .ok_or_else(|| format!("`partition by` names {}, which the record lacks", path.join(".")))?;
             let Some(Type::Primitive(source_type)) = schema.field(source).map(|f| &f.field_type) else {
                 return Err(format!(
-                    "partitionBy term {term:?}: {} is no primitive column",
+                    "`partition by` term {term:?}: {} is no primitive column",
                     path.join(".")
                 ));
             };
-            result_type(&transform, source_type).map_err(|e| format!("partitionBy term {term:?}: {e}"))?;
+            result_type(&transform, source_type).map_err(|e| format!("`partition by` term {term:?}: {e}"))?;
             Ok(PartitionField {
                 name: partition_name(&transform, &path),
                 transform,
@@ -422,19 +458,28 @@ fn evolve(
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
-        let mut evolution =
-            table_schema(record, current, table.last_column_id, table.format_version).map_err(refused)?;
-        if !evolution.changed {
+        let mut evolution = table_schema(
+            record,
+            &config.other_keys,
+            current,
+            table.last_column_id,
+            table.format_version,
+        )
+        .map_err(refused)?;
+        if evolution.changed.is_empty() {
             return Ok((loaded, evolution.schema));
+        }
+        if !config.changes.evolve_schema {
+            return Err(refused(not_evolved(&evolution.changed)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
         let mut requirements = vec![
-            Requirement::AssertTableUuid(table.table_uuid.clone()),
-            Requirement::AssertLastAssignedFieldId(table.last_column_id),
+            Requirement::TableUuid(table.table_uuid.clone()),
+            Requirement::LastAssignedFieldId(table.last_column_id),
         ];
         if let Some(current) = current {
-            requirements.push(Requirement::AssertCurrentSchemaId(current.schema_id));
+            requirements.push(Requirement::CurrentSchemaId(current.schema_id));
         }
         let updates = [
             Update::AddSchema {
@@ -488,22 +533,21 @@ fn partition_types(
 
 /// Where the table's storage is and what signs for it: what the destination names wins, then what the catalog says
 /// for the table, then the host's. Err when the catalog vends credentials but none holds both `data`, where data
-/// files go, and `meta`, where manifests go.
+/// files go, and `meta`, where manifests go. `renewing` makes the catalog client that renews vended credentials,
+/// asked only when the catalog vends them.
 fn storage(
     config: &IcebergDestinationConfig,
     table_config: &BTreeMap<String, String>,
     vended: &[StorageCredential],
     data: &Location,
     meta: &Location,
-    secrets: &HeldSecrets,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    renewing: impl FnOnce() -> Result<Catalog, IoError>,
 ) -> Result<(S3Access, Option<AwsCredentialProvider>), IoError> {
     let mut access = config.storage.clone().unwrap_or(S3Access {
         region: None,
         endpoint: None,
         auth_endpoint: None,
-        access_key: None,
-        role: None,
+        sign_in: AwsSignIn::Host,
     });
     if access.endpoint.is_none()
         && let Some(endpoint) = table_config.get("s3.endpoint")
@@ -523,7 +567,7 @@ fn storage(
             .find_map(|k| table_config.get(*k).cloned())
             .or_else(|| signing_region(&config.catalog));
     }
-    if access.access_key.is_some() || access.role.is_some() {
+    if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
     let (data, meta) = (data.uri(""), meta.uri(""));
@@ -534,10 +578,10 @@ fn storage(
     };
     // The renewing catalog client is its own: a put may need fresh credentials while the committer waits on the
     // catalog.
-    let catalog = Mutex::new(catalog(config, secrets, runtime)?);
+    let catalog = Mutex::new(renewing()?);
     let (namespace, table) = (config.namespace.clone(), config.table.clone());
     let renew = move || {
-        let mut catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut catalog = catalog.lock();
         let found = match catalog.credentials(&namespace, &table).map_err(|e| e.to_string())? {
             Some(vended) if !vended.is_empty() => vended_credential(&vended, &BTreeMap::new(), &data, &meta)?,
             _ => {
@@ -691,10 +735,7 @@ struct IcebergCommitter {
     table: String,
     /// The table the destination started on. One replaced since is another table, whose ids the files do not carry.
     uuid: String,
-    store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    /// Bounds each store call.
-    stall_after: Duration,
+    objects: Objects,
     /// The table's location.
     location: Location,
     /// Where data files go.
@@ -735,7 +776,7 @@ impl Committer for IcebergCommitter {
         // A reader takes a file's partition from its manifest entry, never from its path. A partition too long to
         // name in a key goes under its digest, its files still together.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, folder.as_bytes());
-        let hex: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let hex = BytesForm::Hex.text(&digest.as_ref()[..16]);
         self.data.key(&format!("partition-{hex}/{file}"))
     }
 
@@ -753,8 +794,8 @@ impl Committer for IcebergCommitter {
         let snapshot = self.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
         let requirements = [
-            Requirement::AssertTableUuid(self.uuid.clone()),
-            Requirement::AssertRefSnapshotId {
+            Requirement::TableUuid(self.uuid.clone()),
+            Requirement::RefSnapshotId {
                 r#ref: MAIN.to_string(),
                 snapshot_id: snapshot.parent_snapshot_id,
             },
@@ -807,12 +848,11 @@ impl IcebergCommitter {
     /// spec cannot be followed or its files are not in one S3 bucket.
     fn new(
         catalog: Catalog,
-        subject: &str,
+        d: &DestinationConfig,
         config: &IcebergDestinationConfig,
         metadata: TableMetadata,
         schema: Schema,
-        store: Arc<dyn ObjectStore>,
-        runtime: Arc<tokio::runtime::Runtime>,
+        objects: Objects,
     ) -> Result<IcebergCommitter, String> {
         let spec = metadata
             .spec()
@@ -837,13 +877,11 @@ impl IcebergCommitter {
         }
         Ok(IcebergCommitter {
             catalog,
-            subject: subject.to_string(),
+            subject: d.name.clone(),
             namespace: config.namespace.clone(),
             table: config.table.clone(),
             uuid: metadata.table_uuid.clone(),
-            store,
-            runtime,
-            stall_after: config.stall_after,
+            objects,
             location,
             data,
             meta,
@@ -853,6 +891,35 @@ impl IcebergCommitter {
             partition_types,
             lost: Lost::none(),
         })
+    }
+
+    /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
+    fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
+        let (written, defaults) = with_field_ids(schema.named(), &self.schema)?;
+        Ok((schema.with_written(written).with_defaults(defaults)).with_annotations(parquet_annotations(&self.schema)))
+    }
+
+    /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
+    /// holds a column for each key. Err when the table is gone or replaced, or cannot take a key's column.
+    fn widen(
+        &mut self,
+        config: &IcebergDestinationConfig,
+        record: &DataType,
+        widened: &DataType,
+    ) -> Result<parquet::Schema, String> {
+        let schema = parquet::Schema::route(record)?.with_keys(widened)?;
+        let loaded = (self.catalog.load_table(&self.namespace, &self.table))
+            .map_err(|e| e.to_string())?
+            .ok_or("the table was dropped")?;
+        if loaded.metadata.table_uuid != self.uuid {
+            return Err("the table was replaced by another of its name; the destination restarts on it".into());
+        }
+        let (loaded, table) =
+            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
+        self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
+        self.metadata = loaded.metadata;
+        self.schema = table;
+        self.file_schema(schema)
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -904,9 +971,7 @@ impl IcebergCommitter {
             snapshot_id,
             parent_snapshot_id: parent.map(|p| p.snapshot_id),
             sequence_number,
-            timestamp_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64),
+            timestamp_ms: now_millis(),
             manifest_list: self.meta.uri(&list_name),
             summary: summary(files, &entries, parent),
             schema_id: Some(self.schema.schema_id),
@@ -973,14 +1038,17 @@ impl IcebergCommitter {
     /// group into one, and the rest as they are. A group that cannot be merged now stays as it was: merging is upkeep,
     /// and no reason to hold rows back.
     fn carried(&self, parent: &Snapshot, snapshot_id: i64) -> Result<Vec<ManifestFile>, String> {
-        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list)?)?;
+        let mut held = self.objects.memory.grant();
+        let mut list = manifest::read_manifest_list(&self.get(&parent.manifest_list, &mut held)?)?;
+        held.add(size_of_val(list.as_slice()))?;
         // A list written before format version 2 may lack counts a version 2 list must carry: they are counted from
         // the manifest itself.
         for m in &mut list {
             let files = [m.added_files_count, m.existing_files_count, m.deleted_files_count];
             let rows = [m.added_rows_count, m.existing_rows_count, m.deleted_rows_count];
             if files.contains(&None) || rows.contains(&None) {
-                let entries = manifest::read_manifest(&self.get(&m.manifest_path)?, m)?;
+                let mut manifest = self.objects.memory.grant();
+                let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut manifest)?, m)?;
                 manifest::fill_counts(m, &entries);
             }
         }
@@ -1022,9 +1090,13 @@ impl IcebergCommitter {
             .iter()
             .find(|s| s.spec_id == spec_id)
             .ok_or_else(|| format!("the table has no partition spec {spec_id}"))?;
-        let mut entries = Vec::new();
+        let (mut entries, mut held) = (Vec::new(), self.objects.memory.grant());
         for &i in group {
-            entries.extend(manifest::read_manifest(&self.get(&list[i].manifest_path)?, &list[i])?);
+            let read = manifest::read_manifest(&self.get(&list[i].manifest_path, &mut held)?, &list[i])?;
+            // The entries' own size. The manifest's bytes, still counted after they are let go, stand in for the
+            // strings the entries copied from them.
+            held.add(size_of_val(read.as_slice()))?;
+            entries.extend(read);
         }
         self.put_manifest(spec, snapshot_id, &manifest::merge(entries, snapshot_id))
     }
@@ -1032,27 +1104,36 @@ impl IcebergCommitter {
     fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), String> {
         let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
         wait(
-            &self.runtime,
-            self.stall_after,
-            self.store.put(&path, PutPayload::from(bytes)),
+            &self.objects.runtime,
+            self.objects.stall_after,
+            self.objects.store.put(&path, PutPayload::from(bytes)),
         )
         .map(|_| ())
         .map_err(|e| format!("writing {key}: {e}"))
     }
 
-    fn get(&self, uri: &str) -> Result<Vec<u8>, String> {
+    /// The object at `uri`, whole; its bytes are added to what `held` counts.
+    fn get(&self, uri: &str, held: &mut MemoryGrant) -> Result<Vec<u8>, String> {
         let path = self.location.key_of(uri)?;
-        let store = self.store.clone();
-        let got = wait(&self.runtime, self.stall_after, async move {
+        let store = self.objects.store.clone();
+        let got = wait(&self.objects.runtime, self.objects.stall_after, async {
             let got = store.get(&path).await?;
             if got.meta.size > MAX_METADATA_BYTES {
-                return Ok::<_, object_store::Error>(Err(got.meta.size));
+                let too_large = format!(
+                    "holds {} bytes, more than the {MAX_METADATA_BYTES} a manifest may",
+                    got.meta.size
+                );
+                return Ok::<_, object_store::Error>(Err(too_large));
+            }
+            // `size as usize` is exact: it is at most MAX_METADATA_BYTES.
+            if let Err(why) = held.add(got.meta.size as usize) {
+                return Ok(Err(why));
             }
             got.bytes().await.map(Ok)
         })
         .map_err(|e| format!("reading {uri}: {e}"))?;
         got.map(|bytes| bytes.to_vec())
-            .map_err(|size| format!("{uri} holds {size} bytes, more than the {MAX_METADATA_BYTES} a manifest may"))
+            .map_err(|why| format!("reading {uri}: {why}"))
     }
 }
 
@@ -1062,9 +1143,7 @@ const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A new snapshot's id: random, positive, as Iceberg's own writers make them.
 fn snapshot_id() -> i64 {
-    let bytes: [u8; 8] = crate::leader::auth::random_bytes(8)
-        .try_into()
-        .expect("asked for 8 bytes");
+    let bytes: [u8; 8] = crate::crypto::random_bytes(8).try_into().expect("asked for 8 bytes");
     (i64::from_le_bytes(bytes) & i64::MAX).max(1)
 }
 
@@ -1113,13 +1192,13 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::{RecordOf, SecretRef, TableChanges};
 
     use super::*;
     use crate::io::files::Partition;
     use crate::io::iceberg::manifest::Status;
     use crate::io::iceberg::metadata::Literal;
-    use crate::plan::topology::{AccessKey, Compression};
+    use crate::io::settings::{AccessKey, Compression};
 
     /// What goes wrong with the fake catalog's next commit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1180,7 +1259,7 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let (status, answer) = {
-                    let mut fake = fake.lock().unwrap();
+                    let mut fake = fake.lock();
                     if line.starts_with("POST /v1/oauth/tokens ") {
                         fake.token_asks.push(String::from_utf8_lossy(&body).into_owned());
                         (
@@ -1235,7 +1314,7 @@ mod tests {
                 let table = TableMetadata {
                     next_row_id: None,
                     format_version: 2,
-                    table_uuid: "uuid-1".into(),
+                    table_uuid: "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10".into(),
                     location: "s3://bucket/wh/t".into(),
                     last_sequence_number: 0,
                     last_column_id: max_id(&serde_json::to_value(&schema).unwrap()),
@@ -1248,7 +1327,13 @@ mod tests {
                     current_snapshot_id: None,
                     snapshots: Vec::new(),
                     refs: BTreeMap::new(),
-                    other: BTreeMap::new(),
+                    // Fields a catalog keeps that smeltr's writer does not read. A reader that follows the spec
+                    // needs them to take the table.
+                    other: BTreeMap::from([
+                        ("last-updated-ms".into(), json!(0)),
+                        ("sort-orders".into(), json!([{"order-id": 0, "fields": []}])),
+                        ("default-sort-order-id".into(), json!(0)),
+                    ]),
                 };
                 fake.table = Some(table.clone());
                 (200, loaded(&table))
@@ -1406,6 +1491,8 @@ mod tests {
 
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
+            other_keys: Default::default(),
+            changes: TableChanges::ALL,
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,
@@ -1413,13 +1500,22 @@ mod tests {
             table: "t".into(),
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
             storage: None,
-            compression: Compression::Zstd,
-            tls: None,
+            compression: Compression::Zstd(3),
             in_flight: 2,
             max_object_bytes: 1 << 20,
-            buffer_bytes: 1 << 24,
-            stall_after: Duration::from_secs(10),
             file_interval: Duration::from_secs(60),
+        }
+    }
+
+    /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
+    fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
+        DestinationConfig {
+            id: crate::core::id::DestId::new(0),
+            name: "d".into(),
+            kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
+            on_reject: crate::plan::config::Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(10),
         }
     }
 
@@ -1440,12 +1536,16 @@ mod tests {
         let (loaded, schema) = open(&mut catalog, "d", config, record).unwrap();
         IcebergCommitter::new(
             catalog,
-            "d",
+            &destination(config),
             config,
             loaded.metadata,
             schema,
-            store.clone(),
-            objects::runtime().unwrap(),
+            Objects {
+                store: store.clone(),
+                runtime: objects::runtime().unwrap(),
+                stall_after: Duration::from_secs(10),
+                memory: crate::memory_bank::ample(),
+            },
         )
         .unwrap()
     }
@@ -1468,9 +1568,22 @@ mod tests {
     /// The data files the table's current snapshot holds, by path, with their status in the manifest naming them.
     fn live_files(committer: &IcebergCommitter) -> Vec<DataFileEntry> {
         let snapshot = committer.metadata.current_snapshot().unwrap();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         list.iter()
-            .flat_map(|m| manifest::read_manifest(&committer.get(&m.manifest_path).unwrap(), m).unwrap())
+            .flat_map(|m| {
+                manifest::read_manifest(
+                    &committer
+                        .get(&m.manifest_path, &mut committer.objects.memory.grant())
+                        .unwrap(),
+                    m,
+                )
+                .unwrap()
+            })
             .filter(|e| e.status != Status::Deleted)
             .collect()
     }
@@ -1498,12 +1611,16 @@ mod tests {
             let store = Arc::new(InMemory::new());
             IcebergCommitter::new(
                 client(&url),
-                "d",
+                &destination(&config),
                 &config,
                 metadata,
                 schema.clone(),
-                store,
-                objects::runtime().unwrap(),
+                Objects {
+                    store,
+                    runtime: objects::runtime().unwrap(),
+                    stall_after: Duration::from_secs(10),
+                    memory: crate::memory_bank::ample(),
+                },
             )
         };
         for property in ["write.data.path", "write.metadata.path"] {
@@ -1527,7 +1644,7 @@ mod tests {
             &Arc::new(InMemory::new()),
         );
 
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         assert_eq!(table.properties.get("format-version").map(String::as_str), Some("2"));
         let spec = table.spec().unwrap();
         let fields: Vec<_> = spec
@@ -1566,7 +1683,7 @@ mod tests {
             &store,
         );
 
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         assert_eq!(table.schemas.len(), 2);
         assert_eq!(table.last_column_id, 2);
         assert_eq!(wider.schema.schema_id, 1);
@@ -1588,6 +1705,113 @@ mod tests {
     }
 
     #[test]
+    fn a_table_it_may_not_change_is_refused_before_anything_is_committed() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let fixed = |auto_create, evolve_schema| IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create,
+                evolve_schema,
+            },
+            ..config.clone()
+        };
+        let record = st(&[("a", DataType::Str)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
+            panic!("a missing table must be refused with auto-create off");
+        };
+        assert!(e.message.contains("`auto-create` is off"), "{e}");
+        assert!(fake.lock().table.is_none(), "no table is created");
+
+        committer(&url, &config, &record, &store);
+        let wider = st(&[("a", DataType::Str), ("b", DataType::I64), ("c", DataType::Bool)]);
+        let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
+            panic!("a record the table lacks columns of must be refused with evolve schema off");
+        };
+        assert!(e.message.contains("has no columns for: b, c."), "{e}");
+        assert_eq!(
+            fake.lock().table.as_ref().unwrap().schemas.len(),
+            1,
+            "no column is added"
+        );
+        // A record the table holds every column of is written as before.
+        committer(&url, &fixed(false, false), &record, &store);
+    }
+
+    #[test]
+    fn a_new_key_is_refused_where_the_schema_may_not_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            changes: TableChanges {
+                auto_create: true,
+                evolve_schema: false,
+            },
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &Arc::new(InMemory::new()));
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains("has no columns for: k."), "{why}");
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
+    }
+
+    #[test]
+    fn a_key_written_in_a_column_of_its_own_adds_the_column_as_it_arrives() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &store);
+        assert_eq!(committer.schema.fields.len(), 1, "no key has arrived");
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let schema = committer.widen(&config, &route, &widened).unwrap();
+        let table = fake.lock().table.clone().unwrap();
+        let k = table.schema().unwrap().fields.iter().find(|f| f.name == "k").cloned();
+        assert_eq!(
+            k.map(|f| (f.id, f.field_type)),
+            Some((2, Type::Primitive(Primitive::String)))
+        );
+        assert_eq!(committer.schema.schema_id, table.current_schema_id);
+        let field = schema.written().field_with_name("k").unwrap();
+        assert_eq!(field.metadata().get("PARQUET:field_id").map(String::as_str), Some("2"));
+        // Widened again by the same key, the table already holds its column and no schema is added.
+        committer.widen(&config, &route, &widened).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+    }
+
+    #[test]
+    fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        committer(
+            &url,
+            &config,
+            &st(&[("a", DataType::Str), ("k", DataType::I64)]),
+            &store,
+        );
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &store);
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains('k'), "{why}");
+    }
+
+    #[test]
     fn a_table_of_another_format_version_or_encrypted_is_refused() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
@@ -1595,7 +1819,7 @@ mod tests {
         let record = st(&[("a", DataType::Str)]);
         committer(&url, &config, &record, &Arc::new(InMemory::new()));
 
-        fake.lock().unwrap().table.as_mut().unwrap().format_version = 4;
+        fake.lock().table.as_mut().unwrap().format_version = 4;
         let Err(e) = open(&mut client(&url), "d", &config, &record) else {
             panic!("a version 4 table must be refused");
         };
@@ -1604,7 +1828,7 @@ mod tests {
             "{e}"
         );
 
-        fake.lock().unwrap().table.as_mut().unwrap().format_version = 1;
+        fake.lock().table.as_mut().unwrap().format_version = 1;
         let Err(e) = open(&mut client(&url), "d", &config, &record) else {
             panic!("a version 1 table must be refused");
         };
@@ -1614,7 +1838,7 @@ mod tests {
             "{e}"
         );
 
-        let mut held = fake.lock().unwrap();
+        let mut held = fake.lock();
         let table = held.table.as_mut().unwrap();
         table.format_version = 2;
         table.properties.insert("encryption.key-id".into(), "k".into());
@@ -1624,7 +1848,7 @@ mod tests {
         };
         assert!(e.message.contains("encrypted"), "{e}");
 
-        let mut held = fake.lock().unwrap();
+        let mut held = fake.lock();
         let table = held.table.as_mut().unwrap();
         table.format_version = 3;
         table.properties.clear();
@@ -1638,7 +1862,7 @@ mod tests {
         };
         assert!(e.message.contains("encrypted"), "{e}");
 
-        let mut held = fake.lock().unwrap();
+        let mut held = fake.lock();
         let table = held.table.as_mut().unwrap();
         table.other.clear();
         table.partition_specs[0].fields.push(PartitionField {
@@ -1670,7 +1894,7 @@ mod tests {
         // Upgraded from version 2 after a first snapshot, which keeps no row ids.
         committer.commit(&[file(&committer, &[], 3)]).unwrap();
         {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().unwrap();
             table.format_version = 3;
             table.next_row_id = Some(100);
@@ -1685,13 +1909,18 @@ mod tests {
             .unwrap();
         committer.commit(&[file(&committer, &[], 6)]).unwrap();
 
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         let rows: Vec<_> = table.snapshots.iter().map(|s| (s.first_row_id, s.added_rows)).collect();
         // The second snapshot gives row ids to its own 9 rows and to the first snapshot's 3. The third gives them to
         // its own 6, and to the manifest it merges the second's two into, whose files keep the ones they have.
         assert_eq!(rows, [(None, None), (Some(100), Some(12)), (Some(112), Some(18))]);
         assert_eq!(table.next_row_id, Some(130));
-        let list = manifest::read_manifest_list(&committer.get(&table.snapshots[2].manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&table.snapshots[2].manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(list.len(), 2, "the second snapshot's manifests are merged");
 
         // Every live file's rows hold their own row ids, none shared.
@@ -1721,7 +1950,7 @@ mod tests {
         let second = [file(&committer, &[("host", "a")], 5)];
         committer.commit(&second).unwrap();
 
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         assert_eq!(table.snapshots.len(), 2);
         assert_eq!(
             table.snapshots[1].parent_snapshot_id,
@@ -1758,11 +1987,11 @@ mod tests {
             main.max_snapshot_age_ms = Some(3_600_000);
             main.max_ref_age_ms = Some(86_400_000);
         };
-        retention(fake.lock().unwrap().table.as_mut().unwrap().refs.get_mut(MAIN).unwrap());
+        retention(fake.lock().table.as_mut().unwrap().refs.get_mut(MAIN).unwrap());
         committer.reload().unwrap();
 
         committer.commit(&[file(&committer, &[], 4)]).unwrap();
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         let mut expected = SnapshotRef {
             snapshot_id: table.snapshots[1].snapshot_id,
             kind: "branch".into(),
@@ -1786,7 +2015,7 @@ mod tests {
         let files = [file(&loser, &[], 2)];
         assert_eq!(loser.commit(&files), Err(CommitError::Conflict));
         loser.commit(&files).unwrap();
-        let table = fake.lock().unwrap().table.clone().unwrap();
+        let table = fake.lock().table.clone().unwrap();
         assert_eq!(
             table.snapshots[1].parent_snapshot_id,
             Some(table.snapshots[0].snapshot_id)
@@ -1807,11 +2036,11 @@ mod tests {
             &Arc::new(InMemory::new()),
         );
         let files = [file(&committer, &[], 1)];
-        fake.lock().unwrap().faults.push(Fault::Lost);
+        fake.lock().faults.push(Fault::Lost);
 
         // Looked for at once, and found.
         committer.commit(&files).unwrap();
-        let fake = fake.lock().unwrap();
+        let fake = fake.lock();
         assert_eq!(fake.commits, 1);
         assert_eq!(fake.table.as_ref().unwrap().snapshots.len(), 1);
     }
@@ -1827,12 +2056,12 @@ mod tests {
             &Arc::new(InMemory::new()),
         );
         let files = [file(&committer, &[], 1)];
-        fake.lock().unwrap().faults.push(Fault::Late);
+        fake.lock().faults.push(Fault::Late);
 
         assert!(matches!(committer.commit(&files), Err(CommitError::Unknown(_))));
         // The retry's own commit meets the late one: a conflict, which the reload shows is these files.
         committer.commit(&files).unwrap();
-        let fake = fake.lock().unwrap();
+        let fake = fake.lock();
         assert_eq!(fake.commits, 1);
         assert_eq!(fake.table.as_ref().unwrap().snapshots.len(), 1);
     }
@@ -1848,14 +2077,14 @@ mod tests {
             &Arc::new(InMemory::new()),
         );
         let first = [file(&committer, &[], 1)];
-        fake.lock().unwrap().faults.push(Fault::Late);
+        fake.lock().faults.push(Fault::Late);
         assert!(matches!(committer.commit(&first), Err(CommitError::Unknown(_))));
 
         // The destination gave up on those; these are other files, committed on top of the late one.
         let second = [file(&committer, &[], 2)];
         assert_eq!(committer.commit(&second), Err(CommitError::Conflict));
         committer.commit(&second).unwrap();
-        assert_eq!(fake.lock().unwrap().table.as_ref().unwrap().snapshots.len(), 2);
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
     }
 
     #[test]
@@ -1879,13 +2108,37 @@ mod tests {
                 .insert("commit.manifest.min-count-to-merge".into(), "3".into());
         }
         let snapshot = committer.metadata.current_snapshot().unwrap().clone();
-        let list = manifest::read_manifest_list(&committer.get(&snapshot.manifest_list).unwrap()).unwrap();
+        let list = manifest::read_manifest_list(
+            &committer
+                .get(&snapshot.manifest_list, &mut committer.objects.memory.grant())
+                .unwrap(),
+        )
+        .unwrap();
         // The fourth commit's own manifest, and the three before it merged into one.
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].existing_files_count, Some(3));
         let mut rows: Vec<_> = live_files(&committer).iter().map(|e| e.record_count).collect();
         rows.sort();
         assert_eq!(rows, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_commit_the_destination_has_no_memory_for_is_tried_again() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &[]);
+        let mut committer = committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        committer.commit(&[file(&committer, &[], 1)]).unwrap();
+        committer.objects.memory = crate::memory_bank::MemoryBank::new(0).open(0);
+
+        let Err(CommitError::Transient(why)) = committer.commit(&[file(&committer, &[], 2)]) else {
+            panic!("a commit with no memory for its parent's manifests is transient");
+        };
+
+        assert!(why.contains("this worker"), "{why}");
+        committer.objects.memory = crate::memory_bank::ample();
+        assert_eq!(live_files(&committer).len(), 1);
     }
 
     #[test]
@@ -1957,7 +2210,7 @@ mod tests {
             },
             storage: Some(S3Access {
                 region: Some("us-gov-west-1".into()),
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: key("id"),
                     secret: key("secret"),
                 }),
@@ -1966,7 +2219,7 @@ mod tests {
             ..config("http://127.0.0.1:1", &[])
         };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &secrets, &runtime).unwrap();
+        let catalog = catalog(&config, &destination(&config), &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -2015,21 +2268,26 @@ mod tests {
             storage: Some(S3Access {
                 region: Some("us-east-1".into()),
                 auth_endpoint: Some(format!("http://{}", sts.local_addr().unwrap())),
-                access_key: Some(AccessKey {
-                    id: key("id"),
-                    secret: key("secret"),
-                }),
-                role: Some(crate::plan::topology::AssumedRole {
+                sign_in: AwsSignIn::Role(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
-                    external_id: None,
+                    by: crate::io::settings::AssumedBy::Sts {
+                        key: Some(AccessKey {
+                            id: key("id"),
+                            secret: key("secret"),
+                        }),
+                        external_id: None,
+                    },
                 }),
                 ..S3Access::default()
             }),
-            stall_after: Duration::from_secs(2),
             ..config("http://127.0.0.1:1", &[])
         };
+        let d = DestinationConfig {
+            stall_after: Duration::from_secs(2),
+            ..destination(&config)
+        };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &secrets, &runtime).unwrap();
+        let catalog = catalog(&config, &d, &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -2092,7 +2350,7 @@ mod tests {
         // Credentials the destination names are used whatever the catalog vends.
         let config = IcebergDestinationConfig {
             storage: Some(S3Access {
-                access_key: Some(AccessKey {
+                sign_in: AwsSignIn::Key(AccessKey {
                     id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
                     secret: SecretRef::WorkerLocal("AWS_SECRET_ACCESS_KEY".into()),
                 }),
@@ -2101,16 +2359,15 @@ mod tests {
             ..config("http://127.0.0.1:1", &[])
         };
         let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
-        let (_, provider) = storage(
-            &config,
-            &BTreeMap::new(),
-            &vended[1..],
-            &data,
-            &meta,
-            &HeldSecrets::default(),
-            &objects::runtime().unwrap(),
-        )
-        .unwrap();
+        let renewing = || {
+            catalog(
+                &config,
+                &destination(&config),
+                &HeldSecrets::default(),
+                &objects::runtime().unwrap(),
+            )
+        };
+        let (_, provider) = storage(&config, &BTreeMap::new(), &vended[1..], &data, &meta, renewing).unwrap();
         assert!(provider.is_none());
 
         // Storage is in the region the catalog's AWS address names, unless the catalog says otherwise for the table.
@@ -2119,18 +2376,18 @@ mod tests {
             ..config
         };
         let region = |table_config: &BTreeMap<String, String>| {
-            storage(
-                &config,
-                table_config,
-                &[],
-                &data,
-                &meta,
-                &HeldSecrets::default(),
-                &objects::runtime().unwrap(),
-            )
-            .unwrap()
-            .0
-            .region
+            let renewing = || {
+                catalog(
+                    &config,
+                    &destination(&config),
+                    &HeldSecrets::default(),
+                    &objects::runtime().unwrap(),
+                )
+            };
+            storage(&config, table_config, &[], &data, &meta, renewing)
+                .unwrap()
+                .0
+                .region
         };
         assert_eq!(region(&BTreeMap::new()).as_deref(), Some("eu-west-1"));
         let said = BTreeMap::from([("client.region".to_string(), "eu-central-1".to_string())]);
@@ -2194,7 +2451,7 @@ mod tests {
         let before = st(&[("host", DataType::Str), ("gone", DataType::Str)]);
         committer(&url, &config, &before, &store);
         {
-            let mut fake = fake.lock().unwrap();
+            let mut fake = fake.lock();
             let table = fake.table.as_mut().unwrap();
             let mut schema = table.schemas[0].clone();
             schema.schema_id = 1;
@@ -2238,17 +2495,16 @@ mod tests {
             };
             assert!(e.message.contains(term), "{e}");
         }
-        assert!(fake.lock().unwrap().table.is_none());
+        assert!(fake.lock().table.is_none());
     }
 
     #[test]
     fn one_record_is_written_to_a_table() {
         let a = st(&[("a", DataType::Str)]);
-        let b = st(&[("b", DataType::Str)]);
-        let records: Records = [(Some(1), a.clone()), (Some(2), a.clone())].into_iter().collect();
+        let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
+            .into_iter()
+            .collect();
         assert_eq!(one_record(Some(&records)), Ok(&a));
-        let records: Records = [(Some(1), a), (Some(2), b)].into_iter().collect();
-        assert!(one_record(Some(&records)).is_err());
         assert!(one_record(None).is_err());
     }
 }

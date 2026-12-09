@@ -4,6 +4,8 @@
 
 use smeltr::config_file::{load_bundle_dir, load_str};
 use smeltr::core::batch::{Batch, RAW_SLOTS, SLOT_LIVE, SLOT_RAW, raw_layout};
+use smeltr::core::id::{DestId, Id, SlotId};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 
 /// `__source.offset` for a Kafka source: third of the three fields it declares.
 const SLOT_OFFSET: usize = RAW_SLOTS + 2;
@@ -13,10 +15,11 @@ use smeltr::core::column::{Column, DataType, StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::core::error::ExceptionKind;
+use smeltr::io::settings::{Address, BulkAction};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, Payload};
 use smeltr::plan::output::run_to_json;
-use smeltr::plan::topology::{BulkAction, route_masks};
+use smeltr::topology::route_masks;
 
 fn join_errors(e: &[smeltr::plan::config::CompileError]) -> String {
     e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
@@ -31,7 +34,7 @@ fn refusal(json: &str) -> String {
 
 /// Compiles `pipeline` and runs `docs` through it as `_raw`.
 fn run_pipeline(pipeline: &smeltr::plan::config::PipelineConfig, docs: &[&str]) -> Vec<serde_json::Value> {
-    let plan = compile(pipeline, &smeltr::plan::topology::SourceMeta::KAFKA)
+    let plan = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
         .unwrap_or_else(|e| panic!("compile: {}", join_errors(&e)));
     let mut pool = BufferPool::new();
     let mut errors = ErrorSink::new();
@@ -212,7 +215,7 @@ fn a_second_parser_cannot_declare_a_bound_name_another_type() {
       }]
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
-    let e = join_errors(&compile(&system.pipelines[0], &smeltr::plan::topology::SourceMeta::KAFKA).unwrap_err());
+    let e = join_errors(&compile(&system.pipelines[0], &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_err());
     assert!(e.contains("`ts` is already datetime"), "{e}");
 }
 
@@ -321,7 +324,7 @@ fn a_previewed_record_names_its_source() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", "{}")]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     let doc = &rows[0].through[0].documents[0];
     assert!(doc.document.contains(r#""from":"s/kafka""#), "{}", doc.document);
 }
@@ -343,7 +346,7 @@ fn a_routing_field_set_before_a_parser_survives_it() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", r#"{"a":1}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     let doc = &rows[0].through[0].documents[0];
     assert_eq!(
         doc.destination.get("topic").map(String::as_str),
@@ -378,7 +381,7 @@ fn a_declaration_in_code_of_a_key_no_parser_declared_does_not_compile() {
     }"#;
     let system = load_str(json).unwrap_or_else(|e| panic!("load failed: {e}"));
     let pipeline = &system.pipelines[0];
-    let errs = compile(pipeline, &smeltr::plan::topology::SourceMeta::KAFKA)
+    let errs = compile(pipeline, &smeltr::plan::fields::SourceMeta::KAFKA)
         .expect_err("a declaration of a name nothing bound must not compile");
     let conversion = "`ts` may be a key of the record; to give it a type, write `ts: i64 = ts`";
     assert!(
@@ -571,7 +574,7 @@ fn an_unroll_after_a_second_parser_still_emits_a_row_per_element() {
 /// written down rather than numbered.
 #[test]
 fn a_logs_source_loads_with_the_level_it_names() {
-    use smeltr::plan::topology::SourceKind;
+    use smeltr::io::settings::SourceKind;
 
     let json = r#"{
       "version": 1,
@@ -625,7 +628,7 @@ fn a_metrics_source_with_a_zero_bucket_is_refused() {
     let json = r#"{"version":1,"sources":[{"id":"m","type":"metrics","bucketSeconds":0}]}"#;
     let err = load_str(json).unwrap_err().to_string();
     assert!(err.contains("\"m\""), "it names the source: {err}");
-    assert!(err.contains("bucketSeconds"), "and the field: {err}");
+    assert!(err.contains("`bucket seconds`"), "and the field: {err}");
 
     let json = r#"{"version":1,"sources":[{"id":"m","type":"metrics","bucketSeconds":1}]}"#;
     load_str(json).unwrap_or_else(|e| panic!("a one-second bucket loads: {e}"));
@@ -641,7 +644,11 @@ fn the_reference_bundle_example_loads_compiles_and_runs() {
     assert_eq!(system.topology.destinations.len(), 2);
     assert_eq!(system.topology.routes.len(), 3);
     for route in &system.topology.routes {
-        let to_out = route.deliver.iter().filter(|rule| rule.to == vec![0]).count();
+        let to_out = route
+            .deliver
+            .iter()
+            .filter(|rule| rule.to == vec![DestId::new(0)])
+            .count();
         assert_eq!(to_out, 1, "every route delivers to `kafka-out`: {:?}", route.deliver);
     }
     let main = system
@@ -702,7 +709,7 @@ fn a_route_regex_condition_actually_matches_real_raw_bytes() {
     // A Kafka source's layout: the reserved prefix, then what it declares.
     let mut layout = raw_layout();
     layout.extend(
-        smeltr::plan::topology::SourceMeta::KAFKA
+        smeltr::plan::fields::SourceMeta::KAFKA
             .source_fields()
             .iter()
             .map(|f| f.1.clone()),
@@ -717,7 +724,7 @@ fn a_route_regex_condition_actually_matches_real_raw_bytes() {
     for (i, v) in offset.i64_mut().unwrap().values.iter_mut().enumerate() {
         *v = i as i64;
     }
-    batch.put(SLOT_OFFSET, offset, &mut pool);
+    batch.put(SlotId::at(SLOT_OFFSET), offset, &mut pool);
 
     let mut b = StrBuilder::new(&mut pool, VarType::Bytes, docs.len());
     b.reserve(&mut pool, docs.iter().map(|d| d.len()).sum());
@@ -799,96 +806,50 @@ fn the_guis_array_of_objects_declared_type_loads_compiles_and_survives_a_save() 
         .unwrap_or_else(|e| panic!("must compile: {}", e[0].message));
 }
 
-/// A readable file somewhere on the host, as a JSON string literal ready to substitute into a config. It exists so
-/// the refusal is about the path being absolute rather than about the file being absent, which would fail earlier and
-/// say so.
-fn a_readable_file_outside_every_root(tag: &str) -> (std::path::PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("smeltr-cfg-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("secret");
-    std::fs::write(&file, "root:x\n").unwrap();
-    let literal = serde_json::Value::String(file.to_string_lossy().into_owned()).to_string();
-    (file, literal)
-}
-
-/// An absolute lookup path would let anyone who can edit a pipeline read any file the process can, and a table's
-/// file is committed beside the config that names it, so there is no honest use for one. Refused where a step's
-/// table is compiled, which every save runs.
+/// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else does not parse -- an absolute
+/// path, one at the root, one in `samples/`, or one reached out of `lookups/` by `..` -- whether or not a pipeline
+/// uses the table. A path has one spelling, so a part that is `.` or empty, and a `\`, are refused too.
 #[test]
-fn an_absolute_lookup_table_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("csv");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [
-        {"id":"t1","type":"csv","path":"@PATH@","delimiter":":"}
-      ],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-#[test]
-fn an_absolute_mmdb_lookup_path_is_refused_at_load() {
-    let (file, path) = a_readable_file_outside_every_root("mmdb");
-    let json = r#"{
-      "version": 1,
-      "lookupTables": [{"id":"t1","type":"mmdb","path":"@PATH@"}],
-      "pipelines": [{
-        "id":"p1","name":"p1",
-        "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                  "matchKind":"cidr","multiplicity":"best",
-                  "outputs":[{"source":"country","field":"c"}]}]
-      }]
-    }"#
-    .replace("\"@PATH@\"", &path);
-    let err = refusal(&json);
-    std::fs::remove_file(&file).ok();
-    assert!(err.contains("is an absolute path"), "got: {err}");
-}
-
-/// A bundle keeps its lookup files in `lookups/`, so a table naming a file anywhere else is refused -- at the root,
-/// in `samples/`, or reached out of `lookups/` by `..`.
-#[test]
-fn a_lookup_file_outside_lookups_is_refused_at_load() {
-    let json = |path: &str| {
-        r#"{
-          "version": 1,
-          "lookupTables": [
-            {"id":"t1","type":"csv","path":"@PATH@","delimiter":","}
-          ],
-          "pipelines": [{
-            "id":"p1","name":"p1",
-            "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
-                      "matchKind":"exact","multiplicity":"first","keyColumn":"name",
-                      "outputs":[{"source":"shell","field":"shell"}]}]
-          }]
-        }"#
-        .replace("@PATH@", path)
+fn a_lookup_file_outside_lookups_does_not_parse() {
+    let parsed = |table: String| {
+        serde_json::from_str::<smeltr::config_file::FileConfig>(&format!(
+            r#"{{"version": {}, "lookupTables": [{table}]}}"#,
+            smeltr::config_file::CURRENT_VERSION
+        ))
     };
+    let csv = |path: &str| format!(r#"{{"id":"t1","type":"csv","path":"{path}","delimiter":","}}"#);
+    let mmdb = |path: &str| format!(r#"{{"id":"t1","type":"mmdb","path":"{path}"}}"#);
     for path in [
+        "/etc/passwd",
+        "/dev/zero",
+        "../../tls/ca-key.pem",
+        "lookups/../../tls/ca-key.pem",
         "users.csv",
         "samples/users.csv",
         "lookups/../samples/users.csv",
         "./lookups/users.csv",
         "lookups",
+        "lookups/",
+        "lookups/./users.csv",
+        "lookups//users.csv",
+        "lookups/users.csv/",
+        r"lookups/..\\users.csv",
+        r"lookups\\users.csv",
     ] {
-        let err = refusal(&json(path));
-        assert!(err.contains("is not in `lookups/`"), "{path}: {err}");
+        for table in [csv(path), mmdb(path)] {
+            let err = parsed(table).expect_err(path).to_string();
+            assert!(err.contains("is not in `lookups/`"), "{path}: {err}");
+        }
     }
-    // In the folder, the path is fine; what stops this one is that a string came from no bundle to find it in.
     for path in ["lookups/users.csv", "lookups/geo/cities.csv"] {
-        let err = refusal(&json(path));
-        assert!(!err.is_empty(), "{path}: no bundle to resolve against");
-        assert!(!err.contains("is not in `lookups/`"), "{path}: {err}");
+        parsed(csv(path)).expect(path);
+    }
+    // A table whose file is not uploaded yet names none, and is written back the same way.
+    for table in [csv(""), mmdb("")] {
+        let file = parsed(table).expect("a table with no file yet");
+        assert!(file.lookup_tables[0].source.file().is_none());
+        let written = serde_json::to_value(&file.lookup_tables[0]).unwrap();
+        assert_eq!(written["path"], "");
     }
 }
 
@@ -903,11 +864,17 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
         "id":"p1","name":"p1",
         "steps":[{"type":"lookup","id":"s1","input":"_raw","table":"t1",
                   "matchKind":"exact","multiplicity":"first","keyColumn":"root",
-                  "outputs":[{"source":"root","field":"shell"}]}]
+                  "outputs":["root"]}]
       }]
     }"#;
     let err = refusal(json);
     assert!(err.contains("came from no bundle"), "got: {err}");
+    // A table whose file is not uploaded yet is refused where a pipeline uses it, and says what to do.
+    let err = refusal(&json.replace("lookups/geo.csv", ""));
+    assert!(
+        err.contains("no file is uploaded for this table: upload one"),
+        "got: {err}"
+    );
 }
 
 const ROUTE: &str = r#"{"id":"r","source":"s","pipeline":"p"}"#;
@@ -1334,10 +1301,10 @@ fn a_bundle_names_its_sources_credentials_then_its_destinations() {
       "routes": [{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["es"]}]}]
     }"#;
     let system = load_str(json).expect("must load");
-    let named: Vec<(&str, &smeltr::plan::topology::SecretRef)> = (system.topology.named_secrets.iter())
+    let named: Vec<(&str, &smeltr::io::settings::SecretRef)> = (system.topology.named_secrets.iter())
         .map(|n| (n.what.as_str(), &n.reference))
         .collect();
-    let stored = |name: &str, version| smeltr::plan::topology::SecretRef::LeaderStored {
+    let stored = |name: &str, version| smeltr::io::settings::SecretRef::LeaderStored {
         name: name.into(),
         version,
     };
@@ -1375,11 +1342,11 @@ fn every_url_field_is_a_whole_http_or_https_url() {
     ] {
         let e = refusal(&json);
         assert_eq!(
-            e.matches("give a whole http:// or https:// URL").count(),
+            e.matches("which is not a whole http:// or https:// URL").count(),
             1,
             "{field}: {e}"
         );
-        assert!(e.contains(&format!("has {field} ")), "{field}: {e}");
+        assert!(refused_at(&json, field, "which is not a whole"), "{field}: {e}");
     }
 }
 
@@ -1403,7 +1370,7 @@ fn an_elasticsearch_destination_round_trips_with_its_credential_by_reference() {
     system.compile_topology().expect("must compile");
     assert_eq!(
         elastic(&system, 0).auth,
-        Some(smeltr::plan::topology::SecretRef::WorkerLocal("SMELTR_ES_AUTH".into()))
+        Some(smeltr::io::settings::SecretRef::WorkerLocal("SMELTR_ES_AUTH".into()))
     );
     assert_eq!(elastic(&system, 1).auth, None);
 }
@@ -1412,7 +1379,7 @@ fn an_elasticsearch_destination_round_trips_with_its_credential_by_reference() {
 /// string. Both name a place; neither carries a value.
 #[test]
 fn a_credential_names_either_a_variable_on_the_host_or_a_secret_the_leader_holds() {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
 
     let json = r#"{
       "version": 1,
@@ -1435,7 +1402,7 @@ fn a_credential_names_either_a_variable_on_the_host_or_a_secret_the_leader_holds
     };
     assert_eq!(elastic(&system, 0).auth, Some(stored("es-auth", 2)));
     match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Kafka(k) => assert_eq!(
+        smeltr::io::settings::SourceKind::Kafka(k) => assert_eq!(
             k.props.credentials,
             vec![("sasl.password".to_string(), stored("kafka-west-sasl", 7))]
         ),
@@ -1461,9 +1428,9 @@ fn a_leader_stored_credential_without_a_version_is_refused() {
     assert!(load_str(json).is_err());
 }
 
-fn elastic(system: &smeltr::config_file::LoadedSystem, i: usize) -> &smeltr::plan::topology::ElasticDestinationConfig {
+fn elastic(system: &smeltr::config_file::LoadedSystem, i: usize) -> &smeltr::io::settings::ElasticDestinationConfig {
     match &system.topology.destinations[i].kind {
-        smeltr::plan::topology::DestinationKind::Elasticsearch(e) => e,
+        smeltr::io::settings::DestinationKind::Elasticsearch(e) => e,
         other => panic!("expected an Elasticsearch destination, got {other:?}"),
     }
 }
@@ -1533,26 +1500,29 @@ fn an_id_field_names_where_the_id_is_read() {
 /// unauthenticated connection.
 #[test]
 fn a_missing_credential_environment_variable_is_refused_at_construction() {
-    let cfg =
-        smeltr::plan::topology::DestinationKind::Elasticsearch(smeltr::plan::topology::ElasticDestinationConfig {
-            url: "http://localhost:9200".into(),
-            zone_urls: Default::default(),
-            sniff: None,
-            default_index: "logs".into(),
-            tls: None,
-            auth: Some(smeltr::plan::topology::SecretRef::WorkerLocal(
-                "SMELTR_ES_AUTH_DEFINITELY_NOT_SET".into(),
-            )),
-            basic: None,
-            action: Default::default(),
-            id_field: None,
-            in_flight: 4,
-            max_bulk_bytes: 5 * 1024 * 1024,
-            buffer_bytes: 64 * 1024 * 1024,
-            stall_after: std::time::Duration::from_secs(30),
-        });
+    let kind = smeltr::io::settings::DestinationKind::Elasticsearch(smeltr::io::settings::ElasticDestinationConfig {
+        address: Address::new("http://localhost:9200"),
+        sniff: None,
+        default_index: "logs".into(),
+        auth: Some(smeltr::io::settings::SecretRef::WorkerLocal(
+            "SMELTR_ES_AUTH_DEFINITELY_NOT_SET".into(),
+        )),
+        basic: None,
+        action: Default::default(),
+        gzip: None,
+        id_field: None,
+        in_flight: 4,
+        max_bulk_bytes: 5 * 1024 * 1024,
+    });
+    let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&cfg, 0, "d", metrics, &Default::default(), None) else {
+    let Err(e) = smeltr::io::build_destination(
+        &destination,
+        &crate::harness::queue_account(),
+        metrics,
+        &Default::default(),
+        None,
+    ) else {
         panic!("an unset credential variable must not construct one");
     };
     assert!(e.to_string().contains("SMELTR_ES_AUTH_DEFINITELY_NOT_SET"), "{e}");
@@ -1578,8 +1548,8 @@ fn a_route_delivers_to_every_one_of_many_destinations() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", "{}")]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
-    let mut every: Vec<u32> = system.topology.destinations.iter().map(|d| d.id).collect();
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
+    let mut every: Vec<DestId> = system.topology.destinations.iter().map(|d| d.id).collect();
     every.sort_unstable();
     assert_eq!(rows[0].through[0].documents[0].destinations, every);
 }
@@ -1642,7 +1612,8 @@ fn a_destination_writes_the_format_its_kind_offers() {
     let kafka = r#""type":"kafka","brokers":"b:9092","defaultTopic":"o""#;
     let event = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1}"#;
     let raw = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1},"endpoint":"raw""#;
-    let text = |field: &str| Payload::Text { field: field.into() };
+    let text = Payload::text;
+    let hec = smeltr::plan::config::Wrap::Hec(Default::default());
     for (destination, format, writes) in [
         (kafka, "", Ok(Payload::Record)),
         (kafka, r#","format":"text""#, Ok(text("_raw"))),
@@ -1654,11 +1625,18 @@ fn a_destination_writes_the_format_its_kind_offers() {
             r#","field":"msg""#,
             Err(r#"names a field, which only the "text" and "bytes" formats read"#),
         ),
-        (event, r#","format":"text""#, Ok(text("_raw"))),
+        (event, r#","format":"text""#, Ok(text("_raw").wrapped(hec.clone()))),
+        (
+            event,
+            "",
+            Ok(Payload::Hec {
+                defaults: Default::default(),
+            }),
+        ),
         (
             event,
             r#","format":"bytes""#,
-            Err(r#"writes format "bytes", which only the raw endpoint takes"#),
+            Err(r#"writes `format` "bytes", which only the raw endpoint takes"#),
         ),
         (raw, r#","format":"sourceBytes""#, Ok(Payload::source_bytes())),
         (raw, "", Ok(Payload::Record)),
@@ -1760,29 +1738,14 @@ fn an_offset_is_no_start_or_stop() {
     }
 }
 
-/// Every bounded setting refuses a value outside its range: `inFlight`
-/// (zero can never deliver), `bufferBytes`, `fetchBytes`.
+/// `inFlight` refuses a value outside its range: zero can never deliver.
 #[test]
 fn out_of_range_bounds_are_load_errors() {
-    let big = 4usize * 1024 * 1024 * 1024;
     let cases: Vec<(String, &str)> = vec![
         (bounded_cfg("", &elastic_out(r#","inFlight":0"#)), "concurrent requests"),
         (
             bounded_cfg("", &elastic_out(r#","inFlight":1000"#)),
             "concurrent requests",
-        ),
-        (
-            bounded_cfg("", &kafka_out(r#","bufferBytes":1024"#)),
-            "lets egress and its producer each hold",
-        ),
-        (
-            bounded_cfg("", &kafka_out(&format!(r#","bufferBytes":{big}"#))),
-            "lets egress and its producer each hold",
-        ),
-        (bounded_cfg(r#","fetchBytes":1024"#, &kafka_out("")), "fetched records"),
-        (
-            bounded_cfg(&format!(r#","fetchBytes":{big}"#), &kafka_out("")),
-            "fetched records",
         ),
     ];
     for (json, expected) in cases {
@@ -1792,69 +1755,44 @@ fn out_of_range_bounds_are_load_errors() {
     }
 }
 
-/// A non-default bounded value round-trips; the default is not written.
+/// A bounded value inside its range loads.
 #[test]
-fn bounded_values_round_trip_and_defaults_stay_out_of_the_file() {
-    use smeltr::plan::topology::DestinationKind;
-    use smeltr::plan::topology::SourceKind;
-    let mib = 1024 * 1024;
-
+fn bounded_values_load() {
     let json = bounded_cfg("", &elastic_out(r#","inFlight":9"#));
     let system = load_str(&json).expect("loads");
     assert_eq!(elastic(&system, 0).in_flight, 9);
-
-    // 16 MiB is a set value; 64 MiB is the default, and loads to the same number either way.
-    for value in [16 * mib, 64 * mib] {
-        let json = bounded_cfg("", &kafka_out(&format!(r#","bufferBytes":{value}"#)));
-        let system = load_str(&json).expect("loads");
-        match &system.topology.destinations[0].kind {
-            DestinationKind::Kafka(k) => assert_eq!(k.buffer_bytes, value),
-            other => panic!("expected a Kafka destination, got {other:?}"),
-        }
-
-        let json = bounded_cfg(&format!(r#","fetchBytes":{value}"#), &kafka_out(""));
-        let system = load_str(&json).expect("loads");
-        match &system.topology.sources[0].kind {
-            SourceKind::Kafka(k) => assert_eq!(k.fetch_bytes, value),
-            other => panic!("expected a Kafka source, got {other:?}"),
-        }
-    }
 }
 
 /// A byte figure is stated as a size or a number and comes back as the exact
 /// binary size, so `"4 GB"` loads and `67108864` is written `"64 MiB"`.
 #[test]
 fn byte_figures_read_in_units_and_are_written_in_exact_binary_units() {
-    use smeltr::plan::topology::DestinationKind;
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"16 MiB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"16 MiB""#));
     let system = load_str(&json).expect("loads");
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Kafka(k) => assert_eq!(k.buffer_bytes, 16 * 1024 * 1024),
-        other => panic!("expected a Kafka destination, got {other:?}"),
-    }
+    assert_eq!(elastic(&system, 0).max_bulk_bytes, 16 * 1024 * 1024);
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"1 GB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"1 GB""#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
     assert!(
-        written.contains(r#""bufferBytes":"1000000000 B""#),
+        written.contains(r#""maxBulkBytes":"1000000000 B""#),
         "a decimal gigabyte divides no binary unit, so it is written in bytes: {written}"
     );
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":16777216"#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":16777216"#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
-    assert!(written.contains(r#""bufferBytes":"16 MiB""#), "{written}");
+    assert!(written.contains(r#""maxBulkBytes":"16 MiB""#), "{written}");
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"16 parsecs""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"16 parsecs""#));
     let err = serde_json::from_str::<smeltr::config_file::FileConfig>(&json).unwrap_err();
     assert!(err.to_string().contains("unit must be"), "{err}");
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"1 KiB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"1 KiB""#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let errors = smeltr::config_file::validation_errors(file);
     assert!(
-        errors.iter().any(|e| e.contains("hold 1 KiB") && e.contains("4 MiB")),
+        errors.iter().any(|e| e.contains("of 1 KiB") && e.contains("64 KiB")),
         "the error speaks in units: {errors:?}"
     );
 }
@@ -1865,12 +1803,8 @@ fn byte_figures_read_in_units_and_are_written_in_exact_binary_units() {
 #[test]
 fn source_encoding_resolves_and_round_trips() {
     use smeltr::format::encoding::Encoding;
-    use smeltr::plan::topology::SourceKind;
 
-    let encoding_of = |json: &str| match &load_str(json).expect("loads").topology.sources[0].kind {
-        SourceKind::Kafka(k) => k.encoding,
-        other => panic!("expected a Kafka source, got {other:?}"),
-    };
+    let encoding_of = |json: &str| load_str(json).expect("loads").topology.sources[0].encoding;
 
     assert_eq!(encoding_of(&bounded_cfg("", &kafka_out(""))), Encoding::Auto);
     assert_eq!(
@@ -1925,34 +1859,6 @@ fn a_source_that_decodes_none_has_no_raw_to_read() {
     assert!(parsed.is_empty(), "{parsed}");
 }
 
-/// Every destination states its memory ceiling in bytes, whatever
-/// enforces it, so a worker's totals add up.
-#[test]
-fn every_destination_states_its_buffer_ceiling_in_bytes() {
-    let mib = 1024 * 1024;
-    let json = format!(
-        r#"{{"version":1,
-            "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-            "destinations":[
-              {{"id":"k","type":"kafka","brokers":"b:9092","defaultTopic":"t","bufferBytes":{}}},
-              {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":3,"maxBulkBytes":{},"bufferBytes":{}}}],
-            "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-            "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["k","e"]}}]}}]}}"#,
-        8 * mib,
-        2 * mib,
-        32 * mib
-    );
-    let loaded = load_str(&json).expect("loads");
-    let ceilings: Vec<usize> = loaded
-        .topology
-        .destinations
-        .iter()
-        .map(|d| d.kind.queue_bytes())
-        .collect();
-    // Kafka's `bufferBytes` is the whole a worker holds, half of it in egress; Elasticsearch's is egress's alone.
-    assert_eq!(ceilings, vec![4 * mib, 32 * mib]);
-}
-
 /// An HTTP destination loads its URL as the save parsed it, percent-encoded, a user or password in it included.
 #[test]
 fn an_http_destination_url_loads_encoded() {
@@ -1971,102 +1877,42 @@ fn an_http_destination_url_loads_encoded() {
         let json = json(url);
         assert!(refusal(&json).is_empty(), "{url}: {}", refusal(&json));
         match &load_str(&json).expect("loads").topology.destinations[0].kind {
-            smeltr::plan::topology::DestinationKind::Http(h) => assert_eq!(h.url, loaded),
+            smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.address.url, loaded),
             _ => panic!("http"),
         }
     }
 }
 
-/// Raising the request size alone loads: the default start comes down to what the buffer affords, while a stated
-/// start above it is refused.
+/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the request size.
+/// The destination's memory account bounds what its requests hold, as they are sent.
 #[test]
-fn the_default_start_fits_the_buffer_a_larger_request_leaves() {
+fn a_start_loads_whatever_the_request_size() {
     let mib = 1024 * 1024;
-    let json = |in_flight: &str| {
+    let json = |in_flight: usize| {
         format!(
             r#"{{"version":1,
                 "destinations":[{{"id":"h","type":"http","url":"https://intake.example.test",
-                  "maxRequestBytes":{}{in_flight}}}]}}"#,
+                  "maxRequestBytes":{},"inFlight":{in_flight}}}]}}"#,
             32 * mib
         )
     };
-    let unstated = json("");
-    assert!(refusal(&unstated).is_empty(), "{}", refusal(&unstated));
-    let loaded = load_str(&unstated).expect("loads");
+    let most = smeltr::io::settings::MAX_SENDERS;
+    let loaded = load_str(&json(most)).expect("the most senders one destination may own loads");
     match &loaded.topology.destinations[0].kind {
-        smeltr::plan::topology::DestinationKind::Http(h) => assert_eq!(h.in_flight, 2),
+        smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.in_flight, most, "the start is as stated"),
         _ => panic!("http"),
     }
-    let stated = json(r#","inFlight":3"#);
     assert!(
-        refused_at(
-            &stated,
-            "inFlight",
-            "starts at 3 concurrent requests but its buffer affords 2"
-        ),
+        refused_at(&json(most + 1), "inFlight", "it must be between 1 and 64"),
         "{}",
-        refusal(&stated)
-    );
-}
-
-/// `inFlight` is where the loop starts; what the buffer affords is where it stops. An operator who wants more
-/// concurrency raises the buffer, and never tunes a request count.
-#[test]
-fn the_buffer_decides_how_many_requests_divide_it() {
-    let mib = 1024 * 1024;
-    let ceiling = |buffer: usize, bulk: usize| {
-        let json = format!(
-            r#"{{"version":1,
-                "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-                "destinations":[
-                  {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1,
-                    "maxBulkBytes":{bulk},"bufferBytes":{buffer}}}],
-                "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-                "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["e"]}}]}}]}}"#
-        );
-        let loaded = load_str(&json).expect("loads");
-        match &loaded.topology.destinations[0].kind {
-            smeltr::plan::topology::DestinationKind::Elasticsearch(e) => e.max_in_flight(),
-            _ => panic!("elasticsearch"),
-        }
-    };
-
-    assert_eq!(ceiling(64 * mib, 5 * mib), 12, "whole requests only");
-    assert_eq!(ceiling(32 * mib, 5 * mib), 6, "a smaller buffer affords fewer");
-    assert_eq!(
-        ceiling(64 * mib, 64 * mib),
-        1,
-        "a buffer holding one request affords one"
-    );
-    assert_eq!(
-        ceiling(1024 * mib, 64 * 1024),
-        smeltr::plan::topology::MAX_SENDERS,
-        "a buffer divided by a small enough request is capped by the senders one destination may own"
-    );
-}
-
-/// A destination that states no buffer gets the default rather than one derived from its other settings: the figure
-/// the memory formula adds up has to be the same one the operator can read off the config.
-#[test]
-fn a_destination_that_states_no_buffer_takes_the_default() {
-    let json = r#"{"version":1,
-            "sources":[{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-            "destinations":[
-              {"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1}],
-            "pipelines":[{"id":"p","name":"P","steps":[]}],
-            "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
-    let loaded = load_str(json).expect("loads");
-    assert_eq!(
-        loaded.topology.destinations[0].kind.queue_bytes(),
-        64 * 1024 * 1024,
-        "one request in flight does not shrink the buffer"
+        refusal(&json(most + 1))
     );
 }
 
 // -- route preview -------------------------------------------------------
 //
-// `runtime::preview_routes` answers where a sample's records would go without a destination existing. It runs the
-// transform's own routing and serialization and stops where a worker would dispatch, so these assertions are about
+// `runtime::preview::preview_routes` answers where a sample's records would go without a destination existing. It runs
+// the transform's own routing and encoding and stops where a worker would dispatch, so these assertions are about
 // the same code that moves production data.
 //
 // A route's condition is evaluated before any pipeline has run, so it reads `_raw` and what the source declares --
@@ -2112,21 +1958,14 @@ fn two_route_config_json() -> &'static str {
 
 fn sample_records(rows: &[(&str, &str)]) -> Vec<smeltr::io::SourceRecord> {
     rows.iter()
-        .map(|(topic, raw)| smeltr::io::SourceRecord {
-            headers: None,
-            chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from(*topic),
-        })
+        .map(|(topic, raw)| smeltr::io::SourceRecord::of_topic(raw.as_bytes(), topic, 0, 0))
         .collect()
 }
 
 /// What a preview may hold. The leader's own ceiling in production; these tests name it so one that asks for more
 /// can be written.
 fn budget() -> smeltr::core::buffer::MemoryBudget {
-    smeltr::runtime::preview_memory_budget()
+    smeltr::runtime::preview::preview_memory_budget()
 }
 
 /// A record matching a non-final route reaches that route's destinations *and* stays eligible for later ones. Which
@@ -2140,19 +1979,19 @@ fn a_route_preview_says_where_each_record_would_go() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("orders", r#"{"total":250}"#), ("other", r#"{"total":40}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     assert_eq!(rows.len(), 2);
 
     // On `orders`, so the first route matches -- and it is not final, so the catch-all sees the row too.
     assert_eq!(rows[0].matched, vec![0, 1], "a non-final route leaves the row eligible");
-    let reached: Vec<Vec<u32>> = rows[0]
+    let reached: Vec<Vec<DestId>> = rows[0]
         .through
         .iter()
         .flat_map(|t| t.documents.iter().map(|d| d.destinations.clone()))
         .collect();
     assert_eq!(reached.len(), 2, "both routes kept it");
-    assert_eq!(reached[0], vec![0], "the orders route delivers to es-prod");
-    assert_eq!(reached[1], vec![1], "and the catch-all to kafka-audit");
+    assert_eq!(reached[0], vec![DestId::new(0)], "the orders route delivers to es-prod");
+    assert_eq!(reached[1], vec![DestId::new(1)], "and the catch-all to kafka-audit");
     assert!(rows[0].through[0].documents[0].document.contains("\"total\":250"));
 
     // On `other`, so only the catch-all matches -- and its pipeline drops a total under 100.
@@ -2186,7 +2025,7 @@ fn a_route_preview_reports_each_routes_exceptions_and_answer() {
             .find(|d| d.name == "kafka-audit")
             .unwrap()
             .id;
-        let rows = smeltr::runtime::preview_routes(&compiled, &system.topology.sources[0], &records, budget());
+        let rows = smeltr::runtime::preview::preview_routes(&compiled, &system.topology.sources[0], &records, budget());
         (rows, audit)
     };
 
@@ -2246,7 +2085,7 @@ fn a_record_that_asks_past_the_preview_budget_is_refused_and_the_rest_still_prev
     );
     let records = sample_records(&[("orders", big.as_str()), ("orders", r#"{"items":[9]}"#)]);
     let tight = smeltr::core::buffer::MemoryBudget::new(64 * 1024);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, tight);
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, tight);
 
     assert_eq!(rows.len(), 2, "one entry per input record");
     let refused = rows[0].refused.as_deref().expect("the big record was refused");
@@ -2290,7 +2129,7 @@ fn a_pipeline_that_unrolls_attributes_every_document_to_the_record_it_came_from(
 
     // Two records with different fan-out, so a positional mapping would both overrun and misattribute.
     let records = sample_records(&[("orders", r#"{"items":[1,2,3]}"#), ("orders", r#"{"items":[9]}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
 
     assert_eq!(rows.len(), 2, "one entry per input record, whatever the pipeline did");
     assert_eq!(rows[0].through.len(), 1, "one route kept it");
@@ -2316,13 +2155,13 @@ fn a_record_no_route_matches_is_distinguishable_from_a_dropped_one() {
         .compile_topology()
         .unwrap_or_else(|e| panic!("compile: {}", join_errors(&e)));
     // A source no route names: nothing can match.
-    let unrouted = smeltr::plan::topology::SourceConfig {
-        id: smeltr::core::id::SourceId::MAX,
+    let unrouted = smeltr::io::settings::SourceConfig {
+        id: smeltr::core::id::SourceId::new(u32::MAX),
         ..system.topology.sources[0].clone()
     };
     let records = sample_records(&[("orders", r#"{"total":250}"#)]);
 
-    let rows = smeltr::runtime::preview_routes(&compiled, &unrouted, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, &unrouted, &records, budget());
     assert_eq!(rows.len(), 1);
     assert!(rows[0].matched.is_empty(), "no route selected it");
     assert!(rows[0].through.is_empty());
@@ -2419,9 +2258,9 @@ fn skip_is_only_a_csv_or_key_value_type() {
     assert!(e.contains("skip"), "{e}");
 }
 
-fn splunk(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::SplunkHecDestinationConfig {
+fn splunk(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::SplunkHecDestinationConfig {
     match &system.topology.destinations[0].kind {
-        smeltr::plan::topology::DestinationKind::SplunkHec(h) => h,
+        smeltr::io::settings::DestinationKind::SplunkHec(h) => h,
         other => panic!("expected a Splunk HEC destination, got {other:?}"),
     }
 }
@@ -2442,26 +2281,67 @@ fn hec_config(extra: &str) -> String {
 /// indexer: a 200 from HEC means queued, not written.
 #[test]
 fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
-    use smeltr::plan::topology::Acknowledgement;
+    use smeltr::io::settings::Acknowledgement;
 
     let json = hec_config("");
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
     let h = splunk(&system);
-    assert_eq!(h.url, "https://splunk.internal:8088");
+    assert_eq!(h.address.url, "https://splunk.internal:8088/");
     assert_eq!(h.acknowledgement, Acknowledgement::Indexer);
-    assert_eq!(h.endpoint, smeltr::plan::topology::Endpoint::Event);
+    assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(h.buffer_bytes, 64 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+}
+
+/// Elasticsearch and Splunk HEC take the HTTP destination's compression: none unless set, gzip at a level, no other
+/// codec.
+#[test]
+fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
+    use smeltr::io::settings::{DestinationKind, IgzipLevel};
+
+    let es = |extra: &str| {
+        cfg(
+            &elastic_out(extra),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
+        )
+    };
+    let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
+        DestinationKind::Elasticsearch(e) => e.gzip,
+        DestinationKind::SplunkHec(h) => h.gzip,
+        other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
+    };
+    let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
+    for config in configs {
+        // At the current version, which no upgrade step brings a level into range for.
+        let config = |extra: &str| {
+            let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
+            config(extra).replacen(r#""version":1"#, &current, 1)
+        };
+        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
+        assert_eq!(
+            gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
+            IgzipLevel::new(3)
+        );
+        for (extra, says) in [
+            (r#","compression":"zstd""#, "none or gzip"),
+            (r#","compression":"gzip","compressionLevel":4"#, "gzip takes levels"),
+            (r#","compressionLevel":3"#, "does not take"),
+        ] {
+            let e = refusal(&config(extra));
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
 }
 
 /// The token is named, never valued, and it is one of the secrets the bundle needs.
 #[test]
 fn a_splunk_hec_token_is_listed_as_a_secret() {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
 
     let system = load_str(&hec_config("")).expect("must load");
     let token = SecretRef::LeaderStored {
@@ -2480,8 +2360,8 @@ fn a_splunk_hec_destination_may_count_a_batch_on_receipt() {
     let json = hec_config(r#","acknowledgement":"receipt","endpoint":"raw","index":"main""#);
     let system = load_str(&json).expect("must load");
     let h = splunk(&system);
-    assert_eq!(h.acknowledgement, smeltr::plan::topology::Acknowledgement::Receipt);
-    assert_eq!(h.endpoint, smeltr::plan::topology::Endpoint::Raw);
+    assert_eq!(h.acknowledgement, smeltr::io::settings::Acknowledgement::Receipt);
+    assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Raw);
     assert_eq!(h.index.as_deref(), Some("main"));
 }
 
@@ -2507,15 +2387,15 @@ fn a_splunk_hec_destination_with_bad_settings_is_refused() {
         e.contains(r#"Give the base address, "https://splunk.internal:8088""#),
         "{e}"
     );
-    assert!(e.contains("has an empty sourcetype"), "{e}");
+    assert!(e.contains("has an empty `sourcetype`"), "{e}");
 
     let e = refusal(&hec_config(r#","maxRequestBytes":"200 MiB""#));
     assert!(e.contains("Splunk refuses a body over"), "{e}");
 }
 
-fn http(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::HttpDestinationConfig {
+fn http(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::HttpDestinationConfig {
     match &system.topology.destinations[0].kind {
-        smeltr::plan::topology::DestinationKind::Http(h) => h,
+        smeltr::io::settings::DestinationKind::Http(h) => h,
         other => panic!("expected an HTTP destination, got {other:?}"),
     }
 }
@@ -2532,16 +2412,16 @@ fn http_config(url: &str, extra: &str) -> String {
 /// An HTTP destination needs only its URL: the rows go as NDJSON records, uncompressed, with no headers of its own.
 #[test]
 fn a_minimal_http_destination_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Compression, RequestBody};
+    use smeltr::io::settings::RequestBody;
 
     let json = http_config("https://intake.example/v1/logs", "");
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
     let h = http(&system);
-    assert_eq!(h.url, "https://intake.example/v1/logs");
+    assert_eq!(h.address.url, "https://intake.example/v1/logs");
     assert_eq!(h.body, RequestBody::Lines);
     assert_eq!(h.payload, smeltr::plan::config::Payload::Record);
-    assert_eq!(h.compression, Compression::None);
+    assert_eq!(h.gzip, None);
     assert!(h.headers.is_empty() && h.credentials.is_empty());
     assert_eq!(h.max_request_bytes, 4 * 1024 * 1024);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -2555,7 +2435,7 @@ fn a_minimal_http_destination_loads_with_the_defaults() {
 /// A header's value is committed or named, and a named one is among the secrets the bundle needs.
 #[test]
 fn an_http_destination_names_its_credential_headers_as_secrets() {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
 
     let json = http_config(
         "https://intake.example/v1/logs",
@@ -2565,7 +2445,8 @@ fn an_http_destination_names_its_credential_headers_as_secrets() {
     let system = load_str(&json).expect("must load");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let h = http(&system);
-    assert_eq!(h.body, smeltr::plan::topology::RequestBody::JsonArray);
+    assert_eq!(h.body, smeltr::io::settings::RequestBody::JsonArray);
+    assert_eq!(h.newlines, smeltr::io::settings::Newlines::Escape);
     assert_eq!(h.headers, vec![("X-Source".to_string(), "smeltr".to_string())]);
     let key = SecretRef::LeaderStored {
         name: "dd".into(),
@@ -2589,7 +2470,7 @@ fn prometheus_config(url: &str, extra: &str) -> String {
 /// A Prometheus destination needs only its URL, sends the record, and names its credential headers as secrets.
 #[test]
 fn a_prometheus_destination_loads_and_names_its_credentials() {
-    use smeltr::plan::topology::{DestinationKind, SecretRef};
+    use smeltr::io::settings::{DestinationKind, SecretRef};
 
     let json = prometheus_config(
         "https://mimir.example/api/v1/push",
@@ -2602,10 +2483,10 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
     let DestinationKind::Prometheus(p) = kind else {
         panic!("expected a Prometheus destination, got {kind:?}")
     };
-    assert_eq!(p.url, "https://mimir.example/api/v1/push");
+    assert_eq!(p.address.url, "https://mimir.example/api/v1/push");
     assert_eq!(p.headers, vec![("X-Scope-OrgID".to_string(), "t1".to_string())]);
     assert_eq!(p.max_request_bytes, 1024 * 1024);
-    assert_eq!(kind.payload(), smeltr::plan::config::Payload::Record);
+    assert_eq!(kind.payload(), smeltr::plan::config::Payload::RemoteWrite);
     assert_eq!(kind.placement(), None);
     let key = SecretRef::LeaderStored {
         name: "mimir".into(),
@@ -2614,7 +2495,7 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
     assert_eq!(p.credentials, vec![("Authorization".to_string(), key)]);
     assert_eq!(
         p.version,
-        smeltr::plan::topology::RemoteWriteVersion::V1,
+        smeltr::io::settings::RemoteWriteVersion::V1,
         "1.0 when unsaid"
     );
 }
@@ -2622,7 +2503,7 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
 /// A Prometheus destination's `version` picks remote_write 2.0; anything but `1.0` or `2.0` is refused.
 #[test]
 fn a_prometheus_destination_names_its_remote_write_version() {
-    use smeltr::plan::topology::{DestinationKind, RemoteWriteVersion};
+    use smeltr::io::settings::{DestinationKind, RemoteWriteVersion};
 
     let at = "https://prometheus.example/api/v1/write";
     let system = load_str(&prometheus_config(at, r#","version":"2.0""#)).expect("must load");
@@ -2637,7 +2518,7 @@ fn a_prometheus_destination_names_its_remote_write_version() {
 fn a_prometheus_destination_with_bad_settings_is_refused() {
     let at = "https://prometheus.example/api/v1/write";
     for (url, extra, says) in [
-        ("prometheus.example", "", "give a whole http:// or https:// URL"),
+        ("prometheus.example", "", "which is not a whole http:// or https:// URL"),
         (at, r#","headers":{"Content-Encoding":"gzip"}"#, "smeltr sets itself"),
         (
             at,
@@ -2654,9 +2535,13 @@ fn a_prometheus_destination_with_bad_settings_is_refused() {
 fn an_http_destination_with_bad_settings_is_refused() {
     let at = "https://intake.example/";
     for (url, extra, says) in [
-        ("intake.example", "", "give a whole http:// or https:// URL"),
-        ("https://", "", "give a whole http:// or https:// URL"),
-        ("https://bad host/hook", "", "give a whole http:// or https:// URL"),
+        ("intake.example", "", "which is not a whole http:// or https:// URL"),
+        ("https://", "", "which is not a whole http:// or https:// URL"),
+        (
+            "https://bad host/hook",
+            "",
+            "which is not a whole http:// or https:// URL",
+        ),
         (at, r#","compression":"zstd""#, "none or gzip"),
         (at, r#","headers":{"Content-Type":"text/csv"}"#, "smeltr sets itself"),
         (at, r#","headers":{"bad name":"v"}"#, "not a header name"),
@@ -2665,6 +2550,16 @@ fn an_http_destination_with_bad_settings_is_refused() {
             at,
             r#","headers":{"x-team":"a"},"credentials":{"X-Team":{"secret":"t","version":1}}"#,
             "twice",
+        ),
+        (
+            at,
+            r#","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
+        ),
+        (
+            at,
+            r#","format":"text","body":"jsonArray","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
         ),
     ] {
         let e = refusal(&http_config(url, extra));
@@ -2688,21 +2583,22 @@ fn an_http_destination_with_bad_settings_is_refused() {
     assert!(refusal(&committed).is_empty(), "{}", refusal(&committed));
 }
 
-fn iceberg(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::IcebergDestinationConfig {
+fn iceberg(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::IcebergDestinationConfig {
     match &system.topology.destinations[0].kind {
-        smeltr::plan::topology::DestinationKind::Iceberg(c) => c,
+        smeltr::io::settings::DestinationKind::Iceberg(c) => c,
         other => panic!("expected an Iceberg destination, got {other:?}"),
     }
 }
 
-/// One Iceberg destination writing `logs.web.access` through a catalog on this host, with `extra` spliced in.
+/// One Iceberg destination writing `logs.web.access` through a catalog on this host, with `extra` spliced in, sent
+/// records with a `ts` and a `host` to partition by.
 fn iceberg_config(extra: &str) -> String {
     cfg(
         &format!(
             r#"{{"id":"table","type":"iceberg","catalog":"https://catalog.example/api",
                 "namespace":"logs.web","table":"access"{extra}}}"#
         ),
-        EMPTY_PIPELINE,
+        r#"{"id":"p","name":"p","steps":[{"id":"s","type":"code","body":"$.ts = now(); $.host = \"h\";"}]}"#,
         r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["table"]}]}"#,
     )
 }
@@ -2711,7 +2607,7 @@ fn iceberg_config(extra: &str) -> String {
 /// vends, and compresses its Parquet with zstd.
 #[test]
 fn a_minimal_iceberg_destination_loads_with_the_defaults() {
-    use smeltr::plan::topology::{CatalogSignIn, Compression};
+    use smeltr::io::settings::{CatalogSignIn, Compression};
     use std::time::Duration;
 
     let json = iceberg_config("");
@@ -2726,12 +2622,12 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert!(matches!(c.sign_in, CatalogSignIn::None));
     assert_eq!(c.namespace, vec!["logs".to_string(), "web".to_string()]);
     assert_eq!(c.table, "access");
-    assert!(c.partition_by.is_empty() && c.storage.is_none() && c.tls.is_none());
-    assert_eq!(c.compression, Compression::Zstd);
+    assert!(c.partition_by.is_empty() && c.storage.is_none());
+    assert!(system.topology.destinations[0].tls.is_none());
+    assert_eq!(c.compression, Compression::Zstd(3));
     assert_eq!(c.in_flight, 4);
-    assert_eq!(c.max_object_bytes, 64 * 1024 * 1024);
-    assert_eq!(c.buffer_bytes, 256 * 1024 * 1024);
-    assert_eq!(c.stall_after, Duration::from_secs(30));
+    assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
     assert_eq!(c.file_interval, Duration::from_secs(300));
     let dest = &system.topology.destinations[0];
     assert_eq!(dest.kind.payload(), Payload::Record);
@@ -2745,7 +2641,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
 /// Every field loads into the topology: client credentials, storage of its own, a partition spec and the limits.
 #[test]
 fn an_iceberg_destination_loads_with_every_field() {
-    use smeltr::plan::topology::{CatalogSignIn, Compression, SecretRef};
+    use smeltr::io::settings::{CatalogSignIn, Compression, SecretRef};
     use std::time::Duration;
 
     let json = iceberg_config(
@@ -2753,7 +2649,7 @@ fn an_iceberg_destination_loads_with_every_field() {
            "clientId":"smeltr","clientSecret":{"secret":"catalog","version":2},
            "tokenUrl":"https://idp.example/token","scope":"catalog",
            "region":"eu-west-1","accessKeyId":"AWS_KEY","secretAccessKey":"AWS_SECRET",
-           "compression":"snappy","inFlight":2,"maxObjectBytes":"128 MiB","bufferBytes":"512 MiB",
+           "compression":"snappy","inFlight":2,"maxObjectBytes":"128 MiB",
            "stallAfterSecs":60,"fileIntervalSecs":15"#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -2784,13 +2680,12 @@ fn an_iceberg_destination_loads_with_every_field() {
     }
     let storage = c.storage.as_ref().expect("storage of its own");
     assert_eq!(storage.region.as_deref(), Some("eu-west-1"));
-    let key = storage.access_key.as_ref().expect("an access key");
+    let key = storage.access_key().expect("an access key");
     assert_eq!(key.id, SecretRef::WorkerLocal("AWS_KEY".into()));
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
     assert_eq!(c.max_object_bytes, 128 * 1024 * 1024);
-    assert_eq!(c.buffer_bytes, 512 * 1024 * 1024);
-    assert_eq!(c.stall_after, Duration::from_secs(60));
+    assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(60));
     assert_eq!(c.file_interval, Duration::from_secs(15));
     let named = &system.topology.named_secrets;
     assert!(
@@ -2813,14 +2708,7 @@ fn an_iceberg_destination_round_trips_and_its_defaults_stay_out_of_the_file() {
     let json = iceberg_config(r#","partitionBy":["host"],"token":"CATALOG_TOKEN","fileIntervalSecs":10"#);
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
-    for absent in [
-        "compression",
-        "inFlight",
-        "maxObjectBytes",
-        "bufferBytes",
-        "stallAfterSecs",
-        "region",
-    ] {
+    for absent in ["compression", "inFlight", "maxObjectBytes", "stallAfterSecs", "region"] {
         assert!(!written.contains(absent), "{absent}: {written}");
     }
     let again: smeltr::config_file::FileConfig = serde_json::from_str(&written).expect("parses");
@@ -2858,7 +2746,7 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         (
             format!(r#","clientId":"me","clientSecret":{secret},"tokenUrl":"idp.example""#),
             "tokenUrl",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (
             r#","fileIntervalSecs":4"#.to_string(),
@@ -2880,7 +2768,31 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
             "signingName",
             "takes neither",
         ),
-        (r#","signingName":" ""#.to_string(), "signingName", "empty signingName"),
+        (
+            r#","signingName":" ""#.to_string(),
+            "signingName",
+            "empty `signing service`",
+        ),
+        (
+            r#","otherKeysColumn":" ""#.to_string(),
+            "otherKeysColumn",
+            "empty `column name`",
+        ),
+        (
+            r#","otherKeysColumn":"__rest""#.to_string(),
+            "otherKeysColumn",
+            "starts with __ is never written",
+        ),
+        (
+            r#","otherKeys":"drop","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "and drops them",
+        ),
+        (
+            r#","otherKeys":"each","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "writes a column for each",
+        ),
         (
             r#","signingName":"Glue""#.to_string(),
             "signingName",
@@ -2907,11 +2819,11 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         (
             place("catalog.example", "logs", "t", ""),
             "catalog",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (place(at, "logs..web", "t", ""), "namespace", "has an empty level"),
-        (place(at, "", "t", ""), "namespace", "names no namespace"),
-        (place(at, "logs", " ", ""), "table", "names no table"),
+        (place(at, "", "t", ""), "namespace", "names no `namespace`"),
+        (place(at, "logs", " ", ""), "table", "names no `table`"),
     ] {
         assert!(refused_at(&json, field, says), "{json}: {}", refusal(&json));
     }
@@ -2933,16 +2845,16 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
     }
 }
 
-fn objects(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::ObjectsDestinationConfig {
+fn objects(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::ObjectsDestinationConfig {
     match &system.topology.destinations[0].kind {
-        smeltr::plan::topology::DestinationKind::Objects(c) => c,
+        smeltr::io::settings::DestinationKind::Objects(c) => c,
         other => panic!("expected an object store destination, got {other:?}"),
     }
 }
 
-fn s3(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::S3Store {
+fn s3(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::S3Store {
     match &objects(system).cloud {
-        smeltr::plan::topology::Cloud::S3(c) => c,
+        smeltr::io::settings::Cloud::S3(c) => c,
         other => panic!("expected S3, got {other:?}"),
     }
 }
@@ -2973,7 +2885,7 @@ fn azure_config(extra: &str) -> String {
 /// hourly folders.
 #[test]
 fn a_minimal_s3_destination_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Compression, ObjectFormat};
+    use smeltr::io::settings::{Compression, ObjectFormat};
 
     let json = s3_config("");
     let system = load_str(&json).expect("must load");
@@ -2981,12 +2893,30 @@ fn a_minimal_s3_destination_loads_with_the_defaults() {
     let c = objects(&system);
     assert_eq!(c.prefix, "%Y/%m/%d/%H/");
     assert_eq!(c.format, ObjectFormat::Ndjson);
-    assert_eq!(c.compression, Compression::Gzip);
+    assert_eq!(c.compression, Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
     let s3 = s3(&system);
     assert_eq!(s3.bucket, "logs");
-    assert!(s3.access.access_key.is_none() && s3.access.role.is_none());
+    assert!(s3.access.access_key().is_none() && s3.access.role().is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+}
+
+/// An optional setting given but empty is refused, and named, in the S3 and Azure Blob destinations.
+#[test]
+fn an_optional_setting_given_empty_is_refused() {
+    for (json, label) in [
+        (s3_config(r#","storageClass":" ""#), "storage class"),
+        (s3_config(r#","kmsKeyId":" ""#), "KMS key id"),
+        (
+            s3_config(r#","roleArn":"arn:aws:iam::123456789012:role/writer","externalId":" ""#),
+            "external ID",
+        ),
+        (azure_config(r#","endpoint":" ""#), "endpoint"),
+    ] {
+        let e = refusal(&json);
+        let want = format!("destination \"lake\" has an empty `{label}`; name one, or leave it out");
+        assert!(e.contains(&want), "{label}: {e}");
+    }
 }
 
 /// Both halves of an access key are named, never valued, and a role is assumed with its external ID.
@@ -3000,12 +2930,17 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     );
     let system = load_str(&json).expect("must load");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let role = s3(&system).access.role.as_ref().unwrap();
-    assert_eq!(role.external_id.as_deref(), Some("x-1"));
+    let role = s3(&system).access.role().unwrap();
+    assert_eq!(role.external_id(), Some("x-1"));
+    assert!(
+        matches!(&role.by, smeltr::io::settings::AssumedBy::Sts { key: Some(_), .. }),
+        "the key assumes the role: {role:?}"
+    );
     assert_eq!(
         objects(&system).format,
-        smeltr::plan::topology::ObjectFormat::Text {
-            field: "message".into()
+        smeltr::io::settings::ObjectFormat::Text {
+            field: "message".into(),
+            newlines: smeltr::io::settings::Newlines::Escape,
         }
     );
     let named = &system.topology.named_secrets;
@@ -3051,14 +2986,108 @@ fn a_bytes_destination_writes_a_bytes_field_its_sources_declare() {
     );
 }
 
+/// A role assumed through Roles Anywhere signs in with a certificate from Admin -> Certificates, so the worker is
+/// sent that certificate as it is sent a TLS one.
+#[test]
+fn an_s3_role_is_assumed_through_roles_anywhere_with_a_certificate() {
+    use smeltr::io::settings::AssumedBy;
+    let json = s3_config(
+        r#","roleArn":"arn:aws:iam::123456789012:role/writer","rolesAnywhereCertificate":" worker-1 ",
+           "trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:trust-anchor/ta",
+           "profileArn":"arn:aws:rolesanywhere:eu-west-2:123456789012:profile/p","certificate":"acme""#,
+    );
+    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+    let system = load_str(&json).expect("must load");
+    let role = s3(&system).access.role().unwrap();
+    let AssumedBy::RolesAnywhere {
+        certificate,
+        trust_anchor_arn,
+        profile_arn,
+    } = &role.by
+    else {
+        panic!("{role:?}");
+    };
+    assert_eq!(certificate, "worker-1");
+    assert!(trust_anchor_arn.ends_with("trust-anchor/ta") && profile_arn.ends_with("profile/p"));
+    assert_eq!(role.external_id(), None);
+    let named: Vec<&str> = (system.topology.named_certificates.iter())
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(named, ["acme", "worker-1"]);
+}
+
+#[test]
+fn an_s3_roles_anywhere_sign_in_is_whole_and_alone() {
+    let anchor = r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#;
+    let profile = r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#;
+    let whole =
+        format!(r#","roleArn":"arn:aws:iam::1:role/w","rolesAnywhereCertificate":"worker-1",{profile},{anchor}"#);
+    assert!(
+        refusal(&s3_config(&whole)).is_empty(),
+        "{}",
+        refusal(&s3_config(&whole))
+    );
+    let part = format!(r#","roleArn":"arn:aws:iam::1:role/w",{anchor}"#);
+    for field in ["rolesAnywhereCertificate", "profileArn"] {
+        assert!(
+            refused_at(
+                &s3_config(&part),
+                field,
+                "name `certificate`, `trust anchor ARN` and `profile ARN` together"
+            ),
+            "{field}"
+        );
+    }
+    let roleless = whole.replace(r#""roleArn":"arn:aws:iam::1:role/w","#, "");
+    assert!(refused_at(
+        &s3_config(&roleless),
+        "roleArn",
+        "names no `role ARN` to assume"
+    ));
+    for (beside, field) in [
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "accessKeyId"),
+        (r#","accessKeyId":"K","secretAccessKey":"S""#, "secretAccessKey"),
+        (r#","externalId":"x""#, "externalId"),
+    ] {
+        let json = s3_config(&format!("{whole}{beside}"));
+        assert!(refused_at(&json, field, "Roles Anywhere, which takes no"), "{field}");
+    }
+    let profile_as_anchor = whole.replace(
+        anchor,
+        r#""trustAnchorArn":"arn:aws:rolesanywhere:eu-west-2:1:profile/p""#,
+    );
+    assert!(refused_at(
+        &s3_config(&profile_as_anchor),
+        "trustAnchorArn",
+        "has the `trust anchor ARN` \"arn:aws:rolesanywhere:eu-west-2:1:profile/p\", which is not a trust anchor's ARN"
+    ));
+    let e = refusal(&s3_config(&profile_as_anchor));
+    assert!(!e.contains("arn:aws:rolesanywhere:region"), "{e}");
+    let anchor_as_profile = whole.replace(
+        profile,
+        r#""profileArn":"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta""#,
+    );
+    assert!(refused_at(
+        &s3_config(&anchor_as_profile),
+        "profileArn",
+        "has the `profile ARN` \"arn:aws:rolesanywhere:eu-west-2:1:trust-anchor/ta\", which is not a profile's ARN"
+    ));
+    let blank = whole.replace(r#""worker-1""#, r#"" ""#);
+    assert!(refused_at(
+        &s3_config(&blank),
+        "rolesAnywhereCertificate",
+        "empty `certificate`"
+    ));
+}
+
 #[test]
 fn an_s3_destination_with_bad_settings_is_refused() {
     let e = refusal(&s3_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains("half an access key"), "{e}");
     let e = refusal(&s3_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_config(r#","authEndpoint":"https://sts.internal""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_config(r#","prefix":"%Y/%j/""#));
     assert!(e.contains("%Y %m %d %H %M"), "{e}");
     let e = refusal(&s3_config(r#","prefix":"/abs/""#));
@@ -3066,7 +3095,9 @@ fn an_s3_destination_with_bad_settings_is_refused() {
     let e = refusal(&s3_config(r#","field":"msg""#));
     assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
     let e = refusal(&s3_config(r#","newlines":"refuse""#));
-    assert!(e.contains("only the \"bytes\" format reads"), "{e}");
+    assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
+    let e = refusal(&s3_config(r#","format":"text","newlines":"refuse""#));
+    assert!(e.is_empty(), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"COLD""#));
     assert!(e.contains("COLD"), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"GLACIER_IR""#));
@@ -3077,7 +3108,7 @@ fn an_s3_destination_with_bad_settings_is_refused() {
         r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["lake"]}]}"#,
     );
     let e = refusal(&blank);
-    assert!(e.contains("names no bucket"), "{e}");
+    assert!(e.contains("names no `bucket`"), "{e}");
 }
 
 /// An object file stays open for five minutes unless `fileIntervalSecs` says otherwise, within its bounds.
@@ -3108,25 +3139,14 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
     );
 }
 
-/// An object destination's files default to 64 MiB and its memory to 256 MiB, which holds such a file's records before
-/// compression; memory reaches as far as the largest machine holds, and need not hold a whole file, which uploads in parts.
+/// An object destination's files default to 512 MiB.
 #[test]
-fn an_object_destinations_buffer_and_file_size_defaults() {
-    let (mib, tib) = (1024 * 1024, 1024usize.pow(4));
+fn an_object_destinations_file_size_defaults() {
+    let mib = 1024 * 1024;
     let system = load_str(&s3_config("")).expect("must load");
-    assert_eq!(objects(&system).buffer_bytes, 256 * mib);
-    assert_eq!(objects(&system).max_object_bytes, 64 * mib);
-    let json = s3_config(r#","bufferBytes":"32 TiB","maxObjectBytes":"64 GiB""#);
+    assert_eq!(objects(&system).max_object_bytes, 512 * mib);
+    let json = s3_config(r#","maxObjectBytes":"64 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    assert_eq!(objects(&load_str(&json).unwrap()).buffer_bytes, 32 * tib);
-    let json = s3_config(r#","bufferBytes":"64 MiB","maxObjectBytes":"1 GiB""#);
-    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let json = s3_config(r#","bufferBytes":"33 TiB""#);
-    assert!(
-        refused_at(&json, "bufferBytes", "it must be between"),
-        "{}",
-        refusal(&json)
-    );
     let json = s3_config(r#","maxObjectBytes":"65 GiB""#);
     assert!(
         refused_at(&json, "maxObjectBytes", "it must be between"),
@@ -3181,7 +3201,7 @@ fn an_inherited_impossible_answer_is_reported_once() {
 /// GCS and Azure take the settings S3 does, and the host's credentials when the bundle names none.
 #[test]
 fn gcs_and_azure_destinations_load_with_the_shared_settings() {
-    use smeltr::plan::topology::{AzureCredential, Cloud};
+    use smeltr::io::settings::{AzureCredential, Cloud};
 
     for json in [
         gcs_config(r#","prefix":"fw/","storageClass":"NEARLINE""#),
@@ -3216,7 +3236,7 @@ fn gcs_and_azure_destinations_with_bad_settings_are_refused() {
     let e = refusal(&gcs_config(r#","prefix":"%j/""#));
     assert!(e.contains("%Y %m %d %H %M"), "{e}");
     let e = refusal(&store_config(r#""type":"gcs","bucket":"""#, ""));
-    assert!(e.contains("names no bucket"), "{e}");
+    assert!(e.contains("names no `bucket`"), "{e}");
 
     let e = refusal(&azure_config(r#","storageClass":"COOL""#));
     assert!(e.contains("none of Hot, Cool, Cold, Archive"), "{e}");
@@ -3231,12 +3251,12 @@ fn gcs_and_azure_destinations_with_bad_settings_are_refused() {
     let e = refusal(&azure_config(r#","managedIdentityClientId":"writer""#));
     assert!(e.contains("a GUID"), "{e}");
     let e = refusal(&azure_config(r#","authEndpoint":"https://login.microsoftonline.us""#));
-    assert!(e.contains("authEndpoint and no clientSecret"), "{e}");
+    assert!(e.contains("`auth endpoint` and no `client secret`"), "{e}");
     let e = refusal(&store_config(
         r#""type":"azureBlob","account":"","container":"logs""#,
         "",
     ));
-    assert!(e.contains("names no account"), "{e}");
+    assert!(e.contains("names no `account`"), "{e}");
     let e = serde_json::from_str::<smeltr::config_file::FileConfig>(&azure_config(r#","bucket":"logs""#)).unwrap_err();
     assert!(e.to_string().contains("unknown field `bucket`"), "{e}");
 }
@@ -3268,17 +3288,17 @@ fn s3_sqs_config(extra: &str) -> String {
     )
 }
 
-fn object_source(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::ObjectSourceConfig {
+fn object_source(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::ObjectSourceConfig {
     match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Objects(o) => o,
+        smeltr::io::settings::SourceKind::Objects(o) => o,
         other => panic!("expected an object source, got {other:?}"),
     }
 }
 
 /// An SQS/S3 source's queue URL and access block.
-fn sqs_of(o: &smeltr::plan::topology::ObjectSourceConfig) -> (&str, &smeltr::plan::topology::S3Access) {
+fn sqs_of(o: &smeltr::io::settings::ObjectSourceConfig) -> (&str, &smeltr::io::settings::S3Access) {
     match &o.queue {
-        smeltr::plan::topology::ObjectQueue::Sqs { queue_url, access } => (queue_url, access),
+        smeltr::io::settings::ObjectQueue::Sqs { queue_url, access } => (queue_url, access),
         other => panic!("expected SQS, got {other:?}"),
     }
 }
@@ -3287,7 +3307,7 @@ fn sqs_of(o: &smeltr::plan::topology::ObjectSourceConfig) -> (&str, &smeltr::pla
 /// time.
 #[test]
 fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::Framing;
+    use smeltr::io::framing::Framing;
 
     let json = s3_sqs_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3297,13 +3317,13 @@ fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
     assert_eq!(queue_url, "https://sqs.us-east-1.amazonaws.com/123456789012/logs");
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert!(access.access_key.is_none() && access.role.is_none() && o.tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
 }
 
 #[test]
 fn an_s3_sqs_source_loads_with_every_field() {
-    use smeltr::plan::topology::Framing;
+    use smeltr::io::framing::Framing;
 
     let json = s3_sqs_config(
         r#","region":"eu-west-1","endpoint":"https://s3.internal","authEndpoint":"https://sts.internal",
@@ -3318,8 +3338,11 @@ fn an_s3_sqs_source_loads_with_every_field() {
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.auth_endpoint.as_deref(), Some("https://sts.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -3352,7 +3375,7 @@ fn a_certificate_on_an_object_source_reached_over_plain_http_only_is_refused() {
 /// A line breaker cuts an object into events at its first capture group, which is dropped.
 #[test]
 fn a_line_breaker_loads_and_writes_back_as_it_was_given() {
-    use smeltr::plan::topology::Framing;
+    use smeltr::io::framing::Framing;
 
     let json = s3_sqs_config(r#","lineBreaker":"([\\r\\n]+)\\d{4}-""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3373,7 +3396,7 @@ fn a_line_breaker_loads_and_writes_back_as_it_was_given() {
 #[test]
 fn a_bad_line_breaker_is_refused() {
     for (breaker, why) in [
-        (r#"" ""#, r#"source "q" names a blank lineBreaker pattern"#),
+        (r#"" ""#, r#"source "q" names a blank `line breaker` pattern"#),
         (
             r#""(""#,
             r#"source "q" ends an event where "(" matches, which is not a pattern"#,
@@ -3389,7 +3412,7 @@ fn a_bad_line_breaker_is_refused() {
     }
     for framing in ["object", "escapedLines"] {
         let json = s3_sqs_config(&format!(r#","framing":"{framing}","lineBreaker":"(\\n)""#));
-        let why = r#"source "q" sets lineBreaker, which only lines framing reads"#;
+        let why = r#"source "q" sets `line breaker`, which only lines and syslog framing read"#;
         assert!(refused_at(&json, "lineBreaker", why), "{framing}: {}", refusal(&json));
     }
     for unread in [r#","framing":"multiline""#, r#","eventStart":"^x""#, r#","maxLines":5"#] {
@@ -3403,9 +3426,9 @@ fn an_s3_sqs_source_with_bad_settings_is_refused() {
     let e = refusal(&s3_sqs_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains(r#"source "q" names half an access key"#), "{e}");
     let e = refusal(&s3_sqs_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_sqs_config(r#","authEndpoint":"https://sts.internal""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_sqs_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     let e = refusal(&s3_sqs_config(r#","encoding":"klingon""#));
@@ -3417,10 +3440,10 @@ fn an_s3_sqs_source_with_bad_settings_is_refused() {
     let e = refusal(&s3_sqs_config(r#","visibilitySecs":43200"#));
     assert!(e.is_empty(), "{e}");
     let e = refusal(&s3_sqs_config("").replace("https://sqs.us-east-1.amazonaws.com/123456789012/logs", " "));
-    assert!(e.contains("names no queueUrl"), "{e}");
+    assert!(e.contains("names no `queue URL`"), "{e}");
     let e = refusal(&s3_sqs_config("").replace("https://sqs.us-east-1.amazonaws.com/123456789012/logs", "logs"));
     assert!(
-        e.contains(r#"has queueUrl "logs"; give a whole http:// or https:// URL"#),
+        e.contains(r#"has "logs", which is not a whole http:// or https:// URL"#),
         "{e}"
     );
     for unknown in [r#","bucket":"logs""#, r#","kmsKeyId":"k""#] {
@@ -3466,9 +3489,9 @@ fn s3_list_config(extra: &str) -> String {
 }
 
 /// A listing source's queue: where it lists and the settings that make it a listing.
-fn listing_of(o: &smeltr::plan::topology::ObjectSourceConfig) -> &smeltr::plan::topology::ObjectQueue {
+fn listing_of(o: &smeltr::io::settings::ObjectSourceConfig) -> &smeltr::io::settings::ObjectQueue {
     match &o.queue {
-        q @ smeltr::plan::topology::ObjectQueue::List { .. } => q,
+        q @ smeltr::io::settings::ObjectQueue::List { .. } => q,
         other => panic!("expected a listing, got {other:?}"),
     }
 }
@@ -3477,7 +3500,8 @@ fn listing_of(o: &smeltr::plan::topology::ObjectSourceConfig) -> &smeltr::plan::
 /// read.
 #[test]
 fn a_minimal_s3_list_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{AfterCommit, Framing, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3488,6 +3512,7 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3497,13 +3522,14 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.access_key.is_none() && access.role.is_none() && o.tls.is_none());
+    assert!(access.access_key().is_none() && access.role().is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert_eq!(
-        system.topology.sources[0].kind.meta(),
-        smeltr::plan::topology::SourceMeta::S3_LIST
+        system.topology.sources[0].meta(),
+        smeltr::plan::fields::SourceMeta::S3_LIST
     );
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
@@ -3513,7 +3539,8 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
 
 #[test]
 fn an_s3_list_source_loads_with_every_field() {
-    use smeltr::plan::topology::{AfterCommit, Framing, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = s3_list_config(
         r#","prefix":"app/","region":"eu-west-1","endpoint":"https://s3.internal","authEndpoint":"https://sts.internal",
@@ -3539,7 +3566,7 @@ fn an_s3_list_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(access.region.as_deref(), Some("eu-west-1"));
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
-    assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
+    assert_eq!(access.role().unwrap().external_id(), Some("x-1"));
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(
@@ -3548,7 +3575,10 @@ fn an_s3_list_source_loads_with_every_field() {
             prefix: "done/".to_string()
         }
     );
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
     assert_eq!(named.len(), 2, "{named:?}");
@@ -3563,12 +3593,23 @@ fn an_s3_list_source_loads_with_every_field() {
         unreachable!()
     };
     assert_eq!(*after_commit, AfterCommit::Delete);
+    for (when, ready) in [
+        ("immediately", ReadWhen::Immediately),
+        ("unchanged", ReadWhen::Unchanged),
+        ("settled", ReadWhen::Settled),
+    ] {
+        let system = load_str(&s3_list_config(&format!(r#","readWhen":"{when}""#))).expect("must load");
+        let ObjectQueue::List { read_when: loaded, .. } = listing_of(object_source(&system)) else {
+            unreachable!()
+        };
+        assert_eq!(*loaded, ready, "{when}");
+    }
 }
 
 #[test]
 fn an_s3_list_source_with_no_bucket_is_refused() {
     let e = refusal(&s3_list_config("").replace("acme-logs", " "));
-    assert!(e.contains(r#"source "l" names no bucket"#), "{e}");
+    assert!(e.contains(r#"source "l" names no `bucket`"#), "{e}");
     let e = serde_json::from_str::<smeltr::config_file::FileConfig>(
         r#"{"version":1,"sources":[{"id":"l","type":"s3List"}]}"#,
     )
@@ -3588,14 +3629,14 @@ fn an_s3_list_source_with_a_bucket_name_s3_would_not_give_is_refused() {
         "acme_logs",
     ] {
         let e = refusal(&s3_list_config("").replace("acme-logs", bad));
-        assert!(e.contains("which is not a bucket's name"), "{bad}: {e}");
+        assert!(e.contains("which is not a valid bucket name"), "{bad}: {e}");
     }
     for good in ["abc", "acme.logs-2", &"a".repeat(63)] {
         let e = refusal(&s3_list_config("").replace("acme-logs", good));
         assert!(e.is_empty(), "{good}: {e}");
     }
     let e = refusal(&s3_list_config("").replace("acme-logs", &"a".repeat(64)));
-    assert!(e.contains("which is not a bucket's name"), "{e}");
+    assert!(e.contains("which is not a valid bucket name"), "{e}");
 }
 
 #[test]
@@ -3606,28 +3647,27 @@ fn an_s3_list_source_polling_every_0_seconds_is_refused() {
     assert!(e.is_empty(), "{e}");
 }
 
-/// Only the ledger records the first listing as read, so a source that keeps none would read it all again.
+/// A start from new skips what was modified before the source started, whatever it does after commit.
 #[test]
-fn an_s3_list_source_starting_at_new_objects_must_keep_them() {
+fn an_s3_list_source_starts_at_new_objects_whatever_it_does_after_commit() {
     for after in [
+        r#","afterCommit":"keep""#,
         r#","afterCommit":"delete""#,
         r#","afterCommit":"move","movePrefix":"done/""#,
     ] {
         let e = refusal(&s3_list_config(&format!(r#","prefix":"app/","start":"new"{after}"#)));
-        assert!(e.contains("starts at new objects and does not keep"), "{after}: {e}");
+        assert!(e.is_empty(), "{after}: {e}");
     }
-    let e = refusal(&s3_list_config(r#","start":"new","afterCommit":"keep""#));
-    assert!(e.is_empty(), "{e}");
 }
 
 #[test]
 fn an_s3_list_source_moving_with_no_move_prefix_is_refused() {
     let e = refusal(&s3_list_config(r#","prefix":"app/","afterCommit":"move""#));
-    assert!(e.contains("names no movePrefix"), "{e}");
+    assert!(e.contains("names no `move prefix`"), "{e}");
     let e = refusal(&s3_list_config(
         r#","prefix":"app/","afterCommit":"move","movePrefix":" ""#,
     ));
-    assert!(e.contains("has an empty movePrefix"), "{e}");
+    assert!(e.contains("has an empty `move prefix`"), "{e}");
 }
 
 #[test]
@@ -3636,7 +3676,7 @@ fn an_s3_list_source_naming_a_move_prefix_without_moving_is_refused() {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"app/","movePrefix":"done/"{after}"#
         )));
-        assert!(e.contains("names a movePrefix and does not move"), "{after}: {e}");
+        assert!(e.contains("names a `move prefix` and does not move"), "{after}: {e}");
     }
 }
 
@@ -3657,32 +3697,33 @@ fn an_s3_list_source_moving_into_what_it_lists_is_refused() {
             "{prefix} -> {to}: {e}"
         );
     }
-    let e = refusal(&s3_list_config(r#","afterCommit":"move","movePrefix":"done/""#));
-    assert!(e.contains("overlaps the whole bucket"), "{e}");
+    // Every key is under an empty prefix, with a `/` or without.
+    for to in ["done/", "done"] {
+        let e = refusal(&s3_list_config(&format!(
+            r#","afterCommit":"move","movePrefix":"{to}""#
+        )));
+        assert!(e.contains("overlaps the whole bucket"), "{to}: {e}");
+    }
     let e = refusal(&s3_list_config(
         r#","prefix":"app/","afterCommit":"move","movePrefix":"done/app/""#,
     ));
     assert!(e.is_empty(), "{e}");
 }
 
-/// A moved key is `movePrefix` + what follows `prefix` in it, so the two agree on a trailing `/`.
+/// A key never starts with `/`, and a move keeps the `/` the listed key had, so neither prefix's slashes are refused.
 #[test]
-fn an_s3_list_source_moving_across_a_trailing_slash_is_refused() {
-    for (prefix, to) in [("incoming", "processed/"), ("in/", "done"), ("", "done")] {
+fn an_s3_list_source_takes_its_prefixes_with_any_slashes() {
+    for (prefix, to) in [("incoming", "processed/"), ("in/", "done"), ("/in/", "/done/")] {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"{prefix}","afterCommit":"move","movePrefix":"{to}""#
         )));
-        assert!(e.contains("End both in \"/\" or neither"), "{prefix} -> {to}: {e}");
+        assert!(e.is_empty(), "{prefix} -> {to}: {e}");
     }
-    let e = refusal(&s3_list_config(
-        r#","prefix":"incoming","afterCommit":"move","movePrefix":"processed""#,
-    ));
-    assert!(e.is_empty(), "{e}");
 }
 
 #[test]
 fn an_s3_list_source_moving_under_no_object_path_is_refused() {
-    for to in ["done//", "a//b/", "../done/", "done/./"] {
+    for to in ["a//b/", "../done/", "done/./"] {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"app/","afterCommit":"move","movePrefix":"{to}""#
         )));
@@ -3690,25 +3731,14 @@ fn an_s3_list_source_moving_under_no_object_path_is_refused() {
     }
 }
 
-/// A key never starts with `/`, so such a prefix matches nothing.
-#[test]
-fn an_s3_list_source_with_a_leading_slash_is_refused() {
-    let e = refusal(&s3_list_config(r#","prefix":"/app/""#));
-    assert!(e.contains(r#"has the prefix "/app/", which starts with "/""#), "{e}");
-    let e = refusal(&s3_list_config(
-        r#","prefix":"app/","afterCommit":"move","movePrefix":"/done/""#,
-    ));
-    assert!(e.contains(r#"under "/done/", which starts with "/""#), "{e}");
-}
-
 #[test]
 fn an_s3_list_source_with_bad_access_identity_or_encoding_is_refused() {
     let e = refusal(&s3_list_config(r#","accessKeyId":"AWS_KEY_ID""#));
     assert!(e.contains(r#"source "l" names half an access key"#), "{e}");
     let e = refusal(&s3_list_config(r#","externalId":"x""#));
-    assert!(e.contains("externalId or authEndpoint and no roleArn"), "{e}");
+    assert!(e.contains("`external ID` or `auth endpoint` and no `role ARN`"), "{e}");
     let e = refusal(&s3_list_config(r#","region":" ""#));
-    assert!(e.contains("has an empty region"), "{e}");
+    assert!(e.contains("has an empty `region`"), "{e}");
     let e = refusal(&s3_list_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     let e = refusal(&s3_list_config(r#","encoding":"klingon""#));
@@ -3721,6 +3751,7 @@ fn an_s3_list_source_with_bad_access_identity_or_encoding_is_refused() {
         r#","queueUrl":"https://q""#,
         r#","visibilitySecs":60"#,
         r#","afterCommit":"archive""#,
+        r#","readWhen":"later""#,
     ] {
         let e = serde_json::from_str::<smeltr::config_file::FileConfig>(&s3_list_config(unknown)).unwrap_err();
         assert!(e.to_string().contains("unknown"), "{unknown}: {e}");
@@ -3754,7 +3785,9 @@ fn refused_at(json: &str, field: &str, message: &str) -> bool {
 /// A Listing/GCS source needs only its bucket, and takes the listing defaults an `s3List` takes.
 #[test]
 fn a_minimal_gcs_list_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{AfterCommit, Framing, GcsStore, ListPlace, ListStart, ObjectQueue, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = gcs_list_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3765,6 +3798,7 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3774,11 +3808,14 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.endpoint.is_none() && access.service_account_key.is_none() && o.tls.is_none());
+    assert!(
+        access.endpoint.is_none() && access.service_account_key.is_none() && system.topology.sources[0].tls.is_none()
+    );
     assert!(system.topology.named_secrets.is_empty());
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::GCS_LIST);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::GCS_LIST);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("gs://acme-logs/")
@@ -3787,12 +3824,13 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
 
 #[test]
 fn a_gcs_list_source_loads_with_every_field() {
-    use smeltr::plan::topology::{AfterCommit, Framing, GcsStore, ListPlace, ListStart, ObjectQueue};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, GcsStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = gcs_list_config(
         r#","prefix":"app/","endpoint":"https://storage.example.com",
            "serviceAccountKey":{"secret":"gcs-key","version":2},
-           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,
+           "certificate":"acme","framing":"object","encoding":"windows-1252","pollIntervalSecs":300,"readWhen":"settled",
            "afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3803,12 +3841,14 @@ fn a_gcs_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected a GCS listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
     assert!(access.service_account_key.is_some());
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
@@ -3819,7 +3859,10 @@ fn a_gcs_list_source_loads_with_every_field() {
             prefix: "done/".to_string()
         }
     );
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
@@ -3833,7 +3876,7 @@ fn a_gcs_list_source_loads_with_every_field() {
 fn a_gcs_list_source_with_no_bucket_is_refused() {
     let json = gcs_list_config("").replace("acme-logs", " ");
     assert!(
-        refused_at(&json, "bucket", r#"source "l" names no bucket"#),
+        refused_at(&json, "bucket", r#"source "l" names no `bucket`"#),
         "{}",
         refusal(&json)
     );
@@ -3844,11 +3887,78 @@ fn a_gcs_list_source_with_no_bucket_is_refused() {
     assert!(e.to_string().contains("missing field `bucket`"), "{e}");
 }
 
+/// Each cloud holds a bucket's or container's name to its own rule, the same on a listing source and a destination,
+/// and reads it without the spaces around it.
+#[test]
+fn each_cloud_holds_a_store_name_to_its_own_rule() {
+    /// One cloud's store kinds, and the names its rule takes and refuses.
+    struct Cloud {
+        /// The listing source's kind and fields but its name.
+        source: &'static str,
+        /// The destination's kind and fields but its name.
+        destination: &'static str,
+        field: &'static str,
+        good: &'static [&'static str],
+        bad: &'static [&'static str],
+    }
+    let clouds = [
+        Cloud {
+            source: r#""type":"s3List""#,
+            destination: r#""type":"s3""#,
+            field: "bucket",
+            good: &["logs", "a.b-c", " logs "],
+            bad: &["s3://logs", "logs/in", "Logs", "ab", "logs_eu", "-logs"],
+        },
+        Cloud {
+            source: r#""type":"gcsList""#,
+            destination: r#""type":"gcs""#,
+            field: "bucket",
+            good: &["logs", "logs_eu", "a.b-c", " logs "],
+            bad: &["gs://logs", "logs/in", "Logs", "ab", "logs_"],
+        },
+        Cloud {
+            source: r#""type":"azureBlobList","account":"acme""#,
+            destination: r#""type":"azureBlob","account":"acme""#,
+            field: "container",
+            good: &["logs", "logs-2024", "$logs", "$web", " logs "],
+            bad: &[
+                "https://acme.blob.core.windows.net/logs",
+                "logs/in",
+                "Logs",
+                "ab",
+                "lo--gs",
+                "logs_eu",
+                "$other",
+            ],
+        },
+    ];
+    for Cloud {
+        source,
+        destination,
+        field,
+        good,
+        bad,
+    } in clouds
+    {
+        for name in good.iter().chain(bad) {
+            let named = format!(r#","{field}":"{name}""#);
+            let list = format!(r#"{{"version":1,"sources":[{{"id":"l",{source}{named}}}]}}"#);
+            let store = store_config(destination, &named);
+            for json in [list, store] {
+                let refused = refused_at(&json, field, &format!("which is not a valid {field} name"));
+                assert_eq!(refused, bad.contains(name), "{name:?}: {}", refusal(&json));
+            }
+        }
+    }
+}
+
 /// A Listing/Azure Blob source needs only its account and container, and takes the listing defaults an `s3List`
 /// takes.
 #[test]
 fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{AfterCommit, AzureStore, Framing, ListPlace, ListStart, ObjectQueue, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = azure_list_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3859,6 +3969,7 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -3869,11 +3980,12 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.credential.is_none() && access.endpoint.is_none() && o.tls.is_none());
+    assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::AZURE_BLOB_LIST);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::AZURE_BLOB_LIST);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("azure://acme/logs/")
@@ -3882,15 +3994,14 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
 
 #[test]
 fn an_azure_blob_list_source_loads_with_every_field() {
-    use smeltr::plan::topology::{
-        AfterCommit, AzureCredential, AzureStore, Framing, ListPlace, ListStart, ObjectQueue,
-    };
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, AzureCredential, AzureStore, ListPlace, ListStart, ObjectQueue, ReadWhen};
 
     let json = azure_list_config(
         r#","prefix":"app/","endpoint":"https://acme.blob.core.usgovcloudapi.net",
            "authEndpoint":"https://login.microsoftonline.us",
            "tenantId":"t","clientId":"c","clientSecret":{"secret":"azure-secret","version":2},
-           "certificate":"acme","framing":"escapedLines","encoding":"windows-1252","pollIntervalSecs":300,
+           "certificate":"acme","framing":"escapedLines","encoding":"windows-1252","pollIntervalSecs":300,"readWhen":"settled",
            "start":"new""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3901,12 +4012,14 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
         panic!("expected an Azure listing, got {:?}", o.queue)
     };
     assert_eq!(prefix, "app/");
+    assert_eq!(*read_when, ReadWhen::Settled);
     assert_eq!(
         access.endpoint.as_deref(),
         Some("https://acme.blob.core.usgovcloudapi.net")
@@ -3919,7 +4032,10 @@ fn an_azure_blob_list_source_loads_with_every_field() {
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::New);
     assert_eq!(*after_commit, AfterCommit::Keep);
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
@@ -3947,7 +4063,7 @@ fn an_azure_blob_list_source_loads_with_every_field() {
 fn an_azure_blob_list_source_with_no_container_is_refused() {
     let json = azure_list_config("").replace(r#""container":"logs""#, r#""container":" ""#);
     assert!(
-        refused_at(&json, "container", r#"source "l" names no container"#),
+        refused_at(&json, "container", r#"source "l" names no `container`"#),
         "{}",
         refusal(&json)
     );
@@ -3974,9 +4090,9 @@ fn sftp_config(extra: &str) -> String {
 /// takes.
 #[test]
 fn a_minimal_sftp_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{
-        AfterCommit, Framing, ListPlace, ListStart, ObjectQueue, SftpCredential, SftpStore, SourceMeta,
-    };
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = sftp_config(r#","password":"SFTP_PASSWORD""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -3987,6 +4103,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -4001,12 +4118,13 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
     assert_eq!(prefix, "");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Unchanged);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(o.tls.is_none());
+    assert!(system.topology.sources[0].tls.is_none());
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
     assert_eq!(named, [r#"source "l": password"#]);
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::SFTP);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::SFTP);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("sftp://smeltr@sftp.example.com:22/~/")
@@ -4016,7 +4134,7 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
 /// A directory reads as one path however its slashes are written, and its place names it apart from the home directory.
 #[test]
 fn an_sftp_directory_reads_as_one_path() {
-    use smeltr::plan::topology::{ListPlace, ObjectQueue, SftpStore};
+    use smeltr::io::settings::{ListPlace, ObjectQueue, SftpStore};
 
     for (written, directory, place) in [
         (
@@ -4051,12 +4169,13 @@ fn an_sftp_directory_reads_as_one_path() {
 
 #[test]
 fn an_sftp_source_loads_with_every_field() {
-    use smeltr::plan::topology::{AfterCommit, Framing, ListPlace, ListStart, ObjectQueue, SftpCredential, SftpStore};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ReadWhen, SftpCredential, SftpStore};
 
     let json = sftp_config(
         r#","port":2222,"privateKey":{"secret":"sftp-key","version":2},
            "directory":"/srv/export","prefix":"app/","framing":"object","encoding":"windows-1252",
-           "pollIntervalSecs":300,"afterCommit":"move","movePrefix":"done/""#,
+           "pollIntervalSecs":300,"readWhen":"immediately","afterCommit":"move","movePrefix":"done/""#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
@@ -4066,6 +4185,7 @@ fn an_sftp_source_loads_with_every_field() {
         prefix,
         poll_interval,
         start,
+        read_when,
         after_commit,
     } = listing_of(o)
     else {
@@ -4077,6 +4197,7 @@ fn an_sftp_source_loads_with_every_field() {
     assert_eq!(prefix, "app/");
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::Everything);
+    assert_eq!(*read_when, ReadWhen::Immediately);
     assert_eq!(
         *after_commit,
         AfterCommit::Move {
@@ -4097,20 +4218,20 @@ fn an_sftp_source_with_bad_access_is_refused() {
     let password = r#","password":"SFTP_PASSWORD""#;
     let json = sftp_config(password).replace(r#""host":"sftp.example.com""#, r#""host":" ""#);
     assert!(
-        refused_at(&json, "host", r#"source "l" names no host"#),
+        refused_at(&json, "host", r#"source "l" names no `host`"#),
         "{}",
         refusal(&json)
     );
     let json = sftp_config(password).replace(r#""username":"smeltr""#, r#""username":"""#);
     assert!(
-        refused_at(&json, "username", r#"source "l" names no username"#),
+        refused_at(&json, "username", r#"source "l" names no `username`"#),
         "{}",
         refusal(&json)
     );
     for credentials in ["", r#","password":"SFTP_PASSWORD","privateKey":"SFTP_KEY""#] {
         let json = sftp_config(credentials);
         assert!(
-            refused_at(&json, "password", "exactly one of password and privateKey"),
+            refused_at(&json, "password", "exactly one of `password` and `private key`"),
             "{credentials}: {}",
             refusal(&json)
         );
@@ -4132,10 +4253,10 @@ fn an_sftp_source_with_bad_access_is_refused() {
         );
     }
     let json = sftp_config(&format!(r#"{password},"port":0"#));
-    assert!(refused_at(&json, "port", "has port 0"), "{}", refusal(&json));
+    assert!(refused_at(&json, "port", "has `port` 0"), "{}", refusal(&json));
     let json = sftp_config(&format!(r#"{password},"port":70000"#));
     assert!(
-        refused_at(&json, "port", "has port 70000; name the server's port, 1 to 65535"),
+        refused_at(&json, "port", "has `port` 70000; name the server's port, 1 to 65535"),
         "{}",
         refusal(&json)
     );
@@ -4159,7 +4280,7 @@ fn sftp_destination_config(extra: &str) -> String {
 /// An SFTP destination writes the object formats into one directory, signing in as the SFTP source does.
 #[test]
 fn an_sftp_destination_loads_as_an_object_store() {
-    use smeltr::plan::topology::{Cloud, SftpCredential};
+    use smeltr::io::settings::{Cloud, SftpCredential};
 
     let json = sftp_destination_config(r#","directory":"/srv//inbox/","prefix":"fw/%Y/","format":"json""#);
     let system = load_str(&json).expect("must load");
@@ -4194,7 +4315,7 @@ fn an_sftp_destination_takes_no_storage_class_or_certificate_or_short_stall() {
     assert!(refusal(&sftp_destination_config(r#","stallAfterSecs":15"#)).is_empty());
     let json = sftp_destination_config("").replace(r#""username":"smeltr""#, r#""username":"""#);
     assert!(
-        refused_at(&json, "username", r#"destination "lake" names no username"#),
+        refused_at(&json, "username", r#"destination "lake" names no `username`"#),
         "{}",
         refusal(&json)
     );
@@ -4210,11 +4331,9 @@ fn azure_queue_config(extra: &str) -> String {
 }
 
 /// A Queue/Azure Blob source's queue URL, account and how many receives it allows a message.
-fn storage_queue_of(
-    o: &smeltr::plan::topology::ObjectSourceConfig,
-) -> (&str, &smeltr::plan::topology::AzureAccess, u32) {
+fn storage_queue_of(o: &smeltr::io::settings::ObjectSourceConfig) -> (&str, &smeltr::io::settings::AzureAccess, u32) {
     match &o.queue {
-        smeltr::plan::topology::ObjectQueue::StorageQueue {
+        smeltr::io::settings::ObjectQueue::StorageQueue {
             queue_url,
             access,
             max_deliveries,
@@ -4227,7 +4346,8 @@ fn storage_queue_of(
 /// line at a time, and moves a message to the poison queue on its sixth receive.
 #[test]
 fn a_minimal_azure_blob_queue_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Framing, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::plan::fields::SourceMeta;
 
     let json = azure_queue_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -4236,17 +4356,18 @@ fn a_minimal_azure_blob_queue_source_loads_with_the_defaults() {
     let (queue_url, access, max_deliveries) = storage_queue_of(o);
     assert_eq!(queue_url, "https://acme.queue.core.windows.net/blob-events");
     assert_eq!(access.account, "acme");
-    assert!(access.credential.is_none() && access.endpoint.is_none() && o.tls.is_none());
+    assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
     assert_eq!(max_deliveries, 5);
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::AZURE_BLOB_QUEUE);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::AZURE_BLOB_QUEUE);
     assert!(system.topology.named_secrets.is_empty());
 }
 
 #[test]
 fn an_azure_blob_queue_source_loads_with_every_field() {
-    use smeltr::plan::topology::{AzureCredential, Framing};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::AzureCredential;
 
     let json = azure_queue_config(
         r#","endpoint":"https://acme.blob.core.usgovcloudapi.net","authEndpoint":"https://login.microsoftonline.us",
@@ -4267,7 +4388,10 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
     );
     assert!(matches!(&access.credential, Some(AzureCredential::ClientSecret { client_id, .. }) if client_id == "c"));
     assert_eq!(max_deliveries, 2);
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -4277,7 +4401,7 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
 #[test]
 fn an_azure_blob_queue_source_with_bad_settings_is_refused() {
     let e = refusal(&azure_queue_config("").replace(r#""account":"acme","#, r#""account":" ","#));
-    assert!(e.contains(r#"source "q" names no account"#), "{e}");
+    assert!(e.contains(r#"source "q" names no `account`"#), "{e}");
     let e = refusal(&azure_queue_config(r#","accessKey":"KEY","sasToken":"SAS""#));
     assert!(e.contains("more than one credential"), "{e}");
     let e = refusal(&azure_queue_config(r#","tenantId":"t","clientSecret":"S""#));
@@ -4285,18 +4409,18 @@ fn an_azure_blob_queue_source_with_bad_settings_is_refused() {
     let e = refusal(&azure_queue_config(
         r#","authEndpoint":"https://login.microsoftonline.us""#,
     ));
-    assert!(e.contains("authEndpoint and no clientSecret"), "{e}");
+    assert!(e.contains("`auth endpoint` and no `client secret`"), "{e}");
     let e = refusal(&azure_queue_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     for n in ["0", "1001"] {
         let e = refusal(&azure_queue_config(&format!(r#","maxDeliveries":{n}"#)));
-        assert!(e.contains("maxDeliveries must be between 1 and 1000"), "{e}");
+        assert!(e.contains("`max deliveries` must be between 1 and 1000"), "{e}");
     }
     let e = refusal(&azure_queue_config(r#","visibilitySecs":0"#));
     assert!(e.contains("between 1 and 43200"), "{e}");
     let e = refusal(&azure_queue_config("").replace("https://acme.queue.core.windows.net/blob-events", "logs"));
     assert!(
-        e.contains(r#"has queueUrl "logs"; give a whole http:// or https:// URL"#),
+        e.contains(r#"has "logs", which is not a whole http:// or https:// URL"#),
         "{e}"
     );
     let long = "q".repeat(57);
@@ -4336,11 +4460,9 @@ fn gcs_pubsub_config(extra: &str) -> String {
 }
 
 /// A Pub/Sub/GCS source's subscription, Pub/Sub address and Google Cloud access.
-fn pubsub_of(
-    o: &smeltr::plan::topology::ObjectSourceConfig,
-) -> (&str, Option<&str>, &smeltr::plan::topology::GcsAccess) {
+fn pubsub_of(o: &smeltr::io::settings::ObjectSourceConfig) -> (&str, Option<&str>, &smeltr::io::settings::GcsAccess) {
     match &o.queue {
-        smeltr::plan::topology::ObjectQueue::PubSub {
+        smeltr::io::settings::ObjectQueue::PubSub {
             subscription,
             endpoint,
             access,
@@ -4353,7 +4475,8 @@ fn pubsub_of(
 /// and reads each object a line at a time.
 #[test]
 fn a_minimal_gcs_pubsub_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Framing, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::plan::fields::SourceMeta;
 
     let json = gcs_pubsub_config("");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -4362,16 +4485,16 @@ fn a_minimal_gcs_pubsub_source_loads_with_the_defaults() {
     let (subscription, endpoint, access) = pubsub_of(o);
     assert_eq!(subscription, "projects/acme/subscriptions/gcs-events");
     assert!(endpoint.is_none() && access.endpoint.is_none() && access.service_account_key.is_none());
-    assert!(o.tls.is_none());
+    assert!(system.topology.sources[0].tls.is_none());
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::GCS_PUB_SUB);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::GCS_PUB_SUB);
     assert!(system.topology.named_secrets.is_empty());
 }
 
 #[test]
 fn a_gcs_pubsub_source_loads_with_every_field() {
-    use smeltr::plan::topology::Framing;
+    use smeltr::io::framing::Framing;
 
     let json = gcs_pubsub_config(
         r#","pubsubEndpoint":"https://pubsub.example.com","endpoint":"https://storage.example.com",
@@ -4385,7 +4508,10 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
     assert_eq!(endpoint, Some("https://pubsub.example.com"));
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
     assert!(access.service_account_key.is_some());
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(600));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -4396,7 +4522,7 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
 fn a_gcs_pubsub_source_with_bad_settings_is_refused() {
     let named = "projects/acme/subscriptions/gcs-events";
     let e = refusal(&gcs_pubsub_config("").replace(named, " "));
-    assert!(e.contains(r#"source "g" names no subscription"#), "{e}");
+    assert!(e.contains(r#"source "g" names no `subscription`"#), "{e}");
     for short in [
         "gcs-events",
         "projects/acme/topics/gcs-events",
@@ -4408,9 +4534,9 @@ fn a_gcs_pubsub_source_with_bad_settings_is_refused() {
     let e = refusal(&gcs_pubsub_config(r#","visibilitySecs":601"#));
     assert!(e.contains("between 1 and 600"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","pubsubEndpoint":" ""#));
-    assert!(e.contains("empty pubsubEndpoint"), "{e}");
+    assert!(e.contains("empty `Pub/Sub endpoint`"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","endpoint":"""#));
-    assert!(e.contains("empty endpoint"), "{e}");
+    assert!(e.contains("empty `endpoint`"), "{e}");
     let e = refusal(&gcs_pubsub_config(r#","certificate":" ""#));
     assert!(e.contains("blank name"), "{e}");
     for unknown in [r#","bucket":"logs""#, r#","maxDeliveries":3"#] {
@@ -4437,7 +4563,7 @@ fn a_gcs_pubsub_source_over_plain_http_loads() {
 #[test]
 fn a_parquet_destination_writes_each_routes_own_record() {
     use smeltr::core::column::DataType;
-    let s3 = r#"{"id":"lake","type":"s3","bucket":"b","format":"parquet"}"#;
+    let s3 = r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}"#;
     let pipeline = |id: &str, field: &str, expr: &str| {
         format!(
             r#"{{"id":"{id}","name":"{id}","steps":[{{"id":"e","type":"eval","assignments":[{{"target":"{field}","expr":"{expr}"}}]}}]}}"#
@@ -4463,7 +4589,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         .unwrap()
         .id;
     let n = |route: u32| {
-        let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(route)] else {
+        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)] else {
             panic!("{:?}", compiled.records[&lake]);
         };
         fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
@@ -4475,7 +4601,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
 /// An open object's unclaimed fields are its `rest` column, so it cannot also name a field `rest`.
 #[test]
 fn a_parquet_record_naming_rest_beside_unclaimed_fields_does_not_compile() {
-    let s3 = r#"{"id":"lake","type":"s3","bucket":"b","format":"parquet"}"#;
+    let s3 = r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}"#;
     let pipeline = r#"{"id":"p","name":"p","steps":[
         {"id":"e","type":"eval","assignments":[{"target":"rest","expr":"1"}]},
         {"id":"j","type":"code","body":"Object.assign($, json(_raw));"}]}"#;
@@ -4494,7 +4620,7 @@ fn a_parquet_record_naming_rest_beside_unclaimed_fields_does_not_compile() {
 #[test]
 fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
     use smeltr::core::column::DataType;
-    let s3 = r#"{"id":"lake","type":"s3","bucket":"b","format":"parquet"}"#;
+    let s3 = r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}"#;
     let pipeline = r#"{"id":"p","name":"p","steps":[
         {"id":"e","type":"eval","assignments":[{"target":"smeltr.exception","expr":"1"}]}]}"#;
     let json = cfg(
@@ -4514,7 +4640,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .unwrap()
         .id;
     let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
-    let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(0)] else {
+    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)] else {
         panic!("{:?}", compiled.records[&lake]);
     };
     assert_eq!(
@@ -4523,20 +4649,28 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
     );
 }
 
-/// A row no route takes reaches a Parquet destination through the group's answer as `{_raw: str}`.
+/// A record no route takes reaches a Parquet destination through the group's answer with its source's record type:
+/// `{_raw: str}` for a source of text payloads, the declared fields for a SQL source.
 #[test]
-fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
+fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_record_type() {
     use smeltr::core::column::DataType;
-    let json = r#"{"version":1,
-        "sources":[{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-        "destinations":[{"id":"lake","type":"s3","bucket":"b","format":"parquet"}],
+    let json = format!(
+        r#"{{"version":1,
+        "sources":[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}},
+                   {{"id":"pg","type":"postgres","host":"db","database":"auth","user":"reader",
+                     "query":{EVENTS:?},"mode":{BY_TIME},
+                     "fields":[{{"name":"event_id","type":"i64"}},{{"name":"occurred_at","type":"datetime"}},
+                               {{"name":"user_name","type":"str"}},{{"name":"tags","type":"array<str>"}}]}}],
+        "destinations":[{{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}}],
         "pipelines":[],
         "routes":[],
-        "exceptions":{"kinds":{"Unmatched":{"deliver":["lake"]}}}}"#;
-    let system = load_str(json).expect("must load");
+        "exceptions":{{"kinds":{{"Unmatched":{{"deliver":["lake"]}}}}}}}}"#
+    );
+    let system = load_str(&json).expect("must load");
     let compiled = system
         .compile_topology()
         .unwrap_or_else(|e| panic!("{}", join_errors(&e)));
+    let id = |name: &str| system.topology.sources.iter().find(|s| s.name == name).unwrap().id;
     let lake = system
         .topology
         .destinations
@@ -4544,9 +4678,19 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
+    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))];
+    assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
     assert_eq!(
-        compiled.records[&lake][&None],
-        DataType::Struct(vec![("_raw".into(), DataType::Str)], false)
+        *of("pg"),
+        DataType::Struct(
+            vec![
+                ("event_id".into(), DataType::I64),
+                ("occurred_at".into(), DataType::DateTime),
+                ("tags".into(), DataType::Array(Box::new(DataType::Str))),
+                ("user_name".into(), DataType::Str),
+            ],
+            false
+        )
     );
 }
 
@@ -4560,10 +4704,10 @@ fn event_hubs_config(namespace: &str, extra: &str) -> String {
 }
 
 /// The Kafka source an Event Hubs source loads as.
-fn event_hubs_kafka(json: &str) -> smeltr::plan::topology::KafkaSourceConfig {
+fn event_hubs_kafka(json: &str) -> smeltr::io::settings::KafkaSourceConfig {
     let system = load_str(json).expect("must load");
     match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Kafka(k) => k.clone(),
+        smeltr::io::settings::SourceKind::Kafka(k) => k.clone(),
         other => panic!("expected a Kafka source, got {other:?}"),
     }
 }
@@ -4572,7 +4716,8 @@ fn event_hubs_kafka(json: &str) -> smeltr::plan::topology::KafkaSourceConfig {
 /// string, and called Event Hubs in its records and on the map.
 #[test]
 fn an_event_hubs_source_loads_as_a_kafka_source_signed_in_with_its_connection_string() {
-    use smeltr::plan::topology::{KafkaService, SecretRef, SourceMeta, StartPosition};
+    use smeltr::io::settings::{KafkaService, SecretRef, StartPosition};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = event_hubs_config("acme", "");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -4581,7 +4726,8 @@ fn an_event_hubs_source_loads_as_a_kafka_source_signed_in_with_its_connection_st
     assert_eq!(k.topics, ["insights-logs"]);
     assert_eq!(k.group_id, "smeltr");
     assert_eq!(k.start, StartPosition::Earliest);
-    assert!(k.stop.is_none() && k.tls.is_none());
+    assert!(k.stop.is_none());
+    assert!(load_str(&json).expect("must load").topology.sources[0].tls.is_none());
     assert_eq!(k.service, KafkaService::EventHubs);
     let mut literal = k.props.literal.clone();
     literal.sort();
@@ -4601,7 +4747,7 @@ fn an_event_hubs_source_loads_as_a_kafka_source_signed_in_with_its_connection_st
         )]
     );
     let system = load_str(&json).unwrap();
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::EVENT_HUBS);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::EVENT_HUBS);
     system.compile_topology().expect("must compile");
 }
 
@@ -4652,7 +4798,7 @@ fn event_hubs_destination_config(namespace: &str, extra: &str) -> String {
 /// connection string as the source is, and called Event Hubs on the map.
 #[test]
 fn an_event_hubs_destination_loads_as_a_kafka_destination_signed_in_with_its_connection_string() {
-    use smeltr::plan::topology::{Compression, DestinationKind, KafkaService, SecretRef};
+    use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SecretRef};
 
     for (namespace, brokers, protocol) in [
         ("acme", "acme.servicebus.windows.net:9093", "SASL_SSL"),
@@ -4667,9 +4813,9 @@ fn an_event_hubs_destination_loads_as_a_kafka_destination_signed_in_with_its_con
         };
         assert_eq!(k.brokers, brokers);
         assert_eq!(k.default_topic, "alerts");
-        assert_eq!(k.compression, Compression::Gzip);
+        assert_eq!(k.compression, Compression::Gzip(GzipLevel::Zlib(6)));
         assert_eq!(k.service, KafkaService::EventHubs);
-        assert!(k.tls.is_none());
+        assert!(system.topology.destinations[0].tls.is_none());
         let source = event_hubs_kafka(&event_hubs_config(namespace, ""));
         assert_eq!(k.props.literal, source.props.literal, "{namespace}");
         let used = k.props.literal.iter().find(|(key, _)| key == "security.protocol");
@@ -4711,7 +4857,7 @@ fn an_event_hubs_destination_without_its_settings_or_with_a_codec_it_refuses_is_
 }
 
 /// The Kafka properties an Event Hubs source signed in with `sign_in` loads with, sorted.
-fn event_hubs_signed_in(namespace: &str, sign_in: &str) -> smeltr::plan::topology::KafkaProps {
+fn event_hubs_signed_in(namespace: &str, sign_in: &str) -> smeltr::io::settings::KafkaProps {
     let json =
         event_hubs_config(namespace, sign_in).replace(r#","connectionString":"EVENTHUBS_CONNECTION_STRING""#, "");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -4724,7 +4870,7 @@ fn event_hubs_signed_in(namespace: &str, sign_in: &str) -> smeltr::plan::topolog
 /// Azure's public cloud by default, or wherever `authEndpoint` says.
 #[test]
 fn an_event_hubs_source_signs_in_as_a_service_principal() {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
 
     let principal = r#","tenantId":"t-1","clientId":"c-1","clientSecret":"EVENTHUBS_SECRET""#;
     let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -4812,7 +4958,7 @@ fn an_event_hubs_source_naming_a_managed_identity_signs_in_as_it() {
 /// An Event Hubs destination signs in as its source does, from the same fields.
 #[test]
 fn an_event_hubs_destination_signs_in_as_its_source_does() {
-    use smeltr::plan::topology::DestinationKind;
+    use smeltr::io::settings::DestinationKind;
 
     for sign_in in [
         r#","connectionString":"EVENTHUBS_CONNECTION_STRING""#,
@@ -4848,13 +4994,13 @@ fn an_event_hubs_sign_in_naming_two_credentials_or_part_of_a_principal_is_refuse
     let e = without(r#","tenantId":"t-1","clientId":"c-1""#);
     assert!(e.contains("part of a service principal"), "{e}");
     let e = without(r#","authEndpoint":"https://login.microsoftonline.us""#);
-    assert!(e.contains("no clientSecret"), "{e}");
+    assert!(e.contains("no `client secret`"), "{e}");
     let e = without(
         r#","tenantId":"t-1","clientId":"c-1","clientSecret":"EVENTHUBS_SECRET","authEndpoint":"https://login.microsoftonline.com/t-1""#,
     );
     assert!(e.contains("the sign-in host alone"), "{e}");
     let e = without(r#","tenantId":" ","clientId":"c-1","clientSecret":"EVENTHUBS_SECRET""#);
-    assert!(e.contains("empty tenantId"), "{e}");
+    assert!(e.contains("empty `tenant id`"), "{e}");
     let e = refusal(&event_hubs_destination_config("acme", r#","clientId":"c-1""#));
     assert!(e.contains("part of a service principal"), "{e}");
     let e = refusal(&event_hubs_config(
@@ -4865,7 +5011,7 @@ fn an_event_hubs_sign_in_naming_two_credentials_or_part_of_a_principal_is_refuse
     let e = without(r#","managedIdentityClientId":"writer""#);
     assert!(e.contains("a GUID"), "{e}");
     let e = without(r#","managedIdentityClientId":" ""#);
-    assert!(e.contains("empty managedIdentityClientId"), "{e}");
+    assert!(e.contains("empty `client id`"), "{e}");
 }
 
 /// One HTTP API source asking `url`, with `extra` spliced into its object.
@@ -4876,10 +5022,10 @@ fn http_api_config(url: &str, extra: &str) -> String {
     )
 }
 
-fn http_api(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topology::HttpApiConfig {
+fn http_api(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings::HttpApiConfig {
     match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Api(smeltr::plan::topology::ApiSourceConfig {
-            api: smeltr::plan::topology::Api::HttpApi(h),
+        smeltr::io::settings::SourceKind::Api(smeltr::io::settings::ApiSourceConfig {
+            api: smeltr::io::settings::Api::HttpApi(h),
             ..
         }) => h,
         other => panic!("expected an HTTP API source, got {other:?}"),
@@ -4889,7 +5035,9 @@ fn http_api(system: &smeltr::config_file::LoadedSystem) -> &smeltr::plan::topolo
 /// An HTTP API source needs only its URL: the answer is one record, read again every minute, with no headers.
 #[test]
 fn a_minimal_http_api_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{ApiRecords, SourceKind, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::SourceKind;
+    use smeltr::plan::fields::SourceMeta;
 
     let json = http_api_config("https://api.example/v1/status", "");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -4897,14 +5045,15 @@ fn a_minimal_http_api_source_loads_with_the_defaults() {
     system.compile_topology().expect("must compile");
     let h = http_api(&system);
     assert_eq!(h.url, "https://api.example/v1/status");
-    assert_eq!(h.records, ApiRecords::Body);
+    assert_eq!(h.framing, Framing::Object);
     assert!(!h.follow_links && h.since.is_none());
     assert!(h.headers.is_empty() && h.credentials.is_empty());
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Api(a) = kind else { unreachable!() };
     assert_eq!(a.poll_interval, std::time::Duration::from_secs(60));
-    assert!(a.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::HTTP_API.with_encoding(kind.encoding()));
+    assert!(source.tls.is_none());
+    assert_eq!(source.meta(), SourceMeta::HTTP_API.with_encoding(source.encoding));
     assert_eq!(
         kind.single_worker().as_deref(),
         Some("https://api.example/v1/status"),
@@ -4915,7 +5064,7 @@ fn a_minimal_http_api_source_loads_with_the_defaults() {
 /// A POST carries its body as written; a body on a GET is refused.
 #[test]
 fn an_http_api_source_posts_its_body() {
-    use smeltr::plan::topology::ApiMethod;
+    use smeltr::io::settings::ApiMethod;
 
     let json = http_api_config(
         "https://telemetry.example.com/api/v2/stream",
@@ -4946,19 +5095,20 @@ fn an_http_api_source_posts_its_body() {
 
 #[test]
 fn an_http_api_source_loads_with_every_field() {
-    use smeltr::plan::topology::{ApiRecords, ListStart, SecretRef};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{ListStart, SecretRef};
 
     let json = http_api_config(
         "https://api.example/v1/events?limit=500",
         r#","headers":{"Accept":"application/json"},
            "credentials":{"Authorization":{"secret":"api","version":3}},
-           "records":"array","recordsAt":"/data","followLinks":true,
+           "framing":"lines","followLinks":true,
            "sinceParam":"since","sinceOverlapSecs":30,"start":"new","pollIntervalSecs":15"#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     let h = http_api(&system);
-    assert_eq!(h.records, ApiRecords::Array("/data".into()));
+    assert_eq!(h.framing, Framing::Lines);
     assert!(h.follow_links);
     let since = h.since.as_ref().expect("since");
     assert_eq!(since.param, "since");
@@ -4980,12 +5130,17 @@ fn an_http_api_source_with_bad_settings_is_refused() {
     let at = "https://api.example/v1/events";
     for (url, extra, field, says) in [
         ("", "", "url", "names no url"),
-        ("api.example/events", "", "url", "give a whole http:// or https:// URL"),
+        (
+            "api.example/events",
+            "",
+            "url",
+            "which is not a whole http:// or https:// URL",
+        ),
         (
             "ftp://api.example/events",
             "",
             "url",
-            "give a whole http:// or https:// URL",
+            "which is not a whole http:// or https:// URL",
         ),
         (
             at,
@@ -4994,13 +5149,7 @@ fn an_http_api_source_with_bad_settings_is_refused() {
             "smeltr sets itself",
         ),
         (at, r#","headers":{"X-A":"one\ntwo"}"#, "headers", "line break"),
-        (
-            at,
-            r#","records":"array","recordsAt":"data""#,
-            "recordsAt",
-            "not a JSON pointer",
-        ),
-        (at, r#","recordsAt":"/data""#, "recordsAt", "does not read an array"),
+        (at, r#","fixedBytes":4"#, "fixedBytes", "only fixed framing reads"),
         (at, r#","pollIntervalSecs":0"#, "pollIntervalSecs", "at least 1"),
         (at, r#","sinceParam":"since date""#, "sinceParam", "letters, digits"),
         (
@@ -5009,8 +5158,13 @@ fn an_http_api_source_with_bad_settings_is_refused() {
             "sinceParam",
             "take it out of the URL",
         ),
-        (at, r#","sinceOverlapSecs":10"#, "sinceOverlapSecs", "no sinceParam"),
-        (at, r#","start":"new""#, "start", "no sinceParam"),
+        (
+            at,
+            r#","sinceOverlapSecs":10"#,
+            "sinceOverlapSecs",
+            "no `since parameter`",
+        ),
+        (at, r#","start":"new""#, "start", "no `since parameter`"),
         (at, r#","certificate":" ""#, "certificate", "blank name"),
         (
             "http://127.0.0.1/events",
@@ -5070,13 +5224,15 @@ fn okta_config(org: &str, extra: &str) -> String {
 /// An Okta source needs its org and its token; one worker reads the org's System Log, from what Okta lists first.
 #[test]
 fn an_okta_source_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Api, ApiSourceConfig, ListStart, SecretRef, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Api, ApiSourceConfig, ListStart, SecretRef, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = okta_config("https://acme.okta.com/", "");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Api(ApiSourceConfig {
         api: Api::OktaLogs(o),
         poll_interval,
@@ -5088,7 +5244,7 @@ fn an_okta_source_loads_with_the_defaults() {
     assert_eq!(o.org, "https://acme.okta.com");
     assert_eq!(o.start, ListStart::Everything);
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
-    assert_eq!(kind.meta(), SourceMeta::OKTA_LOGS.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::OKTA_LOGS.with_encoding(source.encoding));
     assert_eq!(
         kind.single_worker().as_deref(),
         Some("okta:https://acme.okta.com/api/v1/logs")
@@ -5107,7 +5263,12 @@ fn an_okta_source_with_bad_settings_is_refused() {
     let at = "https://acme.okta.com";
     for (org, extra, field, says) in [
         ("", "", "org", "names no org"),
-        ("acme.okta.com", "", "org", "give a whole http:// or https:// URL"),
+        (
+            "acme.okta.com",
+            "",
+            "org",
+            "which is not a whole http:// or https:// URL",
+        ),
         ("https://acme.okta.com/api/v1/logs", "", "org", "give its address alone"),
         ("https://acme.okta.com?x=1", "", "org", "give its address alone"),
         (at, r#","pollIntervalSecs":0"#, "pollIntervalSecs", "at least 1"),
@@ -5141,7 +5302,7 @@ fn okta_sign_in_config(sign_in: &str) -> String {
 /// A service app signs in with its client id and its private key in place of a token; its key id is optional.
 #[test]
 fn an_okta_source_signs_in_as_a_service_app() {
-    use smeltr::plan::topology::{Api, ApiSourceConfig, OktaSignIn, SecretRef, SourceKind};
+    use smeltr::io::settings::{Api, ApiSourceConfig, OktaSignIn, SecretRef, SourceKind};
 
     let key = SecretRef::LeaderStored {
         name: "okta-key".into(),
@@ -5194,12 +5355,12 @@ fn an_okta_source_with_a_muddled_sign_in_is_refused() {
         (
             format!("{token}{client}{key}"),
             "token",
-            "both a token and a service app",
+            "both a `token` and a service app",
         ),
-        (format!("{token}{key}"), "token", "both a token and a service app"),
-        (key.to_string(), "clientId", "give its clientId"),
-        (format!(r#","clientId":" "{key}"#), "clientId", "give its clientId"),
-        (client.to_string(), "privateKey", "as privateKey"),
+        (format!("{token}{key}"), "token", "both a `token` and a service app"),
+        (key.to_string(), "clientId", "give its `client id`"),
+        (format!(r#","clientId":" "{key}"#), "clientId", "give its `client id`"),
+        (client.to_string(), "privateKey", "as `private key`"),
         (format!("{token}{key_id}"), "keyId", "with no service app"),
     ] {
         let json = okta_sign_in_config(&sign_in);
@@ -5224,13 +5385,16 @@ const RECEIVER_TOKEN: &str = r#","tokens":{"ci":{"secret":"hook","version":1}}"#
 /// A receiver needs a port and a token: it listens on every address, takes POSTs at `/`, and reads each body whole.
 #[test]
 fn a_minimal_http_receiver_loads_with_the_defaults() {
-    use smeltr::plan::topology::{ApiRecords, Receiver, SourceKind, SourceMeta};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = http_receiver_config(8088, RECEIVER_TOKEN);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5238,28 +5402,29 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
         panic!("expected an HTTP receiver, got {:?}", r.receiver)
     };
     assert_eq!(h.path, "/");
-    assert_eq!(h.records, ApiRecords::Body);
+    assert_eq!(h.framing, Framing::Object);
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
     assert_eq!(r.tokens.len(), 1);
-    assert_eq!(r.max_request_bytes, 10 * 1024 * 1024);
+    assert_eq!(r.max_request_bytes, 64 * 1024 * 1024);
     assert!(!r.answer_after_delivery, "a request is answered once received");
-    assert_eq!(kind.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(source.encoding));
     assert_eq!(kind.single_worker(), None, "every worker of the group listens");
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
-        Some((smeltr::plan::topology::Transport::Tcp, r.listen))
+        Some((smeltr::io::settings::Transport::Tcp, r.listen))
     );
 }
 
 #[test]
 fn an_http_receiver_loads_with_every_field() {
-    use smeltr::plan::topology::{ApiRecords, Receiver, SourceKind};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let json = http_receiver_config(
         9000,
         &format!(
-            r#"{RECEIVER_TOKEN},"path":"/hooks/ci","records":"array",
-               "recordsAt":"/events","maxRequestBytes":2048,"answerAfterDelivery":true"#
+            r#"{RECEIVER_TOKEN},"path":"/hooks/ci","framing":"lines",
+               "maxRequestBytes":2048,"answerAfterDelivery":true"#
         ),
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -5271,7 +5436,7 @@ fn an_http_receiver_loads_with_every_field() {
         panic!("expected an HTTP receiver, got {:?}", r.receiver)
     };
     assert_eq!(h.path, "/hooks/ci");
-    assert_eq!(h.records, ApiRecords::Array("/events".into()));
+    assert_eq!(h.framing, Framing::Lines);
     assert_eq!(r.listen, "[::]:9000".parse().unwrap());
     assert_eq!(r.max_request_bytes, 2048);
     assert!(r.answer_after_delivery);
@@ -5302,12 +5467,12 @@ fn an_http_receiver_with_a_bad_address_path_or_size_is_refused() {
         8088,
         &format!(r#"{RECEIVER_TOKEN},"maxRequestBytes":1"#),
     ));
-    assert!(e.contains("maxRequestBytes is between"), "{e}");
+    assert!(e.contains("`request size` is at least 2048"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
-        &format!(r#"{RECEIVER_TOKEN},"recordsAt":"/events""#),
+        &format!(r#"{RECEIVER_TOKEN},"fixedBytes":4"#),
     ));
-    assert!(e.contains("does not read an array"), "{e}");
+    assert!(e.contains("only fixed framing reads"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
         &format!(r#"{RECEIVER_TOKEN},"path":"/in/*rest""#),
@@ -5324,7 +5489,7 @@ fn an_http_receiver_presents_its_certificate_as_a_server() {
     );
     assert_eq!(refusal(&json), "");
     let system = load_str(&json).expect("must load");
-    let tls = system.topology.sources[0].kind.tls().expect("a certificate");
+    let tls = system.topology.sources[0].tls.as_ref().expect("a certificate");
     assert_eq!(tls.side, smeltr::io::trust::Side::Server, "{tls:?}");
     assert!(
         !tls.trust_public,
@@ -5350,7 +5515,8 @@ fn two_receivers_on_one_port_are_refused() {
 /// An exporter sends every signal to one port, so OTLP receivers of different signals share one, served alike.
 #[test]
 fn otlp_receivers_of_different_signals_share_a_port() {
-    use smeltr::plan::topology::{Receiver, Signal, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::{Signal, SourceMeta};
 
     let otlp = |id: &str, signal: &str, extra: &str| {
         format!(r#"{{"id":"{id}","type":"otlpReceiver","port":4318{signal}{extra}{RECEIVER_TOKEN}}}"#)
@@ -5367,10 +5533,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
     let signals: Vec<_> = (system.topology.sources.iter())
         .map(|s| match &s.kind {
             SourceKind::Receiver(r) => match r.receiver {
-                Receiver::Otlp(signal) => (
-                    signal,
-                    s.kind.meta() == SourceMeta::otlp(signal).with_encoding(s.kind.encoding()),
-                ),
+                Receiver::Otlp(signal) => (signal, s.meta() == SourceMeta::otlp(signal).with_encoding(s.encoding)),
                 _ => panic!("{:?}", r.receiver),
             },
             other => panic!("{other:?}"),
@@ -5403,7 +5566,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
     ]));
     assert!(
         e.contains(
-            r#"source "b" shares port 4318 with source "a", which serves it; give both the same maxConnections, maxConnectionsPerSender and idleTimeoutSecs"#
+            r#"source "b" shares port 4318 with source "a", which serves it; give both the same `max connections`, `max connections per sender` and `idle timeout seconds`"#
         ),
         "{e}"
     );
@@ -5425,13 +5588,15 @@ const HEC_TOKEN: &str = r#","tokens":{"ci":{"token":{"secret":"hook","version":1
 /// A HEC receiver takes a port and a token, and serves Splunk's paths.
 #[test]
 fn a_minimal_hec_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = format!(r#"{{"version":1,"sources":[{{"id":"hec","type":"hecReceiver","port":8088{HEC_TOKEN}}}]}}"#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5443,17 +5608,17 @@ fn a_minimal_hec_receiver_loads() {
         "a token holds its senders unless it says otherwise"
     );
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::HEC_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::HEC_RECEIVER.with_encoding(source.encoding));
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
-        Some((smeltr::plan::topology::Transport::Tcp, r.listen))
+        Some((smeltr::io::settings::Transport::Tcp, r.listen))
     );
 }
 
 /// A token with acknowledgement gives its senders `ackId`s, as Splunk's `useACK` does.
 #[test]
 fn a_hec_token_with_acknowledgement_loads() {
-    use smeltr::plan::topology::{Receiver, SourceKind};
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let json = r#"{"version":1,"sources":[{"id":"hec","type":"hecReceiver","port":8088,"tokens":{
         "fluent":{"token":"FLUENT_TOKEN"},
@@ -5492,20 +5657,22 @@ fn a_receiver_refuses_a_field_it_does_not_know() {
 /// An OTLP receiver takes a port and a bearer token, and is held to what every receiver is.
 #[test]
 fn a_minimal_otlp_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, Signal, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::{Signal, SourceMeta};
 
     let json =
         format!(r#"{{"version":1,"sources":[{{"id":"otel","type":"otlpReceiver","port":4318{RECEIVER_TOKEN}}}]}}"#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Otlp(Signal::Logs)), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:4318".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::OTLP_LOGS.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::OTLP_LOGS.with_encoding(source.encoding));
     let e = refusal(r#"{"version":1,"sources":[{"id":"otel","type":"otlpReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
     assert!(e.contains("listens on port 0"), "{e}");
@@ -5514,7 +5681,8 @@ fn a_minimal_otlp_receiver_loads() {
 /// A Prometheus receiver takes a port and a bearer token, and is held to what every receiver is.
 #[test]
 fn a_minimal_prometheus_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json = format!(
         r#"{{"version":1,"sources":[{{"id":"prom","type":"prometheusReceiver","port":9090{RECEIVER_TOKEN}}}]}}"#
@@ -5522,15 +5690,16 @@ fn a_minimal_prometheus_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Prometheus), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:9090".parse().unwrap());
     assert_eq!(
-        kind.meta(),
-        SourceMeta::prometheus_receiver().with_encoding(kind.encoding())
+        source.meta(),
+        SourceMeta::prometheus_receiver().with_encoding(source.encoding)
     );
     let e = refusal(r#"{"version":1,"sources":[{"id":"prom","type":"prometheusReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
@@ -5540,20 +5709,25 @@ fn a_minimal_prometheus_receiver_loads() {
 /// An Elasticsearch receiver takes a port and a token, and is held to what every receiver is.
 #[test]
 fn a_minimal_elastic_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json =
         format!(r#"{{"version":1,"sources":[{{"id":"bulk","type":"elasticReceiver","port":9200{RECEIVER_TOKEN}}}]}}"#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Elastic), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:9200".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::ELASTIC_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(
+        source.meta(),
+        SourceMeta::ELASTIC_RECEIVER.with_encoding(source.encoding)
+    );
     let e = refusal(r#"{"version":1,"sources":[{"id":"bulk","type":"elasticReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
     assert!(e.contains("listens on port 0"), "{e}");
@@ -5601,14 +5775,16 @@ const S2S_TOKEN: &str = r#","tokens":{"uf-fleet":"S2S_TOKEN"}"#;
 /// An S2S receiver takes a port and a token, and breaks every sourcetype into an event per line.
 #[test]
 fn a_minimal_s2s_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, SecretRef, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SecretRef, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
     let json =
         format!(r#"{{"version":1,"sources":[{{"id":"forwarders","type":"s2sReceiver","port":9997{S2S_TOKEN}}}]}}"#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5621,11 +5797,11 @@ fn a_minimal_s2s_receiver_loads() {
         r.tokens,
         [("uf-fleet".to_string(), SecretRef::WorkerLocal("S2S_TOKEN".into()))]
     );
-    assert!(r.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::S2S_RECEIVER.with_encoding(kind.encoding()));
+    assert!(source.tls.is_none());
+    assert_eq!(source.meta(), SourceMeta::S2S_RECEIVER.with_encoding(source.encoding));
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
-        Some((smeltr::plan::topology::Transport::Tcp, r.listen))
+        Some((smeltr::io::settings::Transport::Tcp, r.listen))
     );
 }
 
@@ -5643,7 +5819,7 @@ fn an_s2s_receiver_that_answers_after_delivery_is_refused() {
 /// Each sourcetype named breaks into events where its line breaker breaks; the file is written back as it was given.
 #[test]
 fn a_full_s2s_receiver_loads_and_writes_back_as_it_was_given() {
-    use smeltr::plan::topology::{Receiver, SourceKind};
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let json = s2s_receiver_config(&format!(
         r#"{S2S_TLS},"maxRequestBytes":2048,
@@ -5665,7 +5841,10 @@ fn a_full_s2s_receiver_loads_and_writes_back_as_it_was_given() {
     assert_eq!(r.listen, "[::]:9997".parse().unwrap());
     assert_eq!(r.max_request_bytes, 2048);
     assert_eq!(r.tokens.len(), 2);
-    assert_eq!(r.tls.as_ref().unwrap().certificate.as_deref(), Some("s2s-tls"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("s2s-tls")
+    );
 
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).unwrap();
     let written = &serde_json::to_value(&file).unwrap()["sources"][0];
@@ -5677,7 +5856,7 @@ fn a_full_s2s_receiver_loads_and_writes_back_as_it_was_given() {
 /// takes no rule, and the file is written back as it was given.
 #[test]
 fn an_s2s_sourcetype_without_a_line_breaker_or_with_the_default_is_an_event_per_line() {
-    use smeltr::plan::topology::{Receiver, SourceKind};
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let json = s2s_receiver_config(&format!(
         r#"{S2S_TOKEN},"sourcetypes":{{"plain":{{}},"default":{{"lineBreaker":"([\\r\\n]+)"}},"xml":{{"lineBreaker":"</event>(\\s*)"}}}}"#
@@ -5709,7 +5888,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
     assert!(refused_at(
         &s2s_receiver_config(&format!(r#"{S2S_TOKEN},"maxRequestBytes":1"#)),
         "maxRequestBytes",
-        "maxRequestBytes is between"
+        "`request size` is at least 2048"
     ));
     assert!(refused_at(
         &s2s_receiver_config(r#","tokens":{" ":"S2S_TOKEN"}"#),
@@ -5739,7 +5918,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
 fn an_s2s_sourcetype_with_a_bad_line_breaker_or_name_is_refused() {
     let with = |sourcetypes: &str| s2s_receiver_config(&format!(r#"{S2S_TOKEN},"sourcetypes":{sourcetypes}"#));
     for (breaker, why) in [
-        (r#"" ""#, "names a blank lineBreaker pattern"),
+        (r#"" ""#, "names a blank `line breaker` pattern"),
         (r#""(""#, r#"ends an event where "(" matches, which is not a pattern"#),
         (
             r#""\\n""#,
@@ -5772,7 +5951,7 @@ fn an_s2s_sourcetype_with_a_bad_line_breaker_or_name_is_refused() {
 /// does.
 #[test]
 fn a_hec_receiver_takes_a_line_breaker_by_sourcetype() {
-    use smeltr::plan::topology::{Receiver, SourceKind};
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let with = |sourcetypes: &str| {
         format!(
@@ -5801,28 +5980,33 @@ fn a_hec_receiver_takes_a_line_breaker_by_sourcetype() {
 /// A syslog receiver takes a port and the networks its senders connect from, and serves plain TCP.
 #[test]
 fn a_minimal_syslog_receiver_loads() {
-    use smeltr::plan::topology::{Receiver, SourceKind, SourceMeta};
+    use smeltr::io::settings::{Receiver, SourceKind};
+    use smeltr::plan::fields::SourceMeta;
 
-    let json = r#"{"version":1,"sources":[{"id":"syslog","type":"syslogReceiver","port":1514,
+    let json = r#"{"version":1,"sources":[{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,
         "allowFrom":["10.0.0.0/8","192.0.2.7"]}]}"#;
     assert!(refusal(json).is_empty(), "{}", refusal(json));
     let system = load_str(json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
-    let Receiver::Syslog(syslog) = &r.receiver else {
+    let Receiver::Socket(syslog) = &r.receiver else {
         panic!("expected syslog, got {:?}", r.receiver)
     };
     let networks: Vec<String> = syslog.allow_from.iter().map(|n| n.to_string()).collect();
     assert_eq!(networks, ["10.0.0.0/8", "192.0.2.7/32"]);
     assert_eq!(r.listen, "[::]:1514".parse().unwrap());
-    assert!(r.tokens.is_empty() && r.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::SYSLOG_RECEIVER.with_encoding(kind.encoding()));
+    assert!(r.tokens.is_empty() && source.tls.is_none());
+    assert_eq!(
+        source.meta(),
+        SourceMeta::SOCKET_RECEIVER.with_encoding(source.encoding)
+    );
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
-        Some((smeltr::plan::topology::Transport::Tcp, r.listen))
+        Some((smeltr::io::settings::Transport::Tcp, r.listen))
     );
 
     let file: smeltr::config_file::FileConfig = serde_json::from_str(json).unwrap();
@@ -5836,7 +6020,9 @@ fn a_minimal_syslog_receiver_loads() {
 #[test]
 fn a_syslog_receiver_admits_by_network_or_certificate() {
     let syslog = |extra: &str| {
-        format!(r#"{{"version":1,"sources":[{{"id":"syslog","type":"syslogReceiver","port":1514{extra}}}]}}"#)
+        format!(
+            r#"{{"version":1,"sources":[{{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514{extra}}}]}}"#
+        )
     };
     assert!(refused_at(
         &syslog(""),
@@ -5860,13 +6046,13 @@ fn a_syslog_receiver_admits_by_network_or_certificate() {
     );
     let vouched = s2s_receiver_config(S2S_TLS).replace(
         r#""type":"s2sReceiver","port":9997"#,
-        r#""type":"syslogReceiver","port":6514"#,
+        r#""type":"socketReceiver","framing":"syslog","port":6514"#,
     );
     assert_eq!(refusal(&vouched), "", "mutual TLS admits without allowFrom");
     let json = format!(
         r#"{{"version":1,"sources":[
             {{"id":"forwarders","type":"s2sReceiver","port":1514{S2S_TOKEN}}},
-            {{"id":"syslog","type":"syslogReceiver","port":1514,"allowFrom":["10.0.0.0/8"]}}]}}"#
+            {{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"]}}]}}"#
     );
     let e = refusal(&json);
     assert!(
@@ -5879,11 +6065,11 @@ fn a_syslog_receiver_admits_by_network_or_certificate() {
 /// UDP, or where any line breaker is.
 #[test]
 fn a_syslog_receiver_takes_a_line_breaker_over_tcp() {
-    use smeltr::plan::topology::{Receiver, SourceKind};
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let syslog = |extra: &str| {
         format!(
-            r#"{{"version":1,"sources":[{{"id":"syslog","type":"syslogReceiver","port":1514,
+            r#"{{"version":1,"sources":[{{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,
             "allowFrom":["10.0.0.0/8"]{extra}}}]}}"#
         )
     };
@@ -5893,7 +6079,7 @@ fn a_syslog_receiver_takes_a_line_breaker_over_tcp() {
     let SourceKind::Receiver(r) = &system.topology.sources[0].kind else {
         panic!("a receiver")
     };
-    let Receiver::Syslog(syslog_config) = &r.receiver else {
+    let Receiver::Socket(syslog_config) = &r.receiver else {
         panic!("a syslog receiver")
     };
     let smeltr::io::framing::Framing::Syslog(line_breaker) = &syslog_config.framing else {
@@ -5906,8 +6092,8 @@ fn a_syslog_receiver_takes_a_line_breaker_over_tcp() {
 
     assert!(refused_at(
         &syslog(r#","transport":"udp","lineBreaker":"(\\x00)""#),
-        "lineBreaker",
-        r#"source "syslog" sets lineBreaker, which only TCP reads"#
+        "framing",
+        r#"source "syslog" sets a framing that only TCP reads"#
     ));
     assert!(refused_at(
         &syslog(r#","lineBreaker":"\\x00""#),
@@ -5921,7 +6107,7 @@ fn a_syslog_receiver_takes_a_line_breaker_over_tcp() {
 #[test]
 fn a_socket_receiver_takes_a_framing_over_tcp() {
     use smeltr::io::framing::{ByteOrder, Counts, Framing, LengthPrefix};
-    use smeltr::plan::topology::{Receiver, SourceKind, Transport};
+    use smeltr::io::settings::{Receiver, SourceKind, Transport};
 
     let socket = |extra: &str| {
         format!(
@@ -5970,12 +6156,12 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","transport":"udp","framing":"fixed","fixedBytes":16"#),
         "framing",
-        r#"source "raw" sets a framing, which only TCP reads"#
+        r#"source "raw" sets a framing that only TCP reads"#
     ));
     assert!(refused_at(
         &socket(r#","framing":"lengthPrefix""#),
         "lengthPrefix",
-        "give the length's size in bytes, and its offset if any, in lengthPrefix"
+        "give the length's size in bytes in `length size`, and its offset if any in `length offset`"
     ));
     assert!(refused_at(
         &socket(r#","framing":"lengthPrefix","lengthPrefix":{"bytes":9}"#),
@@ -5985,7 +6171,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","lengthPrefix":{"bytes":2}"#),
         "lengthPrefix",
-        "which only lengthPrefix framing reads"
+        "which only `lengthPrefix` framing reads"
     ));
     assert!(refused_at(
         &socket(r#","framing":"fixed","fixedBytes":0"#),
@@ -6000,7 +6186,7 @@ fn a_socket_receiver_takes_a_framing_over_tcp() {
     assert!(refused_at(
         &socket(r#","framing":"fixed""#),
         "fixedBytes",
-        "give how many bytes in fixedBytes"
+        "give how many bytes in `record size`"
     ));
 }
 
@@ -6010,11 +6196,11 @@ fn a_syslog_receiver_declares_its_encoding() {
     use smeltr::format::encoding::Encoding;
     let syslog = |extra: &str| {
         format!(
-            r#"{{"version":1,"sources":[{{"id":"syslog","type":"syslogReceiver","port":1514,
+            r#"{{"version":1,"sources":[{{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,
             "allowFrom":["10.0.0.0/8"]{extra}}}]}}"#
         )
     };
-    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].kind.encoding();
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
     assert_eq!(encoding(&syslog("")), Encoding::Auto);
     assert_eq!(
         encoding(&syslog(r#","encoding":"windows-1252""#)),
@@ -6027,12 +6213,35 @@ fn a_syslog_receiver_declares_its_encoding() {
     ));
 }
 
+/// An HTTP receiver and an HTTP API source detect each record's text encoding unless they declare one, as every source
+/// whose bytes may be any text does.
+#[test]
+fn the_http_sources_declare_their_encoding() {
+    use smeltr::format::encoding::Encoding;
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
+    let receiver = |extra: &str| http_receiver_config(8088, &format!("{RECEIVER_TOKEN}{extra}"));
+    let api = |extra: &str| http_api_config("https://api.example.com/events", extra);
+    for config in [&receiver as &dyn Fn(&str) -> String, &api] {
+        assert_eq!(encoding(&config("")), Encoding::Auto);
+        assert_eq!(
+            encoding(&config(r#","encoding":"windows-1252""#)),
+            Encoding::for_label("windows-1252").unwrap()
+        );
+        assert_eq!(encoding(&config(r#","encoding":"none""#)), Encoding::None);
+        assert!(refused_at(
+            &config(r#","encoding":"klingon""#),
+            "encoding",
+            "not a name smeltr knows"
+        ));
+    }
+}
+
 /// A syslog receiver may take UDP, and writes it back as given; it writes no transport for TCP, as absent is TCP.
 #[test]
 fn a_syslog_receiver_takes_udp() {
-    use smeltr::plan::topology::{Receiver, SourceKind, Transport};
+    use smeltr::io::settings::{Receiver, SourceKind, Transport};
 
-    let json = r#"{"version":1,"sources":[{"id":"syslog","type":"syslogReceiver","port":514,
+    let json = r#"{"version":1,"sources":[{"id":"syslog","type":"socketReceiver","framing":"syslog","port":514,
         "allowFrom":["10.0.0.0/8"],"transport":"udp"}]}"#;
     assert!(refusal(json).is_empty(), "{}", refusal(json));
     let system = load_str(json).expect("must load");
@@ -6041,7 +6250,7 @@ fn a_syslog_receiver_takes_udp() {
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
-    let Receiver::Syslog(syslog) = &r.receiver else {
+    let Receiver::Socket(syslog) = &r.receiver else {
         panic!("expected syslog, got {:?}", r.receiver)
     };
     assert_eq!(syslog.transport, Transport::Udp);
@@ -6071,7 +6280,7 @@ fn a_udp_syslog_receiver_admits_only_by_network() {
     let vouched = |extra: &str| {
         s2s_receiver_config(&format!(r#"{S2S_TLS},"transport":"udp"{extra}"#)).replace(
             r#""type":"s2sReceiver","port":9997"#,
-            r#""type":"syslogReceiver","port":6514"#,
+            r#""type":"socketReceiver","framing":"syslog","port":6514"#,
         )
     };
     assert!(refused_at(&vouched(""), "certificate", "takes UDP"));
@@ -6096,8 +6305,8 @@ fn syslog_receivers_share_a_port_only_across_transports() {
     let two = |first: &str, second: &str| {
         format!(
             r#"{{"version":1,"sources":[
-            {{"id":"a","type":"syslogReceiver","port":514,"allowFrom":["10.0.0.0/8"]{first}}},
-            {{"id":"b","type":"syslogReceiver","port":514,"allowFrom":["10.0.0.0/8"]{second}}}]}}"#
+            {{"id":"a","type":"socketReceiver","framing":"syslog","port":514,"allowFrom":["10.0.0.0/8"]{first}}},
+            {{"id":"b","type":"socketReceiver","framing":"syslog","port":514,"allowFrom":["10.0.0.0/8"]{second}}}]}}"#
         )
     };
     let across = two("", r#","transport":"udp""#);
@@ -6115,18 +6324,20 @@ fn syslog_receivers_share_a_port_only_across_transports() {
     );
 }
 
-/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets.
+/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets. It may
+/// read as many as it is set to.
 #[test]
 fn a_receiver_below_2048_bytes_is_refused() {
     let json = |bytes: u64| {
         format!(
             r#"{{"version":1,"sources":[
-                {{"id":"a","type":"syslogReceiver","port":514,"allowFrom":["10.0.0.0/8"],"maxRequestBytes":{bytes}}}]}}"#
+                {{"id":"a","type":"socketReceiver","framing":"syslog","port":514,"allowFrom":["10.0.0.0/8"],"maxRequestBytes":{bytes}}}]}}"#
         )
     };
     assert!(refusal(&json(2048)).is_empty(), "{}", refusal(&json(2048)));
     let e = refusal(&json(2047));
-    assert!(e.contains("maxRequestBytes is between 2048 and 67108864"), "{e}");
+    assert!(e.contains("`request size` is at least 2048"), "{e}");
+    assert!(refusal(&json(u64::MAX)).is_empty(), "{}", refusal(&json(u64::MAX)));
 }
 
 /// One PostgreSQL source reading `auth.events` by `mode`, its password in the leader's store, with `extra` spliced
@@ -6150,14 +6361,15 @@ const BY_TIME: &str = r#"{"type":"incrementing","position":["occurred_at","event
 #[test]
 fn a_postgres_source_loads_with_the_defaults() {
     use smeltr::core::column::DataType;
+    use smeltr::io::settings::{SecretRef, SourceKind, SqlDatabase};
     use smeltr::io::sql_source::{Mode, Position, Start};
-    use smeltr::plan::topology::{SecretRef, SourceKind, SqlDatabase};
 
     let json = postgres_config(EVENTS, BY_TIME, "");
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Sql(sql) = kind else {
         panic!("expected an SQL source, got {kind:?}")
     };
@@ -6182,7 +6394,7 @@ fn a_postgres_source_loads_with_the_defaults() {
     assert_eq!(sql.source.poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(&*sql.source.place, "db.internal:5432/auth");
     assert_eq!(
-        kind.meta().record_fields(),
+        source.meta().fields().map(|(n, t)| (n, t.clone())).collect::<Vec<_>>(),
         [
             ("event_id", DataType::I64),
             ("occurred_at", DataType::DateTime),
@@ -6209,7 +6421,7 @@ fn a_postgres_source_begins_where_its_start_says() {
 
     let start = |mode: &str| {
         let system = load_str(&postgres_config(EVENTS, mode, "")).expect("must load");
-        let smeltr::plan::topology::SourceKind::Sql(sql) = &system.topology.sources[0].kind else {
+        let smeltr::io::settings::SourceKind::Sql(sql) = &system.topology.sources[0].kind else {
             panic!("expected an SQL source")
         };
         let (Mode::Incrementing(p) | Mode::UpdatedAt(p)) = &sql.source.mode else {
@@ -6338,7 +6550,7 @@ fn a_postgres_source_with_bad_settings_is_refused() {
         (
             postgres_config(EVENTS, &start(r#""start":"from""#), ""),
             "mode",
-            "give startFrom",
+            "give the `start from` value",
         ),
         (
             postgres_config(EVENTS, &start(r#""startFrom":"2026-01-31T09:00:00Z""#), ""),
@@ -6395,7 +6607,7 @@ fn a_postgres_source_with_bad_settings_is_refused() {
         (
             postgres_config(EVENTS, BY_TIME, "").replace(r#"" db.internal ""#, r#"" ""#),
             "host",
-            "names no host",
+            "names no `host`",
         ),
         (postgres_config(EVENTS, BY_TIME, r#","port":0"#), "port", "port 0"),
         (
@@ -6457,7 +6669,7 @@ fn a_postgres_source_with_bad_settings_is_refused() {
 /// the worker is handed the credential it signs in with.
 #[test]
 fn an_http_api_source_signs_in_as_an_app() {
-    use smeltr::plan::topology::{AppProof, AppSignIn, SecretRef, TokenAt};
+    use smeltr::io::settings::{AppProof, AppSignIn, SecretRef, TokenAt};
 
     let json = http_api_config(
         "https://api.example/v1/events",
@@ -6520,28 +6732,28 @@ fn an_http_api_source_with_a_muddled_sign_in_is_refused() {
     let url = r#","tokenUrl":"https://idp.example/token""#;
     let issuer = r#","issuer":"https://idp.example""#;
     for (sign_in, field, says) in [
-        (format!("{secret}{url}"), "clientId", "no clientId"),
-        (format!(r#","clientId":" "{secret}{url}"#), "clientId", "no clientId"),
+        (format!("{secret}{url}"), "clientId", "no `client id`"),
+        (format!(r#","clientId":" "{secret}{url}"#), "clientId", "no `client id`"),
         (
             format!("{client}{url}"),
             "clientSecret",
-            "no clientSecret or privateKey",
+            "no `client secret` or `private key`",
         ),
         (
             format!("{client}{secret}{key}{url}"),
             "clientSecret",
-            "both a clientSecret and a privateKey",
+            "both a `client secret` and a `private key`",
         ),
         (
             format!(r#"{client}{secret}{url},"keyId":"k1""#),
             "keyId",
-            "with no privateKey",
+            "with no `private key`",
         ),
-        (format!("{client}{secret}"), "tokenUrl", "no tokenUrl or issuer"),
+        (format!("{client}{secret}"), "tokenUrl", "no `token URL` or `issuer`"),
         (
             format!("{client}{secret}{url}{issuer}"),
             "tokenUrl",
-            "both a tokenUrl and an issuer",
+            "both a `token URL` and an `issuer`",
         ),
         (
             format!(r#"{client}{secret},"issuer":"http://idp.example""#),
@@ -6580,7 +6792,7 @@ fn an_http_api_source_with_a_muddled_sign_in_is_refused() {
 /// networks.
 fn syslog_tls_config(extra: &str) -> String {
     format!(
-        r#"{{"version":1,"sources":[{{"id":"a","type":"syslogReceiver","port":6514,"certificate":"served"{extra}}}]}}"#
+        r#"{{"version":1,"sources":[{{"id":"a","type":"socketReceiver","framing":"syslog","port":6514,"certificate":"served"{extra}}}]}}"#
     )
 }
 
@@ -6590,16 +6802,14 @@ fn syslog_tls_config(extra: &str) -> String {
 #[test]
 fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
     use smeltr::io::senders::Fingerprint;
-    use smeltr::plan::topology::SourceKind;
+    use smeltr::io::settings::SourceKind;
 
     let sha256 = format!("sha-256{}", ":AB".repeat(32));
     let json = syslog_tls_config(&format!(r#","senderFingerprints":[" {} "]"#, sha256.to_lowercase()));
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
-    let SourceKind::Receiver(r) = &system.topology.sources[0].kind else {
-        unreachable!()
-    };
-    let senders = &r.tls.as_ref().expect("serves TLS").senders;
+    assert!(matches!(system.topology.sources[0].kind, SourceKind::Receiver(_)));
+    let senders = &system.topology.sources[0].tls.as_ref().expect("serves TLS").senders;
     assert_eq!(senders.fingerprints, [Fingerprint::parse(&sha256).unwrap()]);
     assert_eq!(senders.fingerprints[0].to_string(), sha256);
 
@@ -6609,10 +6819,16 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
     ));
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
-    let SourceKind::Receiver(r) = &system.topology.sources[0].kind else {
-        unreachable!()
-    };
-    assert_eq!(r.tls.as_ref().expect("serves TLS").senders.names, ["*.example.com"]);
+    assert!(matches!(system.topology.sources[0].kind, SourceKind::Receiver(_)));
+    assert_eq!(
+        system.topology.sources[0]
+            .tls
+            .as_ref()
+            .expect("serves TLS")
+            .senders
+            .names,
+        ["*.example.com"]
+    );
 
     let e = refusal(&syslog_tls_config(r#","senderFingerprints":["sha-256:AB:CD"]"#));
     assert!(
@@ -6643,7 +6859,7 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
 /// sender, and close idle connections. Over UDP, which holds no connection, the settings are refused.
 #[test]
 fn a_receiver_takes_connection_limits() {
-    use smeltr::plan::topology::{ConnectionLimits, SourceKind};
+    use smeltr::io::settings::{ConnectionLimits, SourceKind};
 
     let socket = |extra: &str| {
         format!(
@@ -6683,12 +6899,12 @@ fn a_receiver_takes_connection_limits() {
     assert!(refused_at(
         &socket(r#","maxConnections":0"#),
         "maxConnections",
-        "maxConnections is between 1 and"
+        "`max connections` is between 1 and"
     ));
     assert!(refused_at(
         &socket(r#","maxConnections":10,"maxConnectionsPerSender":11"#),
         "maxConnectionsPerSender",
-        "between 1 and its maxConnections, 10"
+        "between 1 and its `max connections`, 10"
     ));
     assert!(refused_at(
         &socket(r#","maxConnectionsPerSender":1000001"#),
@@ -6714,4 +6930,82 @@ fn a_receiver_takes_connection_limits() {
         ))),
         ""
     );
+}
+
+/// A destination that writes the record type loads its other keys setting: one column named `rest` where none is
+/// set, the column it names, or none. One that writes each row as egress made it refuses the setting.
+#[test]
+fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_written() {
+    use smeltr::io::settings::{DestinationKind, ObjectFormat};
+    use smeltr::plan::config::OtherKeys;
+    let objects = |extra: &str| {
+        let system = load_str(&s3_config(extra)).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let DestinationKind::Objects(o) = &system.topology.destinations[0].kind else {
+            panic!("an object destination")
+        };
+        o.format.clone()
+    };
+    assert!(matches!(
+        objects(r#","format":"parquet""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::default()
+    ));
+    assert!(matches!(
+        objects(r#","format":"avro","otherKeysColumn":"extra""#),
+        ObjectFormat::Avro { other_keys } if other_keys == OtherKeys::Column("extra".into())
+    ));
+    assert!(matches!(
+        objects(r#","format":"csv","otherKeys":"drop""#),
+        ObjectFormat::Csv { other_keys } if other_keys == OtherKeys::Drop
+    ));
+    assert!(matches!(
+        objects(r#","format":"parquet","otherKeys":"each""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::Each
+    ));
+    assert!(refused_at(
+        &s3_config(r#","otherKeys":"drop""#),
+        "otherKeys",
+        "only a format that writes the record type reads"
+    ));
+    let system = load_str(&iceberg_config(r#","otherKeys":"drop""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Drop);
+    let system = load_str(&iceberg_config(r#","otherKeys":"each""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Each);
+}
+
+/// A column for the other keys cannot be written under the name of a field the pipeline declares: the bundle does not
+/// compile.
+#[test]
+fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
+    let declares = r#"{"id":"p","name":"p","steps":[
+        {"type":"code","id":"c","body":"extra: str; Object.assign($, json(_raw));"}]}"#;
+    let json = cfg(
+        r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet","otherKeysColumn":"extra"}"#,
+        declares,
+        r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["lake"]}]}"#,
+    );
+    let errors = load_str(&json)
+        .expect("loads")
+        .compile_topology()
+        .expect_err("must not compile");
+    assert!(
+        format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
+        "{errors:?}"
+    );
+}
+
+/// An old Lookup step whose input or output is named like a keyword upgrades to code that compiles.
+#[test]
+fn an_old_lookup_step_with_keyword_names_upgrades_to_code_that_compiles() {
+    let json = r#"{
+      "version": 1,
+      "lookupTables": [{"id":"t1","type":"inline","headers":["k","v"],"rows":[["a","1"]]}],
+      "pipelines": [{
+        "id":"p1","name":"p1",
+        "steps":[
+          {"type":"code","id":"s0","body":"$[\"null\"] = \"a\";"},
+          {"type":"lookup","id":"s1","input":"$[\"null\"]","table":"t1","matchKind":"exact","multiplicity":"first",
+           "keyColumn":"k","outputs":[{"source":"v","field":"if","type":"i64"}]}]
+      }]
+    }"#;
+    assert_eq!(refusal(json), "");
 }

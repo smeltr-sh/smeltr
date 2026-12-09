@@ -2,7 +2,7 @@
 //! whose code steps build and read `Array`/`Struct` columns, JSON out.
 
 use smeltr::core::batch::Batch;
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use smeltr::core::column::{Column, DataType};
 use smeltr::core::error::ExceptionKind;
@@ -285,7 +285,7 @@ fn a_declared_key_of_a_shared_source_variant_is_each_rows() {
     smeltr::core::variant::put_key(&mut resource, "service.name");
     smeltr::core::variant::put_str(&mut resource, "api");
     smeltr::core::variant::end(&mut resource, open, 1);
-    let shared = Column::constant(Scalar::Variant(resource), 2);
+    let shared = Column::constant(Scalar::Variant(smeltr::core::variant::EncodedBuf::check(resource)), 2);
     b.put(
         slot_of(SourceMeta::OTLP_LOGS, "__source.resource"),
         shared,

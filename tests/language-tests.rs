@@ -12,12 +12,13 @@
 
 use serde_json::Value;
 use smeltr::core::buffer::BufferPool;
+use smeltr::core::column::DataType;
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::plan::compile::compile;
-use smeltr::plan::config::LookupSource;
+use smeltr::plan::config::{DeclaredField, LookupSource, LookupTable};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json_marked;
-use smeltr::plan::topology::SourceMeta;
 
 use crate::harness;
 use harness::*;
@@ -88,6 +89,14 @@ fn case(code: &str, input: &[&str], expect: Expect) {
     let codes = LookupSource::Inline {
         headers: vec!["code".into(), "message".into()],
         rows: vec![vec!["200".into(), "ok".into()], vec!["404".into(), "not found".into()]],
+    };
+    let codes = LookupTable {
+        source: codes,
+        fields: vec![DeclaredField {
+            name: "message".into(),
+            ty: DataType::Str,
+            time_source: None,
+        }],
     };
     p.lookup_tables.insert("codes".into(), Ok(codes));
     let plan = compile(&p, &SourceMeta::KAFKA);
@@ -228,18 +237,18 @@ cases! {
         [r#"{"t": "garbage"}"#], Rows(&[(r#"{"t": "garbage"}"#, Some(r#"t is "garbage", which could not convert to datetime in w"#))]);
 
     // -- a declaration types the name; `as` converts the value
-    o3_a_different_object_does_not_fit: r#"o = {a: 1}; o = {b: "x"};"#,
-        ["{}"], Error(&[r#"`{b: "x"}`"#, r#"`o: {b: str} = {b: "x"}`"#]);
+    o3_an_object_replaces_an_object: r#"o = {a: 1}; o = {b: "x"};"#,
+        ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
     o4_a_variant_needs_as: "Object.assign($, json(_raw)) o = {a: 1}; o = $.user;",
         [r#"{"user": 7}"#], Error(&["`o`", "`user as {a: i64}`"]);
     l1_a_plain_write_of_a_variant_needs_as: "x: i64 = 0; Object.assign($, json(_raw)) x = $.v;",
         [r#"{"v": "5"}"#], Error(&["`x`", "`v as i64`"]);
-    o5_an_open_value_needs_as: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs);"#,
-        ["{}"], Error(&["`fromEntries(pairs) as {a: i64}`", "`o: {...} = fromEntries(pairs)`"]);
+    o5_an_open_object_replaces_a_closed_one: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs);"#,
+        ["{}"], Rows(&[(r#"{"o": {"a": "5", "z": "y"}}"#, None)]);
     o6_as_converts_the_value: r#"o = {a: 1}; let pairs = [{key: "a", value: "5"}, {key: "z", value: "y"}]; o = fromEntries(pairs) as {a: i64};"#,
         ["{}"], Rows(&[(r#"{"o": {"a": 5}}"#, None)]);
-    o7_as_does_not_change_the_names_type: r#"o = {a: 1}; o = {b: "x"} as {b: str};"#,
-        ["{}"], Error(&["`o`", r#"`o: {b: str} = {b: "x"}`"#]);
+    o7_a_converted_object_replaces_an_object: r#"o = {a: 1}; o = {b: "x"} as {b: str};"#,
+        ["{}"], Rows(&[(r#"{"o": {"b": "x"}}"#, None)]);
 
     // -- a write adds a field
     a_write_adds_a_field_after_csv: r#"Object.assign($, csv(_raw, ["a", "b"])) c = 1;"#,
@@ -295,10 +304,10 @@ cases! {
         [r#"{"geo": {"loc.lat": 1.5}}"#], Rows(&[(r#"{"geo": {"loc": {"lat": 1.5}}}"#, None)]);
     split_dots_splits_keys_inside_an_open_object: "g: {...}; Object.assign($, json(_raw, {splitDots: true}))",
         [r#"{"g": {"a.b": 1}}"#], Rows(&[(r#"{"g": {"a": {"b": 1}}}"#, None)]);
-    csv_headers_are_keys: r#"Object.assign($, csv(_raw, ["src.ip", "bytes"]))"#,
-        ["1.2.3.4,10"], Rows(&[(r#"{"src.ip": "1.2.3.4", "bytes": "10"}"#, None)]);
-    csv_split_dots_nests_its_headers: r#"Object.assign($, csv(_raw, ["src.ip", "bytes"], {splitDots: true}))"#,
+    a_csv_header_is_a_path: r#"Object.assign($, csv(_raw, ["src.ip", "bytes"]))"#,
         ["1.2.3.4,10"], Rows(&[(r#"{"src": {"ip": "1.2.3.4"}, "bytes": "10"}"#, None)]);
+    a_csv_header_without_split_dots_is_one_key: r#"Object.assign($, csv(_raw, ["src.ip", "bytes"], {splitDots: false}))"#,
+        ["1.2.3.4,10"], Rows(&[(r#"{"src.ip": "1.2.3.4", "bytes": "10"}"#, None)]);
     a_grok_capture_name_is_a_path: r#"Object.assign($, grok(_raw, ["%{IP:src.ip}"]))"#,
         ["1.2.3.4"], Rows(&[(r#"{"src": {"ip": "1.2.3.4"}}"#, None)]);
     a_grok_capture_name_without_split_dots_is_one_key: r#"Object.assign($, grok(_raw, ["%{IP:src.ip}"], {splitDots: false}))"#,
@@ -359,6 +368,8 @@ cases! {
         [r#"{"a": "x"}"#], Rows(&[(r#"{"bad": true}"#, None)]);
     a_catch_binds_the_kind_and_the_message: r#"s: str; Object.assign($, json(_raw)) k: str = null; b: bool = false; try { n: i64 = parseInt(s); } catch (e) { k = e.kind; b = test(e.message, / in n$/); }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "k": "CoercionRefused", "b": true}"#, None)]);
+    a_decode_that_replaces_bytes_marks_the_row: r#"t = decode(encode("é", "windows-1252"), "utf-8");"#,
+        [r#"{}"#], Rows(&[(r#"{"t": "\ufffd"}"#, Some("held bytes that are not UTF-8, replaced with U+FFFD"))]);
     a_typed_catch_takes_a_kind_it_names: r#"s: str; Object.assign($, json(_raw)) m: str = null; try { n: i64 = parseInt(s); } catch (e: NaN | CoercionRefused) { m = "caught"; }"#,
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "m": "caught"}"#, None)]);
     a_typed_catch_passes_another_kind_to_the_policy: r#"s: str; Object.assign($, json(_raw)) m: str = null; try { n: i64 = parseInt(s); } catch (e: NaN) { m = "caught"; }"#,
@@ -376,7 +387,21 @@ cases! {
     a_catch_that_continues_leaves_the_next_catch_its_kinds: r#"a: i64; k: str = null; m: str = null; for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e: NaN) { k = e.kind; continue; } catch (f: UnparsableField) { m = f.kind; } }"#,
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#"_raw.a is "x", which could not parse as i64 in a"#))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null; b: bool = false; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
-        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"a": 2, "k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+        [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+    // With no prior value, `a` stays unwritten on the record the parse fails on.
+    a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);
+    a_failed_parse_merges_no_undeclared_key: r#"try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_keeps_a_deleted_key_out: r#"Object.assign($, json(_raw)) s: str = s; delete(b); try { Object.assign($, json(s)) } catch (e) { c = 1; }"#,
+        [r#"{"s": "{\"b\": 5,", "b": 1}"#, r#"{"s": "{\"b\": 5}", "b": 1}"#],
+        Rows(&[(r#"{"s": "{\"b\": 5,", "c": 1}"#, None), (r#"{"s": "{\"b\": 5}", "b": 5}"#, None)]);
+    a_failed_parse_in_a_loop_merges_no_undeclared_key: r#"for (let x of [1]) { try { Object.assign($, json(_raw)) } catch (e) { c = 1; } }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_in_a_tried_loop_merges_no_undeclared_key: r#"try { for (let x of [1]) { Object.assign($, json(_raw)) } } catch (e) { c = 1; }"#,
+        [r#"{"b": 5,"#, r#"{"b": 5}"#], Rows(&[(r#"{"c": 1}"#, None), (r#"{"b": 5}"#, None)]);
+    a_failed_parse_leaves_a_declared_field_its_prior: r#"a: i64 = 0; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#, r#"{"a": 5}"#], Rows(&[(r#"{"a": 0, "c": 1}"#, None), (r#"{"a": 5}"#, None)]);
     a_caught_exception_is_not_written: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e) { e.kind = "x"; }"#,
         [r#"{}"#], Error(&["`e.kind`"]);
     a_name_that_shadows_a_caught_exception_is_written: r#"s: str; Object.assign($, json(_raw)) m: i64 = 0; try { n: i64 = parseInt(s); } catch (e) { m = map([1], (e) => { e = e + 1; e })[0]; }"#,
@@ -492,9 +517,9 @@ cases! {
         [r#"{"s": "x"}"#], Rows(&[(r#"{"s": "x", "d": true, "m": "outer"}"#, None)]);
     a_parse_inside_an_expression_names_the_write: "s: str; Object.assign($, json(_raw)) x = json(s).a;",
         [r#"{}"#], Error(&["`x = json(…);`"]);
-    a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...rest($), b: 1};",
+    a_spread_of_a_call_names_the_value_first: "Object.assign($, json(_raw)) x = {...undeclared($), b: 1};",
         [r#"{"a": 1}"#], Error(&["`let v = …; {...v}`"]);
-    a_spread_takes_a_named_rest: "Object.assign($, json(_raw)) let r = rest($); x = {...r, b: 1}; $ = {x: x};",
+    a_spread_takes_a_named_undeclared: "Object.assign($, json(_raw)) let r = undeclared($); x = {...r, b: 1}; $ = {x: x};",
         [r#"{"a": 1}"#], Rows(&[(r#"{"x": {"a": 1, "b": 1}}"#, None)]);
     a_spread_is_no_statement: "{...json(_raw)}",
         [r#"{}"#], Error(&["write `Object.assign($, e)`"]);
@@ -512,10 +537,49 @@ cases! {
         [r#"{"f": true, "a": 1}"#, r#"{"f": false, "a": 1}"#], Rows(&[(r#"{"f": true}"#, None), (r#"{"f": false, "a": 1}"#, None)]);
     a_literal_takes_a_computed_key: r#"Object.assign($, json(_raw)) let p: str = $.p; t: str = {"6": "tcp", "17": "udp"}[p] ?? "other";"#,
         [r#"{"p": 6}"#, r#"{"p": 47}"#], Rows(&[(r#"{"p": 6, "t": "tcp"}"#, None), (r#"{"p": 47, "t": "other"}"#, None)]);
-    rest_is_the_unclaimed_fields: "a: i64; Object.assign($, kv(_raw)) r = rest($);",
+    undeclared_is_the_unclaimed_fields: "a: i64; Object.assign($, kv(_raw)) r = undeclared($);",
         ["a=1 b=2 c=3"], Rows(&[(r#"{"a": 1, "b": "2", "c": "3", "r": {"b": "2", "c": "3"}}"#, None)]);
-    a_closed_object_has_no_rest: "o = {a: 1}; r = rest(o);",
+    a_closed_object_has_no_undeclared: "o = {a: 1}; r = undeclared(o);",
         ["{}"], Error(&["`o`"]);
+    declared_is_the_fields: "a: i64; Object.assign($, kv(_raw)) d = declared($);",
+        ["a=1 b=2"], Rows(&[(r#"{"a": 1, "b": "2", "d": {"_raw": "a=1 b=2", "a": 1}}"#, None)]);
+    declared_drops_the_unclaimed_fields: "a: i64; Object.assign($, kv(_raw)) $ = declared($);",
+        ["a=1 b=2 c=3"], Rows(&[(r#"{"a": 1}"#, None)]);
+    declared_and_undeclared_move_the_unclaimed_fields: "a: i64; Object.assign($, kv(_raw)) more = undeclared($); $ = declared($);",
+        ["a=1 b=2 c=3"], Rows(&[(r#"{"a": 1, "more": {"b": "2", "c": "3"}}"#, None)]);
+    a_guarded_declared_drops_only_on_its_rows: "a: i64; f: bool; Object.assign($, json(_raw)) o: {x: i64, ...} = $.o; if (f) o = declared(o);",
+        [r#"{"a": 1, "f": true, "o": {"x": 1, "y": 2}}"#, r#"{"a": 1, "f": false, "o": {"x": 1, "y": 2}}"#],
+        Rows(&[(r#"{"a": 1, "f": true, "o": {"x": 1}}"#, None), (r#"{"a": 1, "f": false, "o": {"x": 1, "y": 2}}"#, None)]);
+    a_literal_takes_undeclared_as_a_value: "a: i64; Object.assign($, kv(_raw)) $ = {a: a, more: undeclared($)};",
+        ["a=1 b=2"], Rows(&[(r#"{"a": 1, "more": {"b": "2"}}"#, None)]);
+    a_guarded_root_write_runs_only_on_its_rows: "a: i64; f: bool; Object.assign($, json(_raw)) if (f) $ = declared($);",
+        [r#"{"a": 1, "f": true, "b": 2}"#, r#"{"a": 1, "f": false, "b": 2}"#],
+        Rows(&[(r#"{"a": 1, "f": true}"#, None), (r#"{"a": 1, "f": false, "b": 2}"#, None)]);
+    a_guarded_root_write_takes_known_keys: "a: i64; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: a, g: 1};",
+        [r#"{"a": 1, "f": true, "b": 2}"#, r#"{"a": 1, "f": false, "b": 2}"#],
+        Rows(&[(r#"{"a": 1, "g": 1}"#, None), (r#"{"a": 1, "f": false, "b": 2}"#, None)]);
+    a_guarded_root_write_of_unnamed_keys_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = undeclared($);",
+        [r#"{}"#], Error(&["nothing names"]);
+    a_guarded_root_parse_is_refused: "f: bool; Object.assign($, json(_raw)) if (f) $ = json(_raw);",
+        [r#"{}"#], Error(&["nothing names"]);
+    a_root_write_in_a_loop_keeps_each_leafs_type: "Object.assign($, json(_raw)) a = 1; for (let x of [1]) { $ = {_raw: _raw}; }",
+        [r#"{}"#], Rows(&[(r#"{}"#, None)]);
+    a_root_write_that_fails_in_a_try_writes_nothing: "a = 1; caught = false; try { $ = {b: parseInt(_raw), caught: caught}; } catch { caught = true; }",
+        ["x"], Rows(&[(r#"{"a": 1, "caught": true}"#, None)]);
+    a_root_write_in_a_loop_unshares_its_fields: "a = 1; b = a; for (let x of [1, 2]) { $ = {_raw: _raw, a: a + 1, b: b + 10}; }",
+        ["{}"], Rows(&[(r#"{"a": 3, "b": 21}"#, None)]);
+    a_guarded_root_write_keeps_the_records_key_on_rows_it_skips: "f: bool; Object.assign($, json(_raw)) if (f) $ = {b: 1};",
+        [r#"{"f": false, "b": 2}"#, r#"{"f": true, "b": 2}"#], Rows(&[(r#"{"f": false, "b": 2}"#, None), (r#"{"b": 1}"#, None)]);
+    a_guarded_root_write_under_a_value_is_refused: "a = \"x\"; f: bool; Object.assign($, json(_raw)) if (f) $ = {a: {b: 1}};",
+        [r#"{}"#], Error(&["`a` is a value here"]);
+    a_root_parse_in_a_try_is_refused: "a = 1; try { $ = json(_raw); } catch { }",
+        [r#"{}"#], Error(&["skip this `if`, loop or `try`"]);
+    a_guarded_object_write_keeps_the_objects_type: r#"f: bool; Object.assign($, json(_raw)) o = {a: 1}; if (f) { o = {a: "x"}; }"#,
+        [r#"{"f": true}"#], Error(&["to change the type of `o`"]);
+    a_root_write_replaces_the_records_types: r#"a: i64 = 1; $ = {a: "x"};"#,
+        ["{}"], Rows(&[(r#"{"a": "x"}"#, None)]);
+    undeclared_is_a_value: "a: i64; Object.assign($, kv(_raw)) b = $.undeclared().b;",
+        ["a=1 b=2"], Rows(&[(r#"{"a": 1, "b": "2"}"#, None)]);
     switch_is_an_if_chain: r#"Object.assign($, json(_raw)) c: str = $.c; switch (c) { case "a": x = 1; break; case "b": x = 2; break; default: x = 0; }"#,
         [r#"{"c": "a"}"#, r#"{"c": "z"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None), (r#"{"c": "z", "x": 0}"#, None)]);
 
@@ -535,13 +599,14 @@ cases! {
     a_switch_computes_its_subject_once: r#"n: i64; Object.assign($, json(_raw)) x: str = null; switch (n + 1) { case 2: x = "two"; break; case 3: x = "three"; break; default: x = "other"; }"#,
         [r#"{"n": 1}"#, r#"{"n": 2}"#, r#"{"n": 5}"#],
         Rows(&[(r#"{"n": 1, "x": "two"}"#, None), (r#"{"n": 2, "x": "three"}"#, None), (r#"{"n": 5, "x": "other"}"#, None)]);
-    switch_falls_through: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; y: i64 = 0; switch (c) { case "a": x = 1; case "b": y = 2; break; default: x = 9; }"#,
+    a_label_stacked_on_default_is_default_s: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "b": default: x = 2; }"#,
         [r#"{"c": "a"}"#, r#"{"c": "b"}"#, r#"{"c": "z"}"#],
-        Rows(&[
-            (r#"{"c": "a", "x": 1, "y": 2}"#, None),
-            (r#"{"c": "b", "x": 0, "y": 2}"#, None),
-            (r#"{"c": "z", "x": 9, "y": 0}"#, None),
-        ]);
+        Rows(&[(r#"{"c": "a", "x": 1}"#, None), (r#"{"c": "b", "x": 2}"#, None), (r#"{"c": "z", "x": 2}"#, None)]);
+    a_switch_takes_the_first_case_that_matches: r#"Object.assign($, json(_raw)) c: str = $.c; x: i64 = 0; switch (c) { case "a": x = 1; break; case "a": x = 2; break; }"#,
+        [r#"{"c": "a"}"#], Rows(&[(r#"{"c": "a", "x": 1}"#, None)]);
+    a_switch_where_every_case_returns_is_a_value: r#"Object.assign($, json(_raw)) c: str = $.c; function f(c: str): i64 { switch (c) { case "a": case "b": return 1; case "c": return 2; default: return 3; } } x = f(c);"#,
+        [r#"{"c": "b"}"#, r#"{"c": "c"}"#, r#"{"c": "z"}"#],
+        Rows(&[(r#"{"c": "b", "x": 1}"#, None), (r#"{"c": "c", "x": 2}"#, None), (r#"{"c": "z", "x": 3}"#, None)]);
     an_else_takes_one_statement_without_braces: r#"Object.assign($, json(_raw)) n: i64 = $.n; if (n > 1) x = "big"; else x = "small";"#,
         [r#"{"n": 2}"#, r#"{"n": 0}"#], Rows(&[(r#"{"n": 2, "x": "big"}"#, None), (r#"{"n": 0, "x": "small"}"#, None)]);
     kv_takes_its_separators: r#"Object.assign($, kv(_raw, {pairSep: ";", kvSep: ":"}))"#,
@@ -717,8 +782,6 @@ cases! {
         [r#"{"a": 1, "c": "x"}"#], Rows(&[(r#"{"c": 1}"#, None)]);
     a_csv_parse_in_a_loop_writes_the_record: r#"Object.assign($, json(_raw)) xs: array<str> = $.xs; for (let x of xs) { Object.assign($, csv(x, ["a"])) }"#,
         [r#"{"xs": ["1", "2"]}"#], Rows(&[(r#"{"xs": ["1", "2"], "a": "2"}"#, None)]);
-    a_capture_may_not_name_an_engine_field: r#"Object.assign($, grok(_raw, ["%{WORD:__live}"]))"#,
-        ["x"], Error(&["`__live`"]);
     a_parse_key_that_names_a_local_declares_it_again: r#"let status = "x"; Object.assign($, grok(_raw, ["%{INT:status}"]));"#,
         ["200"], Error(&["`status` is a local"]);
     a_json_key_leaves_a_local_of_its_name: r#"let status = "x"; Object.assign($, json(_raw)); s = status;"#,
@@ -748,7 +811,7 @@ cases! {
     r2_as_rounds_halves_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n = x as i64;"#,
         [r#"{"x": 0.5}"#, r#"{"x": 1.5}"#], Rows(&[(r#"{"x": 0.5, "n": 1}"#, None), (r#"{"x": 1.5, "n": 2}"#, None)]);
     r3_an_f64_out_of_range_refuses_the_row: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x as i64;"#,
-        [r#"{"x": 1e300}"#], Rows(&[(r#"{"x": 1e300}"#, Some(r#"x is 1e300, which could not convert to i64 in n"#))]);
+        [r#"{"x": 1e300}"#], Rows(&[(r#"{"x": 1e300}"#, Some(r#"x is 1e+300, which could not convert to i64 in n"#))]);
     r4_a_string_reads_a_number_then_rounds: r#"s: str; Object.assign($, json(_raw)) n: i64 = s as i64;"#,
         [r#"{"s": "2.5"}"#], Rows(&[(r#"{"s": "2.5", "n": 3}"#, None)]);
     r5_as_rounds_an_f64_product: r#"n: i64; Object.assign($, json(_raw)) f: f64 = n; m: i64 = (f * 1.25) as i64;"#,

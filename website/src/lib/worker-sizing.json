@@ -28,9 +28,9 @@
       "part": "Fetch queue",
       "kinds": ["kafka", "eventHubs"],
       "least": "4 MiB",
-      "most": "512 MiB",
+      "most": "16 MiB per transform thread, up to 4 GiB",
       "each": "source, plus as much again and half of it per broker in `brokers` for its client",
-      "what": "Records fetched and not yet in a batch. `fetchBytes` fixes it."
+      "what": "Records fetched and not yet in a batch."
     },
     {
       "id": "receiver",
@@ -40,15 +40,14 @@
         "hecReceiver",
         "otlpReceiver",
         "s2sReceiver",
-        "syslogReceiver",
         "socketReceiver",
         "prometheusReceiver",
         "elasticReceiver"
       ],
       "least": "one request",
-      "most": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Bodies being read and bodies admitted."
+      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from the shared memory for sources, and a request larger than the worker can hold is refused."
     },
     {
       "id": "objectRecord",
@@ -63,24 +62,27 @@
         "gcsPubSub"
       ],
       "least": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "The largest record it reads from an object."
+      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable."
     },
     {
       "id": "apiAnswer",
       "part": "Answer",
       "kinds": ["httpApi", "oktaLogs"],
-      "least": "512 MiB",
+      "least": "128 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Twice the largest answer it takes: a whole answer is held while it is cut into records."
+      "what": "Twice 64 MiB is reserved for it, since a whole answer is held while it is framed into payloads. A larger answer borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
-      "least": "256 MiB",
+      "least": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "The largest result one poll takes. A whole result is held while it is handed out; a larger one fails the poll."
+      "what": "A result of 64 MiB is reserved for it, since a whole result is held while it is handed out. A larger one borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "buffer",
@@ -96,26 +98,26 @@
         "prometheus"
       ],
       "least": "one batch",
-      "most": "what is left",
+      "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows sent and not yet acknowledged. Kafka holds twice its queue, for its client's own copy. `bufferBytes` fixes it."
+      "what": "Rows not yet delivered, and the copies of them on their way. A Kafka destination counts its client's copies. Every other destination here counts the copies each request makes of its rows, each at the rows' own size: four for OTLP and Prometheus remote_write, and three for the others. One batch is reserved for it. More borrows from the shared memory for destinations."
     },
     {
       "id": "senders",
       "part": "Senders",
-      "kinds": ["elasticsearch", "splunkHec", "http", "logAnalytics", "otlp"],
+      "kinds": ["elasticsearch", "splunkHec", "http", "logAnalytics", "otlp", "prometheus"],
       "least": "6 MiB",
       "each": "request it starts sending at once, `inFlight`",
-      "what": "Each request on its way, with its connection."
+      "what": "Each request on its way: its sender's thread and connection. The request's copies of its rows are counted in the queue."
     },
     {
       "id": "objectBuffer",
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
-      "least": "two batches",
-      "most": "what is left",
+      "least": "one batch",
+      "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet in the bucket, and as much again for the open files encoding and uploading them. `bufferBytes` fixes the queue."
+      "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. One batch is reserved for it. More borrows from the shared memory for destinations."
     }
   ]
 }

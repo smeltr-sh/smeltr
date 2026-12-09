@@ -32,36 +32,36 @@
   import Locked from './Locked.svelte';
   import SeparatorInput from './SeparatorInput.svelte';
   import ChipPicker from './ChipPicker.svelte';
+  import RangePicker from './RangePicker.svelte';
+  import { chartRange } from './map';
   import MoreIcon from './MoreIcon.svelte';
   import DisableIcon from './DisableIcon.svelte';
   import CrossButton from './CrossButton.svelte';
   import { glideTo } from './glide';
+  import { stepMoves } from './stepMoves.svelte';
   import FieldRow from './FieldRow.svelte';
   import RemoveFields from './RemoveFields.svelte';
+  import LookupOutputs from './LookupOutputs.svelte';
   import TypePicker from './TypePicker.svelte';
   import DatetimeFormat from './DatetimeFormat.svelte';
   import {
     STEP_LABELS,
     shownInto,
-    stepSummary,
+    stepFilter,
+    stepAction,
     MATCH_KINDS,
     MULTIPLICITIES,
     MULTIPLICITY_LABELS,
     type Step,
     type FieldSpec,
-    type LookupOutput,
-    type LookupOutputType,
     type PreviewError,
-    STR_OUTPUT,
     SPLIT_DOTS_DEFAULT,
     PARSER_FORMAT_NAMES,
     splitsDots,
     setSplitDots,
     declaredTypeGroups,
     isDeclared,
-    lookupTypeGroups,
     typeKey,
-    withTypeKey,
     OBJECT_FIELD_TYPE_GROUPS,
     dtoToDataType,
     declaredPath,
@@ -75,7 +75,13 @@
   import StepGlyph from './StepGlyph.svelte';
   import StateMark from './StateMark.svelte';
   import Ticked from './Ticked.svelte';
-  import type { GrokPatternDto, LookupTableDto, PreviewResult } from './api';
+  import {
+    getLookupColumns,
+    SHARED_SCOPE,
+    type GrokPatternDto,
+    type LookupTableDto,
+    type PreviewResult,
+  } from './api';
   import { sharedGrokSuggestions } from './grokPatterns';
   import { unfinishedRows } from './unfinished.svelte';
   import { editable } from './access';
@@ -89,6 +95,7 @@
     pipelineNames = {},
     sharedPipelineIds = new Set(),
     lookupTables = [],
+    sharedLookupTableIds = new Set(),
     grokPatterns = [],
     parsedFields,
     fixes = [],
@@ -113,6 +120,8 @@
     /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
     sharedPipelineIds?: Set<string>;
     lookupTables?: LookupTableDto[];
+    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
+    sharedLookupTableIds?: Set<string>;
     /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
     grokPatterns?: GrokPatternDto[];
     /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
@@ -142,11 +151,16 @@
 
   const readOnly = !editable();
   let step = $derived(steps[index]);
+  const { moves } = stepMoves(() => steps);
+  /** Holding the step's head picks it up, to drag it elsewhere. */
+  const handle = moves.holds(() => (readOnly ? null : step));
   let stepErrors = $derived(errorsByStep.get(step) ?? []);
   /** The plain messages every field's `errors` prop takes -- the substring
    * heuristic's fallback, kept for every error `assignmentIndex` cannot
    * place any more precisely than "somewhere in this step". */
   let stepErrorMessages = $derived(stepErrors.map((e) => e.message));
+  /** The step's first error the compiler places in its setting `field`, with where in the text it is. */
+  const placedIn = (field: string) => stepErrors.find((e) => e.field === field && e.span);
   let stepWarningMessages = $derived([
     ...new Set((warningsByStep.get(step) ?? []).map((e) => e.message)),
   ]);
@@ -210,43 +224,29 @@
 
   // -- lookup: column pickers ----------------------------------------------
   //
-  // A step picks a shared table by id. A csv/inline table's `headers` feed
-  // the column pickers; an mmdb table, or an unknown one, gets free text.
+  // A step picks a shared table by id. An inline table's headers are its
+  // columns; a file's are read from the file once the step names it. Until
+  // they are read, and for an unknown table, a column is typed.
   function tableOf(tableId: string): LookupTableDto | undefined {
     return lookupTables.find((t) => t.id === tableId);
   }
+
+  /** The columns read from a table's file, and the table they were read for: null where they could not be. */
+  let fileColumns: { table: LookupTableDto; columns: string[] | null } | null = $state(null);
+  $effect(() => {
+    if (step.type !== 'lookup') return;
+    const t = tableOf(step.table);
+    if (!t || t.type === 'inline' || !t.path || fileColumns?.table === t) return;
+    getLookupColumns(t, sharedLookupTableIds.has(t.id) ? SHARED_SCOPE : undefined).then(
+      (r) => (fileColumns = { table: t, columns: r.ok ? (r.columns ?? []) : null }),
+      () => (fileColumns = { table: t, columns: null }),
+    );
+  });
+
   function knownColumns(tableId: string): string[] | null {
     const t = tableOf(tableId);
-    return t && t.type !== 'mmdb' ? t.headers : null;
-  }
-
-  /** The table's columns with the key column first, so its row can be told apart. */
-  function orderedColumns(columns: string[], keyColumn: string): string[] {
-    return columns.includes(keyColumn)
-      ? [keyColumn, ...columns.filter((h) => h !== keyColumn)]
-      : columns;
-  }
-
-  /** Which parsers offer "split keys at dots". A CSV column's name is
-   * already a path, and the header text comes from it. */
-
-  /** A lookup output as `key` types it. */
-  function outputTyped(ty: LookupOutputType, key: TypeKey): LookupOutputType {
-    // The picker offers a lookup output only what `lookupTypeGroups` lists, each one value.
-    return withTypeKey(ty, key) as LookupOutputType;
-  }
-
-  /** A known column's row in the grid: `skip` leaves it out of the outputs, any type puts it in. */
-  function setColumnType(outputs: LookupOutput[], column: string, key: TypeKey) {
-    const i = outputs.findIndex((o) => o.source === column);
-    if (key === 'skip') {
-      if (i !== -1) outputs.splice(i, 1);
-    } else if (i === -1) {
-      const ty = outputTyped({ ...STR_OUTPUT }, key);
-      outputs.push({ source: column, field: column, default: '', ty });
-    } else {
-      outputs[i].ty = outputTyped(outputs[i].ty, key);
-    }
+    if (t?.type === 'inline') return t.headers;
+    return t && fileColumns?.table === t ? fileColumns.columns : null;
   }
 
   // The More menu, which holds the controls a narrow head folds away.
@@ -261,16 +261,8 @@
   function remove() {
     steps.splice(index, 1);
   }
-  function moveUp() {
-    if (index === 0) return;
-    const [s] = steps.splice(index, 1);
-    steps.splice(index - 1, 0, s);
-  }
-  function moveDown() {
-    if (index === steps.length - 1) return;
-    const [s] = steps.splice(index, 1);
-    steps.splice(index + 1, 0, s);
-  }
+  const moveUp = () => moves.aside(step, -1);
+  const moveDown = () => moves.aside(step, 1);
 
   /** Swaps a declared field with its neighbor. Only meaningful where position
    * is significant -- a CSV column's index -- so the caller only offers this
@@ -476,11 +468,15 @@
           <strong>Suggested</strong> from {#if p.result}<code>{open.sampleName}</code
             >{sampleRowCount === undefined ? '' : `, ${count(sampleRowCount, 'row')}`}{production
               ? ', and '
-              : ''}{/if}{#if production}production, {count(production.rows, 'row')}, last seen {ago(
+              : ''}{/if}{#if production}{p.result ? 'from ' : ''}production, {count(
+              production.rows,
+              'row',
+            )} over the last {chartRange(open.range).spoken}, last seen {ago(
               production.lastSeenMs / 1000,
             )}{/if}
         {/if}
       </span>
+      <RangePicker range={open.range} onpick={open.onRange} />
       {#if addable.length > 0}
         <button
           type="button"
@@ -566,11 +562,12 @@
   <div
     id={`step-${step.id}`}
     class="card if-card"
+    class:carried={moves.dragging === step}
     class:has-error={stepErrors.length > 0}
     class:paused-at={isPausedAt}
     class:not-run={notRun}
   >
-    <div class="card-head if-head">
+    <div class="card-head if-head" {@attach handle}>
       <span class="type-badge uppercase-label">
         <StepGlyph type="if" />
         If
@@ -582,6 +579,8 @@
             bind:value={step.condition}
             errors={stepErrorMessages}
             warnings={stepWarningMessages}
+            forced={placedIn('condition')?.message ?? null}
+            at={placedIn('condition')?.span ?? null}
             autocomplete="condition"
             ask={askAt?.({ step: step.id })}
             wrap
@@ -592,7 +591,7 @@
     </div>
     {@render stepErrorList()}
     <div class="branches">
-      <div class="branch">
+      <div class="branch" {@attach moves.shows(step.then)}>
         <div class="branch-label uppercase-label">then</div>
         <StepList
           steps={step.then}
@@ -601,6 +600,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}
@@ -617,7 +617,7 @@
           {recordBefore}
         />
       </div>
-      <div class="branch">
+      <div class="branch" {@attach moves.shows(step.else)}>
         <div class="branch-label uppercase-label">else</div>
         <StepList
           steps={step.else}
@@ -626,6 +626,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}
@@ -649,6 +650,7 @@
     id={`step-${step.id}`}
     class="card"
     class:open={expanded}
+    class:carried={moves.dragging === step}
     class:has-error={stepErrors.length > 0}
     class:comment-card={step.type === 'comment'}
     class:paused-at={isPausedAt}
@@ -657,7 +659,7 @@
   >
     <!-- The controls sit beside the button that opens the step: a button cannot hold
          another, and the More menu is one. -->
-    <div class="card-head">
+    <div class="card-head" {@attach handle}>
       <button
         class="expander"
         type="button"
@@ -670,7 +672,11 @@
           <StepGlyph type={step.type} />
           <span class="type-name">{STEP_LABELS[step.type]}</span>
         </span>
-        <span class="summary ellipsis">{stepSummary(step, pipelineNames)}</span>
+        <span class="summary ellipsis"
+          >{#if stepFilter(step) !== null}<span class="step-filter" title={stepFilter(step)}
+              ><span class="filter-text ellipsis">when {stepFilter(step)}</span>:</span
+            >{' '}{/if}{stepAction(step, pipelineNames)}</span
+        >
         {#if stepErrors.length > 0 || stepWarningMessages.length > 0}
           <StateMark state={stepErrors.length === 0 ? 'warning' : 'error'} size={15} />
         {/if}
@@ -678,15 +684,13 @@
       {#if stepCounts && (stepCounts.dropped > 0 || stepCounts.failed > 0)}
         <span class="counts">
           {#if stepCounts.dropped > 0}
-            <button type="button" class="count link-button" onclick={() => onCount(step, 'dropped')}
+            <button type="button" class="count link" onclick={() => onCount(step, 'dropped')}
               >&minus;{stepCounts.dropped} dropped</button
             >
           {/if}
           {#if stepCounts.failed > 0}
-            <button
-              type="button"
-              class="count failed link-button"
-              onclick={() => onCount(step, 'failed')}>{stepCounts.failed} failed</button
+            <button type="button" class="count failed link" onclick={() => onCount(step, 'failed')}
+              >{stepCounts.failed} failed</button
             >
           {/if}
         </span>
@@ -709,6 +713,8 @@
                 bind:value={step.filter}
                 errors={stepErrorMessages}
                 warnings={stepWarningMessages}
+                forced={placedIn('filter')?.message ?? null}
+                at={placedIn('filter')?.span ?? null}
                 autocomplete="condition"
                 ask={askAt?.({ step: step.id })}
                 wrap
@@ -749,6 +755,7 @@
                       errors={stepErrorMessages}
                       warnings={stepWarningMessages}
                       forced={assignmentError?.message ?? null}
+                      at={assignmentError?.span ?? null}
                       autocomplete="assignment"
                       ask={askAt?.({ step: step.id })}
                     />
@@ -780,6 +787,8 @@
                 bind:value={step.body}
                 errors={stepErrorMessages}
                 warnings={stepWarningMessages}
+                forced={placedIn('body')?.message ?? null}
+                at={placedIn('body')?.span ?? null}
                 autocomplete="code"
                 ask={askAt?.({ step: step.id })}
               />
@@ -791,6 +800,8 @@
                 bind:value={step.condition}
                 errors={stepErrorMessages}
                 warnings={stepWarningMessages}
+                forced={placedIn('condition')?.message ?? null}
+                at={placedIn('condition')?.span ?? null}
                 autocomplete="condition"
                 ask={askAt?.({ step: step.id })}
                 wrap
@@ -1231,9 +1242,8 @@
                       <code>{'{'}"geo.city": …{'}'}</code>. On, it splits into a path,
                       <code>{'{'}"geo": {'{'}"city": …{'}'}{'}'}</code>.
                     {:else if parserKind.type === 'csv'}
-                      Off by default for CSV: the column <code>src.ip</code> is one key,
-                      <code>{'{'}"src.ip": …{'}'}</code>. On, it splits into a path,
-                      <code>{'{'}"src": {'{'}"ip": …{'}'}{'}'}</code>.
+                      On by default for CSV: the column <code>src.ip</code> becomes
+                      <code>src: {'{'}ip: …{'}'}</code>. Off, <code>src.ip</code> is one key.
                     {:else if parserKind.type === 'keyValue'}
                       On by default for Key/value: <code>a.b=1</code> becomes
                       <code>a: {'{'}b: "1"{'}'}</code>, its only way to nest. Off,
@@ -1338,8 +1348,14 @@
 
               {#if columns}
                 <Field label="key / match column">
-                  <select bind:value={step.keyColumn}>
+                  <select
+                    bind:value={step.keyColumn}
+                    class:field-error={step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                  >
                     <option value="">(choose a column)</option>
+                    {#if step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                      <option value={step.keyColumn}>{step.keyColumn} (not in this table)</option>
+                    {/if}
                     {#each columns as h}
                       <option value={h}>{h}</option>
                     {/each}
@@ -1352,141 +1368,21 @@
               {/if}
             {/if}
 
-            {#if columns}
-              <div class="rows">
-                <div class="rows-label">
-                  <span class="field-name"
-                    >enrichment columns
-                    <Help label="enrichment columns">
-                      On a match, each column not typed <em>skip</em> is written onto the row as its output
-                      field. On a miss, the field gets its default on miss; a blank default is null.
-                    </Help></span
-                  >
-                </div>
-                <div class="output-header">
-                  <span>column</span>
-                  <span>output field</span>
-                  <span>type</span>
-                  <span>default on miss</span>
-                </div>
-                {#each orderedColumns(columns, step.keyColumn) as h, ci (ci)}
-                  {@const existing = step.outputs.find((o) => o.source === h)}
-                  {@const isKey = h === step.keyColumn}
-                  <div class="output-row" class:skipped={!existing}>
-                    <span class="output-col-name"
-                      >{h}{#if isKey}<span class="key-tag uppercase-label">key</span>{/if}</span
-                    >
-                    {#if existing}
-                      <Locked>
-                        <ValidatedField
-                          placeholder="output field name"
-                          schemaPaths
-                          bind:value={existing.field}
-                          errors={stepErrorMessages}
-                          warnings={stepWarningMessages}
-                        />
-                      </Locked>
-                    {:else}
-                      <input type="text" placeholder={h} disabled />
-                    {/if}
-                    <TypePicker
-                      value={existing ? typeKey(existing.ty) : 'skip'}
-                      groups={lookupTypeGroups(true)}
-                      disabled={readOnly}
-                      ariaLabel={`${h} type`}
-                      onpick={(key) => setColumnType(step.outputs, h, key)}
-                    />
-                    {#if existing && !isKey}
-                      <input
-                        disabled={readOnly}
-                        type="text"
-                        placeholder="null"
-                        bind:value={existing.default}
-                      />
-                    {:else}
-                      <span></span>
-                    {/if}
-                    {#if existing && existing.ty.kind === 'datetime'}
-                      {@const dt = existing.ty}
-                      <div class="fmt-row">
-                        <DatetimeFormat bind:format={dt.format} disabled={readOnly} />
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            {:else}
-              <div class="rows">
-                <div class="rows-label">
-                  <span class="field-name"
-                    >outputs
-                    <Help label="outputs">
-                      {#if isMmdb}
-                        On a match, each dotted path into the MMDB record, such as
-                        <code>country.iso_code</code>, is written onto the row as its output field.
-                      {:else}
-                        On a match, each table column is written onto the row as its output field.
-                      {/if}
-                      On a miss, the field gets its default; a blank default is null.
-                    </Help></span
-                  >
-                </div>
-                {#each step.outputs as o, i}
-                  <div class="row-pair">
-                    <input
-                      disabled={readOnly}
-                      type="text"
-                      placeholder={isMmdb ? 'country.iso_code' : 'column name'}
-                      bind:value={step.outputs[i].source}
-                    />
-                    <span class="eq">→︎</span>
-                    <Locked>
-                      <ValidatedField
-                        placeholder="field name"
-                        bind:value={step.outputs[i].field}
-                        errors={stepErrorMessages}
-                        warnings={stepWarningMessages}
-                      />
-                    </Locked>
-                    <TypePicker
-                      value={typeKey(o.ty)}
-                      groups={lookupTypeGroups(false)}
-                      disabled={readOnly}
-                      ariaLabel={`${o.field || 'output'} type`}
-                      onpick={(key) => (o.ty = outputTyped(o.ty, key))}
-                    />
-                    <input
-                      disabled={readOnly}
-                      type="text"
-                      placeholder="default on miss (blank = null)"
-                      bind:value={step.outputs[i].default}
-                    />
-                    {#if !readOnly}
-                      <CrossButton
-                        removes
-                        label="Remove output"
-                        onclick={() => step.outputs.splice(i, 1)}
-                      />
-                    {/if}
-                  </div>
-                  {#if o.ty.kind === 'datetime'}
-                    {@const dt = o.ty}
-                    <div class="fmt-row">
-                      <DatetimeFormat bind:format={dt.format} disabled={readOnly} />
-                    </div>
-                  {/if}
-                {/each}
-                {#if !readOnly}
-                  <button
-                    type="button"
-                    class="add-small"
-                    onclick={() =>
-                      step.outputs.push({ source: '', field: '', default: '', ty: STR_OUTPUT })}
-                    >+ output</button
-                  >
-                {/if}
-              </div>
-            {/if}
+            <Field label="write into">
+              {#snippet help()}
+                Where ticked values are written: inside this object, each at its path in the file.
+                With
+                <code>maxmind</code>, <code>city.names.en</code> becomes
+                <code>maxmind.city.names.en</code>. Blank, or <code>$</code>, writes them at the top
+                of the record.
+              {/snippet}
+              <ValidatedField
+                bind:value={step.into}
+                errors={stepErrorMessages}
+                warnings={stepWarningMessages}
+              />
+            </Field>
+            <LookupOutputs {step} {columns} table={tableOf(step.table)} {readOnly} />
           {:else if step.type === 'call'}
             <Field
               label="pipeline to inline here"
@@ -1538,6 +1434,11 @@
      chip, which ChipPicker draws. */
   /* At rest a step is its surface alone: `--field` on the panel draws it.
      Open, it takes its border and the accent rail down its leading edge. */
+  /* The step being dragged is lifted out of its list, and the gap where it would land opens to the height of its head. */
+  .card.carried {
+    display: none;
+  }
+
   .card {
     border: 1px solid transparent;
     border-radius: var(--radius-card);
@@ -1711,6 +1612,19 @@
   .count.failed {
     color: var(--error);
     font-weight: 600;
+  }
+
+  /* Dimmed as the Routes page dims a route's condition, so where the step runs reads apart from what it does. */
+  .step-filter {
+    color: var(--dim);
+  }
+
+  /* A long filter is cut short at 40% of the line, so the line still shows what the step does; the whole filter
+     shows on hover. */
+  .filter-text {
+    display: inline-block;
+    max-width: 40%;
+    vertical-align: bottom;
   }
 
   .summary {
@@ -1955,49 +1869,6 @@
     flex-direction: column;
     gap: 0.3rem;
     padding: 0 0.45rem 0.45rem;
-  }
-
-  .output-header,
-  .output-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, max-content) minmax(0, 1fr);
-    align-items: center;
-    gap: 0.5rem;
-  }
-
-  /* A skipped column keeps its row, dimmed, so setting a type brings it back where it was. */
-  .output-row.skipped .output-col-name,
-  .output-row.skipped input {
-    opacity: 0.55;
-  }
-
-  /* Body face, though it sits inside the mono column name: it labels the
-     value, it is not part of it. */
-  .key-tag {
-    margin-left: 0.35rem;
-    font-family: var(--font-body);
-  }
-
-  /* A datetime's format folds out under its row, so the grid keeps its columns. */
-  .fmt-row {
-    grid-column: 2 / -1;
-  }
-
-  .output-header {
-    font-size: var(--text-micro);
-    color: var(--dim);
-  }
-
-  .output-row input[type='text'] {
-    width: 100%;
-    box-sizing: border-box;
-  }
-
-  /* Its column can be narrower than the name, so a long one wraps in place. */
-  .output-col-name {
-    font-family: var(--mono);
-    font-size: var(--text-label);
-    overflow-wrap: anywhere;
   }
 
   .eq {

@@ -1,168 +1,43 @@
 //! The Prometheus destination's protocol (`io::remote_write`) over the HTTP core: what goes on the wire, what each
 //! answer means, and a store taking what it sends.
 
-use std::borrow::Cow;
+use smeltr::core::id::DestId;
+use smeltr::sync::Mutex;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
-use smeltr::io::http::{HttpDestination, Response, Transport, agent_config};
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::remote_write::{RemoteWrite, transport};
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Address, PrometheusDestinationConfig, RemoteWriteVersion};
+use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{HeldSecrets, PrometheusDestinationConfig, RemoteWriteVersion};
 
+use crate::harness::destination::send_and_wait;
 use crate::harness::receiver::free_loopback;
+use crate::harness::wait_until;
 use crate::live;
 
-mod wire {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct WriteRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub timeseries: Vec<TimeSeries>,
-        #[prost(message, repeated, tag = "3")]
-        pub metadata: Vec<MetricMetadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetricMetadata {
-        #[prost(enumeration = "MetricType", tag = "1")]
-        pub r#type: i32,
-        #[prost(string, tag = "2")]
-        pub metric_family_name: String,
-        #[prost(string, tag = "4")]
-        pub help: String,
-        #[prost(string, tag = "5")]
-        pub unit: String,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-    pub enum MetricType {
-        Unknown = 0,
-        Counter = 1,
-        Gauge = 2,
-        Histogram = 3,
-        GaugeHistogram = 4,
-        Summary = 5,
-        Info = 6,
-        Stateset = 7,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub exemplars: Vec<Exemplar>,
-        #[prost(message, repeated, tag = "4")]
-        pub histograms: Vec<Histogram>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Exemplar {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Label {
-        #[prost(string, tag = "1")]
-        pub name: String,
-        #[prost(string, tag = "2")]
-        pub value: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Histogram {
-        #[prost(oneof = "Count", tags = "1, 2")]
-        pub count: Option<Count>,
-        #[prost(double, tag = "3")]
-        pub sum: f64,
-        #[prost(sint32, tag = "4")]
-        pub schema: i32,
-        #[prost(double, tag = "5")]
-        pub zero_threshold: f64,
-        #[prost(oneof = "ZeroCount", tags = "6, 7")]
-        pub zero_count: Option<ZeroCount>,
-        #[prost(message, repeated, tag = "8")]
-        pub negative_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "9")]
-        pub negative_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "10")]
-        pub negative_counts: Vec<f64>,
-        #[prost(message, repeated, tag = "11")]
-        pub positive_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "12")]
-        pub positive_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "13")]
-        pub positive_counts: Vec<f64>,
-        #[prost(enumeration = "ResetHint", tag = "14")]
-        pub reset_hint: i32,
-        #[prost(int64, tag = "15")]
-        pub timestamp: i64,
-        #[prost(double, repeated, tag = "16")]
-        pub custom_values: Vec<f64>,
-    }
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub enum Count {
-        #[prost(uint64, tag = "1")]
-        Int(u64),
-        #[prost(double, tag = "2")]
-        Float(f64),
-    }
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub enum ZeroCount {
-        #[prost(uint64, tag = "6")]
-        Int(u64),
-        #[prost(double, tag = "7")]
-        Float(f64),
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct BucketSpan {
-        #[prost(sint32, tag = "1")]
-        pub offset: i32,
-        #[prost(uint32, tag = "2")]
-        pub length: u32,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-    pub enum ResetHint {
-        Unknown = 0,
-        Yes = 1,
-        No = 2,
-        Gauge = 3,
-    }
-}
+use crate::harness::remote_write::{self, span};
 
 fn config(url: &str) -> PrometheusDestinationConfig {
     PrometheusDestinationConfig {
-        url: url.to_string(),
+        address: Address::new(url),
         version: RemoteWriteVersion::V1,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
+        in_flight: 4,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
 /// A sample of `name` with `job` as its one attribute, at `time`, an ISO 8601 datetime as a row carries one.
 fn sample(name: &str, job: &str, value: f64, time: &str) -> OwnedRecord {
     let json = format!(r#"{{"time":"{time}","name":"{name}","value":{value:?},"attributes":{{"job":"{job}"}}}}"#);
-    OwnedRecord {
-        value: json.into_bytes(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
+    crate::harness::encoded(&Payload::RemoteWrite, &json)
 }
 
 type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -175,40 +50,53 @@ struct ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn post(&mut self, _path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push(body.to_vec());
+        self.sent.lock().push(body.to_vec());
         let status = self.answers.pop_front().expect("the script ran out");
+        // A store asking for less asks for a second's wait, so the wait it asked for can be counted.
+        let headers = match status {
+            429 | 503 => vec![("retry-after".to_string(), "1".to_string())],
+            _ => Vec::new(),
+        };
         Ok(Response {
             status,
-            headers: Vec::new(),
+            headers,
             body: format!("status {status}").into_bytes(),
         })
     }
 }
 
+fn builder() -> HttpDestinationBuilder<RemoteWrite> {
+    HttpDestinationBuilder::new(RemoteWrite::new(&config("http://unused"))).with_stall_after(Duration::from_secs(5))
+}
+
 fn scripted(statuses: &[u16]) -> (HttpDestination<RemoteWrite, ScriptedTransport>, Sent) {
+    scripted_by(statuses, builder())
+}
+
+/// A destination `b` builds, its one sender answering `statuses` in turn.
+fn scripted_by(
+    statuses: &[u16],
+    b: HttpDestinationBuilder<RemoteWrite>,
+) -> (HttpDestination<RemoteWrite, ScriptedTransport>, Sent) {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let transport = ScriptedTransport {
         answers: statuses.iter().copied().collect(),
         sent: Arc::clone(&sent),
     };
-    let d = HttpDestination::new(transport, RemoteWrite::new(&config("http://unused")))
-        .with_stall_after(Duration::from_secs(5));
-    (d, sent)
+    (b.with_senders(vec![transport], 1), sent)
 }
 
-/// Hands `rows` over as one batch, answered before `deliver` returns.
+/// Hands `rows` over as one batch, and waits for its answer.
 fn deliver<T: Transport>(
     d: &mut HttpDestination<RemoteWrite, T>,
     rows: Vec<OwnedRecord>,
 ) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, refused) = d.deliver(0, Cow::Owned(rows))?;
-    assert_eq!(dispatched, Dispatched::Complete);
-    Ok(refused)
+    send_and_wait(d, 0, rows)
 }
 
-fn decoded(body: &[u8]) -> wire::WriteRequest {
+fn decoded(body: &[u8]) -> remote_write::WriteRequest {
     let raw = snap::raw::Decoder::new().decompress_vec(body).unwrap();
-    wire::WriteRequest::decode(raw.as_slice()).unwrap()
+    remote_write::WriteRequest::decode(raw.as_slice()).unwrap()
 }
 
 /// A store refuses a request without naming the sample at fault, so the halves find it, and it alone is refused.
@@ -228,7 +116,7 @@ fn a_refused_request_is_split_to_the_sample_at_fault() {
             "{}",
             refused[0].reason
         );
-        assert_eq!(sent.lock().unwrap().len(), 5, "{status}");
+        assert_eq!(sent.lock().len(), 5, "{status}");
     }
 }
 
@@ -236,11 +124,21 @@ fn a_refused_request_is_split_to_the_sample_at_fault() {
 #[test]
 fn a_store_asking_to_wait_gets_the_request_again() {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let (d, sent) = scripted(&[503, 429, 204]);
-    let mut d = d.with_metrics(smeltr::metrics::MetricsHandle::new(registry.clone(), "egress-4"), 4);
+    let (mut d, sent) = scripted_by(
+        &[503, 429, 204],
+        builder().with_metrics(
+            smeltr::metrics::MetricsHandle::new(registry.clone(), "egress-4"),
+            DestId::new(4),
+        ),
+    );
     let rows = vec![sample("x", "a", 1.0, "2026-10-11T18:00:00.000000Z")];
+    // Each throttle hands the rows back with the wait the store asked for; egress sends them again after it.
+    for _ in 0..2 {
+        let throttled = deliver(&mut d, rows.clone()).unwrap_err();
+        assert_eq!(throttled.throttled_wait(), Some(Duration::from_secs(1)), "{throttled}");
+    }
     assert!(deliver(&mut d, rows).unwrap().is_empty());
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[0], sent[2]);
     let throttled = registry
@@ -249,44 +147,21 @@ fn a_store_asking_to_wait_gets_the_request_again() {
         .find(|s| s.key.name == "smeltr_destination_throttled_seconds_total")
         .expect("throttled time counted");
     assert!(throttled.key.labels.contains(&("destination", "4".to_string())));
-    // Two waits, the first two backoffs.
+    // The two waits the store asked for.
     assert!(
-        matches!(throttled.value, smeltr::metrics::MetricValue::FloatCounter(s) if s >= 0.6),
+        matches!(throttled.value, smeltr::metrics::MetricValue::FloatCounter(s) if s == 2.0),
         "{throttled:?}"
     );
-}
-
-/// A batch spanning several requests goes oldest first across them, so no request carries a sample older than one
-/// already sent, and a refusal still names its own row.
-#[test]
-fn a_batch_spanning_requests_goes_oldest_first() {
-    let (d, sent) = scripted(&[204, 400, 204]);
-    let mut d = d.with_max_request_bytes(1);
-    let rows = vec![
-        sample("x", "a", 3.0, "2026-10-11T18:00:03.000000Z"),
-        sample("x", "a", 2.0, "2026-10-11T18:00:02.000000Z"),
-        sample("x", "a", 1.0, "2026-10-11T18:00:01.000000Z"),
-    ];
-    let refused = deliver(&mut d, rows).unwrap();
-    let values: Vec<f64> = (sent.lock().unwrap().iter())
-        .flat_map(|body| decoded(body).timeseries)
-        .flat_map(|series| series.samples)
-        .map(|sample| sample.value)
-        .collect();
-    assert_eq!(values, [1.0, 2.0, 3.0]);
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].doc, 1);
 }
 
 /// A row that is no sample is refused at the destination, and the rest are sent.
 #[test]
 fn a_row_that_is_no_sample_is_refused_and_the_rest_are_sent() {
     let (mut d, sent) = scripted(&[204]);
-    let no_value = OwnedRecord {
-        value: br#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#.to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    };
+    let no_value = crate::harness::encoded(
+        &Payload::RemoteWrite,
+        r#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#,
+    );
     let refused = deliver(
         &mut d,
         vec![no_value, sample("x", "a", 2.0, "2026-10-11T18:00:00.000000Z")],
@@ -295,21 +170,13 @@ fn a_row_that_is_no_sample_is_refused_and_the_rest_are_sent() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].doc, 0);
     assert!(refused[0].reason.contains("value"), "{}", refused[0].reason);
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     assert_eq!(request.timeseries.len(), 1);
     assert_eq!(request.timeseries[0].samples[0].value, 2.0);
 }
 
 fn row(json: &str) -> OwnedRecord {
-    OwnedRecord {
-        value: json.as_bytes().to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
-}
-
-fn span(offset: i32, length: u32) -> wire::BucketSpan {
-    wire::BucketSpan { offset, length }
+    crate::harness::encoded(&Payload::RemoteWrite, json)
 }
 
 /// Exponential histograms, from a Prometheus receiver's record or an OTLP point's, go as native histograms, and
@@ -344,17 +211,12 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
         )),
     ];
     assert!(deliver(&mut d, rows).unwrap().is_empty());
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     assert_eq!(request.timeseries.len(), 2 + 6 + 4);
     let a = &request.timeseries[0].histograms[0];
     assert_eq!(
-        (a.count.clone(), a.zero_count.clone(), a.schema, a.reset_hint),
-        (
-            Some(wire::Count::Int(10)),
-            Some(wire::ZeroCount::Int(1)),
-            0,
-            wire::ResetHint::Unknown as i32
-        )
+        (a.count_int, a.count_float, a.zero_count_int, a.schema, a.reset_hint),
+        (Some(10), None, Some(1), 0, remote_write::ResetHint::Unknown as i32)
     );
     assert_eq!((a.sum, a.zero_threshold, a.timestamp), (20.5, 0.001, 1_791_741_600_000));
     assert_eq!(a.positive_spans, [span(1, 1), span(3, 2)]);
@@ -365,8 +227,8 @@ fn a_histogram_row_is_sent_as_a_native_or_a_classic_histogram() {
     );
     let b = &request.timeseries[1].histograms[0];
     assert_eq!(
-        (b.count.clone(), b.schema, b.reset_hint),
-        (Some(wire::Count::Float(2.5)), 8, wire::ResetHint::Gauge as i32)
+        (b.count_int, b.count_float, b.schema, b.reset_hint),
+        (None, Some(2.5), 8, remote_write::ResetHint::Gauge as i32)
     );
     // OTLP's buckets 4 and 5 at scale 10 are both 1 at scale 8, Prometheus's 2.
     assert_eq!(
@@ -426,7 +288,7 @@ fn a_series_mixing_samples_and_histograms_goes_oldest_first() {
         s("2026-10-11T18:00:01Z"),
     ];
     assert!(deliver(&mut d, rows).unwrap().is_empty());
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     let t0 = 1_791_741_600_000;
     let entries: Vec<(Vec<i64>, Vec<i64>)> = (request.timeseries.iter())
         .map(|s| {
@@ -446,7 +308,7 @@ fn a_series_mixing_samples_and_histograms_goes_oldest_first() {
     );
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::No as i32
+        remote_write::ResetHint::No as i32
     );
 }
 
@@ -481,7 +343,7 @@ fn a_histogram_prometheus_does_not_store_is_refused() {
         (0, "summary"),
         (1, "delta"),
         (2, "-5"),
-        (3, "NaN"),
+        (3, "field sum"),
         (4, "gauge histogram"),
         (5, "resetHint"),
         (6, "attribute le"),
@@ -489,15 +351,15 @@ fn a_histogram_prometheus_does_not_store_is_refused() {
         assert_eq!(*doc, at, "{reason}");
         assert!(reason.contains(why), "{reason}");
     }
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     assert_eq!(request.timeseries[0].histograms.len(), 1);
     assert_eq!(
         request.timeseries[0].histograms[0].reset_hint,
-        wire::ResetHint::Yes as i32
+        remote_write::ResetHint::Yes as i32
     );
 }
 
-fn exemplar_labels(e: &wire::Exemplar) -> Vec<(&str, &str)> {
+fn exemplar_labels(e: &remote_write::Exemplar) -> Vec<(&str, &str)> {
     e.labels.iter().map(|l| (l.name.as_str(), l.value.as_str())).collect()
 }
 
@@ -525,7 +387,7 @@ fn a_row_s_exemplars_are_sent_as_its_series_exemplars() {
         )),
     ];
     assert!(deliver(&mut d, rows).unwrap().is_empty());
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     assert_eq!(request.timeseries.len(), 3);
     let a = &request.timeseries[0];
     assert_eq!(a.samples.len(), 1);
@@ -576,7 +438,7 @@ fn an_exemplar_prometheus_would_not_store_is_left_out() {
         e(r#"[{"value":1,"traceId":7,"filteredAttributes":{"tags":[1]}}]"#),
     ];
     assert!(deliver(&mut d, rows).unwrap().is_empty());
-    let request = decoded(&sent.lock().unwrap()[0]);
+    let request = decoded(&sent.lock()[0]);
     let series = &request.timeseries[0];
     assert_eq!(series.samples.len(), 4);
     assert_eq!(series.exemplars.len(), 1);
@@ -607,19 +469,19 @@ fn each_family_s_metadata_is_sent_once() {
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].doc, 3);
     assert!(refused[0].reason.contains("\"table\""), "{}", refused[0].reason);
-    let request = decoded(&sent.lock().unwrap()[0]);
-    // The metadata row goes first in the batch, so its metadata is the family's.
+    let request = decoded(&sent.lock()[0]);
+    // The metadata row says the family's metadata over the point's description before it.
     assert_eq!(
         request.metadata,
         [
-            wire::MetricMetadata {
-                r#type: wire::MetricType::Counter as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::Counter as i32,
                 metric_family_name: "requests".into(),
                 help: "Requests served.".into(),
                 unit: "requests".into(),
             },
-            wire::MetricMetadata {
-                r#type: wire::MetricType::GaugeHistogram as i32,
+            remote_write::MetricMetadata {
+                r#type: remote_write::MetricType::GaugeHistogram as i32,
                 metric_family_name: "latency".into(),
                 help: String::new(),
                 unit: "seconds".into(),
@@ -671,7 +533,8 @@ fn every_request_is_remote_write_with_its_headers() {
     };
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let credentials = vec![("Authorization".to_string(), "Bearer t-123".to_string())];
-    let mut d = HttpDestination::new(transport(&c, &credentials, &agent), RemoteWrite::new(&c));
+    let mut d =
+        HttpDestinationBuilder::new(RemoteWrite::new(&c)).with_senders(vec![transport(&c, &credentials, &agent)], 1);
     let rows = vec![sample("up", "api", 1.0, "2026-10-11T18:00:00.250000Z")];
     assert!(deliver(&mut d, rows).unwrap().is_empty());
     let (head, body) = served.join().unwrap();
@@ -694,44 +557,6 @@ fn every_request_is_remote_write_with_its_headers() {
     assert_eq!((sample.value, sample.timestamp), (1.0, 1_791_741_600_250));
 }
 
-/// A remote_write 2.0 request as a store reads it, each string an index into `symbols`.
-mod wire_v2 {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(string, repeated, tag = "4")]
-        pub symbols: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        pub timeseries: Vec<TimeSeries>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<Metadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-        #[prost(int64, tag = "3")]
-        pub start_timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Metadata {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(uint32, tag = "3")]
-        pub help_ref: u32,
-        #[prost(uint32, tag = "4")]
-        pub unit_ref: u32,
-    }
-}
-
 /// A destination set to 2.0 sends 2.0's `Content-Type` and version, its labels from the request's table, a row's
 /// start time, and a family's metadata on its series.
 #[test]
@@ -742,7 +567,7 @@ fn a_2_0_destination_sends_2_0_with_metadata_on_each_series() {
         ..config(&url)
     };
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let mut d = HttpDestination::new(transport(&c, &[], &agent), RemoteWrite::new(&c));
+    let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&c)).with_senders(vec![transport(&c, &[], &agent)], 1);
     let rows = vec![
         row(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Requests served."}"#),
         row(
@@ -760,7 +585,7 @@ fn a_2_0_destination_sends_2_0_with_metadata_on_each_series() {
         assert!(head.contains(header), "{header} in {head}");
     }
     let raw = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
-    let request = wire_v2::Request::decode(raw.as_slice()).unwrap();
+    let request = remote_write::v2::Request::decode(raw.as_slice()).unwrap();
     let s = |at: u32| request.symbols[at as usize].as_str();
     assert_eq!(s(0), "");
     let [series] = &request.timeseries[..] else {
@@ -810,15 +635,13 @@ fn prometheus_stores_what_the_destination_sends() {
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
     let _prometheus = Container(name);
     let base = format!("http://{web}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while ureq::get(&format!("{base}/-/ready")).call().is_err() {
-        assert!(std::time::Instant::now() < deadline, "Prometheus never became ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    wait_until("Prometheus to be ready", Duration::from_secs(60), || {
+        ureq::get(&format!("{base}/-/ready")).call().is_ok()
+    });
 
     let c = config(&format!("{base}/api/v1/write"));
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let mut d = HttpDestination::new(transport(&c, &[], &agent), RemoteWrite::new(&c));
+    let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&c)).with_senders(vec![transport(&c, &[], &agent)], 1);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();

@@ -34,12 +34,14 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::util::Timeout;
+use smeltr::core::time::now_millis;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{KafkaService, KafkaSourceConfig, StartPosition, StopPosition};
+use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
+use smeltr::io::{BatchId, Source, SourceRecord};
 
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::{self, fake};
 use crate::live;
 
 const SEEDS: std::ops::Range<u64> = 0..8;
@@ -78,6 +80,7 @@ const COVERAGE: &[&str] = &[
     "several partitions",
     "start earliest",
     "start time",
+    "start latest",
     "a start moved over an older commit",
     "stop time",
     "an empty range",
@@ -195,6 +198,9 @@ enum Start {
     Earliest,
     /// Just before the record at this offset in every partition: records are stamped one second apart by offset.
     Time(i64),
+    /// The end of each partition when its group first places it. Only a source that names topics present from the
+    /// start has it, and nothing is written until it is placed, so it starts after each topic's first records.
+    Latest,
 }
 
 #[derive(Debug)]
@@ -276,7 +282,7 @@ impl Plan {
                         }
                     }
                 }
-                Spec {
+                let mut spec = Spec {
                     named,
                     patterns: pats,
                     group: usize::from(rng.chance(4)),
@@ -288,7 +294,11 @@ impl Plan {
                     },
                     moved: moves.chance(3),
                     stop: rng.chance(2).then(|| *rng.pick(&[2, 5, 40, 1_000_000])),
+                };
+                if !spec.named.is_empty() && moves.chance(4) {
+                    spec.start = Start::Latest;
                 }
+                spec
             })
             .collect();
 
@@ -382,18 +392,25 @@ impl Plan {
         })
     }
 
-    /// The offset source `s` starts every partition at.
-    fn start(&self, s: usize) -> i64 {
+    /// The offset source `s` starts partition `p` of topic `t` at.
+    fn start(&self, s: usize, t: usize, p: i32) -> i64 {
         match self.sources[s].start {
             Start::Earliest => 0,
             Start::Time(n) => n,
+            Start::Latest => self.topics[t].counts[p as usize] as i64,
         }
     }
 
-    /// What two sources must agree on to share a client. Every start here resets to the earliest.
-    fn client_key(&self, s: usize) -> (usize, usize, usize) {
+    /// What two sources must agree on to share a client. A latest start resets to the latest, every other to the
+    /// earliest.
+    fn client_key(&self, s: usize) -> (usize, usize, usize, bool) {
         let spec = &self.sources[s];
-        (spec.group, spec.brokers, spec.fetch_bytes)
+        (
+            spec.group,
+            spec.brokers,
+            spec.fetch_bytes,
+            matches!(spec.start, Start::Latest),
+        )
     }
 }
 
@@ -439,11 +456,7 @@ struct Broker {
 
 impl Broker {
     fn new(brokers: &str) -> Broker {
-        let base = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-            - 3_600_000;
+        let base = now_millis() - 3_600_000;
         Broker {
             // Idempotent, so each record lands at the offset written for it.
             producer: ClientConfig::new()
@@ -559,6 +572,9 @@ fn watermark(producer: &BaseProducer, topic: &str, p: i32) -> Result<i64, String
 
 // -- reading -------------------------------------------------------------------
 
+/// The last offset a batch read of each partition.
+type Through = HashMap<(String, i32), i64>;
+
 /// One source and what it has read.
 struct Reader {
     source: KafkaSource,
@@ -566,9 +582,9 @@ struct Reader {
     ever_kept: bool,
     /// The offset each partition must give next, once one has been read.
     next: HashMap<(String, i32), i64>,
-    /// Partitions revoked since their last record: the next may start over, where the group last committed.
-    revoked: HashSet<(String, i32)>,
-    /// Every offset handed to `commit`, per partition.
+    /// Batches not yet done, with the last offset each read of each partition.
+    held: Vec<(BatchId, Through)>,
+    /// Every offset a done batch read through, per partition: a partition revoked may start over at the next.
     committed: HashMap<(String, i32), Vec<i64>>,
     /// Records read per topic.
     read: BTreeMap<String, usize>,
@@ -594,44 +610,58 @@ impl Reader {
         bytes: usize,
         wait: Duration,
     ) -> Result<usize, String> {
-        let got = self
-            .source
-            .poll_batch(rows, bytes, wait)
+        let got = fake::poll(&mut self.source, rows, bytes, wait)
             .map_err(|e| format!("source {me}: poll_batch({rows}, {bytes}, {wait:?}) failed: {e}"))?;
         if got.len() > rows {
             return Err(format!("source {me}: asked for {rows} records, got {}", got.len()));
         }
-        for r in &got {
+        let mut through = HashMap::new();
+        for r in got.iter() {
             self.check(me, plan, written, r)?;
+            through.insert(
+                (
+                    r.text("__source.topic").unwrap().to_string(),
+                    crate::harness::partition(r),
+                ),
+                crate::harness::offset(r),
+            );
         }
-        for tp in self.source.take_revoked() {
-            self.revoked.insert((tp.topic.to_string(), tp.partition));
-        }
+        self.held.extend(got.ids.first().map(|&id| (id, through)));
         Ok(got.len())
     }
 
     fn check(&mut self, me: usize, plan: &Plan, written: &[Vec<usize>], r: &SourceRecord) -> Result<(), String> {
-        let at = format!("source {me} read {}/{}@{}", r.topic, r.partition, r.offset);
-        let Some(t) = plan.topics.iter().position(|t| *t.name == *r.topic) else {
+        let at = format!(
+            "source {me} read {}/{}@{}",
+            r.text("__source.topic").unwrap(),
+            crate::harness::partition(r),
+            crate::harness::offset(r)
+        );
+        let Some(t) = plan
+            .topics
+            .iter()
+            .position(|t| *t.name == *r.text("__source.topic").unwrap())
+        else {
             return Err(format!("{at}: not a topic of this seed"));
         };
         if !plan.wants(me, t) {
             return Err(format!("{at}: a topic it neither names nor matches"));
         }
         let topic = &plan.topics[t];
-        let Some(&count) = written[t].get(r.partition as usize) else {
+        let Some(&count) = written[t].get(crate::harness::partition(r) as usize) else {
             return Err(format!("{at}: no such partition"));
         };
-        if r.offset < 0 || r.offset as usize >= count {
+        if crate::harness::offset(r) < 0 || crate::harness::offset(r) as usize >= count {
             return Err(format!("{at}: only {count} records were written there"));
         }
-        let (payload, headers) = topic.record(r.partition, r.offset as usize);
+        let (payload, headers) = topic.record(crate::harness::partition(r), crate::harness::offset(r) as usize);
         if r.bytes() != Some(payload.as_slice()) {
             return Err(format!("{at}: not the record written there"));
         }
         let kept = Some(headers.unwrap_or_default());
-        match &r.headers {
-            Some(_) if r.headers != kept => return Err(format!("{at}: headers {:?}, written {kept:?}", r.headers)),
+        let read = harness::headers(r);
+        match &read {
+            Some(_) if read != kept => return Err(format!("{at}: headers {read:?}, written {kept:?}")),
             Some(_) if !self.ever_kept => return Err(format!("{at}: headers before they were ever asked for")),
             None if self.keep => return Err(format!("{at}: no headers while they are asked for")),
             None if self.ever_kept && kept.as_ref().is_some_and(|h| !h.is_empty()) => {
@@ -641,49 +671,43 @@ impl Reader {
             _ => {}
         }
         if let Some(stop) = plan.sources[me].stop
-            && r.offset >= stop
+            && crate::harness::offset(r) >= stop
         {
             return Err(format!("{at}: at or past its stop {stop}"));
         }
-        let key = (r.topic.to_string(), r.partition);
-        let start = plan.start(me);
-        if self.revoked.remove(&key) {
+        let key = (
+            r.text("__source.topic").unwrap().to_string(),
+            crate::harness::partition(r),
+        );
+        let start = plan.start(me, t, crate::harness::partition(r));
+        let want = self.next.get(&key).copied().unwrap_or(start);
+        if crate::harness::offset(r) != want {
+            // Only a revoke starts a partition over, at its start or past a commit.
             let mut allowed: Vec<i64> = vec![start];
             allowed.extend(self.committed.get(&key).into_iter().flatten().map(|c| c + 1));
-            if !allowed.contains(&r.offset) {
+            if !allowed.contains(&crate::harness::offset(r)) {
                 return Err(format!(
-                    "{at}: after a revoke it starts over at its start or a commit, one of {allowed:?}"
+                    "{at}: the next record there is {want}, or after a revoke one of {allowed:?}"
                 ));
             }
-        } else {
-            let want = self.next.get(&key).copied().unwrap_or(start);
-            if r.offset != want {
-                return Err(format!("{at}: the next record there is {want}"));
-            }
         }
-        self.next.insert(key, r.offset + 1);
-        *self.read.entry(r.topic.to_string()).or_default() += 1;
+        self.next.insert(key, crate::harness::offset(r) + 1);
+        *self
+            .read
+            .entry(r.text("__source.topic").unwrap().to_string())
+            .or_default() += 1;
         self.bytes += payload.len();
         Ok(())
     }
 
-    /// Commits the last offset read of each partition it owns.
+    /// Marks every batch it holds done.
     fn commit(&mut self, me: usize) -> Result<(), String> {
-        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
-        let mut offsets = CommitMap::new();
-        for (key, next) in &self.next {
-            if owned.contains(key) && !self.revoked.contains(key) {
-                offsets.insert(TopicPartition::new(Arc::from(key.0.as_str()), key.1), next - 1);
-            }
+        let held = std::mem::take(&mut self.held);
+        let done: Vec<BatchId> = held.iter().map(|(id, _)| *id).collect();
+        for (key, offset) in held.into_iter().flat_map(|(_, through)| through) {
+            self.committed.entry(key).or_default().push(offset);
         }
-        let answer = self.source.commit(&offsets);
-        for (tp, offset) in &offsets {
-            self.committed
-                .entry((tp.topic.to_string(), tp.partition))
-                .or_default()
-                .push(*offset);
-        }
-        answer.map_err(|e| format!("source {me}: commit of {offsets:?} failed: {e}"))
+        (self.source.commit(&done)).map_err(|e| format!("source {me}: commit of batches {done:?} failed: {e}"))
     }
 }
 
@@ -747,15 +771,14 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 .collect();
             let config = KafkaSourceConfig {
                 service: KafkaService::Kafka,
-                encoding: Encoding::Auto,
                 fetch_bytes: spec.fetch_bytes,
                 brokers: brokers[spec.brokers].clone(),
                 topics,
                 group_id: groups[spec.group].clone(),
-                tls: None,
                 start: match spec.start {
                     Start::Earliest => StartPosition::Earliest,
                     Start::Time(n) => StartPosition::Timestamp(stamp(broker.base, n as usize) - 500),
+                    Start::Latest => StartPosition::Latest,
                 },
                 stop: spec
                     .stop
@@ -766,20 +789,42 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 props: Default::default(),
                 avro: None,
             };
-            let source = KafkaSource::open(&config, &Default::default(), &clients)
+            let source = KafkaSource::open(&config, None, &Default::default(), &clients)
                 .map_err(|e| format!("source {s} did not open: {e}"))?;
             readers.push(Reader {
                 source,
                 keep: false,
                 ever_kept: false,
                 next: HashMap::new(),
-                revoked: HashSet::new(),
+                held: Vec::new(),
                 committed: HashMap::new(),
                 read: BTreeMap::new(),
                 bytes: 0,
                 headers_dropped_then_read: false,
                 headers_read: false,
             });
+        }
+
+        // A latest start is the end its group first places a partition at, so nothing is written until then.
+        for (s, spec) in plan
+            .sources
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| matches!(spec.start, Start::Latest))
+        {
+            let r = &mut readers[s];
+            harness::wait_for(&format!("source {s} to own its topics"), DRAIN, || {
+                let owned = r.source.assigned_partitions();
+                let placed = spec.named.iter().all(|&t| {
+                    let name = &plan.topics[t].name;
+                    (0..plan.topics[t].counts.len()).all(|p| owned.contains(&(name.clone(), p as i32)))
+                });
+                if placed || r.refused().is_some() {
+                    return Some(Ok(()));
+                }
+                let joining = r.source.keep_membership(Duration::from_millis(100));
+                joining.err().map(|e| Err(format!("source {s} joining: {e}")))
+            })??;
         }
 
         let mut reached: BTreeSet<&'static str> = BTreeSet::new();
@@ -928,7 +973,7 @@ fn unread(plan: &Plan, readers: &[Reader], written: &[Vec<usize>], live: &[usize
                         .filter_map(|(p, &count)| {
                             let key = (name.clone(), p as i32);
                             let end = plan.sources[s].stop.map_or(count as i64, |stop| stop.min(count as i64));
-                            let at = r.next.get(&key).copied().unwrap_or(plan.start(s));
+                            let at = r.next.get(&key).copied().unwrap_or(plan.start(s, t, p as i32));
                             if !owned.contains(&key) {
                                 Some(format!("p{p} unassigned"))
                             } else if at < end {
@@ -1044,12 +1089,17 @@ fn settle(plan: &Plan, readers: &[Reader], live: &[usize], reached: &mut BTreeSe
         reached.insert(match spec.start {
             Start::Earliest => "start earliest",
             Start::Time(_) => "start time",
+            Start::Latest => "start latest",
         });
-        if spec.moved {
+        // The older commit's start is latest, so only another start moves it.
+        if spec.moved && !matches!(spec.start, Start::Latest) {
             reached.insert("a start moved over an older commit");
         }
         reached.insert(if spec.stop.is_some() { "stop time" } else { "no stop" });
-        if spec.stop.is_some_and(|stop| stop <= plan.start(s)) {
+        let mut starts = (0..plan.topics.len())
+            .filter(|&t| plan.wants(s, t))
+            .flat_map(|t| (0..plan.topics[t].counts.len()).map(move |p| plan.start(s, t, p as i32)));
+        if spec.stop.is_some_and(|stop| starts.any(|start| stop <= start)) {
             reached.insert("an empty range");
         }
         if r.headers_read {
@@ -1101,18 +1151,18 @@ const HUB_PARTITIONS: i32 = 2;
 /// How long a hub seed waits for the records it sent.
 const HUB_DRAIN: Duration = Duration::from_secs(60);
 
-const HUB_FETCHES: &[Option<&str>] = &[None, Some("4 MiB"), Some("8MB"), Some("64MiB")];
+/// Long enough that the hub stamps the records sent before the stop and those sent after it with times clearly on
+/// their own sides of the stop.
+const HUB_CLOCK_MOVES: Duration = Duration::from_millis(1_100);
+
 const HUB_ENCODINGS: &[&str] = &["auto", "utf-8", "latin1", "utf-16le", "none"];
 
 const HUB_COVERAGE: &[&str] = &[
     "start earliest",
     "start time",
+    "start latest",
     "a stop inside what was sent",
     "no stop",
-    "fetch default",
-    "fetch 4 MiB",
-    "fetch 8MB",
-    "fetch 64MiB",
     "encoding auto",
     "encoding utf-8",
     "encoding latin1",
@@ -1173,7 +1223,6 @@ struct HubPlan {
     start: HubStart,
     /// Where each partition ends: this many records into what the seed sent to the partition given.
     stop: Option<(i32, usize)>,
-    fetch: Option<&'static str>,
     encoding: &'static str,
     steps: Vec<HubStep>,
 }
@@ -1183,6 +1232,8 @@ enum HubStart {
     Earliest,
     /// An hour before the seed sends.
     Time,
+    /// The group has committed where the seed begins, so it reads on from there.
+    Latest,
 }
 
 #[derive(Debug)]
@@ -1256,9 +1307,8 @@ impl HubPlan {
             spread: 1 + rng.below(500),
             headers: rng.chance(2) || switches,
             // Each its own rotation, so a few seeds reach every one in a different combination.
-            start: [HubStart::Earliest, HubStart::Time][seed as usize % 2],
+            start: [HubStart::Earliest, HubStart::Time, HubStart::Latest][seed as usize % 3],
             stop,
-            fetch: HUB_FETCHES[seed as usize % HUB_FETCHES.len()],
             encoding: HUB_ENCODINGS[seed as usize % HUB_ENCODINGS.len()],
             steps,
         }
@@ -1279,10 +1329,7 @@ impl HubPlan {
 
 fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>, String> {
     let mut reached: BTreeSet<&'static str> = BTreeSet::new();
-    let sent_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let sent_at = now_millis();
     let mut source_json = serde_json::json!({
         "id": "hub", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
         "consumerGroup": HUB_GROUP, "connectionString": {"secret": "event-hubs", "version": 1},
@@ -1290,30 +1337,46 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
         "start": match plan.start {
             HubStart::Earliest => serde_json::json!({"type": "earliest"}),
             HubStart::Time => serde_json::json!({"type": "timestamp", "millis": sent_at - 3_600_000}),
+            HubStart::Latest => serde_json::json!({"type": "latest"}),
         },
     });
-    if let Some(fetch) = plan.fetch {
-        source_json["fetchBytes"] = fetch.into();
-    }
 
     // Sent with the settings the source signs in with, the password written out. The partitions' ends are read
     // first, so each record sent is counted at its offset; the stop is one of them.
-    let loaded = load_hub_source(&source_json)?;
-    let mut producer_config = ClientConfig::new();
-    producer_config
-        .set("bootstrap.servers", &loaded.brokers)
-        // One request in flight, so a retry cannot reorder what is sent.
-        .set("max.in.flight.requests.per.connection", "1");
-    for (k, v) in &loaded.props.literal {
-        producer_config.set(k, v);
+    let signing_in = load_hub_source(&source_json)?;
+    let SourceKind::Kafka(signing_in) = &signing_in.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
+    let mut signed_in = ClientConfig::new();
+    signed_in.set("bootstrap.servers", &signing_in.brokers);
+    for (k, v) in &signing_in.props.literal {
+        signed_in.set(k, v);
     }
-    producer_config.set("sasl.password", EVENT_HUBS_EMULATOR);
-    let producer: BaseProducer = producer_config
+    signed_in.set("sasl.password", EVENT_HUBS_EMULATOR);
+    let producer: BaseProducer = signed_in
+        .clone()
+        // One request in flight, so a retry cannot reorder what is sent.
+        .set("max.in.flight.requests.per.connection", "1")
         .create()
         .map_err(|e| format!("a producer for the emulator: {e}"))?;
     let mut first: Vec<i64> = Vec::new();
     for p in 0..HUB_PARTITIONS {
         first.push(watermark(&producer, HUB, p)?);
+    }
+    // Latest places a partition with no commit after what is sent next, so the group commits where this seed begins.
+    if let HubStart::Latest = plan.start {
+        let committer: rdkafka::consumer::BaseConsumer = signed_in
+            .clone()
+            .set("group.id", HUB_GROUP)
+            .create()
+            .map_err(|e| format!("a committer for the emulator: {e}"))?;
+        let mut ends = rdkafka::TopicPartitionList::new();
+        for p in 0..HUB_PARTITIONS {
+            ends.add_partition_offset(HUB, p, rdkafka::Offset::Offset(first[p as usize]))
+                .map_err(|e| e.to_string())?;
+        }
+        rdkafka::consumer::Consumer::commit(&committer, &ends, rdkafka::consumer::CommitMode::Sync)
+            .map_err(|e| format!("committing where the seed begins: {e}"))?;
     }
     // The hub stamps each record with when it took it, so the stop is a time taken between sends: each
     // partition's first `k` records go before it, the rest after.
@@ -1334,12 +1397,9 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
         send(p, 0..cut[p as usize])?;
     }
     let stop_at = plan.stop.map(|_| {
-        std::thread::sleep(Duration::from_millis(1_100));
-        let at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        std::thread::sleep(Duration::from_millis(1_100));
+        std::thread::sleep(HUB_CLOCK_MOVES);
+        let at = now_millis();
+        std::thread::sleep(HUB_CLOCK_MOVES);
         at
     });
     for p in 0..HUB_PARTITIONS {
@@ -1348,14 +1408,18 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     if let Some(millis) = stop_at {
         source_json["stop"] = serde_json::json!({"type": "timestamp", "millis": millis});
     }
-    let config = load_hub_source(&source_json)?;
-    check_loaded(plan, stop_at, &config, &mut reached)?;
+    let loaded = load_hub_source(&source_json)?;
+    check_loaded(plan, stop_at, &loaded, &mut reached)?;
+    let SourceKind::Kafka(config) = &loaded.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
     let stop = plan.stop.map(|_| cut.as_slice());
 
-    let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut reader = HubReader {
-        source: KafkaSource::new(&config, &secrets).map_err(|e| format!("the source did not open: {e}"))?,
+        source: KafkaSource::new(config, loaded.tls.as_ref(), &secrets)
+            .map_err(|e| format!("the source did not open: {e}"))?,
         keep: false,
         ever_kept: false,
         next: HashMap::new(),
@@ -1363,6 +1427,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
         sent: plan.counts.clone(),
         headers_read: false,
         headers_dropped_then_read: false,
+        held: Vec::new(),
     };
     // Joining the group takes the emulator seconds; the steps are for a source that reads.
     let deadline = Instant::now() + HUB_DRAIN;
@@ -1460,7 +1525,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
 }
 
 /// The one source a config file holding `source` loads.
-fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, String> {
+fn load_hub_source(source: &serde_json::Value) -> Result<SourceConfig, String> {
     let json = serde_json::json!({
         "version": 1,
         "sources": [source],
@@ -1470,8 +1535,11 @@ fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, Stri
     });
     let system =
         smeltr::config_file::load_str(&json.to_string()).map_err(|e| format!("{source} does not load: {e}"))?;
-    match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Kafka(config) => Ok(config.clone()),
+    match &system.topology.sources[0] {
+        loaded @ SourceConfig {
+            kind: SourceKind::Kafka(_),
+            ..
+        } => Ok(loaded.clone()),
         _ => Err(format!("{source} does not load as a Kafka source")),
     }
 }
@@ -1480,9 +1548,12 @@ fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, Stri
 fn check_loaded(
     plan: &HubPlan,
     stop: Option<i64>,
-    config: &KafkaSourceConfig,
+    loaded: &SourceConfig,
     reached: &mut BTreeSet<&'static str>,
 ) -> Result<(), String> {
+    let SourceKind::Kafka(config) = &loaded.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
     let mismatch = |what: &str, got: String| Err(format!("the source loads with {what} {got}"));
     if config.service != KafkaService::EventHubs {
         return mismatch("service", format!("{:?}", config.service));
@@ -1490,21 +1561,17 @@ fn check_loaded(
     if config.topics != [HUB] || config.group_id != HUB_GROUP {
         return mismatch("topics and group", format!("{:?} {:?}", config.topics, config.group_id));
     }
-    if Some(config.encoding) != Encoding::for_label(plan.encoding) {
-        return mismatch("encoding", format!("{:?} for {:?}", config.encoding, plan.encoding));
+    if Some(loaded.encoding) != Encoding::for_label(plan.encoding) {
+        return mismatch("encoding", format!("{:?} for {:?}", loaded.encoding, plan.encoding));
     }
-    let fetch = match plan.fetch {
-        None => LARGE_FETCH,
-        Some("4 MiB") => 4 << 20,
-        Some("8MB") => 8_000_000,
-        Some(_) => 64 << 20,
-    };
-    if config.fetch_bytes != fetch {
+    if config.fetch_bytes != smeltr::io::settings::DEFAULT_FETCH_BYTES {
         return mismatch("fetch bytes", config.fetch_bytes.to_string());
     }
     let start_ok = matches!(
         (plan.start, config.start),
-        (HubStart::Earliest, StartPosition::Earliest) | (HubStart::Time, StartPosition::Timestamp(_))
+        (HubStart::Earliest, StartPosition::Earliest)
+            | (HubStart::Time, StartPosition::Timestamp(_))
+            | (HubStart::Latest, StartPosition::Latest)
     );
     if !start_ok {
         return mismatch("start", format!("{:?}", config.start));
@@ -1515,16 +1582,11 @@ fn check_loaded(
     reached.insert(match plan.start {
         HubStart::Earliest => "start earliest",
         HubStart::Time => "start time",
+        HubStart::Latest => "start latest",
     });
     reached.insert(match plan.stop {
         Some((p, k)) if k < plan.counts[p as usize] => "a stop inside what was sent",
         Some(_) | None => "no stop",
-    });
-    reached.insert(match plan.fetch {
-        None => "fetch default",
-        Some("4 MiB") => "fetch 4 MiB",
-        Some("8MB") => "fetch 8MB",
-        Some(_) => "fetch 64MiB",
     });
     reached.insert(match plan.encoding {
         "auto" => "encoding auto",
@@ -1549,6 +1611,8 @@ struct HubReader {
     sent: Vec<usize>,
     headers_read: bool,
     headers_dropped_then_read: bool,
+    /// Batches not yet done.
+    held: Vec<BatchId>,
 }
 
 impl HubReader {
@@ -1561,51 +1625,62 @@ impl HubReader {
         bytes: usize,
         wait: Duration,
     ) -> Result<usize, String> {
-        let got = self
-            .source
-            .poll_batch(rows, bytes, wait)
+        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
+        let got = fake::poll(&mut self.source, rows, bytes, wait)
             .map_err(|e| format!("poll_batch({rows}, {bytes}, {wait:?}) failed: {e}"))?;
         if got.len() > rows {
             return Err(format!("asked for {rows} records, got {}", got.len()));
         }
-        for r in &got {
+        for r in got.iter() {
             self.check(plan, first, stop, r)?;
         }
-        let revoked = self.source.take_revoked();
+        let kept: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
+        let revoked: Vec<_> = owned.difference(&kept).collect();
         if !revoked.is_empty() {
             return Err(format!(
                 "the only member of its group had {revoked:?} revoked: another reader shares the group"
             ));
         }
+        self.held.extend_from_slice(&got.ids);
         Ok(got.len())
     }
 
     /// `stop` is how many records each partition holds before the stop, when there is one.
     fn check(&mut self, plan: &HubPlan, first: &[i64], stop: Option<&[usize]>, r: &SourceRecord) -> Result<(), String> {
-        let at = format!("read {}/{}@{}", r.topic, r.partition, r.offset);
-        if *r.topic != *HUB {
+        let at = format!(
+            "read {}/{}@{}",
+            r.text("__source.topic").unwrap(),
+            crate::harness::partition(r),
+            crate::harness::offset(r)
+        );
+        if *r.text("__source.topic").unwrap() != *HUB {
             return Err(format!("{at}: not the hub"));
         }
         if let Some(cut) = stop
-            && r.offset - first[r.partition as usize] >= cut[r.partition as usize] as i64
+            && crate::harness::offset(r) - first[crate::harness::partition(r) as usize]
+                >= cut[crate::harness::partition(r) as usize] as i64
         {
             return Err(format!(
                 "{at}: at or past its stop, after the {}th record sent",
-                cut[r.partition as usize]
+                cut[crate::harness::partition(r) as usize]
             ));
         }
-        if let Some(&want) = self.next.get(&r.partition)
-            && r.offset != want
+        if let Some(&want) = self.next.get(&(crate::harness::partition(r)))
+            && crate::harness::offset(r) != want
         {
             return Err(format!("{at}: the next record there is {want}"));
         }
-        self.next.insert(r.partition, r.offset + 1);
+        self.next
+            .insert(crate::harness::partition(r), crate::harness::offset(r) + 1);
         let payload = r.bytes().unwrap_or_default();
         let Some((p, k)) = plan.sent(payload) else {
             return Ok(());
         };
         let at = format!("{at}, sent as {p}/{k}");
-        if p != r.partition || k >= self.sent[p as usize] || r.offset != first[p as usize] + k as i64 {
+        if p != crate::harness::partition(r)
+            || k >= self.sent[p as usize]
+            || crate::harness::offset(r) != first[p as usize] + k as i64
+        {
             return Err(format!("{at}: not where it was sent"));
         }
         if !self.seen.insert((p, k)) {
@@ -1616,8 +1691,9 @@ impl HubReader {
             return Err(format!("{at}: not the record sent"));
         }
         let kept = Some(headers.unwrap_or_default());
-        match &r.headers {
-            Some(_) if r.headers != kept => return Err(format!("{at}: headers {:?}, sent {kept:?}", r.headers)),
+        let read = harness::headers(r);
+        match &read {
+            Some(_) if read != kept => return Err(format!("{at}: headers {read:?}, sent {kept:?}")),
             Some(_) if !self.ever_kept => return Err(format!("{at}: headers before they were ever asked for")),
             None if self.keep => return Err(format!("{at}: no headers while they are asked for")),
             None if self.ever_kept && kept.as_ref().is_some_and(|h| !h.is_empty()) => {
@@ -1629,18 +1705,10 @@ impl HubReader {
         Ok(())
     }
 
-    /// Commits the last offset read of each partition it owns. Answers whether there was anything to commit.
+    /// Marks every batch it holds done. Answers whether there was anything to commit.
     fn commit(&mut self) -> Result<bool, String> {
-        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
-        let mut offsets = CommitMap::new();
-        for (&p, next) in &self.next {
-            if owned.contains(&(HUB.to_string(), p)) {
-                offsets.insert(TopicPartition::new(Arc::from(HUB), p), next - 1);
-            }
-        }
-        self.source
-            .commit(&offsets)
-            .map_err(|e| format!("commit of {offsets:?} failed: {e}"))?;
-        Ok(!offsets.is_empty())
+        let done = std::mem::take(&mut self.held);
+        (self.source.commit(&done)).map_err(|e| format!("commit of batches {done:?} failed: {e}"))?;
+        Ok(!done.is_empty())
     }
 }

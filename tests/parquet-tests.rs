@@ -7,7 +7,8 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, cast::AsArray, types};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use smeltr::io::parquet::{Chunk, Columns, write};
-use smeltr::plan::topology::Compression;
+use smeltr::io::settings::Compression;
+use smeltr::io::settings::GzipLevel;
 
 use harness::{code, compile_ok, cut};
 
@@ -105,7 +106,7 @@ fn nested_structs_lists_variants_and_rest_are_their_columns() {
     assert_eq!(strs(elems.column(0)), [Some("a"), None, None]);
     assert_eq!(
         strs(b.column_by_name("v").unwrap()),
-        [Some(r#""a""#), Some(r#"{"a":1}"#), None]
+        [Some("a"), Some(r#"{"a":1}"#), None]
     );
     assert_eq!(
         strs(b.column_by_name("rest").unwrap()),
@@ -118,10 +119,10 @@ fn every_codec_is_readable() {
     let c = chunk("s: str;", &[r#"{"s":"a"}"#; 3]);
     for codec in [
         Compression::None,
-        Compression::Gzip,
+        Compression::Gzip(GzipLevel::Zlib(6)),
         Compression::Snappy,
-        Compression::Lz4,
-        Compression::Zstd,
+        Compression::Lz4(0),
+        Compression::Zstd(3),
     ] {
         let b = round_trip(&c, 3, codec);
         assert_eq!(strs(b.column_by_name("s").unwrap()), [Some("a"); 3], "{codec:?}");

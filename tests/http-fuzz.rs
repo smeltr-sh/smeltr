@@ -6,35 +6,37 @@
 //! this host. Every request that service reads is checked against the config: its method and target, the type and
 //! encoding its body says it is, each committed header and credential, and its body, decompressed, item for item. The
 //! service answers each request at random as an intake would: a 2xx lands every row the request carried, a failure
-//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, and anything
-//! else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
+//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, any other 4xx
+//! refuses every row, and anything else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
 //! refuses is refused on the setting that was broken. Any other change to its JSON may be refused, and never panics.
 //!
 //! Live, the same draws, pointed at Splunk's HEC raw endpoint and signed with its token, land there and are searched
 //! back.
 
+use smeltr::io::settings::DestinationConfig;
+use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef, take_zone,
-};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
 };
 use crate::harness::fuzz::Rng;
 use crate::harness::http::{self, Answer, Answers, Id, Seen, Sent, Service, fnv, gunzip, json_array_rows};
+use crate::harness::wait_for;
 use crate::live;
 
-const SEEDS: u64 = 350;
+const SEEDS: u64 = 400;
 const LIVE_SEEDS: u64 = 24;
 
 const KIB: usize = 1024;
@@ -107,8 +109,11 @@ const OPTIONS: &[&str] = &[
     "format.bytes",
     "format.sourceBytes",
     "field",
+    "newlines.escape",
+    "newlines.refuse",
     "compression.none",
     "compression.gzip",
+    "compressionLevel",
     "headers",
     "credentials",
     "secret.leaderStored",
@@ -120,18 +125,18 @@ const OPTIONS: &[&str] = &[
     "inFlight",
     "maxRequestBytes",
     "maxRequestBytes.text",
-    "bufferBytes",
     "stallAfterSecs",
     "batches.several",
     "requests.several",
-    "row.padded",
     "row.unfit",
     "row.lineBreak",
+    "row.lineBreakRefused",
     "answer.2xx",
     "answer.retry",
     "answer.retryAfter",
     "answer.split",
     "answer.stall",
+    "answer.refusedWhole",
     "answer.cookie",
     "answer.close",
     "broken.url.blank",
@@ -142,6 +147,7 @@ const OPTIONS: &[&str] = &[
     "broken.field.json",
     "broken.field.blank",
     "broken.compression",
+    "broken.compressionLevel",
     "broken.headers.name",
     "broken.headers.owned",
     "broken.headers.twice",
@@ -149,7 +155,6 @@ const OPTIONS: &[&str] = &[
     "broken.credentials.blank",
     "broken.inFlight",
     "broken.maxRequestBytes",
-    "broken.bufferBytes",
     "broken.stallAfterSecs",
     "mangled",
 ];
@@ -265,11 +270,12 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
         let field = if format == "text" { "message" } else { "__source.bytes" };
         d.insert("field".into(), json!(field));
     }
-    let compression = *rng.pick(&["none", "gzip"]);
-    cov.reach(format!("compression.{compression}"));
-    if compression != "none" || rng.chance(2) {
-        d.insert("compression".into(), json!(compression));
+    if format == "text" && body == "lines" && rng.chance(2) {
+        let newlines = *rng.pick(&["escape", "refuse"]);
+        cov.reach(format!("newlines.{newlines}"));
+        d.insert("newlines".into(), json!(newlines));
     }
+    destination::draw_request_compression(rng, cov, &mut d);
 
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut headers = Map::new();
@@ -397,7 +403,7 @@ fn url(rng: &mut Rng, cov: &mut Reached, target: Target, https: bool) -> String 
     url
 }
 
-/// Request size, buffer and senders, together, so the senders the buffer affords are never fewer than the start.
+/// Request size and senders.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let request = if rng.chance(2) {
         cov.reach("maxRequestBytes");
@@ -413,19 +419,9 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
             d.insert("maxRequestBytes".into(), json!(request));
         }
     }
-    let buffer = if rng.chance(2) {
-        cov.reach("bufferBytes");
-        let buffer = (*rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB, 1024 * MIB])).max(request);
-        d.insert("bufferBytes".into(), json!(buffer));
-        buffer
-    } else {
-        (64 * MIB).max(request)
-    };
-    let affords = (buffer / request).min(64);
     if rng.chance(2) {
         cov.reach("inFlight");
-        let start = *rng.pick(&[1, 2, 4, 16, 64]);
-        d.insert("inFlight".into(), json!(start.min(affords)));
+        d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 4, 16, 64])));
     }
 }
 
@@ -450,6 +446,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "certificate",
         "tls.plainHttp",
         "compression",
+        "compressionLevel",
         "headers.name",
         "headers.owned",
         "headers.twice",
@@ -457,10 +454,13 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "credentials.blank",
         "inFlight",
         "maxRequestBytes",
-        "bufferBytes",
         "stallAfterSecs",
     ];
     breaks.push(if format == "json" { "field.json" } else { "field.blank" });
+    let body = d.get("body").and_then(Value::as_str).unwrap_or("lines");
+    if format != "text" || body != "lines" {
+        breaks.push("newlines");
+    }
     breaks.push("zoneUrls");
     let what = *rng.pick(&breaks);
     cov.reach(format!("broken.{what}"));
@@ -510,10 +510,11 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("field".into(), json!(rng.pick(&["", " "])));
             "field"
         }
-        "compression" => {
-            d.insert("compression".into(), json!(rng.pick(&["snappy", "lz4", "zstd"])));
-            "compression"
+        "newlines" => {
+            d.insert("newlines".into(), json!(rng.pick(&["escape", "refuse"])));
+            "newlines"
         }
+        "compression" | "compressionLevel" => destination::break_request_compression(rng, d, what),
         "headers.name" | "headers.owned" | "headers.value" => {
             let in_credentials = what != "headers.value" && rng.chance(2);
             let key = if in_credentials { "credentials" } else { "headers" };
@@ -576,12 +577,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "credentials"
         }
         "inFlight" => {
-            let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
-            let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-            let affords = (buffer / request).min(64);
-            // One more than the buffer affords, unless that is the default, which starts at what it affords instead.
-            let above = if affords + 1 == 4 { 5 } else { affords + 1 };
-            d.insert("inFlight".into(), json!(rng.pick(&[0, 65, above])));
+            d.insert("inFlight".into(), json!(rng.pick(&[0, 65, 1000])));
             "inFlight"
         }
         "maxRequestBytes" => {
@@ -591,18 +587,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             );
             "maxRequestBytes"
         }
-        "bufferBytes" => {
-            let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
-            // Out of bounds, or in them and short of one whole request.
-            let mut bad = vec![0, 4 * MIB - 1, 1024 * MIB + 1];
-            if request > 4 * MIB {
-                bad.push(request - 1);
-            }
-            d.insert("bufferBytes".into(), json!(rng.pick(&bad)));
-            "bufferBytes"
-        }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
         other => unreachable!("{other}"),
@@ -629,7 +615,7 @@ fn size_of(v: &Value) -> usize {
 /// `draw` as a whole bundle: a Kafka source, one route to the destination, and the authority it trusts.
 fn bundle(draw: &Draw) -> Value {
     let mut b = json!({
-        "version": 1,
+        "version": smeltr::config_file::CURRENT_VERSION,
         "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
         "destinations": [Value::Object(draw.destination.clone())],
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
@@ -675,17 +661,28 @@ fn held(draw: &Draw, stored: &Stored) -> (HeldSecrets, bool) {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(HttpDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Http(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Http(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn http(d: &DestinationConfig) -> &HttpDestinationConfig {
+    let DestinationKind::Http(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<HttpDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(
         json,
         draw.broken.map(|f| Broken::Field(Some(f))),
@@ -696,14 +693,15 @@ fn check_save(draw: &Draw, json: &str) -> Result<Option<HttpDestinationConfig>, 
         check_loaded(draw, c, named)?;
     }
     // What the worker runs: its own zone's address, taken at deploy.
-    Ok(config.map(|(mut c, _)| {
-        take_zone(&mut c.url, &mut c.zone_urls, draw.zone);
-        c
+    Ok(config.map(|(mut d, _)| {
+        d.kind.take_zone(draw.zone);
+        d
     }))
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = http(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -712,13 +710,12 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
         }
     };
     let s = |key: &str| d.get(key).and_then(Value::as_str);
-    let url = s("url").unwrap().trim();
-    expect("url", reqwest::Url::parse(url).unwrap().to_string(), c.url.clone());
-    let zone_urls: BTreeMap<String, String> = destination::drawn_zones(d)
-        .into_iter()
-        .map(|(zone, url)| (zone, reqwest::Url::parse(url.trim()).unwrap().to_string()))
-        .collect();
-    expect("zoneUrls", format!("{zone_urls:?}"), format!("{:?}", c.zone_urls));
+    expect("url", destination::loaded_url(s("url").unwrap()), c.address.url.clone());
+    expect(
+        "zoneUrls",
+        format!("{:?}", destination::drawn_zones(d)),
+        format!("{:?}", c.address.zone_urls),
+    );
     let body = match s("body").unwrap_or("lines") {
         "lines" => RequestBody::Lines,
         "jsonArray" => RequestBody::JsonArray,
@@ -728,22 +725,19 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
     let field = s("field").map(str::to_string);
     let payload = match s("format").unwrap_or("json") {
         "json" => Payload::Record,
-        "text" => Payload::Text {
-            field: field.unwrap_or("_raw".to_string()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or("__source.bytes".to_string()).into(),
-        },
+        "text" => Payload::text(&field.unwrap_or("_raw".to_string())),
+        _ => Payload::bytes(&field.unwrap_or("__source.bytes".to_string())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
-    let compression = match s("compression").unwrap_or("none") {
-        "gzip" => Compression::Gzip,
-        _ => Compression::None,
+    let newlines = match s("newlines") {
+        Some("refuse") => Newlines::Refuse,
+        _ => Newlines::Escape,
     };
+    expect("newlines", format!("{newlines:?}"), format!("{:?}", c.newlines));
     expect(
         "compression",
-        format!("{compression:?}"),
-        format!("{:?}", c.compression),
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
     );
     let headers: Vec<(String, String)> = match d.get("headers") {
         Some(Value::Object(h)) => h
@@ -782,20 +776,18 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
     expect(
         "tls",
         format!("{:?}", draw.tls),
-        format!("{:?}", c.tls.as_ref().map(|t| t.certificate.is_some())),
+        format!("{:?}", loaded.tls.as_ref().map(|t| t.certificate.is_some())),
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
-    // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (c.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
-    let in_flight = d
-        .get("inFlight")
-        .map_or(4.min(affords) as usize, |v| v.as_u64().unwrap() as usize);
+    let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     if wrong.is_empty() {
         Ok(())
     } else {
@@ -833,14 +825,16 @@ fn text(rng: &mut Rng, cov: &mut Reached, len: usize, live: bool) -> String {
     s
 }
 
-/// What `row` is as one item of a request under `c`: a record as it is, text on one line in `lines` and a JSON
-/// string in an array, bytes as base64 wherever they share a body.
+/// What `row` is as one item of a request under `c`: a record as it is, text on one line in `lines` (`\`, a line
+/// feed and a carriage return escaped) and a JSON string in an array, bytes as base64 wherever they share a body.
 fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
     let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
     match (&row.payload, c.body) {
-        (Payload::Record, _) => row.value.trim_ascii().to_vec(),
+        (Payload::Record, _) => row.value.clone(),
+        (Payload::Text { .. }, RequestBody::Lines) if c.newlines == Newlines::Refuse => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) => String::from_utf8(row.value.clone())
             .unwrap()
+            .replace('\\', "\\\\")
             .replace('\n', "\\n")
             .replace('\r', "\\r")
             .into_bytes(),
@@ -850,7 +844,36 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
+        (
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+            _,
+        ) => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
+        }
     }
+}
+
+/// `row` as transform hands it to `c`'s destination: its value held as `c`'s body holds it, or refused for why it
+/// cannot be, where nothing refused it already.
+fn handed(c: &HttpDestinationConfig, row: OwnedRecord) -> OwnedRecord {
+    if row.unfit.is_some() {
+        return row;
+    }
+    crate::harness::wrapped(&c.sent_payload(), &row.value)
+}
+
+/// Why `c` refuses `row` for a line break, if it does: text under `lines` with `newlines` refusing.
+fn line_break_refused(cov: &mut Reached, c: &HttpDestinationConfig, row: &OwnedRecord) -> Option<String> {
+    let refuses = c.newlines == Newlines::Refuse && c.body == RequestBody::Lines;
+    let broken = row.value.iter().any(|b| matches!(b, b'\n' | b'\r'));
+    (refuses && broken && matches!(row.payload, Payload::Text { .. })).then(|| {
+        cov.reach("row.lineBreakRefused");
+        "it holds a line break, which this destination refuses".to_string()
+    })
 }
 
 /// The row `id`, carrying its id where any service shows it, under a tag no other row's starts with.
@@ -868,23 +891,13 @@ fn row(
     let (value, payload) = match &c.payload {
         Payload::Record => {
             let body = serde_json::to_string(&json!({"tag": tag, "msg": text(rng, cov, len, live)})).unwrap();
-            let value = if rng.chance(4) {
-                cov.reach("row.padded");
-                format!(
-                    "{}{body}{}",
-                    rng.pick(&[" ", "\n", "\t "]),
-                    rng.pick(&["\n", "\r\n", " "])
-                )
-            } else {
-                body
-            };
-            (value.into_bytes(), Payload::Record)
+            (body.into_bytes(), Payload::Record)
         }
-        Payload::Text { field } => (
+        Payload::Text { field, .. } => (
             format!("{tag} {}", text(rng, cov, len, live)).into_bytes(),
-            Payload::Text { field: field.clone() },
+            Payload::text(field),
         ),
-        Payload::Bytes { field } => {
+        Payload::Bytes { field, .. } => {
             let mut v = format!("{tag} ").into_bytes();
             if live && c.body == RequestBody::Single {
                 // Sent as they are, so Splunk reads them as text.
@@ -892,7 +905,14 @@ fn row(
             } else {
                 v.extend((0..len).map(|_| *rng.pick(&[b'a', b'\n', b'\r', 0x00, 0xe9, 0xff, b'"', b'\\'])));
             }
-            (v, Payload::Bytes { field: field.clone() })
+            (v, Payload::bytes(field))
+        }
+        Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
         }
     };
     OwnedRecord {
@@ -928,10 +948,12 @@ fn batches_for(
                         cov.reach("row.unfit");
                         row.unfit = Some("nested too deep".to_string());
                     }
-                    let poison = poison && row.unfit.is_none() && rng.chance(5);
+                    let refused = row.unfit.clone().or_else(|| line_break_refused(cov, c, &row));
+                    let poison = poison && refused.is_none() && rng.chance(5);
                     Sent {
                         item: item(c, &row),
-                        row,
+                        refused,
+                        row: handed(c, row),
                         poison,
                     }
                 })
@@ -956,7 +978,7 @@ struct Script {
     retry: bool,
     /// Each body asked for again.
     retried: BTreeSet<Vec<u8>>,
-    /// The status that stalls the destination, given to every request.
+    /// The status that stalls the destination, or with a 4xx refuses every row, given to every request.
     stall: Option<u16>,
     cookies: bool,
     close: bool,
@@ -1096,9 +1118,9 @@ impl Script {
 
 // -- delivering -------------------------------------------------------------------------------------------------
 
-fn build(c: &HttpDestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
+fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(&DestinationKind::Http(c.clone()), 0, "d", metrics, secrets, None)
+    smeltr::io::build_destination(d, &crate::harness::queue_account(), metrics, secrets, None)
 }
 
 /// The content type a request under `c` says its body is.
@@ -1109,6 +1131,16 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
+        (
+            _,
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+        ) => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
+        }
     }
 }
 
@@ -1135,7 +1167,7 @@ fn check_requests(
     if let Some(wrong) = script.cookie_wrong.first() {
         return Err(format!("a cookie: {wrong}"));
     }
-    let target = target_of(&c.url);
+    let target = target_of(&c.address.url);
     let mut landed: BTreeMap<Id, usize> = BTreeMap::new();
     let mut requests: BTreeMap<usize, usize> = BTreeMap::new();
     for (seen, ids, status) in &script.log {
@@ -1152,11 +1184,7 @@ fn check_requests(
         if seen.header("content-type") != [content_type(c)] {
             wrong.push(format!("content-type {:?}", seen.header("content-type")));
         }
-        let encoding: &[&str] = if c.compression == Compression::Gzip {
-            &["gzip"]
-        } else {
-            &[]
-        };
+        let encoding: &[&str] = if c.gzip.is_some() { &["gzip"] } else { &[] };
         if seen.header("content-encoding") != encoding {
             wrong.push(format!("content-encoding {:?}", seen.header("content-encoding")));
         }
@@ -1234,7 +1262,7 @@ fn check_delivered(
 /// [`http::requests_for`] counts.
 fn requests_for(c: &HttpDestinationConfig, rows: &[Sent]) -> usize {
     match c.body {
-        RequestBody::Single => rows.iter().filter(|s| s.row.unfit.is_none()).count(),
+        RequestBody::Single => rows.iter().filter(|s| s.refused.is_none()).count(),
         _ => http::requests_for(c.max_request_bytes, rows),
     }
 }
@@ -1269,14 +1297,15 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(context)? else {
+    let Some(config) = check_save(&draw, &json).map_err(context)? else {
         return Ok(());
     };
+    let c = http(&config);
 
     // Each credential's value as this worker holds it, or why it cannot build.
     let (secrets, unheld) = held(&draw, &stored);
     let line_break = (c.credentials.iter()).find(|(_, r)| secrets.value(r).is_some_and(|v| v.contains('\n')));
-    let built = build(&c, &secrets);
+    let built = build(&config, &secrets);
     // A destination that never builds delivers nothing, so it reaches only the refusal it was checked for.
     let mut d = match (built, unheld, line_break) {
         (Ok(d), false, None) => d,
@@ -1301,7 +1330,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
 
     let poison = rng.chance(5);
     let unfit = rng.chance(5);
-    let sent = batches_for(&mut rng, reached, &c, &format!("s{seed}"), poison, unfit, false);
+    let sent = batches_for(&mut rng, reached, c, &format!("s{seed}"), poison, unfit, false);
     let stall = rng.chance(12).then(|| *rng.pick(&[301, 401, 403, 404, 501]));
     let script = Script {
         c: c.clone(),
@@ -1338,30 +1367,49 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let delivered = destination::write(d.as_mut(), &batches, Duration::from_secs(60));
     drop(d);
     drop(service);
-    let script = script.lock().unwrap();
+    let script = script.lock();
     if let Some(status) = stall {
-        check_requests(&c, &credentials, &sent, &script).map_err(context)?;
-        reached.reach("answer.stall");
-        let e = match delivered {
+        check_requests(c, &credentials, &sent, &script).map_err(context)?;
+        // A 4xx stays refused until someone changes the destination or the service, so it refuses every row; any
+        // other status stalls the destination.
+        let refuses = (400..500).contains(&status);
+        let said = match delivered {
+            Ok(refused) if refuses => {
+                reached.reach("answer.refusedWhole");
+                if refused.iter().map(Vec::len).ne(sent.iter().map(Vec::len)) {
+                    return Err(context(format!("answered {status}, and refused only {refused:?}")));
+                }
+                // A row refused before it went says why it was.
+                let reasons: Vec<String> = refused.concat().into_iter().map(|r| r.reason).collect();
+                reasons.into_iter().filter(|r| r.contains("HTTP ")).collect()
+            }
+            Err(e) if !refuses => {
+                reached.reach("answer.stall");
+                vec![e]
+            }
             Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
-            Err(e) => e,
+            Err(e) => return Err(context(format!("answered {status}, and stalled: {e}"))),
         };
-        if !e.contains(&format!("HTTP {status}")) {
-            return Err(context(format!("answered {status}, stalled saying {e:?}")));
-        }
-        // A value of a letter or two is in any message; one longer is the credential.
-        let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
-        if let Some((name, _)) = shown {
-            return Err(context(format!("the stall shows the {name} credential: {e}")));
+        for e in said {
+            if !e.contains(&format!("HTTP {status}")) {
+                return Err(context(format!("answered {status}, saying {e:?}")));
+            }
+            // A value of a letter or two is in any message; one longer is the credential.
+            let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
+            if let Some((name, _)) = shown {
+                return Err(context(format!(
+                    "answered {status}, showing the {name} credential: {e}"
+                )));
+            }
         }
         return Ok(());
     }
     let refused = delivered.map_err(|e| context(format!("stalled: {e}")))?;
-    check_delivered(&c, &credentials, &sent, &refused, &script).map_err(context)?;
+    check_delivered(c, &credentials, &sent, &refused, &script).map_err(context)?;
     for name in &script.answered {
         reached.reach(*name);
     }
-    if c.body != RequestBody::Single && sent.iter().any(|rows| requests_for(&c, rows) > 1) {
+    if c.body != RequestBody::Single && sent.iter().any(|rows| requests_for(c, rows) > 1) {
         reached.reach("requests.several");
     }
     Ok(())
@@ -1388,6 +1436,9 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocalUnset",
                     "secret.lineBreak",
                     "requests.several",
+                    // Refusing line breaks only keeps rows from the service; the offline fuzzer covers it.
+                    "newlines.refuse",
+                    "row.lineBreakRefused",
                 ]
                 .contains(o))
         })
@@ -1395,11 +1446,13 @@ fn live_options() -> Vec<&'static str> {
 }
 
 /// A name no earlier run used, in letters alone: Splunk reads a long run of digits as a time.
-fn unique() -> String {
-    let mut n = std::time::SystemTime::now()
+fn unique(seed: u64) -> String {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // The seed in the name keeps the names of two seeds that start within one tick of the clock apart.
+    let mut n = (nanos << 64) | u128::from(seed);
     let mut out = String::from("hf");
     while n > 0 {
         out.push((b'a' + (n % 26) as u8) as char);
@@ -1414,8 +1467,8 @@ fn spaced(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Every event Splunk filed under `sourcetype`, each one's text, joined and [`spaced`]. Asked until each of `items`
-/// is there or a minute passes, since an event is searchable a moment after it is indexed.
+/// The text of every event Splunk filed under `sourcetype`, joined and [`spaced`]. It asks until each of `items` is
+/// there, for up to a minute, since an event is searchable a moment after it is indexed.
 fn filed(s: &live::Splunk, sourcetype: &str, items: &[&[u8]]) -> Result<String, String> {
     let agent = ureq::Agent::new_with_defaults();
     let (user, password) = s.auth.split_once(':').expect("user:password");
@@ -1423,8 +1476,7 @@ fn filed(s: &live::Splunk, sourcetype: &str, items: &[&[u8]]) -> Result<String, 
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    let search = || -> Result<String, String> {
         let body = agent
             .post(format!("{}/services/search/jobs/export", s.api))
             .header("Authorization", &auth)
@@ -1445,13 +1497,22 @@ fn filed(s: &live::Splunk, sourcetype: &str, items: &[&[u8]]) -> Result<String, 
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter_map(|v| Some(v.get("result")?.get("_raw")?.as_str()?.to_string()))
             .collect();
-        let all = spaced(&raw.join("\n"));
-        let found = items.iter().all(|i| all.contains(&spaced(&String::from_utf8_lossy(i))));
-        if found || Instant::now() > deadline {
-            return Ok(all);
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        Ok(spaced(&raw.join("\n")))
+    };
+    let mut last = String::new();
+    wait_for(
+        &format!("every row that reached the destination to be searchable under {sourcetype}"),
+        Duration::from_secs(60),
+        || match search() {
+            Ok(all) if items.iter().all(|i| all.contains(&spaced(&String::from_utf8_lossy(i)))) => Some(Ok(all)),
+            Ok(all) => {
+                last = all;
+                None
+            }
+            Err(e) => Some(Err(e)),
+        },
+    )
+    .map_err(|late| format!("{late}, in:\n{last}"))?
 }
 
 /// Each seed's destination, against the save, and delivering to Splunk's HEC raw endpoint, which files what each
@@ -1463,7 +1524,7 @@ fn live_http_fuzz() {
     };
     destination::run(0..LIVE_SEEDS, live_options(), |seed, reached| {
         let mut rng = Rng::seeded(seed);
-        let run = unique();
+        let run = unique(seed);
         let sourcetype = format!("smeltr:fuzz:{run}");
         let target = Target::Live {
             hec: &s.hec,
@@ -1474,18 +1535,19 @@ fn live_http_fuzz() {
         let draw = draw(&mut rng, reached, target, &mut stored);
         let json = bundle(&draw).to_string();
         let context = |e: String| format!("{e}\n{json}");
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(context)?
             .expect("a live draw is never broken");
+        let c = http(&config);
         let (secrets, _) = held(&draw, &stored);
-        let mut d = build(&c, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
+        let mut d = build(&config, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
         let unfit = rng.chance(4);
-        let sent = batches_for(&mut rng, reached, &c, &run, false, unfit, true);
+        let sent = batches_for(&mut rng, reached, c, &run, false, unfit, true);
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let refused = destination::write(d.as_mut(), &batches, Duration::from_secs(120))
             .map_err(|e| context(format!("stalled: {e}")))?;
-        destination::check_refused(&sent, &refused, |s| s.row.unfit.is_some()).map_err(context)?;
-        let landing: Vec<&Sent> = sent.iter().flatten().filter(|s| s.row.unfit.is_none()).collect();
+        destination::check_refused(&sent, &refused, |s| s.refused.is_some()).map_err(context)?;
+        let landing: Vec<&Sent> = sent.iter().flatten().filter(|s| s.refused.is_none()).collect();
         let items: Vec<&[u8]> = landing.iter().map(|s| s.item.as_slice()).collect();
         let all = filed(&s, &sourcetype, &items).map_err(context)?;
         for s in landing {
@@ -1495,7 +1557,7 @@ fn live_http_fuzz() {
                 return Err(context(format!("{item:?} filed {times} times in:\n{all}")));
             }
         }
-        for s in sent.iter().flatten().filter(|s| s.row.unfit.is_some()) {
+        for s in sent.iter().flatten().filter(|s| s.refused.is_some()) {
             if all.contains(&spaced(&String::from_utf8_lossy(&s.item))) {
                 return Err(context(format!(
                     "a refused row was filed: {:?}",

@@ -6,7 +6,7 @@
 /** Pickers whose every choice is visited. A `Segmented` holds a page's or a form's own state; the chart range picker
  * moves the link, so each range is a page too, and is opened before its choices show. */
 const SEGMENTED = '.seg[role=group] button:not(:disabled)';
-const OPENED = [{ face: 'button[aria-label="Chart range"]', choice: '[popover] button.pick' }];
+const OPENED = [{ face: 'button[aria-label="Chart range"] >> nth=0', choice: '[popover] button.pick' }];
 /** A table row that narrows the page to itself, as the Status page's Totals narrow its chart. */
 const ROW = 'td button.pick';
 
@@ -44,6 +44,13 @@ export async function reachable(open, base) {
       const choices = await page.locator(SEGMENTED).count();
       for (let i = 0; i < choices; i++) {
         await page.locator(SEGMENTED).nth(i).click();
+        // A choice that asks to be confirmed changes more than the page, as an editor's preset does: decline it.
+        const confirm = page.locator('dialog[open]');
+        if (await confirm.count()) {
+          await confirm.getByRole('button', { name: 'Cancel' }).click();
+          await confirm.waitFor({ state: 'detached' });
+          continue;
+        }
         await settle(page);
         await pickRows(page, rowsSeen);
       }

@@ -11,19 +11,119 @@ use super::{FileConfig, LoadError, LoadedSystem, ValidationError, load_str, vali
 use crate::fuzz::{Coverage, Rng};
 
 /// Each pool pairs a value, as JSON text, with whether the loader must refuse it at its own field.
-pub type Pool = &'static [(&'static str, bool)];
+pub(crate) type Pool = &'static [(&'static str, bool)];
 
-pub fn parse(json: &str) -> Value {
+/// A table destination's switches (`TableChangesDto`), each of which takes either value.
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 2] = [
+    ("autoCreate", &[("true", false), ("false", false)]),
+    ("evolveSchema", &[("true", false), ("false", false)]),
+];
+
+pub(crate) fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
 
+/// The fields of an AWS access's IAM Roles Anywhere sign-in, each with the values it is drawn from.
+pub(crate) const ROLES_ANYWHERE: [(&str, Pool); 3] = [
+    (
+        "rolesAnywhereCertificate",
+        &[(r#""worker-1""#, false), (r#"" worker-1 ""#, false), (r#"" ""#, true)],
+    ),
+    (
+        "trustAnchorArn",
+        &[
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                false,
+            ),
+            (
+                r#""arn:aws-cn:rolesanywhere:cn-north-1:123456789012:trust-anchor/ta""#,
+                false,
+            ),
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, true),
+            (r#""arn:aws:rolesanywhere::123456789012:trust-anchor/ta""#, true),
+            (r#""ta""#, true),
+            (r#"" ""#, true),
+        ],
+    ),
+    (
+        "profileArn",
+        &[
+            (r#""arn:aws:rolesanywhere:us-west-2:123456789012:profile/p""#, false),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:alias/profile/p""#,
+                false,
+            ),
+            (
+                r#""arn:aws:rolesanywhere:us-west-2:123456789012:trust-anchor/ta""#,
+                true,
+            ),
+            (r#""p""#, true),
+            (r#""""#, true),
+        ],
+    ),
+];
+
+/// Adds to `refused` each field a Roles Anywhere sign-in refuses. Its own: each one `drawn` bad, and each one left
+/// out when any is drawn. Beside it: a missing `roleArn`, and each of `beside` it names, which the sign-in replaces.
+/// `drawn` pairs each field drawn with whether its value is bad.
+fn refuse_roles_anywhere(
+    drawn: &[(&'static str, bool)],
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) {
+    if drawn.is_empty() {
+        return;
+    }
+    for (field, _) in ROLES_ANYWHERE {
+        if drawn.iter().all(|(d, _)| *d != field) {
+            refused.insert(field);
+        }
+    }
+    refused.extend(drawn.iter().filter(|(_, bad)| *bad).map(|(field, _)| *field));
+    if !role {
+        refused.insert("roleArn");
+    }
+    refused.extend(beside.iter().filter(|(_, named)| *named).map(|(field, _)| *field));
+}
+
+/// A Roles Anywhere sign-in, when `drawn`, as the fields to set; adds to `refused` each field the loader must refuse.
+/// A `clean` case names all three fields, each from its good values; any other case leaves each field out one time in
+/// four. `unwanted` refuses every field drawn, for a destination that takes no Roles Anywhere sign-in. `role` is
+/// whether a `roleArn` is set, and `beside` the fields beside it, each with whether it is set
+/// (`refuse_roles_anywhere`).
+pub(crate) fn draw_roles_anywhere(
+    rng: &mut Rng,
+    drawn: bool,
+    clean: bool,
+    unwanted: bool,
+    role: bool,
+    beside: &[(&'static str, bool)],
+    refused: &mut BTreeSet<&'static str>,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = Vec::new();
+    if drawn {
+        for (field, pool) in ROLES_ANYWHERE {
+            if clean || !rng.chance(4) {
+                let good: Vec<_> = pool.iter().filter(|(_, bad)| !clean || !bad).collect();
+                let (json, bad) = rng.pick(&good);
+                fields.push((field, parse(json), *bad || unwanted));
+            }
+        }
+    }
+    let bad: Vec<_> = fields.iter().map(|(field, _, bad)| (*field, *bad)).collect();
+    refuse_roles_anywhere(&bad, role, beside, refused);
+    fields.into_iter().map(|(field, value, _)| (field, value)).collect()
+}
+
 /// Text pasted from up to seven of `pieces`, the fuzzer's own cuts of what breaks its fields' parsers.
-pub fn random_text(rng: &mut Rng, pieces: &[&str]) -> String {
+pub(crate) fn random_text(rng: &mut Rng, pieces: &[&str]) -> String {
     (0..rng.below(8)).map(|_| *rng.pick(pieces)).collect()
 }
 
 /// A value of any JSON type, to stand where a field expects another.
-pub fn random_value(rng: &mut Rng, pieces: &[&str]) -> Value {
+pub(crate) fn random_value(rng: &mut Rng, pieces: &[&str]) -> Value {
     match rng.below(9) {
         0 => Value::from(rng.next_u64() as i64),
         1 => Value::from(rng.next_u64()),
@@ -38,7 +138,7 @@ pub fn random_value(rng: &mut Rng, pieces: &[&str]) -> Value {
 }
 
 /// A number at or past the edges of every bound: a count, a port, a byte count, a negative, or a size in words.
-pub fn random_number(rng: &mut Rng, pieces: &[&str]) -> Value {
+fn random_number(rng: &mut Rng, pieces: &[&str]) -> Value {
     match rng.below(8) {
         0 => Value::from(0),
         1 => Value::from(u64::MAX),
@@ -53,7 +153,7 @@ pub fn random_number(rng: &mut Rng, pieces: &[&str]) -> Value {
 
 /// A field's value: one of its known values, or, one time in `density`, one of the field's type off the pool, and
 /// now and then one of any type.
-pub fn garbage_value(rng: &mut Rng, pieces: &[&str], pool: Pool, density: usize) -> Value {
+pub(crate) fn garbage_value(rng: &mut Rng, pieces: &[&str], pool: Pool, density: usize) -> Value {
     if !rng.chance(density) {
         return parse(rng.pick(pool).0);
     }
@@ -68,7 +168,7 @@ pub fn garbage_value(rng: &mut Rng, pieces: &[&str], pool: Pool, density: usize)
 }
 
 /// One generated item, and what the loader must make of it.
-pub trait Fuzzed {
+pub(crate) trait Fuzzed {
     /// The section of the file the item is put in, and its id there.
     const SECTION: &'static str;
     const ID: &'static str;
@@ -87,7 +187,7 @@ pub trait Fuzzed {
 
 /// What the loader made of one bundle.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Verdict {
+pub(crate) enum Verdict {
     /// Refused by its JSON shape, before any rule.
     Shape,
     Refused,
@@ -95,7 +195,7 @@ pub enum Verdict {
 }
 
 /// What the loader made of one bundle, or why it is wrong.
-pub fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
+fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
     let file: FileConfig = match serde_json::from_str(json) {
         Ok(file) => file,
         // A value of the wrong type is refused by its shape. A known case has none.
@@ -125,13 +225,50 @@ pub fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         }
     }
     match loaded {
-        Ok(system) => case.built(&system).map(|()| Verdict::Accepted),
+        Ok(system) => {
+            unchanged_by_every_step::<C>(case.item())?;
+            case.built(&system).map(|()| Verdict::Accepted)
+        }
         Err(_) => Ok(Verdict::Refused),
     }
 }
 
+/// Err when an upgrade step changes `item`: a step leaves a current item as it is, and an accepted item is current.
+/// `shared/` names no version, so its items take every step each time they are read: a step that changed a current
+/// item would change it on every read.
+fn unchanged_by_every_step<C: Fuzzed>(item: &Value) -> Result<(), String> {
+    let mut upgraded = [item.clone()];
+    super::upgrade::array(&format!("{}.json", C::SECTION), 0, &mut upgraded);
+    if &upgraded[0] != item {
+        return Err(format!("the steps changed a current {} to {}", C::NOUN, upgraded[0]));
+    }
+    Ok(())
+}
+
 fn messages(errors: &[ValidationError]) -> Vec<String> {
     errors.iter().map(|e| format!("{:?}: {}", e.field, e.message)).collect()
+}
+
+/// The example bundle with the table destination `dest` in it and, when `routed`, a route delivering it a record
+/// with every column the table fuzzers partition by.
+pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
+    let mut file = parse(super::test_fixtures::example_json());
+    file["destinations"].as_array_mut().unwrap().push(dest.clone());
+    if routed {
+        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.ts_day = "d"; $.id = 1; $.name = "n";
+                      $.http.host = "h"; $.event.ts = now();"#;
+        file["pipelines"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "name": "table",
+            "steps": [{"id": "columns", "type": "code", "body": body}]}));
+        file["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "table", "source": "kafka-main", "pipeline": "table",
+            "deliver": [{"to": [dest["id"]]}]}));
+    }
+    file.to_string()
 }
 
 /// Every refusal names the generated item and one of its fields: nothing else in the bundle is wrong.
@@ -157,7 +294,7 @@ fn check_refusals<C: Fuzzed>(errors: &[ValidationError]) -> Result<(), String> {
 /// Runs `generate` over the seeds, and fails naming each seed whose case the loader got wrong, with its item. Every
 /// option and `expected` must be reached between the seeds: `reached` marks what one case and its verdict reach
 /// besides the fields it was refused at, which are marked here.
-pub fn run<C: Fuzzed>(
+pub(crate) fn run<C: Fuzzed>(
     seeds: Range<u64>,
     generate: fn(&mut Rng) -> C,
     options: &[&str],

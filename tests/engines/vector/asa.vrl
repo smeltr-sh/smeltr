@@ -1,0 +1,158 @@
+# tests/reference/asa.rs's mapping of Cisco ASA syslog to ECS: the envelope every message shares, a parse for each
+# message id the mapping knows, the interfaces' zones, and the field mapping. An id it does not know keeps its text as
+# the message.
+f = parse_regex!(.message, r'^<(?P<pri>\d+)>(?P<timestamp>\w{3} \d{2} \d{4} \d{2}:\d{2}:\d{2}) (?P<host>\S+) : %ASA-(?P<severity>\d+)-(?P<code>\d+): (?P<message>.*)$')
+code = f.code
+text = f.message
+parsed = {}
+action = null
+outcome = null
+if code == "302013" || code == "302015" {
+  parsed = parse_regex(text, r'^Built (?P<direction>\w+) (?P<protocol>\w+) connection (?P<connection_id>\d+) for (?P<src_interface>[A-Za-z0-9_-]+):(?P<src_ip>[\d.]+)/(?P<src_port>\d+) \((?P<src_xlated_ip>[\d.]+)/(?P<src_xlated_port>\d+)\) to (?P<dst_interface>[A-Za-z0-9_-]+):(?P<dst_ip>[\d.]+)/(?P<dst_port>\d+) \((?P<dst_xlated_ip>[\d.]+)/(?P<dst_xlated_port>\d+)\)') ?? {}
+  action = "connection-started"
+} else if code == "302014" || code == "302016" {
+  parsed = parse_regex(text, r'^Teardown (?P<protocol>\w+) connection (?P<connection_id>\d+) for (?P<src_interface>[A-Za-z0-9_-]+):(?P<src_ip>[\d.]+)/(?P<src_port>\d+) to (?P<dst_interface>[A-Za-z0-9_-]+):(?P<dst_ip>[\d.]+)/(?P<dst_port>\d+) duration (?P<dur_h>\d+):(?P<dur_m>\d+):(?P<dur_s>\d+) bytes (?P<bytes>\d+)(?: (?P<reason>.*))?$') ?? {}
+  action = "connection-finished"
+} else if code == "305011" || code == "305012" {
+  parsed = parse_regex(text, r'^\w+ dynamic (?P<protocol>\w+) translation from (?P<src_interface>[A-Za-z0-9_-]+):(?P<src_ip>[\d.]+)/(?P<src_port>\d+) to (?P<dst_interface>[A-Za-z0-9_-]+):(?P<src_xlated_ip>[\d.]+)/(?P<src_xlated_port>\d+)(?: duration (?P<dur_h>\d+):(?P<dur_m>\d+):(?P<dur_s>\d+))?$') ?? {}
+  action = if code == "305011" { "translation-built" } else { "translation-torn-down" }
+} else if code == "106023" {
+  parsed = parse_regex(text, r'^Deny (?P<protocol>\w+) src (?P<src_interface>[A-Za-z0-9_-]+):(?P<src_ip>[\d.]+)/(?P<src_port>\d+) dst (?P<dst_interface>[A-Za-z0-9_-]+):(?P<dst_ip>[\d.]+)/(?P<dst_port>\d+) by access-group "(?P<acl>[^"]*)"') ??
+    parse_regex(text, r'^Deny (?P<protocol>\w+) src (?P<src_interface>[A-Za-z0-9_-]+):(?P<src_ip>[\d.]+) dst (?P<dst_interface>[A-Za-z0-9_-]+):(?P<dst_ip>[\d.]+) \(type (?P<icmp_type>\d+), code (?P<icmp_code>\d+)\) by access-group "(?P<acl>[^"]*)"') ?? {}
+  action = "denied"
+  outcome = "failure"
+} else if code == "710003" {
+  parsed = parse_regex(text, r'^(?P<protocol>\w+) access denied by ACL from (?P<src_ip>[\d.]+)/(?P<src_port>\d+) to (?P<dst_interface>[A-Za-z0-9_-]+):(?P<dst_ip>[\d.]+)/(?P<dst_port>\d+)$') ?? {}
+  action = "denied"
+  outcome = "failure"
+} else if code == "113019" {
+  parsed = parse_regex(text, r'^Group = (?P<vpn_group>.*?), Username = (?P<user>.*?), IP = (?P<src_ip>[\d.]+), Session disconnected\. Session Type: (?P<session_type>.*?), Duration: (?P<dur_h>\d+)h:(?P<dur_m>\d+)m:(?P<dur_s>\d+)s, Bytes xmt: (?P<bytes_xmt>\d+), Bytes rcv: (?P<bytes_rcv>\d+), Reason: (?P<reason>.*)$') ?? {}
+  action = "vpn-session-ended"
+} else if code == "733100" {
+  parsed = parse_regex(text, r'^\[ *(?P<threat_object>.*?)\] drop rate-\d+ exceeded\. Current burst rate is (?P<burst_rate>\d+) per second, max configured rate is (?P<burst_max>\d+); Current average rate is (?P<avg_rate>\d+) per second, max configured rate is (?P<avg_max>\d+); Cumulative total count is (?P<total_count>\d+)$') ?? {}
+  action = "drop-rate-exceeded"
+  outcome = "failure"
+}
+p = parsed
+num = { "pri": to_int!(f.pri), "severity": to_int!(f.severity) }
+for_each(["src_port", "dst_port", "src_xlated_port", "dst_xlated_port", "dur_h", "dur_m", "dur_s", "bytes", "bytes_xmt",
+    "bytes_rcv", "icmp_type", "icmp_code", "burst_rate", "burst_max", "avg_rate", "avg_max", "total_count"]) -> |_i, k| {
+  v = get!(p, [k])
+  if v != null { num = set!(num, [k], to_int!(v)) }
+}
+severity = num.severity
+levels = ["emergency", "alert", "critical", "error", "warning", "notification", "informational", "debug"]
+. = {
+  "@timestamp": parse_timestamp!(f.timestamp, "%b %d %Y %H:%M:%S", timezone: "UTC"),
+  "message": text,
+  "event": {
+    "dataset": "cisco.asa", "module": "cisco", "kind": "event", "category": "network",
+    "code": code, "severity": severity, "action": action || "other", "outcome": outcome, "reason": p.reason
+  },
+  "log": {
+    "level": get!(levels, [severity]) || "debug",
+    "syslog": {"priority": num.pri, "facility": {"code": to_int(num.pri / 8)}}
+  },
+  "observer": {
+    "vendor": "Cisco", "product": "ASA", "type": "firewall", "name": f.host,
+    "ingress": {"interface": {"name": p.src_interface}},
+    "egress": {"interface": {"name": p.dst_interface}}
+  },
+  "source": {
+    "ip": p.src_ip, "port": num.src_port, "bytes": num.bytes_rcv,
+    "nat": {"ip": p.src_xlated_ip, "port": num.src_xlated_port}
+  },
+  "destination": {
+    "ip": p.dst_ip, "port": num.dst_port, "bytes": num.bytes_xmt,
+    "nat": {"ip": p.dst_xlated_ip, "port": num.dst_xlated_port}
+  },
+  "network": {"bytes": num.bytes, "direction": p.direction},
+  "rule": {"name": p.acl},
+  "user": {"name": p.user},
+  "cisco": {"asa": {
+    "connection_id": p.connection_id, "icmp_type": num.icmp_type, "icmp_code": num.icmp_code,
+    "tunnel_group": p.vpn_group, "session_type": p.session_type,
+    "burst": {
+      "object": p.threat_object, "current_rate": num.burst_rate, "configured_rate": num.burst_max,
+      "avg_rate": num.avg_rate, "configured_avg_rate": num.avg_max, "cumulative_count": num.total_count
+    }
+  }}
+}
+if p.protocol != null { .network.transport = downcase!(p.protocol) }
+if num.dur_h != null {
+  .event.duration = (int!(num.dur_h) * 3600 + int!(num.dur_m) * 60 + int!(num.dur_s)) * 1000000000
+}
+
+# The site's interface naming convention to its zone and category, first match. VRL compiles only the regexes written
+# here, so the zones' table is.
+zones = [
+  [r'^inside$', "trust", "internal"],
+  [r'^outside$', "untrust", "internet"],
+  [r'^outside-isp[0-9]+$', "untrust", "internet"],
+  [r'^wan-mpls[0-9]*$', "wan", "private-wan"],
+  [r'^wan-sdwan[0-9]*$', "wan", "private-wan"],
+  [r'^dmz$', "dmz", "dmz"],
+  [r'^dmz-web[0-9]*$', "dmz", "web"],
+  [r'^dmz-mail$', "dmz", "mail"],
+  [r'^dmz-dns$', "dmz", "dns"],
+  [r'^dmz-api-prod$', "dmz", "api"],
+  [r'^dmz-api-(stage|dev)$', "dmz", "api-nonprod"],
+  [r'^mgmt$', "management", "management"],
+  [r'^oob-mgmt$', "management", "out-of-band"],
+  [r'^vlan1[0-9]{2}-finance$', "trust", "finance"],
+  [r'^vlan2[0-9]{2}-hr$', "trust", "hr"],
+  [r'^vlan3[0-9]{2}-eng$', "trust", "engineering"],
+  [r'^vlan4[0-9]{2}-sales$', "trust", "sales"],
+  [r'^vlan5[0-9]{2}-support$', "trust", "support"],
+  [r'^vlan6[0-9]{2}-legal$', "trust", "legal"],
+  [r'^vlan7[0-9]{2}-exec$', "trust", "executive"],
+  [r'^pci-cde$', "pci", "cardholder-data"],
+  [r'^pci-dmz$', "pci", "pci-dmz"],
+  [r'^storage-iscsi$', "datacenter", "storage"],
+  [r'^storage-nfs$', "datacenter", "storage"],
+  [r'^backup$', "datacenter", "backup"],
+  [r'^db-[a-z]+$', "datacenter", "database"],
+  [r'^dc[0-9]+-core$', "datacenter", "core"],
+  [r'^(dev|stage)-k8s$', "datacenter", "container-nonprod"],
+  [r'^prod-k8s$', "datacenter", "container"],
+  [r'^citrix$', "datacenter", "vdi"],
+  [r'^voip$', "voice", "voice"],
+  [r'^voip-[a-z]+$', "voice", "call-control"],
+  [r'^iot-cameras$', "iot", "physical-security"],
+  [r'^iot-badges$', "iot", "physical-security"],
+  [r'^iot-[a-z]+$', "iot", "iot"],
+  [r'^printers$', "iot", "print"],
+  [r'^scada-[a-z0-9]+$', "ot", "industrial"],
+  [r'^lab[0-9]*$', "lab", "lab"],
+  [r'^branch-[a-z]{3}[0-9]{2}$', "branch", "branch"],
+  [r'^wireless-corp$', "trust", "wireless"],
+  [r'^guest$', "guest", "guest"],
+  [r'^guest-wifi$', "guest", "guest-wireless"],
+  [r'^anyconnect-staff$', "vpn", "remote-access"],
+  [r'^anyconnect-contractors$', "vpn", "remote-access-3p"],
+  [r'^vpn(-pool)?$', "vpn", "remote-access"],
+  [r'^partner-acme$', "partner", "extranet"],
+  [r'^partner-globex$', "partner", "extranet"],
+  [r'^partner-[a-z]+$', "partner", "extranet-other"],
+  [r'^cloud-aws$', "cloud", "iaas"],
+  [r'^cloud-azure$', "cloud", "iaas"],
+  [r'^cloud-gcp$', "cloud", "iaas"],
+  [r'^failover$', "ha", "failover"],
+  [r'^state(-link)?$', "ha", "state"]
+]
+ingress = null
+egress = null
+for_each(zones) -> |_j, z| {
+  if ingress == null && is_string(p.src_interface) && match(string!(p.src_interface), z[0]) { ingress = z }
+  if egress == null && is_string(p.dst_interface) && match(string!(p.dst_interface), z[0]) { egress = z }
+}
+if ingress != null {
+  .observer.ingress.zone = ingress[1]
+  .cisco.asa.source_zone_category = ingress[2]
+}
+if egress != null {
+  .observer.egress.zone = egress[1]
+  .cisco.asa.destination_zone_category = egress[2]
+}
+# A field the message did not have is left out, as it is from every other engine's document.
+. = compact(., string: false, object: true, array: false)

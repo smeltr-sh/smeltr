@@ -3,53 +3,53 @@
 
 use crate::core::column::DataType;
 
-pub use crate::ops::{BinOp, UnOp};
+use crate::ops::{BinOp, UnOp};
 
 /// Byte offsets into the source text.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize)]
 pub struct Span {
-    pub start: u32,
-    pub end: u32,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
 }
 
 impl Span {
-    pub fn new(start: usize, end: usize) -> Span {
+    pub(crate) fn new(start: usize, end: usize) -> Span {
         Span {
             start: start as u32,
             end: end as u32,
         }
     }
 
-    pub fn join(self, other: Span) -> Span {
+    pub(crate) fn join(self, other: Span) -> Span {
         Span {
             start: self.start.min(other.start),
             end: self.end.max(other.end),
         }
     }
 
-    pub fn slice<'a>(&self, src: &'a str) -> &'a str {
+    pub(crate) fn slice<'a>(&self, src: &'a str) -> &'a str {
         &src[self.start as usize..self.end as usize]
     }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-/// Every flag here reaches the regex engine. A flag that did nothing was worse than no flag: `/x/y` read as if it
-/// meant something. `replaceFirst` and `replaceAll` name what `g` used to decide.
-pub struct RegexFlags {
-    pub case_insensitive: bool,
-    pub multi_line: bool,
-    pub dot_matches_newline: bool,
+/// Every flag here reaches the regex engine: one that did nothing would read as if it meant something. `replaceFirst`
+/// and `replaceAll` say how many matches are replaced, so no flag does.
+pub(crate) struct RegexFlags {
+    pub(crate) case_insensitive: bool,
+    pub(crate) multi_line: bool,
+    pub(crate) dot_matches_newline: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PatternSrc {
-    pub source: String,
-    pub flags: RegexFlags,
+    pub(crate) source: String,
+    pub(crate) flags: RegexFlags,
 }
 
 /// Where a value meets a declared type.
 #[derive(Clone, Debug)]
-pub enum Site {
+pub(crate) enum Site {
     /// Parameter `param` of `function`.
     Argument { function: String, param: String },
     /// A return, or a field of one, named as an error names it: "the return of `f`".
@@ -70,18 +70,28 @@ impl std::fmt::Display for Site {
 
 #[derive(Clone, Debug)]
 pub struct Expr {
-    pub span: Span,
-    pub kind: ExprKind,
+    pub(crate) span: Span,
+    pub(crate) kind: ExprKind,
 }
 
 impl Expr {
-    pub fn new(span: Span, kind: ExprKind) -> Expr {
+    pub(crate) fn new(span: Span, kind: ExprKind) -> Expr {
         Expr { span, kind }
+    }
+
+    pub(crate) fn binary(span: Span, op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+        let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+        Expr::new(span, ExprKind::Binary { op, lhs, rhs })
+    }
+
+    pub(crate) fn unary(span: Span, op: UnOp, operand: Expr) -> Expr {
+        let operand = Box::new(operand);
+        Expr::new(span, ExprKind::Unary { op, operand })
     }
 
     /// The expressions directly inside this one, in source order: the order a rewrite hoists their statements in. An
     /// arrow's body is statements of its own, so it has none.
-    pub fn children(&self) -> Vec<&Expr> {
+    fn children(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Literal(_) | ExprKind::Field(_) | ExprKind::Regex(_) | ExprKind::Arrow(_) => Vec::new(),
             ExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
@@ -97,7 +107,7 @@ impl Expr {
     }
 
     /// `children`, to rewrite in place.
-    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut Expr> {
         match &mut self.kind {
             ExprKind::Literal(_) | ExprKind::Field(_) | ExprKind::Regex(_) | ExprKind::Arrow(_) => Vec::new(),
             ExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
@@ -113,13 +123,13 @@ impl Expr {
     }
 
     /// The first `Some` `f` gives on this expression or one inside it, outermost first, in source order.
-    pub fn find_map<T>(&self, f: &mut impl FnMut(&Expr) -> Option<T>) -> Option<T> {
+    pub(crate) fn find_map<T>(&self, f: &mut impl FnMut(&Expr) -> Option<T>) -> Option<T> {
         f(self).or_else(|| self.children().into_iter().find_map(|c| c.find_map(f)))
     }
 }
 
 #[derive(Clone, Debug)]
-pub enum ExprKind {
+pub(crate) enum ExprKind {
     Literal(Value),
     /// A dotted chain is one identifier (`source.ip`), collapsed by the lexer.
     Field(String),
@@ -193,7 +203,7 @@ pub enum Value {
 
 impl Value {
     /// `None` for `Null`, which inhabits every type.
-    pub fn data_type(&self) -> Option<DataType> {
+    pub(crate) fn data_type(&self) -> Option<DataType> {
         Some(match self {
             Value::Null => return None,
             Value::Bool(_) => DataType::Bool,
@@ -210,16 +220,32 @@ impl Value {
 /// A function: a declared `function`'s or an arrow's. Every call is inlined by `expr::inline`. A parameter or return
 /// with a type must have it at every call; one without takes its value's type, as a `let` does.
 #[derive(Clone, Debug)]
-pub struct Function {
-    pub params: Vec<String>,
-    pub param_types: Vec<Option<DataType>>,
-    pub ret: Option<DataType>,
-    pub body: Vec<Stmt>,
+pub(crate) struct Function {
+    pub(crate) params: Vec<Parameter>,
+    pub(crate) ret: Option<DataType>,
+    pub(crate) body: Vec<Stmt>,
+}
+
+impl Function {
+    /// The parameters' names, in order.
+    pub(crate) fn param_names(&self) -> impl Iterator<Item = &String> {
+        self.params.iter().map(|p| &p.name)
+    }
+}
+
+/// A function's parameter: its name, where that is written, and its type where one is written.
+#[derive(Clone, Debug)]
+pub(crate) struct Parameter {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) ty: Option<DataType>,
 }
 
 /// A block a row can leave before its end. A row leaves every region from the innermost out to the one it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
+    /// The whole pipeline, whose mask is `core::batch::SLOT_LIVE`: `drop()` leaves it.
+    Pipeline,
     /// An `if` branch or a `catch`: no `Leave` names one, so a row leaves it only on its way out.
     Block,
     /// One trip of a loop: `continue` leaves it.
@@ -232,28 +258,32 @@ pub enum Region {
     Try { catches: bool },
 }
 
-/// A `catch`: its name, the kinds it takes by position in `ExceptionKind::KINDS` (none for every kind a `try`
-/// catches), and its body.
-pub type Catch = (Option<String>, Vec<usize>, Vec<Stmt>);
+/// A `catch`: its name and where it is written, the kinds it takes as positions in `ExceptionKind::KINDS` (none: it
+/// takes every kind), and its body.
+pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
-/// are checked by `expr::inline` and `plan::compile`, not by the parser.
+/// are checked by `expr::inline` and `plan::compile`, not by the parser. A statement that names something carries
+/// where that name is written, so an error about the name points at it.
 #[derive(Clone, Debug)]
-pub enum Stmt {
+pub(crate) enum Stmt {
     /// `typed` for `name: type = value`, the one write that changes a bound name's type.
     Assign {
         target: String,
+        target_span: Span,
         value: Expr,
         typed: bool,
     },
     /// A block-scoped local, never a field.
     Let {
         name: String,
+        name_span: Span,
         value: Expr,
     },
     /// `name: type;`: the field is declared, and coerces to `ty` where it meets the record.
     Declare {
         name: String,
+        name_span: Span,
         ty: DataType,
     },
     Expr(Expr),
@@ -266,6 +296,7 @@ pub enum Stmt {
     /// `for (let var of iterable) { body }`: unrolled for a literal array, a loop over a real `Array` field otherwise.
     For {
         var: String,
+        var_span: Span,
         iterable: Expr,
         body: Vec<Stmt>,
     },
@@ -289,12 +320,14 @@ pub enum Stmt {
     /// struct-build shape.
     IndexAssign {
         target: String,
+        target_span: Span,
         index: Expr,
         value: Expr,
     },
     /// `function name(...) { ... }`: a function bound to `name`, hoisted.
     Function {
         name: String,
+        name_span: Span,
         function: Function,
     },
     Return(Expr),
@@ -302,7 +335,8 @@ pub enum Stmt {
     /// `move`'s or a Remove's, which clears a bound name on the rows an `if` selects where a written `delete` is
     /// refused.
     Delete {
-        names: Vec<String>,
+        /// Each name, with where it is written.
+        names: Vec<(String, Span)>,
         clears: bool,
         span: Span,
     },
@@ -328,8 +362,29 @@ pub enum Stmt {
 }
 
 impl Stmt {
+    /// `let name = value;` as a rewrite writes it. The statement has no text of its own, so `name` takes the span of
+    /// `value`, and an error about `name` points at `value`.
+    pub(crate) fn local(name: String, value: Expr) -> Stmt {
+        Stmt::Let {
+            name,
+            name_span: value.span,
+            value,
+        }
+    }
+
+    /// `target = value;` as a rewrite writes it. The statement has no text of its own, so `target` takes the span of
+    /// `value`.
+    pub(crate) fn write(target: String, value: Expr) -> Stmt {
+        Stmt::Assign {
+            target,
+            target_span: value.span,
+            value,
+            typed: false,
+        }
+    }
+
     /// The expressions this statement holds itself, outside its blocks, in source order.
-    pub fn exprs(&self) -> Vec<&Expr> {
+    pub(crate) fn exprs(&self) -> Vec<&Expr> {
         match self {
             Stmt::Assign { value: e, .. }
             | Stmt::Let { value: e, .. }
@@ -352,7 +407,7 @@ impl Stmt {
     }
 
     /// `exprs`, to rewrite in place.
-    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+    pub(crate) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Stmt::Assign { value: e, .. }
             | Stmt::Let { value: e, .. }
@@ -374,9 +429,60 @@ impl Stmt {
         }
     }
 
+    /// Where an error about this statement, rather than one of its expressions, is shown: the name it writes, or the
+    /// condition or expression it is built around. `None` for a block, whose errors belong to its statements.
+    pub(crate) fn head_span(&self) -> Option<Span> {
+        match self {
+            Stmt::Assign { target_span: s, .. }
+            | Stmt::IndexAssign { target_span: s, .. }
+            | Stmt::Let { name_span: s, .. }
+            | Stmt::Declare { name_span: s, .. }
+            | Stmt::For { var_span: s, .. }
+            | Stmt::Function { name_span: s, .. }
+            | Stmt::Leave { span: s, .. }
+            | Stmt::Unroll { span: s, .. }
+            | Stmt::Delete { span: s, .. }
+            | Stmt::Drop(s) => Some(*s),
+            Stmt::Expr(e)
+            | Stmt::Return(e)
+            | Stmt::Throw(e)
+            | Stmt::If { cond: e, .. }
+            | Stmt::While { cond: e, .. } => Some(e.span),
+            Stmt::Body(_) | Stmt::Try { .. } => None,
+        }
+    }
+
+    /// The spans this statement carries itself, outside its expressions and its blocks: where its names are written,
+    /// and where a `delete`, `drop`, `unroll`, `break`, `continue` or inlined `return` is.
+    pub(crate) fn spans_mut(&mut self) -> Vec<&mut Span> {
+        match self {
+            Stmt::Assign { target_span: s, .. }
+            | Stmt::IndexAssign { target_span: s, .. }
+            | Stmt::Let { name_span: s, .. }
+            | Stmt::Declare { name_span: s, .. }
+            | Stmt::For { var_span: s, .. }
+            | Stmt::Leave { span: s, .. }
+            | Stmt::Unroll { span: s, .. }
+            | Stmt::Drop(s) => vec![s],
+            Stmt::Function {
+                name_span, function, ..
+            } => std::iter::once(name_span)
+                .chain(function.params.iter_mut().map(|p| &mut p.span))
+                .collect(),
+            Stmt::Delete { names, span, .. } => std::iter::once(span).chain(names.iter_mut().map(|(_, s)| s)).collect(),
+            Stmt::Try { catches, .. } => catches
+                .iter_mut()
+                .filter_map(|c| c.0.as_mut().map(|(_, s)| s))
+                .collect(),
+            Stmt::Expr(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::Body(_) | Stmt::Return(_) | Stmt::Throw(_) => {
+                Vec::new()
+            }
+        }
+    }
+
     /// The blocks nested in this statement: an `if`'s two branches, a loop's body and a `while`'s `next`, a
     /// function's body.
-    pub fn blocks(&self) -> Vec<&[Stmt]> {
+    fn blocks(&self) -> Vec<&[Stmt]> {
         match self {
             Stmt::If { then, else_, .. } => vec![then, else_],
             Stmt::Try { body, catches, finally } => (std::iter::once(body).chain(catches.iter().map(|c| &c.2)))
@@ -395,7 +501,7 @@ impl Stmt {
     }
 
     /// `blocks`, to rewrite in place.
-    pub fn blocks_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+    pub(crate) fn blocks_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
         match self {
             Stmt::If { then, else_, .. } => vec![then, else_],
             Stmt::Try { body, catches, finally } => (std::iter::once(body).chain(catches.iter_mut().map(|c| &mut c.2)))
@@ -414,7 +520,7 @@ impl Stmt {
 
     /// The first `Some` `f` gives on a statement in `stmts` or in a block nested in one, in source order, entering the
     /// blocks only of a statement `enter` accepts.
-    pub fn find_map<'s, T>(
+    pub(crate) fn find_map<'s, T>(
         stmts: &'s [Stmt],
         enter: &impl Fn(&Stmt) -> bool,
         f: &mut impl FnMut(&'s Stmt) -> Option<T>,
@@ -430,7 +536,7 @@ impl Stmt {
     }
 
     /// Whether `f` holds for a statement `find_map` would visit.
-    pub fn any(stmts: &[Stmt], enter: &impl Fn(&Stmt) -> bool, f: &mut impl FnMut(&Stmt) -> bool) -> bool {
+    pub(crate) fn any(stmts: &[Stmt], enter: &impl Fn(&Stmt) -> bool, f: &mut impl FnMut(&Stmt) -> bool) -> bool {
         Stmt::find_map(stmts, enter, &mut |s| f(s).then_some(())).is_some()
     }
 }

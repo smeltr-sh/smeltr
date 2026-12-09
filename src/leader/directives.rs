@@ -5,11 +5,15 @@
 //! had not yet handed over, and the operator asks again. A request no beat takes within [`untaken_for`] is dropped,
 //! so a worker that went away just after it was asked is not shut down whenever it comes back.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use axum::extract::{Path, State};
+
 use crate::heartbeat::{Directive, DirectiveAction};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 
 /// Every worker's standing request, and what each said it does when asked.
 #[derive(Default)]
@@ -17,7 +21,7 @@ pub struct Directives(Mutex<HashMap<String, Held>>);
 
 /// How long a request waits for a beat to take it: a minute, and never less than the window a worker counts as
 /// heartbeating, so only a worker that has gone misses it.
-pub fn untaken_for() -> Duration {
+fn untaken_for() -> Duration {
     Duration::from_secs(60).max(super::heartbeat_window())
 }
 
@@ -45,14 +49,14 @@ impl Directives {
     ///
     /// A beat that names the pending request as taken ends it. So does a worker saying it is stopping: whatever
     /// was pending, a worker on its way out acts on nothing more.
-    pub fn heard(
+    pub(crate) fn heard(
         &self,
         worker_id: &str,
         accepts: Vec<DirectiveAction>,
         took: Option<&str>,
         stopping: bool,
     ) -> Option<Directive> {
-        let mut workers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut workers = self.0.lock();
         let held = workers.entry(worker_id.to_string()).or_default();
         held.accepts = accepts;
         if stopping || held.current().is_some_and(|d| Some(d.id.as_str()) == took) {
@@ -63,8 +67,8 @@ impl Directives {
 
     /// Asks `worker_id` for `action` on its next heartbeat, in place of anything it has not yet taken. Refused for
     /// a worker that has not said it does that.
-    pub fn ask(&self, worker_id: &str, action: DirectiveAction) -> Result<(), String> {
-        let mut workers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn ask(&self, worker_id: &str, action: DirectiveAction) -> Result<(), String> {
+        let mut workers = self.0.lock();
         let Some(held) = workers.get_mut(worker_id).filter(|h| h.accepts.contains(&action)) else {
             return Err(format!(
                 "worker {worker_id:?} has not said it can {} since this leader started",
@@ -81,27 +85,25 @@ impl Directives {
     }
 
     /// What `worker_id` does when asked, as of its last heartbeat.
-    pub fn accepts(&self, worker_id: &str) -> Vec<DirectiveAction> {
+    pub(crate) fn accepts(&self, worker_id: &str) -> Vec<DirectiveAction> {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(worker_id)
             .map(|h| h.accepts.clone())
             .unwrap_or_default()
     }
 
     /// What `worker_id` has been asked and has not yet taken.
-    pub fn pending(&self, worker_id: &str) -> Option<DirectiveAction> {
+    pub(crate) fn pending(&self, worker_id: &str) -> Option<DirectiveAction> {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get_mut(worker_id)
             .and_then(|h| h.current().map(|d| d.action))
     }
 
     /// Drops everything held about `worker_id`.
-    pub fn forget(&self, worker_id: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(worker_id);
+    pub(crate) fn forget(&self, worker_id: &str) {
+        self.0.lock().remove(worker_id);
     }
 }
 
@@ -110,6 +112,77 @@ fn verb(action: DirectiveAction) -> &'static str {
         DirectiveAction::Restart => "restart",
         DirectiveAction::Shutdown => "shut down",
         DirectiveAction::Unknown => "do that",
+    }
+}
+
+/// Asks a heartbeating worker to end its deployment and start it again, on its next heartbeat.
+pub(crate) async fn restart_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    ask_worker(
+        &state,
+        &asked_by(actor),
+        &worker_id,
+        crate::heartbeat::DirectiveAction::Restart,
+        "worker-restart",
+    )
+    .await
+}
+
+/// Asks a heartbeating worker to end its deployment and exit, as a SIGTERM would, on its next heartbeat.
+pub(crate) async fn shutdown_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    ask_worker(
+        &state,
+        &asked_by(actor),
+        &worker_id,
+        crate::heartbeat::DirectiveAction::Shutdown,
+        "worker-shutdown",
+    )
+    .await
+}
+
+/// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
+/// security event says who asked, logged once the ask is taken.
+async fn ask_worker(
+    state: &AppState,
+    actor: &store::Actor,
+    worker_id: &str,
+    action: crate::heartbeat::DirectiveAction,
+    what: &'static str,
+) -> Envelope {
+    let id = worker_id.to_string();
+    let revoked = run_store(state.store.clone(), move |s| {
+        Ok(s.list_worker_credentials()?
+            .into_iter()
+            .find(|c| c.worker_id == id)
+            .map(|c| c.revoked))
+    })
+    .await;
+    // A worker gone without a word would take the request whenever it came back.
+    if !state.registry.heartbeating(worker_id, heartbeat_window()) {
+        return Envelope::refused(Refusal::conflict(
+            "this worker is not heartbeating, so it cannot be asked anything",
+        ));
+    }
+    match revoked {
+        Ok(Some(false)) => match state.directives.ask(worker_id, action) {
+            Ok(()) => {
+                accounts::record_async(state.store.clone(), actor, what, worker_id, "ok").await;
+                Envelope::done()
+            }
+            Err(e) => Envelope::refused(Refusal::conflict(e)),
+        },
+        Ok(Some(true)) => Envelope::refused(Refusal::conflict(
+            "this worker is revoked, so it hears nothing from this leader",
+        )),
+        Ok(None) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
     }
 }
 

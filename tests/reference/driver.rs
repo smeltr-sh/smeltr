@@ -3,17 +3,17 @@
 //! harness that reaches into the engine, so the benchmark log builds each
 //! side with its own copy of this file.
 
-use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use smeltr::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
+    BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord, Unsent,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::{DestinationTarget, Worker};
 
 use super::{CORPUS, GB, bundle_dir};
 
@@ -82,15 +82,16 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     let registry = Arc::new(Metrics::new());
     let source = Generator::new(rows, line);
     let sink = Counter::new(keep);
-    let destinations = vec![DestinationTarget {
-        id: system.topology.destinations[0].id,
-        name: system.topology.destinations[0].name.clone(),
-        destination: Box::new(sink.clone()),
-        on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::topology::Placement::Topic),
-    }];
+    let destinations = vec![
+        Target::named(
+            system.topology.destinations[0].id,
+            &system.topology.destinations[0].name,
+            sink.clone(),
+        )
+        .answering(system.topology.destinations[0].on_reject.clone()),
+    ];
 
-    let mut worker = Worker::new(
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         Box::new(source.clone()),
         topology,
@@ -102,18 +103,15 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     // One batch before the clock starts: the first tick pays for the
     // lookup tables' first touch and every lazily-taken buffer.
     worker.tick(max_rows, MAX_BYTES, Duration::ZERO).expect("warm-up tick");
+    worker.settle().expect("the warm-up batch is delivered");
     let base = registry.snapshot();
     let (b_process, b_rows) = (counter(&base, "smeltr_tick_process_seconds_total"), source.totals().0);
     let b_bytes = source.totals().1;
     let (b_docs, b_out) = sink.totals();
 
     let wall = Instant::now();
-    loop {
-        match worker.tick(max_rows, MAX_BYTES, Duration::ZERO) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => panic!("tick failed: {e}"),
-        }
+    if let Err(e) = worker.drain(max_rows, MAX_BYTES, Duration::ZERO) {
+        panic!("tick failed: {e}");
     }
     let wall = wall.elapsed();
 
@@ -178,15 +176,22 @@ impl Generator {
 
     /// Records handed out, and the raw bytes they carried.
     pub fn totals(&self) -> (u64, u64) {
-        let g = self.0.lock().unwrap();
+        let g = self.0.lock();
         (g.next, g.bytes)
     }
 }
 
 impl Source for Generator {
-    fn poll_batch(&mut self, max_rows: usize, max_bytes: usize, _t: Duration) -> Result<Vec<SourceRecord>, IoError> {
-        let mut g = self.0.lock().unwrap();
-        let mut out = smeltr::io::RecordChunkBuilder::new();
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        max_bytes: usize,
+        _t: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
+        let mut g = self.0.lock();
+        let topic = [("__source.topic", smeltr::core::column::DataType::Str)];
+        let mut out = smeltr::io::RecordChunkBuilder::new(&topic, 0);
         let mut bytes = 0usize;
         while out.len() < max_rows && g.next < g.limit {
             let at = (g.next % g.corpus.len() as u64) as usize;
@@ -195,26 +200,22 @@ impl Source for Generator {
                 break;
             }
             bytes += len;
-            let (offset, topic) = (g.next as i64, g.topic.clone());
-            out.push(&g.corpus[at], offset, 0, topic, None);
+            out.push(&[&g.corpus[at]], &[smeltr::io::Meta::Str(g.topic.as_bytes())]);
             g.next += 1;
         }
         g.bytes += bytes as u64;
         Ok(out.finish())
     }
 
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
         Ok(())
-    }
-
-    fn is_exhausted(&self) -> bool {
-        let g = self.0.lock().unwrap();
-        g.next >= g.limit
     }
 }
 
 #[derive(Default)]
 struct Counts {
+    /// Handed over and not yet polled.
+    answered: Vec<BatchId>,
     records: u64,
     bytes: u64,
     kept: Vec<Vec<u8>>,
@@ -237,22 +238,19 @@ impl Counter {
 
     /// Records delivered, and the bytes they serialized to.
     pub fn totals(&self) -> (u64, u64) {
-        let c = self.0.lock().unwrap();
+        let c = self.0.lock();
         (c.records, c.bytes)
     }
 
     pub fn kept(&self) -> Vec<Vec<u8>> {
-        self.0.lock().unwrap().kept.clone()
+        self.0.lock().kept.clone()
     }
 }
 
 impl Destination for Counter {
-    fn deliver(
-        &mut self,
-        _batch: BatchId,
-        rows: Cow<'_, [OwnedRecord]>,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
-        let mut c = self.0.lock().unwrap();
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
+        let mut c = self.0.lock();
+        c.answered.push(batch);
         for row in rows.iter() {
             c.records += 1;
             c.bytes += row.value.len() as u64;
@@ -260,14 +258,14 @@ impl Destination for Counter {
                 c.kept.push(row.value.clone());
             }
         }
-        Ok((Dispatched::Complete, Vec::new()))
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        Ok(())
-    }
-
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         Ok(Vec::new())
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let answered = std::mem::take(&mut self.0.lock().answered);
+        Ok(answered
+            .into_iter()
+            .map(|b| BatchCompletion::answered(b, Vec::new()))
+            .collect())
     }
 }

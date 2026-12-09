@@ -348,16 +348,6 @@ fn reclaim_recurses_into_struct_fields() {
     c.reclaim(&mut p);
 }
 
-#[test]
-fn set_all_null_returns_buffers_and_keeps_the_type() {
-    let mut p = pool();
-    let mut c = Column::alloc(&mut p, &DataType::I64, 8);
-    c.set_all_null(&mut p);
-    assert!(c.is_unbound());
-    assert!(c.has_nulls());
-    assert_eq!(c.data_type(), DataType::I64);
-}
-
 // --- StrBuilder -------------------------------------------------------
 
 #[test]
@@ -635,4 +625,92 @@ fn gather_with_no_indices_yields_a_zero_row_column() {
     assert_eq!(g.len(), 0);
     c.reclaim(&mut p);
     g.reclaim(&mut p);
+}
+
+// --- row sizes --------------------------------------------------------
+
+/// Text counts its bytes, an array its items', an object its fields', and anything else eight.
+#[test]
+fn row_sizes_count_what_each_row_holds() {
+    let mut p = pool();
+    let text = |p: &mut BufferPool, rows: &[&str]| {
+        let mut b = StrBuilder::new(p, VarType::Str, rows.len());
+        for row in rows {
+            b.push_grow(p, row.as_bytes());
+        }
+        b.finish()
+    };
+    let mut offsets = p.take(3 * 4);
+    offsets.as_mut_slice::<u32>().copy_from_slice(&[0, 2, 3]);
+    let validity = Validity::alloc(&mut p, 2);
+    let list = Column::list_from_parts(offsets, text(&mut p, &["x", "yz", "uvw"]), validity, 2);
+    let object = Column::struct_from_parts(
+        vec![
+            ("s".into(), text(&mut p, &["ab", ""])),
+            ("n".into(), Column::alloc(&mut p, &DataType::I64, 2)),
+        ],
+        2,
+    );
+    let mut sizes = vec![0; 2];
+    for column in [text(&mut p, &["ab", "cde"]), list, object] {
+        column.add_row_sizes(&mut sizes);
+        column.reclaim(&mut p);
+    }
+    assert_eq!(sizes, [2 + (1 + 2) + (2 + 8), 3 + 3 + 8]);
+
+    let mut shared = vec![0; 2];
+    for column in [
+        Column::constant(Scalar::Str("four".into()), 2),
+        Column::constant(Scalar::I64(1), 2),
+    ] {
+        column.add_row_sizes(&mut shared);
+        column.reclaim(&mut p);
+    }
+    assert_eq!(shared, [4 + 8, 4 + 8], "each row of a constant holds its value");
+}
+
+#[test]
+#[should_panic(expected = "a str column holds UTF-8")]
+fn a_str_column_refuses_a_character_split_between_two_rows() {
+    let mut p = BufferPool::new();
+    let mut b = StrBuilder::new(&mut p, VarType::Str, 2);
+    b.reserve(&mut p, 2);
+    // "é" whole across the buffer, but neither row is UTF-8 alone.
+    b.push(&[0xc3]);
+    b.push(&[0xa9]);
+    b.finish();
+}
+
+#[test]
+#[should_panic(expected = "StrBuilder finished with 1 of 2 rows written")]
+fn a_str_column_with_a_row_never_pushed_is_refused() {
+    let mut p = BufferPool::new();
+    let mut b = StrBuilder::new(&mut p, VarType::Str, 2);
+    b.reserve(&mut p, 1);
+    b.push(b"a");
+    b.finish();
+}
+
+/// A growing builder keeps its nulls in place, and rows taken back are gone, as it grows past one word of validity.
+#[test]
+fn a_growing_str_column_keeps_its_nulls_as_it_grows_and_is_truncated() {
+    let mut p = BufferPool::new();
+    let mut b = StrBuilder::growing_with(&mut p, VarType::Str, 0, 0);
+    for row in 0..150 {
+        match row % 3 {
+            0 => b.push_null_grow(&mut p),
+            _ => b.push_text_grow(&mut p, &row.to_string()),
+        }
+    }
+    b.truncate(100);
+    b.push_text_grow(&mut p, "last");
+    let c = b.finish_growing();
+    let v = c.str().unwrap();
+    assert_eq!(c.len(), 101);
+    assert_eq!(c.validity().unwrap().valid_count(), 101 - 34);
+    for row in 0..100 {
+        assert_eq!(c.is_valid(row), row % 3 != 0, "row {row}");
+    }
+    assert_eq!((v.get(98), v.get(100)), ("98", "last"));
+    c.reclaim(&mut p);
 }

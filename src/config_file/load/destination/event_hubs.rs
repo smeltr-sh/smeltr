@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
@@ -6,34 +6,40 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct EventHubsDestinationDto {
     /// The namespace: its name in Azure's public cloud, its host name in another cloud, or `host:port`.
-    pub namespace: String,
+    namespace: String,
     /// The event hub a row goes to when it names none, as a Kafka destination's default topic.
-    pub default_event_hub: String,
+    default_event_hub: String,
     /// The namespace's or an event hub's connection string. At most one of it, `clientSecret` and
     /// `managedIdentityClientId`; none signs in as the host's managed identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_string: Option<SecretRefDto>,
+    connection_string: Option<SecretRefDto>,
     #[serde(flatten)]
-    pub sign_in: EntraSignInDto,
+    pub(crate) sign_in: EntraSignInDto,
     #[serde(default, skip_serializing_if = "FormatDto::is_default")]
-    pub format: FormatDto,
+    pub(crate) format: FormatDto,
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    field: Option<String>,
     /// None or gzip: Event Hubs refuses the other codecs.
     #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub compression: CompressionDto,
+    pub(crate) compression: CompressionDto,
+    /// When absent, the codec's default level is used (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression_level: Option<u8>,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub stall_after_secs: StallAfter,
+    pub(crate) stall_after_secs: StallAfter,
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buffer_bytes: Option<BufferBytes>,
+    schema_registry: Option<SchemaRegistryDto>,
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_registry: Option<SchemaRegistryDto>,
+    other_keys: Option<OtherKeysDto>,
+    /// As a Kafka destination's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys_column: Option<String>,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for EventHubsDestinationDto {
@@ -46,8 +52,14 @@ impl DestinationSpec for EventHubsDestinationDto {
             errors,
         );
         check_stream_avro(self.format, &self.schema_registry, &d.id, errors);
+        check_other_keys(
+            &d.id,
+            self.format == FormatDto::Avro,
+            self.other_keys,
+            &self.other_keys_column,
+            errors,
+        );
         check_stall_after(self.stall_after_secs, &d.id, errors);
-        check_kafka_buffer(self.buffer_bytes, &d.id, errors);
         check_event_hubs_namespace(&self.namespace, &format!("destination {:?}", d.id), errors);
         check_event_hubs_sign_in(
             self.connection_string.as_ref(),
@@ -66,10 +78,18 @@ impl DestinationSpec for EventHubsDestinationDto {
                      \"gzip\" or \"none\"",
                 d.id
             ));
+        } else {
+            check_compression_level(
+                &d.id,
+                self.compression,
+                self.compression_level,
+                Compressor::Librdkafka,
+                errors,
+            );
         }
     }
 
-    fn to_kind(&self, _of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             namespace,
@@ -79,23 +99,22 @@ impl DestinationSpec for EventHubsDestinationDto {
             format,
             field,
             compression,
-            stall_after_secs,
-            buffer_bytes,
+            compression_level,
+            stall_after_secs: _,
             schema_registry,
+            other_keys,
+            other_keys_column,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         DestinationKind::Kafka(KafkaDestinationConfig {
             payload: to_payload(*format, field),
-            tls: None,
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             default_topic: default_event_hub.clone(),
-            compression: compression.to_plan(),
-            acks: crate::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
-            buffer_bytes: buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0),
+            compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
+            delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
             service: KafkaService::EventHubs,
-            avro: avro_write(*format, schema_registry),
+            avro: avro_write(*format, schema_registry, to_other_keys(*other_keys, other_keys_column)),
         })
     }
 
@@ -139,7 +158,7 @@ impl DestinationSpec for EventHubsDestinationDto {
         None
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

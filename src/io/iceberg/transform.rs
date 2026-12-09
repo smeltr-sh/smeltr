@@ -15,14 +15,17 @@ use base64::Engine as _;
 
 use crate::io::OwnedRecord;
 use crate::io::files::{Partition, Partitioner};
+use crate::io::parquet::OTHER_KEYS;
 use arrow_schema::{DataType as Arrow, Schema as ArrowSchema};
 
 use super::schema::{primitive_arrow, write_default};
+use crate::core::column::DataType;
 use crate::io::iceberg::metadata::{Literal, NestedField, PartitionSpec, Primitive, Schema, Transform, Type};
 use crate::io::table::{
-    Kind, column_at, date_days, iso_date, parse_date, parse_timestamp, read, signed_parts, url_encode,
+    Kind, column_at, date_days, in_chunk, iso_date, parse_date, parse_timestamp, read, signed_parts, url_encode,
 };
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days};
+use crate::plan::config::OtherKeys;
 
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
@@ -79,7 +82,7 @@ pub fn partition_name(transform: &Transform, path: &[String]) -> String {
 }
 
 /// The type `transform` makes of a `source` value. Err when the spec does not define the pair.
-pub fn result_type(transform: &Transform, source: &Primitive) -> Result<Primitive, String> {
+pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<Primitive, String> {
     use Primitive as P;
     let supported = match transform {
         Transform::Identity => !matches!(source, P::Other(_)),
@@ -94,7 +97,10 @@ pub fn result_type(transform: &Transform, source: &Primitive) -> Result<Primitiv
                     P::Int | P::Long | P::Date | P::Timestamp | P::Timestamptz | P::String | P::Binary
                 )
         }
-        Transform::Truncate(w) => *w > 0 && matches!(source, P::Int | P::Long | P::String | P::Binary),
+        // An `int` column takes only a width that fits an `int`, as Iceberg's Java and Rust transforms do; a wider one is
+        // refused.
+        Transform::Truncate(w) if matches!(source, P::Int) => i32::try_from(*w).is_ok_and(|w| w > 0),
+        Transform::Truncate(w) => *w > 0 && matches!(source, P::Long | P::String | P::Binary),
         Transform::Void => true,
         Transform::Other(_) => false,
     };
@@ -111,7 +117,8 @@ pub fn result_type(transform: &Transform, source: &Primitive) -> Result<Primitiv
 }
 
 /// `value` transformed, as the spec defines it. None for void, and for a pair `result_type` refuses. A time too far
-/// from 1970 for an `int` of hours is None too.
+/// from 1970 for an `int` of hours wraps, as Iceberg's own transform computes it, and so does a truncated number whose
+/// floor is below its type's minimum.
 pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
     match transform {
         Transform::Identity => Some(value.clone()),
@@ -124,7 +131,9 @@ pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
         }
         Transform::Day => Some(Literal::Date(i32::try_from(days_of(value)?).ok()?)),
         Transform::Hour => match value {
-            Literal::Micros(us) => Some(Literal::Int(i32::try_from(us.div_euclid(MICROS_PER_HOUR)).ok()?)),
+            // Truncated to 32 bits as Iceberg's Java and Rust transforms truncate it, so a reader that prunes by the
+            // hour of a time it is asked for finds the row.
+            Literal::Micros(us) => Some(Literal::Int(us.div_euclid(MICROS_PER_HOUR) as i32)),
             _ => None,
         },
         Transform::Bucket(n) if *n > 0 => {
@@ -138,13 +147,17 @@ pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
             Some(Literal::Int(((hash & i32::MAX) as i64 % *n as i64) as i32))
         }
         Transform::Truncate(w) if *w > 0 => match value {
+            // Iceberg's Java transform wraps in the width of its type, so a value whose floor is below the minimum
+            // wraps too, and a reader that prunes by it finds the row.
             Literal::Int(v) => {
-                let (v, w) = (*v as i64, *w as i64);
-                Some(Literal::Int(i32::try_from(v - (v % w + w) % w).ok()?))
+                let w = i32::try_from(*w).ok()?;
+                Some(Literal::Int(
+                    v.wrapping_sub(v.wrapping_rem(w).wrapping_add(w).wrapping_rem(w)),
+                ))
             }
             Literal::Long(v) => {
-                let (v, w) = (*v as i128, *w as i128);
-                Some(Literal::Long(i64::try_from(v - (v % w + w) % w).ok()?))
+                let w = *w as i64;
+                Some(Literal::Long(v.wrapping_sub((v % w + w) % w)))
             }
             Literal::String(s) => Some(Literal::String(s.chars().take(*w as usize).collect())),
             Literal::Binary(b) => Some(Literal::Binary(b[..b.len().min(*w as usize)].to_vec())),
@@ -164,7 +177,7 @@ fn days_of(value: &Literal) -> Option<i64> {
 }
 
 /// MurmurHash3, x86 32-bit, seed 0: the hash the spec buckets by.
-pub fn murmur3_x86_32(data: &[u8]) -> i32 {
+fn murmur3_x86_32(data: &[u8]) -> i32 {
     const C1: u32 = 0xcc9e_2d51;
     const C2: u32 = 0x1b87_3593;
     let mix = |k: u32| k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
@@ -191,7 +204,7 @@ pub fn murmur3_x86_32(data: &[u8]) -> i32 {
 /// URLEncoder escapes it, as Iceberg's own writer does: `2026-10-10` for a day, `2026-10-10-13` for an hour, `null`
 /// for null. A string or a binary's Base64 that reads `null` escapes its first letter, so that `literal_of` can tell
 /// it from null.
-pub fn path_text(value: Option<&Literal>, result: &Primitive, transform: &Transform) -> String {
+fn path_text(value: Option<&Literal>, result: &Primitive, transform: &Transform) -> String {
     let Some(value) = value else {
         return NULL.to_string();
     };
@@ -238,7 +251,7 @@ pub fn path_text(value: Option<&Literal>, result: &Primitive, transform: &Transf
 const NULL: &str = "null";
 
 /// The value `path_text` wrote as `text`, of the `result` type `transform` makes. None for null.
-pub fn literal_of(result: &Primitive, transform: &Transform, text: &str) -> Result<Option<Literal>, String> {
+pub(crate) fn literal_of(result: &Primitive, transform: &Transform, text: &str) -> Result<Option<Literal>, String> {
     if text == NULL {
         return Ok(None);
     }
@@ -319,26 +332,11 @@ fn java_number(v: f64, plain: String, sci: String) -> String {
 }
 
 fn url_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8(out).ok()
+    String::from_utf8(crate::ops::webops::percent_decode(s.as_bytes(), true, false)?).ok()
 }
 
 /// Partitions rows by a table's spec: one path segment per spec field, in the spec's order.
-pub struct TablePartitioner {
+pub(crate) struct TablePartitioner {
     fields: Vec<SpecField>,
 }
 
@@ -354,9 +352,20 @@ struct SpecField {
 }
 
 impl TablePartitioner {
+    /// This partitioner, reading the column each partition value comes from in rows of `record`, its other keys
+    /// written as `other_keys` says (`table::in_chunk`).
+    pub(crate) fn reading(mut self, record: &DataType, other_keys: &OtherKeys) -> TablePartitioner {
+        for field in &mut self.fields {
+            if let Some((names, _, _)) = &mut field.source {
+                *names = in_chunk(record, other_keys, names);
+            }
+        }
+        self
+    }
+
     /// Err when a spec field's source is not a primitive column of `schema` outside any list, or its transform cannot
     /// be applied to it.
-    pub fn new(spec: &PartitionSpec, schema: &Schema) -> Result<TablePartitioner, String> {
+    pub(crate) fn new(spec: &PartitionSpec, schema: &Schema) -> Result<TablePartitioner, String> {
         let fields = spec
             .fields
             .iter()
@@ -480,15 +489,21 @@ impl Partitioner for TablePartitioner {
             let text = match &field.source {
                 None => NULL.to_string(),
                 Some((source, source_type, result)) => {
+                    // The file holds the source's default where the record lacks it, or the row lacks the key it
+                    // names, under structs a row holds.
+                    let lacked = |k: usize| -> Result<Option<Literal>, String> {
+                        let held = k == 0 || column_at(batch, &source[..k], at)?.is_some_and(|(p, at)| p.is_valid(at));
+                        Ok(held.then(|| field.lacked[k].clone()).flatten())
+                    };
                     let value = match lacked_from(batch.schema_ref(), source) {
-                        None => (column_at(batch, source, at)?)
-                            .map(|c| read(&c, at, source_type, source))
-                            .transpose()?
-                            .flatten(),
-                        // Where the record lacks the source, the file holds its default, under structs a row holds.
-                        Some(k) => (k == 0 || column_at(batch, &source[..k], at)?.is_some_and(|p| p.is_valid(at)))
-                            .then(|| field.lacked[k].clone())
-                            .flatten(),
+                        None => match column_at(batch, source, at)? {
+                            Some((c, at)) => read(&c, at, source_type, source)?,
+                            None => (source.iter().position(|n| n == OTHER_KEYS))
+                                .map(lacked)
+                                .transpose()?
+                                .flatten(),
+                        },
+                        Some(k) => lacked(k)?,
                     };
                     let value = value.and_then(|v| apply(&field.transform, &v));
                     path_text(value.as_ref(), result, &field.transform)
@@ -594,6 +609,14 @@ mod tests {
         assert_eq!(apply(&Transform::Month, &before), Some(Literal::Int(-1)));
         assert_eq!(apply(&Transform::Day, &before), Some(Literal::Date(-1)));
         assert_eq!(apply(&Transform::Hour, &before), Some(Literal::Int(-1)));
+        // Too far for an `int` of hours: the hours' low 32 bits, as Iceberg's transform makes them.
+        let far = |us: i64| apply(&Transform::Hour, &Literal::Micros(us));
+        assert_eq!(far(i64::MAX), Some(Literal::Int(-1_732_919_508)));
+        assert_eq!(far(i64::MIN), Some(Literal::Int(1_732_919_507)));
+        assert_eq!(
+            far((i32::MAX as i64 + 1) * MICROS_PER_HOUR),
+            Some(Literal::Int(i32::MIN))
+        );
     }
 
     #[test]
@@ -602,7 +625,9 @@ mod tests {
         assert_eq!(t(10, Literal::Int(1)), Some(Literal::Int(0)));
         assert_eq!(t(10, Literal::Int(-1)), Some(Literal::Int(-10)));
         assert_eq!(t(10, Literal::Long(-10)), Some(Literal::Long(-10)));
-        assert_eq!(t(10, Literal::Long(i64::MIN)), None);
+        // Its floor is below the minimum: it wraps, as Iceberg's Java transform makes it.
+        assert_eq!(t(10, Literal::Long(i64::MIN)), Some(Literal::Long(i64::MAX - 1)));
+        assert_eq!(t(10, Literal::Int(i32::MIN)), Some(Literal::Int(i32::MAX - 1)));
         assert_eq!(
             t(3, Literal::String("iceberg".into())),
             Some(Literal::String("ice".into()))
@@ -633,6 +658,7 @@ mod tests {
         assert_eq!(ok(Transform::Month, P::Date), P::Int);
         assert_eq!(ok(Transform::Bucket(8), P::String), P::Int);
         assert_eq!(ok(Transform::Truncate(8), P::Long), P::Long);
+        assert_eq!(ok(Transform::Truncate(i32::MAX as u32 + 1), P::Long), P::Long);
         assert_eq!(ok(Transform::Void, P::Double), P::Double);
         assert_eq!(ok(Transform::Identity, P::Float), P::Float);
         assert_eq!(ok(Transform::Day, P::Timestamp), P::Date);
@@ -644,6 +670,7 @@ mod tests {
             (Transform::Bucket(0), P::Long),
             (Transform::Truncate(4), P::Boolean),
             (Transform::Truncate(4), P::Timestamp),
+            (Transform::Truncate(i32::MAX as u32 + 1), P::Int),
             (Transform::Other("zorder".into()), P::Long),
             (Transform::Identity, P::Other("decimal(9,2)".into())),
         ] {
@@ -784,6 +811,7 @@ mod tests {
             (P::Timestamptz, Transform::Identity, "2026-10-10T13:05:09.123456"),
             (P::Timestamp, Transform::Identity, "2026-10-10T13:05:09.123456+00:00"),
             (P::String, Transform::Identity, "%zz"),
+            (P::String, Transform::Identity, "%+5"),
             (P::Other("uuid".into()), Transform::Identity, "x"),
         ] {
             assert!(literal_of(&result, &transform, text).is_err(), "{text}");
@@ -965,6 +993,104 @@ mod tests {
         let rows = rows();
         let by_ratio = TablePartitioner::new(&spec(&[("ratio", Transform::Identity, 9)]), &table_schema()).unwrap();
         assert_eq!(by_ratio.partition(&rows[0]).unwrap().path, ["ratio=null"]);
+    }
+
+    /// Under `each`, a source column the record does not declare takes the row's key of its name as the key's own
+    /// column holds it; a row without the key, or whose key holds null, takes the column's write default, as its file
+    /// does.
+    #[test]
+    fn under_each_a_source_column_the_record_lacks_reads_the_key() {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        let p = Type::Primitive;
+        let table = Schema {
+            fields: vec![
+                field(1, "a", p(Primitive::String)),
+                NestedField {
+                    other: [("write-default".into(), serde_json::json!("eu"))].into(),
+                    ..field(2, "region", p(Primitive::String))
+                },
+            ],
+            ..table_schema()
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let by_region = (TablePartitioner::new(&spec(&[("region", Transform::Identity, 2)]), &table).unwrap())
+            .reading(&route, &OtherKeys::Each);
+        let schema = parquet::Schema::route(&route).unwrap();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["x", "y", "z", "w"])),
+            Arc::new(StringArray::from(vec![
+                Some(r#"{"region":"us"}"#),
+                None,
+                Some(r#"{"other":1}"#),
+                Some(r#"{"region":null}"#),
+            ])),
+        ];
+        let batch = RecordBatch::try_new(schema.arrow().clone(), columns).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| OwnedRecord {
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(by_region.partition(&row(0)).unwrap().path, ["region=us"]);
+        assert_eq!(
+            by_region.partition(&row(1)).unwrap().path,
+            ["region=eu"],
+            "a row with no other keys"
+        );
+        assert_eq!(
+            by_region.partition(&row(2)).unwrap().path,
+            ["region=eu"],
+            "a row without the key"
+        );
+        assert_eq!(
+            by_region.partition(&row(3)).unwrap().path,
+            ["region=eu"],
+            "a key that holds null"
+        );
+    }
+
+    /// A field that never holds a value is not a column of the route's rows, so the table's column of that name
+    /// takes the column's write default, in the file and the partition.
+    #[test]
+    fn a_field_that_never_holds_a_value_takes_its_columns_write_default() {
+        let p = Type::Primitive;
+        let table = Schema {
+            fields: vec![
+                field(1, "a", p(Primitive::String)),
+                NestedField {
+                    other: [("write-default".into(), serde_json::json!("eu"))].into(),
+                    ..field(2, "region", p(Primitive::String))
+                },
+            ],
+            ..table_schema()
+        };
+        let record = DataType::Struct(
+            vec![("a".into(), DataType::Str), ("region".into(), DataType::Null)],
+            false,
+        );
+        let route = parquet::Schema::route(&record).unwrap();
+        let (written, defaults) = crate::io::iceberg::schema::with_field_ids(route.named(), &table).unwrap();
+        let file = route.clone().with_written(written).with_defaults(defaults);
+        let mut pool = BufferPool::new();
+        let a = str_col(&mut pool, &[Some("x")]);
+        let view = RecordView::from_named([("a", &a)]);
+        let chunk = Arc::new(Chunk::cut(&route, &[(&view, &[0])], 0, &mut pool));
+        a.reclaim(&mut pool);
+        let row = OwnedRecord {
+            columns: Some(Columns { chunk, row: 0 }),
+            ..Default::default()
+        };
+
+        assert!(
+            file.matches(row.columns.as_ref().unwrap()),
+            "the table's file takes the route's rows"
+        );
+        let by_region = (TablePartitioner::new(&spec(&[("region", Transform::Identity, 2)]), &table).unwrap())
+            .reading(&record, &OtherKeys::default());
+        assert_eq!(by_region.partition(&row).unwrap().path, ["region=eu"]);
     }
 
     #[test]

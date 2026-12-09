@@ -109,13 +109,14 @@ never by a name or an address. It holds no password. It is created the
 first time the provider vouches for the person, and records the groups the
 provider names at each sign-in and at each refresh. While a session lives the
 leader refreshes it at the provider every few minutes with the refresh token
-the sign-in gave, held in memory with the session: a provider that refuses the
-refresh, or whose fresh ID token no longer names a group that gives a role,
-ends the session. Only a person holding a group that gives some role is let in;
-anyone else who can sign up at the provider would otherwise hold a session that
-gives nothing. A refused sign-in is logged with the groups the provider sent,
-since those are the names a role's groups must match before anybody has been
-let in. The sign-in is the authorization code
+the sign-in gave, held in memory with the session. The session ends at the
+first refresh when the provider refuses, when the fresh ID token no longer
+names a group that gives a role, or when OIDC is turned off or is configured
+with another provider or client. Only a person holding a group that gives
+some role is let in; anyone else who can sign up at the provider would
+otherwise hold a session that gives nothing. A refused sign-in is logged
+with the groups the provider sent, since those are the names a role's groups
+must match before anybody has been let in. The sign-in is the authorization code
 flow with PKCE, bound to the browser that started it, and the ID token's
 signature is checked in the module that performs all the leader's other
 cryptography.
@@ -161,8 +162,8 @@ The gate names the area and level each route needs
 name is for administrators alone, so a route added without a decision is
 closed rather than open. Viewer covers reading samples, which hold production
 records, running a preview over them, and capturing a group's live records,
-since none of them changes the configuration. A capture's audit row says what
-it read. Editor covers saving, a captured sample included. Approving or deploying a
+since none of them changes the configuration. A capture's security event says
+what it read. Editor covers saving, a captured sample included. Approving or deploying a
 change takes deployer in every area its paths touch; a change to `shared` is
 judged as `shared`, so a `shared` deployer changes what every group runs.
 Running a change's own tests judges it the same way. Changing a change, its
@@ -247,19 +248,20 @@ that presents one of its tokens, each a credential like any other, or, served
 under a certificate, a sender whose certificate chains to one of its trusted
 authorities or is one it names by fingerprint, whoever issued it (RFC 5425,
 5.1), and, when it names hosts, only those of them issued to one of the named
-hosts (RFC 5425, 5.2). A receiver that would admit anyone is refused at load. A
-sender it refuses by its certificate is refused in the handshake. A token
-crosses the network in every request; without a certificate it crosses in the
-clear, which suits a receiver behind a balancer that ends TLS for it. A
-token is checked before any of the body is read, and the bodies being read
+hosts (RFC 5425, 5.2). A receiver that names no token, authority, fingerprint
+or network is refused at load. A sender it refuses by its certificate is
+refused in the handshake. A token crosses the network in every request;
+without a certificate it crosses in the clear, which suits a receiver behind a
+balancer that ends TLS for it. A token is checked before any of the body is read, and the bodies being read
 count against what the receiver may hold, so a sender without one cannot make
 a worker hold anything. A gzip body counts as it inflates, and is held to the
 receiver's request limit. The health path needs no token, and says only
 whether the receiver takes requests; a receiver that names trusted authorities
 admits no connection without a certificate that chains to them, the health
 path's included. The syslog protocol and a socket receiver's protocols carry
-no token, so these receivers admit a sender by the networks it connects from,
-or by its certificate. Over UDP there is no certificate to check, and a
+no token, so these receivers admit a sender by the networks it connects from
+and by its certificate, each where the receiver names it, and only one that
+passes every check named. Over UDP there is no certificate to check, and a
 datagram's source address can be forged, so a UDP receiver's networks admit
 whoever can send from inside them or claim to.
 
@@ -341,8 +343,9 @@ version is exact: a deployment runs the version its bundle quotes or does not
 run, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
 back; an admin may ask whether a candidate matches, bounded and logged. The
-secrets encryption key lives outside the data directory so one backup cannot
-carry both.
+secrets encryption key's default place is outside the data directory, so one
+backup cannot carry both. A key given another place belongs outside the data
+directory too; the leader does not check.
 
 **The git host's token, the OIDC client secret and the model endpoint's API
 key are sealed leader settings.** Only the leader uses them. They are sealed under the same key,
@@ -460,33 +463,37 @@ the hashing that stores an enrollment secret, the randomness behind every
 unpredictable value and the sealing of a stored secret all go through AWS-LC.
 There is one answer to which implementation performed a given operation.
 
-### Kafka's is separate
+### Kafka's TLS is librdkafka's, over the same module
 
-librdkafka carries its own TLS and SASL over its own OpenSSL, and the Kerberos
-and SASL libraries beside it rest on that same one. A connector's TLS is one
-shape wherever it is used, so which module enforces it follows the destination
-rather than anything an operator writes:
+librdkafka speaks Kafka's TLS and SASL itself, through AWS-LC's OpenSSL API, so
+its cryptography is the same module's. What it offers is its own: librdkafka's
+defaults, which reach past the module's validation (ChaCha20, X25519, TLS 1.0
+and 1.1, SHA-1 signatures). Kerberos sits beside both, on MIT krb5's own
+cryptography:
 
 ```text
                    +---------------- AWS-LC ---------------+
   leader  --TLS----|  a connector's TLS, the leader's      |
   git     --TLS----|  authority, enrollment secrets,       |
   Elastic --TLS----|  sealed values                        |
+  Kafka   --TLS----|  the same TLS, and SCRAM, offered as  |
+                   |  librdkafka offers it                 |
                    +---------------------------------------+
-                   +-------- librdkafka's OpenSSL ---------+
-  Kafka   --TLS----|  the same TLS, and SASL               |
+                   +------------ MIT krb5 -----------------+
+  Kafka   --GSSAPI-|  Kerberos tickets                     |
                    +---------------------------------------+
 ```
 
 ### Every build links AWS-LC's validated module, and offers only what its validation covers
 
 Both are settled when the binary is built, so a deployment is eligible to
-claim the module without being configured for it, and nothing it offers falls
-outside the claim. There is one algorithm set and no way to select another.
+claim the module without being configured for it, and nothing rustls offers
+falls outside the claim. There is one algorithm set and no way to select
+another.
 
-A claim reaches as far as AWS-LC does. It stops at Kafka's transport, and a
-deployment that must hold that traffic inside the boundary terminates its TLS
-outside smeltr.
+A claim reaches as far as that set does. It stops at Kafka's transport, whose
+set is librdkafka's, and at Kerberos. A deployment that must hold that traffic
+inside the boundary terminates its TLS outside smeltr.
 
 ## Seams
 

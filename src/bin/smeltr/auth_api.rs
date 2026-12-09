@@ -202,7 +202,7 @@ pub async fn login(
     // it, and trusting one unconditionally would let an attacker spend somebody else's bucket -- or, worse, a
     // fresh one per guess. Behind a proxy the peer is the proxy, so there the address bucket is not counted.
     let address = peer.ip().to_string();
-    let per_address = (!auth.origin.proxied).then_some(address.as_str());
+    let per_address = (!auth.origin.proxied).then_some(peer.ip());
     let canonical = accounts::canonical_username(&request.username).unwrap_or_else(|| request.username.clone());
     if let Err(wait) = auth.throttle.allow(&canonical, per_address, Instant::now()) {
         return too_many(wait, "too many sign-in attempts");
@@ -232,9 +232,9 @@ pub async fn login(
         // The username, never the password -- and a bounded form of it. An unknown name is whatever was sent, so
         // recording it whole would let an unauthenticated caller write a body-sized row per attempt and fill the
         // leader's disk through the throttle.
-        let subject = bounded_subject(&canonical);
+        let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
-        accounts::record(auth.store.as_ref(), &Actor::anonymous(), "login", &subject, "refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     };
 
@@ -278,9 +278,9 @@ pub async fn login(
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
     // was verified. Refused like any other sign-in that no longer matches: the next attempt is judged afresh.
     if current.generation != verified {
-        let subject = bounded_subject(&canonical);
+        let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
-        accounts::record(auth.store.as_ref(), &Actor::anonymous(), "login", &subject, "refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     }
 
@@ -294,13 +294,14 @@ pub async fn login(
         );
     };
 
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&current.id, &current.display_name),
         "login",
         &current.id,
         "ok",
-    );
+    )
+    .await;
     (
         [(header::SET_COOKIE, auth.origin.set_cookie(&issued.token))],
         Envelope::ok(SessionDto {
@@ -320,18 +321,17 @@ pub async fn login(
         .into_response()
 }
 
-/// A refused sign-in's subject, short enough that a flood of them cannot fill a disk.
+/// Text a caller chose, short enough for a log line, so a flood of such text cannot fill a disk.
 ///
-/// A name that is already a valid username is recorded as it is. Anything else is truncated at a character
-/// boundary and marked, so a reader can tell "this account exists and the password was wrong" from "somebody is
-/// sending rubbish" without the row carrying the rubbish.
-fn bounded_subject(canonical: &str) -> String {
+/// Text as short as a username is kept as it is. Anything longer is cut at a character boundary and marked, so a
+/// reader can tell "this account exists and the password was wrong" from "somebody is sending rubbish" without
+/// the row carrying the rubbish.
+pub(crate) fn bounded(text: &str) -> String {
     const MOST: usize = 64;
-    if canonical.len() <= MOST {
-        return canonical.to_string();
+    if text.len() <= MOST {
+        return text.to_string();
     }
-    let cut = (0..=MOST).rev().find(|i| canonical.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}...", &canonical[..cut])
+    format!("{}...", &text[..text.floor_char_boundary(MOST)])
 }
 
 /// One answer for an unknown username, a disabled account and a wrong password. Which of the three it was is
@@ -355,13 +355,14 @@ pub async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         return *response;
     }
     auth.sessions.remove(&token);
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&session.user_id, ""),
         "logout",
         &session.user_id,
         "ok",
-    );
+    )
+    .await;
     cleared(&auth, StatusCode::OK, "signed out")
 }
 
@@ -496,5 +497,20 @@ pub async fn password(State(auth): State<Auth>, headers: HeaderMap, body: axum::
         Ok(PasswordChange::WrongPassword) => refuse(StatusCode::UNAUTHORIZED, "that is not your current password"),
         Ok(PasswordChange::Refused(refused)) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &refused.to_string()),
         Err(e) => store_unavailable_because("a password change did not land", &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_kept_and_long_text_is_cut_and_marked() {
+        assert_eq!(bounded("ada"), "ada");
+        assert_eq!(bounded(&"a".repeat(64)), "a".repeat(64));
+        assert_eq!(bounded(&"a".repeat(65)), format!("{}...", "a".repeat(64)));
+        // 63 bytes and then a two-byte character: byte 64 is inside it, so the cut comes before it.
+        let text = format!("{}é", "a".repeat(63));
+        assert_eq!(bounded(&format!("{text}b")), format!("{}...", "a".repeat(63)));
     }
 }

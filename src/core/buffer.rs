@@ -15,11 +15,11 @@ use bytemuck::{AnyBitPattern, NoUninit};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverBudget {
     /// Bytes the refused allocation asked for, after rounding up to the bucket size that would have been allocated.
-    pub requested: usize,
+    requested: usize,
     /// Bytes already charged when the request arrived.
-    pub used: usize,
+    used: usize,
     /// The ceiling.
-    pub limit: usize,
+    limit: usize,
 }
 
 impl std::fmt::Display for OverBudget {
@@ -71,7 +71,7 @@ impl MemoryBudget {
 
     /// Moves the ceiling to `limit`, for every pool sharing this budget. A ceiling below what is charged refuses every
     /// fresh allocation until enough is released. No-op on an unlimited budget.
-    pub fn set_limit(&self, limit: usize) {
+    pub(crate) fn set_limit(&self, limit: usize) {
         if let Some(state) = self.0.as_ref() {
             state.limit.store(limit, Ordering::Relaxed);
         }
@@ -137,7 +137,7 @@ impl MemoryBudget {
 /// Run `f`, turning a budget refusal inside it into an `Err`.
 ///
 /// The refusal travels as an unwind because every columnar allocation reaches `BufferPool::take` through infallible
-/// signatures. Any other panic is resumed untouched, so a real bug still reaches `Worker::tick`'s own `catch_unwind`
+/// signatures. Any other panic is resumed untouched, so a real bug still reaches `Transform::step`'s own `catch_unwind`
 /// and is still a poison batch.
 ///
 /// **The caller must discard everything `f` touched**: the batch it was building, and the pool it allocated from.
@@ -168,7 +168,7 @@ pub fn quiet_refusals() {
 
 /// The global allocator: jemalloc, or mimalloc on Windows, counting the bytes each thread holds, so a step's heap beside its columns can be
 /// held to the budget. Counting never fails and never panics; only `check` refuses.
-pub struct Counting;
+pub(crate) struct Counting;
 
 thread_local! {
     /// Bytes this thread allocated less what it freed, leaving out column buffers, which the budget charges itself. A
@@ -201,11 +201,29 @@ thread_local! {
 
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
+/// The most memory an allocation of `bytes` takes. jemalloc rounds a small size up to a multiple of 16, 8 at the
+/// least, and a larger one to one of four sizes between each power of two and the next, so by less than a quarter.
+pub(crate) fn allocated(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=8 => 8,
+        9..=128 => bytes.next_multiple_of(16),
+        _ => bytes + bytes / 4,
+    }
+}
+
 /// What the process's own allocations hold now: what it allocated and has not freed, whatever the allocator keeps of
 /// what was freed. Memory a C library allocates itself is not in it.
-pub fn allocated_bytes() -> usize {
+pub(crate) fn allocated_bytes() -> usize {
     let sum: isize = ALLOCATED.iter().map(|s| s.0.load(Ordering::Relaxed)).sum();
     sum.max(0) as usize
+}
+
+/// What this thread allocated less what it freed. The tests that measure what one thing holds read it, because other
+/// threads, the test harness's among them, allocate while they run.
+#[cfg(test)]
+pub(crate) fn thread_allocated_bytes() -> isize {
+    LIVE.get()
 }
 
 #[cfg(windows)]
@@ -218,24 +236,28 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(layout.size() as isize);
+        // SAFETY: the caller keeps `GlobalAlloc::alloc`'s contract, which is the underlying allocator's own.
         unsafe { Underlying.alloc(layout) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count(layout.size() as isize);
+        // SAFETY: the caller keeps `GlobalAlloc::alloc_zeroed`'s contract, which is the underlying allocator's own.
         unsafe { Underlying.alloc_zeroed(layout) }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         count(-(layout.size() as isize));
+        // SAFETY: the caller keeps `GlobalAlloc::dealloc`'s contract, which is the underlying allocator's own.
         unsafe { Underlying.dealloc(ptr, layout) }
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         count(new_size as isize - layout.size() as isize);
+        // SAFETY: the caller keeps `GlobalAlloc::realloc`'s contract, which is the underlying allocator's own.
         unsafe { Underlying.realloc(ptr, layout, new_size) }
     }
 }
@@ -243,7 +265,7 @@ unsafe impl GlobalAlloc for Counting {
 /// Hands back this thread's free pages as [`release_idle`] does, unless it did within [`RELEASE_EVERY`]. For a thread
 /// that cannot tell when it goes idle, only that it is about to wait: each wait hands back what the work before it
 /// freed, at a bounded cost while waits come quickly. Whether it handed them back.
-pub fn release_if_due() -> bool {
+pub(crate) fn release_if_due() -> bool {
     thread_local! {
         static RELEASED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     }
@@ -261,7 +283,7 @@ const RELEASE_EVERY: std::time::Duration = std::time::Duration::from_millis(100)
 
 /// Hands back what this thread's allocator holds free for it. Each thread caches blocks it freed for its own next
 /// allocations, so a thread that has gone idle keeps whatever its last work freed until it works again.
-pub fn release_idle() {
+pub(crate) fn release_idle() {
     // jemalloc's background threads hand free pages to the OS; the thread's cache goes back to the arenas only here.
     // SAFETY: the name is NUL-terminated, and `thread.tcache.flush` reads and writes nothing through the pointers.
     #[cfg(unix)]
@@ -281,20 +303,45 @@ pub fn release_idle() {
     }
 }
 
+/// Hands every page the process has freed back to the OS now, rather than once it has gone unused for jemalloc's
+/// `dirty_decay_ms`. Until then those pages count against a container's memory limit as if they were still held.
+/// Whether the allocator did it.
+pub fn purge_freed() -> bool {
+    // `4096` is jemalloc's `MALLCTL_ARENAS_ALL`: every arena at once.
+    // SAFETY: the name is NUL-terminated, and `arena.<i>.purge` reads and writes nothing through the pointers.
+    #[cfg(unix)]
+    let purged = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+    };
+    #[cfg(windows)]
+    let purged = {
+        // SAFETY: `mi_collect` takes no pointers and touches only this thread's heap and the arenas it shares.
+        unsafe { libmimalloc_sys::mi_collect(true) };
+        true
+    };
+    purged
+}
+
 /// jemalloc's settings, read once at its start: background threads hand freed pages back to the OS ten seconds after
 /// they go unused, so an idle process holds little more than it allocated. A shorter wait hands back pages the next
 /// batches fault in again, which cost throughput. Its memory comes in huge pages, each faulted in once rather than
-/// in 4 KiB pieces, which kept the transform as fast as under mimalloc. `MALLOC_CONF` in the environment, spelled
-/// `_RJEM_MALLOC_CONF`, overrides them.
+/// in 4 KiB pieces, which kept the transform as fast as under mimalloc. `MALLOC_CONF` in the environment overrides
+/// them.
 #[cfg(unix)]
-#[unsafe(export_name = "_rjem_malloc_conf")]
-pub static MALLOC_CONF: Conf =
+#[unsafe(export_name = "malloc_conf")]
+static MALLOC_CONF: Conf =
     Conf(c"background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:0,thp:always,metadata_thp:always".as_ptr());
 
 /// A C string jemalloc reads at its start.
 #[cfg(unix)]
 #[repr(transparent)]
-pub struct Conf(*const std::ffi::c_char);
+struct Conf(*const std::ffi::c_char);
 
 // SAFETY: it points at a static string nothing writes.
 #[cfg(unix)]
@@ -312,13 +359,13 @@ const SCRATCH_CHUNK: usize = 64 << 10;
 
 /// While it lives, what this thread allocates beside its columns is charged to `budget` at each `check`, and released
 /// when it drops. Scratches nest: an inner one counts from where it began, and the outer one sees what it left behind.
-pub struct Scratch {
+pub(crate) struct Scratch {
     prior: Option<Charge>,
     prior_ceiling: isize,
 }
 
 impl Scratch {
-    pub fn begin(budget: &MemoryBudget) -> Scratch {
+    pub(crate) fn begin(budget: &MemoryBudget) -> Scratch {
         let start = LIVE.get();
         let charge = budget.limit().map(|_| Charge {
             budget: budget.clone(),
@@ -346,7 +393,7 @@ impl Drop for Scratch {
 /// input: a record can then overshoot by what it allocated since the last call, never by its whole expansion. Unwinds
 /// with an `OverBudget` payload when the budget refuses; does nothing outside a `Scratch`.
 #[inline]
-pub fn check() {
+pub(crate) fn check() {
     if LIVE.get() > CEILING.get() {
         charge_scratch();
     }
@@ -400,8 +447,13 @@ impl std::fmt::Debug for Buffer {
 const MIN_ALLOC: usize = 8;
 
 impl Buffer {
+    /// The bytes its allocation holds, which is what a budget is charged for it: the next power of two of `capacity`.
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
     /// Panics if `capacity` is not a multiple of `size_of::<T>()`.
-    pub fn as_slice<T: AnyBitPattern>(&self) -> &[T] {
+    pub(crate) fn as_slice<T: AnyBitPattern>(&self) -> &[T] {
         let full_bytes: &[u8] = bytemuck::cast_slice(&self.data);
         bytemuck::cast_slice(&full_bytes[..self.capacity])
     }
@@ -435,19 +487,20 @@ impl Buffer {
     }
 
     /// The bytes it can grow to without taking a new buffer.
-    pub fn room(&self) -> usize {
+    pub(crate) fn room(&self) -> usize {
         self.data.len() * 8
     }
 
-    pub fn grow(&mut self, buffer_pool: &mut BufferPool, new_capacity: usize) {
+    pub(crate) fn grow(&mut self, buffer_pool: &mut BufferPool, new_capacity: usize) {
         if new_capacity <= self.data.len() * 8 {
             self.capacity = new_capacity;
             return;
         }
         let mut bigger = buffer_pool.take(new_capacity);
         bigger.as_mut_slice::<u8>()[..self.capacity].copy_from_slice(self.as_slice::<u8>());
-        let old = std::mem::replace(self, bigger);
-        buffer_pool.give(old);
+        // Dropped, not given back: a pool keeps what it is given, and the buffers a column outgrew at each size class
+        // would together stay in it, holding up to as much again as the column.
+        drop(std::mem::replace(self, bigger));
     }
 }
 
@@ -519,22 +572,33 @@ impl BufferPool {
 
     /// Keep at most `bytes` idle after `trim`. The budget is shared, and another pool's idle buffers are charged where
     /// this one cannot free them; a cap bounds how much of the budget a refused pool finds taken that way.
-    pub fn with_idle_cap(mut self, bytes: usize) -> Self {
+    pub(crate) fn with_idle_cap(mut self, bytes: usize) -> Self {
         self.idle_cap = bytes;
         self
     }
 
-    pub fn budget(&self) -> &MemoryBudget {
+    /// Sets the most it keeps idle to `bytes`. It frees what it holds past that at its next `shed` or `trim`, not at
+    /// once.
+    pub(crate) fn cap_idle(&mut self, bytes: usize) {
+        self.idle_cap = bytes;
+    }
+
+    /// The bytes its free buffers' allocations hold.
+    pub(crate) fn idle(&self) -> usize {
+        self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum()
+    }
+
+    pub(crate) fn budget(&self) -> &MemoryBudget {
         &self.budget
     }
 
     /// Whether the pool holds free buffers, which are charged though nothing uses them.
-    pub fn holds_idle(&self) -> bool {
+    pub(crate) fn holds_idle(&self) -> bool {
         self.classes.iter().any(|c| !c.free.is_empty())
     }
 
     /// An empty pool with this one's budget and cap.
-    pub fn empty_like(&self) -> Self {
+    pub(crate) fn empty_like(&self) -> Self {
         Self::with_budget(self.budget.clone()).with_idle_cap(self.idle_cap)
     }
 
@@ -544,7 +608,7 @@ impl BufferPool {
     /// charged and never refused.
     /// Unwinds as an allocation of `bytes` the budget refused: for a request no columnar buffer can hold at all, such as
     /// more elements than a `u32` offset counts. The runtime takes it as it takes any refusal.
-    pub fn refuse(&self, bytes: usize) -> ! {
+    pub(crate) fn refuse(&self, bytes: usize) -> ! {
         refuse(self.budget.refusal_for(bytes))
     }
 
@@ -587,7 +651,7 @@ impl BufferPool {
 
     /// End a batch, once every buffer it took is given back. Each size class keeps as many free buffers as it had out at
     /// once in the most demanding of the last `TRIM_WINDOW` batches, and frees the rest, oldest first.
-    pub fn trim(&mut self) {
+    pub(crate) fn trim(&mut self) {
         for class in &mut self.classes {
             class.recent[self.batch] = class.peak;
             let keep = class.recent.iter().copied().max().unwrap_or(0);
@@ -598,8 +662,12 @@ impl BufferPool {
             class.peak = 0;
         }
         self.batch = (self.batch + 1) % TRIM_WINDOW;
-        // Over the cap, the largest buffers go first: the fewest frees bring it under.
-        let mut idle: usize = self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum();
+        self.shed();
+    }
+
+    /// Frees idle buffers until it holds no more than its cap, the largest first: the fewest frees bring it under.
+    pub(crate) fn shed(&mut self) {
+        let mut idle = self.idle();
         for class in self.classes.iter_mut().rev() {
             while idle > self.idle_cap
                 && let Some(b) = class.free.pop()
@@ -613,6 +681,21 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// jemalloc's smallest size is 8, then multiples of 16 up to 128, then four sizes to each power of two.
+    #[test]
+    fn an_allocation_takes_at_least_its_size_class() {
+        assert_eq!(
+            [0, 1, 9, 17, 128, 129, 4096].map(allocated),
+            [0, 8, 16, 32, 128, 161, 5120]
+        );
+    }
+
+    #[test]
+    fn purge_freed_hands_back_what_was_freed() {
+        drop(vec![1u8; 64 << 20]);
+        assert!(purge_freed());
+    }
 
     /// The process total counts a block while it lives, whichever thread frees it.
     #[cfg(unix)]
@@ -632,6 +715,31 @@ mod tests {
         };
         assert_eq!(read, 0);
         assert!(on);
+    }
+
+    /// librdkafka and the other C libraries allocate through `malloc`, so what they free is jemalloc's to hand back.
+    #[cfg(unix)]
+    #[test]
+    fn c_malloc_is_jemalloc() {
+        // SAFETY: a plain allocation, freed below.
+        let block = unsafe { libc::malloc(4096) };
+        assert!(!block.is_null());
+        let mut arena: u32 = u32::MAX;
+        let mut len = std::mem::size_of::<u32>();
+        let mut at = block;
+        // SAFETY: `arenas.lookup` reads a pointer and writes an unsigned arena index, sized as passed.
+        let found = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"arenas.lookup".as_ptr(),
+                (&raw mut arena).cast(),
+                &mut len,
+                (&raw mut at).cast(),
+                std::mem::size_of::<*mut std::ffi::c_void>(),
+            )
+        };
+        // SAFETY: `block` came from `malloc` above and is freed once.
+        unsafe { libc::free(block) };
+        assert_eq!(found, 0, "jemalloc does not know a block from C's malloc");
     }
 
     #[test]
@@ -828,6 +936,18 @@ mod tests {
         p.give(b);
         p.trim();
         assert_eq!(budget.used(), 4096);
+    }
+
+    /// A column that grew holds only the buffer it grew into: the pool keeps none of the ones it outgrew.
+    #[test]
+    fn growing_frees_the_outgrown_buffer() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut p = BufferPool::with_budget(budget.clone());
+        let mut column = p.take(1024);
+        column.grow(&mut p, 4096);
+        column.grow(&mut p, 16384);
+        assert_eq!(budget.used(), 16384);
+        assert!(!p.holds_idle());
     }
 
     #[test]

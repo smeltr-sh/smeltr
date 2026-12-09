@@ -51,6 +51,18 @@ pub const CATALOG: &[Route] = &[
     },
     Route {
         method: "POST",
+        path: "/api/areas/:area/moves",
+        what: "Moves an object from this area to another (shared or a worker group), with the objects it needs, in one commit on a branch. Without `ticked`, only the least the move needs goes, for the object and for each of `also`. What moves replaces what the other area holds under its id. Needs the editor role in both areas. Query: `branch`.",
+        body: "{ part, id, to: area, also?: { part, id }[], ticked?: { part, id }[] }",
+    },
+    Route {
+        method: "POST",
+        path: "/api/areas/:area/preview/moves",
+        what: "What a move would do, writing nothing: each object the move involves, whether it is ticked, whether it is needed, how it stands in the other area (`new`, `same`, or `taken`, which the move replaces), and why any tick cannot move. Takes what POST /api/areas/:area/moves takes. Query: `branch`.",
+        body: "{ part, id, to: area, also?: { part, id }[], ticked?: { part, id }[] }",
+    },
+    Route {
+        method: "POST",
         path: "/api/preview/certificate",
         what: "Describe the certificates in a PEM (subject, expiry, fingerprint). No query.",
         body: "{ pem: string }",
@@ -101,7 +113,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/areas/:area/lookups",
         what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
-        body: "({ id, type: 'csv', path, delimiter, headers? } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
+        body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
     },
     Route {
         method: "PUT",
@@ -167,13 +179,13 @@ pub const CATALOG: &[Route] = &[
         method: "POST",
         path: "/api/areas/:area/preview/pipeline",
         what: "Run a draft bundle's pipeline over a saved sample or a held capture and show the rows; with `dictionary: true`, also the pipeline's dictionary (large). Nothing is written. Query: branch.",
-        body: "{ config: string (bundle JSON as a string), pipeline?: id, sample?: id, capture?: string (a held capture's session id, in place of sample), show_internal?: bool, at_micros?: number, dictionary?: bool }",
+        body: "{ config: string (bundle JSON as a string), pipeline?: id, sample?: id, capture?: string (a held capture's session id, in place of sample), show_internal?: bool, dictionary?: bool, test?: id (compare the rows with this test, over its own sample: `verdict`) }",
     },
     Route {
         method: "POST",
         path: "/api/areas/:area/preview/routes",
         what: "Route a saved sample or a held capture through a draft bundle's routes and pipelines; nothing is written. Query: branch.",
-        body: "{ config: string (bundle JSON as a string), sample?: id, capture?: string (a held capture's session id, in place of sample), source?: string (the source the records stand for, where the sample or capture names none), at_micros?: number }",
+        body: "{ config: string (bundle JSON as a string), sample?: id, capture?: string (a held capture's session id, in place of sample), source?: string (the source the records stand for, where the sample or capture names none) }",
     },
     Route {
         method: "POST",
@@ -318,19 +330,13 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/captures/:session/records",
-        what: "What a capture holds so far, running or over, as batches of records. Read it once the capture is done, or again when the `revision` in its status moves. No query.",
+        what: "What a capture holds so far, running or over, as one table: its columns, and each row's values under them. Read it once the capture is done, or again when the `revision` in its status moves. No query.",
         body: "",
     },
     Route {
         method: "POST",
         path: "/api/captures/:session/stop",
         what: "End a running capture and keep what it holds. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/captures/:session/download",
-        what: "A finished capture's records as NDJSON, as a sample would hold them; the capture stays. No query.",
         body: "",
     },
     Route {
@@ -394,6 +400,12 @@ pub const CATALOG: &[Route] = &[
         what: "What an MMDB lookup file says about itself, and the record for ip when given. Query: branch, path, ip, at.",
         body: "",
     },
+    Route {
+        method: "GET",
+        path: "/api/areas/:area/lookups/columns",
+        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at, and in `guessed` the type each one's values are guessed to have. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
+        body: "",
+    },
     // -- tests --
     Route {
         method: "GET",
@@ -405,13 +417,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/areas/:area/tests/:id",
         what: "Lock (create or replace) a test on a branch: the leader runs it and stores what the run makes of the fields and rows named. Query: branch.",
-        body: "{ name, pipeline?: id (absent = end-to-end by sample source), sample: id, lockedAt: micros, fields?: string[] (leaf names as the records grid names them; absent = every field the run made), rows?: number[] (absent = every row) }",
-    },
-    Route {
-        method: "POST",
-        path: "/api/areas/:area/preview/test-lock",
-        what: "What locking a test would store, written nowhere: { rowsIn, fields, rows: { row, values? (absent = no document), sent? (end-to-end only) }[] }. Query: branch.",
-        body: "the PUT tests/:id body",
+        body: "{ name, pipeline?: id (absent = end-to-end by sample source), sample: id, fields?: string[] (leaf names as the records grid names them; absent = every field the run made), rows?: number[] (absent = every row) }",
     },
     Route {
         method: "GET",
@@ -443,13 +449,7 @@ pub const CATALOG: &[Route] = &[
         what: "Run the tests of every area the branch's change touches and report each result; nothing is written. No query.",
         body: "{ ids?: string[] (empty = all), touched?: boolean (narrow to what the change reaches) }",
     },
-    // -- cluster and workers --
-    Route {
-        method: "GET",
-        path: "/api/cluster",
-        what: "The cluster page: deployed commit, worker groups, workers, health, filtered to the caller. No query.",
-        body: "",
-    },
+    // -- workers and the map --
     Route {
         method: "GET",
         path: "/api/map",
@@ -471,7 +471,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/flow",
-        what: "Fleet flow series over a window, filtered to the caller's groups. Query: windowMinutes (default 60, max 30 days).",
+        what: "Each source's reading against its normal, in rows per second, filtered to the caller's groups. No query.",
         body: "",
     },
     Route {
@@ -483,7 +483,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/series",
-        what: "One stored metric over a window, as points per series. Query: metric, filter (label:value, comma-separated), by (the label to split by; none adds all into one), windowMinutes (default 60, max 30 days), draw (perSecond|totals: a counter's rate, or what each minute, hour or day added up to), utcOffsetMinutes, agoMinutes (the window ends this long before now). To show the person a chart, link `#/status/metrics` with the same query, on a line of its own: the reply then draws that chart above the link; repeat metric= to draw several metrics on one chart; add top=N for how many series to draw on their own, marks=1 for deploys and issues, weekBefore=1 for the same window a week before.",
+        what: "One stored metric over a window, as points per series. Query: metric, filter (label:value, comma-separated), by (the labels to split by, comma-separated; if empty, adds all into one), windowMinutes (default 60, max 30 days), draw (perSecond|totals: a counter's rate, or what each minute, hour or day added up to), utcOffsetMinutes, agoMinutes (the window ends this long before now). To show the person a chart, link `#/status/metrics` with the same query, on a line of its own: the reply then draws that chart above the link; repeat metric= to draw several metrics on one chart; add top=N for how many series to draw on their own, marks=1 for deploys and issues, weekBefore=1 for the same window a week before.",
         body: "",
     },
     Route {
@@ -508,13 +508,13 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/logs",
-        what: "One page of fleet log rows. Query: level (comma-separated), worker, group, class, type (part of one), typeExact (true matches type whole), service, q, sinceMillis, untilMillis, limit, before, after.",
+        what: "One page of fleet log rows the caller may read: an administrator every row, anyone else those of the groups they view. Query: level (comma-separated), worker, group, class, type (part of one), typeExact (true matches type whole), service, q, sinceMillis, untilMillis, limit, before, after.",
         body: "",
     },
     Route {
         method: "GET",
         path: "/api/health",
-        what: "Leader health snapshot; also sweeps forgotten ephemeral workers. No query.",
+        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -527,7 +527,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/worker-groups",
-        what: "Worker groups on a branch (live or pending), the hue for shared, and the commit. Query: branch.",
+        what: "Worker groups on a branch (live or pending), the hue for shared, and the commit. Query: branch, or deployed=true for the groups the fleet runs.",
         body: "",
     },
     Route {
@@ -557,7 +557,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/workers",
-        what: "The worker roster and credentials, as `workers`. No query.",
+        what: "The worker roster, as `workers`, each with its `status` and its `threads`: every worker for an administrator, and for anyone else those heartbeating in a group they view; and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -649,12 +649,6 @@ pub const CATALOG: &[Route] = &[
         method: "DELETE",
         path: "/api/accounts/:id/keys/:key",
         what: "Revoke one of a key account's keys. No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
-        path: "/api/security-events",
-        what: "Account security events as `events`, newest first (up to 500). No query.",
         body: "",
     },
     Route {
@@ -789,6 +783,12 @@ pub const CATALOG: &[Route] = &[
         path: "/api/settings/updates",
         what: "Turn the daily look for a newer smeltr release on or off. No query.",
         body: "{ check: boolean }",
+    },
+    Route {
+        method: "POST",
+        path: "/api/settings/updates/check",
+        what: "Check for a newer smeltr release now; returns the settings once the check is recorded. No query.",
+        body: "",
     },
     Route {
         method: "GET",
@@ -931,19 +931,19 @@ pub const CATALOG: &[Route] = &[
         method: "DELETE",
         path: "/api/settings/tls/rotation",
         what: "Abandon an open authority rotation. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "POST",
         path: "/api/settings/tls/rotation/cutover",
         what: "Sign under the incoming authority now; workers without it stop verifying. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "PUT",
         path: "/api/settings/tls/rotation/deadline",
         what: "Move when an open rotation cuts over without waiting for the fleet. No query.",
-        body: "{ deadlineMillis: number (after now, no later than the rotation can wait) }",
+        body: "{ incoming: string (as for cutover), deadlineMillis: number (after now, no later than the rotation can wait) }",
     },
     // -- secrets --
     Route {
@@ -1033,8 +1033,15 @@ pub const LEFT_OUT: &[(&str, &str)] = &[
     ("POST", "/api/agent/conversations/:id/context"),
     ("POST", "/api/areas/:area/lookups/upload"),
     ("POST", "/api/areas/:area/imports"),
+    ("POST", "/api/areas/:area/preview/imports"),
     ("PUT", "/api/me/agent-permissions"),
 ];
+
+// The routes the sources register, and the ungated list, which `tests/gate-tests.rs` also holds the gate to, here to
+// check the catalog against.
+#[cfg(test)]
+#[path = "../../../tests/harness/routes.rs"]
+mod routes;
 
 #[cfg(test)]
 mod tests {
@@ -1052,82 +1059,15 @@ mod tests {
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 
-    /// Routes outside the gate: signing in, and what workers and enrollment use, each with its own credential.
-    const UNGATED: &[(&str, &str)] = &[
-        ("GET", "/api/auth/session"),
-        ("POST", "/api/auth/login"),
-        ("DELETE", "/api/auth/session"),
-        ("POST", "/api/auth/session/activity"),
-        ("PUT", "/api/auth/password"),
-        ("GET", "/api/auth/oidc"),
-        ("GET", "/api/auth/oidc/start"),
-        ("GET", "/api/auth/oidc/callback"),
-        ("POST", "/api/worker/heartbeat"),
-        ("POST", "/api/worker/capture-report"),
-        ("GET", "/api/worker/lookup-store/:oid"),
-        ("GET", "/api/worker/ledger"),
-        ("POST", "/api/worker/enroll"),
-        ("GET", "/api/worker/authority"),
-        ("GET", "/api/worker/repo/*path"),
-        ("POST", "/api/worker/repo/*path"),
-    ];
-
-    /// Every `(method, path)` the leader's sources register under `/api/`, read from the sources: axum lists no
-    /// routes of a router.
-    fn registered() -> Vec<(String, String)> {
-        let path = regex::Regex::new(r#"^\s*"(/api/[^"]+)""#).unwrap();
-        let method = regex::Regex::new(r"(?:^|[\s.(:])(get|post|put|patch|delete)\(").unwrap();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("src/bin/smeltr"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        files.push(root.join("src/leader/mod.rs"));
-        // A module `main.rs` declares only for its tests is a test, whatever it registers.
-        let main = std::fs::read_to_string(root.join("src/bin/smeltr/main.rs")).unwrap();
-        let declared = regex::Regex::new(r"#\[cfg\(test\)\]\s*mod (\w+);").unwrap();
-        let tests: Vec<_> = declared.captures_iter(&main).map(|c| format!("{}.rs", &c[1])).collect();
-        files.retain(|f| !tests.iter().any(|t| f.file_name().is_some_and(|n| n == t.as_str())));
-        let mut found = Vec::new();
-        for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
-            // A test module's routes serve only its tests. rustfmt closes the module with a `}` alone on a line.
-            let mut in_test_module = false;
-            let mut after_cfg_test = false;
-            let text: String = std::fs::read_to_string(file)
-                .unwrap()
-                .lines()
-                .filter(|line| {
-                    let opens = after_cfg_test && line.starts_with("mod ") && line.ends_with('{');
-                    after_cfg_test = *line == "#[cfg(test)]";
-                    in_test_module = (in_test_module || opens) && *line != "}";
-                    !in_test_module && !opens
-                })
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            // Each registration runs to the next, or to the end of its statement.
-            for chunk in text.split(".route(").skip(1) {
-                let chunk = chunk.split(';').next().unwrap_or_default();
-                let Some(named) = path.captures(chunk) else {
-                    continue;
-                };
-                for verb in method.captures_iter(chunk) {
-                    found.push((verb[1].to_ascii_uppercase(), named[1].to_string()));
-                }
-            }
-        }
-        found.sort();
-        found.dedup();
-        found
-    }
-
     #[test]
     fn every_registered_route_is_in_the_catalog_or_left_out() {
-        let registered = registered();
-        assert!(registered.len() > 100, "the routes were not found: {registered:?}");
+        let registered = routes::registered();
         let known = |method: &str, path: &str| {
             CATALOG.iter().any(|r| r.method == method && r.path == path)
-                || LEFT_OUT.iter().chain(UNGATED).any(|(m, p)| *m == method && *p == path)
+                || LEFT_OUT
+                    .iter()
+                    .chain(routes::UNGATED)
+                    .any(|(m, p)| *m == method && *p == path)
         };
         let unknown: Vec<_> = registered.iter().filter(|(m, p)| !known(m, p)).collect();
         assert!(unknown.is_empty(), "neither in the catalog nor left out: {unknown:?}");

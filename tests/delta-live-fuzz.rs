@@ -17,10 +17,11 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
+use smeltr::core::time::now_millis;
+use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
@@ -28,11 +29,12 @@ use arrow_array::{Array, RecordBatch};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::plan::topology::{
-    AccessKey, Compression, DeltaDestinationConfig, DestinationKind, HeldSecrets, S3Access, SecretRef,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    AccessKey, AwsSignIn, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, TableChanges,
     UnityCatalogTable,
 };
+use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -79,9 +81,9 @@ const TIMES: [&str; 3] = [
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
-    (Compression::Gzip, "gzip"),
-    (Compression::Lz4, "lz4"),
-    (Compression::Zstd, "zstd"),
+    (Compression::Gzip(GzipLevel::Zlib(6)), "gzip"),
+    (Compression::Lz4(0), "lz4"),
+    (Compression::Zstd(3), "zstd"),
 ];
 
 /// A field's declared type.
@@ -263,7 +265,6 @@ fn expected_partition(value: Option<&Value>) -> Option<String> {
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Nothing,
-    Flush,
     /// Waits out the file interval, so the commit that ends it is the writer's own.
     WaitInterval,
 }
@@ -280,7 +281,6 @@ struct Case {
     unity: bool,
     compression: Compression,
     max_object_bytes: usize,
-    buffer_bytes: usize,
     file_interval: Duration,
     /// The `delta.checkpointInterval` another writer sets right after the table is made, or the default's.
     checkpoint_interval: Option<u32>,
@@ -288,6 +288,8 @@ struct Case {
     identity: Option<(i64, i64)>,
     /// Whether another writer enables in-commit timestamps before any row is written.
     in_commit_timestamps: bool,
+    /// Whether the writers may add columns. The table they create needs none.
+    evolve_schema: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -309,14 +311,13 @@ impl Case {
             })
             .collect();
         format!(
-            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, bufferBytes {}, fileInterval {:?}, \
+            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
              checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
             self.compression,
             self.max_object_bytes,
-            self.buffer_bytes,
             self.file_interval,
             self.checkpoint_interval,
             self.identity,
@@ -325,7 +326,7 @@ impl Case {
     }
 }
 
-/// The case of `seed`. Every eighth is big, since each costs a dozen megabytes, and their buffers alternate.
+/// The case of `seed`. Every eighth is big, since each costs a dozen megabytes.
 fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     // A big case writes files past a multipart part; a wide one rolls files at their size.
     let size = if seed.is_multiple_of(8) {
@@ -375,19 +376,23 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         *rng.pick(&COMPRESSIONS)
     };
     coverage.reach(format!("compression {codec}"));
-    let (max_object_bytes, buffer_bytes) = if size == "big" {
-        let buffer = if (seed / 8).is_multiple_of(2) {
-            4 << 20
-        } else {
-            64 << 20
-        };
-        coverage.reach(format!("big buffer {}MiB", buffer >> 20));
-        (64 << 20, buffer)
+    let compression = match compression.level() {
+        Some(_) if codec != "lz4" && rng.chance(2) => {
+            coverage.reach("compression level");
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
+        }
+        _ => compression,
+    };
+    let max_object_bytes = if size == "big" {
+        64 << 20
     } else {
-        (
-            *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20]),
-            (4 << 20) + rng.below(4 << 20),
-        )
+        *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20])
     };
     let file_interval = Duration::from_secs(5 + rng.below(3) as u64);
     let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3) as u32);
@@ -444,8 +449,6 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
             }
             let then = if wait_once && w == 0 && b == 0 {
                 Then::WaitInterval
-            } else if size != "big" && rng.chance(3) {
-                Then::Flush
             } else {
                 Then::Nothing
             };
@@ -472,17 +475,23 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     } else {
         "no in-commit timestamps"
     });
+    let evolve_schema = rng.chance(2);
+    coverage.reach(if evolve_schema {
+        "evolve schema on"
+    } else {
+        "evolve schema off"
+    });
     Case {
         fields,
         partition_by,
         unity,
         compression,
         max_object_bytes,
-        buffer_bytes,
         file_interval,
         checkpoint_interval,
         identity,
         in_commit_timestamps,
+        evolve_schema,
         writers,
         rows,
     }
@@ -524,8 +533,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "rows big",
             "rows wide",
             "rows narrow",
-            "big buffer 4MiB",
-            "big buffer 64MiB",
             "unity catalog",
             "location",
             "compression none",
@@ -533,6 +540,7 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "compression gzip",
             "compression lz4",
             "compression zstd",
+            "compression level",
             "checkpoint interval set",
             "checkpoint interval default",
             "identity one writer",
@@ -540,10 +548,11 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "no identity column",
             "in-commit timestamps",
             "no in-commit timestamps",
+            "evolve schema on",
+            "evolve schema off",
             "writers 1",
             "writers 2",
             "then Nothing",
-            "then Flush",
             "then WaitInterval",
             "checkpoint written",
             "multipart upload",
@@ -600,6 +609,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     )]);
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
         location: if case.unity {
             String::new()
         } else {
@@ -616,19 +626,24 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
             auth_endpoint: None,
-            access_key: (!case.unity).then(|| AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
-            role: None,
+            sign_in: if case.unity {
+                AwsSignIn::Host
+            } else {
+                AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
+                })
+            },
         },
         compression: case.compression,
-        tls: None,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
-        buffer_bytes: case.buffer_bytes,
-        stall_after: Duration::from_secs(30),
         file_interval: case.file_interval,
+        changes: TableChanges {
+            // Opened first with auto-create off, which the missing table refuses.
+            auto_create: false,
+            evolve_schema: case.evolve_schema,
+        },
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -637,12 +652,28 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let refused = smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Delta(config.clone())),
+        &crate::harness::queue_account(),
+        metrics.clone(),
+        &secrets,
+        Some(&records),
+    )
+    .err()
+    .expect("a missing table is refused with auto-create off");
+    assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+    let config = DeltaDestinationConfig {
+        changes: TableChanges {
+            auto_create: true,
+            ..config.changes
+        },
+        ..config
+    };
     let build = || {
         smeltr::io::build_destination(
-            &DestinationKind::Delta(config.clone()),
-            0,
-            "d",
+            &crate::harness::destination(DestinationKind::Delta(config.clone())),
+            &crate::harness::queue_account(),
             metrics.clone(),
             &secrets,
             Some(&records),
@@ -717,7 +748,7 @@ fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64
     }
     let mut features = Vec::new();
     if timestamps {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let now = now_millis();
         actions[0]["commitInfo"]["inCommitTimestamp"] = json!(now);
         metadata["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
         features.push("inCommitTimestamp");
@@ -744,6 +775,9 @@ fn amend(s3: &str, root: &str, interval: Option<u32>, identity: Option<(i64, i64
         .expect("commit 1");
 }
 
+/// How long the batches handed over may take to reach the destination.
+const REACH_DESTINATION: Duration = Duration::from_secs(120);
+
 /// Hands `batches` to `d` as egress would, and waits until every one has landed.
 fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, interval: Duration) {
     let mut waiting = HashSet::new();
@@ -754,29 +788,21 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
     };
     for (batch, rows, then) in batches {
-        let (dispatched, refused) = d.deliver(batch, Cow::Owned(rows)).expect("delivered");
+        let refused = d.send(batch, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
-        match dispatched {
-            Dispatched::InFlight => {
-                waiting.insert(batch);
-            }
-            Dispatched::Complete => {}
-            Dispatched::NoRoom { .. } => panic!("batch {batch} found no room"),
-        }
+        waiting.insert(batch);
         match then {
             Then::Nothing => {}
-            Then::Flush => d.flush().expect("flushed"),
             Then::WaitInterval => std::thread::sleep(interval + Duration::from_millis(500)),
         }
         take(d, &mut waiting);
     }
-    d.flush().expect("flushed");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !waiting.is_empty() {
+    d.finish();
+    harness::wait_for("every batch to reach the destination", REACH_DESTINATION, || {
         take(d, &mut waiting);
-        assert!(Instant::now() < deadline, "batches {waiting:?} never landed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        waiting.is_empty().then_some(())
+    })
+    .unwrap_or_else(|late| panic!("{late}: batches {waiting:?} have not"));
 }
 
 /// The table's state at one version.
@@ -1156,11 +1182,7 @@ fn workspace(location: String) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let in_an_hour = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-                + 3_600_000;
+            let in_an_hour = now_millis() + 3_600_000;
             let body = if line.starts_with("POST /oidc/v1/token") {
                 json!({"access_token": "t", "expires_in": 3600})
             } else if line.starts_with("GET /api/2.1/unity-catalog/tables/catalog.web.access") {
@@ -1173,7 +1195,7 @@ fn workspace(location: String) -> String {
             } else {
                 json!({
                     "aws_temp_credentials": {"access_key_id": "test", "secret_access_key": "test", "session_token": "x"},
-                    "expiration_time": in_an_hour as u64,
+                    "expiration_time": in_an_hour,
                 })
             }
             .to_string();

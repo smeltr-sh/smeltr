@@ -4,14 +4,28 @@
 // test is not about.
 //
 // A fresh browser edits branch `work` in the `shared` scope, which is where `api` arranges things too.
-import { test, expect, goto, signedIn, signInThroughGui, type Api, type Leader } from '../fleet';
-import type { Page } from '@playwright/test';
+import {
+  test,
+  expect,
+  goto,
+  settled,
+  signedIn,
+  signInThroughGui,
+  watchRequests,
+  type Api,
+  type Leader,
+} from '../fleet';
+import { pasted, recordsOf } from '../samples';
+import { openRowMenu } from '../moves/admin';
+import { REPO } from '../demo';
+import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const ON = '?branch=work';
+const MMDB_FIXTURE = path.join(REPO, 'src/lookup/test-data/test-city.mmdb');
 
 /** Captures three records in the open capture dialog and saves them as the sample `name`. */
 async function captureThree(page: Page, name: string, enter = false) {
@@ -38,7 +52,7 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
   await api.put(`/api/areas/shared/samples/old${ON}`, {
     id: 'old',
     name: 'old',
-    records: [{ a: 1 }],
+    ...pasted([{ a: 1 }]),
   });
   // Rewritten straight into the leader's repository, since no route saves a sample it cannot read.
   const clone = fs.mkdtempSync(path.join(os.tmpdir(), 'old-sample-'));
@@ -62,7 +76,8 @@ test('A1: a sample that does not load is listed on the Samples page and can be d
 
   await goto(admin, leader, '#/build');
   const unreadable = admin.getByRole('alert').filter({ hasText: 'shared/samples/old.json' });
-  await expect(unreadable).toContainText('expected a map');
+  await expect(unreadable).toContainText('missing field columns');
+  await expect(unreadable.locator('code', { hasText: 'columns' })).toBeVisible();
   await expect(unreadable.getByRole('link', { name: 'Edit' })).toBeVisible();
   await admin.screenshot({ path: 'results/unreadable-sample.png' });
   await unreadable.getByRole('link', { name: 'Edit' }).click();
@@ -101,6 +116,85 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
 
   await admin.reload();
   await expect(admin.getByRole('row', { name: /orders, an ordinary hour/ })).toBeVisible();
+});
+
+// A1, records taken away to look at elsewhere.
+test("A1: a sample, and a pipeline's input and output, download as files of one record per line", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const records = [{ _raw: 'GET /a 200' }, { _raw: 'GET /b 404' }, { _raw: 'GET /c 200' }];
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access log',
+    ...pasted(records),
+  });
+  await api.put(`/api/areas/shared/pipelines/tag${ON}`, {
+    id: 'tag',
+    name: 'tag',
+    steps: [{ type: 'eval', id: 'mark', assignments: [{ target: 'seen', expr: 'true' }] }],
+  });
+  const lines = async (download: Download) =>
+    fs
+      .readFileSync(await download.path(), 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+
+  await goto(admin, leader, '#/build');
+  await openRowMenu(admin, 'More actions for access log');
+  const [sample] = await Promise.all([
+    admin.waitForEvent('download'),
+    admin.getByRole('button', { name: 'Download', exact: true }).click(),
+  ]);
+  expect(sample.suggestedFilename()).toBe('access-log.ndjson');
+  // Each with the instant the paste was saved at, which a preview's now() reads.
+  const at = { __capture: { timestamp: expect.any(String) } };
+  expect(await lines(sample)).toEqual(records.map((r) => ({ ...r, ...at })));
+  // A sample gone since the page loaded downloads nothing, and the refusal is shown.
+  await api.delete(`/api/areas/shared/samples/access${ON}`);
+  let downloaded = false;
+  admin.on('download', () => (downloaded = true));
+  await openRowMenu(admin, 'More actions for access log');
+  await admin.getByRole('button', { name: 'Download', exact: true }).click();
+  await expect(
+    admin.getByRole('alert').filter({ hasText: 'no sample by that name' }),
+  ).toBeVisible();
+  expect(downloaded).toBe(false);
+  await api.put(`/api/areas/shared/samples/access${ON}`, {
+    id: 'access',
+    name: 'access log',
+    ...pasted(records),
+  });
+
+  await goto(admin, leader, '#/build/pipelines/tag/for/access');
+  await expect(admin.getByText('3 rows')).toBeVisible();
+  // A filter leaves its rows on screen, and the output's download holds those, each with every field.
+  await admin.getByRole('combobox', { name: 'Search the output' }).fill('404');
+  await expect(admin.getByText('1 of 3 rows')).toBeVisible();
+  const menu = admin.getByRole('button', { name: 'Save or download', exact: true });
+  await menu.click();
+  await expect(admin.getByRole('button', { name: /^Download input/ })).toContainText('3 records');
+  const [input] = await Promise.all([
+    admin.waitForEvent('download'),
+    admin.getByRole('button', { name: /^Download input/ }).click(),
+  ]);
+  expect(input.suggestedFilename()).toBe('tag-input.ndjson');
+  expect(await lines(input)).toEqual(records.map((r) => ({ ...r, ...at })));
+  await menu.click();
+  await expect(admin.getByRole('button', { name: /^Download output/ })).toContainText(
+    'The 1 row on screen',
+  );
+  const [output] = await Promise.all([
+    admin.waitForEvent('download'),
+    admin.getByRole('button', { name: /^Download output/ }).click(),
+  ]);
+  expect(output.suggestedFilename()).toBe('tag-output.ndjson');
+  // Each with every field, and where it came from.
+  const [row] = await lines(output);
+  expect(row).toMatchObject({ _raw: 'GET /b 404', seen: true, __capture: { sample: 'access' } });
+  expect(await lines(output)).toHaveLength(1);
 });
 
 // A1, real records to work from.
@@ -185,6 +279,7 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await first.ctx.dispose();
 
   const viewer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+  await viewer.addInitScript(() => localStorage.setItem('smeltr-scope', 'shared'));
   await viewer.goto(leader.url);
   await signInThroughGui(viewer, 'vera', 'vera-chosen-password');
   await expect(viewer.getByRole('button', { name: 'Sign in' })).toHaveCount(0);
@@ -203,14 +298,19 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
 
   const captured = viewer.getByRole('dialog', { name: 'Captured from own-metrics' });
   await expect(captured).toBeVisible({ timeout: 60_000 });
-  await expect(captured.getByRole('link', { name: 'Download' })).toBeVisible();
+  await expect(captured.getByRole('button', { name: 'Download' })).toBeVisible();
   await expect(captured.getByRole('button', { name: 'Save sample' })).toHaveCount(0);
   await expect(captured.getByLabel('Save as')).toHaveCount(0);
 
-  const { events } = await api.get('/api/security-events');
-  expect(
-    events.map((e: { action: string; target: string }) => `${e.action} ${e.target}`),
-  ).toContain('capture-start default: source own-metrics as deployed');
+  // The leader writes its own logs into its store about once a second.
+  const recorded = async () => {
+    const { rows } = await api.get('/api/logs?class=api&type=recorded&typeExact=true&limit=1000');
+    return rows.map((row: { fields: [string, { value: unknown }][] }) => {
+      const field = Object.fromEntries(row.fields.map(([name, { value }]) => [name, value]));
+      return `${field.action} ${field.subject}`;
+    });
+  };
+  await expect.poll(recorded).toContain('capture-start default: source own-metrics as deployed');
   await captured.getByRole('button', { name: 'Use these records' }).click();
   await expect(captured).toBeHidden();
 
@@ -224,11 +324,15 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await viewer.getByRole('searchbox', { name: 'Find a sample' }).fill('own-metrics');
   await expect(viewer.getByRole('option', { name: /Your records/ })).toBeVisible();
 
-  // Routes asks for the secrets a form may name, which a viewer may not read; they are left out, unsaid.
-  const asked = viewer.waitForResponse((r) => r.url().includes('/api/secrets'));
+  // A viewer picks no secret, so Routes does not ask for the secrets a form may name.
+  const asked: string[] = [];
+  viewer.on('request', (r) => {
+    if (r.url().includes('/api/secrets')) asked.push(r.url());
+  });
+  watchRequests(viewer);
   await goto(viewer, leader, '#/build/routes');
-  expect((await asked).status()).toBe(403);
-  await expect(viewer.getByText('this needs editor in at least one area')).toHaveCount(0);
+  await settled(viewer);
+  expect(asked).toEqual([]);
 
   // Route a sample offers it too, first, and routes its records. No route takes own-metrics.
   await goto(viewer, leader, '#/build/routes/sample');
@@ -381,9 +485,9 @@ test('A1: an editor runs a pipeline over a capture without saving it, then saves
   await expect(chip).toContainText('3 records', { timeout: 30_000 });
   expect((await api.get(`/api/areas/shared/samples${ON}`)).samples).toEqual([]);
 
-  await admin.getByRole('button', { name: 'Save as sample', exact: true }).click();
+  await admin.getByRole('button', { name: 'Save or download', exact: true }).click();
   await expect(admin.getByRole('button', { name: /^Save output as sample/ })).toContainText(
-    'The 3 rows on screen',
+    /on 3 rows on screen/,
   );
   await admin.getByRole('button', { name: /^Save input as sample/ }).click();
   const saving = admin.getByRole('dialog');
@@ -396,8 +500,11 @@ test('A1: an editor runs a pipeline over a capture without saving it, then saves
   await expect(admin.getByRole('button', { name: 'Lock this as a test' })).toBeEnabled({
     timeout: 15_000,
   });
-  // The output's save is its own again, with no unsaved input beside it.
-  await expect(admin.getByRole('button', { name: 'Save output as sample' })).toBeVisible();
+  // The output's save is there with no unsaved input beside it.
+  await admin.getByRole('button', { name: 'Save or download', exact: true }).click();
+  await expect(admin.getByRole('button', { name: /^Save output as sample/ })).toBeVisible();
+  await expect(admin.getByRole('button', { name: /^Save input as sample/ })).toHaveCount(0);
+  await admin.keyboard.press('Escape');
   const [sample] = (await api.get(`/api/areas/shared/samples${ON}`)).samples;
   expect(sample).toMatchObject({
     name: 'own metrics, captured',
@@ -881,7 +988,7 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
 }) => {
   const port = await freePort();
   await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'firewall', type: 'syslogReceiver', port, allowFrom: ['127.0.0.1'] },
+    { id: 'firewall', type: 'socketReceiver', framing: 'syslog', port, allowFrom: ['127.0.0.1'] },
   ]);
   await fleet.startWorker(leader, api, 'default', 'w1');
 
@@ -910,9 +1017,12 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   await expect(capture.getByText(/3\s*of 3/)).toBeVisible();
   await expect(capture.getByText(/may hold passwords or tokens/)).toBeVisible();
 
-  const download = capture.getByRole('link', { name: 'Download' });
-  const href = await download.getAttribute('href');
-  const lines = (await (await admin.request.get(new URL(href!, leader.url).toString())).text())
+  const [download] = await Promise.all([
+    admin.waitForEvent('download'),
+    capture.getByRole('button', { name: 'Download' }).click(),
+  ]);
+  const lines = fs
+    .readFileSync(await download.path(), 'utf8')
     .trim()
     .split('\n')
     .map((l) => JSON.parse(l));
@@ -989,7 +1099,7 @@ async function jsonPipeline(
     id: sample.id,
     name: sample.name,
     source: sample.source,
-    records: sample.records.map((raw) => ({ _raw: raw })),
+    ...pasted(sample.records.map((raw) => ({ _raw: raw }))),
   });
 }
 
@@ -1026,7 +1136,9 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
       { name: '__source.name', type: 'str' },
       { name: '__source.type', type: 'str' },
     ],
-    records: ORDERS.map((raw, i) => ({ _raw: raw, __source: read(i, 100 + i, raw) })),
+    rows: ORDERS.map((raw, i) => ({
+      values: [raw, 'orders', i, 100 + i, btoa(raw), 'orders-west', 'kafka'],
+    })),
   });
   await api.put(`/api/areas/shared/pipelines/orders${ON}`, {
     id: 'orders',
@@ -1037,16 +1149,13 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
     name: 'orders parse',
     pipeline: 'orders',
     sample: 'busy-hour',
-    lockedAt: 0,
     fields: [],
     rows: [0, 1, 2],
   });
 
   await goto(admin, leader, '#/build');
-  await admin
-    .getByRole('row', { name: /orders, a busy hour/ })
-    .getByRole('button', { name: 'Edit' })
-    .click();
+  await openRowMenu(admin, 'More actions for orders, a busy hour');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   // Where each record was read from is a column per field, typed as the capture recorded it.
   await expect(records.getByRole('columnheader', { name: /^__source\.offset/ })).toContainText(
@@ -1095,11 +1204,13 @@ test('A1: a saved sample is edited where its row is, and keeps where each record
   );
 
   const saved = (await api.get(`/api/areas/shared/samples/busy-hour${ON}`)).sample;
-  expect(saved.records).toEqual([
-    { _raw: ORDERS[0], __source: read(0, 100, ORDERS[0]) },
+  // Each with the instant the sample was first saved at, which a preview's now() reads.
+  const at = { __capture: { timestamp: expect.any(String) } };
+  expect(recordsOf(saved)).toEqual([
+    { _raw: ORDERS[0], __source: read(0, 100, ORDERS[0]), ...at },
     // The bytes a byte record is read from are the edited text.
-    { _raw: '{"id":3,"total":13}', __source: read(2, 102, '{"id":3,"total":13}') },
-    { _raw: '{"id":4,"total":1}' },
+    { _raw: '{"id":3,"total":13}', __source: read(2, 102, '{"id":3,"total":13}'), ...at },
+    { _raw: '{"id":4,"total":1}', ...at },
   ]);
 });
 
@@ -1111,14 +1222,11 @@ test('a sample of more than 100 records shows the first 100 until Show all', asy
   await api.put(`/api/areas/shared/samples/many${ON}`, {
     id: 'many',
     name: 'many records',
-    columns: [{ name: '_raw', type: 'str' }],
-    records: Array.from({ length: 150 }, (_, i) => ({ _raw: `record ${i}` })),
+    ...pasted(Array.from({ length: 150 }, (_, i) => ({ _raw: `record ${i}` }))),
   });
   await goto(admin, leader, '#/build');
-  await admin
-    .getByRole('row', { name: /many records/ })
-    .getByRole('button', { name: 'Edit' })
-    .click();
+  await openRowMenu(admin, 'More actions for many records');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   const ticks = records.getByRole('checkbox', { name: /^Select record \d/ });
   await expect(ticks).toHaveCount(100);
@@ -1134,7 +1242,6 @@ test('A1: a SQL sample is edited a column at a time, and a value fixed to its ty
   leader,
   api,
 }) => {
-  const db = { name: 'billing-db', type: 'postgres', database: 'billing' };
   await api.put(`/api/areas/shared/samples/invoices${ON}`, {
     id: 'invoices',
     name: 'invoices',
@@ -1144,17 +1251,12 @@ test('A1: a SQL sample is edited a column at a time, and a value fixed to its ty
       { name: 'amount', type: 'f64' },
       { name: '__source.database', type: 'str' },
     ],
-    records: [
-      { invoice_id: 1, amount: 'n/a', __capture: { mistyped: ['amount'] }, __source: db },
-      { invoice_id: 2, amount: 3.5, __source: db },
-    ],
+    rows: [{ values: [1, 'n/a', 'billing'], failed: [1] }, { values: [2, 3.5, 'billing'] }],
   });
 
   await goto(admin, leader, '#/build');
-  await admin
-    .getByRole('row', { name: /invoices/ })
-    .getByRole('button', { name: 'Edit' })
-    .click();
+  await openRowMenu(admin, 'More actions for invoices');
+  await admin.getByRole('button', { name: 'Edit', exact: true }).click();
   const records = admin.getByRole('group', { name: 'Records' });
   await expect(records.getByRole('columnheader', { name: /^amount/ })).toContainText('f64');
   await expect(records.getByRole('columnheader', { name: /^__source\.database/ })).toContainText(
@@ -1171,7 +1273,8 @@ test('A1: a SQL sample is edited a column at a time, and a value fixed to its ty
   await expect(records).toBeHidden();
 
   const saved = (await api.get(`/api/areas/shared/samples/invoices${ON}`)).sample;
-  expect(saved.records[0]).toEqual({ invoice_id: 1, amount: 20, __source: db });
+  expect(saved.rows[0]).toEqual({ values: [1, 20] });
+  expect(saved.columns[2]).toMatchObject({ name: '__source.database', value: 'billing' });
 });
 
 // A2, schema from a sample.
@@ -1285,9 +1388,89 @@ test('A3: the proposal says which fields some rows lack and where rows disagree 
   await expect(suggested.getByRole('group', { name: 'id' })).not.toContainText('absent');
 });
 
-// A2, choosing what to run over. The editor opens on no sample, still compiling the steps, and the samples a test
-// of this pipeline locks come first in the Sample menu, marked. The output is searched by keyword, or filtered by an
-// expression.
+// A3, beside the sample: what production read, over the range the clock picks. The leader's counts are stood in
+// for here, since no worker runs; the leader's own tests read them over a range.
+test('A3: the proposal counts production over the range the clock picks', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'orders', [], { id: 'orders-sample', name: 'orders', records: ORDERS });
+  const asked: (string | null)[] = [];
+  await admin.route('**/api/streams*', (route) => {
+    const minutes = new URL(route.request().url()).searchParams.get('windowMinutes');
+    asked.push(minutes);
+    const rows = minutes === '1440' ? 900 : 48_210;
+    const field = {
+      declared: false,
+      suggested: 'str',
+      bools: 0,
+      ints: 0,
+      floats: 0,
+      arrays: 0,
+      objects: 0,
+    };
+    return route.fulfill({
+      json: {
+        ok: true,
+        errors: [],
+        unmatched: [],
+        parsers: [
+          {
+            groupId: 'default',
+            source: 'shop',
+            route: 'r1',
+            pipeline: 'orders',
+            step: 'body',
+            rows,
+            fieldsDropped: 0,
+            firstSeenMs: Date.now() - 86_400_000,
+            lastSeenMs: Date.now() - 60_000,
+            fields: [
+              {
+                ...field,
+                name: 'coupon',
+                present: 30,
+                strings: 30,
+                failed: 0,
+                times: 0,
+                firstSeenMs: 0,
+                lastSeenMs: 0,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('button', { name: 'Suggest fields' }).click();
+
+  const suggested = admin.getByRole('group', { name: 'Suggested fields' });
+  await expect(suggested).toContainText('from production, 48,210 rows over the last hour');
+  expect(asked.at(-1)).toBe('60');
+  await suggested.getByRole('button', { name: 'Chart range' }).click();
+  await admin.getByRole('button', { name: '24 hours' }).click();
+  await expect(suggested).toContainText('from production, 900 rows over the last 24 hours');
+  await expect(suggested.getByRole('group', { name: 'coupon' })).toContainText(
+    'In production: absent from 870 of 900 rows',
+  );
+  expect(asked.at(-1)).toBe('1440');
+  // A pick is remembered: every picker opens on it next.
+  await goto(admin, leader, '#/status');
+  await expect(admin.getByText('Over the last 24 hours')).toHaveCount(2);
+  const shots = process.env.SMELTR_SHOTS;
+  if (shots) {
+    await admin.setViewportSize({ width: 1920, height: 1080 });
+    await admin.screenshot({ path: path.join(shots, 'production-range.png') });
+  }
+});
+
+// A2, choosing what to run over. The editor opens on no sample, still compiling the steps, and the Sample menu lists
+// the pipeline's tests above its samples. The output is searched by keyword, or filtered by an expression.
 test('A2: a sample is picked from the Sample menu, its output searched by keyword or expression', async ({
   admin,
   leader,
@@ -1301,13 +1484,12 @@ test('A2: a sample is picked from the Sample menu, its output searched by keywor
   await api.put(`/api/areas/shared/samples/other${ON}`, {
     id: 'other',
     name: 'other',
-    records: [{ _raw: '{}' }],
+    ...pasted([{ _raw: '{}' }]),
   });
   await api.put(`/api/areas/shared/tests/orders-parse${ON}`, {
     name: 'orders parse',
     pipeline: 'orders',
     sample: 'orders-sample',
-    lockedAt: 0,
     fields: [],
     rows: [0, 1, 2],
   });
@@ -1320,12 +1502,14 @@ test('A2: a sample is picked from the Sample menu, its output searched by keywor
   await expect(fields.getByText('total', { exact: true })).toBeVisible();
   await admin.keyboard.press('Escape');
 
-  // The locked sample first, though `other` sorts before it by name.
+  // The pipeline's tests are listed above its samples.
   await sampleMenu.click();
+  await expect(
+    admin.getByRole('listbox', { name: 'Tests' }).getByRole('option', { name: /^orders parse/ }),
+  ).toBeVisible();
   const saved = admin.getByRole('listbox', { name: 'Samples' });
-  await expect(saved.getByRole('option').first()).toContainText('orders');
-  await expect(saved.getByTitle('Locked by the test orders parse')).toBeVisible();
-  await saved.getByRole('option', { name: /\borders 3 records$/ }).click();
+  // A saved paste names the instant it was saved at.
+  await saved.getByRole('option', { name: /\borders 3 records · / }).click();
   await expect(sampleMenu).toContainText('3 records');
   const search = admin.getByRole('combobox', { name: 'Search the output' });
   await search.fill('SPRING');
@@ -1478,7 +1662,7 @@ test('A2: a field shown from the Fields menu stays shown on a sample that would 
     await api.put(`/api/areas/shared/samples/${encodeURIComponent(id)}${ON}`, {
       id,
       name: id,
-      records: [0, 1, 2].map((i) => ({ _raw: JSON.stringify(record(rare, i)) })),
+      ...pasted([0, 1, 2].map((i) => ({ _raw: JSON.stringify(record(rare, i)) }))),
     });
 
   const grid = admin.getByRole('table');
@@ -1548,7 +1732,7 @@ test('A4: a route preview shows each output row, the route it matched and the de
   await api.put(`/api/areas/shared/samples/pasted${ON}`, {
     id: 'pasted',
     name: 'pasted errors',
-    records: [{ _raw: '{"status":503}' }],
+    ...pasted([{ _raw: '{"status":503}' }]),
   });
   await admin.reload();
   await admin.getByRole('button', { name: 'Choose a sample' }).click();
@@ -1558,6 +1742,116 @@ test('A4: a route preview shows each output row, the route it matched and the de
   await admin.getByRole('button', { name: 'Run' }).click();
   await expect(admin.getByRole('button', { name: '1 kafka-alerts' })).toBeVisible();
   await expect(admin.getByRole('button', { name: 'Lock this as a test' })).toBeDisabled();
+});
+
+test('A4: an end-to-end test opened from Tests shows its fields the documents still hold, and its records', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await webRoutes(api, ['{"status":200}', '{"status":503}']);
+  await api.put(`/api/areas/shared/tests/alerts${ON}`, {
+    name: 'alerts',
+    sample: 'web-sample',
+    fields: ['status', 'gone', 'a', 'b', 'c'],
+    rows: [1],
+  });
+
+  await goto(admin, leader, '#/build/tests');
+  await admin
+    .getByRole('row', { name: /alerts/ })
+    .getByRole('link', { name: 'Open' })
+    .click({ timeout: 30_000 });
+  await expect(admin.getByText('Checked by alerts')).toBeVisible({ timeout: 30_000 });
+  await expect(admin.getByRole('button', { name: 'Choose a sample' })).toHaveAccessibleName(
+    /test alerts/,
+  );
+  // A long list of fields gone names the first few, and the rest on asking.
+  const gone = admin.getByText(/^Fields no longer in the rows:/);
+  await expect(gone).toHaveText(/^Fields no longer in the rows: gone, a, b,\s*1 more$/);
+  await gone.getByRole('button', { name: '1 more' }).click();
+  await expect(gone).toHaveText('Fields no longer in the rows: gone, a, b, c');
+  await expect(admin.getByRole('button', { name: 'Choose fields' })).toHaveText(/Fields 1 of/);
+  const table = admin.getByRole('table');
+  await expect(table.getByRole('row', { name: /^row 0 / })).toHaveCount(0);
+  await expect(table.getByRole('row', { name: /^row 1 / }).first()).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Lock this test again' })).toBeEnabled();
+
+  // A test on another sample, chosen in the menu, runs at once, and the address follows it.
+  await api.put(`/api/areas/shared/samples/quiet-sample${ON}`, {
+    id: 'quiet-sample',
+    name: 'quiet hour',
+    source: 'storefront',
+    ...pasted([{ _raw: '{"status":204}' }]),
+  });
+  await api.put(`/api/areas/shared/tests/quiet${ON}`, {
+    name: 'quiet',
+    sample: 'quiet-sample',
+    fields: ['status'],
+    rows: [0],
+  });
+  await goto(admin, leader, '#/build/tests');
+  await admin
+    .getByRole('row', { name: /alerts/ })
+    .getByRole('link', { name: 'Open' })
+    .click({ timeout: 30_000 });
+  await expect(admin.getByText('Checked by alerts')).toBeVisible({ timeout: 30_000 });
+  const menu = admin.getByRole('button', { name: 'Choose a sample' });
+  await menu.click();
+  await admin
+    .getByRole('listbox', { name: 'Tests' })
+    .getByRole('option', { name: /^quiet/ })
+    .click();
+  await expect(menu).toHaveAccessibleName(/test quiet/, { timeout: 30_000 });
+  await expect(menu).toHaveText(/quiet\s*1 record/);
+  await expect(admin.getByRole('table').getByText('204').first()).toBeVisible();
+  await expect(admin).toHaveURL(/sample=quiet-sample.*test=quiet/);
+});
+
+// A4, an end-to-end test that no longer matches: the documents that differ are marked where they show.
+test('A4: an end-to-end test opened in Route a sample marks the documents that differ from it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await webRoutes(api, ['{"status":200}', '{"status":503}']);
+  await api.put(`/api/areas/shared/tests/alerts${ON}`, {
+    name: 'alerts',
+    sample: 'web-sample',
+    fields: ['status'],
+    rows: [0, 1],
+  });
+  await api.put(`/api/areas/shared/pipelines/web${ON}`, {
+    id: 'web',
+    name: 'web',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'status', type: 'i64' }],
+      },
+      {
+        type: 'code',
+        id: 'code-1',
+        filter: 'true',
+        disabled: false,
+        body: 'if (status == 503) { status = 504; }',
+      },
+    ],
+  });
+
+  await goto(admin, leader, '#/build/tests');
+  await admin
+    .getByRole('row', { name: /alerts/ })
+    .getByRole('link', { name: 'Open' })
+    .click({ timeout: 30_000 });
+  const table = admin.getByRole('table');
+  const second = table.getByRole('row', { name: /^row 1 / });
+  await expect(second.first()).toHaveClass(/differs/, { timeout: 30_000 });
+  await expect(table.locator('tr.grid-row.differs')).toHaveCount(await second.count());
+  await expect(table.getByRole('row', { name: /^row 0 / }).first()).not.toHaveClass(/differs/);
 });
 
 // A1 and A4: records pasted are held as a capture is, route from the source chosen for them, and save with none.
@@ -1593,7 +1887,7 @@ test('A4: pasted records are held unsaved and route from the source chosen for t
   // Opened again, the editor starts on the records held, as Route a sample does.
   await goto(admin, leader, '#/build/pipelines/web');
   await expect(chip).toContainText('Your records');
-  await admin.getByRole('button', { name: 'Save as sample', exact: true }).click();
+  await admin.getByRole('button', { name: 'Save or download', exact: true }).click();
   await admin.getByRole('button', { name: /^Save input as sample/ }).click();
   const saving = admin.getByRole('dialog');
   await saving.getByLabel('Name').fill('pasted errors');
@@ -1628,7 +1922,7 @@ test('A4: a compile error is written once, on its step, and the error chip jumps
   await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
     id: 'orders-sample',
     name: 'orders',
-    records: ORDERS.map((raw) => ({ _raw: raw })),
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
   });
 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
@@ -1675,7 +1969,7 @@ test('◎ pauses the records after a step', async ({ admin, leader, api }) => {
   await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
     id: 'orders-sample',
     name: 'orders',
-    records: ORDERS.map((raw) => ({ _raw: raw })),
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
   });
 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
@@ -1743,11 +2037,11 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
   await api.put(`/api/areas/shared/samples/web${ON}`, {
     id: 'web',
     name: 'web hour',
-    records: [
+    ...pasted([
       { _raw: '{"status": 200, "path": "/a"}' },
       { _raw: '{"status": "oops", "path": "/b"}' },
       { _raw: '{"status": 200, "path": "/health"}' },
-    ],
+    ]),
   });
 
   await goto(admin, leader, '#/build/pipelines/web/for/web');
@@ -1801,7 +2095,7 @@ test('A4: after a refused save, a new compile error is still shown', async ({
   await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
     id: 'orders-sample',
     name: 'orders',
-    records: ORDERS.map((raw) => ({ _raw: raw })),
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
   });
 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
@@ -1839,7 +2133,7 @@ test('A4: a code field is laid out when it is left, and a warning is written on 
   await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
     id: 'orders-sample',
     name: 'orders',
-    records: ORDERS.map((raw) => ({ _raw: raw })),
+    ...pasted(ORDERS.map((raw) => ({ _raw: raw }))),
   });
 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
@@ -1885,6 +2179,138 @@ test('A4: a save pressed from a code field saves its layout', async ({ admin, le
   expect(saved.steps[0].body).toBe('x = 2;');
 });
 
+// A6, a failing test opened in the editor: its rows that differ are marked, found, and say what the test locks.
+test('A6: a test opened in the editor marks the rows that differ from what it locks', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const pipeline = (body: string) =>
+    api.put(`/api/areas/shared/pipelines/orders${ON}`, {
+      id: 'orders',
+      name: 'orders',
+      steps: [
+        {
+          type: 'parser',
+          id: 'body',
+          input: '_raw',
+          kind: { type: 'json' },
+          declared: [
+            { name: 'id', type: 'i64' },
+            { name: 'total', type: 'f64' },
+          ],
+        },
+        { type: 'code', id: 'code-1', filter: 'true', disabled: false, body },
+      ],
+    });
+  await pipeline('tax = total * 0.1;');
+  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
+    id: 'orders-sample',
+    name: 'orders',
+    ...pasted(
+      ['{"id":1,"total":20}', '{"id":2,"total":0}', '{"id":3,"total":12}'].map((_raw) => ({
+        _raw,
+      })),
+    ),
+  });
+  await api.put(`/api/areas/shared/tests/orders-tax${ON}`, {
+    name: 'orders are taxed at 10%',
+    pipeline: 'orders',
+    sample: 'orders-sample',
+    fields: ['id', 'tax', 'total'],
+    rows: [0, 1, 2],
+  });
+  // Twice the tax: the rows with a total differ, the one without does not.
+  await pipeline('tax = total * 0.2;');
+
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample?test=orders-tax');
+  await expect(admin.locator('tr.grid-row.differs')).toHaveCount(2, { timeout: 30_000 });
+  await expect(admin.locator('tr.grid-row.differs .index-cell')).toHaveText(['0', '2']);
+
+  // Open, the row says what the test locks beside what this run made.
+  const record = admin.getByRole('row', { name: 'record 0' });
+  await expect(record).toBeVisible();
+  await expect(record.getByText('the test locks: 2')).toBeVisible();
+
+  // The find box narrows to them.
+  const search = admin.getByRole('combobox', { name: 'Search the output' });
+  await search.click();
+  await admin
+    .getByRole('listbox', { name: 'Suggestions' })
+    .getByRole('option', { name: /Differs from the test\s*2/ })
+    .click();
+  await expect(admin.getByText('2 of 3 rows')).toBeVisible();
+
+  // Fixed, nothing differs.
+  await pipeline('tax = total * 0.1;');
+  await admin.reload();
+  await expect(admin.getByRole('button', { name: 'Lock this test again' })).toBeEnabled({
+    timeout: 30_000,
+  });
+  await expect(admin.locator('tr.grid-row.differs')).toHaveCount(0);
+});
+
+// A6, a long array that differs from the test: its line names the elements that differ and jumps to each.
+test('A6: an array that differs from the test names its elements and jumps to each', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const pipeline = (body: string) =>
+    api.put(`/api/areas/shared/pipelines/orders${ON}`, {
+      id: 'orders',
+      name: 'orders',
+      steps: [
+        {
+          type: 'parser',
+          id: 'body',
+          input: '_raw',
+          kind: { type: 'json' },
+          declared: [
+            { name: 'id', type: 'i64' },
+            { name: 'scores', type: { type: 'array', of: 'i64' } },
+          ],
+        },
+        ...(body ? [{ type: 'code', id: 'code-1', filter: 'true', disabled: false, body }] : []),
+      ],
+    });
+  await pipeline('');
+  const scores = Array.from({ length: 1000 }, (_, i) => i * 3);
+  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
+    id: 'orders-sample',
+    name: 'orders',
+    ...pasted([{ _raw: JSON.stringify({ id: 1, scores }) }]),
+  });
+  await api.put(`/api/areas/shared/tests/orders-scores${ON}`, {
+    name: 'orders keep their scores',
+    pipeline: 'orders',
+    sample: 'orders-sample',
+    fields: ['id', 'scores'],
+    rows: [0],
+  });
+  await pipeline('scores[4] = 13; scores[17] = 52; scores[912] = 2737;');
+
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample?test=orders-scores');
+  const record = admin.getByRole('row', { name: 'record 0' });
+  const row = record.locator('.group-row');
+  await expect(row).toContainText('3 differ:', { timeout: 30_000 });
+  const scoresGroup = row.getByRole('button', { name: /scores/ });
+  if ((await scoresGroup.getAttribute('aria-expanded')) !== 'true') await scoresGroup.click();
+  await expect(record.locator('[data-path="scores[4]"]')).toContainText('the test locks: 12');
+  await expect(record.getByRole('button', { name: 'next difference: [912]' })).toBeVisible();
+
+  await row.getByRole('button', { name: '[912]' }).click();
+  const far = record.locator('[data-path="scores[912]"]');
+  await expect(far).toContainText('the test locks: 2736');
+  await expect(far).toBeInViewport();
+  // Only the page that holds the element is drawn, with a line before and a line after for the others.
+  await expect(record.getByText('[0] to [879] not shown')).toBeVisible();
+  await expect(record.getByText('[920] to [999] not shown')).toBeVisible();
+  await expect(record.locator('[data-path="scores[4]"]')).toHaveCount(0);
+  await record.getByRole('button', { name: 'show earlier' }).click();
+  await expect(record.getByText('[0] to [839] not shown')).toBeVisible();
+});
+
 // A6, samples become tests.
 test('A6: a sample locked as a test passes, and a save that breaks it is allowed and shows it failing', async ({
   admin,
@@ -1902,11 +2328,14 @@ test('A6: a sample locked as a test passes, and a save that breaks it is allowed
   await expect(lock).toBeEnabled({ timeout: 15_000 });
   await lock.click();
 
-  await expect(admin.getByRole('heading', { name: 'Lock this as a test' })).toBeVisible();
-  await expect(admin.getByText('4 fields on 3 rows')).toBeVisible();
-  await admin.getByRole('textbox', { name: 'Name' }).fill('orders keep every order');
-  await admin.getByRole('button', { name: 'Lock the test' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await expect(dialog.getByText('4 fields on 3 rows')).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep every order');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  // Locked, the test is open where it was locked.
+  await expect(admin.getByRole('button', { name: 'Lock this test again' })).toBeEnabled();
 
+  await goto(admin, leader, '#/build/tests');
   const testRow = admin.getByRole('row', { name: /orders keep every order/ });
   await expect(testRow).toContainText('_raw, coupon, id, total on 3 rows');
   await expect(testRow).toContainText('Passing', { timeout: 15_000 });
@@ -1919,11 +2348,42 @@ test('A6: a sample locked as a test passes, and a save that breaks it is allowed
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Saved.')).toBeVisible();
 
-  await goto(admin, leader, '#/build');
-  await expect(admin.getByRole('row', { name: /orders keep every order/ })).toContainText(
-    'Failing',
-    { timeout: 15_000 },
-  );
+  // The save runs the pipeline's tests again: the sample menu counts the failing one and marks it.
+  const menu = admin.getByRole('button', { name: 'Choose a sample' });
+  await expect(menu).toContainText('1 failing', { timeout: 15_000 });
+  await menu.click();
+  await expect(
+    admin
+      .getByRole('listbox', { name: 'Tests' })
+      .getByRole('option', { name: /orders keep every order/ }),
+  ).toContainText('Failing');
+  // Opened, the test keeps the count on the chip.
+  await admin
+    .getByRole('listbox', { name: 'Tests' })
+    .getByRole('option', { name: /orders keep every order/ })
+    .click();
+  await expect(menu).toHaveAccessibleName(/test orders keep every order, 1 test failing/);
+  await expect(menu).toContainText('1 failing');
+
+  // The Pipelines list counts it too, and its count opens the Tests tab narrowed to the pipeline's tests.
+  await goto(admin, leader, '#/build/pipelines');
+  await admin
+    .getByRole('row', { name: /orders/ })
+    .getByRole('link', { name: /1 test/ })
+    .click();
+  await expect(admin).toHaveURL(/#\/build\/tests\?only=/);
+  await expect(admin.getByText('Showing 1 of 1')).toBeVisible();
+
+  // The Tests tab lists it under its pipeline, says why it fails, and offers to open or delete it.
+  await expect(admin.getByRole('row', { name: 'orders', exact: true })).toBeVisible();
+  await expect(testRow).toContainText('Failing', { timeout: 15_000 });
+  await expect(admin.getByText('1 failing')).toBeVisible();
+  await expect(admin.getByText('Row 1 differs from what the test locks.')).toBeVisible();
+  await expect(testRow.getByRole('link', { name: 'Open' })).toBeVisible();
+  await testRow.getByRole('button', { name: /^More actions for/ }).click();
+  await admin.getByRole('button', { name: 'Delete', exact: true }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+  await expect(admin.getByText('No tests locked yet.', { exact: false })).toBeVisible();
 });
 
 // A11, a test checks the fields and rows on screen, and nothing else.
@@ -1972,9 +2432,12 @@ test('A11: a test locks the fields and rows on screen, and a change to anything 
   await expect(admin.getByText('The 1 field on 2 rows on screen')).toBeVisible();
   await admin.getByRole('button', { name: 'Lock this as a test' }).click();
 
-  await expect(admin.getByText('1 field on 2 rows', { exact: true })).toBeVisible();
-  await admin.getByRole('textbox', { name: 'Name' }).fill('spring orders keep their id');
-  await admin.getByRole('button', { name: 'Lock the test' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await expect(dialog.getByText('1 field on 2 rows', { exact: true })).toBeVisible();
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('spring orders keep their id');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await expect(dialog).toHaveCount(0);
+  await goto(admin, leader, '#/build/tests');
   const testRow = admin.getByRole('row', { name: /spring orders keep their id/ });
   await expect(testRow).toContainText('id on 2 rows');
   await expect(testRow).toContainText('Passing', { timeout: 15_000 });
@@ -1983,12 +2446,9 @@ test('A11: a test locks the fields and rows on screen, and a change to anything 
       `/api/areas/shared/tests/${encodeURIComponent('spring orders keep their id')}${ON}`,
     )
   ).test;
-  expect([locked.fields, locked.rows]).toEqual([
-    ['id'],
-    [
-      { row: 0, values: { id: 1 } },
-      { row: 2, values: { id: 3 } },
-    ],
+  expect([locked.table, locked.shown]).toEqual([
+    { columns: [{ name: 'id', type: 'i64' }], rows: [{ values: [1] }, { values: [3] }] },
+    [{ row: 0 }, { row: 2 }],
   ]);
 
   // A field it does not check, and a row it does not check, change: it still passes.
@@ -1998,6 +2458,43 @@ test('A11: a test locks the fields and rows on screen, and a change to anything 
   await code('id = id + 1;');
   await admin.reload();
   await expect(testRow).toContainText('Failing', { timeout: 15_000 });
+});
+
+// A11, a lock refused because the branch moved says so in the dialog, as any save does.
+test('A11: a lock the branch moved under says so in its dialog, and locks once reloaded', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await jsonPipeline(api, 'orders', [{ name: 'id', type: 'i64' }], {
+    id: 'orders-sample',
+    name: 'orders',
+    records: ORDERS,
+  });
+  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
+  const lock = admin.getByRole('button', { name: 'Lock this as a test' });
+  await expect(lock).toBeEnabled({ timeout: 15_000 });
+  // Someone else saves the branch.
+  await api.put(`/api/areas/shared/samples/other${ON}`, {
+    id: 'other',
+    name: 'other',
+    ...pasted([{ _raw: '{"id":9}' }]),
+  });
+  await lock.click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep their id');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await expect(dialog.getByText('This branch moved while you were editing.')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Lock' })).toHaveCount(0);
+  // Reloaded past their save, the lock goes through.
+  await dialog.getByRole('button', { name: /^Discard mine, reload/ }).click();
+  await expect(lock).toBeEnabled({ timeout: 15_000 });
+  await lock.click();
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep their id');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await expect(dialog).toHaveCount(0);
+  const { tests } = await api.get(`/api/areas/shared/tests${ON}`);
+  expect(tests.map((t: { name: string }) => t.name)).toEqual(['orders keep their id']);
 });
 
 // A11, what a test locks is what the leader made: a float with no fraction stays a float, and a long integer keeps
@@ -2037,10 +2534,11 @@ test('A11: a test locking a whole float and a long integer passes at once', asyn
   const lock = admin.getByRole('button', { name: 'Lock this as a test' });
   await expect(lock).toBeEnabled({ timeout: 15_000 });
   await lock.click();
-  await admin.getByRole('textbox', { name: 'Name' }).fill('orders keep their numbers');
-  await expect(admin.getByRole('columnheader', { name: 'whole' })).toBeVisible();
-  await admin.screenshot({ path: test.info().outputPath('lock-numbers.png') });
-  await admin.getByRole('button', { name: 'Lock the test' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'Lock this as a test' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('orders keep their numbers');
+  await dialog.getByRole('button', { name: 'Lock' }).click();
+  await expect(dialog).toHaveCount(0);
+  await goto(admin, leader, '#/build/tests');
 
   const testRow = admin.getByRole('row', { name: /orders keep their numbers/ });
   await expect(testRow).toContainText('big');
@@ -2051,12 +2549,12 @@ test('A11: a test locking a whole float and a long integer passes at once', asyn
       `/api/areas/shared/tests/${encodeURIComponent('orders keep their numbers')}${ON}`,
     )
   ).text();
-  expect(stored).toContain('"big":9007199254740993');
-  expect(stored).toContain('"whole":10.0');
+  expect(stored).toContain('{"name":"big","type":"i64","value":9007199254740993}');
+  expect(stored).toContain('{"name":"whole","type":"f64","value":10.0}');
 });
 
 // A6, a pipeline's output as a sample, for another pipeline, such as an enrichment, to run over and lock a test on.
-test('A6: the output rows on screen are saved as a sample that another pipeline runs over', async ({
+test('A6: the output fields and rows on screen are saved as a sample that another pipeline runs over', async ({
   admin,
   leader,
   api,
@@ -2081,6 +2579,10 @@ test('A6: the output rows on screen are saved as a sample that another pipeline 
   await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
   await admin.getByRole('combobox', { name: 'Search the output' }).fill('SPRING');
   await expect(admin.getByText('2 of 3 rows')).toBeVisible();
+  await admin.getByRole('button', { name: 'Choose fields' }).click();
+  await admin.getByRole('searchbox', { name: 'Find a field' }).fill('coupon');
+  await admin.getByRole('group', { name: 'Fields' }).getByRole('checkbox').uncheck();
+  await admin.keyboard.press('Escape');
   const dialog = admin.getByRole('dialog');
 
   // Loading the rows saves nothing, so Cancel is live while they load, and their late answer is dropped.
@@ -2090,14 +2592,16 @@ test('A6: the output rows on screen are saved as a sample that another pipeline 
     if (route.request().postDataJSON()?.as_sample) await held;
     await route.continue();
   });
-  await admin.getByRole('button', { name: 'Save output as sample' }).click();
+  await admin.getByRole('button', { name: 'Save or download', exact: true }).click();
+  await admin.getByRole('button', { name: /^Save output as sample/ }).click();
   await expect(dialog.getByRole('button', { name: 'Loading…' })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toHaveCount(0);
   answer();
   await admin.unrouteAll({ behavior: 'wait' });
 
-  await admin.getByRole('button', { name: 'Save output as sample' }).click();
+  await admin.getByRole('button', { name: 'Save or download', exact: true }).click();
+  await admin.getByRole('button', { name: /^Save output as sample/ }).click();
   await expect(dialog.getByText('2 records')).toBeVisible();
   await dialog.getByLabel('Name').fill('orders, parsed');
   await admin.screenshot({ path: test.info().outputPath('save-output.png'), fullPage: true });
@@ -2110,10 +2614,13 @@ test('A6: the output rows on screen are saved as a sample that another pipeline 
   expect(made.source).toBeUndefined();
   const saved = (await api.get(`/api/areas/shared/samples/${made.id}${ON}`)).sample;
   expect(saved.columns).toContainEqual({ name: 'total', type: 'f64' });
-  expect(saved.records.map((r: { id: number }) => r.id)).toEqual([1, 3]);
+  // The fields on screen, and no others.
+  expect(saved.columns.map((c: { name: string }) => c.name)).not.toContain('coupon');
+  const rows = recordsOf(saved);
+  expect(rows.map((r) => r.id)).toEqual([1, 3]);
   // The fields say how the pipeline made these records from the sample: the leader writes them in place of a
   // capture's.
-  const how = saved.records[0].__capture;
+  const how = rows[0].__capture;
   expect(how).toMatchObject({ pipeline: 'orders', sample: 'orders-sample' });
 
   // Typed as the first pipeline wrote it, so `total` compares as a number.
@@ -2201,8 +2708,8 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
   );
 });
 
-/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` as `region`, and
- * a sample of three stores. */
+/** A pipeline that parses `store` and looks it up in `table` by `keyColumn`, writing `valueColumn` under `region`,
+ * and a sample of three stores. */
 async function storesPipeline(api: Api, table: string, keyColumn: string, valueColumn: string) {
   await api.put(`/api/areas/shared/pipelines/stores${ON}`, {
     id: 'stores',
@@ -2223,14 +2730,15 @@ async function storesPipeline(api: Api, table: string, keyColumn: string, valueC
         matchKind: 'exact',
         multiplicity: 'first',
         keyColumn,
-        outputs: [{ source: valueColumn, field: 'region' }],
+        into: 'region',
+        outputs: [valueColumn],
       },
     ],
   });
   await api.put(`/api/areas/shared/samples/stores-sample${ON}`, {
     id: 'stores-sample',
     name: 'sales',
-    records: ['{"store":"s1"}', '{"store":"s2"}', '{"store":"s9"}'].map((raw) => ({ _raw: raw })),
+    ...pasted(['{"store":"s1"}', '{"store":"s2"}', '{"store":"s9"}'].map((raw) => ({ _raw: raw }))),
   });
 }
 
@@ -2266,6 +2774,19 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
   await admin.getByLabel('row 1 value').fill('west');
   await admin.getByLabel('row 2 key').fill('s2');
   await admin.getByLabel('row 2 value').fill('east');
+  // A column keeps its type through a rename.
+  await admin.getByRole('combobox', { name: 'value type' }).selectOption('str');
+  const name = admin.getByLabel('column name').nth(1);
+  await name.fill('region');
+  await expect(admin.getByRole('combobox', { name: 'region type' })).toHaveValue('str');
+  await name.fill('value');
+  // Renaming `key` through `value` and `valuex` neither changes `value`'s type nor gives `key` its type.
+  const key = admin.getByLabel('column name').nth(0);
+  await key.fill('');
+  await key.pressSequentially('valuex');
+  await key.fill('key');
+  await expect(admin.getByRole('combobox', { name: 'value type' })).toHaveValue('str');
+  await expect(admin.getByRole('combobox', { name: 'key type' })).toHaveValue('variant');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -2280,6 +2801,7 @@ test('A9: a lookup table typed in by hand enriches the records of a pipeline tha
         ['s1', 'west'],
         ['s2', 'east'],
       ],
+      fields: [{ name: 'value', type: 'str' }],
     },
   ]);
 
@@ -2331,7 +2853,7 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
   await api.put(`/api/areas/shared/samples/stores-sample${ON}`, {
     id: 'stores-sample',
     name: 'sales',
-    records: [{ _raw: 'store-7' }],
+    ...pasted([{ _raw: 'store-7' }]),
   });
   await goto(admin, leader, '#/build/pipelines/stores/for/stores-sample');
   const grid = admin.getByRole('table').filter({ hasText: 'store' }).last();
@@ -2339,14 +2861,14 @@ test('a grok pattern added on its page is named by a grok step in a pipeline', a
 });
 
 // A9, reference data. Choosing the file commits it; the Save after it must not read that commit as somebody
-// else's.
+// else's. Each column is saved with the type its cells are guessed to have.
 test('A9: an uploaded CSV lookup table enriches the records of a pipeline that names it', async ({
   admin,
   leader,
   api,
 }, testInfo) => {
   const file = testInfo.outputPath('stores.csv');
-  fs.writeFileSync(file, 'store,region\ns1,west\ns2,east\n');
+  fs.writeFileSync(file, 'store,region,floor\ns1,west,1\ns2,east,2\n');
 
   await goto(admin, leader, '#/build/lookups');
   await admin.getByRole('button', { name: '+ Add table' }).click();
@@ -2366,12 +2888,214 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.lookupTables).toMatchObject([
-    { id: 'store-regions', type: 'csv', headers: ['store', 'region'] },
+  expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'store', type: 'str' },
+    { name: 'region', type: 'str' },
+    { name: 'floor', type: 'i64' },
   ]);
 
   await storesPipeline(api, 'store-regions', 'store', 'region');
   await expectRegions(admin, leader);
+  // The table saves no copy of the file's columns: the step reads them from the file.
+  await openLookupStep(admin);
+  const key = admin.getByRole('combobox', { name: 'key / match column' });
+  await expect(key).toHaveValue('store');
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
+
+  // A group's pipeline may name the shared table, whose file is read from `shared/`.
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/west-stores${ON}`, {
+    id: 'west-stores',
+    name: 'west-stores',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'store', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'west-region',
+        input: 'store',
+        table: 'store-regions',
+        matchKind: 'exact',
+        multiplicity: 'first',
+        keyColumn: 'store',
+        into: 'region',
+        outputs: ['region'],
+      },
+    ],
+  });
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await goto(admin, leader, '#/build/pipelines/west-stores');
+  await admin.reload();
+  await openLookupStep(admin);
+  await expect(key.getByRole('option')).toHaveText([
+    '(choose a column)',
+    'store',
+    'region',
+    'floor',
+  ]);
+});
+
+/** Opens the pipeline's lookup step, on the page the pipeline is open on. */
+async function openLookupStep(page: Page) {
+  const card = page.locator('.card', {
+    has: page.locator('.card-head', { hasText: /^\s*lookup/i }),
+  });
+  await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
+}
+
+// A9, reference data. A long column name and a long destination each shrink, so neither covers the other and the
+// destination stays inside the list.
+test('A9: a lookup output with a long name and destination keeps both on its row', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const long = 'a_column_name_long_enough_to_run_past_the_edge_of_the_step_card_on_its_own';
+  await api.put(`/api/areas/shared/lookups${ON}`, [
+    { id: 'users', type: 'inline', headers: ['user', long], rows: [['alice', 'x']] },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/owners${ON}`, {
+    id: 'owners',
+    name: 'owners',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'user', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'owner',
+        input: 'user',
+        table: 'users',
+        matchKind: 'exact',
+        multiplicity: 'best',
+        keyColumn: 'user',
+        into: 'enrichment.from_the_user_directory.owner_details',
+        outputs: [long],
+      },
+    ],
+  });
+  await goto(admin, leader, '#/build/pipelines/owners');
+  await openLookupStep(admin);
+  const name = (await admin
+    .getByRole('checkbox', { name: long, exact: true })
+    .locator('..')
+    .boundingBox())!;
+  const to = (await admin.getByText(/^→ enrichment\./).boundingBox())!;
+  const list = (await admin.getByRole('group', { name: 'Fields' }).boundingBox())!;
+  expect(name.x + name.width).toBeLessThanOrEqual(to.x);
+  expect(to.x + to.width).toBeLessThanOrEqual(list.x + list.width);
+  // Each carries its full text as a title, so hovering shows it whole.
+  await expect(admin.getByTitle(long, { exact: true })).toBeVisible();
+  await expect(
+    admin.getByTitle(`enrichment.from_the_user_directory.owner_details.${long}`, { exact: true }),
+  ).toBeVisible();
+});
+
+// A9, reference data. An MMDB lookup's outputs are ticked in a tree of the paths the file's records hold, and one
+// the file does not hold says so.
+test('A9: an MMDB lookup ticks its outputs in the paths the file holds', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/lookups');
+  await admin.getByRole('button', { name: '+ Add table' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'MaxMind DB (MMDB) file' }).click();
+  await dialog.getByLabel('id').fill('geo');
+  await dialog.getByRole('button', { name: 'Add' }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('tab', { name: 'File' }).click();
+  await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
+  await expect(admin.getByText('already committed to the branch')).toBeVisible();
+  // Each path its records hold is guessed the type of its values, and a guess can be changed.
+  await admin.getByRole('tab', { name: 'Fields' }).click();
+  await expect(admin.getByRole('combobox', { name: 'country.iso_code type' })).toHaveValue('str');
+  await admin.getByRole('combobox', { name: 'city.names.en type' }).selectOption('variant');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.lookupTables[0].fields).toEqual([
+    { name: 'country.iso_code', type: 'str' },
+    { name: 'country.names.en', type: 'str' },
+  ]);
+
+  await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
+    id: 'geoip',
+    name: 'geoip',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'ip', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'geo',
+        input: 'ip',
+        table: 'geo',
+        matchKind: 'cidr',
+        multiplicity: 'best',
+        keyColumn: '',
+        into: 'geo',
+        outputs: ['country.iso_code', 'country.nosuch'],
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/geo-sample${ON}`, {
+    id: 'geo-sample',
+    name: 'addresses',
+    ...pasted([{ _raw: '{"ip":"10.1.5.5"}' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/geoip/for/geo-sample');
+  await openLookupStep(admin);
+  // Every path the fixture's records give a value at, and the one the file does not hold.
+  for (const path of ['city.names.en', 'country.iso_code', 'country.names.en', 'country.nosuch'])
+    await expect(admin.getByRole('checkbox', { name: path, exact: true })).toBeVisible();
+  await expect(
+    admin.getByRole('checkbox', { name: 'country.iso_code', exact: true }),
+  ).toBeChecked();
+  await expect(admin.getByRole('checkbox', { name: 'country', exact: true })).not.toBeChecked();
+  await expect(admin.getByText('(not in this table)')).toBeVisible();
+  await expect(admin.getByText('→ geo.country.iso_code', { exact: true })).toBeVisible();
+  // Each destination starts where the others do, whatever its length.
+  const left = async (text: string) =>
+    (await admin.getByText(text, { exact: true }).boundingBox())?.x;
+  expect(await left('→ geo.country.nosuch')).toBeCloseTo(
+    (await left('→ geo.country.iso_code'))!,
+    0,
+  );
+
+  const row = admin
+    .getByRole('table')
+    .filter({ hasText: 'geo' })
+    .last()
+    .getByRole('row', { name: /^row 0 / });
+  await expect(row).toContainText('US', { timeout: 15_000 });
+  await expect(row).not.toContainText('United States');
+  // Ticking the country ticks each value under it.
+  await admin.getByRole('checkbox', { name: 'country', exact: true }).check();
+  await expect(
+    admin.getByRole('checkbox', { name: 'country.names.en', exact: true }),
+  ).toBeChecked();
+  await expect(row).toContainText('United States', { timeout: 15_000 });
 });
 
 // A10, sources and destinations from a form.
@@ -2500,6 +3224,9 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('textbox', { name: /^prefix/ }).fill('incoming/');
   await dialog.getByRole('combobox', { name: /^after commit/ }).selectOption('move');
   await dialog.getByRole('textbox', { name: /^move prefix/ }).fill('done/');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await expect(dialog.getByRole('combobox', { name: /^read when/ })).toHaveValue('immediately');
+  await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -2515,6 +3242,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
       prefix: 'incoming/',
       afterCommit: 'move',
       movePrefix: 'done/',
+      readWhen: 'settled',
     },
   ]);
 
@@ -2630,7 +3358,10 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
   await dialog.getByRole('button', { name: 'MySQL / MariaDB', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'new MySQL / MariaDB source' })).toBeVisible();
-  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveValue('3306');
+  await expect(dialog.getByRole('spinbutton', { name: /^port/ })).toHaveAttribute(
+    'placeholder',
+    '3306',
+  );
   await dialog.getByRole('textbox', { name: /^id/ }).fill('orders');
   await dialog.getByRole('textbox', { name: /^host/ }).fill('127.0.0.1');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('1');
@@ -2650,8 +3381,8 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await expect(dialog.getByRole('button', { name: 'Add', exact: true })).toBeDisabled();
 });
 
-// A10, sources and destinations from a form. Receivers share one form: a port and tokens, and under Advanced where
-// they listen and how large a request they read. HTTP adds its path and records; a HEC token its acknowledgement.
+// A10, sources and destinations from a form. Receivers share one form: a port and tokens. HTTP adds its path and
+// framing; a HEC token its acknowledgement.
 test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added from their forms and saved as the leader accepts them', async ({
   admin,
   leader,
@@ -2716,7 +3447,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await adding('HTTP receiver', 'ci-hooks');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('8090');
   await dialog.getByRole('textbox', { name: /^path/ }).fill('/hooks/ci');
-  await dialog.getByRole('combobox', { name: /^records/ }).selectOption('lines');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await token('ci', 'hook-token');
   await shot('http-receiver-form');
   await add();
@@ -2757,7 +3488,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
       port: 8090,
       path: '/hooks/ci',
       tokens: { ci: { secret: 'hook-token', version: 1 } },
-      records: 'lines',
+      framing: 'lines',
     },
   ]);
 
@@ -2789,7 +3520,13 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   };
   await api.put(`/api/areas/shared/sources${ON}`, [
     s2s,
-    { id: 'firewalls', type: 'syslogReceiver', port: 6514, allowFrom: ['10.0.0.0/8'] },
+    {
+      id: 'firewalls',
+      type: 'socketReceiver',
+      framing: 'syslog',
+      port: 6514,
+      allowFrom: ['10.0.0.0/8'],
+    },
   ]);
 
   await goto(admin, leader, '#/build/sources');
@@ -2819,7 +3556,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   const draft = admin.locator('.chip-draft');
   await draft.fill('192.168.0.0/16');
   await draft.press('Enter');
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(certificate).toBeVisible();
   const lineBreaker = admin.getByRole('textbox', { name: 'line breaker' });
@@ -2831,10 +3568,11 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
     fullPage: true,
   });
   await admin.keyboard.press('Escape');
-  // UDP frames nothing, so choosing it drops the line breaker with the certificate.
+  // Over UDP a datagram is a message, so choosing UDP drops the line breaker along with the certificate.
   await admin.getByRole('combobox', { name: /^transport/ }).selectOption('udp');
   await expect(certificate).toBeHidden();
   await expect(lineBreaker).toBeHidden();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   await expect(admin.getByRole('textbox', { name: /^message size/ })).toBeVisible();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -2844,7 +3582,8 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
     s2s,
     {
       id: 'firewalls',
-      type: 'syslogReceiver',
+      type: 'socketReceiver',
+      framing: 'syslog',
       port: 6514,
       allowFrom: ['10.0.0.0/8', '192.168.0.0/16'],
       transport: 'udp',
@@ -2893,9 +3632,9 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   await expect(admin.getByText(/each datagram is one record, without TLS/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('socket-transport-help.png') });
   await admin.keyboard.press('Escape');
-  // Under Advanced, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
+  // Under Limits, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
   // and no idle timeout.
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   const maxConnections = admin.getByRole('spinbutton', { name: /^max connections(?! per)/ });
   await expect(maxConnections).toHaveValue('');
   await expect(maxConnections).toHaveAttribute('placeholder', 'as the worker allows');
@@ -2977,8 +3716,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
   await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
-  await dialog.getByRole('combobox', { name: /^records(?! at)/ }).selectOption('array');
-  await dialog.getByRole('textbox', { name: /^records at/ }).fill('/data');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
@@ -2994,8 +3732,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
       type: 'httpApi',
       url: 'https://api.example.com/v1/events',
       credentials: { Authorization: { secret: 'events-token', version: 1 } },
-      records: 'array',
-      recordsAt: '/data',
+      framing: 'lines',
       followLinks: true,
       sinceParam: 'since',
     },
@@ -3249,6 +3986,74 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
   ]);
 });
 
+// A10, sources and destinations from a form. Elasticsearch and Splunk HEC compress each request as an HTTP destination
+// does: gzip under Advanced, at a level.
+test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'hec-token',
+    custody: 'leader-stored',
+    description: 'the main index',
+    value: '00000000-0000-0000-0000-000000000001',
+  });
+
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  let dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('search');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
+  await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  const esCompression = dialog.getByRole('combobox', { name: /^compression/ });
+  await expect(esCompression.locator('option')).toHaveText(['none', 'gzip']);
+  await expect(dialog.getByRole('slider', { name: /^compression level/ })).toHaveCount(0);
+  await esCompression.selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Splunk HEC', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('splunk');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
+  await dialog.getByRole('combobox', { name: 'token source' }).selectOption('hec-token');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'search',
+      type: 'elasticsearch',
+      url: 'https://es.example.com:9200',
+      defaultIndex: 'logs',
+      compression: 'gzip',
+      compressionLevel: 3,
+    },
+    {
+      id: 'splunk',
+      type: 'splunkHec',
+      url: 'https://splunk.example.com:8088',
+      token: { secret: 'hec-token', version: 1 },
+      compression: 'gzip',
+    },
+  ]);
+});
+
 // A10, sources and destinations from a form. A Delta table's root is checked as it is typed; its partition columns
 // are chips.
 test('A10: a Delta destination is added from its form and saved as the leader accepts it', async ({
@@ -3268,18 +4073,30 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
   await location.fill('s3://lake/tables/web');
   await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
+  const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
+  await expect(evolve).toBeChecked();
+  await evolve.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
+  // A switch left on stays out of the file; one turned off is named.
   const saved = await api.get(`/api/areas/shared${ON}`);
   expect(saved.config.destinations).toEqual([
-    { id: 'lake-web', type: 'delta', location: 's3://lake/tables/web', partitionBy: ['host'] },
+    {
+      id: 'lake-web',
+      type: 'delta',
+      location: 's3://lake/tables/web',
+      partitionBy: ['host'],
+      evolveSchema: false,
+    },
   ]);
 
   await admin.reload();
@@ -3331,6 +4148,9 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
   await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
+  // A Unity Catalog table's log at its location may be missing, which auto-create makes.
+  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
     .getByRole('combobox', { name: 'client secret source' })
@@ -3446,7 +4266,7 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('connectionString');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a connection string',
     'a service principal',
@@ -3619,6 +4439,67 @@ test('A10: an HTTP destination batches text or bytes as a JSON array of strings'
   ]);
 });
 
+// A10, sources and destinations from a form. Text as lines may refuse a line break; a JSON array of text holds it
+// in its string, so the choice goes.
+test('A10: an HTTP destination of text lines refuses line breaks, and a text array drops the choice', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('intake');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://intake.example.com/v1/lines');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('http-text-newlines.png') });
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('textArray');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveValue('escape');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'intake',
+      type: 'http',
+      url: 'https://intake.example.com/v1/lines',
+      format: 'text',
+      newlines: 'refuse',
+    },
+  ]);
+});
+
+// A10, sources and destinations from a form. A text object refuses line breaks as a bytes one does.
+test('A10: an S3 destination of text refuses line breaks', async ({ admin, leader, api }) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('s3-text-newlines.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'archive', type: 's3', format: 'text', newlines: 'refuse' },
+  ]);
+});
+
 // A10, sources and destinations from a form. Prometheus remote_write takes the HTTP form's URL, headers and
 // credentials; remote_write fixes the body, so there is no format to pick.
 test('A10: a Prometheus remote_write destination is added from its form, its Authorization as a credential', async ({
@@ -3655,8 +4536,8 @@ test('A10: a Prometheus remote_write destination is added from its form, its Aut
     .last()
     .selectOption('prom-write-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
-  // One request at a time keeps each series in order, so there is no concurrency to set.
-  await expect(dialog.getByRole('spinbutton', { name: /^starting concurrency/ })).toHaveCount(0);
+  // Requests go side by side, as every request destination's do.
+  await dialog.getByRole('spinbutton', { name: /^starting concurrency/ }).fill('8');
   await dialog.screenshot({ path: test.info().outputPath('prometheus-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -3671,6 +4552,7 @@ test('A10: a Prometheus remote_write destination is added from its form, its Aut
       url: 'https://prometheus.example.com/api/v1/write',
       version: '2.0',
       credentials: { Authorization: { secret: 'prom-write-token', version: 1 } },
+      inFlight: 8,
     },
   ]);
 
@@ -3715,6 +4597,10 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
     .selectOption('otlp-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  // gzip's level starts at its default, and the label shows the level the slider is at.
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
   await expect(dialog.getByRole('spinbutton', { name: /^starting concurrency/ })).toBeVisible();
   await dialog.screenshot({ path: test.info().outputPath('otlp-destination-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -3730,6 +4616,7 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
       url: 'https://otel-collector.example.com:4318',
       signal: 'traces',
       compression: 'gzip',
+      compressionLevel: 3,
       credentials: { Authorization: { secret: 'otlp-token', version: 1 } },
     },
   ]);
@@ -3772,7 +4659,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
   const credential = dialog.getByRole('combobox', { name: /^credential/ });
   await expect(credential).toHaveValue('host');
   await expect(credential.locator('option')).toHaveText([
-    "the host's managed identity",
+    "each worker's managed identity",
     'a user-assigned managed identity',
     'a service principal',
   ]);
@@ -3837,9 +4724,13 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
   await urls.last().fill('https://es-b.internal:9200');
   await expect(dialog.getByText('Name the zone this URL is for.')).toBeVisible();
   await zones.last().fill('us-east-1a');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeVisible();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeVisible();
   await zones.last().fill('us-east-1b');
-  await expect(dialog.getByText(/^This zone is listed twice/)).toBeHidden();
+  await expect(
+    dialog.getByText('Another zone above has this name, so this one is not saved.'),
+  ).toBeHidden();
   await expect(dialog.getByRole('textbox', { name: /^zone attribute/ })).toHaveCount(0);
   await dialog.getByRole('switch', { name: 'sniff nodes' }).click();
   await dialog.getByRole('textbox', { name: /^zone attribute/ }).fill('rack');
@@ -3866,6 +4757,62 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
     },
   ]);
 });
+
+// A10, sources and destinations from a form.
+for (const [kind, button, url, zoneA, zoneB] of [
+  [
+    'otlp',
+    'OTLP',
+    'https://otel-collector.internal:4318',
+    'https://otel-collector-a.internal:4318',
+    'https://otel-collector-b.internal:4318',
+  ],
+  [
+    'prometheus',
+    'Prometheus remote_write',
+    'https://prometheus.internal/api/v1/write',
+    'https://prometheus-a.internal/api/v1/write',
+    'https://prometheus-b.internal/api/v1/write',
+  ],
+] as const) {
+  test(`A10: ${button === 'OTLP' ? 'an' : 'a'} ${button} destination sends from each zone to its own address`, async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await goto(admin, leader, '#/build/destinations');
+    await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+    await admin.getByRole('button', { name: '+ Add destination' }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByRole('button', { name: button, exact: true }).click();
+    await dialog.getByRole('textbox', { name: /^id/ }).fill('metrics');
+    await dialog.getByRole('textbox', { name: /^url/ }).fill(url);
+    await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+    const zones = dialog.getByRole('textbox', { name: 'zone', exact: true });
+    const urls = dialog.getByRole('textbox', { name: 'zone URL', exact: true });
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await expect(urls.last()).toHaveAttribute('placeholder', zoneA);
+    await zones.last().fill('us-east-1a');
+    await expect(dialog.getByText('Give this zone a URL.')).toBeVisible();
+    await urls.last().fill(zoneA);
+    await expect(dialog.getByText('Give this zone a URL.')).toBeHidden();
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await zones.last().fill('us-east-1b');
+    await urls.last().fill(zoneB);
+    await urls.last().scrollIntoViewIfNeeded();
+    await dialog.screenshot({ path: test.info().outputPath(`${kind}-zone-urls.png`) });
+    await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+    const saved = await api.get(`/api/areas/shared${ON}`);
+    expect(saved.config.destinations).toEqual([
+      { id: 'metrics', type: kind, url, zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB } },
+    ]);
+  });
+}
 
 // A10, sources and destinations from a form.
 test('A10: an S3 destination writes unmodified source bytes, which an S3 source reads back as escaped lines', async ({
@@ -3900,6 +4847,9 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.getByRole('button', { name: 'S3 listing', exact: true }).click();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('replay');
   await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  // An object's framing has a default that is nearly always right, so it waits under Advanced.
+  await expect(dialog.getByRole('combobox', { name: /^framing/ })).toHaveCount(0);
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('escapedLines');
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -3914,6 +4864,10 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   expect(saved.config.sources).toMatchObject([
     { id: 'replay', type: 's3List', framing: 'escapedLines' },
   ]);
+  // A framing set off its default opens the fold that holds it.
+  await admin.reload();
+  await admin.getByRole('button', { name: /^replay\b/ }).click();
+  await expect(admin.getByRole('combobox', { name: /^framing/ })).toHaveValue('escapedLines');
 });
 
 // A10, sources and destinations from a form.
@@ -3950,6 +4904,85 @@ test('A10: a Parquet destination writes native variants, and another format drop
   expect(saved.config.destinations).toMatchObject([
     { id: 'lake', type: 's3', format: 'parquet', variant: 'native' },
   ]);
+});
+
+// A10, sources and destinations from a form.
+test('A10: a destination that writes the record type writes its other keys in one column or a column each, or drops them, and a line format drops the choice', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
+  const format = dialog.getByRole('combobox', { name: /^format/ });
+  const keys = dialog.getByRole('combobox', { name: /^other keys/ });
+  const column = dialog.getByRole('textbox', { name: /^column name/ });
+  await expect(keys).toBeHidden();
+  for (const f of ['parquet', 'avro', 'csv']) {
+    await format.selectOption(f);
+    await expect(keys).toHaveValue('column');
+    await expect(column).toHaveAttribute('placeholder', 'rest');
+  }
+  await keys.selectOption('drop');
+  await expect(column).toBeHidden();
+  await keys.selectOption('each');
+  await expect(keys).toHaveValue('each');
+  await expect(column).toBeHidden();
+  await format.selectOption('ndjson');
+  await expect(keys).toBeHidden();
+  await format.selectOption('parquet');
+  await expect(keys).toHaveValue('column');
+  await column.fill('extra');
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
+  await dialog.screenshot({ path: test.info().outputPath('destination-other-keys.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'lake', type: 's3', format: 'parquet', otherKeysColumn: 'extra' },
+  ]);
+  expect(saved.config.destinations[0].otherKeys).toBeUndefined();
+});
+
+// A10, sources and destinations from a form. smeltr gzips a line file itself, at igzip's levels; the parquet writer
+// gzips a parquet file, at its own.
+test("A10: a parquet file takes the parquet writer's gzip levels, and changing format drops the level", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
+  await dialog.getByRole('button', { name: /^Endpoint and delivery/ }).click();
+  const level = dialog.getByRole('slider', { name: /^compression level/ });
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await expect(level).toHaveAttribute('max', '3');
+  await level.fill('3');
+  await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-lines.png') });
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('parquet');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 6' })).toBeVisible();
+  await expect(level).toHaveAttribute('max', '9');
+  await dialog.screenshot({ path: test.info().outputPath('destination-gzip-level-parquet.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([{ id: 'lake', type: 's3', format: 'parquet' }]);
+  expect(saved.config.destinations[0].compressionLevel).toBeUndefined();
 });
 
 // A10, sources and destinations from a form. Nothing answers at the source's endpoint: holding a listing source
@@ -4005,44 +5038,6 @@ test('A10: a logs source never offers trace, and one set to trace shows debug', 
   await admin.getByRole('button', { name: 'About min level' }).click();
   await expect(admin.getByText('never reads trace')).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('logs-min-level.png'), fullPage: true });
-});
-
-test('A6: the lock page shows five rows a side, and a button shows the rest', async ({
-  admin,
-  api,
-  leader,
-}) => {
-  await api.put(`/api/areas/shared/pipelines/orders${ON}`, {
-    id: 'orders',
-    name: 'orders',
-    steps: [
-      {
-        type: 'parser',
-        id: 'body',
-        input: '_raw',
-        kind: { type: 'json' },
-        declared: [{ name: 'id', type: 'i64' }],
-      },
-    ],
-  });
-  await api.put(`/api/areas/shared/samples/orders-sample${ON}`, {
-    id: 'orders-sample',
-    name: 'orders',
-    records: Array.from({ length: 8 }, (_, i) => ({ _raw: `{"id":${i + 1}}` })),
-  });
-  await goto(admin, leader, '#/build/pipelines/orders/for/orders-sample');
-  const lock = admin.getByRole('button', { name: 'Lock this as a test' });
-  await expect(lock).toBeEnabled({ timeout: 15_000 });
-  await lock.click();
-
-  const more = admin.getByRole('button', { name: '3 more rows', exact: true });
-  await expect(more).toHaveCount(2);
-  await expect(admin.getByText('{"id":8}', { exact: true })).toHaveCount(0);
-  await more.first().click();
-  await expect(admin.getByText('{"id":8}', { exact: true })).toBeVisible();
-  await more.click();
-  await expect(more).toHaveCount(0);
-  await expect(admin.getByRole('row', { name: '7 {"id":8} 8', exact: true })).toBeVisible();
 });
 
 test('A1: a capture shows every record it holds, each opening on its fields', async ({

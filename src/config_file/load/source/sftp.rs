@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -7,20 +7,20 @@ use serde::{Deserialize, Serialize};
 pub struct SftpSourceDto {
     /// Absolute, or under the user's home directory. Empty is the home directory.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub directory: String,
+    directory: String,
     #[serde(flatten)]
-    pub access: SftpAccessDto,
+    pub(crate) access: SftpAccessDto,
     #[serde(flatten)]
-    pub framing: FramingSettingsDto,
+    framing: FramingSettingsDto,
     #[serde(default, flatten)]
-    pub read: ReadFormatDto,
+    read: ReadFormatDto,
     /// How this source's record bytes become text. See [`EncodingLabel`].
     #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
-    pub encoding: EncodingLabel,
+    encoding: EncodingLabel,
     #[serde(flatten)]
-    pub listing: ListingDto,
+    listing: ListingDto,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl SourceSpec for SftpSourceDto {
@@ -28,17 +28,26 @@ impl SourceSpec for SftpSourceDto {
         let what = format!("source {:?}", s.id);
         check_sftp_access(&self.access, &what, errors);
         check_encoding(&self.encoding, &s.id, errors);
-        check_framing(&self.framing, &s.id, MAX_RECORD_BYTES, "record", errors);
+        check_framing(
+            FramingCheck {
+                dto: &self.framing,
+                default: FramingDto::Lines,
+                id: &s.id,
+                max: PAYLOAD_RESERVE,
+                unit: "record",
+            },
+            errors,
+        );
         check_listing(&self.listing, &what, errors);
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             directory,
             access,
             framing,
-            encoding,
+            encoding: _,
             read: _,
             listing,
         } = self;
@@ -50,9 +59,7 @@ impl SourceSpec for SftpSourceDto {
                 }),
                 listing,
             ),
-            None,
             framing,
-            encoding,
         )
     }
 
@@ -66,6 +73,10 @@ impl SourceSpec for SftpSourceDto {
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
         Vec::new()
+    }
+
+    fn dials(&self) -> Vec<String> {
+        vec![format!("{}:{}", self.access.host, self.access.port)]
     }
 
     fn tls(&self) -> Option<TlsDto> {
@@ -85,7 +96,7 @@ impl SourceSpec for SftpSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

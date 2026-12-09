@@ -5,8 +5,9 @@
 //! A Storage queue has no dead-letter queue of its own. A message received more than `max_deliveries` times is moved
 //! to `<queue>-poison`, as Azure Functions does, so an unreadable blob stops coming back without being lost.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::Method;
@@ -16,11 +17,11 @@ use serde_json::Value;
 
 use super::http::percent_encode;
 use super::object_source::{Message, ObjectRef, Queue, Unread, queue_lag, receive_polling};
-use super::objects::{Azure, Signed};
+use super::objects::{Azure, Signed, Until};
 use super::{IoError, PartitionLag};
 use crate::format::bytes_text::BytesForm;
+use crate::io::settings::AzureAccess;
 use crate::ops::webops::percent_decode;
-use crate::plan::topology::AzureAccess;
 
 /// The most messages one get takes. The Queue service's own limit.
 const GET_MAX: usize = 32;
@@ -29,10 +30,10 @@ const GET_MAX: usize = 32;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The suffix of the queue a message is moved to once it has been received `max_deliveries` times.
-pub const POISON_SUFFIX: &str = "-poison";
+pub(crate) const POISON_SUFFIX: &str = "-poison";
 
 /// One Storage queue, reached at its URL.
-pub struct StorageQueue {
+pub(crate) struct StorageQueue {
     queue_url: String,
     poison_url: String,
     /// Every blob a notification names is under one of these addresses: the account's blob service, and its Data
@@ -57,7 +58,7 @@ struct Failed {
 impl StorageQueue {
     /// The queue at `queue_url`, announcing blobs in `access`'s account, signed with `azure`'s credentials, its calls
     /// run on `runtime`.
-    pub fn new(
+    pub(crate) fn new(
         queue_url: &str,
         access: &AzureAccess,
         max_deliveries: u32,
@@ -84,7 +85,13 @@ impl StorageQueue {
             .header(CONTENT_LENGTH, body.len());
         let answered = self
             .signed
-            .call(request, HttpRequestBody::from(body), method.as_str(), CALL_TIMEOUT)
+            .call(
+                request,
+                HttpRequestBody::from(body),
+                method.as_str(),
+                CALL_TIMEOUT,
+                Until::Answer,
+            )
             .map_err(|why| Failed { status: None, why })?;
         let body = String::from_utf8_lossy(&answered.body).into_owned();
         if !answered.status.is_success() {
@@ -110,7 +117,7 @@ impl StorageQueue {
     /// Moves a message's `text` to the poison queue, making that queue first if this source has not. The message
     /// itself is deleted by the caller once this succeeds.
     fn poison(&self, text: &str) -> Result<(), String> {
-        let mut made = self.poison_made.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut made = self.poison_made.lock();
         if !*made {
             // Made once and kept: 201 when new, 204 when it already exists.
             self.call(Method::PUT, &self.poison_url, String::new())
@@ -210,8 +217,8 @@ impl StorageQueue {
         }
     }
 
-    fn receipts(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.receipts.lock().unwrap_or_else(PoisonError::into_inner)
+    fn receipts(&self) -> crate::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.receipts.lock()
     }
 }
 
@@ -220,8 +227,12 @@ impl Queue for StorageQueue {
         &self.queue_url
     }
 
+    fn stop(&self) {
+        self.signed.stop();
+    }
+
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
-        receive_polling(wait, || self.get(max, visibility))
+        receive_polling(wait, |pause| self.signed.pause(pause), || self.get(max, visibility))
     }
 
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)> {
@@ -290,7 +301,7 @@ pub fn blob_services(access: &AzureAccess) -> Vec<String> {
 /// Azure's SDKs write a queue message. Any other event announces none, as does Data Lake's `CreateFile`, which makes
 /// an empty file that a `FlushWithClose` event announces again once it is written.
 pub fn notification(text: &str, blobs: &[String]) -> Result<Vec<ObjectRef>, String> {
-    let start: String = text.chars().take(200).collect();
+    let start = crate::io::http::said(text.as_bytes());
     let stranger = || format!("the message is no Event Grid event: {start}");
     let trimmed = text.trim();
     let event: Value = match serde_json::from_str(trimmed) {
@@ -417,6 +428,8 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::client_credentials::tests::{Answer, serve_keeping};
+    use crate::io::settings::SecretRef;
     use serde_json::json;
 
     const BLOB: &str = "https://acme.blob.core.windows.net";
@@ -544,5 +557,105 @@ mod tests {
             blob_services(&access(Some("http://127.0.0.1:10000/devstoreaccount1/"))),
             ["http://127.0.0.1:10000/devstoreaccount1"]
         );
+    }
+
+    /// A queue at `/q` on a server that answers `answers` in turn, and the target of each request the server gets.
+    fn queue_answering(answers: Vec<Answer>, max_deliveries: u32) -> (StorageQueue, Arc<Mutex<Vec<String>>>) {
+        let (url, seen) = serve_keeping("/q", answers, |asked| asked.target);
+        let mut secrets = crate::io::secrets::HeldSecrets::default();
+        secrets.set_stored([("key".to_string(), 1, "a2V5".to_string())]);
+        let access = AzureAccess {
+            account: "acme".to_string(),
+            endpoint: Some(url.trim_end_matches("/q").to_string()),
+            auth_endpoint: None,
+            credential: Some(crate::io::settings::AzureCredential::AccessKey(
+                SecretRef::LeaderStored {
+                    name: "key".to_string(),
+                    version: 1,
+                },
+            )),
+        };
+        let runtime = crate::io::objects::runtime().unwrap();
+        let azure = Azure::new(&access, None, &secrets, &runtime).unwrap();
+        (
+            StorageQueue::new(&url, &access, max_deliveries, azure, runtime).unwrap(),
+            seen,
+        )
+    }
+
+    /// A get's answer holding message `m1` under `receipt`, received `deliveries` times.
+    fn holding_m1(receipt: &str, deliveries: u32) -> Answer {
+        Answer::from((
+            200,
+            format!(
+                "<QueueMessagesList><QueueMessage><MessageId>m1</MessageId><PopReceipt>{receipt}</PopReceipt>\
+                 <DequeueCount>{deliveries}</DequeueCount><MessageText>{{}}</MessageText></QueueMessage>\
+                 </QueueMessagesList>"
+            ),
+        ))
+    }
+
+    fn answer(status: u16) -> Answer {
+        Answer::from((status, String::new()))
+    }
+
+    const HIDDEN: Duration = Duration::from_secs(30);
+
+    /// An extend replaces the message's receipt, and the delete after it uses the new one. The old receipt no longer
+    /// names the message, so a delete with it would leave the message on the queue to be read again.
+    #[test]
+    fn a_delete_after_an_extend_uses_the_receipt_the_extend_was_given() {
+        let extended = Answer {
+            status: 204,
+            headers: vec![("x-ms-popreceipt", "r2".to_string())],
+            body: String::new(),
+        };
+        let (queue, seen) = queue_answering(vec![holding_m1("r1", 1), extended, answer(204)], 5);
+        assert_eq!(queue.get(1, HIDDEN).unwrap().len(), 1);
+        let m1 = ["m1".to_string()];
+        assert!(queue.extend(&m1, HIDDEN).is_empty());
+        assert!(queue.delete(&m1).is_empty());
+        let seen = seen.lock();
+        assert!(seen[1].contains("popreceipt=r1&visibilitytimeout=30"), "{}", seen[1]);
+        assert_eq!(seen[2], "/q/messages/m1?popreceipt=r2");
+    }
+
+    /// A delete answered 404 means the message lapsed back onto the queue under another receipt: the delete counts as
+    /// done, and the message is no longer this source's to extend or delete.
+    #[test]
+    fn a_delete_the_queue_no_longer_holds_counts_as_done() {
+        let (queue, seen) = queue_answering(vec![holding_m1("r1", 1), answer(404)], 5);
+        queue.get(1, HIDDEN).unwrap();
+        let m1 = ["m1".to_string()];
+        assert!(queue.delete(&m1).is_empty());
+        assert!(queue.extend(&m1, HIDDEN).is_empty());
+        assert!(queue.delete(&m1).is_empty());
+        assert_eq!(seen.lock().len(), 2, "a call was made for a message already done");
+    }
+
+    /// A message received more than `max_deliveries` times is copied to the poison queue and then deleted, and is not
+    /// handed on. A message whose copy fails is left on its queue, to be moved on its next receive.
+    #[test]
+    fn a_message_received_too_often_is_moved_or_left_when_the_move_fails() {
+        let (queue, seen) = queue_answering(
+            vec![
+                holding_m1("r1", 3),
+                answer(201),
+                answer(201),
+                answer(204),
+                holding_m1("r2", 4),
+                answer(403),
+            ],
+            2,
+        );
+        assert!(queue.get(1, HIDDEN).unwrap().is_empty());
+        assert!(queue.get(1, HIDDEN).unwrap().is_empty());
+        let seen = seen.lock();
+        assert_eq!(seen[1], "/q-poison");
+        assert_eq!(seen[2], "/q-poison/messages?messagettl=-1");
+        assert_eq!(seen[3], "/q/messages/m1?popreceipt=r1");
+        // The poison queue is made once; the second attempt to copy the message fails, so no delete follows.
+        assert_eq!(seen[5], "/q-poison/messages?messagettl=-1");
+        assert_eq!(seen.len(), 6);
     }
 }

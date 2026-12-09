@@ -8,6 +8,7 @@
   appearing on the next poll, the same as a single warning does today.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { Busy } from './busy.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
@@ -16,6 +17,7 @@
   import Button, { BUSY } from './Button.svelte';
   import Segmented from './Segmented.svelte';
   import { ask } from './Confirm.svelte';
+  import { askMark } from './WarningList.svelte';
   import { holds } from './access';
   import {
     listWarnings,
@@ -30,12 +32,14 @@
   import { ago } from './time';
   import StateMark from './StateMark.svelte';
   import { severityState } from './stateGlyphs';
+  import { Polled } from './poll.svelte';
 
   const POLL_MS = 2000;
 
-  let warnings: WarningDto[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const issues = new Polled(() => listWarnings({ info: true }), { every: POLL_MS });
+  let warnings: WarningDto[] = $derived(issues.value ?? []);
+  let loading = $derived(issues.value === undefined && issues.error === undefined);
+  let loadFailed = $derived(issues.error !== undefined);
   // Null is All.
   let severityFilter: WarningSeverity | null = $state(null);
   // A condition seen for the first time opens by default -- a fleet with a
@@ -43,20 +47,6 @@
   // can be folded by hand, and stays folded across polls since this only
   // ever adds keys, never resets one a reader already chose.
   let expanded: Partial<Record<WarningCondition, boolean>> = $state({});
-
-  function refresh() {
-    listWarnings({ info: true })
-      .then((w) => {
-        warnings = w;
-        loadFailed = false;
-      })
-      .catch((e) => {
-        loadFailed = true;
-      })
-      .finally(() => {
-        loading = false;
-      });
-  }
 
   /** Whether `w` is a source's rows against its normal that the reader may mark: an editor in its group. */
   const markable = (w: WarningDto) =>
@@ -70,10 +60,21 @@
     { value: 'outage', label: 'Outage' },
   ];
 
+  async function markUp(
+    group: string,
+    source: string,
+    since: number,
+    was: 'normal' | 'outage',
+    now: string,
+  ) {
+    if (was === now || !(await askMark(was, since, true))) return;
+    await mark(() => markWarning(group, source, since, was));
+  }
+
   async function mark(call: () => Promise<unknown>) {
     await marking.run(async () => {
       await call();
-      refresh();
+      issues.now();
     });
   }
 
@@ -85,12 +86,6 @@
     });
     if (ok) await mark(() => resetSourceHistory(group, w.subjectId));
   }
-
-  $effect(() => {
-    refresh();
-    const id = setInterval(refresh, POLL_MS);
-    return () => clearInterval(id);
-  });
 
   let failedCount = $derived(warnings.filter((w) => w.severity === 'failed').length);
   let warningCount = $derived(warnings.filter((w) => w.severity === 'warning').length);
@@ -115,10 +110,7 @@
    * the larger group. A condition with only warnings never buries one that
    * has even a single failure. */
   let groups = $derived.by((): Group[] => {
-    const byCondition = new Map<WarningCondition, WarningDto[]>();
-    for (const w of filtered) {
-      byCondition.set(w.condition, [...(byCondition.get(w.condition) ?? []), w]);
-    }
+    const byCondition = Map.groupBy(filtered, (w) => w.condition);
     const groups = [...byCondition.entries()].map(([condition, rows]) => ({
       condition,
       failed: rows.filter((r) => r.severity === 'failed').length,
@@ -229,7 +221,7 @@
                 {/if}
                 {#if warning.group}<span class="group-name">{warning.group}</span>{/if}
               </span>
-              <span class="issue-message">{warning.message}</span>
+              <span class="issue-message"><Ticked text={warning.message} /></span>
               <span class="issue-since"
                 >{warning.sinceMillis === null
                   ? 'since unknown'
@@ -255,7 +247,18 @@
                             : warning.severity === 'info'
                               ? 'outage'
                               : '') as 'normal' | 'outage',
-                        (was) => mark(() => markWarning(group, warning.subjectId, since, was))
+                        (was) =>
+                          void markUp(
+                            group,
+                            warning.subjectId,
+                            since,
+                            was,
+                            warning.saidNormal
+                              ? 'normal'
+                              : warning.severity === 'info'
+                                ? 'outage'
+                                : '',
+                          )
                       }
                     />
                   {/if}

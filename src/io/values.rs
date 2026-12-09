@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::column::DataType;
-use crate::core::variant;
+use crate::core::variant::{self, Encoded, EncodedBuf};
 use crate::format::json_scan::Reader;
 
 /// One value read from outside smeltr, in smeltr's terms. Times and durations are microseconds, times since the Unix epoch.
@@ -25,29 +25,29 @@ pub enum Value {
     Array(Vec<Value>),
     /// A value with a shape of its own: JSON, in `core::variant`'s encoding.
     #[serde(with = "json")]
-    Json(Vec<u8>),
+    Json(EncodedBuf),
 }
 
 impl Value {
     /// About the bytes the value takes in a record: its text's for text, eight for anything fixed.
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             Value::Str(s) => s.len(),
             Value::Bytes(b) => b.len(),
             Value::Array(items) => items.iter().map(Value::size).sum(),
-            Value::Json(json) => json.len(),
+            Value::Json(json) => json.get().bytes().len(),
             _ => 8,
         }
     }
 
     /// About the bytes the value takes in memory: the value itself, and what it owns.
-    pub fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         std::mem::size_of::<Value>()
             + match self {
                 Value::Str(s) => s.len(),
                 Value::Bytes(b) => b.len(),
                 Value::Array(items) => items.iter().map(Value::held).sum(),
-                Value::Json(json) => json.len(),
+                Value::Json(json) => json.get().bytes().len(),
                 _ => 0,
             }
     }
@@ -58,11 +58,11 @@ mod base64 {
     use crate::format::bytes_text::BytesForm;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(bytes: &[u8], out: S) -> Result<S::Ok, S::Error> {
         out.serialize_str(&BytesForm::Base64.text(bytes))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(input)?;
         let mut bytes = Vec::new();
         match BytesForm::Base64.read(text.as_bytes(), &mut bytes) {
@@ -78,7 +78,7 @@ mod base64 {
 mod float {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(f: &f64, out: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(f: &f64, out: S) -> Result<S::Ok, S::Error> {
         match *f {
             f if f.is_finite() => out.serialize_f64(f),
             f if f.is_nan() => out.serialize_str("NaN"),
@@ -87,7 +87,7 @@ mod float {
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Spelled {
@@ -114,19 +114,19 @@ mod json {
     use serde::ser::{SerializeMap, SerializeSeq};
     use serde::{Deserializer, Serialize, Serializer};
 
-    use crate::core::variant;
+    use crate::core::variant::{self, Encoded, EncodedBuf};
 
-    pub fn serialize<S: Serializer>(json: &[u8], out: S) -> Result<S::Ok, S::Error> {
-        Shown(json).serialize(out)
+    pub(crate) fn serialize<S: Serializer>(json: &EncodedBuf, out: S) -> Result<S::Ok, S::Error> {
+        Shown(json.get()).serialize(out)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<EncodedBuf, D::Error> {
         let mut out = Vec::new();
         input.deserialize_any(Written(&mut out))?;
-        Ok(out)
+        Ok(EncodedBuf::check(out))
     }
 
-    struct Shown<'v>(&'v [u8]);
+    struct Shown<'v>(Encoded<'v>);
 
     impl Serialize for Shown<'_> {
         fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
@@ -285,227 +285,93 @@ fn build(
     ty: &DataType,
     values: &[Value],
 ) -> (crate::core::column::Column, Vec<usize>) {
-    use crate::core::column::{Column, StrBuilder, VarType};
-    use crate::format::bytes_text::BytesForm;
-    let n = values.len();
-    let mut refused = Vec::new();
-    let column = match ty {
-        DataType::Str | DataType::Bytes | DataType::Variant => {
-            let var = match ty {
-                DataType::Str => VarType::Str,
-                DataType::Bytes => VarType::Bytes,
-                _ => VarType::Variant,
-            };
-            let mut b = StrBuilder::new(pool, var, n);
-            let mut bytes = Vec::new();
-            for (row, v) in values.iter().enumerate() {
-                match (ty, v) {
-                    (_, Value::Null) => b.push_null(),
-                    (DataType::Bytes, Value::Bytes(x)) => b.push_grow(pool, x),
-                    // JSON has no bytes type, so bytes inside it are text in their one spelling, base64.
-                    (DataType::Bytes, Value::Str(t)) => {
-                        bytes.clear();
-                        match BytesForm::Base64.read(t.as_bytes(), &mut bytes) {
-                            true => b.push_grow(pool, &bytes),
-                            false => {
-                                refused.push(row);
-                                b.push_null();
-                            }
-                        }
-                    }
-                    (DataType::Bytes, _) => {
-                        refused.push(row);
-                        b.push_null();
-                    }
-                    (DataType::Str, v) => match text(v) {
-                        Some(t) => b.push_grow(pool, t.as_bytes()),
-                        None => {
-                            refused.push(row);
-                            b.push_null();
-                        }
-                    },
-                    (_, v) => {
-                        bytes.clear();
-                        put_variant(&mut bytes, v);
-                        b.push_grow(pool, &bytes);
-                    }
-                }
+    use crate::format::tag::Tag;
+    use crate::format::typed::{self, Cell};
+    use std::borrow::Cow;
+    // A scalar goes in as its tag. A container is encoded, every one into one buffer at its own range, and walked.
+    enum Held<'v> {
+        Tag(Option<Tag<'v>>),
+        Encoded(std::ops::Range<usize>),
+    }
+    let mut bytes = Vec::new();
+    let held: Vec<Held> = (values.iter())
+        .map(|v| match v {
+            Value::Null => Held::Tag(None),
+            Value::Bool(x) => Held::Tag(Some(Tag::Bool(*x))),
+            Value::Int(x) => Held::Tag(Some(Tag::I64(*x))),
+            Value::Float(x) => Held::Tag(Some(Tag::F64(*x))),
+            Value::Str(x) => Held::Tag(Some(Tag::Str(Cow::Borrowed(x)))),
+            Value::Bytes(x) => Held::Tag(Some(Tag::Bytes(Cow::Borrowed(x)))),
+            Value::Time(x) => Held::Tag(Some(Tag::DateTime(*x))),
+            Value::Duration(x) => Held::Tag(Some(Tag::Duration(*x))),
+            Value::Array(_) | Value::Json(_) => {
+                let start = bytes.len();
+                put_variant(&mut bytes, v);
+                Held::Encoded(start..bytes.len())
             }
-            b.finish()
-        }
-        DataType::Bool => {
-            let mut c = Column::alloc(pool, ty, n);
-            let b = c.bool_mut().expect("a bool column");
-            for (row, v) in values.iter().enumerate() {
-                match v {
-                    Value::Bool(x) => {
-                        crate::core::bits::set_row(b.values, row, *x);
-                    }
-                    Value::Null => b.validity.set_valid(row, false),
-                    _ => {
-                        refused.push(row);
-                        b.validity.set_valid(row, false);
-                    }
-                }
-            }
-            c
-        }
-        DataType::I64 | DataType::F64 | DataType::DateTime | DataType::Duration => {
-            let mut c = Column::alloc(pool, ty, n);
-            for (row, v) in values.iter().enumerate() {
-                let ok = match (ty, v) {
-                    (_, Value::Null) => false,
-                    (DataType::I64, Value::Int(x)) => {
-                        c.i64_mut().expect("an i64 column").values[row] = *x;
-                        true
-                    }
-                    (DataType::F64, Value::Float(x)) => {
-                        c.f64_mut().expect("an f64 column").values[row] = *x;
-                        true
-                    }
-                    (DataType::F64, Value::Int(x)) => {
-                        c.f64_mut().expect("an f64 column").values[row] = *x as f64;
-                        true
-                    }
-                    (DataType::DateTime, Value::Time(x)) => {
-                        c.datetime_mut().expect("a datetime column").values[row] = *x;
-                        true
-                    }
-                    // JSON has no time type, so a time inside it is text.
-                    (DataType::DateTime, Value::Str(t)) => match crate::ops::timeparse::parse_auto(t) {
-                        Some(x) => {
-                            c.datetime_mut().expect("a datetime column").values[row] = x;
-                            true
-                        }
-                        None => {
-                            refused.push(row);
-                            false
-                        }
-                    },
-                    // JSON has no duration type, so a duration inside it is its microseconds, as smeltr writes one.
-                    (DataType::Duration, Value::Duration(x) | Value::Int(x)) => {
-                        c.duration_mut().expect("a duration column").values[row] = *x;
-                        true
-                    }
-                    _ => {
-                        refused.push(row);
-                        false
-                    }
-                };
-                if !ok {
-                    c.validity_mut()
-                        .expect("a fixed column has validity")
-                        .set_valid(row, false);
-                }
-            }
-            c
-        }
-        DataType::Array(element) => {
-            let mut offsets = pool.take((n + 1) * 4);
-            let mut validity = crate::core::column::Validity::alloc(pool, n);
-            let mut items = Vec::new();
-            let mut owner = Vec::new();
-            {
-                let offsets = offsets.as_mut_slice::<u32>();
-                offsets[0] = 0;
-                for (row, v) in values.iter().enumerate() {
-                    match as_items(v) {
-                        Some(list) => {
-                            owner.extend(std::iter::repeat_n(row, list.len()));
-                            items.extend(list);
-                        }
-                        None => {
-                            if !matches!(v, Value::Null) {
-                                refused.push(row);
-                            }
-                            validity.set_valid(row, false);
-                        }
-                    }
-                    offsets[row + 1] = items.len() as u32;
-                }
-            }
-            let (child, bad) = build(pool, element, &items);
-            for item in bad {
-                let row = owner[item];
-                if validity.is_valid(row) {
-                    validity.set_valid(row, false);
-                    refused.push(row);
-                }
-            }
-            Column::list_from_parts(offsets, child, validity, n)
-        }
-        DataType::Struct(members, open) => {
-            let objects: Vec<Option<&[u8]>> = values
-                .iter()
-                .enumerate()
-                .map(|(row, v)| match v {
-                    Value::Json(o) if variant::is_object(o) => Some(o.as_slice()),
-                    Value::Null => None,
-                    _ => {
-                        refused.push(row);
-                        None
-                    }
-                })
-                .collect();
-            let mut columns = Vec::with_capacity(members.len());
-            for (name, member) in members {
-                let field: Vec<Value> = objects
-                    .iter()
-                    .map(|o| {
-                        o.and_then(|o| variant::member(o, name))
-                            .map_or(Value::Null, from_variant)
-                    })
-                    .collect();
-                let (c, bad) = build(pool, member, &field);
-                refused.extend(bad);
-                columns.push((name.clone(), c));
-            }
-            // An open object keeps the members it does not declare, as the language's does.
-            let unclaimed = open.then(|| {
-                let rest: Vec<Value> = objects
-                    .iter()
-                    .map(|o| match o {
-                        Some(o) => {
-                            let variant::Value::Object(entries) = variant::read(o) else {
-                                unreachable!("only an object is kept")
-                            };
-                            let mut rest = Vec::new();
-                            let open = variant::begin_object(&mut rest);
-                            let mut count = 0;
-                            for (key, member) in entries.filter(|(k, _)| !members.iter().any(|(m, _)| m == k)) {
-                                variant::put_key(&mut rest, key);
-                                rest.extend_from_slice(member);
-                                count += 1;
-                            }
-                            variant::end(&mut rest, open, count);
-                            match count {
-                                0 => Value::Null,
-                                _ => Value::Json(rest),
-                            }
-                        }
-                        None => Value::Null,
-                    })
-                    .collect();
-                build(pool, &DataType::Variant, &rest).0
-            });
-            refused.sort_unstable();
-            refused.dedup();
-            Column::struct_with_unclaimed_fields(columns, unclaimed, n)
-        }
-        other => unreachable!("`column` refuses a {} before building", other.spell()),
-    };
-    (column, refused)
+        })
+        .collect();
+    let cells = held.iter().map(|h| match h {
+        Held::Tag(tag) => tag.as_ref().map(Cell::Tag),
+        Held::Encoded(at) => Some(Cell::Variant(Encoded::check(&bytes[at.clone()]))),
+    });
+    let now = crate::core::time::DateTime::now().as_micros();
+    let (column, failed) = typed::build(cells, values.len(), ty, now, pool);
+    (column, failed.into_iter().map(|(row, _)| row).collect())
 }
 
-/// The elements of an array value: a database array's, or a JSON array's.
-fn as_items(v: &Value) -> Option<Vec<Value>> {
-    match v {
-        Value::Array(items) => Some(items.clone()),
-        Value::Json(json) => match variant::read(json) {
-            variant::Value::Array(items) => Some(items.map(from_variant).collect()),
-            _ => None,
-        },
-        _ => None,
+/// The members of `object`, an object in `core::variant`'s encoding, whose key `claimed` does not take, as an object
+/// of their own: null where there are none.
+fn rest_of(object: Encoded, claimed: impl Fn(&str) -> bool) -> Value {
+    let variant::Value::Object(entries) = variant::read(object) else {
+        unreachable!("only an object has members")
+    };
+    let mut rest = Vec::new();
+    let open = variant::begin_object(&mut rest);
+    let mut count = 0;
+    for (key, member) in entries.filter(|(k, _)| !claimed(k)) {
+        variant::put_key(&mut rest, key);
+        rest.extend_from_slice(member.bytes());
+        count += 1;
+    }
+    variant::end(&mut rest, open, count);
+    match count {
+        0 => Value::Null,
+        // SAFETY: each key is a `&str` and each member an `Encoded` value, so every string and key in `rest` is UTF-8.
+        _ => Value::Json(unsafe { EncodedBuf::unchecked(rest) }),
+    }
+}
+
+/// What `value` holds at `path`, each key a member of the object above it: null where an object on the way is null or
+/// has no such member. Err is `value` where it, or a value on the way, is no object.
+pub(crate) fn at<'v>(value: &'v Value, path: &[String]) -> Result<Value, &'v Value> {
+    let Some((first, below)) = path.split_first() else {
+        return Ok(value.clone());
+    };
+    let mut held = match value {
+        Value::Null => return Ok(Value::Null),
+        Value::Json(o) if variant::is_object(o.get()) => o.get(),
+        _ => return Err(value),
+    };
+    for (i, key) in std::iter::once(first).chain(below).enumerate() {
+        match variant::member(held, key) {
+            None => return Ok(Value::Null),
+            Some(member) if i == below.len() => return Ok(from_variant(member)),
+            Some(member) if variant::is_object(member) => held = member,
+            Some(member) if matches!(variant::read(member), variant::Value::Null) => return Ok(Value::Null),
+            Some(_) => return Err(value),
+        }
+    }
+    unreachable!("the last key returns")
+}
+
+/// The members of `value`, an object, whose key `claimed` does not take, as an object of their own: null for none, or
+/// for a null. Err is `value` where it is no object.
+pub(crate) fn rest(value: &Value, claimed: impl Fn(&str) -> bool) -> Result<Value, &Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Json(o) if variant::is_object(o.get()) => Ok(rest_of(o.get(), claimed)),
+        _ => Err(value),
     }
 }
 
@@ -516,14 +382,14 @@ pub(crate) fn json(json: &[u8]) -> Result<Value, String> {
     r.variant(&mut out)
         .map_err(|_| "a JSON value that does not read".to_string())?;
     match r.end() {
-        true => Ok(Value::Json(out)),
+        true => Ok(Value::Json(EncodedBuf::check(out))),
         false => Err("a JSON value with more after it".to_string()),
     }
 }
 
 /// A JSON member or element, in `core::variant`'s encoding, as a value: a whole number is an integer, any other
 /// number a float.
-pub(crate) fn from_variant(v: &[u8]) -> Value {
+pub(crate) fn from_variant(v: Encoded) -> Value {
     match variant::read(v) {
         variant::Value::Null => Value::Null,
         variant::Value::Bool(b) => Value::Bool(b),
@@ -534,13 +400,13 @@ pub(crate) fn from_variant(v: &[u8]) -> Value {
         variant::Value::DateTime(t) => Value::Time(t),
         variant::Value::Duration(d) => Value::Duration(d),
         variant::Value::Bytes(b) => Value::Bytes(b.to_vec()),
-        variant::Value::Object(_) => Value::Json(v.to_vec()),
+        variant::Value::Object(_) => Value::Json(v.into()),
     }
 }
 
 /// A JSON value, in `core::variant`'s encoding, as JSON text: every member and element as it is held, in its order.
 /// A float JSON has no number for is null.
-pub(crate) fn json_text(json: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn json_text(json: Encoded, out: &mut Vec<u8>) {
     use crate::format::json::write_json_string;
     match variant::read(json) {
         variant::Value::Null => out.extend_from_slice(b"null"),
@@ -629,14 +495,14 @@ pub(crate) fn stored(v: &Value, out: &mut Vec<u8>) {
             }
             out.push(b']');
         }
-        Value::Json(json) => stored_json(json, out),
+        Value::Json(json) => stored_json(json.get(), out),
     }
     out.push(b'}');
 }
 
 /// A JSON value, in `core::variant`'s encoding, as it is stored: an object's members in key order, so the same value
 /// is always the same text, and a float spelled as serde_json spells one, or null where JSON has no number for it.
-fn stored_json(json: &[u8], out: &mut Vec<u8>) {
+fn stored_json(json: Encoded, out: &mut Vec<u8>) {
     use crate::format::json::write_json_string;
     match variant::read(json) {
         variant::Value::F64(f) if f.is_finite() => {
@@ -671,30 +537,13 @@ fn stored_json(json: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// `v` as text, for a `str` field: text, or a number or truth spelled out.
-fn text(v: &Value) -> Option<String> {
-    match v {
-        Value::Str(s) => Some(s.clone()),
-        Value::Int(x) => Some(x.to_string()),
-        Value::Float(x) => Some(x.to_string()),
-        Value::Bool(x) => Some(x.to_string()),
-        Value::Json(json) => match variant::read(json) {
-            variant::Value::Str(s) => Some(s.to_string()),
-            variant::Value::I64(x) => Some(x.to_string()),
-            variant::Value::F64(x) => Some(x.to_string()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// `v` as the source spelled it, for a failed value's note.
 pub(crate) fn spell(v: &Value) -> String {
     match v {
         Value::Str(s) => s.clone(),
         Value::Json(j) => {
             let mut text = Vec::new();
-            json_text(j, &mut text);
+            json_text(j.get(), &mut text);
             String::from_utf8(text).expect("JSON is UTF-8")
         }
         other => {
@@ -716,7 +565,7 @@ fn put_variant(out: &mut Vec<u8>, v: &Value) {
         Value::Float(x) => variant::put_f64(out, *x),
         Value::Str(s) => variant::put_str(out, s),
         Value::Bytes(b) => variant::put_bytes(out, b),
-        Value::Json(j) => out.extend_from_slice(j),
+        Value::Json(j) => out.extend_from_slice(j.get().bytes()),
         Value::Array(items) => {
             let open = variant::begin_array(out);
             for item in items {
@@ -810,8 +659,44 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), values[0]);
     }
 
+    /// A source's values convert into a declared type as a parser's do: a float rounds to an integer, text that reads
+    /// as a number is a number, text that reads as true or false is a bool, and a value that reads as none of these is
+    /// refused.
+    #[test]
+    fn a_value_converts_to_its_declared_type_as_a_parser_s_does() {
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let ints = [
+            Value::Float(5.0),
+            Value::Str("6".into()),
+            Value::Int(7),
+            Value::Str("x".into()),
+            Value::Float(1.9),
+        ];
+        let (c, refused) = column(&mut pool, &DataType::I64, &ints).unwrap();
+        let i = c.i64().unwrap();
+        assert_eq!([i.values[0], i.values[1], i.values[2], i.values[4]], [5, 6, 7, 2]);
+        assert_eq!(refused, [3]);
+        c.reclaim(&mut pool);
+        let bools = [
+            Value::Str("true".into()),
+            Value::Bool(false),
+            Value::Str("maybe".into()),
+        ];
+        let (c, refused) = column(&mut pool, &DataType::Bool, &bools).unwrap();
+        let b = c.bool().unwrap();
+        assert_eq!(
+            (
+                crate::core::bits::get_row(b.values, 0),
+                crate::core::bits::get_row(b.values, 1)
+            ),
+            (true, false)
+        );
+        assert_eq!(refused, [2]);
+        c.reclaim(&mut pool);
+    }
+
     /// `text` in `core::variant`'s encoding.
-    fn encoded(text: &[u8]) -> Vec<u8> {
+    fn encoded(text: &[u8]) -> EncodedBuf {
         match json(text).unwrap() {
             Value::Json(v) => v,
             other => panic!("not JSON: {other:?}"),
@@ -821,7 +706,12 @@ mod tests {
     #[test]
     fn a_duration_from_json_is_its_microseconds() {
         let mut pool = crate::core::buffer::BufferPool::new();
-        let (c, refused) = column(&mut pool, &DataType::Duration, &[from_variant(&encoded(b"1500000"))]).unwrap();
+        let (c, refused) = column(
+            &mut pool,
+            &DataType::Duration,
+            &[from_variant(encoded(b"1500000").get())],
+        )
+        .unwrap();
         assert_eq!(c.duration().unwrap().values[0], 1_500_000);
         assert!(refused.is_empty());
         c.reclaim(&mut pool);

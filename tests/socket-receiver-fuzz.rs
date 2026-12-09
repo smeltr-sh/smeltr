@@ -17,8 +17,9 @@ use serde_json::Value;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::{ByteOrder, Counts, Framing, LengthPrefix};
 use smeltr::io::line_breaker::{BREAK_SLACK, LineBreaker};
+use smeltr::io::settings::{ConnectionLimits, Receiver, SocketReceiverConfig, Transport};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, SocketReceiverConfig, SourceMeta, Transport};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -143,7 +144,6 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
         allow_from: settings.allow_from.iter().map(|n| n.parse().unwrap()).collect(),
         transport: settings.transport,
         framing: settings.framing.clone(),
-        encoding: settings.encoding,
     });
     let (mut config, secrets) = receiver::configured(
         socket,
@@ -154,7 +154,8 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
         settings.max_request_bytes,
         pki,
     );
-    config.connections = settings.connections;
+    receiver::receiver_of(&mut config).connections = settings.connections;
+    config.encoding = settings.encoding;
     receiver::opened(config, &secrets)
 }
 

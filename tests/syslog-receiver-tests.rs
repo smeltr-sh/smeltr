@@ -5,17 +5,19 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smeltr::io::framing::Framing;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::senders::{Fingerprint, Hash};
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    HeldSecrets, Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceKind, Tls, Transport,
+use smeltr::io::settings::{
+    Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
+use smeltr::io::{Source, SourceRecord, build_source};
 
 use crate::certs::{Authority, Issued};
-use crate::harness::receiver::free_loopback;
+use crate::harness::fake;
+use crate::harness::receiver::{self, commit, free_loopback};
 use crate::live;
 
 /// A syslog receiver on `listen` admitting senders from `allow_from`, reading messages of up to `max` bytes.
@@ -43,22 +45,31 @@ fn open(
     secrets: &HeldSecrets,
 ) -> Box<dyn Source> {
     let config = ReceiverConfig {
-        receiver: Receiver::Syslog(SocketReceiverConfig {
+        receiver: Receiver::Socket(SocketReceiverConfig {
             allow_from: allow_from.iter().map(|n| n.parse().unwrap()).collect(),
             transport,
             framing: Framing::Syslog(None),
-            ..Default::default()
         }),
         listen,
         tokens: Vec::new(),
-        tls,
         max_request_bytes: max,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &SourceConfig {
+            tls,
+            ..crate::harness::source(SourceKind::Receiver(config))
+        },
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .expect("opens")
 }
 
 /// A socket sending datagrams to `to` from the loopback address.
@@ -68,30 +79,16 @@ fn datagram_sender(to: SocketAddr) -> UdpSocket {
     sender
 }
 
+/// At least `n` records polled from `source`, and committed.
 fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
-    let mut records = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while records.len() < n {
-        assert!(Instant::now() < deadline, "only {} records arrived", records.len());
-        records.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
-    }
+    let records = receiver::poll_until(source, n);
     commit(source, &records);
-    records
+    records.records
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
-    let polled = source.poll_batch(100, 1 << 20, Duration::from_millis(300)).unwrap();
+    let polled = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(300)).unwrap();
     assert!(polled.is_empty(), "{} records arrived", polled.len());
-}
-
-fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).unwrap();
 }
 
 fn text(records: &[SourceRecord]) -> Vec<String> {
@@ -138,7 +135,12 @@ fn each_message_is_a_record_however_it_is_framed() {
             "<13>Oct 11 22:14:16 web-1 app: ready"
         ]
     );
-    assert!(records.iter().all(|r| &*r.topic == "127.0.0.1"), "named by the sender");
+    assert!(
+        records
+            .iter()
+            .all(|r| &*r.text("__source.remote").unwrap() == "127.0.0.1"),
+        "named by the sender"
+    );
     // What a sender wrote before it hung up mid-line is a message.
     sender.write_all(b"<13>Oct 11 22:14:17 web-1 app: bye").unwrap();
     drop(sender);
@@ -179,11 +181,11 @@ fn stopping_a_receiver_ends_its_connections_and_leaves_the_others_serving() {
     drop(stopping);
     held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert!(closed(&mut held), "a stopped receiver's connection is still open");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while std::net::TcpListener::bind(a).is_err() {
-        assert!(Instant::now() < deadline, "a stopped receiver still holds its port");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::harness::wait_until(
+        "a stopped receiver to let go of its port",
+        Duration::from_secs(5),
+        || std::net::TcpListener::bind(a).is_ok(),
+    );
     let mut again = receiver(a, &["127.0.0.0/8"], None, 1 << 16, &secrets);
     for (at, source) in [(a, &mut again), (b, &mut staying)] {
         let mut sender = TcpStream::connect(at).unwrap();
@@ -810,7 +812,12 @@ fn each_datagram_is_a_record() {
             "<13>Oct 11 22:14:16 web-1 app: ready"
         ]
     );
-    assert!(records.iter().all(|r| &*r.topic == "127.0.0.1"), "named by the sender");
+    assert!(
+        records
+            .iter()
+            .all(|r| &*r.text("__source.remote").unwrap() == "127.0.0.1"),
+        "named by the sender"
+    );
 }
 
 /// A receiver reads a datagram of every size RFC 5426 (3.2) asks of it: 480 octets over IPv4 and 1180 over IPv6,
@@ -874,13 +881,10 @@ fn a_datagram_while_blocked_is_dropped_and_counted() {
     let sender = datagram_sender(at);
     source.block().unwrap();
     sender.send(b"<13>Oct 11 22:14:15 web-1 app: lost").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut dropped = 0;
-    while dropped == 0 {
-        assert!(Instant::now() < deadline, "no datagram was counted dropped");
-        std::thread::sleep(Duration::from_millis(20));
-        dropped = source.take_dropped();
-    }
+    let dropped = crate::harness::wait_for("a datagram to be counted dropped", Duration::from_secs(10), || {
+        Some(source.take_dropped()).filter(|dropped| *dropped > 0)
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
     assert_eq!(dropped, 1);
     assert_eq!(source.take_dropped(), 0, "a drop is reported once");
     source.release().unwrap();

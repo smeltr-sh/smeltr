@@ -18,14 +18,18 @@ use crate::{collect, repository};
 const ALLOWED: &[(&str, &str)] = &[
     // Once per request to the leader, poll, commit or connection.
     ("src/io/stored.rs", "a stored record, read once per request"),
-    ("src/plan/topology/stored.rs", "a stored record, read once per request"),
-    ("src/worker/capture.rs", "a captured row, at most a capture's bound"),
+    ("src/io/columns/stored.rs", "a stored record, read once per request"),
+    ("src/worker/capture/", "a captured row, at most a capture's bound"),
     ("src/bin/smeltr/", "the leader's API, one request at a time"),
     ("src/bin/smeltr-demo/", "the demo's preview API, one request at a time"),
     ("src/config_file/", "config, read and written as it changes"),
     ("src/leader/", "the leader's state, store and sign-in"),
     ("src/heartbeat.rs", "one message per heartbeat"),
     ("src/releases.rs", "the release fixtures, a test-only module"),
+    (
+        "src/iceberg_read_back.rs",
+        "the Iceberg fuzzers' reader, a test-only module",
+    ),
     (
         "src/plan/dictionary.rs",
         "a sample's types, read when a pipeline compiles",
@@ -35,7 +39,7 @@ const ALLOWED: &[(&str, &str)] = &[
         "a path's quoted keys, read when a pipeline compiles",
     ),
     (
-        "src/plan/topology.rs",
+        "src/io/columns.rs",
         "a stream's route condition, written once per onboarding proposal",
     ),
     (
@@ -43,10 +47,13 @@ const ALLOWED: &[(&str, &str)] = &[
         "one frame per message between a worker and its child",
     ),
     ("src/worker/held.rs", "the progress ledger, one line per commit"),
-    ("src/worker/mod.rs", "messages to the leader"),
+    ("src/worker/enroll.rs", "messages to the leader"),
+    ("src/worker/report.rs", "messages to the leader"),
+    ("src/worker/supervisor.rs", "messages to the leader"),
     ("src/io/client_credentials.rs", "a token, once per expiry"),
     ("src/io/discovery.rs", "an OpenID provider's document, once per sign-in"),
     ("src/io/oauth.rs", "a token, once per expiry"),
+    ("src/io/roles_anywhere.rs", "a Roles Anywhere session, once per expiry"),
     ("src/io/pubsub.rs", "Pub/Sub's API, once per poll and ack"),
     ("src/io/sqs.rs", "SQS's API, once per poll and ack"),
     ("src/io/storage_queue.rs", "a storage notification, once per object"),

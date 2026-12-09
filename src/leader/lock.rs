@@ -2,7 +2,7 @@
 //!
 //! Two leaders on one directory share a SQLite file, a git repository and a set of refs, and race on all three:
 //! the symptom is a worker group that vanishes, or an account created by one process and invisible to the other.
-//! Nothing detected it before, so the first sign was the damage.
+//! Nothing else detects it, so without the lock the first sign is the damage.
 //!
 //! The lock is an advisory lock the operating system holds on an open file, released when the process exits --
 //! including when it crashes, which is what a lock file holding a pid cannot manage. It grants nothing and
@@ -18,7 +18,7 @@ pub struct DataDirLock {
 }
 
 /// An advisory lock on one file, held until dropped.
-pub struct Held {
+pub(crate) struct Held {
     _file: std::fs::File,
 }
 
@@ -27,7 +27,7 @@ pub struct Held {
 /// For a caller that owns a different invariant from this module's and says so in its own words. What both get
 /// from the operating system is the same: a lock released when the holding process exits, crash included, which
 /// is what a file holding a pid cannot manage.
-pub fn hold(path: &Path) -> std::io::Result<Option<Held>> {
+pub(crate) fn hold(path: &Path) -> std::io::Result<Option<Held>> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)

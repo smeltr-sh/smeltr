@@ -18,16 +18,16 @@ use serde_json::{Value, json};
 use super::model::{self, Call, Effort, Fresh, Heard, Model, Request, Said, Stop, Tool, Turn};
 
 /// The rounds of tool calls one turn may take. The calls of the last are left unrun, and said so next turn.
-pub const MAX_ROUNDS: usize = 25;
+const MAX_ROUNDS: usize = 25;
 
 /// The most of one request's answer the model reads. The rest is cut, and the model told so.
-pub const MAX_RESULT: usize = 64 * 1024;
+const MAX_RESULT: usize = 64 * 1024;
 
 /// The most one answer may spend, thinking included.
 const MAX_TOKENS: u32 = 16_000;
 
 /// The one tool the model is given.
-pub const TOOL: &str = "request";
+const TOOL: &str = "request";
 
 /// What a call the turn ended before is answered with.
 const NOT_RUN: &str = "not run: the turn ended before this call ran";
@@ -98,7 +98,7 @@ impl Ended {
 }
 
 /// The tool the model calls the API with.
-pub fn tool() -> Tool {
+fn tool() -> Tool {
     Tool {
         name: TOOL.to_string(),
         description: "Send one request to the Smeltr leader's API, as the person you act for. Only the routes the \
@@ -174,7 +174,7 @@ pub fn system_prompt(catalog: &[Route]) -> String {
 
 /// Whether `method` on `path` is a route in `catalog`. A `:parameter` stands for one segment, and a last `*parameter`
 /// for one or more.
-pub fn allowed(catalog: &[Route], method: &str, path: &str) -> bool {
+fn allowed(catalog: &[Route], method: &str, path: &str) -> bool {
     let Some(asked) = path.strip_prefix('/').map(|p| p.split('/').collect::<Vec<_>>()) else {
         return false;
     };
@@ -194,7 +194,7 @@ pub fn allowed(catalog: &[Route], method: &str, path: &str) -> bool {
 }
 
 /// The request a call asks for, or why it cannot be sent.
-pub fn parse(catalog: &[Route], input: &Value) -> Result<ApiCall, String> {
+fn parse(catalog: &[Route], input: &Value) -> Result<ApiCall, String> {
     let method = input["method"]
         .as_str()
         .ok_or("`method` is missing")?
@@ -235,10 +235,7 @@ fn cut(text: String) -> String {
     if text.len() <= MAX_RESULT {
         return text;
     }
-    let mut end = MAX_RESULT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX_RESULT);
     format!(
         "{}\n[cut: the answer was {} bytes, and only the first {end} are shown]",
         &text[..end],
@@ -248,7 +245,7 @@ fn cut(text: String) -> String {
 
 /// `turns` as a model can be asked them: a call the conversation left unanswered is answered [`NOT_RUN`], and
 /// what was said between two answers is one turn.
-pub fn ready(turns: Vec<Turn>) -> Vec<Turn> {
+fn ready(turns: Vec<Turn>) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::with_capacity(turns.len());
     let mut owed: Vec<String> = Vec::new();
     for turn in turns {
@@ -520,7 +517,7 @@ async fn compacted(host: &dyn Host, turns: &mut Vec<Turn>, fresh: Fresh) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use crate::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -581,8 +578,8 @@ mod tests {
     #[async_trait::async_trait]
     impl Model for Scripted {
         async fn ask(&self, request: Request<'_>) -> Result<Reply, String> {
-            self.asked.lock().unwrap().push(request.turns.to_vec());
-            let reply = self.replies.lock().unwrap().pop().ok_or("no reply left")?;
+            self.asked.lock().push(request.turns.to_vec());
+            let reply = self.replies.lock().pop().ok_or("no reply left")?;
             if let Some(Heard(heard)) = request.heard {
                 heard(&reply.text);
             }
@@ -590,7 +587,7 @@ mod tests {
         }
         fn due(&self, _turns: &[Turn]) -> bool {
             let due = self.due.load(Ordering::SeqCst);
-            due > 0 && due == self.asked.lock().unwrap().len()
+            due > 0 && due == self.asked.lock().len()
         }
     }
 
@@ -623,18 +620,18 @@ mod tests {
                 .is_ok()
         }
         async fn keep(&self, turn: &Turn) -> Result<(), String> {
-            self.kept.lock().unwrap().push(turn.clone());
+            self.kept.lock().push(turn.clone());
             Ok(())
         }
         async fn request(&self, call: &ApiCall) -> Answer {
-            self.sent.lock().unwrap().push(call.clone());
+            self.sent.lock().push(call.clone());
             Answer {
                 status: 200,
                 body: self.answer.clone(),
             }
         }
         fn heard(&self, text: &str) {
-            self.heard.lock().unwrap().push_str(text);
+            self.heard.lock().push_str(text);
         }
     }
 
@@ -683,7 +680,7 @@ mod tests {
         )
         .await;
         assert_eq!(ended, Ok(Ended::Answered));
-        let sent = host.sent.lock().unwrap();
+        let sent = host.sent.lock();
         assert_eq!(
             sent[0],
             ApiCall {
@@ -693,14 +690,14 @@ mod tests {
                 body: None,
             }
         );
-        let kept = host.kept.lock().unwrap();
+        let kept = host.kept.lock();
         assert_eq!(kept.len(), 4, "asked, answered, results, answered");
         assert_eq!(
             results(&kept[2]),
             vec![("c1".to_string(), "200\n{\"ok\":true}".to_string(), false)]
         );
-        assert_eq!(model.asked.lock().unwrap()[1].len(), 3);
-        assert_eq!(*host.heard.lock().unwrap(), "orders runs in shared.");
+        assert_eq!(model.asked.lock()[1].len(), 3);
+        assert_eq!(*host.heard.lock(), "orders runs in shared.");
     }
 
     #[tokio::test]
@@ -738,8 +735,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(host.sent.lock().unwrap().is_empty());
-        let kept = host.kept.lock().unwrap();
+        assert!(host.sent.lock().is_empty());
+        let kept = host.kept.lock();
         let refused = results(&kept[2]);
         assert_eq!(refused.len(), 4);
         assert!(refused.iter().all(|(_, _, error)| *error), "{refused:?}");
@@ -767,7 +764,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let output = &results(&host.kept.lock().unwrap()[2])[0].1;
+        let output = &results(&host.kept.lock()[2])[0].1;
         assert!(output.len() < MAX_RESULT + 100);
         assert!(
             output.ends_with(&format!("only the first {MAX_RESULT} are shown]")),
@@ -801,15 +798,15 @@ mod tests {
         )
         .await;
         assert_eq!(ended, Ok(Ended::Rounds));
-        assert_eq!(host.sent.lock().unwrap().len(), MAX_ROUNDS);
+        assert_eq!(host.sent.lock().len(), MAX_ROUNDS);
 
         // The model is told why the calls were not run and asked where it stopped; only its answer is kept.
-        let asked_last = model.asked.lock().unwrap().last().unwrap().clone();
+        let asked_last = model.asked.lock().last().unwrap().clone();
         let Turn::Asked(said) = asked_last.last().unwrap() else {
             panic!("the model's last request is the closing ask: {asked_last:?}");
         };
         assert_eq!(said.last(), Some(&Said::Text(ROUNDS_OUT.to_string())));
-        let kept = host.kept.lock().unwrap().clone();
+        let kept = host.kept.lock().clone();
         let [.., Turn::Answered(closing)] = kept.as_slice() else {
             panic!("the turn ends with the closing answer: {kept:?}");
         };
@@ -826,7 +823,7 @@ mod tests {
         run(&model, &host, CATALOG, "", kept, asked("Go on."), &Asking::default())
             .await
             .unwrap();
-        let last = model.asked.lock().unwrap().last().unwrap().clone();
+        let last = model.asked.lock().last().unwrap().clone();
         let Turn::Asked(said) = last.last().unwrap() else {
             panic!("the conversation ends with what was said");
         };
@@ -855,8 +852,8 @@ mod tests {
         )
         .await;
         assert_eq!(ended, Ok(Ended::Stopped));
-        assert_eq!(host.sent.lock().unwrap().len(), 1);
-        let kept = host.kept.lock().unwrap();
+        assert_eq!(host.sent.lock().len(), 1);
+        let kept = host.kept.lock();
         assert_eq!(results(&kept[2]).len(), 1);
         let ready = ready(kept.clone());
         let answered: Vec<String> = results(&ready[2]).into_iter().map(|(id, _, _)| id).collect();
@@ -910,7 +907,7 @@ mod tests {
                 tokens: 1
             }
         );
-        let asked = model.asked.lock().unwrap();
+        let asked = model.asked.lock();
         let last = asked[0].last().unwrap();
         assert_eq!(results(last), vec![("call_1".to_string(), NOT_RUN.to_string(), true)]);
         assert!(matches!(last, Turn::Asked(said) if said.last() == Some(&Said::Text(model::SUMMARIZE.to_string()))));
@@ -956,10 +953,10 @@ mod tests {
                 tokens: 1,
             })
         };
-        let kept = host.kept.lock().unwrap();
+        let kept = host.kept.lock();
         assert_eq!(kept[1], fresh("By the model."));
         assert_eq!(kept[4], fresh("By the leader."));
-        let asked = model.asked.lock().unwrap();
+        let asked = model.asked.lock();
         assert_eq!(asked[1].last(), Some(&fresh("By the model.")));
         assert_eq!(asked[3].last(), Some(&fresh("By the leader.")));
     }
@@ -971,7 +968,7 @@ mod tests {
         let host = Fake::new(usize::MAX, "");
         let ended = run(&model, &host, CATALOG, "", Vec::new(), asked("Go."), &Asking::default()).await;
         assert_eq!(ended, Ok(Ended::Answered));
-        assert_eq!(model.asked.lock().unwrap().len(), 2);
-        assert!(!host.kept.lock().unwrap().iter().any(|t| matches!(t, Turn::Fresh(_))));
+        assert_eq!(model.asked.lock().len(), 2);
+        assert!(!host.kept.lock().iter().any(|t| matches!(t, Turn::Fresh(_))));
     }
 }

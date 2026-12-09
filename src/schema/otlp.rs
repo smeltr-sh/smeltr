@@ -1,30 +1,38 @@
 //! A schema of one OpenTelemetry signal's records, as an OTLP receiver gives them and an OTLP destination reads them
-//! (`plan::topology::SourceMeta::otlp`, `io::otlp::export`): a log record, a metric's data point or a span, with the
+//! (`plan::fields::SourceMeta::otlp`, `io::otlp::export`): a log record, a metric's data point or a span, with the
 //! `resource` and `scope` it came under. A struct is an object row with its fields as rows of their own under it. A
 //! field is required where the destination refuses a record without it, and optional otherwise, as OTLP leaves
 //! every other field unset at will.
 
 use crate::config_file::{Requirement, SchemaFieldDto};
 use crate::core::column::DataType;
-use crate::plan::topology::{Signal, SourceMeta};
+use crate::plan::fields::{Signal, SourceMeta};
 
 /// The fields of `signal`'s records.
-pub fn read(signal: Signal) -> Vec<SchemaFieldDto> {
+pub(crate) fn read(signal: Signal) -> Vec<SchemaFieldDto> {
     let required: &[&str] = match signal {
         Signal::Logs => &[],
         Signal::Metrics => &["type"],
         Signal::Traces => &["traceId", "spanId"],
     };
     let meta = SourceMeta::otlp(signal);
-    let mut fields = Vec::new();
-    for (name, ty) in meta.record().iter() {
-        let requirement = match required.contains(&name.as_ref()) {
+    let object = DataType::Struct(Vec::new(), true);
+    let mut fields: Vec<SchemaFieldDto> = Vec::new();
+    for (name, ty) in meta.fields() {
+        let requirement = match required.contains(&name) {
             true => Requirement::Required,
             false => Requirement::Optional,
         };
+        // A leaf of an object the record declares comes under that object's row.
+        let keys: Vec<_> = crate::plan::tree::segments(name).collect();
+        for under in 1..keys.len() {
+            let parent = keys[..under].join(".");
+            if !fields.iter().any(|f| f.field == parent) {
+                rows(&mut fields, &parent, &object, Requirement::Optional);
+            }
+        }
         rows(&mut fields, name, ty, requirement);
     }
-    let object = DataType::Struct(Vec::new(), true);
     let scope = DataType::Struct(
         vec![
             ("name".to_string(), DataType::Str),
@@ -86,8 +94,8 @@ mod tests {
                 ..Default::default()
             };
             crate::schema::read(&dto).unwrap_or_else(|e| panic!("{}: {e}", signal.name()));
-            for (name, _) in SourceMeta::otlp(signal).record().iter() {
-                assert!(fields.iter().any(|f| f.field == *name), "{}: {name}", signal.name());
+            for (name, _) in SourceMeta::otlp(signal).fields() {
+                assert!(fields.iter().any(|f| f.field == name), "{}: {name}", signal.name());
             }
         }
     }
@@ -103,13 +111,7 @@ mod tests {
             };
             let schema = crate::schema::read(&dto).unwrap();
             let meta = SourceMeta::otlp(signal);
-            let record = DataType::Struct(
-                meta.record_fields()
-                    .into_iter()
-                    .map(|(n, t)| (n.to_string(), t))
-                    .collect(),
-                false,
-            );
+            let record = DataType::Struct(meta.fields().map(|(n, t)| (n.to_string(), t.clone())).collect(), false);
             assert_eq!(schema.check(&record), [], "{}", signal.name());
         }
     }

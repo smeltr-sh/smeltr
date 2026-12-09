@@ -23,17 +23,28 @@
     putSources,
     type SourceDto,
     type SecretDto,
-    type NodeReadingDto,
     fieldCatalogs,
     NO_KAFKA_FACTS,
     type KafkaFacts,
     getMapMeasurements,
   } from './api';
+  import type { Area } from './areas';
+  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import { holdsSomewhere } from './access';
   import { holdings, sourceReadings } from './mapTerms';
   import NewSource from './NewSource.svelte';
   import ObjectList from './ObjectList.svelte';
   import { SOURCE_KIND } from './sourceKinds';
-  import { isSql, isStream, reads, typeLabel, type StreamSource } from './sources';
+  import { Polled } from './poll.svelte';
+  import {
+    isSql,
+    isStream,
+    reads,
+    typeLabel,
+    typeOf,
+    type SourceType,
+    type StreamSource,
+  } from './sources';
 
   // `focus` is a source's own way in from the map (design doc "The map"): which card to land
   // on and highlight, set from the route rather than chosen on this page.
@@ -50,6 +61,10 @@
   /** A source being added (`NewSource`), from a copy of `from` where it is one. It joins the list on Add, and the
    * file on the page's Save. */
   let adding: { from?: SourceDto } | null = $state(null);
+  /** The source being moved into another area (`MoveDialog`). */
+  let moving: MoveTarget | null = $state(null);
+  /** The areas the person edits (`MoveDialog`). */
+  let areas: Area[] = $state([]);
   /** The row to show and mark: the one the map landed on, then the one just added. */
   // Follows the route, which can land on another row without remounting the page.
   let highlight = $derived(focus);
@@ -87,29 +102,17 @@
   /** What this leader's build can select, for the security section, and the secret catalog. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
   let secrets: SecretDto[] = $state([]);
-  void fieldCatalogs().then((c) => ({ secrets, kafka } = c));
+  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
 
+  const measured = new Polled(getMapMeasurements, {
+    // As the map does: once per bucket the leader reports (`bucketMillis`).
+    every: (): number => measured.value?.bucketMillis ?? 10_000,
+  });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
    * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
-  let readings = $state(new Map<string, NodeReadingDto[]>());
-  /** How often they are read again, as the map does: once per bucket the leader reports in. */
-  let readEveryMs = $state(10_000);
-  function readHolders() {
-    getMapMeasurements()
-      .then((m) => {
-        const by = new Map<string, NodeReadingDto[]>();
-        for (const n of sourceReadings(m.nodes, currentScope()))
-          by.set(n.id, [...(by.get(n.id) ?? []), n]);
-        readings = by;
-        readEveryMs = m.bucketMillis;
-      })
-      .catch(() => {});
-  }
-  readHolders();
-  $effect(() => {
-    const id = setInterval(readHolders, readEveryMs);
-    return () => clearInterval(id);
-  });
+  let readings = $derived(
+    Map.groupBy(sourceReadings(measured.value?.nodes ?? [], currentScope()), (n) => n.id),
+  );
 
   /** Every id a new one may not take: this scope's and `shared`'s. */
   const unavailable = () => [...sources, ...sharedSources].map((s) => s.id);
@@ -166,8 +169,8 @@
         noun="source"
         {validation}
         idOf={(s) => s.id}
-        typeOf={(s) => s.type}
-        typeLabel={(t) => typeLabel(t as SourceDto['type'])}
+        {typeOf}
+        typeLabel={(t) => typeLabel(t as SourceType)}
         columns={[
           { key: 'reads', label: 'reads', value: reads },
           {
@@ -217,7 +220,7 @@
             <Field required field="id" label="id">
               <input type="text" bind:value={source.id} />
             </Field>
-            <Field label="type"><span class="fixed">{typeLabel(source.type)}</span></Field>
+            <Field label="type"><span class="fixed">{typeLabel(typeOf(source))}</span></Field>
           </div>
           <SourceFields
             {source}
@@ -228,7 +231,19 @@
             onsaved={(commit) => (editor.readAtCommit = commit)}
           />
         {/snippet}
-        {#snippet rowActions(_, i)}
+        {#snippet rowActions(source, i)}
+          {#if areas.length > 1}
+            <button
+              type="button"
+              class="pick"
+              onclick={() =>
+                (moving = {
+                  part: 'source',
+                  id: source.id,
+                  pullOne: SOURCE_KIND[source.type] === 'pullOne',
+                })}>Move to&hellip;</button
+            >
+          {/if}
           <button type="button" class="pick remove" onclick={() => removeSource(i)}>Remove</button>
         {/snippet}
         {#snippet sharedActions()}
@@ -250,6 +265,13 @@
         onsaved={(commit) => (editor.readAtCommit = commit)}
         onadd={add}
         oncancel={() => (adding = null)}
+      />
+      <MoveDialog
+        bind:moving
+        bind:areas
+        dirty={editor.isDirty}
+        readAt={editor.readAtCommit}
+        onmoved={() => void editor.load()}
       />
       <SaveBar
         dirty={editor.isDirty}

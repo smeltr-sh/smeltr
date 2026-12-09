@@ -16,8 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Function, Region, Site, Span, Stmt, Value};
-use crate::expr::{parse, unpack};
+use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, Stmt, Value};
+use crate::expr::parse::{self, Depth};
+use crate::expr::unpack;
 use crate::ops::{BinOp, UnOp};
 use crate::plan::{resolve, tree};
 
@@ -36,8 +37,9 @@ const MAX_INLINE_DEPTH: usize = 32;
 const MAX_INLINED_CALLS: usize = 10_000;
 
 pub struct InlineError {
+    /// The part of the text the error underlines.
     pub span: Span,
-    pub message: String,
+    pub(crate) message: String,
 }
 
 /// A function a name holds.
@@ -54,6 +56,7 @@ struct Bound {
 /// The functions a block's names hold.
 type Scope = HashMap<String, Bound>;
 
+#[derive(Default)]
 struct Inliner {
     /// The declared functions, the prelude's among them, then a scope for each block being expanded.
     scopes: Vec<Scope>,
@@ -66,18 +69,23 @@ struct Inliner {
     arrow_written: HashSet<String>,
     /// Calls inlined so far, bounded by `MAX_INLINED_CALLS`.
     inlined: usize,
+    /// How deep in the tree being made the inliner is, bounded by `parse::MAX_DEPTH`.
+    depth: Depth,
+    /// How deep the statements pushed onto the `out` being filled stand: a statement hoisted out of an expression
+    /// stands there, not where the expression does.
+    out_depth: u32,
 }
 
 /// The prefixes this pass mints temporaries under. A bare `__` cannot be reserved: `__destination.topic` is a user-set control
 /// field.
 pub(crate) const RESERVED_PREFIXES: [&str; 2] = ["__inl", LOCAL_PREFIX];
 
-/// The prefix of a user's local that a function can name, renamed so no call site captures it (`lexical`). It carries
-/// the user's name, and every message gives that name.
-pub(crate) const LOCAL_PREFIX: &str = "__loc";
+/// The prefix of a user's local, renamed so that no call site captures it and no field shares its name (`lexical`).
+/// The new name carries the user's name, which every message gives.
+const LOCAL_PREFIX: &str = "__loc";
 
 /// `text` with every local `lexical` renamed under the name the user wrote.
-pub fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains(LOCAL_PREFIX) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -102,11 +110,8 @@ pub fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
-fn typed_null(ty: &DataType, span: Span) -> Expr {
-    let null = Expr {
-        span,
-        kind: ExprKind::Literal(Value::Null),
-    };
+pub(crate) fn typed_null(ty: &DataType, span: Span) -> Expr {
+    let null = Expr::new(span, ExprKind::Literal(Value::Null));
     Expr {
         span,
         kind: ExprKind::Coerce {
@@ -130,6 +135,11 @@ fn check_optional(ty: Option<&DataType>, value: Expr, site: Site) -> Expr {
         Some(ty) => checked(ty, value, site),
         None => value,
     }
+}
+
+fn too_deep(span: Span) -> InlineError {
+    let message = parse::too_deep_message();
+    InlineError { span, message }
 }
 
 /// The site where `param` of `function` meets its argument.
@@ -208,10 +218,7 @@ fn check_fields(ty: &DataType, value: Expr, site: &str, prefix: &str) -> Result<
         unreachable!("called on an object literal")
     };
     if pairs.iter().any(|(k, _)| k.is_none()) {
-        let value = Expr {
-            span,
-            kind: ExprKind::Object(pairs),
-        };
+        let value = Expr::new(span, ExprKind::Object(pairs));
         return Ok(checked(ty, value, Site::Return(site.to_string())));
     }
     let mut checked_pairs = Vec::with_capacity(fields.len());
@@ -237,20 +244,14 @@ fn check_fields(ty: &DataType, value: Expr, site: &str, prefix: &str) -> Result<
         }
         let v = match t {
             DataType::Struct(..) => {
-                let empty = Expr {
-                    span,
-                    kind: ExprKind::Object(Vec::new()),
-                };
+                let empty = Expr::new(span, ExprKind::Object(Vec::new()));
                 check_fields(t, empty, site, &tree::join(prefix, &k))?
             }
             t => typed_null(t, span),
         };
         checked_pairs.push((Some(k), v));
     }
-    Ok(Expr {
-        span,
-        kind: ExprKind::Object(checked_pairs),
-    })
+    Ok(Expr::new(span, ExprKind::Object(checked_pairs)))
 }
 
 /// The first `name: type;` in `stmts` whose name is one of `locals`, a function's parameters and body locals: a
@@ -264,7 +265,7 @@ fn declared_local<'a>(stmts: &'a [Stmt], local: &impl Fn(&str) -> bool) -> Optio
 
 /// Hoist every `function` and inline every call: an early `return` leaves the call's `Body`. The result has no
 /// `Function` or `Return` in it.
-pub fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
+pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
     check_reserved_names(stmts)?;
 
     let prelude = parse::parse_block(PRELUDE).unwrap_or_else(|e| panic!("the prelude parses: {}", e.message));
@@ -274,21 +275,15 @@ pub fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
     collect(stmts, &mut declared, true)?;
     let mut inliner = Inliner {
         scopes: vec![declared],
-        active: Vec::new(),
-        next_tmp: 0,
-        next_arrow: 0,
-        arrow_written: HashSet::new(),
-        inlined: 0,
+        ..Default::default()
     };
     inliner.block(stmts)
 }
 
-/// `stmts` with each local a function or an arrow can name given a name of its own, so a function reads the names
-/// where it was written: a call's body lands among the caller's locals, and a same-named one there would take its
-/// name.
+/// `stmts` with each local given a name of its own, so that a function reads the names where it was written though a
+/// call's body sits among the caller's locals, and no local hides a field of the record.
 fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
     let mut stmts = stmts.to_vec();
-    let named = named_by_functions(&stmts);
     let declared: HashSet<String> = (stmts.iter())
         .filter_map(|s| match s {
             Stmt::Function { name, .. } => Some(name.clone()),
@@ -308,57 +303,10 @@ fn lexical(stmts: &[Stmt]) -> Vec<Stmt> {
             return None;
         }
         functions.remove(name);
-        if !named.contains(name) {
-            return None;
-        }
         next += 1;
         Some(format!("{LOCAL_PREFIX}{next}_{name}"))
     });
     stmts
-}
-
-/// The names at the head of a name the bodies of `stmts`' functions and arrows read or write, their own among them.
-fn named_by_functions(stmts: &[Stmt]) -> HashSet<String> {
-    fn names_in(stmts: &[Stmt], out: &mut HashSet<String>) {
-        Stmt::any(stmts, &|_| true, &mut |s| {
-            match s {
-                Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
-                    out.insert(tree::head(target).to_string());
-                }
-                Stmt::Delete { names, .. } => out.extend(names.iter().map(|n| tree::head(n).to_string())),
-                _ => {}
-            }
-            for e in s.exprs() {
-                e.find_map::<()>(&mut |x| {
-                    match &x.kind {
-                        ExprKind::Field(n) | ExprKind::Call { name: n, .. } => {
-                            _ = out.insert(tree::head(n).to_string())
-                        }
-                        ExprKind::Arrow(f) => names_in(&f.body, out),
-                        _ => {}
-                    }
-                    None
-                });
-            }
-            false
-        });
-    }
-    let mut out = HashSet::new();
-    Stmt::any(stmts, &|_| true, &mut |s| {
-        if let Stmt::Function { function, .. } = s {
-            names_in(&function.body, &mut out);
-        }
-        for e in s.exprs() {
-            e.find_map::<()>(&mut |x| {
-                if let ExprKind::Arrow(f) = &x.kind {
-                    names_in(&f.body, &mut out);
-                }
-                None
-            });
-        }
-        false
-    });
-    out
 }
 
 /// Whether `body` writes `name` or a path under it, or binds it afresh, an arrow in it included.
@@ -369,7 +317,7 @@ fn writes(body: &[Stmt], name: &str) -> bool {
                 tree::head(target) == name
             }
             Stmt::Let { name: n, .. } | Stmt::For { var: n, .. } => n == name,
-            Stmt::Delete { names, .. } => names.iter().any(|n| tree::head(n) == name),
+            Stmt::Delete { names, .. } => names.iter().any(|(n, _)| tree::head(n) == name),
             _ => false,
         };
         written || arrow_in(s, name)
@@ -393,7 +341,7 @@ fn arrow_in(stmt: &Stmt, name: &str) -> bool {
 }
 
 /// Whether `name` is one the inliner makes, which the user never wrote.
-pub fn is_temporary(name: &str) -> bool {
+pub(crate) fn is_temporary(name: &str) -> bool {
     name.starts_with("__inl")
 }
 
@@ -417,33 +365,49 @@ fn check_reserved_names(stmts: &[Stmt]) -> Result<(), InlineError> {
 fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
     let bad = |n: &str| RESERVED_PREFIXES.iter().any(|p| n.starts_with(p));
     Stmt::find_map(stmts, &|_| true, &mut |stmt| {
-        let (names, span): (Vec<&String>, Span) = match stmt {
-            Stmt::Let { name, value } => (vec![name], value.span),
-            Stmt::Assign { target, value, .. } | Stmt::IndexAssign { target, value, .. } => (vec![target], value.span),
-            Stmt::For { var, iterable, .. } => (vec![var], iterable.span),
-            Stmt::Declare { name, .. } => (vec![name], Span::default()),
-            Stmt::Function { name, function } => {
-                (std::iter::once(name).chain(&function.params).collect(), Span::default())
+        let names: Vec<(&String, Span)> = match stmt {
+            Stmt::Let { name, name_span, .. } | Stmt::Declare { name, name_span, .. } => vec![(name, *name_span)],
+            Stmt::Assign {
+                target, target_span, ..
             }
-            Stmt::Delete { names, span, .. } => (names.iter().collect(), *span),
-            Stmt::Unroll { field, span, .. } => (vec![field], *span),
-            Stmt::Try { catches, .. } => (catches.iter().filter_map(|c| c.0.as_ref()).collect(), Span::default()),
-            _ => (Vec::new(), Span::default()),
+            | Stmt::IndexAssign {
+                target, target_span, ..
+            } => {
+                vec![(target, *target_span)]
+            }
+            Stmt::For { var, var_span, .. } => vec![(var, *var_span)],
+            Stmt::Function {
+                name,
+                name_span,
+                function,
+            } => std::iter::once((name, *name_span)).chain(params(function)).collect(),
+            Stmt::Delete { names, .. } => names.iter().map(|(n, s)| (n, *s)).collect(),
+            Stmt::Unroll { field, span, .. } => vec![(field, *span)],
+            Stmt::Try { catches, .. } => catches
+                .iter()
+                .filter_map(|c| c.0.as_ref().map(|(n, s)| (n, *s)))
+                .collect(),
+            _ => Vec::new(),
         };
-        if let Some(name) = names.into_iter().find(|n| bad(n)) {
+        if let Some((name, span)) = names.into_iter().find(|(n, _)| bad(n)) {
             return Some((name.clone(), span));
         }
         stmt.exprs().into_iter().find_map(|e| {
             e.find_map(&mut |e| match &e.kind {
                 ExprKind::Field(n) | ExprKind::Call { name: n, .. } if bad(n) => Some((n.clone(), e.span)),
-                ExprKind::Arrow(f) => match f.params.iter().find(|p| bad(p)) {
-                    Some(p) => Some((p.clone(), e.span)),
+                ExprKind::Arrow(f) => match params(f).find(|(p, _)| bad(p)) {
+                    Some((p, span)) => Some((p.clone(), span)),
                     None => reserved_name(&f.body),
                 },
                 _ => None,
             })
         })
     })
+}
+
+/// A function's parameters, each with where it is written.
+fn params(f: &Function) -> impl Iterator<Item = (&String, Span)> {
+    f.params.iter().map(|p| (&p.name, p.span))
 }
 
 /// Refuses a built-in's name for a pipeline's own function, declared or `let`-bound.
@@ -461,15 +425,20 @@ fn own_name(name: &str, span: Span) -> Result<(), InlineError> {
 /// built-in has.
 fn collect(stmts: &[Stmt], out: &mut Scope, own: bool) -> Result<(), InlineError> {
     for stmt in stmts {
-        let Stmt::Function { name, function } = stmt else {
+        let Stmt::Function {
+            name,
+            name_span,
+            function,
+        } = stmt
+        else {
             continue;
         };
         if own {
-            own_name(name, Span::default())?;
+            own_name(name, *name_span)?;
         }
         if out.contains_key(name) {
             return Err(InlineError {
-                span: Span::default(),
+                span: *name_span,
                 message: format!("function `{name}` is declared more than once"),
             });
         }
@@ -489,9 +458,12 @@ fn collect(stmts: &[Stmt], out: &mut Scope, own: bool) -> Result<(), InlineError
 /// Refuses what a function's body cannot hold: a `function`, since there is one flat namespace of them, and a `break`
 /// or `continue` outside a loop of its own, which cannot reach a loop around its call.
 fn check_body(body: &[Stmt], what: &str) -> Result<(), InlineError> {
-    if body.iter().any(|s| matches!(s, Stmt::Function { .. })) {
+    if let Some(span) = body.iter().find_map(|s| match s {
+        Stmt::Function { name_span, .. } => Some(*name_span),
+        _ => None,
+    }) {
         return Err(InlineError {
-            span: Span::default(),
+            span,
             message: format!(
                 "{what} declares a nested function -- declare it at the top level of the code block instead"
             ),
@@ -593,6 +565,7 @@ impl Inliner {
     /// `stmts`, expanded in a scope of their own.
     fn block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
         self.scopes.push(Scope::new());
+        self.out_depth += 1;
         let mut out = Vec::with_capacity(stmts.len());
         let expanded = stmts.iter().try_for_each(|stmt| match stmt {
             Stmt::Function { .. } => Ok(()),
@@ -603,10 +576,52 @@ impl Inliner {
             _ => self.stmt(stmt, &mut out),
         });
         self.scopes.pop();
+        self.out_depth -= 1;
         expanded.map(|()| out)
     }
 
+    /// Runs `f` `levels` deeper in the tree being made, or refuses past the parser's bound. Each body is within that
+    /// bound alone, but a call's value stands where the call was, so the bodies of calls nested in one another add up.
+    fn deeper<T>(
+        &mut self,
+        span: Span,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
+    ) -> Result<T, InlineError> {
+        let inner = self.depth.deeper(levels).ok_or_else(|| too_deep(span))?;
+        let at = std::mem::replace(&mut self.depth, inner);
+        let r = f(self);
+        self.depth = at;
+        r
+    }
+
     fn stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        let span = stmt.head_span().unwrap_or_default();
+        self.statement(span, 1, |i| i.stmt_inner(stmt, out))
+    }
+
+    /// Runs `f` `levels` below where a statement pushed onto `out` stands, wherever the expression being expanded is.
+    fn statement<T>(
+        &mut self,
+        span: Span,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
+    ) -> Result<T, InlineError> {
+        let at = std::mem::take(&mut self.depth);
+        let r = self.deeper(span, self.out_depth - 1 + levels, f);
+        self.depth = at;
+        r
+    }
+
+    /// Rewrites `e`, hoisting its statements onto `list`, which stands one level below `out`'s statements.
+    fn branch(&mut self, e: &mut Expr, list: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        self.out_depth += 1;
+        let r = self.rewrite(e, list);
+        self.out_depth -= 1;
+        r
+    }
+
+    fn stmt_inner(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         self.refuse_function_name(stmt)?;
         match stmt {
             // The "assigns nothing" check runs here, before `emit_while` adds an assignment of its own.
@@ -623,10 +638,10 @@ impl Inliner {
                 let body = self.block(body)?;
                 self.emit_while(cond, body, out)
             }
-            Stmt::Let { name, value } => match self.function_value(value)? {
+            Stmt::Let { name, name_span, value } => match self.function_value(value)? {
                 // `name` holds the function from here on: nothing runs, and nothing is written.
                 Some(bound) => {
-                    own_name(name, value.span)?;
+                    own_name(name, *name_span)?;
                     self.scopes
                         .last_mut()
                         .expect("a block's scope")
@@ -666,14 +681,18 @@ impl Inliner {
     /// is one thing.
     fn refuse_function_name(&self, stmt: &Stmt) -> Result<(), InlineError> {
         let (name, span) = match stmt {
-            Stmt::Let { name, value } => (name, value.span),
-            Stmt::Assign { target, value, .. } | Stmt::IndexAssign { target, value, .. } => (target, value.span),
-            Stmt::Declare { name, .. } => (name, Span::default()),
-            Stmt::For { var, iterable, .. } => (var, iterable.span),
+            Stmt::Let { name, name_span, .. } | Stmt::Declare { name, name_span, .. } => (name, *name_span),
+            Stmt::Assign {
+                target, target_span, ..
+            }
+            | Stmt::IndexAssign {
+                target, target_span, ..
+            } => (target, *target_span),
+            Stmt::For { var, var_span, .. } => (var, *var_span),
             _ => return Ok(()),
         };
-        let head = tree::head(name);
-        if !self.user_function(head) {
+        let head = user_names(tree::head(name));
+        if !self.user_function(&head) {
             return Ok(());
         }
         Err(InlineError {
@@ -691,15 +710,28 @@ impl Inliner {
 
     /// Rewrite an expression in place, hoisting statements onto `out`.
     fn rewrite(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        self.deeper(e.span, 1, |i| i.rewrite_inner(e, out))
+    }
+
+    /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
+    fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let at = self.depth;
+        self.depth = at.shallower();
+        let r = f(self);
+        self.depth = at;
+        r
+    }
+
+    fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
         match &e.kind {
             ExprKind::Call { name, args } => {
                 if let Some((f, args)) = layout_call(name, args, span) {
-                    *e = self.layout_value(f, &args, span, out)?;
+                    *e = self.in_place(|i| i.layout_value(f, &args, span, out))?;
                     return Ok(());
                 }
                 if let Some((name, args)) = self.callee(name, args, span) {
-                    *e = self.call_value(&name, &args, span, out)?;
+                    *e = self.in_place(|i| i.call_value(&name, &args, span, out))?;
                     return Ok(());
                 }
             }
@@ -737,8 +769,8 @@ impl Inliner {
         };
         self.rewrite(cond, out)?;
         let (mut taken, mut not) = (Vec::new(), Vec::new());
-        self.rewrite(then, &mut taken)?;
-        self.rewrite(else_, &mut not)?;
+        self.branch(then, &mut taken)?;
+        self.branch(else_, &mut not)?;
         if !taken.is_empty() || !not.is_empty() {
             let span = e.span;
             let (cond, then, else_) = (take(cond), take(then), take(else_));
@@ -756,7 +788,7 @@ impl Inliner {
         let op = *op;
         self.rewrite(lhs, out)?;
         let mut taken = Vec::new();
-        self.rewrite(rhs, &mut taken)?;
+        self.branch(rhs, &mut taken)?;
         if taken.is_empty() {
             return Ok(());
         }
@@ -768,30 +800,10 @@ impl Inliner {
         }
         let span = e.span;
         let left = self.tmp("left");
-        out.push(Stmt::Let {
-            name: left.clone(),
-            value: take(lhs),
-        });
+        out.push(Stmt::local(left.clone(), take(lhs)));
         let read = Expr::new(span, ExprKind::Field(left));
-        let not = |e: Expr| {
-            Expr::new(
-                span,
-                ExprKind::Unary {
-                    op: UnOp::Not,
-                    operand: Box::new(e),
-                },
-            )
-        };
-        let unless_null = || {
-            Expr::new(
-                span,
-                ExprKind::Binary {
-                    op: BinOp::Coalesce,
-                    lhs: Box::new(read.clone()),
-                    rhs: Box::new(lit_bool(false, span)),
-                },
-            )
-        };
+        let not = |e| Expr::unary(span, UnOp::Not, e);
+        let unless_null = || Expr::binary(span, BinOp::Coalesce, read.clone(), lit_bool(false, span));
         // The rows `lhs` leaves undecided: null reads as false.
         let undecided = match op {
             BinOp::And => unless_null(),
@@ -823,17 +835,13 @@ impl Inliner {
         out: &mut Vec<Stmt>,
     ) -> Expr {
         let value = self.tmp("value");
-        let assign = |v: Expr| Stmt::Assign {
-            target: value.clone(),
-            value: v,
-            typed: false,
-        };
+        let assign = |v: Expr| Stmt::write(value.clone(), v);
         taken.push(assign(then));
         not.push(assign(else_));
-        out.push(Stmt::Let {
-            name: value.clone(),
-            value: Expr::new(span, ExprKind::Literal(Value::Null)),
-        });
+        out.push(Stmt::local(
+            value.clone(),
+            Expr::new(span, ExprKind::Literal(Value::Null)),
+        ));
         out.push(Stmt::If {
             cond: test,
             then: taken,
@@ -950,13 +958,13 @@ impl Inliner {
         let mut params = Scope::new();
         let mut renames: HashMap<String, String> = HashMap::new();
         let mut key = bound.id.clone();
-        for ((param, ty), arg) in f.params.iter().zip(&f.param_types).zip(args) {
+        for (Parameter { name: param, ty, .. }, arg) in f.params.iter().zip(args) {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 key = format!("{key} {}", value.id);
                 params.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.expr(arg, out)?;
+            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
             // A local the inliner made is one nothing in this call can write, unless an arrow written beside it does: a
             // parameter the body leaves alone is it.
             if let (None, ExprKind::Field(n)) = (ty, &arg.kind)
@@ -968,10 +976,10 @@ impl Inliner {
                 continue;
             }
             let local = self.user_local(param, &f.body);
-            out.push(Stmt::Let {
-                name: local.clone(),
-                value: check_optional(ty.as_ref(), arg, argument(name, param)),
-            });
+            out.push(Stmt::local(
+                local.clone(),
+                check_optional(ty.as_ref(), arg, argument(name, param)),
+            ));
             renames.insert(param.clone(), local);
         }
         // The same function, given the same functions, inside itself.
@@ -993,9 +1001,13 @@ impl Inliner {
         };
         let holds = |n: &str| params.contains_key(n) || scopes.iter().any(|s| s.contains_key(n));
         let mut body = f.body.clone();
+        // The prelude's code is not code the author wrote, so an error in it points at the call.
+        if bound.scopes.is_none() && PRELUDE_FUNCTIONS.contains(&bound.id.as_str()) {
+            body.iter_mut().for_each(|stmt| unpack::at_span(stmt, span));
+        }
         let locals = self.rename_body(&mut body, &renames, &holds);
         if let Some(bad) = declared_local(&f.body, &|n| renames.contains_key(n) || locals.contains(n)) {
-            let what = if f.params.iter().any(|p| p == tree::head(bad)) {
+            let what = if f.param_names().any(|p| p == tree::head(bad)) {
                 "a parameter"
             } else {
                 "a local"
@@ -1083,7 +1095,6 @@ impl Inliner {
     ) -> Result<Expr, InlineError> {
         let Function {
             params,
-            param_types,
             ret: ret_ty,
             body,
         } = (*bound.function).clone();
@@ -1112,14 +1123,15 @@ impl Inliner {
             .map(|i| {
                 tail_calls(&body, name)
                     .iter()
-                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i]))
+                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i].name))
             })
             .collect();
 
-        let locals: Vec<String> = params.iter().map(|p| self.user_local(p, &body)).collect();
+        let locals: Vec<String> = params.iter().map(|p| self.user_local(&p.name, &body)).collect();
         // A function is no value a trip can rebind: it is bound once, so every tail call passes it unchanged.
         let mut functions = Scope::new();
-        for (idx, (((param, local), arg), ty)) in params.iter().zip(&locals).zip(args).zip(&param_types).enumerate() {
+        for (idx, ((Parameter { name: param, ty, .. }, local), arg)) in params.iter().zip(&locals).zip(args).enumerate()
+        {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 if !invariant[idx] {
                     return Err(InlineError {
@@ -1130,17 +1142,17 @@ impl Inliner {
                 functions.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.expr(arg, out)?;
-            out.push(Stmt::Let {
-                name: local.clone(),
-                value: check_optional(ty.as_ref(), arg, argument(name, param)),
-            });
+            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
+            out.push(Stmt::local(
+                local.clone(),
+                check_optional(ty.as_ref(), arg, argument(name, param)),
+            ));
         }
         let renames: HashMap<String, String> = params
             .iter()
             .zip(&locals)
-            .filter(|(p, _)| !functions.contains_key(*p))
-            .map(|(p, l)| (p.clone(), l.clone()))
+            .filter(|(p, _)| !functions.contains_key(&p.name))
+            .map(|(p, l)| (p.name.clone(), l.clone()))
             .collect();
         if let Some(bad) = declared_local(&body, &|n| renames.contains_key(n)) {
             return Err(InlineError {
@@ -1158,14 +1170,8 @@ impl Inliner {
 
         let done = self.tmp("done");
         let ret = self.tmp("ret");
-        out.push(Stmt::Let {
-            name: done.clone(),
-            value: lit_bool(false, span),
-        });
-        out.push(Stmt::Let {
-            name: ret.clone(),
-            value: seed(ret_ty.as_ref(), span),
-        });
+        out.push(Stmt::local(done.clone(), lit_bool(false, span)));
+        out.push(Stmt::local(ret.clone(), seed(ret_ty.as_ref(), span)));
 
         // A tail call computes its arguments into temporaries before rebinding, and leaves the body for the next trip;
         // any other `return` sets the result and ends the loop too.
@@ -1180,32 +1186,21 @@ impl Inliner {
                             continue;
                         }
                         // A tail call's argument meets its parameter as the first call's does.
-                        let site = argument(name, &params[idx]);
+                        let site = argument(name, &params[idx].name);
                         let t = self.tmp("arg");
-                        written.push(Stmt::Let {
-                            name: t.clone(),
-                            value: check_optional(param_types[idx].as_ref(), arg.clone(), site),
-                        });
+                        written.push(Stmt::local(
+                            t.clone(),
+                            check_optional(params[idx].ty.as_ref(), arg.clone(), site),
+                        ));
                         temps.push(Some(t));
                     }
                     for (local, t) in locals.iter().zip(temps) {
                         let Some(t) = t else { continue };
-                        written.push(Stmt::Assign {
-                            target: local.clone(),
-                            value: Expr {
-                                kind: ExprKind::Field(t),
-                                span,
-                            },
-                            typed: false,
-                        });
+                        written.push(Stmt::write(local.clone(), Expr::new(span, ExprKind::Field(t))));
                     }
                 }
                 _ => {
-                    written.push(Stmt::Assign {
-                        target: ret.clone(),
-                        value: e.clone(),
-                        typed: false,
-                    });
+                    written.push(Stmt::write(ret.clone(), e.clone()));
                     written.push(assign_true(&done, span));
                 }
             }
@@ -1214,7 +1209,10 @@ impl Inliner {
         let caller = std::mem::replace(&mut self.scopes, scopes);
         self.scopes.push(functions);
         self.active.push((name.to_string(), name.to_string()));
+        // The body stands in a `Body` inside the `while`'s block: two levels below the loop.
+        self.out_depth += 1;
         let r = self.block(&body);
+        self.out_depth -= 1;
         self.leave(caller);
         let mut body = r?;
         if let Some(ret_ty) = &ret_ty {
@@ -1222,14 +1220,11 @@ impl Inliner {
         }
 
         out.push(Stmt::While {
-            cond: not_expr(&done, span),
+            cond: Expr::unary(span, UnOp::Not, Expr::new(span, ExprKind::Field(done))),
             body: vec![Stmt::Body(body)],
             next: Vec::new(),
         });
-        Ok(Expr {
-            kind: ExprKind::Field(ret),
-            span,
-        })
+        Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
     /// The value a body returns, hoisting its statements onto `out`. A trailing `return`, or an `if`/`else` whose
@@ -1259,19 +1254,13 @@ impl Inliner {
 
         match last {
             Stmt::Return(e) => self.expr(e, out),
-            Stmt::If { cond, then, else_ } if !else_.is_empty() => {
-                let cond = self.expr(cond, out)?;
-                let then = self.body_value(name, then, ret, span, out)?;
-                let else_ = self.body_value(name, else_, ret, span, out)?;
-                Ok(Expr {
-                    kind: ExprKind::Ternary {
-                        cond: Box::new(cond),
-                        then: Box::new(then),
-                        else_: Box::new(else_),
-                    },
-                    span,
-                })
-            }
+            Stmt::If { cond, then, else_ } if !else_.is_empty() => self.deeper(span, 1, |i| {
+                let cond = i.expr(cond, out)?;
+                let then = i.body_value(name, then, ret, span, out)?;
+                let else_ = i.body_value(name, else_, ret, span, out)?;
+                let (cond, then, else_) = (Box::new(cond), Box::new(then), Box::new(else_));
+                Ok(Expr::new(span, ExprKind::Ternary { cond, then, else_ }))
+            }),
             _ => Err(InlineError {
                 span,
                 message: format!(
@@ -1313,22 +1302,10 @@ impl Inliner {
                 ),
             });
         };
-        out.push(Stmt::Let {
-            name: ret.clone(),
-            value: seed,
-        });
-        let body = leave_at_return(body, &mut |e| {
-            vec![Stmt::Assign {
-                target: ret.clone(),
-                value: e.clone(),
-                typed: false,
-            }]
-        });
+        out.push(Stmt::local(ret.clone(), seed));
+        let body = leave_at_return(body, &mut |e| vec![Stmt::write(ret.clone(), e.clone())]);
         out.push(Stmt::Body(self.block(&body)?));
-        Ok(Expr {
-            kind: ExprKind::Field(ret),
-            span,
-        })
+        Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
     /// Emits a `while`. A condition that hoists statements is computed into a flag, before the loop and again in
@@ -1347,17 +1324,10 @@ impl Inliner {
         }
         let flag = self.tmp("cond");
         out.extend(head);
-        out.push(Stmt::Let {
-            name: flag.clone(),
-            value: first,
-        });
-        let mut next = Vec::new();
-        let again = self.expr(cond, &mut next)?;
-        next.push(Stmt::Assign {
-            target: flag.clone(),
-            value: again,
-            typed: false,
-        });
+        out.push(Stmt::local(flag.clone(), first));
+        let (mut next, mut again) = (Vec::new(), cond.clone());
+        self.branch(&mut again, &mut next)?;
+        next.push(Stmt::write(flag.clone(), again));
         out.push(Stmt::While {
             cond: Expr::new(span, ExprKind::Field(flag)),
             body,
@@ -1400,11 +1370,7 @@ fn leave_at_return(stmts: &[Stmt], write: &mut impl FnMut(&Expr) -> Vec<Stmt>) -
 }
 
 fn assign_true(name: &str, span: Span) -> Stmt {
-    Stmt::Assign {
-        target: name.to_string(),
-        value: lit_bool(true, span),
-        typed: false,
-    }
+    Stmt::write(name.to_string(), lit_bool(true, span))
 }
 
 /// Every `return`'s expression in `body`, in source order.
@@ -1451,26 +1417,17 @@ fn null_shape(shapes: &[&Expr], ty: &DataType, span: Span) -> Expr {
                 .collect();
             let value = match (nested.is_empty(), field_ty(&k)) {
                 (true, Some(t)) => typed_null(&t, span),
-                (true, None) => Expr {
-                    kind: ExprKind::Literal(Value::Null),
-                    span,
-                },
+                (true, None) => Expr::new(span, ExprKind::Literal(Value::Null)),
                 (false, t) => null_shape(&nested, &t.unwrap_or(DataType::Null), span),
             };
             (Some(k), value)
         })
         .collect();
-    Expr {
-        kind: ExprKind::Object(fields),
-        span,
-    }
+    Expr::new(span, ExprKind::Object(fields))
 }
 
 fn lit_bool(v: bool, span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Literal(Value::Bool(v)),
-        span,
-    }
+    Expr::new(span, ExprKind::Literal(Value::Bool(v)))
 }
 
 fn tail_shaped(body: &[Stmt]) -> bool {
@@ -1553,19 +1510,6 @@ fn tail_calls<'a>(body: &'a [Stmt], name: &str) -> Vec<&'a [Expr]> {
     out
 }
 
-fn not_expr(name: &str, span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Unary {
-            op: UnOp::Not,
-            operand: Box::new(Expr {
-                kind: ExprKind::Field(name.to_string()),
-                span,
-            }),
-        },
-        span,
-    }
-}
-
 fn contains_return(stmt: &Stmt) -> bool {
     Stmt::any(
         std::slice::from_ref(stmt),
@@ -1574,9 +1518,10 @@ fn contains_return(stmt: &Stmt) -> bool {
     )
 }
 
-/// Rename, in `stmts`, each local `map` names, and each name whose head is one. A declaration and a function are left
-/// as they are. Each `let` and loop variable takes the name `fresh` gives it, from where it is bound to the end of its
-/// block, as the compiler scopes it; one `fresh` leaves as it is hides a same-named local of `map` there.
+/// Rename, in `stmts`, each local `map` names, and each name whose head is a local `map` names. A function's own
+/// locals keep their names here: they are renamed when it is called. Each `let` and loop variable takes the name
+/// `fresh` gives it, from where it is bound to the end of its block, as the compiler scopes it; one `fresh` leaves as
+/// it is hides a same-named local of `map` there.
 fn rename(
     stmts: &mut [Stmt],
     map: &HashMap<String, String>,
@@ -1585,24 +1530,25 @@ fn rename(
     let mut map = std::borrow::Cow::Borrowed(map);
     for stmt in stmts {
         let names: Vec<&mut String> = match stmt {
-            Stmt::Declare { .. } => continue,
             // A function reads the names where it was written. Its parameters and its own locals are its own, renamed
             // where it is called.
             Stmt::Function { function, .. } => {
                 let mut inner = map.clone().into_owned();
-                for name in &function.params {
+                for name in function.param_names() {
                     inner.remove(name);
                 }
                 rename(&mut function.body, &inner, &mut own_locals);
                 continue;
             }
-            Stmt::Let { name, value } => {
+            Stmt::Let { name, value, .. } => {
                 rename_expr(value, &map);
                 let renamed = fresh(name, Some(value));
                 bind(map.to_mut(), name, renamed);
                 continue;
             }
-            Stmt::For { var, iterable, body } => {
+            Stmt::For {
+                var, iterable, body, ..
+            } => {
                 rename_expr(iterable, &map);
                 let mut inner = map.clone().into_owned();
                 let renamed = fresh(var, None);
@@ -1610,8 +1556,10 @@ fn rename(
                 rename(body, &inner, fresh);
                 continue;
             }
-            Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } => vec![target],
-            Stmt::Delete { names, .. } => names.iter_mut().collect(),
+            Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Declare { name: target, .. } => {
+                vec![target]
+            }
+            Stmt::Delete { names, .. } => names.iter_mut().map(|(n, _)| n).collect(),
             Stmt::Unroll { field, .. } => vec![field],
             // A `catch` variable is a local of its `catch` block, as a loop's variable is of its body.
             Stmt::Try { body, catches, finally } => {
@@ -1619,7 +1567,7 @@ fn rename(
                 rename(finally, &map, fresh);
                 for (var, _, catch) in catches {
                     let mut inner = map.clone().into_owned();
-                    if let Some(var) = var {
+                    if let Some((var, _)) = var {
                         let renamed = fresh(var, None);
                         bind(&mut inner, var, renamed);
                     }
@@ -1686,7 +1634,7 @@ fn rename_expr(e: &mut Expr, map: &HashMap<String, String>) {
         // own, renamed where it is called.
         ExprKind::Arrow(f) => {
             let mut inner = map.clone();
-            for name in &f.params {
+            for name in f.param_names() {
                 inner.remove(name);
             }
             return rename(&mut f.body, &inner, &mut |_, _| None);
@@ -1695,5 +1643,169 @@ fn rename_expr(e: &mut Expr, map: &HashMap<String, String>) {
     }
     for c in e.children_mut() {
         rename_expr(c, map);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prelude's code is not code the author wrote: a call of `map` expands to it at the call's place, inside the
+    /// author's text, so an error in it underlines the call.
+    #[test]
+    fn the_prelude_expands_at_the_call() {
+        let src = "y = [1].map(x => x);";
+        let mut out = expand(&parse::parse_block(src).unwrap()).unwrap_or_else(|e| panic!("{}", e.message));
+        let past_the_text = Stmt::find_map(&out, &|_| true, &mut |s| {
+            (s.exprs().into_iter())
+                .find_map(|e| e.find_map(&mut |e| (e.span.end as usize > src.len()).then_some(e.span)))
+        });
+        assert_eq!(past_the_text, None);
+        fn names_past(stmts: &mut [Stmt], len: usize) -> Option<Span> {
+            stmts.iter_mut().find_map(|s| {
+                let own = s.spans_mut().into_iter().map(|s| *s).find(|s| s.end as usize > len);
+                own.or_else(|| s.blocks_mut().into_iter().find_map(|b| names_past(b, len)))
+            })
+        }
+        assert_eq!(names_past(&mut out, src.len()), None);
+    }
+
+    /// An error about a name a statement binds or writes underlines that name.
+    #[test]
+    fn an_error_about_a_name_underlines_the_name() {
+        let cases = [
+            ("__inlx = 1;", "__inlx"),
+            ("let __inlx = 1;", "__inlx"),
+            ("__inlx: i64;", "__inlx"),
+            ("__inlx[y] = 1;", "__inlx"),
+            ("delete(y, __inlx);", "__inlx"),
+            ("for (let __inlx of [1]) { y = 1; }", "__inlx"),
+            ("function f(__inlx): i64 { return 1; }", "__inlx"),
+            ("try { y = 1; } catch (__inlx) { y = 2; }", "__inlx"),
+            ("y = [1].map(__inlx => 1);", "__inlx"),
+            ("function f(): i64 { return 1; }\nf = 1;", "f"),
+            ("function map(): i64 { return 1; }", "map"),
+        ];
+        for (src, name) in cases {
+            let Err(e) = expand(&parse::parse_block(src).unwrap()) else {
+                panic!("`{src}` expanded");
+            };
+            let at = e.span.start as usize..e.span.end as usize;
+            assert_eq!(&src[at], name, "`{src}`: {}", e.message);
+        }
+    }
+
+    /// Each function's body passes the parser's bound alone, but a call's value stands where the call was, so calls
+    /// nested in one another's values are refused once the tree they make together nests past it.
+    #[test]
+    fn inlined_values_are_bounded_as_nesting_is() {
+        let chain = |calls: usize| {
+            let fs: String = (1..calls)
+                .map(|k| {
+                    format!(
+                        "function f{k}(v: i64): i64 {{ return f{}(v){}; }} ",
+                        k + 1,
+                        " + 1".repeat(100)
+                    )
+                })
+                .collect();
+            format!("{fs}function f{calls}(v: i64): i64 {{ return v; }} y = f1(x);")
+        };
+        assert!(expand(&parse::parse_block(&chain(2)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&chain(3)).unwrap()) else {
+            panic!("calls past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// An `if`/`else` a call folds into its value nests that value one level deeper for each `else if`.
+    #[test]
+    fn a_folded_body_counts_its_branches() {
+        let arms: String = (0..120).map(|i| format!("if (v == {i}) return {i}; else ")).collect();
+        let call = |under: usize| {
+            format!(
+                "function g(v: i64): i64 {{ {arms}return 0; }} y = {}g(x);",
+                "- ".repeat(under)
+            )
+        };
+        assert!(expand(&parse::parse_block(&call(1)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&call(100)).unwrap()) else {
+            panic!("a value past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// The statements a call hoists stand beside the statement it stands in, however deep in an expression the call is.
+    #[test]
+    fn hoisted_statements_count_from_their_statement() {
+        let ifs = format!("{}z = 1;{}", "if (a) {".repeat(100), "}".repeat(100));
+        let src = format!(
+            "function g(v: i64): i64 {{ {ifs} return v; }} y = g(x){};",
+            " + 1".repeat(40)
+        );
+        if let Err(e) = expand(&parse::parse_block(&src).unwrap()) {
+            panic!("{}", e.message);
+        }
+    }
+
+    /// A typed parameter's argument stands under its type check, beside the statement the call stands in.
+    #[test]
+    fn a_typed_argument_counts_its_check() {
+        let call = |ty: &str, n: usize| {
+            let minus = "- ".repeat(n);
+            format!(
+                "function h(v: i64): i64 {{ return {minus}v; }} function g(v{ty}): i64 {{ return v; }} y = g(h(x));"
+            )
+        };
+        let deepest = |ty: &str| {
+            (0..=parse::MAX_DEPTH as usize)
+                .rev()
+                .find(|&n| parse::parse_block(&call(ty, n)).is_ok_and(|b| expand(&b).is_ok()))
+        };
+        assert_eq!(deepest(": i64"), deepest("").map(|n| n - 1));
+    }
+
+    /// A function that calls itself last becomes a loop, and its body stands two levels below the loop.
+    #[test]
+    fn a_tail_recursive_body_counts_its_loop() {
+        let rec = |k: usize| {
+            let (open, close) = ("if (a) {".repeat(k), "}".repeat(k));
+            format!(
+                "function r(n: i64): i64 {{ if (n <= 0) return 0; {open}z = 1;{close} return r(n - 1); }} y = r(x);"
+            )
+        };
+        assert!(expand(&parse::parse_block(&rec(124)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&rec(125)).unwrap()) else {
+            panic!("a loop body past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_depth_past_the_bound_is_refused() {
+        let mut inliner = Inliner {
+            out_depth: parse::MAX_DEPTH + 2,
+            ..Default::default()
+        };
+        assert!(inliner.statement(Span::default(), 1, |_| Ok(())).is_err());
+    }
+
+    /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
+    #[test]
+    fn code_at_the_parsers_bound_expands() {
+        let shapes: [fn(usize) -> String; 3] = [
+            |n| format!("x = 1{};", " + 1".repeat(n)),
+            |n| format!("{}x = 1;{}", "if (a) {".repeat(n), "}".repeat(n)),
+            |n| format!("function h(v: i64): i64 {{ return {}v; }} y = h(x);", "- ".repeat(n)),
+        ];
+        for shape in shapes {
+            let deepest = (0..=parse::MAX_DEPTH as usize)
+                .rev()
+                .find_map(|n| parse::parse_block(&shape(n)).ok())
+                .expect("a depth the parser takes");
+            if let Err(e) = expand(&deepest) {
+                panic!("{}: {}", shape(1), e.message);
+            }
+        }
     }
 }

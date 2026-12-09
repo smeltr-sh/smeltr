@@ -4,30 +4,33 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::harness::fake::AsyncDestination;
+use crate::harness::tick::Target;
 use smeltr::core::buffer::MemoryBudget;
-use smeltr::core::id::FunctionId;
-use smeltr::handoff::{Handed, Handoff, Ready, reports};
+use smeltr::core::column::DataType;
+use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::heartbeat::SenderFields;
-use smeltr::io::SourceRecord;
-use smeltr::io::fake::AsyncDestination;
+use smeltr::io::{Meta, RecordChunkBuilder, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, compile_topology};
-use smeltr::runtime::{DestinationTarget, Lane, Transform};
-use smeltr::streams::{SenderEdits, Streams};
+use smeltr::runtime::handoff::{Handed, Ready};
+use smeltr::runtime::streams::{SenderEdits, Streams};
+use smeltr::runtime::{Lane, Transform};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
-fn code(id: FunctionId, body: &str) -> Step {
+fn code(id: u32, body: &str) -> Step {
+    let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, FunctionKind::Code { body: body.into() }))
 }
 
 /// One source, `orders`, with a route that takes only even offsets through a JSON Parser, drained by one transform
 /// thread whose streams are accounted to `streams`.
-fn transform(streams: &Arc<Streams>) -> (Transform, Arc<Lane>, AsyncDestination) {
+fn transform(streams: &Arc<Streams>) -> (Transform, Arc<Lane>, Target) {
     transform_answering(streams, Answer::Drop)
 }
 
 /// `transform`, with every exception answered with `answer`.
-fn transform_answering(streams: &Arc<Streams>, answer: Answer) -> (Transform, Arc<Lane>, AsyncDestination) {
+fn transform_answering(streams: &Arc<Streams>, answer: Answer) -> (Transform, Arc<Lane>, Target) {
     let even = route("even", Some("__source.offset % 2 == 0"));
     transform_with(streams, answer, vec![even], "Object.assign($, json(_raw));")
 }
@@ -37,12 +40,12 @@ fn route(id: &str, cond: Option<&str>) -> RouteConfig {
     RouteConfig {
         id: id.to_string(),
         name: id.to_string(),
-        source: 0,
+        source: SourceId::new(0),
         cond: cond.map(str::to_string),
         pipeline: 0,
         deliver: vec![DeliverRule {
             when: None,
-            to: vec![0],
+            to: vec![DestId::new(0)],
         }],
         on_exception: Default::default(),
     }
@@ -54,12 +57,12 @@ fn transform_with(
     answer: Answer,
     routes: Vec<RouteConfig>,
     body: &str,
-) -> (Transform, Arc<Lane>, AsyncDestination) {
+) -> (Transform, Arc<Lane>, Target) {
     let pipelines = vec![PipelineConfig {
         id: 0,
         name: "normalize".into(),
         body: vec![code(0, body)],
-        step_ids: vec!["parse".to_string()],
+        step_ids: vec!["parse".to_string()].into(),
         lookup_tables: Default::default(),
         grok_patterns: Default::default(),
         produces: Vec::new(),
@@ -68,45 +71,22 @@ fn transform_with(
     topology.on_exception = OnException::every(answer);
     let topology = Arc::new(topology);
     let ready = Arc::new(Ready::new());
-    let (tx, _rx) = reports();
-    let lane = Arc::new(Lane::new(
-        0,
-        Some("orders".to_string()),
-        topology.meta_for(0),
-        Handoff::watched(ready.clone(), 8_000_000),
-        vec![0],
-        tx,
-    ));
-    let dest = AsyncDestination::new();
-    let target = DestinationTarget {
-        id: 0,
-        name: "es".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
-    };
+    let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("orders"), ready.clone());
+    let mut target = Target::named(DestId::new(0), "es", AsyncDestination::new()).answering(Answer::Drop);
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
-        vec![target],
+        vec![target.handle()],
         MemoryBudget::unlimited(),
         MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
     )
     .with_streams(streams.clone());
-    (transform, lane, dest)
+    (transform, lane, target)
 }
 
 fn record(offset: i64, value: &[u8]) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(value),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: "orders".into(),
-        headers: None,
-    }
+    SourceRecord::of_topic(value, "orders", 0, offset)
 }
 
 fn push(lane: &Lane, batch: u64, records: Vec<SourceRecord>) {
@@ -292,6 +272,36 @@ fn each_record_counts_once_for_each_sender_field() {
         report.senders.iter().all(|s| s.field != "action"),
         "an undeclared field names no sender: {report:?}"
     );
+}
+
+/// A poll's records, all of one batch, count each topic from the batch's column: a topic's count is the rows that
+/// hold it.
+#[test]
+fn a_polls_records_count_each_topic_by_its_rows() {
+    let streams = Arc::new(Streams::new(
+        1,
+        vec!["normalize".to_string()],
+        Duration::from_secs(3600),
+        Default::default(),
+    ));
+    let (mut transform, lane, _dest) = transform(&streams);
+    let fields = [("__source.topic", DataType::Str), ("__source.offset", DataType::I64)];
+    let mut poll = RecordChunkBuilder::new(&fields, 0);
+    for (topic, offset) in [("orders", 0), ("orders", 1), ("refunds", 2), ("orders", 3)] {
+        poll.push(&[b"{}"], &[Meta::Str(topic.as_bytes()), Meta::I64(offset)]);
+    }
+    push(&lane, 1, poll.finish());
+    transform.step(Duration::from_millis(5)).unwrap();
+
+    let report = streams.drain().expect("senders were counted");
+    let topics = report
+        .senders
+        .iter()
+        .find(|s| s.field == "__source.topic")
+        .expect("topics");
+    let mut rows: Vec<(&str, u64)> = topics.values.iter().map(|v| (v.value.as_str(), v.rows)).collect();
+    rows.sort();
+    assert_eq!(rows, [("orders", 3), ("refunds", 1)]);
 }
 
 /// An editor's edits reach the count: a field unchecked is counted no more, and a field added is read by its name,

@@ -113,12 +113,11 @@ pub fn groups_at(repo: &Path, rev: &str) -> Result<Vec<String>, git::GitError> {
 /// at -- the last one read, where two paths hold the same file. A table whose file is not there is
 /// left out, and loading the bundle is what reports it; a bundle whose tables or files cannot be read, or a file
 /// committed as its bytes (`store::pointer_in`), is an error, since what it names is then unknown.
-pub fn lookup_pointers(
+pub(crate) fn lookup_pointers(
     repo: &Path,
     rev: &str,
     prefixes: &[String],
 ) -> Result<std::collections::HashMap<crate::lookup::store::Pointer, String>, String> {
-    use crate::config_file::LookupSourceDto;
     let mut pointers = std::collections::HashMap::new();
     for prefix in prefixes {
         let at = crate::config_file::BundleAt::Commit {
@@ -131,18 +130,14 @@ pub fn lookup_pointers(
             return Err(format!("{prefix}/{file} at {rev}: {e}"));
         }
         for table in raw.file.lookup_tables {
-            let (LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path }) = table.source else {
+            let Some(path) = table.source.file() else {
                 continue;
             };
-            let Ok(crate::plan::config::LookupAt::InCommit { path, .. }) = at.lookup(&path) else {
+            let Ok(crate::plan::config::LookupAt::InCommit { path, .. }) = at.lookup(path).map(|f| f.at) else {
                 continue;
             };
-            let blob = git::read_blobs(repo, rev, std::slice::from_ref(&path)).map_err(|e| e.message)?;
-            for blob in blob.into_iter().flatten() {
-                pointers.insert(
-                    crate::lookup::store::pointer_in(&blob, &path).map_err(|e| e.0)?,
-                    path.clone(),
-                );
+            if let Some(pointer) = crate::lookup::store::pointer_at(repo, rev, &path, &path).map_err(|e| e.0)? {
+                pointers.insert(pointer, path);
             }
         }
     }

@@ -25,15 +25,20 @@
 //! expires. A bucket nothing landed in is a bucket with no row: there is nothing to promote and nothing to delete, so
 //! an outage reads as absent rather than as a zero.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::core::time::millis;
+use crate::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
+use axum::extract::{Query, State};
+
+use super::envelope::{Envelope, Refusal};
 use super::senders::{Buckets, Days, FieldDays, FieldKey, Pending, Rows, Sender, SenderKey};
 use super::store::StoreError;
+use super::{AppState, access};
 use crate::heartbeat::SenderCounts;
 
 /// One fixed retention window. Ordered finest first; [`Tier::next`] is where a bucket goes once it ages out of
@@ -52,7 +57,7 @@ impl Tier {
 
     /// This tier and every finer one, finest first: a bucket this tier's width stays in the finer ones until
     /// [`RegistryStore::maintain`] moves it up, so these are where a window of this tier's buckets lies.
-    pub fn and_finer(self) -> &'static [Tier] {
+    pub(crate) fn and_finer(self) -> &'static [Tier] {
         &Self::ALL[..=self.code() as usize]
     }
 
@@ -70,7 +75,7 @@ impl Tier {
 
     /// The finest tier that still holds a bucket `age_ms` old: [`RegistryStore::maintain`] moves each bucket on
     /// once it is older than its tier keeps.
-    pub fn holding(age_ms: i64) -> Tier {
+    pub(crate) fn holding(age_ms: i64) -> Tier {
         Tier::ALL
             .into_iter()
             .find(|tier| tier.retention_ms() >= age_ms)
@@ -136,8 +141,8 @@ const WIDEST_POINT_MS: i64 = 6 * 60 * 60_000;
 /// How wide each point of a chart over `window` is: the narrowest tier's bucket that keeps the chart to
 /// [`CHART_POINTS`], or [`WIDEST_POINT_MS`] when none does. The tier a point that wide is summed from holds the whole
 /// window.
-pub fn chart_point_ms(window: std::time::Duration) -> i64 {
-    let window_ms = window.as_millis() as i64;
+pub(crate) fn chart_point_ms(window: std::time::Duration) -> i64 {
+    let window_ms = millis(window);
     Tier::ALL
         .map(Tier::bucket_ms)
         .into_iter()
@@ -146,64 +151,76 @@ pub fn chart_point_ms(window: std::time::Duration) -> i64 {
         .unwrap_or(WIDEST_POINT_MS)
 }
 
+/// Which points a read takes: each `point_ms` wide and starting `offset_ms` past the epoch's boundaries, from the
+/// point `since_ms` is in to the last bucket before `until_ms`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Points {
+    pub(crate) point_ms: i64,
+    pub(crate) offset_ms: i64,
+    pub(crate) since_ms: i64,
+    pub(crate) until_ms: i64,
+}
+
 /// One span a fact held for its subject ([`RegistryStore::fact_spans`]).
 #[derive(Debug, Clone, PartialEq)]
-pub struct FactSpan {
-    pub entry: String,
-    pub started_ms: i64,
+pub(crate) struct FactSpan {
+    pub(crate) entry: String,
+    pub(crate) started_ms: i64,
     /// None while it still holds.
-    pub ended_ms: Option<i64>,
+    pub(crate) ended_ms: Option<i64>,
+    /// Why it began, as [`RegistryStore::keep_reasons`] kept it.
+    pub(crate) reason: Option<String>,
 }
 
 /// One subject's points, oldest first: bucket start (epoch milliseconds) and value. What
 /// [`RegistryStore::series_since`] groups every subject's rows into.
-pub type SubjectPoints = Vec<(i64, f64)>;
+pub(crate) type SubjectPoints = Vec<(i64, f64)>;
 
 /// One thread's `latest_state` row. `report_json` is the caller's encoding of what that thread reported
 /// (`registry::Registry` uses `serde_json` over the wire `ThreadHeartbeat`); this file stores it opaquely, so a
 /// field added to the wire type needs no step here.
-pub struct LatestRow<'a> {
-    pub thread_id: &'a str,
+pub(crate) struct LatestRow<'a> {
+    pub(crate) thread_id: &'a str,
     /// Owned: the caller encodes it for this write and nothing else holds it, so borrowing would only cost the
     /// caller a second pass to keep the encodings alive.
-    pub report_json: String,
+    pub(crate) report_json: String,
 }
 
 /// One sample to fold into the fine bucket its heartbeat landed in. `subject_key` is the caller's
 /// (`registry::subject_key`); a counter sums within the bucket and a gauge keeps its maximum.
-pub struct SeriesPoint<'a> {
-    pub metric: &'a str,
+pub(crate) struct SeriesPoint<'a> {
+    pub(crate) metric: &'a str,
     /// Owned, for the reason [`LatestRow::report_json`] is.
-    pub subject_key: String,
-    pub counter: bool,
-    pub value: f64,
+    pub(crate) subject_key: String,
+    pub(crate) counter: bool,
+    pub(crate) value: f64,
 }
 
 /// What one heartbeat writes, assembled by the caller: it owns the wire types, the encoding and the subject keys,
 /// and this file owns the transaction.
-pub struct HeartbeatRows<'a> {
-    pub worker_id: &'a str,
-    pub threads: &'a [LatestRow<'a>],
-    pub points: &'a [SeriesPoint<'a>],
+pub(crate) struct HeartbeatRows<'a> {
+    pub(crate) worker_id: &'a str,
+    pub(crate) threads: &'a [LatestRow<'a>],
+    pub(crate) points: &'a [SeriesPoint<'a>],
     /// What the beat gathered beside `points`, and which window of the worker's life they are.
-    pub window: Window<'a>,
+    pub(crate) window: Window<'a>,
     /// The worker process's own settings, which ride beside each report rather than inside it.
-    pub stop_after_unreachable_secs: Option<u64>,
-    pub commit: Option<&'a str>,
+    pub(crate) stop_after_unreachable_secs: Option<u64>,
+    pub(crate) commit: Option<&'a str>,
     /// The worker process's own build. Empty from a worker too old to report one.
-    pub smeltr_version: &'a str,
+    pub(crate) smeltr_version: &'a str,
     /// The release that build is, where it is one.
-    pub release: Option<&'a str>,
+    pub(crate) release: Option<&'a str>,
     /// Owned, for the reason [`LatestRow::report_json`] is.
-    pub supervising_json: Option<String>,
+    pub(crate) supervising_json: Option<String>,
     /// When the authority that worker verifies the leader against expires. Mirrored with the rest, because the
     /// worker this warns about is one that can no longer reach the leader to say it again.
-    pub authority_expires_millis: Option<i64>,
+    pub(crate) authority_expires_millis: Option<i64>,
     /// When this heartbeat said the worker was stopping, if it did. Mirrored with the rest, because the worker it
     /// describes has stopped and will not say it again. Its `threads` are then every row the worker keeps.
-    pub stopped_at_ms: Option<i64>,
+    pub(crate) stopped_at_ms: Option<i64>,
     /// One "now" for the whole heartbeat: `last_seen_ms`, and the bucket every point lands in.
-    pub now_ms: i64,
+    pub(crate) now_ms: i64,
 }
 
 const COUNTER: &str = "counter";
@@ -517,6 +534,83 @@ pub(crate) const STEPS: &[&str] = &[
          PRIMARY KEY (day_ms, group_id, source, field, value)
      ) WITHOUT ROWID;
      CREATE INDEX sender_values_by_value ON sender_values (group_id, source, field, value, day_ms);",
+    // 16 -- why a warning began, as the warning keeps it (`throughput::Reason`): what was read against which range, kept
+    // with its start and its end. A warning no reason was kept for has none.
+    "ALTER TABLE fact_clock ADD COLUMN reason TEXT;
+     ALTER TABLE fact_history ADD COLUMN reason TEXT;",
+    // 17 -- what each Parser read and each of its fields held, a day row each, counted per five-minute bucket the way
+    // senders' rows are (`senders::Rows`), so the counts can be read over a range. The totals in `stream_parsers` and
+    // `stream_fields` cannot be split by time, so a range reads nothing until new counts arrive.
+    "CREATE TABLE stream_parser_days (
+         group_id TEXT NOT NULL,
+         source   TEXT NOT NULL,
+         route    TEXT NOT NULL,
+         pipeline TEXT NOT NULL,
+         step     TEXT NOT NULL,
+         day_ms   INTEGER NOT NULL,
+         rows     BLOB NOT NULL,
+         PRIMARY KEY (group_id, source, route, pipeline, step, day_ms)
+     ) WITHOUT ROWID;
+     CREATE TABLE stream_field_days (
+         group_id TEXT NOT NULL,
+         source   TEXT NOT NULL,
+         route    TEXT NOT NULL,
+         pipeline TEXT NOT NULL,
+         step     TEXT NOT NULL,
+         field    TEXT NOT NULL,
+         day_ms   INTEGER NOT NULL,
+         present  BLOB NOT NULL,
+         bools    BLOB NOT NULL,
+         ints     BLOB NOT NULL,
+         floats   BLOB NOT NULL,
+         strings  BLOB NOT NULL,
+         arrays   BLOB NOT NULL,
+         objects  BLOB NOT NULL,
+         failed   BLOB NOT NULL,
+         times    BLOB NOT NULL,
+         PRIMARY KEY (group_id, source, route, pipeline, step, field, day_ms)
+     ) WITHOUT ROWID;",
+    // 18 -- what a Parser read and what each of its fields held is counted in the day rows of step 17 alone, so the
+    // totals beside them go. Breaking: a build from before this step still writes the totals, so it cannot use a
+    // store at this step.
+    "ALTER TABLE stream_parsers DROP COLUMN rows;
+     ALTER TABLE stream_fields DROP COLUMN present;
+     ALTER TABLE stream_fields DROP COLUMN bools;
+     ALTER TABLE stream_fields DROP COLUMN ints;
+     ALTER TABLE stream_fields DROP COLUMN floats;
+     ALTER TABLE stream_fields DROP COLUMN strings;
+     ALTER TABLE stream_fields DROP COLUMN arrays;
+     ALTER TABLE stream_fields DROP COLUMN objects;
+     ALTER TABLE stream_fields DROP COLUMN failed;
+     ALTER TABLE stream_fields DROP COLUMN times;",
+    // 19 -- an issue's facts kept under its condition's name (`warnings::Fact`), the one name the log and the
+    // catalog give it. Where a fact is held under both names, the one under the old name timed the issue, so it is
+    // kept and the other goes.
+    "CREATE TEMP TABLE renamed (old TEXT PRIMARY KEY, new TEXT NOT NULL);
+     INSERT INTO renamed (old, new) VALUES
+         ('source_blocked', 'sourceBlocked'),
+         ('source_refused', 'sourceRefused'),
+         ('source_waiting', 'sourceWaiting'),
+         ('source_unreachable', 'sourceUnreachable'),
+         ('destination_refusing', 'destinationRefusing'),
+         ('destination_unreachable', 'destinationUnreachable'),
+         ('source_rows_below', 'sourceRowsBelow'),
+         ('source_rows_above', 'sourceRowsAbove'),
+         ('group_not_deployed', 'groupNotDeployed'),
+         ('deploy_does_not_load', 'deployDoesNotLoad'),
+         ('deploy_breaks_schemas', 'deployBreaksSchemas');
+     DELETE FROM fact_clock WHERE EXISTS (
+         SELECT 1 FROM renamed r JOIN fact_clock o ON o.entry = r.old
+         WHERE r.new = fact_clock.entry AND o.subject = fact_clock.subject);
+     UPDATE fact_clock SET entry = (SELECT new FROM renamed WHERE old = fact_clock.entry)
+         WHERE entry IN (SELECT old FROM renamed);
+     DELETE FROM fact_history WHERE EXISTS (
+         SELECT 1 FROM renamed r JOIN fact_history o ON o.entry = r.old
+         WHERE r.new = fact_history.entry AND o.subject = fact_history.subject
+             AND o.started_ms = fact_history.started_ms);
+     UPDATE fact_history SET entry = (SELECT new FROM renamed WHERE old = fact_history.entry)
+         WHERE entry IN (SELECT old FROM renamed);
+     DROP TABLE renamed;",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -541,31 +635,31 @@ pub struct Swing {
 }
 
 /// How long a source's quiet spells, and the warnings about it they are learned against, are kept.
-pub const YEAR_MS: i64 = 365 * 24 * 60 * 60_000;
+pub(crate) const YEAR_MS: i64 = 365 * 24 * 60 * 60_000;
 
 /// A quiet spell one source made: a run of five-minute buckets with no rows, each reported by a worker, between two
 /// with rows. It ended at `ended_ms`, the start of the bucket whose rows ended it, and lasted `length_ms`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Silence {
-    pub group: String,
-    pub source: String,
-    pub ended_ms: i64,
-    pub length_ms: i64,
+pub(crate) struct Silence {
+    pub(crate) group: String,
+    pub(crate) source: String,
+    pub(crate) ended_ms: i64,
+    pub(crate) length_ms: i64,
 }
 
 /// How far one source's rows have been read for its quiet spells ([`Silence`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Watch {
+pub(crate) struct Watch {
     /// Its first bucket read.
-    pub watched_ms: i64,
+    pub(crate) watched_ms: i64,
     /// Every bucket before this one has been read.
-    pub read_ms: i64,
+    pub(crate) read_ms: i64,
     /// The end of its last bucket with rows.
-    pub row_ms: Option<i64>,
+    pub(crate) row_ms: Option<i64>,
     /// Where the quiet spell under way began: the end of its last bucket with rows, or of the last one no worker
     /// reported it in, whichever is later. A run counts as a quiet spell only if, when it ends, this equals `row_ms`:
     /// no unreported bucket broke it.
-    pub quiet_ms: i64,
+    pub(crate) quiet_ms: i64,
 }
 
 /// [`RegistryStore::series_since`] on a connection the caller holds.
@@ -602,7 +696,7 @@ fn series_since_on(
 /// Logs the leader keeps for the fleet. A row cap rather than an age: a quiet fleet should still have its
 /// last words, and a loud one must not grow the store without bound. `id` rises with arrival, so the newest rows
 /// are the ones past the cap from the other end.
-pub const LOGS_KEPT: i64 = 100_000;
+const LOGS_KEPT: i64 = 100_000;
 
 /// `%` and `_` are wildcards to `LIKE`, so a search for them must say so. Paired with `ESCAPE '\\'` at every
 /// call, and `\\` itself is escaped first or it would escape the escape.
@@ -677,41 +771,32 @@ fn write_point_at(conn: &Connection, point: &SeriesPoint<'_>, tier: Tier, now_ms
 
 /// One row of `latest_state`: what a thread last reported, and what the leader knew about the worker that sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LatestState {
-    pub worker_id: String,
-    pub thread_id: String,
+pub(crate) struct LatestState {
+    pub(crate) worker_id: String,
+    pub(crate) thread_id: String,
     /// The caller's encoding of the thread's report, stored opaquely (see [`LatestRow`]).
-    pub report_json: String,
-    pub stop_after_unreachable_secs: Option<u64>,
+    pub(crate) report_json: String,
+    pub(crate) stop_after_unreachable_secs: Option<u64>,
     /// The commit whose bundle the worker was running when it sent this.
-    pub commit: Option<String>,
+    pub(crate) commit: Option<String>,
     /// The worker's own build when it sent this. Empty from a worker too old to report one, and from a row
     /// written before this column.
-    pub smeltr_version: String,
+    pub(crate) smeltr_version: String,
     /// The release that build is. `None` on any other build, and from a row written before this column.
-    pub release: Option<String>,
+    pub(crate) release: Option<String>,
     /// The caller's encoding of what the worker's supervisor was doing, stored opaquely (see [`LatestRow`]).
-    pub supervising_json: Option<String>,
+    pub(crate) supervising_json: Option<String>,
     /// When the authority the worker verifies the leader against expires, as of this report.
-    pub authority_expires_millis: Option<i64>,
+    pub(crate) authority_expires_millis: Option<i64>,
     /// When the worker said it was stopping, where that is the last thing it said.
-    pub stopped_at_ms: Option<i64>,
-    pub last_seen_ms: i64,
+    pub(crate) stopped_at_ms: Option<i64>,
+    pub(crate) last_seen_ms: i64,
 }
 
 /// The registry's durable half: `latest_state`, `fact_clock`, and `series_points`, behind one connection guarded
 /// by one `Mutex` -- the same shape `store::Store` uses for `leader.db`, in a file of its own.
 pub struct RegistryStore {
-    /// Taken with `unwrap_or_else(|e| e.into_inner())`, so poisoning is recovered from rather than propagated --
-    /// the one place this store differs from `store::Store`, which holds the configuration and is
-    /// right to fail loudly.
-    ///
-    /// Every method here answers a `Result`, and this lock is the only way any of them could panic instead; a
-    /// caller already has the error path. A panic under the lock is reported where it happened, and poisoning is
-    /// only its aftermath: refusing to work afterward would turn one bug into a leader that has permanently
-    /// stopped answering `/api/health`, `/api/warnings`, `/api/flow` and `/api/areas/:area/stats`, none of which it
-    /// touched.
-    /// Recovery is sound because a `Transaction` rolls back as it drops, so what comes back is consistent.
+    /// A panic that held this lock leaves the data consistent: a `Transaction` rolls back as it drops.
     conn: Mutex<Connection>,
     /// When [`RegistryStore::maybe_maintain`] should next actually run `maintain` -- epoch milliseconds. Rollup and
     /// expiry cost a table scan per promoting tier; throttling them to once per fine bucket, the same cadence data
@@ -723,123 +808,110 @@ pub struct RegistryStore {
     /// The senders of the bucket not yet written, and the values whose rows are kept (`senders`). Lock order: taken
     /// after `conn` when both are held.
     senders: Mutex<super::senders::Held>,
-    /// [`RegistryStore::sums_this_bucket`]'s last read of each metric.
-    sums_read: Mutex<std::collections::HashMap<String, SumsRead>>,
+    /// [`RegistryStore::points_this_bucket`]'s reads in the current ten-second bucket.
+    points_read: Mutex<PointsRead>,
 }
 
-/// One metric's sums as read during one ten-second bucket, for one window.
-struct SumsRead {
-    point_ms: i64,
-    since_ms: i64,
+/// A read's metric, whether it counts, point width, offset and start.
+type PointsKey = (String, bool, i64, i64, i64);
+
+/// The reads of one ten-second bucket, each by its [`PointsKey`].
+#[derive(Default)]
+struct PointsRead {
     bucket_ms: i64,
-    sums: std::sync::Arc<Vec<(String, SubjectPoints)>>,
+    reads: std::collections::HashMap<PointsKey, std::sync::Arc<Vec<(String, SubjectPoints)>>>,
 }
 
 /// One stored log, as the leader holds it. Every string here already passed through the heartbeat's
 /// bounds (`heartbeat::MAX_TEXT_LEN` and friends), so what is here is what the fleet delivered rather
 /// than what its call site said.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StoredLog {
-    pub id: i64,
-    pub at_ms: i64,
-    pub worker_id: String,
-    pub group_id: Option<String>,
-    pub thread_name: Option<String>,
-    pub level: String,
-    pub class: Option<String>,
-    pub r#type: String,
-    pub service: Option<String>,
-    pub message: String,
+pub(crate) struct StoredLog {
+    pub(crate) id: i64,
+    pub(crate) at_ms: i64,
+    pub(crate) worker_id: String,
+    pub(crate) group_id: Option<String>,
+    pub(crate) thread_name: Option<String>,
+    pub(crate) level: String,
+    pub(crate) class: Option<String>,
+    pub(crate) r#type: String,
+    pub(crate) service: Option<String>,
+    pub(crate) message: String,
     /// The field list as it was delivered, still JSON: nothing here reads it, and whatever renders it wants
     /// the pairs rather than a shape this layer invented.
-    pub fields_json: String,
+    pub(crate) fields_json: String,
 }
 
 /// What one worker last logged of one class and type about one subject, as [`RegistryStore::latest_log_by_type`]
 /// reads it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LoggedType {
-    pub worker_id: String,
-    pub class: Option<String>,
-    pub r#type: String,
+pub(crate) struct LoggedType {
+    pub(crate) worker_id: String,
+    pub(crate) class: Option<String>,
+    pub(crate) r#type: String,
     /// The group the latest row was delivered under.
-    pub group_id: Option<String>,
+    pub(crate) group_id: Option<String>,
     /// The latest row's level, message and fields.
-    pub level: String,
-    pub message: String,
+    pub(crate) level: String,
+    pub(crate) message: String,
     /// As [`StoredLog::fields_json`] holds it.
-    pub fields_json: String,
+    pub(crate) fields_json: String,
     /// When the latest row was logged.
-    pub at_ms: i64,
+    pub(crate) at_ms: i64,
     /// When the earliest row read of this class and type about this subject was logged.
-    pub first_ms: i64,
+    pub(crate) first_ms: i64,
+}
+
+/// Which rows a read of the logs table may answer with, by the group each is filed under.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum Filed<'a> {
+    #[default]
+    Any,
+    /// Only rows filed under some group.
+    InAGroup,
+    /// Only rows filed under one of these groups.
+    In(&'a [String]),
 }
 
 /// What to narrow a read of the logs table by. Every field is optional and absent means "any", so the
 /// default asks for the newest of everything.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct LogFilter<'a> {
+pub(crate) struct LogFilter<'a> {
     /// Exactly these levels. Levels do not nest here: asking for `warn` is asking for `warn`, and a caller
     /// wanting warnings and errors together asks for both.
-    pub levels: &'a [String],
-    pub worker_id: Option<&'a str>,
-    pub group_id: Option<&'a str>,
-    pub class: Option<&'a str>,
+    pub(crate) levels: &'a [String],
+    pub(crate) worker_id: Option<&'a str>,
+    pub(crate) group_id: Option<&'a str>,
+    pub(crate) filed: Filed<'a>,
+    pub(crate) class: Option<&'a str>,
     /// Matched anywhere in the type, the same as `message_contains` is against the message, or whole when
     /// `type_exact`: a type that names one line can be part of another's.
-    pub r#type: Option<&'a str>,
-    pub type_exact: bool,
-    pub service: Option<&'a str>,
+    pub(crate) r#type: Option<&'a str>,
+    pub(crate) type_exact: bool,
+    pub(crate) service: Option<&'a str>,
     /// Matched anywhere in the message. Truncated at delivery, so this cannot find what was cut.
-    pub message_contains: Option<&'a str>,
-    pub since_ms: Option<i64>,
-    pub until_ms: Option<i64>,
+    pub(crate) message_contains: Option<&'a str>,
+    pub(crate) since_ms: Option<i64>,
+    pub(crate) until_ms: Option<i64>,
     /// Rows below this id -- the "older" page. At most one of `before_id`/`after_id` is set; both together
     /// read as a range.
-    pub before_id: Option<i64>,
+    pub(crate) before_id: Option<i64>,
     /// Rows above this id -- the "newer" page, walking back toward the current head.
-    pub after_id: Option<i64>,
-}
-
-/// Renames a damaged registry file and its sidecars to `<path>.damaged-<unix seconds>`, `-wal` and `-shm` after
-/// that, so SQLite still pairs them when someone opens the kept file to look. Returns the kept file's path.
-fn set_aside(path: &Path) -> Result<std::path::PathBuf, StoreError> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let with = |suffix: &str| {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        std::path::PathBuf::from(p)
-    };
-    let kept = with(&format!(".damaged-{secs}"));
-    for sidecar in ["", "-wal", "-shm"] {
-        let (from, to) = (with(sidecar), with(&format!(".damaged-{secs}{sidecar}")));
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !sidecar.is_empty() => {}
-            Err(e) => return Err(StoreError::failed(format!("setting aside {}: {e}", from.display()))),
-        }
-    }
-    Ok(kept)
+    pub(crate) after_id: Option<i64>,
 }
 
 impl RegistryStore {
     /// A damaged file is set aside and a fresh one started: what it held comes back with the next heartbeats.
     pub fn open(path: &Path) -> Result<RegistryStore, StoreError> {
-        let mut conn = Connection::open(path)?;
-        if let Some(found) = super::sqlite_store::damage(&conn, super::sqlite_store::Check::Quick)? {
-            // Closed first: the sidecars are renamed with the file, and a fresh connection must not find them.
-            drop(conn);
-            let kept = set_aside(path)?;
+        let (mut conn, aside) = super::sqlite_store::open_or_set_aside(path)?;
+        if let Some(super::sqlite_store::SetAside { kept, damage }) = aside {
             tracing::warn!(
                 name: "rebuilt", target: "heartbeats",
                 path = %path.display(),
                 kept = %kept.display(),
-                damage = %found,
+                %damage,
                 "registry.db was damaged: set it aside and started a fresh one"
             );
-            conn = Connection::open(path)?;
         }
         // Synchronous NORMAL rather than the default: in WAL that is safe from corruption and from a process
         // crash, and gives up only that the most recent commits may roll back after a power loss or a hard reset.
@@ -857,15 +929,15 @@ impl RegistryStore {
             next_maintenance_due_ms: AtomicI64::new(0),
             logs_kept: LOGS_KEPT,
             senders: Mutex::default(),
-            sums_read: Mutex::default(),
+            points_read: Mutex::default(),
         })
     }
 
     // -- latest state --------------------------------------------------------
 
     /// Every thread's last report, unordered.
-    pub fn load_latest_state(&self) -> Result<Vec<LatestState>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn load_latest_state(&self) -> Result<Vec<LatestState>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT worker_id, thread_id, report_json, stop_after_unreachable_secs, commit_sha, smeltr_version,
                     supervising_json, authority_expires_ms, stopped_at_ms, last_seen_ms, release
@@ -892,8 +964,8 @@ impl RegistryStore {
     }
 
     /// Drops every row a worker has. What the registry mirrors when the leader forgets one.
-    pub fn forget_worker(&self, worker_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn forget_worker(&self, worker_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
         conn.execute(FORGET_WORKER_ROWS, params![worker_id])?;
         // Its last window, which only that worker's next beat would be checked against.
         conn.execute("DELETE FROM windows WHERE worker_id = ?1", params![worker_id])?;
@@ -906,7 +978,7 @@ impl RegistryStore {
     /// to `fact_history` as having ended at `now_ms`; `inserted` are newly active and are stamped `now_ms` -- but
     /// only if nothing is there yet, so a fact this call already knows the true start of (loaded at open, or
     /// inserted on an earlier call) keeps it.
-    pub fn sync_fact_clock(
+    pub(crate) fn sync_fact_clock(
         &self,
         removed: &[(String, String)],
         inserted: &[(String, String)],
@@ -915,11 +987,11 @@ impl RegistryStore {
         if removed.is_empty() && inserted.is_empty() {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         for (entry, subject) in removed {
             conn.execute(
-                "INSERT OR IGNORE INTO fact_history (entry, subject, started_ms, ended_ms) \
-                 SELECT entry, subject, started_ms, ?3 FROM fact_clock WHERE entry = ?1 AND subject = ?2",
+                "INSERT OR IGNORE INTO fact_history (entry, subject, started_ms, ended_ms, reason) \
+                 SELECT entry, subject, started_ms, ?3, reason FROM fact_clock WHERE entry = ?1 AND subject = ?2",
                 params![entry, subject, now_ms],
             )?;
             conn.execute(
@@ -936,9 +1008,21 @@ impl RegistryStore {
         Ok(())
     }
 
+    /// Keeps why each of `reasons`' facts began: (entry, subject, reason). A fact keeps the first reason given while it
+    /// holds, as of the reading that began it or the first after; one not active yet is given its reason on a later call.
+    pub(crate) fn keep_reasons(&self, reasons: &[(String, String, String)]) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        let mut keep = conn
+            .prepare_cached("UPDATE fact_clock SET reason = ?3 WHERE entry = ?1 AND subject = ?2 AND reason IS NULL")?;
+        for (entry, subject, reason) in reasons {
+            keep.execute(params![entry, subject, reason])?;
+        }
+        Ok(())
+    }
+
     /// Every currently-active fact's true start: (entry, subject, started).
-    pub fn load_fact_clock(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn load_fact_clock(&self) -> Result<Vec<(String, String, i64)>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT entry, subject, started_ms FROM fact_clock")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -947,23 +1031,30 @@ impl RegistryStore {
     }
 
     /// When each of `entries` held for `subject` and overlapped the time since `since_ms`, oldest first.
-    pub fn fact_spans(&self, entries: &[&str], subject: &str, since_ms: i64) -> Result<Vec<FactSpan>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn fact_spans(
+        &self,
+        entries: &[&str],
+        subject: &str,
+        since_ms: i64,
+    ) -> Result<Vec<FactSpan>, StoreError> {
+        let conn = self.conn.lock();
         let span = |r: &rusqlite::Row| {
             Ok(FactSpan {
                 entry: r.get(0)?,
                 started_ms: r.get(1)?,
                 ended_ms: r.get(2)?,
+                reason: r.get(3)?,
             })
         };
         let mut out = Vec::new();
         let mut ended = conn.prepare_cached(
-            "SELECT entry, started_ms, ended_ms FROM fact_history WHERE subject = ?1 AND ended_ms >= ?2",
+            "SELECT entry, started_ms, ended_ms, reason FROM fact_history WHERE subject = ?1 AND ended_ms >= ?2",
         )?;
         for row in ended.query_map(params![subject, since_ms], span)? {
             out.push(row?);
         }
-        let mut active = conn.prepare_cached("SELECT entry, started_ms, NULL FROM fact_clock WHERE subject = ?1")?;
+        let mut active =
+            conn.prepare_cached("SELECT entry, started_ms, NULL, reason FROM fact_clock WHERE subject = ?1")?;
         for row in active.query_map(params![subject], span)? {
             out.push(row?);
         }
@@ -973,8 +1064,8 @@ impl RegistryStore {
     }
 
     /// The subject of each fact of `entry` that began at `started_ms` and has ended.
-    pub fn facts_started(&self, entry: &str, started_ms: i64) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn facts_started(&self, entry: &str, started_ms: i64) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock();
         // A fact ends after it began, so the index on its end reads only the facts that ended since.
         let mut stmt = conn.prepare_cached(
             "SELECT subject FROM fact_history WHERE ended_ms >= ?2 AND entry = ?1 AND started_ms = ?2",
@@ -1000,7 +1091,7 @@ impl RegistryStore {
     /// anything: the maximum of a set of maxima is the maximum of the whole set, so a rollup can fold it forward
     /// tier by tier and never has to look back at raw samples.
     #[cfg(test)]
-    pub fn record_gauge_max(
+    pub(crate) fn record_gauge_max(
         &self,
         metric: &str,
         subject_key: &str,
@@ -1020,7 +1111,7 @@ impl RegistryStore {
         counter: bool,
         value: f64,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         write_point(
             &conn,
             &SeriesPoint {
@@ -1046,8 +1137,8 @@ impl RegistryStore {
     ///
     /// Streams that will not write are the exception, left out and said: they fail on what they hold, so the same
     /// window sent again would fail again, and the worker could never be heard.
-    pub fn record_heartbeat(&self, beat: &HeartbeatRows<'_>) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn record_heartbeat(&self, beat: &HeartbeatRows<'_>) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
         let mut tx = conn.transaction()?;
         let unseen;
         {
@@ -1138,8 +1229,9 @@ impl RegistryStore {
 
     /// Every point of one series at one tier, oldest first. A bucket nothing landed in has no row and so no entry
     /// here -- absence, not a zero.
-    pub fn points(&self, metric: &str, subject_key: &str, tier: Tier) -> Result<Vec<(i64, f64)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    pub(crate) fn points(&self, metric: &str, subject_key: &str, tier: Tier) -> Result<Vec<(i64, f64)>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT p.bucket_ms, p.value FROM series s JOIN series_points p ON p.series_id = s.id \
              WHERE p.tier = ?1 AND s.metric = ?2 AND s.labels_json = ?3 ORDER BY p.bucket_ms",
@@ -1153,16 +1245,15 @@ impl RegistryStore {
     }
 
     /// Every subject of `metric` at `tier` with a point at or after `since_ms`, oldest first within each subject --
-    /// what E2 (`leader::flow_snapshot`) and E6's lag-climbing check both want: every source or destination's
-    /// series at once, not one subject looked up at a time. A subject with nothing in range is missing from the
-    /// result outright, the same absence [`RegistryStore::points`] already gives one bucket.
+    /// what E6's lag-climbing check wants: every source or destination's series at once, not one subject looked up at a
+    /// time. A subject with nothing in range is missing from the result outright.
     pub fn series_since(
         &self,
         metric: &str,
         tier: Tier,
         since_ms: i64,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         series_since_on(&conn, metric, tier, since_ms)
     }
 
@@ -1174,7 +1265,7 @@ impl RegistryStore {
         tiers: &[Tier],
         since_ms: i64,
     ) -> Result<Vec<Vec<(String, SubjectPoints)>>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         tiers
             .iter()
             .map(|tier| series_since_on(&conn, metric, *tier, since_ms))
@@ -1186,26 +1277,31 @@ impl RegistryStore {
     /// hold the window's newest buckets: a point may hold several buckets, which a counter adds and a gauge takes the
     /// highest of, as [`RegistryStore::maintain`] rolls them up. A point that began before `since_ms` is left out,
     /// since only part of it would be read.
-    pub fn series_at(
+    pub(crate) fn series_at(
         &self,
         metric: &str,
         point_ms: i64,
         since_ms: i64,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        self.series_at_from(metric, point_ms, 0, since_ms, i64::MAX)
+        let points = Points {
+            point_ms,
+            offset_ms: 0,
+            since_ms,
+            until_ms: i64::MAX,
+        };
+        self.series_at_from(metric, points)
     }
 
-    /// [`RegistryStore::series_at`] with each point starting `offset_ms` past the epoch's boundaries: a day that
-    /// starts at a reader's midnight rather than UTC's. Buckets from `until_ms` on are left out before they are
-    /// added into a point, so a window ending mid-day ends its last point there too.
-    fn series_at_from(
-        &self,
-        metric: &str,
-        point_ms: i64,
-        offset_ms: i64,
-        since_ms: i64,
-        until_ms: i64,
-    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
+    /// [`RegistryStore::series_at`] over `points`. `points`' `offset_ms` starts a day at a reader's midnight rather
+    /// than UTC's. Buckets from `until_ms` on are left out before they are added into a point, so a window ending
+    /// mid-day ends its last point there too.
+    fn series_at_from(&self, metric: &str, points: Points) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
+        let Points {
+            point_ms,
+            offset_ms,
+            since_ms,
+            until_ms,
+        } = points;
         let mut by_subject: BTreeMap<String, SubjectPoints> = BTreeMap::new();
         for (subject_key, points) in self
             .series_since_at(metric, Tier::within_from(point_ms, offset_ms).and_finer(), since_ms)?
@@ -1231,75 +1327,85 @@ impl RegistryStore {
             .collect())
     }
 
-    /// [`RegistryStore::series_at`] for a counter: one value per point, their sum.
-    pub fn sums_since(
-        &self,
-        metric: &str,
-        point_ms: i64,
-        since_ms: i64,
-    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        self.merged_at(metric, point_ms, 0, since_ms, i64::MAX, |sum, value| sum + value)
-    }
-
-    /// [`RegistryStore::sums_since`], asked of the store at most once per ten-second bucket of `now_ms` for each
-    /// metric and window: every open Status page polls faster than data lands, and a window's sums over every
-    /// subject are the costliest read the page makes. What lands later in the same bucket waits for the next one.
-    pub fn sums_this_bucket(
-        &self,
-        metric: &str,
-        point_ms: i64,
-        since_ms: i64,
-        now_ms: i64,
-    ) -> Result<std::sync::Arc<Vec<(String, SubjectPoints)>>, StoreError> {
-        let bucket_ms = Tier::TenSeconds.align(now_ms);
-        let fresh = |r: &SumsRead| (r.point_ms, r.since_ms, r.bucket_ms) == (point_ms, since_ms, bucket_ms);
-        if let Some(read) = self.sums_read.lock().unwrap_or_else(|e| e.into_inner()).get(metric)
-            && fresh(read)
-        {
-            return Ok(read.sums.clone());
-        }
-        let sums = std::sync::Arc::new(self.sums_since(metric, point_ms, since_ms)?);
-        self.sums_read.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            metric.to_string(),
-            SumsRead {
-                point_ms,
-                since_ms,
-                bucket_ms,
-                sums: sums.clone(),
-            },
-        );
-        Ok(sums)
-    }
-
-    /// [`RegistryStore::series_at`] for a gauge: one value per point, its highest.
-    pub fn peaks_since(
-        &self,
-        metric: &str,
-        point_ms: i64,
-        since_ms: i64,
-    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
-        self.merged_at(metric, point_ms, 0, since_ms, i64::MAX, f64::max)
-    }
-
-    /// Every subject of `metric` with a point from `since_ms` and a bucket before `until_ms`, each point `point_ms`
-    /// wide and starting `offset_ms` past the epoch's boundaries, its buckets added for a counter and the highest
-    /// taken for a gauge.
-    pub fn points_from(
+    /// [`RegistryStore::points_from`] up to now, asked of the store at most once per ten-second bucket of `now_ms`
+    /// for each metric and window: every open Status page polls faster than data lands, and a window over every
+    /// subject is the costliest read a page makes. What lands later in the same bucket waits for the next one.
+    pub(crate) fn points_this_bucket(
         &self,
         metric: &str,
         counter: bool,
+        points: Points,
+        now_ms: i64,
+    ) -> Result<std::sync::Arc<Vec<(String, SubjectPoints)>>, StoreError> {
+        let bucket_ms = Tier::TenSeconds.align(now_ms);
+        let key = (
+            metric.to_string(),
+            counter,
+            points.point_ms,
+            points.offset_ms,
+            points.since_ms,
+        );
+        {
+            let mut read = self.points_read.lock();
+            if read.bucket_ms != bucket_ms {
+                *read = PointsRead {
+                    bucket_ms,
+                    ..PointsRead::default()
+                };
+            } else if let Some(points) = read.reads.get(&key) {
+                return Ok(points.clone());
+            }
+        }
+        let read_now = std::sync::Arc::new(self.points_from(metric, counter, points)?);
+        let mut read = self.points_read.lock();
+        if read.bucket_ms == bucket_ms {
+            read.reads.insert(key, read_now.clone());
+        }
+        Ok(read_now)
+    }
+
+    /// [`RegistryStore::series_at`] for a gauge: one value per point, its highest.
+    pub(crate) fn peaks_since(
+        &self,
+        metric: &str,
         point_ms: i64,
-        offset_ms: i64,
         since_ms: i64,
-        until_ms: i64,
+    ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
+        let points = Points {
+            point_ms,
+            offset_ms: 0,
+            since_ms,
+            until_ms: i64::MAX,
+        };
+        self.merged_at(metric, points, f64::max)
+    }
+
+    /// Every subject of `metric` with a point among `points`, its buckets added for a counter and the highest taken
+    /// for a gauge.
+    pub(crate) fn points_from(
+        &self,
+        metric: &str,
+        counter: bool,
+        points: Points,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
         let merge: fn(f64, f64) -> f64 = if counter { |sum, value| sum + value } else { f64::max };
-        self.merged_at(metric, point_ms, offset_ms, since_ms, until_ms, merge)
+        self.merged_at(metric, points, merge)
+    }
+
+    /// Whether `metric` is a counter, or `None` when the store holds no series of it.
+    pub(crate) fn is_counter(&self, metric: &str) -> Result<Option<bool>, StoreError> {
+        let conn = self.conn.lock();
+        let kind: Option<String> = conn
+            .query_row("SELECT kind FROM series WHERE metric = ?1 LIMIT 1", [metric], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(kind.map(|k| k == COUNTER))
     }
 
     /// Every metric the store holds a series of, each with every subject it has one for and whether it counts.
-    pub fn metric_subjects(&self) -> Result<Vec<(String, String, bool)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn metric_subjects(&self) -> Result<Vec<(String, String, bool)>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT metric, labels_json, kind FROM series ORDER BY metric, labels_json")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)? == COUNTER)))?
@@ -1311,14 +1417,11 @@ impl RegistryStore {
     fn merged_at(
         &self,
         metric: &str,
-        point_ms: i64,
-        offset_ms: i64,
-        since_ms: i64,
-        until_ms: i64,
+        points: Points,
         merge: fn(f64, f64) -> f64,
     ) -> Result<Vec<(String, SubjectPoints)>, StoreError> {
         Ok(self
-            .series_at_from(metric, point_ms, offset_ms, since_ms, until_ms)?
+            .series_at_from(metric, points)?
             .into_iter()
             .map(|(subject_key, points)| {
                 let mut merged: SubjectPoints = Vec::new();
@@ -1335,7 +1438,7 @@ impl RegistryStore {
 
     /// Write `swings`, each over any already held for its source, width and bucket.
     pub fn record_swings(&self, swings: &[Swing]) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
             let mut write = tx.prepare_cached(
@@ -1351,14 +1454,14 @@ impl RegistryStore {
     }
 
     /// One source's swings at `width_ms` from `since_ms` on, oldest first.
-    pub fn swings_since(
+    pub(crate) fn swings_since(
         &self,
         group: &str,
         source: &str,
         width_ms: i64,
         since_ms: i64,
     ) -> Result<Vec<Swing>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT bucket_ms, low, high FROM swings \
              WHERE group_id = ?1 AND source = ?2 AND width_ms = ?3 AND bucket_ms >= ?4 ORDER BY bucket_ms",
@@ -1379,19 +1482,19 @@ impl RegistryStore {
     }
 
     /// The start of the newest bucket any swing is held for.
-    pub fn last_swing_ms(&self) -> Result<Option<i64>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn last_swing_ms(&self) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock();
         Ok(conn.query_row("SELECT MAX(bucket_ms) FROM swings", [], |r| r.get(0))?)
     }
 
     /// Write each source's `watches` over the one held, and add `silences`. One transaction, so a quiet spell is never
     /// read twice.
-    pub fn record_silences(
+    pub(crate) fn record_silences(
         &self,
         watches: &[((String, String), Watch)],
         silences: &[Silence],
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
             let mut watch = tx.prepare_cached(
@@ -1413,8 +1516,8 @@ impl RegistryStore {
     }
 
     /// How far each source's rows have been read for its quiet spells.
-    pub fn watches(&self) -> Result<BTreeMap<(String, String), Watch>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn watches(&self) -> Result<BTreeMap<(String, String), Watch>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt =
             conn.prepare_cached("SELECT group_id, source, watched_ms, read_ms, row_ms, quiet_ms FROM silence_watch")?;
         let rows = stmt
@@ -1434,8 +1537,13 @@ impl RegistryStore {
     }
 
     /// `group`'s `source`'s quiet spells that began from `since_ms` on, oldest first, as (ended, length).
-    pub fn source_silences(&self, group: &str, source: &str, since_ms: i64) -> Result<Vec<(i64, i64)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn source_silences(
+        &self,
+        group: &str,
+        source: &str,
+        since_ms: i64,
+    ) -> Result<Vec<(i64, i64)>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT ended_ms, length_ms FROM silences WHERE group_id = ?1 AND source = ?2 AND ended_ms - length_ms >= ?3 \
              ORDER BY ended_ms",
@@ -1447,8 +1555,9 @@ impl RegistryStore {
     }
 
     /// Record what one worker said about itself. Best-effort like the series: a heartbeat must not fail because
-    /// the leader could not write down what it carried.
-    pub fn record_logs(
+    /// the leader could not write down what it carried. Each line is filed under `group_id`, the group that said it,
+    /// or, where none did, under the group its own `group` field names: that group's viewers read it.
+    pub(crate) fn record_logs(
         &self,
         worker_id: &str,
         boot_id: u64,
@@ -1458,7 +1567,7 @@ impl RegistryStore {
         if events.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
             // `OR IGNORE` against the unique key: a heartbeat whose answer was lost is sent again with the same
@@ -1488,7 +1597,7 @@ impl RegistryStore {
                     event.site,
                     event.message,
                     fields,
-                    group_id,
+                    group_id.or_else(|| event.named_group()),
                 ])?;
             }
         }
@@ -1507,7 +1616,7 @@ impl RegistryStore {
     /// No index covers `level`, `class`, `type`, `service` or `message` (only `at_ms` and the delivery key). At the cap of
     /// [`LOGS_KEPT`] the worst case -- a substring that matches nothing, so every row is read -- measures
     /// ~13 ms, and an ordinary filtered page ~1 ms. The cap is doing the work an index would, so there is none.
-    pub fn logs(&self, filter: &LogFilter, limit: usize) -> Result<Vec<StoredLog>, StoreError> {
+    pub(crate) fn logs(&self, filter: &LogFilter, limit: usize) -> Result<Vec<StoredLog>, StoreError> {
         let mut sql = String::from(
             "SELECT id, at_ms, worker_id, group_id, thread_name, level, class, type, service, message, fields_json \
              FROM logs WHERE 1 = 1",
@@ -1521,6 +1630,17 @@ impl RegistryStore {
             sql.push_str(&format!(" AND level IN ({holes})"));
             for level in filter.levels {
                 args.push(Box::new(level.clone()));
+            }
+        }
+        match filter.filed {
+            Filed::Any => {}
+            Filed::InAGroup => sql.push_str(" AND group_id IS NOT NULL"),
+            Filed::In(groups) => {
+                let holes = std::iter::repeat_n("?", groups.len()).collect::<Vec<_>>().join(", ");
+                sql.push_str(&format!(" AND group_id IN ({holes})"));
+                for group in groups {
+                    args.push(Box::new(group.clone()));
+                }
             }
         }
         for (column, value) in [
@@ -1567,7 +1687,7 @@ impl RegistryStore {
         });
         args.push(Box::new(limit as i64));
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(&sql)?;
         let mut rows: Vec<StoredLog> = stmt
             .query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
@@ -1604,7 +1724,7 @@ impl RegistryStore {
     /// Window functions rather than a bare column beside `MAX(at_ms)`: an entry wants both the latest row and the
     /// earliest time, and SQLite says which row a bare column comes from only when one `MIN` or `MAX` stands alone.
     /// Two rows at the same `at_ms` go to the one that arrived last.
-    pub fn latest_log_by_type(
+    pub(crate) fn latest_log_by_type(
         &self,
         levels: &[String],
         since_ms: i64,
@@ -1635,7 +1755,7 @@ impl RegistryStore {
         args.push(Box::new(since_ms));
         args.push(Box::new(until_ms));
 
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
@@ -1665,7 +1785,7 @@ impl RegistryStore {
         let _pass =
             tracing::trace_span!(target: "status", "a background pass", task = "trim the registry's logs and series")
                 .entered();
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
 
         for tier in [Tier::TenSeconds, Tier::OneMinute, Tier::FiveMinutes] {
@@ -1714,11 +1834,15 @@ impl RegistryStore {
             "DELETE FROM series_points WHERE tier = ?1 AND bucket_ms < ?2",
             params![Tier::OneHour.code(), cutoff],
         )?;
-        // A warning older than the last tier keeps is older than any chart. One about a source is kept a year: its
-        // source's gap learns a year of quiet spells, less those it warned through (`throughput`).
+        // A warning older than the last tier keeps is older than any chart. One about a source or one of its senders
+        // is kept a year, because two things read that year: the source's gap learns from a year of quiet spells, less
+        // the spells the source warned through; and an editor marks each warning of the past year Normal or Outage
+        // (`throughput`).
         let about_a_source: Vec<String> = super::warnings::SOURCE_SPANS
             .iter()
-            .map(|(entry, _, _)| format!("'{entry}'"))
+            .map(|(condition, _)| condition.name())
+            .chain([super::warnings::Fact::SenderRowsBelow.name()])
+            .map(|name| format!("'{name}'"))
             .collect();
         tx.execute(
             &format!(
@@ -1738,6 +1862,13 @@ impl RegistryStore {
         for table in ["stream_fields", "stream_parsers", "stream_keys", "stream_unmatched"] {
             tx.execute(&format!("DELETE FROM {table} WHERE last_seen_ms < ?1"), params![cutoff])?;
         }
+        // A day row older than the longest tier is older than any range a count is read over.
+        for table in ["stream_field_days", "stream_parser_days"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE day_ms < ?1"),
+                params![super::senders::day_of(cutoff)],
+            )?;
+        }
         // A series whose last point just expired: a subject no longer reported, which would otherwise keep its
         // row for good as workers and subjects come and go.
         tx.execute(
@@ -1755,7 +1886,7 @@ impl RegistryStore {
     /// `maintain`, throttled to once per fine bucket -- the cadence data actually arrives at, so rollup never falls
     /// behind ingestion but also never runs more than data justifies. Failure is reported and dropped: a heartbeat
     /// must not fail because housekeeping did.
-    pub fn maybe_maintain(&self, now_ms: i64) {
+    pub(crate) fn maybe_maintain(&self, now_ms: i64) {
         let due = self.next_maintenance_due_ms.load(Ordering::Relaxed);
         if now_ms < due {
             return;
@@ -1778,69 +1909,69 @@ impl RegistryStore {
 /// every worker of the group), with when it was first and last reported.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredParserShape {
-    pub group_id: String,
-    pub source: String,
-    pub route: String,
-    pub pipeline: String,
-    pub step: String,
-    pub rows: i64,
-    pub fields_dropped: i64,
-    pub first_seen_ms: i64,
-    pub last_seen_ms: i64,
-    pub fields: Vec<StoredFieldShape>,
+pub(crate) struct StoredParserShape {
+    pub(crate) group_id: String,
+    source: String,
+    route: String,
+    pipeline: String,
+    step: String,
+    rows: i64,
+    fields_dropped: i64,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    fields: Vec<StoredFieldShape>,
 }
 
 /// One field of a [`StoredParserShape`] (`heartbeat::FieldShape`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredFieldShape {
-    pub name: String,
-    pub declared: bool,
-    pub suggested: String,
-    pub present: i64,
-    pub bools: i64,
-    pub ints: i64,
-    pub floats: i64,
-    pub strings: i64,
-    pub arrays: i64,
-    pub objects: i64,
-    pub failed: i64,
+struct StoredFieldShape {
+    name: String,
+    declared: bool,
+    suggested: String,
+    present: i64,
+    bools: i64,
+    ints: i64,
+    floats: i64,
+    strings: i64,
+    arrays: i64,
+    objects: i64,
+    failed: i64,
     /// Values that read as a time (`heartbeat::FieldShape::times`).
-    pub times: i64,
-    pub first_seen_ms: i64,
-    pub last_seen_ms: i64,
+    times: i64,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
 }
 
 /// The rows of one source no route took, by stream, as the leader has accumulated them
 /// (`heartbeat::UnmatchedStreams`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredUnmatched {
-    pub group_id: String,
-    pub source: String,
-    pub rows: i64,
-    pub keys_dropped: i64,
-    pub first_seen_ms: i64,
-    pub last_seen_ms: i64,
-    pub keys: Vec<StoredStreamKey>,
+pub(crate) struct StoredUnmatched {
+    pub(crate) group_id: String,
+    pub(crate) source: String,
+    pub(crate) rows: i64,
+    pub(crate) keys_dropped: i64,
+    pub(crate) first_seen_ms: i64,
+    pub(crate) last_seen_ms: i64,
+    pub(crate) keys: Vec<StoredStreamKey>,
 }
 
 /// One stream of a [`StoredUnmatched`] (`heartbeat::StreamKey`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredStreamKey {
-    pub key: String,
-    pub rows: i64,
-    pub first_seen_ms: i64,
-    pub last_seen_ms: i64,
+pub(crate) struct StoredStreamKey {
+    pub(crate) key: String,
+    pub(crate) rows: i64,
+    pub(crate) first_seen_ms: i64,
+    pub(crate) last_seen_ms: i64,
     /// The route condition that takes this stream (`SourceMeta::stream_condition`). Not stored: `GET /api/streams`
     /// fills it from the source's kind in the group's deployed bundle, and leaves it out where that bundle has none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub condition: Option<String>,
+    pub(crate) condition: Option<String>,
     /// Whether a `StreamUnrouted` warning names it ([`RegistryStore::unrouted_since`]). Not stored:
     /// `GET /api/streams` sets it.
-    pub recent: bool,
+    pub(crate) recent: bool,
 }
 
 /// What one beat gathered beyond its points, and which window of one worker process's life it is
@@ -1855,14 +1986,14 @@ pub struct Window<'a> {
 
 /// One beat's streams, and whose they are.
 pub struct Streams<'a> {
-    pub group_id: &'a str,
-    pub report: &'a crate::heartbeat::StreamReport,
+    pub(crate) group_id: &'a str,
+    pub(crate) report: &'a crate::heartbeat::StreamReport,
     /// Whether the report comes from a commit that runs what its group is deployed at
     /// (`crate::leader::git::ContentId`).
-    pub deployed: bool,
+    pub(crate) deployed: bool,
     /// What its group is deployed at, as [`crate::leader::git::ContentId::key`] names it. `None` with nothing
     /// deployed.
-    pub config: Option<&'a str>,
+    pub(crate) config: Option<&'a str>,
 }
 
 /// Whether window `seq` of `boot_id` is one `worker_id` has not had recorded, and if so, records that it now has. A
@@ -1886,16 +2017,16 @@ fn claim_window(tx: &Connection, worker_id: &str, boot_id: u64, seq: u64) -> rus
 /// Everything the leader has accumulated of the fleet's streams.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoredStreams {
-    pub parsers: Vec<StoredParserShape>,
-    pub unmatched: Vec<StoredUnmatched>,
+pub(crate) struct StoredStreams {
+    pub(crate) parsers: Vec<StoredParserShape>,
+    pub(crate) unmatched: Vec<StoredUnmatched>,
 }
 
 impl RegistryStore {
     /// One beat's streams, recorded as [`RegistryStore::record_heartbeat`] records them but without the rest of a
     /// beat.
     #[cfg(test)]
-    pub fn record_streams(
+    pub(crate) fn record_streams(
         &self,
         group_id: &str,
         report: &crate::heartbeat::StreamReport,
@@ -1903,7 +2034,7 @@ impl RegistryStore {
         config: Option<&str>,
         now_ms: i64,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         write_streams(
             &tx,
@@ -1925,7 +2056,7 @@ impl RegistryStore {
     /// Adds a beat's `senders`, of the group named with them, to the bucket `now_ms` falls in, once the bucket held
     /// before is written. A bucket that cannot be written is logged and dropped: its senders read as not counted in it.
     fn count_senders(&self, conn: &mut Connection, senders: Option<(&str, &[SenderCounts])>, now_ms: i64) {
-        let mut held = self.senders.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.senders.lock();
         let bucket = super::senders::TIER.align(now_ms);
         if held.pending.bucket_ms != bucket {
             let ended = std::mem::replace(
@@ -1948,13 +2079,13 @@ impl RegistryStore {
     }
 
     /// From the next bucket written on, keeps the rows of the `watched` values only (`senders::keep`).
-    pub fn watch_senders(&self, watched: HashSet<SenderKey>) {
-        self.senders.lock().unwrap_or_else(|e| e.into_inner()).watched = Some(watched);
+    pub(crate) fn watch_senders(&self, watched: HashSet<SenderKey>) {
+        self.senders.lock().watched = Some(watched);
     }
 
     /// Every sender field's days from `since_day_ms`, by group, source and name.
-    pub fn sender_fields_since(&self, since_day_ms: i64) -> Result<BTreeMap<FieldKey, FieldDays>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn sender_fields_since(&self, since_day_ms: i64) -> Result<BTreeMap<FieldKey, FieldDays>, StoreError> {
+        let conn = self.conn.lock();
         let mut stmt = conn
             .prepare("SELECT group_id, source, field, day_ms, counted, over FROM sender_fields WHERE day_ms >= ?1")?;
         let mut rows = stmt.query(params![since_day_ms])?;
@@ -1972,12 +2103,12 @@ impl RegistryStore {
 
     /// Calls `each` with every sender value's days from `since_day_ms`, one value at a time and a field's values one
     /// after another, so only one value's days are held at once.
-    pub fn each_sender_value(
+    pub(crate) fn each_sender_value(
         &self,
         since_day_ms: i64,
         mut each: impl FnMut(&FieldKey, &str, Days),
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         // In the order of `sender_values_by_value`: no sort.
         let mut stmt = conn.prepare(
             "SELECT group_id, source, field, value, day_ms, sent FROM sender_values WHERE day_ms >= ?1 \
@@ -2005,14 +2136,14 @@ impl RegistryStore {
     }
 
     /// The buckets `group`'s `source`'s `field` was counted in on each day from `since_day_ms`, oldest first.
-    pub fn sender_field_days(
+    pub(crate) fn sender_field_days(
         &self,
         group: &str,
         source: &str,
         field: &str,
         since_day_ms: i64,
     ) -> Result<Days, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT day_ms, counted FROM sender_fields \
              WHERE group_id = ?1 AND source = ?2 AND field = ?3 AND day_ms >= ?4 ORDER BY day_ms",
@@ -2027,13 +2158,13 @@ impl RegistryStore {
 
     /// The buckets each value of each of `group`'s `source`'s fields held a row in, on each day from `since_day_ms`,
     /// as (field, day, buckets).
-    pub fn sender_value_days(
+    pub(crate) fn sender_value_days(
         &self,
         group: &str,
         source: &str,
         since_day_ms: i64,
     ) -> Result<Vec<(String, i64, Buckets)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT field, day_ms, sent FROM sender_values WHERE group_id = ?1 AND source = ?2 AND day_ms >= ?3",
         )?;
@@ -2046,14 +2177,14 @@ impl RegistryStore {
     }
 
     /// The rows `group`'s `source`'s `field`'s `value` held, on each day it keeps them, oldest first.
-    pub fn sender_rows(
+    pub(crate) fn sender_rows(
         &self,
         group: &str,
         source: &str,
         field: &str,
         value: &str,
     ) -> Result<Vec<(i64, Rows)>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
             "SELECT day_ms, rows FROM sender_values \
              WHERE group_id = ?1 AND source = ?2 AND field = ?3 AND value = ?4 AND rows IS NOT NULL ORDER BY day_ms",
@@ -2066,13 +2197,13 @@ impl RegistryStore {
 
     /// Keeps rows only for the `watched` values; forgets each value's day row before `values_before_ms` that holds no
     /// rows, and every value's and field's day rows before `kept_before_ms`.
-    pub fn forget_senders(
+    pub(crate) fn forget_senders(
         &self,
         watched: &HashSet<SenderKey>,
         values_before_ms: i64,
         kept_before_ms: i64,
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
             let kept: Vec<SenderKey> = tx
@@ -2220,16 +2351,20 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
             if held && !deployed {
                 continue;
             }
-            tx.execute(
-                "DELETE FROM stream_fields WHERE group_id = ?1 AND source = ?2 AND route = ?3 \
-                     AND pipeline = ?4 AND step = ?5",
-                at,
-            )?;
-            tx.execute(
-                "DELETE FROM stream_parsers WHERE group_id = ?1 AND source = ?2 AND route = ?3 \
-                     AND pipeline = ?4 AND step = ?5",
-                at,
-            )?;
+            for table in [
+                "stream_fields",
+                "stream_parsers",
+                "stream_field_days",
+                "stream_parser_days",
+            ] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE group_id = ?1 AND source = ?2 AND route = ?3 \
+                             AND pipeline = ?4 AND step = ?5"
+                    ),
+                    at,
+                )?;
+            }
         }
         let held: i64 = tx.query_row(
             "SELECT COUNT(*) FROM stream_fields \
@@ -2263,24 +2398,18 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
             }
             tx.execute(
                 "INSERT INTO stream_fields (group_id, source, route, pipeline, step, field, declared, suggested, \
-                     present, bools, ints, floats, strings, arrays, objects, failed, times, first_seen_ms, last_seen_ms, \
-                     present_last_ms, failed_last_ms, failing_since_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?18, ?17, ?17, \
-                     CASE WHEN ?9 > 0 THEN ?17 END, CASE WHEN ?16 > 0 THEN ?17 END, CASE WHEN ?16 > 0 THEN ?17 END) \
+                     first_seen_ms, last_seen_ms, present_last_ms, failed_last_ms, failing_since_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, \
+                     CASE WHEN ?10 > 0 THEN ?9 END, CASE WHEN ?11 > 0 THEN ?9 END, CASE WHEN ?11 > 0 THEN ?9 END) \
                  ON CONFLICT (group_id, source, route, pipeline, step, field) DO UPDATE SET \
                      declared = CASE WHEN excluded.last_seen_ms >= last_seen_ms THEN excluded.declared ELSE declared END, \
                      suggested = CASE WHEN excluded.last_seen_ms >= last_seen_ms THEN excluded.suggested ELSE suggested END, \
-                     present = present + excluded.present, bools = bools + excluded.bools, \
-                     ints = ints + excluded.ints, floats = floats + excluded.floats, \
-                     strings = strings + excluded.strings, arrays = arrays + excluded.arrays, \
-                     objects = objects + excluded.objects, failed = failed + excluded.failed, \
-                     times = times + excluded.times, \
-                     present_last_ms = CASE WHEN excluded.present > 0 THEN MAX(COALESCE(present_last_ms, 0), ?17) \
+                     present_last_ms = CASE WHEN ?10 > 0 THEN MAX(COALESCE(present_last_ms, 0), ?9) \
                          ELSE present_last_ms END, \
-                     failing_since_ms = CASE WHEN excluded.failed = 0 THEN failing_since_ms \
-                         WHEN failed_last_ms IS NULL OR ?17 - failed_last_ms > ?19 THEN ?17 \
+                     failing_since_ms = CASE WHEN ?11 = 0 THEN failing_since_ms \
+                         WHEN failed_last_ms IS NULL OR ?9 - failed_last_ms > ?12 THEN ?9 \
                          ELSE failing_since_ms END, \
-                     failed_last_ms = CASE WHEN excluded.failed > 0 THEN MAX(COALESCE(failed_last_ms, 0), ?17) \
+                     failed_last_ms = CASE WHEN ?11 > 0 THEN MAX(COALESCE(failed_last_ms, 0), ?9) \
                          ELSE failed_last_ms END, \
                      first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms), \
                  last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
@@ -2293,27 +2422,44 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
                     field.name,
                     field.declared,
                     field.suggested,
-                    field.present as i64,
-                    field.bools as i64,
-                    field.ints as i64,
-                    field.floats as i64,
-                    field.strings as i64,
-                    field.arrays as i64,
-                    field.objects as i64,
-                    field.failed as i64,
                     now_ms,
-                    field.times as i64,
-                    DRIFT_WINDOW.as_millis() as i64,
+                    field.present as i64,
+                    field.failed as i64,
+                    millis(DRIFT_WINDOW),
                 ],
+            )?;
+            add_to_day(
+                tx,
+                "stream_field_days",
+                &[
+                    &group_id,
+                    &shape.source,
+                    &shape.route,
+                    &shape.pipeline,
+                    &shape.step,
+                    &field.name,
+                ],
+                &[
+                    ("present", field.present),
+                    ("bools", field.bools),
+                    ("ints", field.ints),
+                    ("floats", field.floats),
+                    ("strings", field.strings),
+                    ("arrays", field.arrays),
+                    ("objects", field.objects),
+                    ("failed", field.failed),
+                    ("times", field.times),
+                ],
+                now_ms,
             )?;
         }
         tx.execute(
-            "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, rows, fields_dropped, \
+            "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, fields_dropped, \
                  first_seen_ms, last_seen_ms, read_last_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, CASE WHEN ?6 > 0 THEN ?8 END) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8, ?8, CASE WHEN ?6 > 0 THEN ?8 END) \
              ON CONFLICT (group_id, source, route, pipeline, step) DO UPDATE SET \
-                 rows = rows + excluded.rows, fields_dropped = fields_dropped + excluded.fields_dropped, \
-                 read_last_ms = CASE WHEN excluded.rows > 0 THEN MAX(COALESCE(read_last_ms, 0), ?8) \
+                 fields_dropped = fields_dropped + excluded.fields_dropped, \
+                 read_last_ms = CASE WHEN ?6 > 0 THEN MAX(COALESCE(read_last_ms, 0), ?8) \
                      ELSE read_last_ms END, \
                  first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms), \
                  last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
@@ -2327,6 +2473,13 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
                 dropped,
                 now_ms
             ],
+        )?;
+        add_to_day(
+            tx,
+            "stream_parser_days",
+            &[&group_id, &shape.source, &shape.route, &shape.pipeline, &shape.step],
+            &[("rows", shape.rows)],
+            now_ms,
         )?;
     }
     // A stream is unrouted by what is deployed, so rows another configuration left are not counted against it.
@@ -2377,7 +2530,7 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
                 streams.rows as i64,
                 dropped,
                 now_ms,
-                DRIFT_WINDOW.as_millis() as i64,
+                millis(DRIFT_WINDOW),
                 config
             ],
         )?;
@@ -2385,14 +2538,75 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
     Ok(())
 }
 
+/// The key columns of a Parser's day rows; `stream_field_days` adds the field to them.
+const PARSER_KEY: [&str; 5] = ["group_id", "source", "route", "pipeline", "step"];
+
+/// Adds each count to its column in the bucket of `now_ms`, in the day row of `table` that `key` names: for a Parser,
+/// [`PARSER_KEY`], and for `stream_field_days` that key plus the field.
+fn add_to_day(
+    tx: &Connection,
+    table: &str,
+    key: &[&dyn rusqlite::ToSql],
+    counts: &[(&str, u64)],
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let bucket = super::senders::TIER.align(now_ms);
+    let day = super::senders::day_of(bucket);
+    let key_columns: Vec<&str> = PARSER_KEY
+        .iter()
+        .copied()
+        .chain((key.len() > PARSER_KEY.len()).then_some("field"))
+        .collect();
+    let columns: Vec<&str> = counts.iter().map(|(c, _)| *c).collect();
+    let at = key_columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} = ?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut params: Vec<&dyn rusqlite::ToSql> = key.to_vec();
+    params.push(&day);
+    let mut kept: Vec<Rows> = tx
+        .prepare_cached(&format!(
+            "SELECT {} FROM {table} WHERE {at} AND day_ms = ?{}",
+            columns.join(", "),
+            key.len() + 1
+        ))?
+        .query_row(params.as_slice(), |row| {
+            (0..columns.len()).map(|i| row.get(i)).collect()
+        })
+        .optional()?
+        .unwrap_or_else(|| vec![Vec::new(); columns.len()]);
+    for (rows, (_, n)) in kept.iter_mut().zip(counts) {
+        if *n > 0 {
+            super::senders::add_rows(rows, bucket, *n);
+        }
+    }
+    params.extend(kept.iter().map(|k| k as &dyn rusqlite::ToSql));
+    let all: Vec<&str> = key_columns
+        .iter()
+        .copied()
+        .chain(["day_ms"])
+        .chain(columns.iter().copied())
+        .collect();
+    let marks = (1..=all.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+    tx.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {table} ({}) VALUES ({marks})",
+        all.join(", ")
+    ))?
+    .execute(params.as_slice())?;
+    Ok(())
+}
+
 impl RegistryStore {
     /// Everything accumulated of every group's streams, each shape with its fields and each source with its keys,
-    /// in key order.
-    pub fn streams(&self) -> Result<StoredStreams, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    /// in key order. A Parser's counts are those of the buckets from `since_ms` on: a Parser that read nothing since
+    /// is left out, and so is a field it neither declares nor has held since.
+    pub(crate) fn streams(&self, since_ms: i64) -> Result<StoredStreams, StoreError> {
+        let conn = self.conn.lock();
         let mut parsers: Vec<StoredParserShape> = conn
             .prepare(
-                "SELECT group_id, source, route, pipeline, step, rows, fields_dropped, first_seen_ms, last_seen_ms \
+                "SELECT group_id, source, route, pipeline, step, fields_dropped, first_seen_ms, last_seen_ms \
                  FROM stream_parsers ORDER BY group_id, source, route, pipeline, step",
             )?
             .query_map([], |row| {
@@ -2402,18 +2616,16 @@ impl RegistryStore {
                     route: row.get(2)?,
                     pipeline: row.get(3)?,
                     step: row.get(4)?,
-                    rows: row.get(5)?,
-                    fields_dropped: row.get(6)?,
-                    first_seen_ms: row.get(7)?,
-                    last_seen_ms: row.get(8)?,
+                    rows: 0,
+                    fields_dropped: row.get(5)?,
+                    first_seen_ms: row.get(6)?,
+                    last_seen_ms: row.get(7)?,
                     fields: Vec::new(),
                 })
             })?
             .collect::<Result<_, _>>()?;
         let mut fields = conn.prepare(
-            "SELECT field, declared, suggested, present, bools, ints, floats, strings, arrays, objects, failed, \
-                 first_seen_ms, last_seen_ms, times \
-             FROM stream_fields \
+            "SELECT field, declared, suggested, first_seen_ms, last_seen_ms FROM stream_fields \
              WHERE group_id = ?1 AND source = ?2 AND route = ?3 AND pipeline = ?4 AND step = ?5 \
              ORDER BY first_seen_ms, field",
         )?;
@@ -2426,22 +2638,73 @@ impl RegistryStore {
                             name: row.get(0)?,
                             declared: row.get(1)?,
                             suggested: row.get(2)?,
-                            present: row.get(3)?,
-                            bools: row.get(4)?,
-                            ints: row.get(5)?,
-                            floats: row.get(6)?,
-                            strings: row.get(7)?,
-                            arrays: row.get(8)?,
-                            objects: row.get(9)?,
-                            failed: row.get(10)?,
-                            first_seen_ms: row.get(11)?,
-                            last_seen_ms: row.get(12)?,
-                            times: row.get(13)?,
+                            present: 0,
+                            bools: 0,
+                            ints: 0,
+                            floats: 0,
+                            strings: 0,
+                            arrays: 0,
+                            objects: 0,
+                            failed: 0,
+                            first_seen_ms: row.get(3)?,
+                            last_seen_ms: row.get(4)?,
+                            times: 0,
                         })
                     },
                 )?
                 .collect::<Result<_, _>>()?;
         }
+        let since_bucket = super::senders::TIER.align(since_ms);
+        let since_day = super::senders::day_of(since_bucket);
+        let since = |day_ms: i64, kept: &[u8]| -> i64 {
+            super::senders::each_held(day_ms, kept)
+                .filter(|&(bucket, _)| bucket >= since_bucket)
+                .map(|(_, rows)| rows as i64)
+                .sum()
+        };
+        let mut parser_days = conn.prepare(
+            "SELECT day_ms, rows FROM stream_parser_days \
+             WHERE group_id = ?1 AND source = ?2 AND route = ?3 AND pipeline = ?4 AND step = ?5 AND day_ms >= ?6",
+        )?;
+        let mut field_days = conn.prepare(
+            "SELECT field, day_ms, present, bools, ints, floats, strings, arrays, objects, failed, times \
+             FROM stream_field_days \
+             WHERE group_id = ?1 AND source = ?2 AND route = ?3 AND pipeline = ?4 AND step = ?5 AND day_ms >= ?6",
+        )?;
+        for shape in &mut parsers {
+            let at = params![
+                shape.group_id,
+                shape.source,
+                shape.route,
+                shape.pipeline,
+                shape.step,
+                since_day
+            ];
+            shape.rows = parser_days
+                .query_map(at, |row| Ok(since(row.get(0)?, &row.get::<_, Rows>(1)?)))?
+                .sum::<Result<i64, _>>()?;
+            let mut held: HashMap<String, [i64; 9]> = HashMap::new();
+            for row in field_days.query_map(at, |row| {
+                let day_ms: i64 = row.get(1)?;
+                let mut counts = [0; 9];
+                for (i, count) in counts.iter_mut().enumerate() {
+                    *count = since(day_ms, &row.get::<_, Rows>(i + 2)?);
+                }
+                Ok((row.get::<_, String>(0)?, counts))
+            })? {
+                let (field, counts) = row?;
+                let sum = held.entry(field).or_default();
+                sum.iter_mut().zip(counts).for_each(|(s, c)| *s += c);
+            }
+            shape.fields.retain_mut(|f| {
+                let counts = held.get(&f.name).copied().unwrap_or_default();
+                let [present, bools, ints, floats, strings, arrays, objects, failed, times] = counts;
+                (f.present, f.bools, f.ints, f.floats, f.strings) = (present, bools, ints, floats, strings);
+                (f.arrays, f.objects, f.failed, f.times) = (arrays, objects, failed, times);
+                f.declared || counts.iter().any(|&n| n > 0)
+            });
+        }
+        parsers.retain(|p| p.rows > 0);
         let mut unmatched: Vec<StoredUnmatched> = conn
             .prepare(
                 "SELECT group_id, source, rows, keys_dropped, first_seen_ms, last_seen_ms \
@@ -2481,8 +2744,11 @@ impl RegistryStore {
     }
 
     /// Forgets what every source outside `kept`, by `(group, source)`, showed of its streams.
-    pub fn forget_streams_except(&self, kept: &std::collections::HashSet<(String, String)>) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn forget_streams_except(
+        &self,
+        kept: &std::collections::HashSet<(String, String)>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let held: Vec<(String, String)> = tx
             .prepare(
@@ -2492,7 +2758,14 @@ impl RegistryStore {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (group, source) in held.iter().filter(|g| !kept.contains(*g)) {
-            for table in ["stream_parsers", "stream_fields", "stream_unmatched", "stream_keys"] {
+            for table in [
+                "stream_parsers",
+                "stream_fields",
+                "stream_parser_days",
+                "stream_field_days",
+                "stream_unmatched",
+                "stream_keys",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE group_id = ?1 AND source = ?2"),
                     params![group, source],
@@ -2506,12 +2779,12 @@ impl RegistryStore {
     /// Each source that received rows no route took at or after `since_ms` while its group was deployed at what it is
     /// now, naming the streams it received them under since then. `deployed` answers what a group is deployed at, as
     /// [`write_streams`] was given it.
-    pub fn unrouted_since(
+    pub(crate) fn unrouted_since(
         &self,
         since_ms: i64,
         deployed: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<UnroutedSource>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock();
         let mut sources: Vec<UnroutedSource> = conn
             .prepare(
                 "SELECT group_id, source, unrouted_since_ms, config FROM stream_unmatched WHERE last_seen_ms >= ?1 \
@@ -2549,8 +2822,8 @@ impl RegistryStore {
 
     /// Every declared field of every Parser shape, with when its step last read rows, it was last present and it
     /// last failed: what a drift warning reads.
-    pub fn declared_fields(&self) -> Result<Vec<DeclaredField>, StoreError> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn declared_fields(&self) -> Result<Vec<DeclaredField>, StoreError> {
+        let conn = self.conn.lock();
         let fields = conn
             .prepare(
                 "SELECT f.group_id, f.pipeline, f.step, f.field, f.suggested, p.read_last_ms, f.present_last_ms, \
@@ -2581,36 +2854,281 @@ impl RegistryStore {
 /// One source of one group that received rows no route took (`RegistryStore::unrouted_since`): the streams they
 /// came under, in the order each was first seen. An empty key is a row its source files under no stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnroutedSource {
-    pub group_id: String,
-    pub source: String,
+pub(crate) struct UnroutedSource {
+    pub(crate) group_id: String,
+    pub(crate) source: String,
     /// When its latest run of rows no route took began; `None` for a run recorded before the store kept it.
-    pub since_ms: Option<i64>,
-    pub keys: Vec<String>,
+    pub(crate) since_ms: Option<i64>,
+    pub(crate) keys: Vec<String>,
 }
 
 /// How long a declared field may go without a row that holds it, while its step reads rows, before it is gone; and
 /// how far apart two failures may fall and still be one run of them. An hour of tallied batches is enough that a
 /// field most rows hold is not missed by chance.
-pub const DRIFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+pub(crate) const DRIFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// One declared field of one Parser shape (`RegistryStore::declared_fields`). `None` where no window since the
 /// store began keeping it said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeclaredField {
-    pub group_id: String,
-    pub pipeline: String,
-    pub step: String,
-    pub field: String,
+pub(crate) struct DeclaredField {
+    pub(crate) group_id: String,
+    pub(crate) pipeline: String,
+    pub(crate) step: String,
+    pub(crate) field: String,
     /// Its declared type.
-    pub declared: String,
+    declared: String,
     /// When its step last read a row on this shape.
-    pub read_last_ms: Option<i64>,
-    pub present_last_ms: Option<i64>,
-    pub failed_last_ms: Option<i64>,
+    pub(crate) read_last_ms: Option<i64>,
+    pub(crate) present_last_ms: Option<i64>,
+    pub(crate) failed_last_ms: Option<i64>,
     /// When the run of failures that ends at `failed_last_ms` began: no two of its failures fell further apart than
     /// [`DRIFT_WINDOW`].
-    pub failing_since_ms: Option<i64>,
+    pub(crate) failing_since_ms: Option<i64>,
+}
+
+// -- logs ---------------------------------------------------------------------
+
+/// The worker id a leader's own logs are kept under, where no worker of its own carries them.
+const LEADER_LOGS: &str = "leader";
+
+/// How often a leader writes what it has logged into its store.
+const LEADER_LOGS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Write what this leader logs into its own store, where `GET /api/logs` reads the fleet's. Runs for the life of the
+/// process; [`crate::logs::mark_leader_thread`] is what queues them.
+pub async fn keep_own_logs(state: AppState) {
+    loop {
+        tokio::time::sleep(LEADER_LOGS_EVERY).await;
+        let registry = state.registry.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let events = crate::logs::leader_pending_map(crate::heartbeat::LOGS_PER_HEARTBEAT, |event| {
+                crate::heartbeat::LogDto::from(event)
+            });
+            // Best-effort like a heartbeat's: a store that refuses them says so, and they are not held for a retry
+            // that would refuse them again.
+            registry.record_logs(LEADER_LOGS, crate::logs::boot_id(), None, &events);
+            crate::logs::leader_delivered(events.len());
+        })
+        .await;
+    }
+}
+
+/// `GET /api/logs`'s query. Every filter is optional and absent means "any", so the bare path asks for the newest
+/// of everything.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct LogsQuery {
+    /// Comma-separated: `?level=warn,error`. Levels do not nest here, so an operator wanting both names both.
+    ///
+    /// One key rather than a repeated one because `Query` decodes through `serde_urlencoded`, which has no
+    /// notion of a repeated key and refuses a sequence outright -- a refused request rather than a wrong answer.
+    level: Option<String>,
+    worker: Option<String>,
+    group: Option<String>,
+    class: Option<String>,
+    /// Matched anywhere in the type, or the whole type with `typeExact=true`.
+    r#type: Option<String>,
+    type_exact: bool,
+    service: Option<String>,
+    /// Matched anywhere in the message.
+    q: Option<String>,
+    since_millis: Option<i64>,
+    until_millis: Option<i64>,
+    limit: Option<usize>,
+    /// Page toward the oldest: rows below this id. Set from the previous page's `nextBefore`, never
+    /// typed by an operator.
+    before: Option<i64>,
+    /// Page toward the newest: rows above this id. Set from `nextAfter`.
+    after: Option<i64>,
+}
+
+/// How many rows one read answers with unless the caller asks for fewer.
+const LOGS_PAGE: usize = 200;
+/// The most one read will answer with. A page is rendered in a browser, and past this the cost lands on whatever
+/// has to draw it rather than on the query, which stays flat to the row cap.
+const LOGS_PAGE_MAX: usize = 1000;
+
+/// One row of [`LogsResponse`]. `fields` is the delivered list of name/value pairs, passed through as JSON rather
+/// than reshaped: what a call site said is what a reader indexes.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogRow {
+    id: i64,
+    at_millis: i64,
+    worker_id: String,
+    group: Option<String>,
+    thread: Option<String>,
+    level: String,
+    class: Option<String>,
+    r#type: String,
+    service: Option<String>,
+    message: String,
+    fields: serde_json::Value,
+}
+
+/// What `GET /api/logs` serves: what the fleet's workers and this leader have said, newest first.
+///
+/// A leader writes its own under [`LEADER_LOGS`], whether or not a worker runs in the same process (design doc,
+/// Observability).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LogsResponse {
+    rows: Vec<LogRow>,
+    /// What the caller asked for, after clamping, so a page that came back short is told apart from one cut off.
+    limit: usize,
+    /// How long a delivered message may be before the heartbeat cuts it (`heartbeat::MAX_TEXT_LEN`). A
+    /// search cannot match past this, and a reader should say so rather than quietly find nothing.
+    message_limit: usize,
+    /// The cursor for "older", present only while a row exists below the page. Absent means these are the
+    /// last rows the filter has.
+    next_before: Option<i64>,
+    /// The cursor for "newer", present only while a row exists above the page. Absent on the head, which a
+    /// page reached with no cursor already is.
+    next_after: Option<i64>,
+    /// Every class and service a line can name, for a reader to narrow by.
+    classes: &'static [&'static str],
+    services: Vec<&'static str>,
+}
+
+#[cfg(test)]
+mod logs_query_tests {
+    use super::*;
+
+    fn decode(query: &str) -> LogsQuery {
+        let uri: axum::http::Uri = format!("http://leader/api/logs?{query}").parse().unwrap();
+        Query::<LogsQuery>::try_from_uri(&uri)
+            .unwrap_or_else(|e| panic!("{query:?} is not a query this endpoint accepts: {e}"))
+            .0
+    }
+
+    /// Through the extractor a request actually uses, rather than by building the struct: `Query` decodes with
+    /// `serde_urlencoded`, which has no notion of a repeated key, and a handler test that skips it would not
+    /// notice a shape the wire cannot carry.
+    #[test]
+    fn several_severities_travel_as_one_comma_separated_key() {
+        assert_eq!(decode("level=warn,error").level.as_deref(), Some("warn,error"));
+        let query = decode("level=info&class=sources&type=poll&service=kafka");
+        assert_eq!(
+            (
+                query.class.as_deref(),
+                query.r#type.as_deref(),
+                query.service.as_deref()
+            ),
+            (Some("sources"), Some("poll"), Some("kafka"))
+        );
+        assert!(decode("").level.is_none(), "the bare path asks for everything");
+    }
+}
+
+/// One page of the log, of the rows the caller may read: an administrator every row, anyone else the rows filed under
+/// a group they view (`RegistryStore::record_logs`). A row filed under no group is the leader's own, about
+/// the whole fleet: its accounts, secrets and sign-ins among them.
+pub(crate) async fn get_logs(
+    State(state): State<AppState>,
+    axum::Extension(access): axum::Extension<access::Access>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Envelope<LogsResponse>, Refusal> {
+    let limit = query.limit.unwrap_or(LOGS_PAGE).clamp(1, LOGS_PAGE_MAX);
+    let levels: Vec<String> = query
+        .level
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    let before_id = query.before;
+    let after_id = query.after;
+    let registry = state.registry.clone();
+    // Off the runtime's threads: this is a blocking read behind the same lock every heartbeat's write takes, and
+    // at the row cap an unindexed search reads the whole table.
+    let mut rows = tokio::task::spawn_blocking(move || {
+        let Some(store) = registry.series() else {
+            return Ok(Vec::new());
+        };
+        let viewed = access.viewed();
+        store.logs(
+            &LogFilter {
+                levels: &levels,
+                worker_id: query.worker.as_deref(),
+                group_id: query.group.as_deref(),
+                filed: match &viewed {
+                    _ if access.is_administrator() => Filed::Any,
+                    None => Filed::InAGroup,
+                    Some(groups) => Filed::In(groups),
+                },
+                class: query.class.as_deref(),
+                r#type: query.r#type.as_deref(),
+                type_exact: query.type_exact,
+                service: query.service.as_deref(),
+                message_contains: query.q.as_deref(),
+                since_ms: query.since_millis,
+                until_ms: query.until_millis,
+                before_id,
+                after_id,
+            },
+            limit + 1,
+        )
+    })
+    .await
+    .map_err(|e| Refusal::internal(e.to_string()))?
+    .map_err(|e: StoreError| Refusal::from(e))?;
+
+    // One row past the page: whether it came back is what tells a page cut short by `limit` from one that
+    // ended on the last row, since both are the same length. A cursor offered on length alone steps onto an
+    // empty page at either end.
+    let more = rows.len() > limit;
+    if more {
+        // `more` and the extra row both belong to the edge the scan was limited on: the newest for an
+        // `after_id` scan (fetched ascending, then reversed), the oldest for every other -- the bare,
+        // cursor-less case included.
+        if after_id.is_some() {
+            rows.remove(0);
+        } else {
+            rows.pop();
+        }
+    }
+
+    // `rows` is newest-first however it was fetched (`logs`'s doc). The edge a request arrived from
+    // needs no test: a cursor came from an adjacent page, so that page still exists.
+    let newest = rows.first().map(|r| r.id);
+    let oldest = rows.last().map(|r| r.id);
+    let (next_before, next_after) = if after_id.is_some() {
+        (oldest, more.then_some(newest).flatten())
+    } else {
+        (
+            more.then_some(oldest).flatten(),
+            before_id.is_some().then_some(newest).flatten(),
+        )
+    };
+
+    Ok(Envelope::ok(LogsResponse {
+        rows: rows
+            .into_iter()
+            .map(|r| LogRow {
+                id: r.id,
+                at_millis: r.at_ms,
+                worker_id: r.worker_id,
+                group: r.group_id,
+                thread: r.thread_name,
+                level: r.level,
+                class: r.class,
+                r#type: r.r#type,
+                service: r.service,
+                message: r.message,
+                // Stored as the delivered list; a row whose JSON will not parse carries an empty list rather
+                // than failing the page it is one row of.
+                fields: serde_json::from_str(&r.fields_json).unwrap_or(serde_json::Value::Array(Vec::new())),
+            })
+            .collect(),
+        limit,
+        message_limit: crate::heartbeat::MAX_TEXT_LEN,
+        next_before,
+        next_after,
+        classes: crate::logs::levels::CLASSES,
+        services: crate::logs::levels::services(),
+    }))
 }
 
 #[cfg(test)]
@@ -2672,7 +3190,7 @@ mod tests {
     #[test]
     fn a_declared_field_keeps_when_it_was_last_present_and_when_its_failures_began() {
         let store = memory_store();
-        let hour = DRIFT_WINDOW.as_millis() as i64;
+        let hour = millis(DRIFT_WINDOW);
         let windows = [
             (10, 0, 1_000),
             (10, 2, 2_000),
@@ -2726,7 +3244,7 @@ mod tests {
     #[test]
     fn a_step_counts_afresh_once_its_declarations_change() {
         let store = memory_store();
-        let rows = |store: &RegistryStore| store.streams().unwrap().parsers[0].rows;
+        let rows = |store: &RegistryStore| store.streams(0).unwrap().parsers[0].rows;
         store
             .record_streams("prod", &declared_window(10, 0), true, None, 1_000)
             .unwrap();
@@ -2738,7 +3256,7 @@ mod tests {
         retyped.parsers[0].fields[0].suggested = "str".into();
         store.record_streams("prod", &retyped, true, None, 3_000).unwrap();
         assert_eq!(rows(&store), 10);
-        assert_eq!(store.streams().unwrap().parsers[0].first_seen_ms, 3_000);
+        assert_eq!(store.streams(0).unwrap().parsers[0].first_seen_ms, 3_000);
     }
 
     /// During a rollout a step's report from a commit other than the deployed one, with other declarations, is
@@ -2746,7 +3264,7 @@ mod tests {
     #[test]
     fn a_rollout_neither_restarts_nor_mixes_a_steps_counts() {
         let store = memory_store();
-        let rows = |store: &RegistryStore| store.streams().unwrap().parsers[0].rows;
+        let rows = |store: &RegistryStore| store.streams(0).unwrap().parsers[0].rows;
         let mut older = declared_window(10, 0);
         older.parsers[0].fields[0].suggested = "str".into();
         store.record_streams("prod", &older, false, None, 1_000).unwrap();
@@ -2773,7 +3291,7 @@ mod tests {
         newer.unmatched.clear();
         store.record_streams("prod", &newer, true, None, later).unwrap();
         store.maintain(later).unwrap();
-        let streams = store.streams().unwrap();
+        let streams = store.streams(0).unwrap();
         let fields: Vec<_> = streams.parsers[0].fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(fields, ["new"]);
         assert!(streams.unmatched.is_empty(), "{:?}", streams.unmatched);
@@ -2788,14 +3306,14 @@ mod tests {
             .unwrap();
         let kept = [("prod".to_string(), "orders".to_string())].into();
         store.forget_streams_except(&kept).unwrap();
-        let streams = store.streams().unwrap();
+        let streams = store.streams(0).unwrap();
         assert_eq!(
             (streams.parsers.len(), streams.unmatched.len()),
             (1, 0),
             "hec is not read"
         );
         store.forget_streams_except(&Default::default()).unwrap();
-        assert!(store.streams().unwrap().parsers.is_empty());
+        assert!(store.streams(0).unwrap().parsers.is_empty());
     }
 
     /// Two heartbeats of one shape are one shape with both windows' counts, first seen at the first and last at the
@@ -2813,7 +3331,7 @@ mod tests {
             .record_streams("staging", &stream_report(&["a"], &[]), true, None, 3_000)
             .unwrap();
 
-        let streams = store.streams().unwrap();
+        let streams = store.streams(0).unwrap();
         assert_eq!(streams.parsers.len(), 2, "one shape per group");
         let prod = &streams.parsers[0];
         assert_eq!((prod.group_id.as_str(), prod.rows), ("prod", 20));
@@ -2837,6 +3355,194 @@ mod tests {
         assert_eq!(hec.keys[0].rows, 2);
     }
 
+    /// The count columns `stream_parsers` and `stream_fields` held before step 18.
+    const STREAM_TOTALS: [(&str, &str); 10] = [
+        ("stream_parsers", "rows"),
+        ("stream_fields", "present"),
+        ("stream_fields", "bools"),
+        ("stream_fields", "ints"),
+        ("stream_fields", "floats"),
+        ("stream_fields", "strings"),
+        ("stream_fields", "arrays"),
+        ("stream_fields", "objects"),
+        ("stream_fields", "failed"),
+        ("stream_fields", "times"),
+    ];
+
+    fn stream_totals_held(conn: &Connection) -> Vec<(&'static str, &'static str)> {
+        STREAM_TOTALS
+            .into_iter()
+            .filter(|(table, column)| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Step 19 keeps an issue's facts under its condition's name, with their starts, ends and reasons. Where the
+    /// issue's own name already held a fact for the subject, the one under the old name stays.
+    #[test]
+    fn a_store_at_step_18_keeps_its_facts_under_their_conditions_names() {
+        let path = temp_path("step-18");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..18]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO fact_clock (entry, subject, started_ms, reason) VALUES
+                     ('source_rows_below', 's', 1000, 'why'),
+                     ('group_not_deployed', 'w1', 2000, NULL),
+                     ('groupNotDeployed', 'w1', 5000, NULL),
+                     ('sender_rows_below', 'x', 3000, NULL);
+                 INSERT INTO fact_history (entry, subject, started_ms, ended_ms, reason) VALUES
+                     ('destination_refusing', 'd', 100, 200, NULL),
+                     ('deploy_breaks_schemas', 't', 300, 400, NULL),
+                     ('deployBreaksSchemas', 't', 300, 450, NULL);",
+            )
+            .unwrap();
+        }
+        let store = RegistryStore::open(&path).unwrap();
+        let mut clock = store.load_fact_clock().unwrap();
+        clock.sort();
+        assert_eq!(
+            clock,
+            [
+                ("groupNotDeployed".to_string(), "w1".to_string(), 2000),
+                ("sender_rows_below".to_string(), "x".to_string(), 3000),
+                ("sourceRowsBelow".to_string(), "s".to_string(), 1000),
+            ]
+        );
+        let spans = store.fact_spans(&["sourceRowsBelow"], "s", 0).unwrap();
+        assert_eq!(spans[0].reason.as_deref(), Some("why"));
+        let ended = |entry: &str, subject: &str| {
+            let spans = store.fact_spans(&[entry], subject, 0).unwrap();
+            spans.iter().map(|s| (s.started_ms, s.ended_ms)).collect::<Vec<_>>()
+        };
+        assert_eq!(ended("destinationRefusing", "d"), [(100, Some(200))]);
+        assert_eq!(ended("deployBreaksSchemas", "t"), [(300, Some(400))]);
+        assert!(!super::super::steps::is_additive(STEPS[18]), "a rename is breaking");
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// What a Parser read and what each of its fields held is counted in its day rows alone.
+    #[test]
+    fn a_parsers_counts_are_kept_in_its_day_rows_alone() {
+        let store = memory_store();
+        assert_eq!(stream_totals_held(&store.conn.lock()), []);
+        let report = declared_window(10, 2);
+        store.record_streams("prod", &report, true, None, 1_000).unwrap();
+        store.record_streams("prod", &report, true, None, 2_000).unwrap();
+        let streams = store.streams(0).unwrap();
+        let field = &streams.parsers[0].fields[0];
+        assert_eq!((streams.parsers[0].rows, field.present, field.failed), (20, 20, 4));
+    }
+
+    /// Step 18 drops the totals, and a store at step 17 reads its counts from its day rows as before, keeping the
+    /// columns that are not totals.
+    #[test]
+    fn a_file_from_step_17_keeps_its_streams_and_reads_their_counts_from_the_day_rows() {
+        let path = temp_path("step-17");
+        let now = 1_000;
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..17]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, rows, fields_dropped, \
+                     first_seen_ms, last_seen_ms, read_last_ms) \
+                 VALUES ('prod', 'hec', 'r', 'p', 's', 999, 3, 1000, 1000, 1000);
+                 INSERT INTO stream_fields (group_id, source, route, pipeline, step, field, declared, suggested, \
+                     present, bools, ints, floats, strings, arrays, objects, failed, times, first_seen_ms, \
+                     last_seen_ms, present_last_ms, failed_last_ms, failing_since_ms) \
+                 VALUES ('prod', 'hec', 'r', 'p', 's', 'ts', 1, 'datetime', 999, 0, 0, 0, 999, 0, 0, 999, 999, \
+                     1000, 1000, 1000, 1000, 1000);",
+            )
+            .unwrap();
+            let key: [&dyn rusqlite::ToSql; 5] = [&"prod", &"hec", &"r", &"p", &"s"];
+            add_to_day(&conn, "stream_parser_days", &key, &[("rows", 10)], now).unwrap();
+            let key: [&dyn rusqlite::ToSql; 6] = [&"prod", &"hec", &"r", &"p", &"s", &"ts"];
+            let counts = [
+                ("present", 10),
+                ("bools", 0),
+                ("ints", 0),
+                ("floats", 0),
+                ("strings", 10),
+                ("arrays", 0),
+                ("objects", 0),
+                ("failed", 2),
+                ("times", 4),
+            ];
+            add_to_day(&conn, "stream_field_days", &key, &counts, now).unwrap();
+        }
+        assert!(
+            !super::super::steps::is_additive(STEPS[17]),
+            "a dropped column is breaking"
+        );
+        let store = RegistryStore::open(&path).unwrap();
+        assert_eq!(stream_totals_held(&store.conn.lock()), []);
+        let streams = store.streams(0).unwrap();
+        let parser = &streams.parsers[0];
+        assert_eq!((parser.rows, parser.fields_dropped), (10, 3));
+        let field = &parser.fields[0];
+        assert_eq!(
+            (field.present, field.strings, field.failed, field.times),
+            (10, 10, 2, 4)
+        );
+        let declared = store.declared_fields().unwrap().remove(0);
+        assert_eq!(
+            (
+                declared.read_last_ms,
+                declared.present_last_ms,
+                declared.failing_since_ms
+            ),
+            (Some(1_000), Some(1_000), Some(1_000))
+        );
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// A Parser's counts are those of the buckets a range reaches, across days: a field held only before it is left
+    /// out, and a Parser that read nothing in it too.
+    #[test]
+    fn a_parsers_counts_are_read_over_a_range() {
+        let store = memory_store();
+        let day = 24 * 60 * 60_000;
+        let at = |ms: i64| 10 * day + ms;
+        for (fields, now) in [
+            (&["old"][..], at(-day)),
+            (&["a"][..], at(-60_000)),
+            (&["a", "b"][..], at(10 * 60_000)),
+        ] {
+            store
+                .record_streams("prod", &stream_report(fields, &[]), true, None, now)
+                .unwrap();
+        }
+        let counts = |since: i64| {
+            let streams = store.streams(since).unwrap();
+            streams.parsers.first().map(|p| {
+                let fields: Vec<(String, i64)> = p.fields.iter().map(|f| (f.name.clone(), f.present)).collect();
+                (p.rows, fields)
+            })
+        };
+        assert_eq!(
+            counts(at(-2 * day)),
+            Some((30, vec![("old".into(), 10), ("a".into(), 20), ("b".into(), 10)]))
+        );
+        assert_eq!(
+            counts(at(-5 * 60_000)),
+            Some((20, vec![("a".into(), 20), ("b".into(), 10)])),
+            "yesterday's field is out of range; the bucket before midnight is in"
+        );
+        assert_eq!(
+            counts(at(5 * 60_000)),
+            Some((10, vec![("a".into(), 10), ("b".into(), 10)]))
+        );
+        assert_eq!(counts(at(15 * 60_000)), None, "nothing read since");
+    }
+
     /// A beat taken at an earlier time can commit after a later one; the times and types stay those of the newest.
     #[test]
     fn an_older_beat_committed_late_moves_nothing_back() {
@@ -2848,7 +3554,7 @@ mod tests {
             .record_streams("prod", &stream_report(&["a"], &["k1"]), true, None, 1_000)
             .unwrap();
 
-        let streams = store.streams().unwrap();
+        let streams = store.streams(0).unwrap();
         let prod = &streams.parsers[0];
         assert_eq!((prod.first_seen_ms, prod.last_seen_ms), (1_000, 2_000));
         let a = &prod.fields[0];
@@ -2910,7 +3616,7 @@ mod tests {
         beat(7, 1, r#"{"a":2}"#, 1_000);
         assert_eq!(polled(), vec![(0, 5.0)], "the repeat's points were not counted");
         assert_eq!(
-            store.streams().unwrap().parsers[0].rows,
+            store.streams(0).unwrap().parsers[0].rows,
             10,
             "the repeat's streams were not counted"
         );
@@ -2922,7 +3628,7 @@ mod tests {
         beat(7, 2, r#"{"a":3}"#, 2_000);
         beat(8, 1, r#"{"a":4}"#, 3_000);
         assert_eq!(polled(), vec![(0, 15.0)]);
-        assert_eq!(store.streams().unwrap().parsers[0].rows, 30);
+        assert_eq!(store.streams(0).unwrap().parsers[0].rows, 30);
     }
 
     /// Streams that will not write are left out, wholly, and the rest of the beat is recorded: they fail on what
@@ -2933,7 +3639,6 @@ mod tests {
         store
             .conn
             .lock()
-            .unwrap()
             .execute_batch(
                 "CREATE TRIGGER refused BEFORE INSERT ON stream_fields BEGIN SELECT RAISE(ABORT, 'refused'); END",
             )
@@ -2975,7 +3680,7 @@ mod tests {
             .expect("a beat whose streams will not write is still recorded");
 
         assert!(
-            store.streams().unwrap().parsers.is_empty(),
+            store.streams(0).unwrap().parsers.is_empty(),
             "half of the streams were written"
         );
         assert_eq!(
@@ -3002,7 +3707,7 @@ mod tests {
             .record_streams("prod", &stream_report(&["one-more", "f0"], &[]), true, None, 2)
             .unwrap();
 
-        let streams = store.streams().unwrap();
+        let streams = store.streams(0).unwrap();
         let shape = &streams.parsers[0];
         assert_eq!(shape.fields.len(), crate::heartbeat::STREAM_FIELDS_PER_PARSER);
         assert_eq!(shape.fields_dropped, 10, "the rows of the field that did not fit");
@@ -3015,12 +3720,18 @@ mod tests {
 
     /// A second read in the same ten-second bucket is the first one's answer; the next bucket reads the store again.
     #[test]
-    fn sums_are_read_once_per_bucket() {
+    fn points_are_read_once_per_bucket() {
         let store = memory_store();
         let (point, now) = (Tier::TenSeconds.bucket_ms(), 1_000_000_000_000);
         store.record_delta("m", "s", now, 1.0).unwrap();
         let sum = |now_ms| -> f64 {
-            let read = store.sums_this_bucket("m", point, 0, now_ms).unwrap();
+            let points = Points {
+                point_ms: point,
+                offset_ms: 0,
+                since_ms: 0,
+                until_ms: i64::MAX,
+            };
+            let read = store.points_this_bucket("m", true, points, now_ms).unwrap();
             read.iter().flat_map(|(_, points)| points.iter().map(|(_, v)| v)).sum()
         };
         assert_eq!(sum(now), 1.0);
@@ -3066,7 +3777,6 @@ mod tests {
         store
             .conn
             .lock()
-            .unwrap()
             .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
             .unwrap()
     }
@@ -3088,7 +3798,6 @@ mod tests {
         let groups: Vec<Option<String>> = store
             .conn
             .lock()
-            .unwrap()
             .prepare("SELECT group_id FROM logs ORDER BY worker_id")
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -3451,7 +4160,6 @@ mod tests {
         let newest: String = store
             .conn
             .lock()
-            .unwrap()
             .query_row("SELECT type FROM logs ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(newest, "line_9", "and the end it keeps is the recent one");
@@ -3507,7 +4215,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         {
             let store = RegistryStore::open(&path).unwrap();
-            let conn = store.conn.lock().unwrap();
+            let conn = store.conn.lock();
             let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
             let level: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
             let vacuum: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).unwrap();
@@ -3536,12 +4244,11 @@ mod tests {
 
         std::thread::scope(|s| {
             let panicked = s.spawn(|| {
-                let _held = store.conn.lock().unwrap();
+                let _held = store.conn.lock();
                 panic!("a bug under the lock");
             });
             assert!(panicked.join().is_err());
         });
-        assert!(store.conn.is_poisoned());
 
         assert_eq!(
             store.points("smeltr_rows_polled_total", "k", Tier::TenSeconds).unwrap(),
@@ -3760,9 +4467,9 @@ mod tests {
         for m in [1, 60, 61, 6 * 60 + 1, 30 * 60 + 1, 15 * 24 * 60 + 1, 30 * 24 * 60] {
             let window = minutes(m);
             let point = chart_point_ms(window);
-            assert!(window.as_millis() as i64 <= CHART_POINTS * point, "{m} minutes");
+            assert!(millis(window) <= CHART_POINTS * point, "{m} minutes");
             assert!(
-                Tier::within_from(point, 0).retention_ms() >= window.as_millis() as i64,
+                Tier::within_from(point, 0).retention_ms() >= millis(window),
                 "{m} minutes"
             );
         }
@@ -4007,7 +4714,6 @@ mod tests {
         let series: i64 = store
             .conn
             .lock()
-            .unwrap()
             .query_row("SELECT COUNT(*) FROM series", [], |r| r.get(0))
             .unwrap();
         assert_eq!(series, 0, "a series with no point left is gone too");
@@ -4094,15 +4800,15 @@ mod tests {
     fn fact_clock_sync_inserts_new_and_removes_gone_facts() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
             .unwrap();
         assert_eq!(
             store.load_fact_clock().unwrap(),
-            vec![("source_blocked".to_string(), "7".to_string(), 1_000)]
+            vec![("sourceBlocked".to_string(), "7".to_string(), 1_000)]
         );
 
         store
-            .sync_fact_clock(&[("source_blocked".to_string(), "7".to_string())], &[], 2_000)
+            .sync_fact_clock(&[("sourceBlocked".to_string(), "7".to_string())], &[], 2_000)
             .unwrap();
         assert!(store.load_fact_clock().unwrap().is_empty());
     }
@@ -4110,51 +4816,92 @@ mod tests {
     #[test]
     fn a_fact_that_ends_is_kept_with_its_span_until_the_last_tier_forgets_it() {
         let store = memory_store();
-        let fact = || vec![("destination_refusing".to_string(), "7".to_string())];
+        let fact = || vec![("destinationRefusing".to_string(), "7".to_string())];
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
         store.sync_fact_clock(&[], &fact(), 3_000).unwrap();
 
         let span = |started_ms, ended_ms| FactSpan {
-            entry: "destination_refusing".to_string(),
+            entry: "destinationRefusing".to_string(),
             started_ms,
             ended_ms,
+            reason: None,
         };
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 0).unwrap(),
+            store.fact_spans(&["destinationRefusing"], "7", 0).unwrap(),
             vec![span(1_000, Some(2_000)), span(3_000, None)],
             "the ended span and the active one, oldest first"
         );
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 2_500).unwrap().len(),
+            store.fact_spans(&["destinationRefusing"], "7", 2_500).unwrap().len(),
             1,
             "one that ended before"
         );
         assert!(
             store
-                .fact_spans(&["destination_unreachable"], "7", 0)
+                .fact_spans(&["destinationUnreachable"], "7", 0)
                 .unwrap()
                 .is_empty(),
             "another entry"
         );
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 0).unwrap(),
+            store.fact_spans(&["destinationRefusing"], "7", 0).unwrap(),
             vec![span(3_000, None)],
             "past the last tier, an ended span is gone; an active one stays"
         );
     }
 
+    /// A fact keeps the first reason given while it holds, and takes it into its history when it ends.
+    #[test]
+    fn a_fact_keeps_the_reason_it_began_for() {
+        let store = memory_store();
+        let fact = || vec![("sourceRowsBelow".to_string(), "7".to_string())];
+        let reason = |r: &str| [("sourceRowsBelow".to_string(), "7".to_string(), r.to_string())];
+        store.keep_reasons(&reason("before")).unwrap();
+        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
+        store.keep_reasons(&reason("first")).unwrap();
+        store.keep_reasons(&reason("second")).unwrap();
+        let reasons = |store: &RegistryStore| -> Vec<Option<String>> {
+            let spans = store.fact_spans(&["sourceRowsBelow"], "7", 0).unwrap();
+            spans.into_iter().map(|s| s.reason).collect()
+        };
+        assert_eq!(
+            reasons(&store),
+            [Some("first".to_string())],
+            "kept once, while it holds"
+        );
+        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        assert_eq!(reasons(&store), [Some("first".to_string())], "and when it ended");
+    }
+
     #[test]
     fn a_warning_about_a_source_is_kept_a_year() {
         let store = memory_store();
-        let fact = || vec![("source_blocked".to_string(), "7".to_string())];
+        let fact = || vec![("sourceBlocked".to_string(), "7".to_string())];
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
-        assert_eq!(store.fact_spans(&["source_blocked"], "7", 0).unwrap().len(), 1);
+        assert_eq!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().len(), 1);
         store.maintain(2_000 + YEAR_MS + 1).unwrap();
-        assert!(store.fact_spans(&["source_blocked"], "7", 0).unwrap().is_empty());
+        assert!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_warning_about_a_sender_is_kept_a_year() {
+        let store = memory_store();
+        let fact = || {
+            vec![(
+                super::super::warnings::Fact::SenderRowsBelow.name().to_string(),
+                "7".to_string(),
+            )]
+        };
+        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
+        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
+        assert_eq!(store.facts_started(&fact()[0].0, 1_000).unwrap(), ["7"]);
+        store.maintain(2_000 + YEAR_MS + 1).unwrap();
+        assert!(store.facts_started(&fact()[0].0, 1_000).unwrap().is_empty());
     }
 
     #[test]
@@ -4201,11 +4948,11 @@ mod tests {
     fn fact_clock_sync_does_not_overwrite_an_existing_start() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
             .unwrap();
         // Inserted again, as `Registry::observe_facts` would while the fact is still active.
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 9_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 9_000)
             .unwrap();
         assert_eq!(store.load_fact_clock().unwrap()[0].2, 1_000);
     }
@@ -4217,7 +4964,7 @@ mod tests {
             let store = RegistryStore::open(&path).unwrap();
             store.record_delta("smeltr_rows_polled_total", "k", 0, 5.0).unwrap();
             store
-                .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+                .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
                 .unwrap();
         }
         let store = RegistryStore::open(&path).unwrap();
@@ -4227,7 +4974,7 @@ mod tests {
         );
         assert_eq!(
             store.load_fact_clock().unwrap(),
-            vec![("source_blocked".to_string(), "7".to_string(), 1_000)]
+            vec![("sourceBlocked".to_string(), "7".to_string(), 1_000)]
         );
         cleanup(&path);
     }
@@ -4314,7 +5061,7 @@ mod tests {
         }
         assert!(!super::super::steps::is_additive(STEPS[9]), "a rename is breaking");
         let store = RegistryStore::open(&path).unwrap();
-        let conn = store.conn.lock().unwrap();
+        let conn = store.conn.lock();
         assert!(!claim_window(&conn, "w1", 7, 1).unwrap());
         assert!(claim_window(&conn, "w1", 7, 2).unwrap());
         drop(conn);
@@ -4393,5 +5140,314 @@ mod tests {
             vec![]
         );
         cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+mod logs_endpoint_tests {
+    use crate::leader::*;
+    use std::sync::Arc;
+
+    use store::Store;
+
+    use super::*;
+
+    fn state() -> AppState {
+        AppState {
+            store: Arc::new(Store::open(std::path::Path::new(":memory:"), &test_secret_key("logs")).unwrap()),
+            registry: Arc::new(Registry::open(std::path::Path::new(":memory:")).unwrap()),
+            captures: Arc::new(capture::Captures::default()),
+            entitlements: Arc::new(Entitlements::default()),
+            verify_limiter: Arc::new(VerifyLimiter::default()),
+            expiries: Default::default(),
+            throughput: Default::default(),
+            deploy_checks: Default::default(),
+            origin_hosts: Vec::new(),
+            remote: Default::default(),
+            updates: Default::default(),
+            alerts: Default::default(),
+            directives: Default::default(),
+            log_levels: Default::default(),
+            data_dir: std::env::temp_dir(),
+        }
+    }
+
+    /// A line of `class` and `kind`.
+    fn said(seq: u64, level: &str, (class, kind): (&str, &str), message: &str) -> crate::heartbeat::LogDto {
+        crate::heartbeat::LogDto {
+            seq,
+            timestamp_ms: 1_000 + seq as i64,
+            level: level.to_string(),
+            class: Some(class.to_string()),
+            r#type: kind.to_string(),
+            service: None,
+            site: String::new(),
+            message: message.to_string(),
+            thread: Some("main".to_string()),
+            boot_id: None,
+            fields: vec![(
+                "subject".to_string(),
+                crate::heartbeat::FieldValueDto::Str("orders".to_string()),
+            )],
+        }
+    }
+
+    async fn get(state: &AppState, query: LogsQuery) -> LogsResponse {
+        read_as(state, access::Access::Administrator, query).await
+    }
+
+    async fn read_as(state: &AppState, access: access::Access, query: LogsQuery) -> LogsResponse {
+        get_logs(State(state.clone()), axum::Extension(access), Query(query))
+            .await
+            .unwrap()
+            .body
+    }
+
+    /// A line of the leader's own, naming `group` in its `group` field as an issue's line does.
+    fn about(seq: u64, group: &str) -> crate::heartbeat::LogDto {
+        let mut line = said(seq, "info", ("status", "cleared"), "an issue cleared");
+        line.fields = vec![(
+            "group".to_string(),
+            crate::heartbeat::FieldValueDto::Str(group.to_string()),
+        )];
+        line
+    }
+
+    #[tokio::test]
+    async fn a_viewer_reads_the_lines_filed_under_the_groups_they_view() {
+        let state = state();
+        state.registry.record_logs(
+            "w-1",
+            7,
+            Some("west"),
+            &[said(0, "info", ("processes", "started"), "west")],
+        );
+        state.registry.record_logs(
+            "w-2",
+            7,
+            Some("east"),
+            &[said(0, "info", ("processes", "started"), "east")],
+        );
+        let leader = [
+            about(0, "east"),
+            said(1, "warn", ("accounts", "sign_in_refused"), "the fleet's own"),
+        ];
+        state.registry.record_logs(LEADER_LOGS, 1, None, &leader);
+        let messages = |answer: LogsResponse| -> Vec<String> { answer.rows.into_iter().map(|r| r.message).collect() };
+
+        let east = access::Access::Areas([("east".to_string(), access::Level::Viewer)].into());
+        assert_eq!(
+            messages(read_as(&state, east.clone(), LogsQuery::default()).await),
+            ["an issue cleared", "east"],
+            "the worker's line, and the leader's line naming east, filed under it"
+        );
+        assert_eq!(
+            messages(get(&state, LogsQuery::default()).await).len(),
+            4,
+            "an administrator reads every line"
+        );
+        let agent = access::Access::Administrator.for_agent(access::AgentPermissions::default());
+        assert_eq!(
+            messages(read_as(&state, agent, LogsQuery::default()).await),
+            ["an issue cleared", "east", "west"],
+            "an administrator's agent reads every group, not the fleet's own lines"
+        );
+        let shared = access::Access::Areas([("shared".to_string(), access::Level::Deployer)].into());
+        assert!(
+            read_as(&state, shared, LogsQuery::default()).await.rows.is_empty(),
+            "no group, no lines"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workers_logs_come_back_newest_first_with_their_fields() {
+        let state = state();
+        state.registry.record_logs(
+            "w-1",
+            7,
+            Some("west"),
+            &[
+                said(0, "info", ("processes", "started"), "worker starting"),
+                said(1, "error", ("pipelines", "rows_rejected"), "a destination refused rows"),
+            ],
+        );
+
+        let answer = get(&state, LogsQuery::default()).await;
+        assert_eq!(answer.rows.len(), 2);
+        assert_eq!(
+            (answer.rows[0].class.as_deref(), answer.rows[0].r#type.as_str()),
+            (Some("pipelines"), "rows_rejected"),
+            "newest first"
+        );
+        assert_eq!(answer.rows[0].group.as_deref(), Some("west"));
+        assert_eq!(answer.rows[0].worker_id, "w-1");
+        // The fields pass through as delivered rather than reshaped, so what a call site said is what is indexed.
+        assert_eq!(answer.rows[0].fields[0][0], "subject");
+        assert_eq!(answer.rows[0].fields[0][1]["value"], "orders");
+        // A reader is told where search stops, rather than quietly finding nothing past it.
+        assert_eq!(answer.message_limit, crate::heartbeat::MAX_TEXT_LEN);
+    }
+
+    #[tokio::test]
+    async fn the_query_narrows_and_the_limit_is_clamped_rather_than_refused() {
+        let state = state();
+        state.registry.record_logs(
+            "w-1",
+            7,
+            Some("west"),
+            &[
+                said(0, "info", ("processes", "started"), "worker starting"),
+                said(1, "error", ("pipelines", "rows_rejected"), "a destination refused rows"),
+            ],
+        );
+
+        let only_errors = get(
+            &state,
+            LogsQuery {
+                level: Some("error".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(only_errors.rows.len(), 1);
+        assert_eq!(only_errors.rows[0].level, "error");
+
+        let by_class = get(
+            &state,
+            LogsQuery {
+                class: Some("processes".to_string()),
+                r#type: Some("art".to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(by_class.rows.len(), 1);
+        assert_eq!(by_class.rows[0].r#type, "started");
+
+        // Asked for more than a page may carry, and told what it was given rather than refused.
+        let huge = get(
+            &state,
+            LogsQuery {
+                limit: Some(usize::MAX),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(huge.limit, LOGS_PAGE_MAX);
+        // And zero is not a way to ask for nothing.
+        let zero = get(
+            &state,
+            LogsQuery {
+                limit: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(zero.limit, 1);
+    }
+
+    /// A leader with no durable registry has no logs to serve, which is a state rather than a failure.
+    #[tokio::test]
+    async fn a_leader_with_no_durable_registry_answers_empty() {
+        let state = AppState {
+            registry: Arc::new(Registry::default()),
+            ..state()
+        };
+        assert!(get(&state, LogsQuery::default()).await.rows.is_empty());
+    }
+
+    /// The pager, end to end: a page with rows below it offers `before`, following it offers `after`, and
+    /// `after` reconstructs the page it was reached from.
+    #[tokio::test]
+    async fn walking_older_then_newer_reconstructs_the_page_it_started_from() {
+        let state = state();
+        state.registry.record_logs(
+            "w-1",
+            7,
+            None,
+            &[
+                said(0, "info", ("logs", "a"), "row 0"),
+                said(1, "info", ("logs", "a"), "row 1"),
+                said(2, "info", ("logs", "a"), "row 2"),
+                said(3, "info", ("logs", "a"), "row 3"),
+                said(4, "info", ("logs", "a"), "row 4"),
+                said(5, "info", ("logs", "a"), "row 5"),
+                said(6, "info", ("logs", "a"), "row 6"),
+            ],
+        );
+        let msgs = |r: &LogsResponse| r.rows.iter().map(|row| row.message.clone()).collect::<Vec<_>>();
+
+        let page1 = get(
+            &state,
+            LogsQuery {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(msgs(&page1), ["row 6", "row 5", "row 4"]);
+        assert!(page1.next_after.is_none(), "the head page has nothing newer to page to");
+        let before = page1.next_before.expect("a full page may hold more below it");
+
+        let page2 = get(
+            &state,
+            LogsQuery {
+                limit: Some(3),
+                before: Some(before),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(msgs(&page2), ["row 3", "row 2", "row 1"]);
+        let after = page2
+            .next_after
+            .expect("reached by a cursor, so a page above it exists");
+
+        // Walking back up reconstructs page 1's rows exactly, `next_before` included: going older from here
+        // is still possible, and nothing about paging newer changes that.
+        let back = get(
+            &state,
+            LogsQuery {
+                limit: Some(3),
+                after: Some(after),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(msgs(&back), msgs(&page1));
+        assert_eq!(back.next_before, page1.next_before);
+        // Exactly `limit` rows, the same shape it had going down, and nothing above it: the row fetched
+        // past the page is what tells those apart.
+        assert!(
+            back.next_after.is_none(),
+            "walked back to the head, so there is nothing newer to offer"
+        );
+    }
+
+    /// The same question at the other end: a filter whose rows number exactly one page has nothing below it,
+    /// which the page's own length cannot say.
+    #[tokio::test]
+    async fn a_page_that_ends_on_the_last_row_offers_nothing_older() {
+        let state = state();
+        state.registry.record_logs(
+            "w-1",
+            3,
+            None,
+            &[
+                said(0, "info", ("logs", "a"), "row 0"),
+                said(1, "info", ("logs", "a"), "row 1"),
+                said(2, "info", ("logs", "a"), "row 2"),
+            ],
+        );
+        let page = get(
+            &state,
+            LogsQuery {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(page.rows.len(), 3);
+        assert!(page.next_before.is_none() && page.next_after.is_none());
     }
 }

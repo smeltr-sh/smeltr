@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 
 /// A `postgres` and a `mysql` source are one struct, told apart by its `kind`.
@@ -23,7 +23,7 @@ impl SourceSpec for SqlSourceDto {
         if tls.is_set() && *encrypted == SqlTlsDto::Disable {
             errors.at("certificate").push(format!(
                 "{what} sets TLS and turns it off, so nothing its certificate or trusted authorities say would be \
-                         used. Set tls to \"require\", or take them off it"
+                         used. Set `TLS` to \"require\", or take them off it"
             ));
         }
         for (field, value, names) in [
@@ -32,13 +32,15 @@ impl SourceSpec for SqlSourceDto {
             ("user", user, "the user it connects as"),
         ] {
             if value.trim().is_empty() {
-                errors.at(field).push(format!("{what} names no {field}; give {names}"));
+                errors
+                    .at(field)
+                    .push(format!("{what} names no `{field}`; give {names}"));
             }
         }
         if *port == Some(0) {
             errors
                 .at("port")
-                .push(format!("{what} connects to port 0; give the server's port"));
+                .push(format!("{what} connects to port 0; give the server's `port`"));
         }
         let read = SqlRead {
             query,
@@ -50,9 +52,9 @@ impl SourceSpec for SqlSourceDto {
         read.check(&s.id, kind.dialect(), kind.meta(), errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let (kind, sql) = (self.kind, self);
-        let database = sql_database(sql, of);
+        let database = sql_database(sql);
         let topic = database.address();
         let read = SqlRead {
             query: &sql.query,
@@ -80,6 +82,10 @@ impl SourceSpec for SqlSourceDto {
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
         Vec::new()
+    }
+
+    fn dials(&self) -> Vec<String> {
+        vec![format!("{}:{}", self.host, self.port(self.kind))]
     }
 
     fn tls(&self) -> Option<TlsDto> {

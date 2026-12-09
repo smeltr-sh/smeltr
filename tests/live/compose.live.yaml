@@ -30,8 +30,10 @@ services:
       # otherwise silently depend on.
       KAFKA_NUM_PARTITIONS: 1
     healthcheck:
+      # Ready once its group coordinator answers: asking for a group makes `__consumer_offsets`, and until it is loaded
+      # the first commit is refused with NOT_COORDINATOR.
       test:
-        ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:19092", "--list"]
+        ["CMD-SHELL", "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:19092 --describe --group smeltr-ready 2>&1 | grep -q 'does not exist'"]
       interval: 5s
       timeout: 10s
       retries: 20
@@ -151,6 +153,20 @@ services:
       timeout: 10s
       retries: 30
 
+  # A second S3, for `just connector-speed`: SeaweedFS's master, volume, filer and S3 in one process on every core,
+  # where LocalStack serves S3 from about one. With no identities configured it takes any request, signed or not.
+  # Its volumes are 256 MB, so a host with little free disk still has room for one per bucket a row makes.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.52
+    command: server -s3 -dir=/data -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=256 -volume.max=100
+    ports:
+      - "8333:8333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8333/healthz || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in LocalStack's S3 under the bucket
   # iceberg-live, which the test makes. Its catalog is a SQLite file in the container, so a new container starts
   # empty. In memory, each connection the catalog reopens after a failed commit would see an empty database. Its
@@ -249,8 +265,9 @@ services:
     depends_on: [azurite]
 
   # An SFTP server, for the SFTP listing source. The user smeltr signs in with the password below or with either key
-  # under tests/live/sftp/authorized, and writes under `upload`. Its host keys are fixed, so a test can pin either; sshd
-  # refuses a host key others can read, so each is copied in with its mode set rather than mounted in place.
+  # under tests/live/sftp/authorized, and writes under `upload` and `full`. Its host keys are fixed, so a test can pin
+  # either; sshd refuses a host key others can read, so each is copied in with its mode set rather than mounted in
+  # place. `full` holds 64 KiB, so a write of more than that fails.
   sftp:
     image: atmoz/sftp@sha256:7e439fabeae536fa254340724c042e11999924d906417dbb5c73602ad518813f
     entrypoint:
@@ -263,6 +280,8 @@ services:
       - ./sftp/ssh_host_ed25519_key:/etc/sftp-keys/ssh_host_ed25519_key:ro
       - ./sftp/ssh_host_rsa_key:/etc/sftp-keys/ssh_host_rsa_key:ro
       - ./sftp/authorized:/home/smeltr/.ssh/keys:ro
+    tmpfs:
+      - /home/smeltr/full:size=64k,uid=1001,mode=0755
     ports:
       - "2222:22"
     healthcheck:

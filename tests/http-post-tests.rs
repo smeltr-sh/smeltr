@@ -1,34 +1,32 @@
 //! The HTTP destination's protocol (`io::http_post`) over the HTTP core: how rows make a body, what each answer means,
 //! and what goes on the wire.
 
-use std::borrow::Cow;
+use smeltr::io::settings::IgzipLevel;
+use smeltr::sync::Mutex;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::http::{HttpDestination, Response, Transport, agent_config};
+use crate::harness::destination::send_and_wait;
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::http_post::{Post, transport};
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
+use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef,
-};
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         body,
         payload: Payload::Record,
-        compression: Compression::None,
+        newlines: Newlines::Escape,
+        gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
@@ -45,7 +43,7 @@ struct ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn post(&mut self, path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push((path.to_string(), body.to_vec()));
+        self.sent.lock().push((path.to_string(), body.to_vec()));
         Ok(self.answers.pop_front().expect("the script ran out"))
     }
 }
@@ -72,7 +70,9 @@ fn scripted(statuses: &[u16]) -> (ScriptedTransport, Sent) {
 fn destination(c: &HttpDestinationConfig, statuses: &[u16]) -> (HttpDestination<Post, ScriptedTransport>, Sent) {
     let (t, sent) = scripted(statuses);
     (
-        HttpDestination::new(t, Post::new(c)).with_stall_after(Duration::from_secs(5)),
+        HttpDestinationBuilder::new(Post::new(c))
+            .with_stall_after(Duration::from_secs(5))
+            .with_senders(vec![t], 1),
         sent,
     )
 }
@@ -85,30 +85,27 @@ fn row(value: &[u8]) -> OwnedRecord {
     }
 }
 
-fn text(value: &[u8]) -> OwnedRecord {
-    OwnedRecord {
-        payload: Payload::Text { field: "_raw".into() },
-        ..row(value)
-    }
+/// `value` as transform hands it to a destination of `c` that writes `payload`: held as `c`'s body holds it.
+fn sent_as(c: &HttpDestinationConfig, payload: Payload, value: &[u8]) -> OwnedRecord {
+    let payload = HttpDestinationConfig { payload, ..c.clone() }.sent_payload();
+    crate::harness::wrapped(&payload, value)
 }
 
-fn source_bytes(value: &[u8]) -> OwnedRecord {
-    OwnedRecord {
-        payload: Payload::source_bytes(),
-        ..row(value)
-    }
+fn text(c: &HttpDestinationConfig, value: &[u8]) -> OwnedRecord {
+    sent_as(c, Payload::text("_raw"), value)
 }
 
-/// Hands `rows` over as one batch, answered before `deliver` returns.
+fn source_bytes(c: &HttpDestinationConfig, value: &[u8]) -> OwnedRecord {
+    sent_as(c, Payload::source_bytes(), value)
+}
+
+/// Hands `rows` over as one batch, and waits for its answer.
 fn deliver<T: Transport>(d: &mut HttpDestination<Post, T>, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, refused) = d.deliver(0, Cow::Owned(rows))?;
-    assert_eq!(dispatched, Dispatched::Complete);
-    Ok(refused)
+    send_and_wait(d, 0, rows)
 }
 
 fn bodies(sent: &Sent) -> Vec<String> {
     sent.lock()
-        .unwrap()
         .iter()
         .map(|(_, b)| String::from_utf8(b.clone()).unwrap())
         .collect()
@@ -118,13 +115,14 @@ fn bodies(sent: &Sent) -> Vec<String> {
 
 #[test]
 fn lines_is_a_line_per_row() {
-    let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[200]);
+    let c = config("http://unused", RequestBody::Lines);
+    let (mut d, sent) = destination(&c, &[200]);
     let refused = deliver(
         &mut d,
         vec![
-            row(b" {\"a\":1}\n"),
-            text(b"plain words"),
-            source_bytes(b"<14>raw\n\xe9"),
+            row(b"{\"a\":1}"),
+            text(&c, b"plain words"),
+            source_bytes(&c, b"<14>raw\n\xe9"),
         ],
     )
     .unwrap();
@@ -133,19 +131,41 @@ fn lines_is_a_line_per_row() {
     assert_eq!(bodies(&sent), vec!["{\"a\":1}\nplain words\nPDE0PnJhdwrp\n"]);
 }
 
-/// A line is one row, so a line break inside text is written as `\n`.
+/// A line is one row, so text is escaped as a file's lines are: `\` as `\\`, a line break as `\n` or `\r`.
 #[test]
 fn lines_writes_a_line_break_in_text_as_an_escape() {
-    let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[200]);
-    let refused = deliver(&mut d, vec![text(b"one\ntwo\r\nthree"), text(b"four")]).unwrap();
+    let c = config("http://unused", RequestBody::Lines);
+    let (mut d, sent) = destination(&c, &[200]);
+    let refused = deliver(&mut d, vec![text(&c, b"one\ntwo\r\nthree"), text(&c, b"c:\\four")]).unwrap();
     assert!(refused.is_empty());
-    assert_eq!(bodies(&sent), vec!["one\\ntwo\\r\\nthree\nfour\n"]);
+    assert_eq!(bodies(&sent), vec!["one\\ntwo\\r\\nthree\nc:\\\\four\n"]);
+}
+
+#[test]
+fn lines_refuses_text_with_a_line_break_when_newlines_refuse() {
+    let c = HttpDestinationConfig {
+        payload: Payload::text("_raw"),
+        newlines: Newlines::Refuse,
+        ..config("http://unused", RequestBody::Lines)
+    };
+    let (mut d, sent) = destination(&c, &[200]);
+    let rows = vec![text(&c, b"one\ntwo"), text(&c, b"c:\\three"), text(&c, b"four\r")];
+    let refused = deliver(&mut d, rows).unwrap();
+    let refused: Vec<(usize, &str)> = refused.iter().map(|r| (r.doc, r.reason.as_str())).collect();
+    let why = "it holds a line break, which this destination refuses";
+    assert_eq!(refused, vec![(0, why), (2, why)]);
+    assert_eq!(bodies(&sent), vec!["c:\\three\n"]);
 }
 
 #[test]
 fn a_json_array_holds_records_as_they_are_text_as_strings_and_bytes_as_base64() {
-    let (mut d, sent) = destination(&config("http://unused", RequestBody::JsonArray), &[200]);
-    let rows = vec![row(b"{\"a\":1}"), text(b"say \"hi\"\nthere"), source_bytes(b"caf\xe9")];
+    let c = config("http://unused", RequestBody::JsonArray);
+    let (mut d, sent) = destination(&c, &[200]);
+    let rows = vec![
+        row(b"{\"a\":1}"),
+        text(&c, b"say \"hi\"\nthere"),
+        source_bytes(&c, b"caf\xe9"),
+    ];
     let refused = deliver(&mut d, rows).unwrap();
     assert!(refused.is_empty());
     let body: serde_json::Value = serde_json::from_str(&bodies(&sent)[0]).unwrap();
@@ -154,8 +174,13 @@ fn a_json_array_holds_records_as_they_are_text_as_strings_and_bytes_as_base64() 
 
 #[test]
 fn single_sends_each_row_as_its_own_request() {
-    let (mut d, sent) = destination(&config("http://unused", RequestBody::Single), &[200, 200, 200]);
-    let refused = deliver(&mut d, vec![row(b"{\"n\":0}"), row(b"{\"n\":1}"), text(b"two\nlines")]).unwrap();
+    let c = config("http://unused", RequestBody::Single);
+    let (mut d, sent) = destination(&c, &[200, 200, 200]);
+    let refused = deliver(
+        &mut d,
+        vec![row(b"{\"n\":0}"), row(b"{\"n\":1}"), text(&c, b"two\nlines")],
+    )
+    .unwrap();
     assert!(refused.is_empty());
     assert_eq!(bodies(&sent), vec!["{\"n\":0}", "{\"n\":1}", "two\nlines"]);
 }
@@ -165,29 +190,12 @@ fn single_sends_each_row_as_its_own_request() {
 fn single_rows_go_to_the_pool_as_one_batch() {
     let c = config("http://unused", RequestBody::Single);
     let (sender, sent) = scripted(&[200, 200, 200]);
-    let mut d = HttpDestination::new(scripted(&[]).0, Post::new(&c)).with_senders(vec![sender], 1);
+    let d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![sender], 1);
     let rows = vec![row(b"{\"n\":0}"), row(b"{\"n\":1}"), row(b"{\"n\":2}")];
-    assert_eq!(d.deliver(7, Cow::Owned(rows)).unwrap().0, Dispatched::InFlight);
-    d.flush().unwrap();
-    let done = d.poll_completions().unwrap();
+    d.send(7, &rows).unwrap();
+    let done = crate::harness::fake::answered(&d, 1).unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![7]);
     assert_eq!(bodies(&sent).len(), 3);
-}
-
-#[test]
-fn gzip_compresses_the_whole_body() {
-    let c = HttpDestinationConfig {
-        compression: Compression::Gzip,
-        ..config("http://unused", RequestBody::Lines)
-    };
-    let (mut d, sent) = destination(&c, &[200]);
-    deliver(&mut d, vec![row(b"{\"a\":1}"), row(b"{\"a\":2}")]).unwrap();
-    let gz = sent.lock().unwrap()[0].1.clone();
-    let mut plain = String::new();
-    flate2::read::GzDecoder::new(&gz[..])
-        .read_to_string(&mut plain)
-        .unwrap();
-    assert_eq!(plain, "{\"a\":1}\n{\"a\":2}\n");
 }
 
 /// The transport trims a base address's trailing slashes; the path puts them back, so the URL is the one given.
@@ -195,10 +203,10 @@ fn gzip_compresses_the_whole_body() {
 fn the_url_keeps_its_trailing_slash() {
     let (mut d, sent) = destination(&config("https://intake.example/hook/", RequestBody::Lines), &[200]);
     deliver(&mut d, vec![row(b"{}")]).unwrap();
-    assert_eq!(sent.lock().unwrap()[0].0, "/");
+    assert_eq!(sent.lock()[0].0, "/");
     let (mut d, sent) = destination(&config("https://intake.example/hook?a=b", RequestBody::Lines), &[200]);
     deliver(&mut d, vec![row(b"{}")]).unwrap();
-    assert_eq!(sent.lock().unwrap()[0].0, "");
+    assert_eq!(sent.lock()[0].0, "");
 }
 
 // --- answers -------------------------------------------------------------
@@ -215,7 +223,11 @@ fn any_2xx_lands_the_request() {
 fn a_service_asking_to_wait_gets_the_request_again() {
     for status in [408, 429, 500, 502, 503, 504] {
         let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[status, 200]);
-        assert!(deliver(&mut d, vec![row(b"{\"a\":1}")]).unwrap().is_empty(), "{status}");
+        let rows = vec![row(b"{\"a\":1}")];
+        let throttled = deliver(&mut d, rows.clone()).unwrap_err();
+        assert!(throttled.throttled_wait().is_some(), "{status}: {throttled}");
+        // Egress sends the rows again, as it does after any throttle.
+        assert!(deliver(&mut d, rows).unwrap().is_empty(), "{status}");
         let bodies = bodies(&sent);
         assert_eq!(bodies.len(), 2, "{status}");
         assert_eq!(bodies[0], bodies[1], "{status}: the same rows again");
@@ -223,15 +235,14 @@ fn a_service_asking_to_wait_gets_the_request_again() {
 }
 
 #[test]
-fn a_service_asking_to_wait_is_waited_its_retry_after() {
-    let (mut t, sent) = scripted(&[429, 200]);
+fn a_service_asking_to_wait_names_its_retry_after() {
+    let (mut t, sent) = scripted(&[429]);
     t.answers[0].headers = vec![("retry-after".into(), "1".into())];
-    let mut d = HttpDestination::new(t, Post::new(&config("http://unused", RequestBody::Lines)))
-        .with_stall_after(Duration::from_secs(5));
-    let started = std::time::Instant::now();
-    assert!(deliver(&mut d, vec![row(b"{\"a\":1}")]).unwrap().is_empty());
-    assert!(started.elapsed() >= Duration::from_secs(1), "{:?}", started.elapsed());
-    assert_eq!(bodies(&sent).len(), 2);
+    let mut d =
+        HttpDestinationBuilder::new(Post::new(&config("http://unused", RequestBody::Lines))).with_senders(vec![t], 1);
+    let throttled = deliver(&mut d, vec![row(b"{\"a\":1}")]).unwrap_err();
+    assert_eq!(throttled.throttled_wait(), Some(Duration::from_secs(1)), "{throttled}");
+    assert_eq!(bodies(&sent).len(), 1);
 }
 
 /// A refusal naming no row is split until the row at fault is alone; only it is refused.
@@ -272,29 +283,27 @@ fn a_failed_request_names_the_rows_it_did_not_land() {
     // [a,b,c,d] refused whole, so split.
     for (statuses, undelivered, refused) in [
         // [a,b] lands; [c,d] stalls.
-        (&[400, 200, 404][..], vec![2, 3], vec![]),
+        (&[400, 200, 501][..], vec![2, 3], vec![]),
         // [a,b] stalls; [c,d] is never sent.
-        (&[400, 404][..], vec![0, 1, 2, 3], vec![]),
+        (&[400, 501][..], vec![0, 1, 2, 3], vec![]),
         // [a,b] lands; [c,d] refused, so split; [c] refused alone; [d] stalls.
-        (&[400, 200, 400, 400, 404][..], vec![3], vec![2]),
+        (&[400, 200, 400, 400, 501][..], vec![3], vec![2]),
     ] {
         let c = config("http://unused", RequestBody::Lines);
         let (sender, sent) = scripted(statuses);
-        let mut d = HttpDestination::new(scripted(&[]).0, Post::new(&c)).with_senders(vec![sender], 1);
+        let d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![sender], 1);
         let rows = vec![
             row(b"{\"n\":0}"),
             row(b"{\"n\":1}"),
             row(b"{\"n\":2}"),
             row(b"{\"n\":3}"),
         ];
-        assert_eq!(d.deliver(7, Cow::Owned(rows)).unwrap().0, Dispatched::InFlight);
-        d.flush().unwrap();
-        let done = d
-            .poll_completions()
-            .expect("a failed request is its batch's answer, not the pool's");
+        d.send(7, &rows).unwrap();
+        let done =
+            crate::harness::fake::answered(&d, 1).expect("a failed request is its batch's answer, not the pool's");
         assert_eq!(done.len(), 1, "{statuses:?}");
         let failed = done[0].undelivered.as_ref().expect("the batch did not land whole");
-        assert!(failed.error.message.contains("HTTP 404"), "{}", failed.error.message);
+        assert!(failed.error.message.contains("HTTP 501"), "{}", failed.error.message);
         let mut rows = failed.rows.clone();
         rows.sort_unstable();
         assert_eq!(rows, undelivered, "{statuses:?}");
@@ -312,7 +321,7 @@ struct Oversizing {
 
 impl Transport for Oversizing {
     fn post(&mut self, path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push((path.to_string(), body.to_vec()));
+        self.sent.lock().push((path.to_string(), body.to_vec()));
         if body.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count() > self.fits {
             return Err(IoError::oversized("the answer was larger than 50 MiB"));
         }
@@ -333,8 +342,9 @@ fn an_oversized_answer_is_split_to_the_document_it_answers() {
         fits: 1,
         sent: Arc::clone(&sent),
     };
-    let mut d = HttpDestination::new(transport, Post::new(&config("http://unused", RequestBody::Lines)))
-        .with_stall_after(Duration::from_secs(5));
+    let mut d = HttpDestinationBuilder::new(Post::new(&config("http://unused", RequestBody::Lines)))
+        .with_stall_after(Duration::from_secs(5))
+        .with_senders(vec![transport], 1);
     let rows = vec![row(b"{\"n\":0}"), row(b"{\"n\":1}"), row(b"{\"n\":2}")];
     // [0,1,2] too large; [0] lands; [1,2] too large; [1] lands; [2] lands.
     let refused = deliver(&mut d, rows).unwrap();
@@ -346,8 +356,9 @@ fn an_oversized_answer_is_split_to_the_document_it_answers() {
         fits: 0,
         sent: Arc::clone(&sent),
     };
-    let mut d = HttpDestination::new(transport, Post::new(&config("http://unused", RequestBody::Lines)))
-        .with_stall_after(Duration::from_secs(5));
+    let mut d = HttpDestinationBuilder::new(Post::new(&config("http://unused", RequestBody::Lines)))
+        .with_stall_after(Duration::from_secs(5))
+        .with_senders(vec![transport], 1);
     let refused = deliver(&mut d, vec![row(b"{\"n\":0}"), row(b"{\"n\":1}")]).unwrap();
     assert_eq!(refused.len(), 2);
     for (doc, r) in refused.iter().enumerate() {
@@ -361,17 +372,24 @@ fn an_oversized_answer_is_split_to_the_document_it_answers() {
 }
 
 #[test]
-fn a_refused_credential_or_an_unknown_answer_stalls_naming_the_status() {
-    for (status, says) in [
-        (401, "credentials"),
-        (403, "credentials"),
-        (404, "HTTP 404"),
-        (501, "HTTP 501"),
-    ] {
-        let (mut d, _) = destination(&config("http://unused", RequestBody::Lines), &[status]);
-        let err = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-        assert!(err.message.contains(says), "{status}: {}", err.message);
+fn a_refused_credential_or_any_4xx_refuses_every_row_naming_the_status() {
+    for status in [401, 403, 404, 405, 415] {
+        let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[status]);
+        let refused = deliver(&mut d, vec![row(b"{\"n\":0}"), row(b"{\"n\":1}")]).unwrap();
+        let docs: Vec<usize> = refused.iter().map(|r| r.doc).collect();
+        assert_eq!(docs, [0, 1], "{status} refuses every row of the request");
+        for r in &refused {
+            assert!(r.reason.contains(&format!("HTTP {status}")), "{status}: {}", r.reason);
+        }
+        assert_eq!(bodies(&sent).len(), 1, "{status} is not sent again, nor split");
     }
+}
+
+#[test]
+fn an_unknown_5xx_stalls_naming_the_status() {
+    let (mut d, _) = destination(&config("http://unused", RequestBody::Lines), &[501]);
+    let err = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
+    assert!(err.message.contains("HTTP 501"), "{}", err.message);
 }
 
 // --- the wire ------------------------------------------------------------
@@ -423,13 +441,13 @@ fn answering(n: usize, status: &'static str) -> (String, std::thread::JoinHandle
 fn every_request_carries_the_headers_and_says_what_its_body_is() {
     let (url, served) = service(1);
     let c = HttpDestinationConfig {
-        compression: Compression::Gzip,
+        gzip: Some(IgzipLevel::DEFAULT),
         headers: vec![("X-Source".to_string(), "smeltr".to_string())],
         ..config(&url, RequestBody::JsonArray)
     };
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let credentials = vec![("DD-API-KEY".to_string(), "k-123".to_string())];
-    let mut d = HttpDestination::new(transport(&c, &credentials, &agent), Post::new(&c));
+    let mut d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![transport(&c, &credentials, &agent)], 1);
     assert!(deliver(&mut d, vec![row(b"{\"a\":1}")]).unwrap().is_empty());
     let (head, body) = served.join().unwrap().remove(0);
     assert!(head.starts_with("post /v1/input "), "{head}");
@@ -455,7 +473,7 @@ fn a_redirect_stalls_rather_than_being_followed() {
     let (url, served) = answering(1, "301 Moved Permanently\r\nLocation: /elsewhere\r\n");
     let c = config(&url, RequestBody::Lines);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let mut d = HttpDestination::new(transport(&c, &[], &agent), Post::new(&c));
+    let mut d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![transport(&c, &[], &agent)], 1);
     let err = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
     assert!(err.message.contains("HTTP 301"), "{}", err.message);
     assert_eq!(
@@ -482,7 +500,16 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("dd".to_string(), 1, "k-123\n".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&DestinationKind::Http(c), 0, "d", metrics, &secrets, None) else {
+    let Err(e) = smeltr::io::build_destination(
+        &smeltr::io::settings::DestinationConfig {
+            stall_after: Duration::from_secs(5),
+            ..crate::harness::destination(DestinationKind::Http(c))
+        },
+        &crate::harness::queue_account(),
+        metrics,
+        &secrets,
+        None,
+    ) else {
         panic!("a header value holding a line break must not build");
     };
     assert!(
@@ -491,4 +518,24 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
         e.message
     );
     assert!(!e.message.contains("k-123"), "{}", e.message);
+}
+
+/// A delivery unit takes its requests' copies of each row at what the row adds to a request: text in a JSON array is
+/// escaped, so a row of control characters adds six times its bytes and three more.
+#[test]
+fn a_delivery_unit_takes_each_rows_copies_at_what_it_adds_to_a_request() {
+    let mut c = config("http://unused", RequestBody::JsonArray);
+    c.payload = Payload::text("message");
+    let (t, _) = scripted(&[]);
+    let d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![t], 1);
+    let text = sent_as(&c, c.payload.clone(), &[1; 10]);
+    let cost = d
+        .sending_cost()
+        .expect("a destination that sends requests counts their copies");
+    // Each byte as `\u0001`, the quotes around them, and the separator.
+    let adds = 6 * 10 + 2 + 1;
+    // The row's item holds it too, beside each copy of the body.
+    let copies = <Post as smeltr::io::http::Protocol>::COPIES + 1;
+    let taken = cost(&[text]);
+    assert!(taken >= copies * adds, "{taken} < {}", copies * adds);
 }

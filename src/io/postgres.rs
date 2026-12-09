@@ -31,16 +31,18 @@ use tokio_postgres::{Client, Column, Config, NoTls, Row};
 use tokio_rustls::TlsConnector;
 
 use super::IoError;
-use super::sql::{Dialect, Statement, quote};
+use super::sql::{Dialect, Statement};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, MAX_RESULT_BYTES, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, held, text_at, too_large,
+    AsText, CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, DriverGrant, Encrypted, Failure, Rows,
+    STATEMENT_MARGIN, Shell, Verdict, cast_unreadable, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
-use crate::core::variant;
+use crate::core::variant::{self, Encoded};
+use crate::format::bytes_text::BytesForm;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::plan::topology::{HeldSecrets, SecretRef, Tls};
 
 type BoxError = Box<dyn StdError + Sync + Send>;
 
@@ -58,8 +60,6 @@ pub struct PostgresConnection {
     pub user: String,
     pub password: Option<SecretRef>,
     pub encrypted: Encrypted,
-    /// The TLS it speaks, under `Encrypted::Require`.
-    pub tls: Option<Tls>,
 }
 
 pub struct PostgresDriver {
@@ -68,7 +68,7 @@ pub struct PostgresDriver {
 
 /// What `connect` takes: the config, password resolved, and the TLS it connects under (`None` under `Encrypted::Disable`).
 #[derive(Clone)]
-pub struct Opening {
+pub(crate) struct Opening {
     config: Config,
     tls: Option<rustls::ClientConfig>,
 }
@@ -87,8 +87,12 @@ fn failed(e: tokio_postgres::Error) -> Failure {
 
 impl PostgresDriver {
     /// Resolves the password from `secrets` now (an absent secret is an IoError, never an unauthenticated try);
-    /// connects lazily on first use and again after a broken connection.
-    pub fn new(connection: PostgresConnection, secrets: &HeldSecrets) -> Result<PostgresDriver, IoError> {
+    /// connects lazily on first use and again after a broken connection, over `tls` when the connection is encrypted.
+    pub fn new(
+        connection: PostgresConnection,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+    ) -> Result<PostgresDriver, IoError> {
         let mut config = Config::new();
         config
             .host(&connection.host)
@@ -107,7 +111,7 @@ impl PostgresDriver {
             }
             Encrypted::Require => {
                 config.ssl_mode(SslMode::Require);
-                Some(super::objects::client_config(connection.tls.as_ref(), secrets)?)
+                Some(super::objects::client_config(tls, secrets)?)
             }
         };
         Ok(PostgresDriver {
@@ -165,11 +169,11 @@ impl Driver for PostgresDriver {
         Dialect::Postgres
     }
 
-    fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
+    fn run(&mut self, statement: &Statement, values: &[Value], held: &DriverGrant) -> Result<Rows, String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |client| {
-            let (sql, values) = (sql.clone(), values.clone());
+            let (sql, values, held) = (sql.clone(), values.clone(), held.share());
             Box::pin(async move {
                 let tx = client
                     .build_transaction()
@@ -180,7 +184,8 @@ impl Driver for PostgresDriver {
                 // Prepared through the extended protocol, which takes exactly one statement: a second one smuggled
                 // into the query is refused here, before anything runs.
                 let mut prepared = tx.prepare(&sql).await.map_err(failed)?;
-                let cast = cast_unreadable(&sql, prepared.columns());
+                let columns = prepared.columns().iter().map(|c| (c.name().into(), as_text(c.type_())));
+                let cast = cast_unreadable(&sql, Dialect::Postgres, columns);
                 if let Some((cast_sql, _)) = &cast {
                     prepared = tx.prepare(cast_sql).await.map_err(failed)?;
                 }
@@ -189,22 +194,21 @@ impl Driver for PostgresDriver {
                 let found = tx.query_raw(&prepared, bound(&params)).await.map_err(failed)?;
                 let mut found = std::pin::pin!(found);
                 let mut rows = Vec::new();
-                let mut bytes = 0;
+                let mut held = held.attempt();
                 while let Some(row) = found.next().await {
                     let row = read_row(&row.map_err(failed)?)?;
-                    bytes += held(&row);
-                    if bytes > MAX_RESULT_BYTES {
-                        return Err(Failure::from(too_large()));
-                    }
+                    held.hold(&row).await?;
                     rows.push(row);
                 }
                 let columns = prepared.columns().iter().map(|c| c.name().to_string()).collect();
                 tx.commit().await.map_err(failed)?;
-                Ok(Rows {
+                let rows = Rows {
                     columns,
                     rows,
                     as_text: cast.into_iter().flatten().collect(),
-                })
+                };
+                held.answered();
+                Ok(rows)
             })
         })
     }
@@ -270,7 +274,7 @@ impl Driver for PostgresDriver {
                     Some([Value::Json(plan)]) => plan.clone(),
                     _ => return Err("EXPLAIN returned no plan".to_string().into()),
                 };
-                let mut scans = scans(&plan);
+                let mut scans = scans(plan.get());
                 // A scan's own estimate is what passes its filter; the relation's size is what it reads.
                 for scan in &mut scans {
                     if let Some(schema) = &scan.schema {
@@ -288,8 +292,8 @@ impl Driver for PostgresDriver {
                 tx.commit().await.map_err(failed)?;
                 Ok(Verdict::of(
                     scans.iter().map(Scan::read),
-                    indexes(&plan),
-                    returned(&plan),
+                    indexes(plan.get()),
+                    returned(plan.get()),
                 ))
             })
         })
@@ -555,32 +559,13 @@ fn readable(ty: &Type) -> bool {
     }
 }
 
-/// `sql` reading each column of a type smeltr cannot read as its text, or None when it reads every column. A
-/// query's own types are the user's to choose, and `SELECT *` takes whatever the table holds; text keeps the value.
-fn cast_unreadable(sql: &str, columns: &[Column]) -> Option<(String, Vec<String>)> {
-    let mut names = std::collections::HashSet::new();
-    // Two columns of one name cannot be named apart; the poll refuses them, saying so, without the cast.
-    if columns.iter().all(|c| readable(c.type_())) || !columns.iter().all(|c| names.insert(c.name())) {
-        return None;
+/// How a column of type `ty` is read as its text, when smeltr cannot read the type: as PostgreSQL prints it.
+fn as_text(ty: &Type) -> Option<AsText> {
+    if readable(ty) {
+        None
+    } else {
+        Some(|q| format!("{q}::text"))
     }
-    let rest = sql.strip_prefix("SELECT *")?;
-    let list: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let name = quote(Dialect::Postgres, c.name());
-            if readable(c.type_()) {
-                format!("q.{name}")
-            } else {
-                format!("q.{name}::text AS {name}")
-            }
-        })
-        .collect();
-    let cast = columns
-        .iter()
-        .filter(|c| !readable(c.type_()))
-        .map(|c| c.name().to_string())
-        .collect();
-    Some((format!("SELECT {}{rest}", list.join(", ")), cast))
 }
 
 /// Types whose binary form is their text.
@@ -909,26 +894,20 @@ fn numeric_bytes(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn uuid_text(raw: [u8; 16]) -> String {
-    let mut text = String::with_capacity(36);
-    for (i, b) in raw.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        write!(text, "{b:02x}").expect("writing to a String");
-    }
-    text
+    let hex = BytesForm::Hex.text(&raw);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     let hex: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, pair) in hex.chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
+    BytesForm::Hex.bytes(&hex)?.try_into().ok()
 }
 
 /// An inet or cidr as PostgreSQL prints it: the address, and its prefix length where it is not the whole address
@@ -1123,7 +1102,7 @@ fn encode(number: usize, ty: &Type, value: &Value) -> Result<Vec<u8>, BoxError> 
     } else if *ty == Type::JSON || *ty == Type::JSONB {
         let mut text = Vec::new();
         match value {
-            Value::Json(j) => crate::io::values::json_text(j, &mut text),
+            Value::Json(j) => crate::io::values::json_text(j.get(), &mut text),
             _ => return Err(cannot()),
         }
         // jsonb's binary form is a version byte, 1, then the text.
@@ -1175,7 +1154,7 @@ impl Scan {
 }
 
 /// The number at `key` in the plan node `node`.
-fn number_at(node: &[u8], key: &str) -> Option<f64> {
+fn number_at(node: Encoded, key: &str) -> Option<f64> {
     match variant::read(variant::member(node, key)?) {
         variant::Value::I64(i) => Some(i as f64),
         variant::Value::F64(f) => Some(f),
@@ -1184,7 +1163,7 @@ fn number_at(node: &[u8], key: &str) -> Option<f64> {
 }
 
 /// The elements of the list `list`, none where it is no list.
-fn items(list: Option<&[u8]>) -> impl Iterator<Item = &[u8]> {
+fn items(list: Option<Encoded>) -> impl Iterator<Item = Encoded> {
     list.and_then(|l| match variant::read(l) {
         variant::Value::Array(items) => Some(items),
         _ => None,
@@ -1193,34 +1172,39 @@ fn items(list: Option<&[u8]>) -> impl Iterator<Item = &[u8]> {
     .flatten()
 }
 
-/// Every sequential scan in `EXPLAIN (FORMAT JSON)` output, at any depth, with the planner's row estimate.
-fn scans(explained: &[u8]) -> Vec<Scan> {
-    fn walk(node: &[u8], found: &mut Vec<Scan>) {
-        if text_at(node, "Node Type") == Some("Seq Scan")
-            && let Some(name) = text_at(node, "Relation Name")
-        {
-            found.push(Scan {
-                schema: text_at(node, "Schema").map(str::to_string),
-                name: name.to_string(),
-                rows: number_at(node, "Plan Rows").map_or(0, |r| r as u64),
-            });
-        }
+/// Every node of each plan in `EXPLAIN (FORMAT JSON)` output, each before the nodes under it.
+fn plan_nodes(explained: Encoded) -> Vec<Encoded> {
+    fn walk<'e>(node: Encoded<'e>, nodes: &mut Vec<Encoded<'e>>) {
+        nodes.push(node);
         for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
+            walk(child, nodes);
         }
     }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
-        }
+    let mut nodes = Vec::new();
+    for plan in items(Some(explained)).filter_map(|statement| variant::member(statement, "Plan")) {
+        walk(plan, &mut nodes);
     }
-    found
+    nodes
+}
+
+/// Every sequential scan in `EXPLAIN (FORMAT JSON)` output, at any depth, with the planner's row estimate.
+fn scans(explained: Encoded) -> Vec<Scan> {
+    (plan_nodes(explained).into_iter())
+        .filter(|&node| text_at(node, "Node Type") == Some("Seq Scan"))
+        .filter_map(|node| {
+            Some(Scan {
+                schema: text_at(node, "Schema").map(str::to_string),
+                name: text_at(node, "Relation Name")?.to_string(),
+                rows: number_at(node, "Plan Rows").map_or(0, |r| r as u64),
+            })
+        })
+        .collect()
 }
 
 /// Each index `EXPLAIN (FORMAT JSON)` output reads through, by name, in plan order, once.
-fn indexes(explained: &[u8]) -> Vec<String> {
-    fn walk(node: &[u8], found: &mut Vec<String>) {
+fn indexes(explained: Encoded) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for node in plan_nodes(explained) {
         let reads_index = matches!(
             text_at(node, "Node Type"),
             Some("Index Scan" | "Index Only Scan" | "Bitmap Index Scan")
@@ -1231,21 +1215,12 @@ fn indexes(explained: &[u8]) -> Vec<String> {
         {
             found.push(name.to_string());
         }
-        for child in items(variant::member(node, "Plans")) {
-            walk(child, found);
-        }
-    }
-    let mut found = Vec::new();
-    for statement in items(Some(explained)) {
-        if let Some(plan) = variant::member(statement, "Plan") {
-            walk(plan, &mut found);
-        }
     }
     found
 }
 
 /// The planner's estimate of the rows the statement returns: its top node's.
-fn returned(explained: &[u8]) -> u64 {
+fn returned(explained: Encoded) -> u64 {
     (items(Some(explained)).next())
         .and_then(|statement| variant::member(statement, "Plan"))
         .and_then(|plan| number_at(plan, "Plan Rows"))
@@ -1255,13 +1230,30 @@ fn returned(explained: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::variant::EncodedBuf;
 
     /// `explained` as a plan reads, in `core::variant`'s encoding.
-    fn plan(explained: serde_json::Value) -> Vec<u8> {
+    fn plan(explained: serde_json::Value) -> EncodedBuf {
         match crate::io::values::json(&serde_json::to_vec(&explained).unwrap()).unwrap() {
             Value::Json(plan) => plan,
             other => panic!("not JSON: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_column_smeltr_cannot_read_is_read_as_its_text() {
+        let sql = "SELECT * FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10";
+        let columns = [
+            ("id".into(), as_text(&Type::INT8)),
+            ("spot".into(), as_text(&Type::POINT)),
+        ];
+        let (cast, names) = cast_unreadable(sql, Dialect::Postgres, columns.clone()).unwrap();
+        assert_eq!(
+            cast,
+            "SELECT q.\"id\", q.\"spot\"::text AS \"spot\" FROM (\nSELECT * FROM t\n) AS q\nLIMIT 10"
+        );
+        assert_eq!(names, ["spot"]);
+        assert_eq!(cast_unreadable(sql, Dialect::Postgres, columns[..1].to_vec()), None);
     }
 
     /// A self-signed certificate signed with `algorithm`, as DER.
@@ -1400,6 +1392,8 @@ mod tests {
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let bytes = encode(1, &Type::UUID, &Value::Str(id.into())).unwrap();
         assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
+        let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(encode(1, &Type::UUID, &Value::Str(signed.into())).is_err());
         assert!(encode(1, &Type::NUMERIC, &Value::Str("x".into())).is_err());
         assert_eq!(
             numeric_text(&encode(1, &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),
@@ -1536,7 +1530,7 @@ mod tests {
                 }]
             }
         }]));
-        let found = scans(&explained);
+        let found = scans(explained.get());
         assert_eq!(found.len(), 3);
         assert_eq!(
             Verdict::of(found.iter().map(Scan::read), Vec::new(), 100),
@@ -1573,12 +1567,12 @@ mod tests {
                 }]
             }
         }]));
-        assert!(scans(&explained).is_empty());
+        assert!(scans(explained.get()).is_empty());
         assert_eq!(
             Verdict::of(
-                scans(&explained).iter().map(Scan::read),
-                indexes(&explained),
-                returned(&explained)
+                scans(explained.get()).iter().map(Scan::read),
+                indexes(explained.get()),
+                returned(explained.get())
             ),
             Verdict::Indexed {
                 indexes: vec!["orders_pkey".into(), "lines_order".into()],

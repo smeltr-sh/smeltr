@@ -147,7 +147,8 @@ pub async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Qu
 
 // -- locking ------------------------------------------------------------
 
-/// Lock a test, or replace one under the same id, holding what a run of it makes now on the branch. What it expects is
+/// Lock a test, or replace one under the same id, holding what the preview on screen shows: a run of the branch, which
+/// the editor saved before it locks, over the sample's instant, as the preview ran. What it expects is
 /// committed, which is what makes "change the config or change the test" a decision a reviewer sees rather than a
 /// silent edit.
 pub async fn put_test(
@@ -172,20 +173,6 @@ pub async fn put_test(
                 &actor,
             )
         })
-    })
-    .await
-}
-
-/// What locking `lock` on the branch would hold, written nowhere: what the lock page shows before it locks.
-pub async fn preview_lock(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<BranchQuery>,
-    Json(lock): Json<Lock>,
-) -> Envelope<Locked> {
-    blocking_answer(move || {
-        config_api::Reading::open(q.name(), &area)
-            .and_then(|reading| locked_on(&reading, &lock))
-            .into()
     })
     .await
 }
@@ -372,12 +359,13 @@ fn run_in(
         None
     };
     let impact = if let Some(deployed) = &deployed {
+        let files_changed = lookup_files_changed(deployed, &reading, &exec_file, shared_raw.as_ref())?;
         match &shared_raw {
-            None => config_file::pipelines_touched(&deployed.raw().file, &exec_file),
+            None => config_file::pipelines_touched(&deployed.raw().file, &exec_file, &files_changed),
             Some(shared) => {
                 let shared_before = deployed.sibling(config_file::SHARED_DIR)?.raw();
                 let deployed_file = smeltr::leader::map::merged_file(&shared_before, &deployed.raw(), scope);
-                let mut impact = config_file::pipelines_touched(&deployed_file, &exec_file);
+                let mut impact = config_file::pipelines_touched(&deployed_file, &exec_file, &files_changed);
                 // A shared-owned pipeline or route is concatenated into every group's merged file, so left as-is
                 // it would be reported reached once per group on top of once under `shared` itself -- an N+1 count
                 // for one change nobody locked N+1 tests against. `shared` already reports it; what a group adds
@@ -406,12 +394,13 @@ fn run_in(
     let wanted: Vec<String> = if !ids.is_empty() {
         ids
     } else if let Some(deployed) = &deployed {
+        let (mut before, mut after) = (deployed.files(), reading.files());
         listed
             .into_iter()
             .filter(|t| {
                 t.pipelines.iter().any(|p| touched_pipeline_ids.contains(p.as_str()))
                     || t.routes.iter().any(|r| touched_route_ids.contains(r.as_str()))
-                    || test_or_sample_changed(deployed, &reading, t)
+                    || test_or_sample_changed(&mut before, &mut after, t)
             })
             .map(|t| t.id)
             .collect()
@@ -420,8 +409,10 @@ fn run_in(
     };
 
     let mut results = Vec::with_capacity(wanted.len());
+    // One read of the tree for every test: each directory is decoded once, not once per test.
+    let mut files = reading.files();
     for id in wanted {
-        let test = match config_file::read_test(&mut reading.files(), &id) {
+        let test = match config_file::read_test(&mut files, &id) {
             Ok(Some(test)) => test,
             Ok(None) => {
                 results.push(TestResult {
@@ -448,7 +439,7 @@ fn run_in(
                 continue;
             }
         };
-        results.push(run_one(&test, scope, &config, &mut reading.files(), &declared_at));
+        results.push(run_one(&test, scope, &config, &mut files, &declared_at));
     }
     Ok((results, impact))
 }
@@ -484,13 +475,16 @@ pub fn failing_at(data_dir: &Path, commit: &str) -> Vec<FailingTest> {
 
 /// What a failed verdict comes to, in a few words: that the sample changed, or the row where the run first differs.
 fn failure_text(verdict: &Verdict) -> String {
-    match (&verdict.first_difference, &verdict.rows_in) {
+    match (verdict.differences.first(), &verdict.rows_in) {
         (Some(d), _) => format!("row {} differs from what it locked", d.row),
         (None, Some(rows_in)) => format!(
             "its sample held {} records when locked, now {}",
             rows_in.locked, rows_in.now
         ),
-        (None, None) => "its output differs from what it locked".to_string(),
+        (None, None) => match verdict.retyped.first() {
+            Some(r) => format!("its field {} was {} when locked, now {}", r.field, r.locked, r.now),
+            None => "its output differs from what it locked".to_string(),
+        },
     }
 }
 
@@ -498,16 +492,54 @@ fn failure_text(verdict: &Verdict) -> String {
 /// only re-locks a test, reaches no pipeline, yet it is exactly what that test checks. The files compare as stored, so
 /// one new on the branch counts, and so does an unreadable one whose bytes changed.
 fn test_or_sample_changed(
-    deployed: &config_api::Reading,
-    branch: &config_api::Reading,
+    deployed: &mut dyn config_file::FileSet,
+    branch: &mut dyn config_file::FileSet,
     test: &config_file::TestSummary,
 ) -> bool {
-    use config_file::FileSet;
-    let differs = |path: Result<String, config_file::BundleError>| match path {
-        Ok(path) => deployed.files().read(&path).ok() != branch.files().read(&path).ok(),
+    let mut differs = |path: Result<String, config_file::BundleError>| match path {
+        Ok(path) => file_differs(deployed, branch, &path),
         Err(_) => true,
     };
     differs(config_file::sample_path(&test.sample)) || differs(config_file::test_path(&test.id))
+}
+
+/// Whether the bytes committed at `path` differ between the deployed tree and the branch. For a lookup file the GUI
+/// uploaded or saved, those bytes are its pointer, which changes with the file's content, so no table is read.
+fn file_differs(deployed: &mut dyn config_file::FileSet, branch: &mut dyn config_file::FileSet, path: &str) -> bool {
+    deployed.read(path).ok() != branch.read(path).ok()
+}
+
+/// The lookup tables in `file` whose file differs between `deployed` and `branch`, each read from the area that
+/// declares it: `shared/` for a table `shared` holds.
+fn lookup_files_changed(
+    deployed: &config_api::Reading,
+    branch: &config_api::Reading,
+    file: &config_file::FileConfig,
+    shared: Option<&config_file::RawBundle>,
+) -> Result<HashSet<String>, Refusal> {
+    let shared_ids: HashSet<&str> = shared
+        .map(|s| s.file.lookup_tables.iter().map(|t| t.id.as_str()).collect())
+        .unwrap_or_default();
+    let (shared_before, shared_after) = (
+        deployed.sibling(config_file::SHARED_DIR)?,
+        branch.sibling(config_file::SHARED_DIR)?,
+    );
+    let (mut own_before, mut own_after) = (deployed.files(), branch.files());
+    let (mut shared_before, mut shared_after) = (shared_before.files(), shared_after.files());
+    Ok(file
+        .lookup_tables
+        .iter()
+        .filter(|t| {
+            let Some(path) = t.source.file() else {
+                return false;
+            };
+            match shared_ids.contains(t.id.as_str()) {
+                true => file_differs(&mut shared_before, &mut shared_after, path),
+                false => file_differs(&mut own_before, &mut own_after, path),
+            }
+        })
+        .map(|t| t.id.clone())
+        .collect())
 }
 
 /// [`run_test`] over the sample `files` holds for it.
@@ -616,6 +648,19 @@ mod tests {
         );
     }
 
+    /// Test `id`, locking `fields` on every row `run` made, as locking it from the preview does.
+    fn locking(id: &str, pipeline: Option<&str>, sample: &str, fields: &[&str], run: &config_file::Run) -> TestDto {
+        let lock = Lock {
+            name: id.to_string(),
+            pipeline: pipeline.map(str::to_string),
+            sample: sample.to_string(),
+            fields: Some(fields.iter().map(|f| f.to_string()).collect()),
+            rows: None,
+        };
+        let locked = lock.locked(1, run);
+        lock.test(id.to_string(), locked)
+    }
+
     /// `bytes` put in `repo`'s lookup store, as the pointer a commit holds for them.
     fn stored(repo: &std::path::Path, bytes: &[u8]) -> Vec<u8> {
         let mut incoming = smeltr::lookup::store::Incoming::new(repo).unwrap();
@@ -671,8 +716,7 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             source: source.map(str::to_string),
-            records: vec![smeltr::io::raw_object("{}".to_string())],
-            columns: Vec::new(),
+            table: smeltr::heartbeat::CaptureBatch::pasted(vec![smeltr::io::raw_object("{}".to_string())]),
         }
     }
 
@@ -685,21 +729,10 @@ mod tests {
         let at = config_file::BundleAt::Dir(dir.clone());
         let declared_at = crate::single_origin_declared_at(ROUTED_CONFIG, &at);
 
-        let made = run_route_actual(ROUTED_CONFIG, 0, declared_at.clone(), sample.clone())
+        let run = run_route_actual(ROUTED_CONFIG, declared_at.clone(), sample.clone())
             .expect("the route preview runs cleanly");
-        assert_eq!(made.len(), 1, "one record through one route producing one document");
-        let fields = vec!["seen".to_string()];
-
-        let mut test = TestDto {
-            id: "routes-it".to_string(),
-            name: "routes it".to_string(),
-            pipeline: None,
-            sample: sample.id.clone(),
-            locked_at: 0,
-            rows_in: 1,
-            rows: made.iter().map(|m| m.cut(&fields)).collect(),
-            fields,
-        };
+        assert_eq!(run.made.len(), 1, "one record through one route producing one document");
+        let mut test = locking("routes-it", None, &sample.id, &["seen"], &run);
 
         let passing = run_one(
             &test,
@@ -709,7 +742,7 @@ mod tests {
             &declared_at,
         );
         let verdict = passing.verdict.expect("the route preview runs cleanly");
-        assert!(verdict.passed, "{:?}", verdict.first_difference);
+        assert!(verdict.passed, "{:?}", verdict.differences);
         assert_eq!(passing.pipeline, None, "an end-to-end test names no pipeline");
         assert_eq!(passing.area, "west", "the area it was run in travels with the result");
 
@@ -731,10 +764,7 @@ mod tests {
         assert_eq!(verdict.rows_in, Some(config_file::RowsIn { locked: 2, now: 1 }));
 
         // What was locked no longer describes what a run produces.
-        test.rows[0].values = Some(serde_json::Map::from_iter([(
-            "seen".to_string(),
-            serde_json::json!(false),
-        )]));
+        test.table.rows[0].values[0] = serde_json::json!(false);
         let failing = run_one(
             &test,
             "west",
@@ -744,7 +774,7 @@ mod tests {
         );
         let verdict = failing.verdict.expect("it still runs, it just no longer matches");
         assert!(!verdict.passed);
-        assert_eq!(verdict.first_difference.unwrap().row, 0);
+        assert_eq!(verdict.differences[0].row, 0);
     }
 
     /// A pipeline test checks the fields it names on its rows: what it locked passes, and a locked value the run no
@@ -757,27 +787,14 @@ mod tests {
         let at = config_file::BundleAt::Dir(dir.clone());
         let declared_at = crate::single_origin_declared_at(PIPELINE_CONFIG, &at);
 
-        let made = run_pipeline_actual(
-            "audit",
-            PIPELINE_CONFIG,
-            0,
-            declared_at.clone(),
-            &[],
-            sample.records.clone(),
-        )
-        .expect("the pipeline preview runs cleanly");
-        let fields = vec!["seen".to_string()];
-        let mut test = TestDto {
-            id: "marks-it".to_string(),
-            name: "marks it".to_string(),
-            pipeline: Some("audit".to_string()),
-            sample: sample.id.clone(),
-            locked_at: 0,
-            rows_in: 1,
-            rows: made.iter().map(|m| m.cut(&fields)).collect(),
-            fields,
-        };
-        assert_eq!(test.rows[0].values.as_ref().unwrap()["seen"], serde_json::json!(true));
+        let made = run_pipeline_actual("audit", PIPELINE_CONFIG, declared_at.clone(), &sample.table)
+            .expect("the pipeline preview runs cleanly");
+        let mut test = locking("marks-it", Some("audit"), &sample.id, &["seen"], &made);
+        assert_eq!(test.table.rows[0].values, [serde_json::json!(true)]);
+        assert_eq!(
+            test.table.columns[0].ty, "bool",
+            "a field is typed as the preview typed it"
+        );
         let run = |test: &TestDto| {
             run_one(
                 test,
@@ -791,13 +808,10 @@ mod tests {
         };
         assert!(run(&test).passed);
 
-        test.rows[0].values = Some(serde_json::Map::from_iter([(
-            "seen".to_string(),
-            serde_json::json!(false),
-        )]));
+        test.table.rows[0].values[0] = serde_json::json!(false);
         let verdict = run(&test);
         assert!(!verdict.passed);
-        assert_eq!(verdict.first_difference.unwrap().row, 0);
+        assert_eq!(verdict.differences[0].row, 0);
     }
 
     /// `SampleDto.source` is `Option`, so a test naming no pipeline and a sample naming no source cannot be routed
@@ -835,23 +849,25 @@ mod tests {
             name: "dup test".to_string(),
             pipeline: Some("audit".to_string()),
             sample: sample.id.clone(),
-            locked_at: 0,
             rows_in: 1,
-            fields: vec![],
-            rows: vec![],
+            table: Default::default(),
+            shown: vec![],
         };
-        let manifest = config_file::manifest_bytes(&config_file::FileConfig {
-            version: config_file::CURRENT_VERSION,
-            sources: vec![],
-            destinations: vec![],
-            pipelines: vec![],
-            routes: vec![],
-            lookup_tables: vec![],
-            grok_patterns: vec![],
-            on_exception: None,
-            name: None,
-            schemas: vec![],
-        });
+        let manifest = config_file::manifest_bytes(
+            &config_file::FileConfig {
+                version: config_file::CURRENT_VERSION,
+                sources: vec![],
+                destinations: vec![],
+                pipelines: vec![],
+                routes: vec![],
+                lookup_tables: vec![],
+                grok_patterns: vec![],
+                on_exception: None,
+                name: None,
+                schemas: vec![],
+            },
+            config_file::CURRENT_VERSION,
+        );
 
         let mut edits = Vec::new();
         for group in ["west", "east"] {
@@ -899,8 +915,9 @@ mod tests {
     }
 
     /// A group's pipeline reads a `shared/` lookup table (`load_group_from`'s merge). A branch that edits only
-    /// `shared/lookup-tables.json` -- no file under the group's own subtree -- still has to reach that pipeline:
-    /// deployed and branch are each read with `shared/` merged in, not compared subtree-only.
+    /// `shared/lookup-tables.json` -- no file under the group's own subtree -- must still reach that pipeline:
+    /// deployed and branch are each read with `shared/` merged in, not compared subtree-only. So does a branch that
+    /// edits only the table's file.
     #[test]
     fn a_branch_editing_only_shared_reaches_a_group_pipeline_that_reads_it() {
         use smeltr::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
@@ -914,10 +931,10 @@ mod tests {
         let table = |delimiter: &str| config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: delimiter.to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()
@@ -945,12 +962,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],
@@ -996,6 +1009,24 @@ mod tests {
             }],
             "west's own files didn't change, but the shared table its pipeline reads did: {impact:?}"
         );
+
+        // `rows` edits only the table's file, at the same path, as the Lookup tables page saves edited rows.
+        let rows = git::FileEdit {
+            path: format!("{}/lookups/geo.csv", config_file::SHARED_DIR),
+            content: Some(stored(&repo, b"city_id,country\n1,CA\n")),
+        };
+        git::commit_edits(&repo, "rows", &parent, None, &[rows], "edit a row", &Actor::system()).unwrap();
+        let (_, impact) = run_on_branch(&data, "rows", "west", vec![], true).expect("west reads");
+        assert_eq!(
+            impact.pipelines,
+            vec![Reached {
+                id: "audit".to_string(),
+                reasons: vec![Reason::ReadsTable {
+                    table: "geo".to_string()
+                }],
+            }],
+            "only the table's file changed: {impact:?}"
+        );
     }
 
     /// A locked test on a group's pipeline that reads a `shared/` lookup table runs against the merged config, not
@@ -1016,10 +1047,10 @@ mod tests {
         let shared = config_file::FileConfig {
             lookup_tables: vec![LookupTableDto {
                 id: "geo".to_string(),
+                fields: Vec::new(),
                 source: LookupSourceDto::Csv {
-                    path: "lookups/geo.csv".to_string(),
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()
@@ -1047,12 +1078,8 @@ mod tests {
                         match_kind: MatchKindDto::Exact,
                         multiplicity: Default::default(),
                         key_column: "city_id".to_string(),
-                        outputs: vec![config_file::LookupOutputDto {
-                            source: "country".to_string(),
-                            field: "country".to_string(),
-                            default: None,
-                            ty: None,
-                        }],
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
                     },
                 ],
                 produces: vec![],
@@ -1066,10 +1093,9 @@ mod tests {
             name: "audit test".to_string(),
             pipeline: Some("audit".to_string()),
             sample: sample.id.clone(),
-            locked_at: 0,
             rows_in: 1,
-            fields: vec![],
-            rows: vec![],
+            table: Default::default(),
+            shown: vec![],
         };
         let fixture_files = vec![
             git::FileEdit {
@@ -1115,13 +1141,15 @@ mod tests {
             name: id.to_string(),
             pipeline: Some(pipeline.to_string()),
             sample: sample.id.clone(),
-            locked_at: 0,
             rows_in: 1,
-            fields: vec![],
             // The pipeline keeps the one record, so locking it dropped is a lock it no longer matches.
-            rows: vec![config_file::Outcome {
+            table: smeltr::heartbeat::CaptureBatch {
+                columns: vec![],
+                rows: vec![Default::default()],
+            },
+            shown: vec![config_file::Shown {
                 row: 0,
-                values: None,
+                dropped: true,
                 sent: None,
             }],
         };
@@ -1239,10 +1267,9 @@ mod tests {
             name: format!("{} test", sample.id),
             pipeline: Some("audit".to_string()),
             sample: sample.id.clone(),
-            locked_at: 0,
             rows_in: 1,
-            fields: vec![],
-            rows: vec![],
+            table: Default::default(),
+            shown: vec![],
         };
         let file_edit = |path: String, content: Vec<u8>| git::FileEdit {
             path: format!("groups/west/{path}"),
@@ -1271,7 +1298,7 @@ mod tests {
 
         // `work` adds a record to `edited`, rewrites `broken` and changes nothing else.
         let mut edited = one_record_sample("edited", None);
-        edited.records.push(edited.records[0].clone());
+        edited.table.rows.push(edited.table.rows[0].clone());
         let edits = vec![
             file_edit(
                 config_file::sample_path(&edited.id).unwrap(),
@@ -1318,10 +1345,9 @@ mod tests {
             name: "west test".to_string(),
             pipeline: Some("audit".to_string()),
             sample: sample.id.clone(),
-            locked_at: 0,
             rows_in: 1,
-            fields: vec![],
-            rows: vec![],
+            table: Default::default(),
+            shown: vec![],
         };
         let files = vec![
             git::FileEdit {

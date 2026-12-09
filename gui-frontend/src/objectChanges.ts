@@ -13,15 +13,19 @@ import {
   type ConfigSection,
   type FileConfigDto,
   type Outcome,
+  type HeldRecord,
   type SampleDto,
+  type SampleRecordDto,
   type TestDto,
+  testOutcomes,
   type TestResult,
   type TestSummary,
   type UndoTarget,
 } from './api';
+import { tableRecords } from './capture';
 import { diffObjects, type DiffEntry } from './diff';
 import { count } from './time';
-import { stepParts, stepSummary, stepsFromDto } from './pipeline';
+import { partsWidth, stepParts, stepSummary, stepsFromDto, type Step } from './pipeline';
 import type { PipelineNames } from './pipelineNames';
 import { bundleRoutes } from './routeFlow';
 
@@ -136,7 +140,9 @@ export interface StepChange {
   position?: number;
   /** It runs in another order against the steps around it. */
   moved?: true;
-  /** A changed step's parts (`stepPartsOf`), before against after, where any of them changed. */
+  /** The step's parts (`stepPartsOf`). An added step's parts are all marked added and a removed step's all removed.
+   * A changed step has every part, before against after, when any part changed (the view folds the unchanged ones),
+   * and none otherwise. */
   parts?: DiffLine[];
   /** An `if` step's branches, compared the same way. */
   then?: StepChange[];
@@ -345,12 +351,6 @@ export function stepLine(raw: Record<string, unknown>, pipelineNames: PipelineNa
   switch (raw.type) {
     case 'code':
       return oneLine(str('body'));
-    case 'lookup': {
-      const outputs = Array.isArray(raw.outputs)
-        ? raw.outputs.map((o) => (isRecord(o) && typeof o.field === 'string' ? o.field : '…'))
-        : [];
-      return `${str('table') || '…'}  ${str('input') || '…'} → ${outputs.join(', ') || '…'}`;
-    }
     case 'drop':
       return oneLine(str('condition'));
     case 'if':
@@ -366,14 +366,29 @@ export function stepLine(raw: Record<string, unknown>, pipelineNames: PipelineNa
   }
 }
 
-/** A step's parts as `stepParts` names them, or its one line where this GUI
- * cannot model it. */
-function stepPartsOf(raw: Record<string, unknown>, pipelineNames: PipelineNames): string[] {
+/** The step as the editor models it, or null where this GUI cannot model it. */
+function modeled(raw: Record<string, unknown>): Step | null {
   try {
-    return stepParts(stepsFromDto([raw])[0], pipelineNames);
+    return stepsFromDto([raw])[0];
   } catch {
-    return [stepLine(raw, pipelineNames)];
+    return null;
   }
+}
+
+/** A step's parts as `stepParts` gives them, lined up to `width`, or its one
+ * line where this GUI cannot model it. */
+function stepPartsOf(
+  raw: Record<string, unknown>,
+  pipelineNames: PipelineNames,
+  width: number,
+): string[] {
+  const step = modeled(raw);
+  return step ? stepParts(step, pipelineNames, width) : [stepLine(raw, pipelineNames)];
+}
+
+/** The width that lines up the parts of `raws`, the old and the new step alike (`partsWidth`). */
+function widthOf(...raws: Record<string, unknown>[]): number {
+  return partsWidth(raws.map(modeled).filter((s) => s !== null));
 }
 
 function stepType(raw: Record<string, unknown>): string {
@@ -408,7 +423,7 @@ function stepEntry(
 /** A step with nothing to compare against: every branch step takes its status. */
 function whole(
   raw: Record<string, unknown>,
-  status: Status,
+  status: 'added' | 'removed',
   pipelineNames: PipelineNames,
   position?: number,
 ): StepChange {
@@ -418,7 +433,12 @@ function whole(
           .filter(isRecord)
           .map((s) => whole(s, status, pipelineNames))
       : undefined;
-  return stepEntry(raw, status, position, branch('then'), branch('else'), pipelineNames);
+  const entry = stepEntry(raw, status, position, branch('then'), branch('else'), pipelineNames);
+  entry.parts = stepPartsOf(raw, pipelineNames, widthOf(raw)).map((text) => ({
+    kind: status,
+    text,
+  }));
+  return entry;
 }
 
 /** One list of steps against another, in the order `after` runs them, each
@@ -474,7 +494,11 @@ export function compareSteps(
       names.after,
     );
     if (moved) entry.moved = true;
-    const parts = lineDiff(stepPartsOf(old, names.before), stepPartsOf(step, names.after));
+    const width = widthOf(old, step);
+    const parts = lineDiff(
+      stepPartsOf(old, names.before, width),
+      stepPartsOf(step, names.after, width),
+    );
     if (parts.some((p) => p.kind !== 'same')) entry.parts = parts;
     out.push(entry);
   });
@@ -636,7 +660,7 @@ function present(fields: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined));
 }
 
-function recordCells(record: SampleDto['records'][number], sourced: boolean): string[] {
+function recordCells(record: SampleRecordDto, sourced: boolean): string[] {
   return sourced
     ? [recordLine(record), sampleSource(record) ? JSON.stringify(sampleSource(record)) : '']
     : [recordLine(record)];
@@ -657,6 +681,13 @@ export function outcomeText(o: Outcome, routeName = (id: string) => id): string 
         .join(', ')
     : 'dropped';
   return [values, sentText(o, routeName)].filter((part) => part !== '').join(' ');
+}
+
+/** Where a test stands after its run: it failed, it could not run, or it passed. Nothing while it has not run. */
+export type Standing = 'failing' | 'error' | 'passing';
+
+export function standingOf(r: TestResult): Standing {
+  return r.error ? 'error' : r.verdict?.passed ? 'passing' : 'failing';
 }
 
 /** "dst, src on 5 rows": what a test checks. */
@@ -686,14 +717,21 @@ export function fileChange(
   if (file.kind === SAMPLES) {
     const fieldsOf = (s: SampleDto | undefined) => s && present({ name: s.name, source: s.source });
     change.fields = diffObjects(fieldsOf(file.before), fieldsOf(file.after));
-    const was = file.before?.records ?? [];
-    const now = file.after?.records ?? [];
-    const sourced = [...was, ...now].some((r) => sampleSource(r) !== undefined);
-    change.headers = sourced ? ['record', 'source fields'] : ['record'];
-    change.rows = compareRows(
-      was.map((r) => recordCells(r, sourced)),
-      now.map((r) => recordCells(r, sourced)),
-    );
+    const was = file.before ? tableRecords(file.before) : [];
+    const now = file.after ? tableRecords(file.after) : [];
+    const sourced = [...was, ...now].some((r) => sampleSource(r.record) !== undefined);
+    // A cell that failed its type reads differently from one that did not, though its text is the same.
+    const failed = [...was, ...now].some((r) => r.failed);
+    change.headers = [
+      'record',
+      ...(sourced ? ['source fields'] : []),
+      ...(failed ? ['failed'] : []),
+    ];
+    const cells = (r: HeldRecord) => [
+      ...recordCells(r.record, sourced),
+      ...(failed ? [(r.failed ?? []).join(', ')] : []),
+    ];
+    change.rows = compareRows(was.map(cells), now.map(cells));
   } else {
     const fieldsOf = (t: TestDto | undefined) =>
       t &&
@@ -702,13 +740,13 @@ export function fileChange(
         pipeline: t.pipeline,
         sample: t.sample,
         rowsIn: t.rowsIn,
-        lockedAt: t.lockedAt,
-        checks: t.fields.join(', '),
+        // With its type: a relock that changes only a type changes what the test accepts.
+        checks: t.table.columns.map((c) => `${c.name} ${c.type}`).join(', '),
       });
     change.fields = diffObjects(fieldsOf(file.before), fieldsOf(file.after));
     change.headers = ['checks'];
     const lines = (t: TestDto | undefined) =>
-      (t?.rows ?? []).map((o) => [`row ${o.row}: ${outcomeText(o, routeName)}`]);
+      (t ? testOutcomes(t) : []).map((o) => [`row ${o.row}: ${outcomeText(o, routeName)}`]);
     change.rows = compareRows(lines(file.before), lines(file.after));
   }
   change.fields = change.fields.filter((f) => f.kind !== 'unchanged');

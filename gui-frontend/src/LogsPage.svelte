@@ -26,9 +26,10 @@
   import Help from './Help.svelte';
   import {
     getLogs,
-    getClusterStatus,
+    listWorkers,
+    liveGroups,
     type LogRowDto,
-    type WorkerCredentialDto,
+    type WorkerDto,
     type WorkerGroupDto,
   } from './api';
   import { clockTime } from './time';
@@ -75,12 +76,12 @@
    * so a free-text box could only ever be right by copying an id from
    * elsewhere. A worker is never deleted, only revoked, so every id a log
    * row could carry is here once it has loaded. */
-  let workers: WorkerCredentialDto[] = $state([]);
+  let workers: Pick<WorkerDto, 'workerId' | 'revoked'>[] = $state([]);
   let groups: WorkerGroupDto[] = $state([]);
-  getClusterStatus()
-    .then((status) => {
-      workers = [...(status.workers ?? [])].sort((a, b) => a.workerId.localeCompare(b.workerId));
-      groups = [...(status.workerGroups ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  Promise.all([listWorkers(), liveGroups()])
+    .then(([known, live]) => {
+      workers = known.workers.toSorted((a, b) => a.workerId.localeCompare(b.workerId));
+      groups = live.toSorted((a, b) => a.name.localeCompare(b.name));
     })
     .catch(() => {
       // The picker degrades to "any worker"/"any group" plus whatever the
@@ -97,7 +98,7 @@
   );
 
   /** The same gap `groupOptions` closes, but reached differently: `workers`
-   * starts empty and fills once `getClusterStatus` answers, so a routed
+   * starts empty and fills once `listWorkers` answers, so a routed
    * `?worker=` opened before then -- or a roster read that fails outright --
    * would otherwise have no matching `<option>`. With none selected, the
    * browser silently picks the first (`""`), and the next `fromForm` read
@@ -292,7 +293,7 @@
         : 'Nothing has been delivered yet. A worker sends what it has said on its next heartbeat.'}
     </p>
   {:else}
-    <table>
+    <table class="readings">
       <thead>
         <tr>
           <th>when</th>
@@ -314,7 +315,7 @@
               {#if row.class}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
                 >
                   {row.class}
@@ -324,7 +325,7 @@
             <td class="mono type">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() =>
                   go({
                     ...resetCursor(filters),
@@ -340,7 +341,7 @@
               {#if row.service}
                 <button
                   type="button"
-                  class="link-button"
+                  class="link"
                   onclick={() => go({ ...resetCursor(filters), service: row.service ?? undefined })}
                 >
                   {row.service}
@@ -375,7 +376,7 @@
             <td class="mono who">
               <button
                 type="button"
-                class="link-button"
+                class="link"
                 onclick={() => go({ ...resetCursor(filters), worker: row.workerId })}
               >
                 {row.workerId}
@@ -465,20 +466,9 @@
     color: var(--ink);
     font-weight: 600;
   }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
   th,
   td {
-    text-align: left;
-    padding: 0.35rem 0.5rem;
-    border-bottom: 1px solid var(--border);
     vertical-align: top;
-  }
-  th {
-    font-weight: 600;
-    font-size: 0.85em;
   }
   .when,
   .who {

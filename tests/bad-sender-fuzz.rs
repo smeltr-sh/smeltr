@@ -10,18 +10,19 @@
 //! refused; the receiver holds to its connection limits, serves others while some connections idle or stall, never
 //! panics, and serves a fresh connection afterwards.
 
+use smeltr::core::time::now_millis;
+use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use smeltr::io::SourceRecord;
 use smeltr::io::framing::Framing;
-use smeltr::plan::topology::{
-    ApiRecords, ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, Signal,
-    SocketReceiverConfig, SourceMeta,
+use smeltr::io::settings::{
+    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, SocketReceiverConfig,
 };
+use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::Hook;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -56,14 +57,14 @@ impl Kind {
         match self {
             Kind::Http => Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Lines,
+                framing: Framing::Lines,
             }),
             Kind::Hec => Receiver::Hec(HecReceiverConfig::default()),
             Kind::Otlp => Receiver::Otlp(Signal::Logs),
             Kind::Prometheus => Receiver::Prometheus,
             Kind::Elastic => Receiver::Elastic,
             Kind::S2s => Receiver::S2s(S2sReceiverConfig::default()),
-            Kind::Syslog => Receiver::Syslog(SocketReceiverConfig {
+            Kind::Syslog => Receiver::Socket(SocketReceiverConfig {
                 framing: Framing::Syslog(None),
                 ..Default::default()
             }),
@@ -146,9 +147,12 @@ impl Kind {
             Kind::Prometheus => (SourceMeta::prometheus_receiver(), "name"),
             _ => return record.bytes().unwrap().to_vec(),
         };
+        // A request's one record, as transform decodes it.
+        let decoded = crate::harness::receiver::decoded(&meta, std::slice::from_ref(record));
+        let record = &decoded[0];
         let column = record
             .chunk
-            .column(meta.record().iter().position(|(n, _)| n == name).unwrap());
+            .column(meta.record().iter().position(|(n, _)| n.field() == Some(name)).unwrap());
         match column.constant_value() {
             Some(smeltr::core::column::Scalar::Str(s)) => s.as_bytes().to_vec(),
             _ if !column.is_valid(record.row as usize) => Vec::new(),
@@ -186,10 +190,7 @@ fn write_request(marker: &str) -> Vec<u8> {
     let mut label = Vec::new();
     field(&mut label, 1, b"__name__");
     field(&mut label, 2, marker.as_bytes());
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
+    let now = u64::try_from(now_millis()).expect("a clock after the epoch");
     let mut sample = vec![0x09];
     sample.extend(1.0f64.to_le_bytes());
     sample.push(0x10);
@@ -341,6 +342,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a connection stalled partway pauses.
 const STALL: Duration = Duration::from_millis(800);
 
+/// How long the held connections are given to be admitted before any that send open. Nothing outside the receiver
+/// sees it admit one, so this is a margin for its accept thread rather than a wait for an event.
+const ADMITTED_WITHIN: Duration = Duration::from_millis(300);
+
 /// The address senders connect from, another the receiver's networks admit, and one they do not.
 const FROM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
@@ -480,7 +485,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let token = kind.tokens().then(|| format!("tok{:x}", rng.next_u64()));
         let token = token.as_deref();
         let mut receiver_settings = kind.receiver();
-        if let (true, Receiver::Syslog(socket) | Receiver::Socket(socket)) = (networks, &mut receiver_settings) {
+        if let (true, Receiver::Socket(socket)) = (networks, &mut receiver_settings) {
             socket.allow_from = vec![
                 format!("{FROM}/32").parse().unwrap(),
                 format!("{OTHER}/32").parse().unwrap(),
@@ -489,7 +494,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let tokens: Vec<String> = token.into_iter().map(String::from).collect();
         let (mut config, secrets) =
             receiver::configured(receiver_settings, listen, tls, &tokens, "sender", 1 << 20, &pki);
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
         let mut source = receiver::opened(config, &secrets);
         let opening = kind.opening(token);
         let trusted = match tls {
@@ -551,7 +556,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         }
         // An HTTP receiver admits the connections it accepts in any order, so the held ones are let in first.
         if !held.is_empty() {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(ADMITTED_WITHIN);
         }
         let opened_at = Instant::now();
 
@@ -710,7 +715,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
             let senders: Vec<_> = (planned.iter().zip(&sent))
                 .map(|(plan, slot)| {
                     let pki = &pki;
-                    scope.spawn(move || *slot.lock().unwrap() = Some(sender::send(at, pki, &plan.connection)))
+                    scope.spawn(move || *slot.lock() = Some(sender::send(at, pki, &plan.connection)))
                 })
                 .collect();
             sender::storm(at, from, storm);
@@ -727,7 +732,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
                     let musts = musts.get_or_insert_with(|| {
                         (planned.iter().zip(&sent))
                             .flat_map(|(plan, slot)| {
-                                let sent = slot.lock().unwrap();
+                                let sent = slot.lock();
                                 let statuses = sent.as_ref().map(|s| s.statuses.clone()).unwrap_or_default();
                                 (plan.messages.iter().enumerate())
                                     .filter(|&(i, _)| match fates[&plan.messages[i].0] {
@@ -744,7 +749,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
                 },
             )
         })?;
-        let sent: Vec<sender::Sent> = sent.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+        let sent: Vec<sender::Sent> = sent.into_iter().map(|s| s.into_inner().unwrap()).collect();
         let musts = musts.unwrap_or_default();
         if let Some(m) = musts.iter().find(|m| !seen.contains(*m)) {
             return Err(format!(

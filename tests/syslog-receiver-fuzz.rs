@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use smeltr::io::framing::Framing;
+use smeltr::io::settings::{Receiver, SocketReceiverConfig, Transport};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{Receiver, SocketReceiverConfig, SourceMeta, Transport};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -112,7 +113,7 @@ fn admits(settings: &Settings) -> bool {
 }
 
 fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
-    let syslog = Receiver::Syslog(SocketReceiverConfig {
+    let syslog = Receiver::Socket(SocketReceiverConfig {
         allow_from: settings.allow_from.iter().map(|n| n.parse().unwrap()).collect(),
         transport: settings.transport,
         framing: Framing::Syslog(
@@ -120,7 +121,6 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
                 .line_breaker
                 .map(|b| smeltr::io::line_breaker::LineBreaker(regex::bytes::Regex::new(b.pattern()).unwrap())),
         ),
-        ..Default::default()
     });
     receiver::build(
         syslog,
@@ -541,11 +541,11 @@ fn datagram(rng: &mut Rng, n: usize, max: usize, label: &mut String) -> (Vec<u8>
 
 /// The records' bytes, or why one is not filed as from `remote`, by a syslog receiver.
 fn read_back(records: &[SourceRecord], remote: &str) -> Result<Vec<Vec<u8>>, String> {
-    let objects = SourceMeta::SYSLOG_RECEIVER.objects(records, Some("syslog"));
+    let objects = SourceMeta::SOCKET_RECEIVER.objects(records, Some("syslog"));
     (records.iter().zip(objects))
         .map(|(r, object)| {
             let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_string);
-            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("syslogReceiver") {
+            if text("remote").as_deref() != Some(remote) || text("type").as_deref() != Some("socketReceiver") {
                 return Err(format!("a record filed as from another: {object:?}"));
             }
             Ok(r.bytes().unwrap().to_vec())
@@ -1026,6 +1026,8 @@ fn live_senders_deliver_every_line_once_under_random_configurations() {
         }
         settings.transport = transport;
         settings.tls = tls;
+        // Real senders end each message with a newline, which a line breaker would not break at.
+        settings.line_breaker = None;
         settings.allow_from = match tls {
             tls if tls.checks_sender() && rng.chance(2) => Vec::new(),
             _ => vec![*rng.pick(&["127.0.0.0/8", "127.0.0.1/32", "0.0.0.0/0"])],

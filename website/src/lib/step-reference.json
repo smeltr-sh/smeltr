@@ -302,27 +302,18 @@
             "what": "The table column compared with the input. An MMDB table has none."
           },
           {
+            "name": "into",
+            "type": "field",
+            "absent": "the record",
+            "examples": ["owner", "source.geo"],
+            "what": "The object the outputs are written under."
+          },
+          {
             "name": "outputs",
-            "type": "list of outputs",
+            "type": "list of strings",
             "required": true,
-            "examples": [
-              [
-                {
-                  "source": "team",
-                  "field": "user_team",
-                  "default": "unknown"
-                }
-              ],
-              [
-                {
-                  "source": "risk_score",
-                  "field": "user_risk",
-                  "type": "i64",
-                  "default": "0"
-                }
-              ]
-            ],
-            "what": "Each output writes the table's `source` column, or an MMDB record's dotted path, to the record's `field`, with an optional `type` (`str` unless given) and `default` on a miss (null unless given)."
+            "examples": [["team", "risk_score"], ["team"]],
+            "what": "The table's columns, or an MMDB record's dotted paths, to write. Each is written at its own path under `into`, at the type the table gives it."
           }
         ]
       },
@@ -436,7 +427,7 @@
       {
         "name": "splitDots",
         "type": "bool",
-        "absent": "`false` for JSON and CSV, `true` for Key/value and Regex/Grok",
+        "absent": "`false` for JSON, `true` for CSV, Key/value and Regex/Grok",
         "examples": [true],
         "what": "Whether a dot in a field name nests the field."
       }

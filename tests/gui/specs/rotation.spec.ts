@@ -3,7 +3,15 @@
 // the bundle without the root that was rotated away.
 import fs from 'node:fs';
 import path from 'node:path';
-import { test, expect, claimAdmin } from '../fleet';
+import {
+  test,
+  expect,
+  claimAdmin,
+  signInThroughGui,
+  watchRequests,
+  ADMIN_PASSWORD,
+} from '../fleet';
+import { openCertificates } from '../moves/certificates';
 
 const roots = (pem: string) => pem.split('-----BEGIN CERTIFICATE-----').length - 1;
 
@@ -36,5 +44,50 @@ test('a rotation the fleet finishes leaves the leader presenting what is on disk
   expect(roots(await handed.text())).toBe(1);
   // The outgoing root leaves the worker's trust by its absence from the bundle handed whole on the next beat.
   await expect.poll(() => roots(fs.readFileSync(pinned, 'utf8')), { timeout: 30_000 }).toBe(1);
+  await api.ctx.dispose();
+});
+
+test('a cutover pressed on a rotation that was abandoned and begun again is refused', async ({
+  fleet,
+  page,
+}) => {
+  // S6
+  test.setTimeout(120_000);
+  const leader = await fleet.startLeader();
+  const api = await claimAdmin(leader);
+  // A worker gone quiet without the incoming root holds each rotation open.
+  const worker = await fleet.startWorker(leader, api, 'default', 'w-away');
+  // Its credential is saved once the leader has it on the roster; a worker pins its authority before that.
+  const enrolled = path.join(worker.dir, 'smeltr-worker-data', 'credential.token');
+  await expect.poll(() => fs.existsSync(enrolled), { timeout: 30_000 }).toBe(true);
+  await fleet.stopWorker('w-away');
+  const before = await api.get('/api/settings/tls');
+  const shown = await api.post('/api/settings/tls/rotation', { waitHours: 1 });
+
+  watchRequests(page);
+  await page.goto(leader.url);
+  await signInThroughGui(page, leader.username, ADMIN_PASSWORD);
+  const served = await openCertificates(page);
+  await expect(
+    served.getByRole('heading', { name: /^Authority rotation in progress/ }),
+  ).toBeVisible();
+  await served.getByRole('button', { name: 'Cut over now' }).click();
+
+  // Another administrator abandons the rotation on the page and begins another while the dialog is open.
+  const incoming = shown.rotation.incoming.fingerprint;
+  await api.call('DELETE', '/api/settings/tls/rotation', { incoming });
+  const open = await api.post('/api/settings/tls/rotation', { waitHours: 1 });
+  expect(open.rotation.incoming.fingerprint).not.toBe(incoming);
+
+  await page
+    .getByRole('dialog', { name: 'cut over' })
+    .getByRole('button', { name: 'Cut over now' })
+    .click();
+  await expect(page.getByRole('alert')).toContainText(
+    'not rotating to the authority this request names',
+  );
+  const after = await api.get('/api/settings/tls');
+  expect(after.rotation.incoming.fingerprint).toBe(open.rotation.incoming.fingerprint);
+  expect(after.authority.fingerprint).toBe(before.authority.fingerprint);
   await api.ctx.dispose();
 });

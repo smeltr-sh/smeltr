@@ -16,24 +16,20 @@
 //! Point it at `ES_TEST_URL`. Under `SMELTR_LIVE_TESTS=required` a
 //! missing one fails rather than skips -- see `tests/live/mod.rs`.
 
+use crate::harness::destination;
 use crate::live;
 
 use std::time::Duration;
 
 use smeltr::io::elastic::{self, Elastic};
-use smeltr::io::http::{HttpDestination, HttpTransport};
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, HttpTransport};
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
-use std::borrow::Cow;
 
-/// Hand `rows` over as one batch, posted and answered before this returns.
-fn deliver(
-    d: &mut HttpDestination<Elastic, HttpTransport>,
-    rows: &[OutgoingRecord<'_>],
-) -> Result<Vec<Rejection>, IoError> {
-    let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    Ok(d.deliver(0, Cow::Owned(rows))?.1)
+/// Hands `rows` over as one batch and waits for its outcome.
+fn deliver(d: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) -> Result<Vec<Rejection>, IoError> {
+    destination::deliver(d, rows.iter().map(OwnedRecord::from).collect())
 }
-use smeltr::plan::topology::BulkAction;
+use smeltr::io::settings::BulkAction;
 
 fn unique(prefix: &str) -> String {
     format!(
@@ -48,11 +44,9 @@ fn unique(prefix: &str) -> String {
 fn dest(url: &str, index: &str, action: BulkAction) -> HttpDestination<Elastic, HttpTransport> {
     // No identity: this Elastic cluster is plain http, and what a transport presents is nothing.
     let config = smeltr::io::http::agent_config(None, &Default::default()).expect("an agent with no identity");
-    HttpDestination::new(
-        elastic::transport(url, None, &config),
-        Elastic::new(index).with_action(action),
-    )
-    .with_stall_after(Duration::from_secs(30))
+    HttpDestinationBuilder::new(Elastic::new(index).with_action(action))
+        .with_stall_after(Duration::from_secs(30))
+        .with_senders(vec![elastic::transport(url, None, &config)], 1)
 }
 
 /// Make everything indexed so far searchable. Elasticsearch refreshes on
@@ -369,7 +363,7 @@ fn bulks_by_node(url: &str) -> std::collections::BTreeMap<String, u64> {
 fn sniffing_spreads_requests_across_a_real_clusters_nodes() {
     use smeltr::io::elastic_nodes::{Nodes, Sniffing};
     use smeltr::io::http::{Protocol, Transport};
-    use smeltr::plan::topology::Sniff;
+    use smeltr::io::settings::Sniff;
 
     let Some(url) = live::elastic("sniffing_spreads_requests_across_a_real_clusters_nodes") else {
         return;

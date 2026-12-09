@@ -27,40 +27,40 @@ use std::time::{Duration, Instant};
 
 /// One sample.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct ResourceUsage {
+pub(crate) struct ResourceUsage {
     /// CPU time used since the previous sample over the wall time between the two, as a percent
     /// of `cpu_limit_cores`. 100 means every allowed core was busy.
     ///
     /// `None` on the first sample of a process's life: a rate needs a previous reading, and
     /// reporting zero would say "idle" about a worker that has simply just started.
-    pub cpu_percent: Option<f64>,
+    pub(crate) cpu_percent: Option<f64>,
     /// How many cores `cpu_percent` is a percentage of: a container's own quota where one was
     /// found, every core the host has otherwise. Fractional under a quota, which is what a k8s
     /// `cpu: 500m` limit is.
-    pub cpu_limit_cores: f64,
+    pub(crate) cpu_limit_cores: f64,
     /// Whether `cpu_percent` is measured against a real container CPU quota. `false` means it is
     /// measured against every core the host has, which is what "100%" means on a shared or
     /// unlimited machine.
-    pub cpu_limited: bool,
-    pub memory_used_bytes: u64,
+    pub(crate) cpu_limited: bool,
+    pub(crate) memory_used_bytes: u64,
     /// What `memory_used_bytes` is measured against: a container memory limit where one was found,
     /// the host's own total otherwise. `None` only when neither could be read -- rare, and the one
     /// case a percentage cannot be shown at all.
-    pub memory_limit_bytes: Option<u64>,
+    pub(crate) memory_limit_bytes: Option<u64>,
     /// Whether `memory_limit_bytes` is a real container memory limit rather than the host's own
     /// total.
-    pub memory_limited: bool,
+    pub(crate) memory_limited: bool,
     /// Free and total bytes of the filesystem holding the worker's state directory. `None` when
     /// the filesystem would not answer. Free is what an unprivileged writer may still use, which
     /// is smaller than total minus used on a filesystem holding blocks back for root.
-    pub disk_free_bytes: Option<u64>,
-    pub disk_total_bytes: Option<u64>,
+    pub(crate) disk_free_bytes: Option<u64>,
+    pub(crate) disk_total_bytes: Option<u64>,
 }
 
 /// What a CPU rate needs between calls: the previous cumulative reading, which counter it came
 /// from, and the moment it was taken. One belongs to a worker process for its whole life, and so
 /// does the state directory whose filesystem it reports on.
-pub struct Sampler {
+pub(crate) struct Sampler {
     previous: Option<(Duration, CpuSource, Instant)>,
     carried: platform::Carried,
     /// The worker's own durable directory. A worker owns exactly one, so its filesystem is the
@@ -69,7 +69,7 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    pub fn new(state_dir: PathBuf) -> Sampler {
+    pub(crate) fn new(state_dir: PathBuf) -> Sampler {
         Sampler {
             previous: None,
             carried: Default::default(),
@@ -77,7 +77,7 @@ impl Sampler {
         }
     }
 
-    pub fn sample(&mut self) -> ResourceUsage {
+    pub(crate) fn sample(&mut self) -> ResourceUsage {
         let (cpu, memory) = platform::sample(&mut self.carried);
         let mut usage = self.record(cpu, memory);
         // Not part of `record`: a free-space reading is instantaneous, so unlike a CPU total it
@@ -143,13 +143,19 @@ impl Sampler {
 /// What this process's memory is measured against: its container's limit where one was found, the host's total
 /// otherwise. `None` when neither could be read. The same reading [`Sampler::sample`] reports, for a caller that
 /// wants the ceiling and keeps no sampler.
-pub fn memory_limit_bytes() -> Option<u64> {
+pub(crate) fn memory_limit_bytes() -> Option<u64> {
     platform::sample(&mut Default::default()).1.limit_bytes
 }
 
 /// What this process alone holds in memory, counted as [`Sampler::sample`] counts each process of the worker's tree.
-pub fn own_memory_bytes() -> u64 {
+pub(crate) fn own_memory_bytes() -> u64 {
     platform::tree_memory(&[std::process::id()])
+}
+
+/// CPU time this process has used, its reaped children's included, as [`Sampler::sample`] counts each process of the
+/// worker's tree.
+pub(crate) fn own_cpu_time() -> Option<Duration> {
+    platform::tree_cpu_time(&[std::process::id()], &mut Default::default())
 }
 
 /// Every logical core the host reports, for whichever platform found no real limit to measure
@@ -171,7 +177,9 @@ fn host_cores() -> f64 {
 fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a `statvfs` is integers, and all zeroes is a value of each.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a NUL-terminated string and `stat` a `statvfs`, and both outlive the call.
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
@@ -191,6 +199,8 @@ fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut free = 0u64;
     let mut total = 0u64;
+    // SAFETY: `wide` is a NUL-terminated string that outlives the call, and each out-pointer is a live `u64` or the
+    // null the call allows.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -244,9 +254,9 @@ mod platform {
     /// What a tree's CPU total carries between samples: nothing, since a reaped child's time
     /// moves to its parent's cutime and the tree's own counters carry it.
     #[derive(Default)]
-    pub struct Carried;
+    pub(crate) struct Carried;
 
-    pub fn sample(carried: &mut Carried) -> (CpuReading, MemoryReading) {
+    pub(crate) fn sample(carried: &mut Carried) -> (CpuReading, MemoryReading) {
         let own_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let root = Path::new(cgroup::ROOT);
@@ -322,6 +332,7 @@ mod platform {
     /// into a parent already read and is missed, which `None` reports, rather than being counted
     /// in both. `None` too when any process could not be read.
     pub(super) fn tree_cpu_time(tree: &[u32], _: &mut Carried) -> Option<std::time::Duration> {
+        // SAFETY: `sysconf` takes a number and reads no memory of this process's.
         let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         if ticks_per_second <= 0 {
             return None;
@@ -353,20 +364,19 @@ mod platform {
         tree.iter().map(|pid| process_memory(*pid)).sum()
     }
 
-    /// Anonymous and shared-memory PSS from `smaps_rollup`: file-backed pages, a mapped lookup's
-    /// included, are cache the kernel can drop, as the cgroup's working set leaves them out. A
-    /// kernel too old to split PSS gives it whole, and one older than 4.14 gives `VmRSS:`. A
-    /// process that has gone since the tree was built counts nothing.
+    /// Anonymous and shared-memory resident pages from `status`: file-backed pages, a mapped
+    /// lookup's included, are cache the kernel can drop, as the cgroup's working set leaves them
+    /// out. They are counters the kernel keeps, so reading them costs the same however large the
+    /// process. A kernel older than 4.5 gives `VmRSS:` whole. A process that has gone since the
+    /// tree was built counts nothing.
     fn process_memory(pid: u32) -> u64 {
-        let rollup = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok();
-        let field = |name: &str| rollup.as_deref().and_then(|text| status_field(text, name));
-        let kib = match (field("Pss_Anon:"), field("Pss_Shmem:")) {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+        let field = |name: &str| status.as_deref().and_then(|text| status_field(text, name));
+        let kib = match (field("RssAnon:"), field("RssShmem:")) {
             (Some(anon), shmem) => Some(anon + shmem.unwrap_or(0)),
-            (None, _) => field("Pss:"),
+            (None, _) => field("VmRSS:"),
         };
-        kib.or_else(|| read_proc_status_field(&format!("/proc/{pid}/status"), "VmRSS:"))
-            .unwrap_or(0)
-            * 1024
+        kib.unwrap_or(0) * 1024
     }
 
     fn host_memory_total() -> Option<u64> {
@@ -432,7 +442,7 @@ mod platform {
         use std::path::{Path, PathBuf};
         use std::time::Duration;
 
-        pub const ROOT: &str = "/sys/fs/cgroup";
+        pub(crate) const ROOT: &str = "/sys/fs/cgroup";
 
         /// `(used_bytes, limit_bytes, dir)`. `None` overall when no recognizable cgroup memory
         /// interface answers; `limit_bytes` alone is `None` when neither the cgroup nor any
@@ -441,7 +451,7 @@ mod platform {
         /// is this worker's alone. `own_cgroup` and `mountinfo` are this process's own
         /// `/proc/self/cgroup` and `/proc/self/mountinfo` -- read once by the caller and passed
         /// in, rather than read here, so they are one fact instead of two that could disagree.
-        pub fn memory(root: &Path, own_cgroup: &str, mountinfo: &str) -> Option<(u64, Option<u64>, PathBuf)> {
+        pub(crate) fn memory(root: &Path, own_cgroup: &str, mountinfo: &str) -> Option<(u64, Option<u64>, PathBuf)> {
             let (used, limit, dir) = if root.join("cgroup.controllers").exists() {
                 v2_memory(root, own_cgroup, mountinfo)
             } else {
@@ -464,7 +474,7 @@ mod platform {
         }
 
         /// `(cumulative CPU time, limit in cores, dir)`, on the same terms [`memory`] is.
-        pub fn cpu(root: &Path, own_cgroup: &str, mountinfo: &str) -> Option<(Duration, Option<f64>, PathBuf)> {
+        pub(crate) fn cpu(root: &Path, own_cgroup: &str, mountinfo: &str) -> Option<(Duration, Option<f64>, PathBuf)> {
             if root.join("cgroup.controllers").exists() {
                 v2_cpu(root, own_cgroup, mountinfo)
             } else {
@@ -489,7 +499,7 @@ mod platform {
         /// children at once -- except the root, which the kernel exempts from that rule -- so a
         /// worker placed there directly, sharing it with other cgroups' processes, is exactly the
         /// case this check exists to catch; v1 allows the same split at any level.
-        pub fn is_exclusive(dir: &Path, mine: &HashSet<u32>) -> bool {
+        pub(crate) fn is_exclusive(dir: &Path, mine: &HashSet<u32>) -> bool {
             let mut named_any = false;
             subtree_names_only(dir, mine, &mut named_any) && named_any
         }
@@ -723,6 +733,7 @@ mod platform {
         /// [`cap_by_cpuset`]'s no-quota branch needs a count untouched by the very restriction it
         /// is trying to detect.
         fn raw_host_cores() -> f64 {
+            // SAFETY: `sysconf` takes a number and reads no memory of this process's.
             let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
             if n > 0 { n as f64 } else { 1.0 }
         }
@@ -1449,7 +1460,7 @@ mod platform {
     /// Job-object CPU and memory limits -- what a Windows container's own limits are -- are not
     /// read yet. This measures this process's tree against the whole host, the same as any
     /// unlimited machine.
-    pub fn sample(carried: &mut Carried) -> (CpuReading, MemoryReading) {
+    pub(super) fn sample(carried: &mut Carried) -> (CpuReading, MemoryReading) {
         let tree = own_process_tree();
         let cpu = CpuReading {
             time: tree_cpu_time(&tree, carried),
@@ -1558,7 +1569,7 @@ mod platform {
             .collect()
     }
 
-    pub use super::Carried;
+    pub(super) use super::Carried;
 
     /// Every process in `tree`'s CPU time, and what `carried` holds of those that have left it.
     /// `None` when any process could not be read, which leaves `carried` as it was.
@@ -1580,8 +1591,10 @@ mod platform {
     }
 
     fn host_memory_total() -> Option<u64> {
+        // SAFETY: a `MEMORYSTATUSEX` is integers, and all zeroes is a value of each.
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `status` is a live `MEMORYSTATUSEX` whose `dwLength` is set, as the call requires.
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
         (ok != 0).then_some(status.ullTotalPhys)
     }
@@ -1593,7 +1606,7 @@ mod platform {
 /// another's leaving. Only the leaver's time since the last sample is lost.
 #[cfg(any(windows, test))]
 #[derive(Default)]
-pub struct Carried {
+struct Carried {
     /// Each process's CPU time at the last sample, by pid and creation time, since a pid is reused.
     last: std::collections::HashMap<(u32, u64), u64>,
     departed: u64,
@@ -1874,15 +1887,15 @@ mod tests {
         );
     }
 
-    /// Mapped lookup files are cache the kernel can drop, so PSS from them is not a worker's.
+    /// Mapped lookup files are cache the kernel can drop, so resident pages from them are not a worker's.
     #[cfg(target_os = "linux")]
     #[test]
     fn status_field_reads_one_named_line() {
-        let rollup = "55d0-7ffe ---p 00000000 00:00 0 [rollup]\nRss: 900 kB\nPss: 800 kB\nPss_Anon: 300 kB\nPss_File: 450 kB\nPss_Shmem: 50 kB\n";
-        assert_eq!(platform::status_field(rollup, "Pss:"), Some(800));
-        assert_eq!(platform::status_field(rollup, "Pss_Anon:"), Some(300));
-        assert_eq!(platform::status_field(rollup, "Pss_Shmem:"), Some(50));
-        assert_eq!(platform::status_field(rollup, "Swap:"), None);
+        let status = "Name:\tsmeltr\nVmRSS:\t     900 kB\nRssAnon:\t     300 kB\nRssFile:\t     550 kB\nRssShmem:\t      50 kB\n";
+        assert_eq!(platform::status_field(status, "VmRSS:"), Some(900));
+        assert_eq!(platform::status_field(status, "RssAnon:"), Some(300));
+        assert_eq!(platform::status_field(status, "RssShmem:"), Some(50));
+        assert_eq!(platform::status_field(status, "VmSwap:"), None);
     }
 
     /// A process that exited mid-sample leaves a total with a hole in it. That sample has no

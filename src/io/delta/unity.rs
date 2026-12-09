@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::io::IoError;
-use crate::io::client_credentials::{ClientCredentials, TokenAuth};
+use crate::io::client_credentials::{ClientCredentials, HoldsToken, TokenAuth};
 use crate::io::http::percent_encode;
 
 /// The most one answer may hold.
@@ -33,24 +33,24 @@ const SCOPE: &str = "unity-catalog";
 
 /// A table as Unity Catalog places it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Table {
-    pub id: String,
+pub(crate) struct Table {
+    pub(crate) id: String,
     /// The table's root, `s3://bucket/path`.
-    pub location: String,
+    pub(crate) location: String,
 }
 
 /// Credentials for a table's storage, as Unity Catalog vends them.
 #[derive(Clone, Debug)]
-pub struct Grant {
-    pub credential: Arc<AwsCredential>,
-    pub expires: SystemTime,
+pub(crate) struct Grant {
+    pub(crate) credential: Arc<AwsCredential>,
+    pub(crate) expires: SystemTime,
     /// The ARN of the S3 access point the credentials are for, when the table's external location is reached
     /// through one.
-    pub access_point: Option<String>,
+    pub(crate) access_point: Option<String>,
 }
 
 /// A blocking client of one workspace's Unity Catalog, signed in to as a service principal.
-pub struct UnityCatalog {
+pub(crate) struct UnityCatalog {
     workspace: String,
     sign_in: ClientCredentials,
     agent: ureq::Agent,
@@ -59,7 +59,7 @@ pub struct UnityCatalog {
 
 impl UnityCatalog {
     /// `workspace` is the workspace's URL, as `https://dbc-1234.cloud.databricks.com`.
-    pub fn new(
+    pub(crate) fn new(
         workspace: &str,
         client_id: String,
         client_secret: String,
@@ -87,7 +87,7 @@ impl UnityCatalog {
 
     /// The external Delta table `name`, three-part. Err for any other table: a managed table's storage is vended
     /// read-only, and its commits go through the catalog.
-    pub fn table(&mut self, name: &str) -> Result<Table, IoError> {
+    pub(crate) fn table(&mut self, name: &str) -> Result<Table, IoError> {
         #[derive(Deserialize)]
         struct Answer {
             table_id: Option<String>,
@@ -127,7 +127,7 @@ impl UnityCatalog {
     }
 
     /// Credentials to read and write the storage of the table `id`, and when they expire.
-    pub fn credentials(&mut self, id: &str) -> Result<Grant, IoError> {
+    pub(crate) fn credentials(&mut self, id: &str) -> Result<Grant, IoError> {
         #[derive(Deserialize)]
         struct Aws {
             access_key_id: String,
@@ -221,16 +221,16 @@ fn refused(what: &str, status: u16, body: &[u8]) -> IoError {
     let why = match (answer["error_code"].as_str(), answer["message"].as_str()) {
         (Some(code), Some(message)) => format!("{code}: {message}"),
         (None, Some(message)) => message.to_string(),
-        _ => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+        _ => crate::io::http::said(body),
     };
     IoError::transient(format!("Unity Catalog refused {what} ({status}): {why}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::sync::Mutex;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::Mutex;
 
     use super::*;
 
@@ -274,7 +274,7 @@ mod tests {
                 }
                 let mut content = vec![0; length];
                 reader.read_exact(&mut content).unwrap();
-                log.lock().unwrap().push(Request {
+                log.lock().push(Request {
                     line: line.trim_end().to_string(),
                     authorization,
                     body: String::from_utf8(content).unwrap(),
@@ -323,7 +323,7 @@ mod tests {
                 location: "s3://lake/tables/web".into()
             }
         );
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(seen[0].line, "POST /oidc/v1/token HTTP/1.1");
         assert!(seen[0].body.contains("scope=unity-catalog"), "{}", seen[0].body);
         assert_eq!(
@@ -375,7 +375,7 @@ mod tests {
         );
         assert_eq!(grant.expires, UNIX_EPOCH + Duration::from_millis(1_700_000_000_000));
         assert_eq!(grant.access_point, None);
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(
             seen[1].line,
             "POST /api/2.0/unity-catalog/temporary-table-credentials HTTP/1.1"
@@ -417,7 +417,7 @@ mod tests {
             table("EXTERNAL", "DELTA"),
         ]);
         unity(&url).table("main.web.access").unwrap();
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock();
         assert_eq!(seen[3].authorization.as_deref(), Some("Bearer new"));
     }
 
@@ -432,7 +432,8 @@ mod tests {
         use super::*;
         use crate::fuzz::{Coverage, Rng};
         use crate::io::objects::{self, CatalogGrant};
-        use crate::plan::topology::{HeldSecrets, S3Access};
+        use crate::io::secrets::HeldSecrets;
+        use crate::io::settings::{AwsSignIn, S3Access};
 
         /// The first of `values` half the time, else any.
         fn mostly<'a, T>(rng: &mut Rng, values: &'a [T]) -> &'a T {
@@ -660,10 +661,7 @@ mod tests {
             match (rng.below(10), twice) {
                 (0, _) => {
                     cov.reach("body truncated");
-                    let mut end = rng.below(whole.len());
-                    while !whole.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let end = whole.floor_char_boundary(rng.below(whole.len()));
                     (whole[..end].to_string(), false)
                 }
                 (1, _) => {
@@ -762,10 +760,7 @@ mod tests {
                 }
                 2 => {
                     cov.reach("arn character put in");
-                    let mut cut = rng.below(fields[at].len() + 1);
-                    while !fields[at].is_char_boundary(cut) {
-                        cut -= 1;
-                    }
+                    let cut = fields[at].floor_char_boundary(rng.below(fields[at].len() + 1));
                     fields[at].insert(
                         cut,
                         *rng.pick(&['#', '?', '@', '/', '%', ' ', '\0', 'é', '.', 'A', '\n']),
@@ -773,10 +768,7 @@ mod tests {
                 }
                 _ => {
                     cov.reach("arn cut short");
-                    let mut cut = rng.below(arn.len());
-                    while !arn.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
+                    let cut = arn.floor_char_boundary(rng.below(arn.len()));
                     return arn[..cut].to_string();
                 }
             }
@@ -1111,7 +1103,7 @@ mod tests {
             let mut unity = unity(&url);
             let fail = |what: String| Err(format!("{what}\ncalls {calls:?}\nanswers {:?}", shown(&answers)));
             for ((is_table, name), expected) in calls.iter().zip(expected) {
-                let before = seen.lock().unwrap().len();
+                let before = seen.lock().len();
                 let got = catch_unwind(AssertUnwindSafe(|| {
                     if *is_table {
                         unity.table(name).map(|t| format!("{t:?}"))
@@ -1136,7 +1128,7 @@ mod tests {
                     (Err(error), Err(phrase)) if error.message.contains(phrase.as_str()) => {}
                     _ => return fail(format!("got {got:?}, expected {expected:?}")),
                 }
-                let seen = seen.lock().unwrap();
+                let seen = seen.lock();
                 let api = |r: &Request| !r.line.contains("/oidc/v1/token");
                 let first_api = seen[before..].iter().position(api).unwrap_or(seen.len() - before);
                 let replaced = seen[before + first_api..].iter().filter(|r| !api(r)).count();
@@ -1144,7 +1136,7 @@ mod tests {
                     return fail(format!("the token was replaced {replaced} times in one call"));
                 }
             }
-            let seen = seen.lock().unwrap();
+            let seen = seen.lock();
             if seen.len() != answers.len() {
                 return fail(format!("{} requests, not {}", seen.len(), answers.len()));
             }
@@ -1178,8 +1170,7 @@ mod tests {
                 region: None,
                 endpoint: None,
                 auth_endpoint: None,
-                access_key: None,
-                role: None,
+                sign_in: AwsSignIn::Host,
             };
             crate::fuzz::run(0..2000, |seed| {
                 let mut rng = Rng::seeded(seed);

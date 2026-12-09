@@ -1,26 +1,34 @@
 //! What a typed record costs against the same data arriving as `_raw` JSON: one source's rows, once as
 //! a chunk handing `id`, `service`, `message`, `total` and `status` as typed columns, and once as the JSON
 //! text a parse step reads those fields out of. The same eval runs after either, and both make the same documents.
-//! `cargo test --profile dist --test record-cost -- --ignored --nocapture`.
+//! `cargo test --profile optimized --test record-cost -- --ignored --nocapture`.
 
+mod certs;
+#[allow(dead_code)]
+mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 
-use std::sync::{Arc, Mutex};
+use smeltr::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::column::DataType;
-use smeltr::io::{CommitMap, IoError, RecordChunk, RecordObject, Source, SourceRecord};
+use smeltr::io::settings::SourceMetas;
+use smeltr::io::{BatchId, IoError, RecordChunk, RecordObject, Source, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::plan::topology::{SourceMeta, SourceMetas, compile_topology_with};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::plan::fields::SourceMeta;
+use smeltr::topology::compile_topology_with;
 
 const ROWS: u64 = 400_000;
 const BATCH: usize = 5_000;
 const RUNS: usize = 7;
 
-fn fields() -> Vec<(String, DataType)> {
+fn fields() -> Vec<(smeltr::plan::fields::Entry, DataType)> {
     [
         ("id", DataType::I64),
         ("service", DataType::Str),
@@ -29,7 +37,7 @@ fn fields() -> Vec<(String, DataType)> {
         ("status", DataType::I64),
     ]
     .into_iter()
-    .map(|(n, t)| (n.to_string(), t))
+    .map(|(n, t)| (smeltr::plan::fields::Entry::Field(n.into()), t))
     .collect()
 }
 
@@ -65,8 +73,14 @@ fn eval() -> serde_json::Value {
 struct Rows(Arc<Mutex<(Vec<Arc<RecordChunk>>, u64)>>);
 
 impl Source for Rows {
-    fn poll_batch(&mut self, max_rows: usize, _max_bytes: usize, _t: Duration) -> Result<Vec<SourceRecord>, IoError> {
-        let mut g = self.0.lock().unwrap();
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        _max_bytes: usize,
+        _t: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
+        let mut g = self.0.lock();
         let (chunks, next) = &mut *g;
         if *next >= ROWS {
             return Ok(Vec::new());
@@ -77,22 +91,14 @@ impl Source for Rows {
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
                 row,
-                offset: (*next + row as u64) as i64,
-                partition: 0,
-                topic: Arc::from("records"),
-                headers: None,
             })
             .collect();
         *next += take as u64;
         Ok(out)
     }
 
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
-    }
-
-    fn is_exhausted(&self) -> bool {
-        self.0.lock().unwrap().1 >= ROWS
     }
 }
 
@@ -108,14 +114,15 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
     )
     .unwrap_or_else(|e| panic!("compile: {e:?}"));
     let sink = reference::Counter::new(1);
-    let destinations = vec![DestinationTarget {
-        id: system.topology.destinations[0].id,
-        name: system.topology.destinations[0].name.clone(),
-        destination: Box::new(sink.clone()),
-        on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::topology::Placement::Topic),
-    }];
-    let mut worker = Worker::new(
+    let destinations = vec![
+        Target::named(
+            system.topology.destinations[0].id,
+            &system.topology.destinations[0].name,
+            sink.clone(),
+        )
+        .answering(system.topology.destinations[0].on_reject.clone()),
+    ];
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         source,
         topology,
@@ -124,9 +131,10 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
         MetricsHandle::new(Arc::new(Metrics::new()), "record-cost-0"),
     );
     worker.tick(BATCH, usize::MAX, Duration::ZERO).expect("warm-up tick");
+    worker.settle().expect("the warm-up batch is delivered");
     let before = sink.totals().0;
     let wall = Instant::now();
-    while worker.tick(BATCH, usize::MAX, Duration::ZERO).expect("tick") > 0 {}
+    worker.drain(BATCH, usize::MAX, Duration::ZERO).expect("tick");
     let docs = sink.totals().0 - before;
     (docs as f64 / wall.elapsed().as_secs_f64(), sink)
 }
@@ -137,7 +145,10 @@ fn typed_against_raw() {
     let corpus: Vec<RecordObject> = (0..50_000).map(object).collect();
     let chunks: Vec<Arc<RecordChunk>> = corpus
         .chunks(BATCH)
-        .map(|c| Arc::new(RecordChunk::from_objects(&fields(), &c.iter().collect::<Vec<_>>(), &[]).unwrap()))
+        .map(|c| {
+            let table = smeltr::heartbeat::CaptureBatch::pasted(c.to_vec());
+            Arc::new(RecordChunk::from_cells(&fields(), &table.columns, &table.rows).unwrap())
+        })
         .collect();
     let lines: fn(u64) -> String = |i| serde_json::Value::Object(object(i)).to_string();
 
@@ -169,7 +180,9 @@ fn typed_against_raw() {
         let (t, sink) = time(
             &typed_bundle,
             Box::new(rows),
-            SourceMeta::KAFKA.declaring(fields()).unwrap(),
+            SourceMeta::KAFKA
+                .declaring(fields().into_iter().map(|(entry, ty)| (entry.column(), ty)).collect())
+                .unwrap(),
         );
         typed.push(t);
         typed_doc = sink.kept();

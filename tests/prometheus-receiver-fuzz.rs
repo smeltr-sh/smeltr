@@ -14,183 +14,36 @@ use std::time::{Duration, Instant};
 
 use prost::Message;
 use smeltr::io::Source;
-use smeltr::io::prometheus::{self, Samples, Version, Written};
+use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::receiver::INBOX_BYTES;
-use smeltr::plan::topology::{ConnectionLimits, Receiver};
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 
 use crate::harness::docker::{Container, Hook, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
 
-/// The messages of remote_write 1.0 and 2.0, with prometheus/prompb's field numbers. A histogram's `oneof`s are the
-/// optional fields they are on the wire, so a request may set both halves of one.
-mod wire {
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct WriteRequest {
-        #[prost(message, repeated, tag = "1")]
-        pub timeseries: Vec<TimeSeries>,
-        #[prost(message, repeated, tag = "3")]
-        pub metadata: Vec<MetricMetadata>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetricMetadata {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(string, tag = "2")]
-        pub metric_family_name: String,
-        #[prost(string, tag = "4")]
-        pub help: String,
-        #[prost(string, tag = "5")]
-        pub unit: String,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeries {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub exemplars: Vec<Exemplar>,
-        #[prost(message, repeated, tag = "4")]
-        pub histograms: Vec<Histogram>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Exemplar {
-        #[prost(message, repeated, tag = "1")]
-        pub labels: Vec<Label>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Label {
-        #[prost(string, tag = "1")]
-        pub name: String,
-        #[prost(string, tag = "2")]
-        pub value: String,
-    }
-    /// A sample of either version; 1.0 sends no start time.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Sample {
-        #[prost(double, tag = "1")]
-        pub value: f64,
-        #[prost(int64, tag = "2")]
-        pub timestamp: i64,
-        #[prost(int64, tag = "3")]
-        pub start_timestamp: i64,
-    }
-    /// A native histogram of either version; 1.0 sends no start time.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Histogram {
-        #[prost(uint64, optional, tag = "1")]
-        pub count_int: Option<u64>,
-        #[prost(double, optional, tag = "2")]
-        pub count_float: Option<f64>,
-        #[prost(double, tag = "3")]
-        pub sum: f64,
-        #[prost(sint32, tag = "4")]
-        pub schema: i32,
-        #[prost(double, tag = "5")]
-        pub zero_threshold: f64,
-        #[prost(uint64, optional, tag = "6")]
-        pub zero_count_int: Option<u64>,
-        #[prost(double, optional, tag = "7")]
-        pub zero_count_float: Option<f64>,
-        #[prost(message, repeated, tag = "8")]
-        pub negative_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "9")]
-        pub negative_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "10")]
-        pub negative_counts: Vec<f64>,
-        #[prost(message, repeated, tag = "11")]
-        pub positive_spans: Vec<BucketSpan>,
-        #[prost(sint64, repeated, tag = "12")]
-        pub positive_deltas: Vec<i64>,
-        #[prost(double, repeated, tag = "13")]
-        pub positive_counts: Vec<f64>,
-        #[prost(int32, tag = "14")]
-        pub reset_hint: i32,
-        #[prost(int64, tag = "15")]
-        pub timestamp: i64,
-        #[prost(double, repeated, tag = "16")]
-        pub custom_values: Vec<f64>,
-        #[prost(int64, tag = "17")]
-        pub start_timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct BucketSpan {
-        #[prost(sint32, tag = "1")]
-        pub offset: i32,
-        #[prost(uint32, tag = "2")]
-        pub length: u32,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(string, repeated, tag = "4")]
-        pub symbols: Vec<String>,
-        #[prost(message, repeated, tag = "5")]
-        pub timeseries: Vec<TimeSeriesV2>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct TimeSeriesV2 {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(message, repeated, tag = "2")]
-        pub samples: Vec<Sample>,
-        #[prost(message, repeated, tag = "3")]
-        pub histograms: Vec<Histogram>,
-        #[prost(message, repeated, tag = "4")]
-        pub exemplars: Vec<ExemplarV2>,
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<MetadataV2>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ExemplarV2 {
-        #[prost(uint32, repeated, tag = "1")]
-        pub labels_refs: Vec<u32>,
-        #[prost(double, tag = "2")]
-        pub value: f64,
-        #[prost(int64, tag = "3")]
-        pub timestamp: i64,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct MetadataV2 {
-        #[prost(int32, tag = "1")]
-        pub r#type: i32,
-        #[prost(uint32, tag = "3")]
-        pub help_ref: u32,
-        #[prost(uint32, tag = "4")]
-        pub unit_ref: u32,
-    }
-}
+use crate::harness::remote_write;
 
-use wire::{BucketSpan, Histogram};
-
-/// The float Prometheus writes for a series that went stale: a NaN of its own bits, which must not read as any other.
-const STALE: u64 = 0x7ff0_0000_0000_0002;
+use remote_write::{Histogram, span};
 
 /// The times of the requests built here, in milliseconds since the epoch.
 const T: i64 = 1_700_000_000_000;
 
-fn span(offset: i32, length: u32) -> BucketSpan {
-    BucketSpan { offset, length }
-}
-
-fn label(name: &str, value: &str) -> wire::Label {
-    wire::Label {
+fn label(name: &str, value: &str) -> remote_write::Label {
+    remote_write::Label {
         name: name.into(),
         value: value.into(),
     }
 }
 
-fn labels(pairs: &[(&str, &str)]) -> Vec<wire::Label> {
+fn labels(pairs: &[(&str, &str)]) -> Vec<remote_write::Label> {
     pairs.iter().map(|(n, v)| label(n, v)).collect()
 }
 
-fn floats(values: &[f64], start: i64) -> Vec<wire::Sample> {
+fn floats(values: &[f64], start: i64) -> Vec<remote_write::Sample> {
     (values.iter().zip(0..))
-        .map(|(&value, i)| wire::Sample {
+        .map(|(&value, i)| remote_write::Sample {
             value,
             timestamp: T + i * 15_000,
             start_timestamp: start,
@@ -203,7 +56,7 @@ fn edge_floats() -> Vec<f64> {
     vec![
         1.5,
         f64::NAN,
-        f64::from_bits(STALE),
+        crate::harness::STALE,
         f64::INFINITY,
         f64::NEG_INFINITY,
         -0.0,
@@ -287,13 +140,13 @@ fn histograms(start: i64) -> Vec<Histogram> {
 /// A remote_write 1.0 request holding every kind of record it reads: float samples of every edge, histograms of every
 /// kind, exemplars on samples and alone, a series of no name, and metadata of every type, an unknown one and a family
 /// of no name among them.
-fn v1_request() -> wire::WriteRequest {
-    let exemplar = |pairs: &[(&str, &str)], value, timestamp| wire::Exemplar {
+fn v1_request() -> remote_write::WriteRequest {
+    let exemplar = |pairs: &[(&str, &str)], value, timestamp| remote_write::Exemplar {
         labels: labels(pairs),
         value,
         timestamp,
     };
-    let series = |pairs: &[(&str, &str)], samples| wire::TimeSeries {
+    let series = |pairs: &[(&str, &str)], samples| remote_write::TimeSeries {
         labels: labels(pairs),
         samples,
         ..Default::default()
@@ -313,13 +166,13 @@ fn v1_request() -> wire::WriteRequest {
     latency.exemplars = vec![exemplar(&[("trace_id", "0af7651916cd43dd8448eb211c80319c")], 0.25, T)];
     let mut alone = series(&[("__name__", "requests_total"), ("path", "/")], Vec::new());
     alone.exemplars = vec![exemplar(&[("span_id", "b7ad6b7169203331")], 3.0, T + 1)];
-    let metadata = |r#type, name: &str| wire::MetricMetadata {
+    let metadata = |r#type, name: &str| remote_write::MetricMetadata {
         r#type,
         metric_family_name: name.into(),
         help: format!("{name} help"),
         unit: if r#type == 3 { "seconds".into() } else { String::new() },
     };
-    wire::WriteRequest {
+    remote_write::WriteRequest {
         timeseries: vec![
             up,
             series(&[("__name__", "temp_celsius")], floats(&[21.5], 0)),
@@ -373,22 +226,22 @@ const SYMBOLS: &[&str] = &[
 /// A remote_write 2.0 request holding every kind of record it reads, each series with its family's metadata: samples
 /// with and without start times, histograms of every kind, exemplars on samples and alone, a family two series share,
 /// a classic histogram's and a summary's series, and metadata of every type.
-fn v2_request() -> wire::Request {
-    use wire::{ExemplarV2, MetadataV2, TimeSeriesV2};
+fn v2_request() -> remote_write::v2::Request {
+    use remote_write::v2;
     let metadata = |r#type, help_ref, unit_ref| {
-        Some(MetadataV2 {
+        Some(v2::Metadata {
             r#type,
             help_ref,
             unit_ref,
         })
     };
-    let series = |labels_refs: &[u32], samples, r#type, help, unit| TimeSeriesV2 {
+    let series = |labels_refs: &[u32], samples, r#type, help, unit| v2::TimeSeries {
         labels_refs: labels_refs.to_vec(),
         samples,
         metadata: metadata(r#type, help, unit),
         ..Default::default()
     };
-    let exemplar = |labels_refs: &[u32], value, timestamp| ExemplarV2 {
+    let exemplar = |labels_refs: &[u32], value, timestamp| v2::Exemplar {
         labels_refs: labels_refs.to_vec(),
         value,
         timestamp,
@@ -402,7 +255,7 @@ fn v2_request() -> wire::Request {
     gauge.histograms = histograms(0)[3..4].to_vec();
     let mut alone = series(&[1, 23], Vec::new(), 0, 0, 0);
     alone.exemplars = vec![exemplar(&[9, 10], 4.0, T)];
-    wire::Request {
+    remote_write::v2::Request {
         symbols: SYMBOLS.iter().map(|s| s.to_string()).collect(),
         timeseries: vec![
             ok,
@@ -531,7 +384,7 @@ const V1_SPOILS: &[&str] = &[
 ];
 
 /// `request` made wrong in one way a sender could, each a message that still encodes.
-fn spoil_v1(rng: &mut Rng, request: &mut wire::WriteRequest, cov: &mut Coverage) {
+fn spoil_v1(rng: &mut Rng, request: &mut remote_write::WriteRequest, cov: &mut Coverage) {
     if rng.chance(5)
         && let Some(m) = request.metadata.first_mut()
     {
@@ -552,12 +405,12 @@ fn spoil_v1(rng: &mut Rng, request: &mut wire::WriteRequest, cov: &mut Coverage)
             .labels
             .push(series.labels.first().cloned().unwrap_or_else(|| label("a", "b"))),
         3 => series.labels.clear(),
-        4 => series.samples.push(wire::Sample {
+        4 => series.samples.push(remote_write::Sample {
             value: edge_float(rng),
             timestamp: edge_int(rng),
             start_timestamp: edge_int(rng),
         }),
-        5 => series.exemplars.push(wire::Exemplar {
+        5 => series.exemplars.push(remote_write::Exemplar {
             labels: vec![label("", "v"), label("trace_id", "\u{fffd}")],
             value: edge_float(rng),
             timestamp: edge_int(rng),
@@ -586,7 +439,7 @@ const V2_SPOILS: &[&str] = &[
 
 /// `request` made wrong in one way a 2.0 sender could: a reference past the table or an odd count of them, a table
 /// whose first string is not empty, a series of samples and histograms both, or a histogram that is not one.
-fn spoil_v2(rng: &mut Rng, request: &mut wire::Request, cov: &mut Coverage) {
+fn spoil_v2(rng: &mut Rng, request: &mut remote_write::v2::Request, cov: &mut Coverage) {
     if rng.chance(6) {
         let spoil = rng.below(TABLE_SPOILS.len());
         cov.reach(TABLE_SPOILS[spoil]);
@@ -616,7 +469,7 @@ fn spoil_v2(rng: &mut Rng, request: &mut wire::Request, cov: &mut Coverage) {
                 (m.help_ref, m.unit_ref, m.r#type) = (past, edge_int(rng) as u32, edge_int(rng) as i32);
             }
         }
-        3 => series.exemplars.push(wire::ExemplarV2 {
+        3 => series.exemplars.push(remote_write::v2::Exemplar {
             labels_refs: vec![past, 1, 2],
             value: edge_float(rng),
             timestamp: edge_int(rng),
@@ -748,8 +601,8 @@ fn corrupted(rng: &mut Rng, cov: &mut Coverage) -> (Vec<u8>, Version) {
 
 /// What a receiver holding at most `limit` makes of `body` read as `version`, in the order it reads it: refused for a
 /// header claiming more than it holds, refused unread past `limit`, checked whole, then every record taken. The
-/// records and what the request wrote, or `Err` for a refusal and whether it is for size (413) or not (400).
-fn decode(body: &[u8], version: Version, limit: usize) -> Result<(usize, Written), bool> {
+/// records, or `Err` for a refusal and whether it is for size or not.
+fn decode(body: &[u8], version: Version, limit: usize) -> Result<usize, bool> {
     let len = prometheus::decompressed_len(body).map_err(|_| false)?;
     if body.len().saturating_add(len) > limit {
         return Err(true);
@@ -758,8 +611,8 @@ fn decode(body: &[u8], version: Version, limit: usize) -> Result<(usize, Written
     if samples.size() > limit {
         return Err(true);
     }
-    let written = samples.check().map_err(|_| false)?;
-    Ok((std::iter::from_fn(|| samples.next_record()).count(), written))
+    samples.check().map_err(|_| false)?;
+    Ok(std::iter::from_fn(|| samples.next_record()).count())
 }
 
 /// A remote_write request is whatever reaches the receiver's port. Valid 1.0 and 2.0 requests of every record kind,
@@ -768,22 +621,12 @@ fn decode(body: &[u8], version: Version, limit: usize) -> Result<(usize, Written
 #[test]
 fn decoding_never_panics_on_corrupted_requests() {
     // Each sample and histogram a record, exemplars alone a record, and each family's metadata once.
-    let v1 = Written {
-        samples: 9,
-        histograms: 5,
-        exemplars: 4,
-    };
-    let v2 = Written {
-        samples: 14,
-        histograms: 6,
-        exemplars: 4,
-    };
-    for (proto, version, records, written) in [
-        (v1_request().encode_to_vec(), Version::V1, 24, v1),
-        (v2_request().encode_to_vec(), Version::V2, 28, v2),
+    for (proto, version, records) in [
+        (v1_request().encode_to_vec(), Version::V1, 24),
+        (v2_request().encode_to_vec(), Version::V2, 28),
     ] {
         let read = decode(&snappy(&proto), version, INBOX_BYTES).expect("the request reads");
-        assert_eq!(read, (records, written), "{version:?} before it is corrupted");
+        assert_eq!(read, records, "{version:?} before it is corrupted");
     }
 
     const LIMITS: &[usize] = &[0, 16, 300, 4096, 65_536, 1 << 20, INBOX_BYTES];
@@ -859,7 +702,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits, after_delivery: bool) -> Box<dyn Source> {
     let Settings {
         listen,
         tokens,
@@ -877,7 +720,8 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
             *max_request_bytes,
             pki,
         );
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
+        receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
         receiver::opened(config, &secrets)
     }
 }
@@ -897,9 +741,8 @@ struct Sent {
 struct Expected {
     /// 0 for a connection refused before any HTTP is spoken.
     status: u16,
+    /// The records transform decodes its payload into.
     records: usize,
-    /// What a 2.0 sender is told its request wrote.
-    written: Option<Written>,
 }
 
 /// `Content-Type`s a sender may send, and the version each names, or `None` for one that is not remote_write's.
@@ -1009,7 +852,7 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
         1 => corrupted(rng, cov),
         2 => (Vec::new(), Version::V1),
         3 => (
-            (0..rng.below(2048)).map(|_| rng.next_u64() as u8).collect(),
+            (0..rng.below(2028)).map(|_| rng.next_u64() as u8).collect(),
             Version::V1,
         ),
         _ => (
@@ -1066,11 +909,7 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
         headers.extend(b"\r\n");
     }
 
-    let refused = |status| Expected {
-        status,
-        records: 0,
-        written: None,
-    };
+    let refused = |status| Expected { status, records: 0 };
     let expected = if !settings.tls.admits(presents) {
         refused(0)
     } else if path == "/health" {
@@ -1086,20 +925,14 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
     } else if body.len() > max {
         refused(413)
     } else {
-        let version = version.unwrap();
-        let v2 = |written| (version == Version::V2).then_some(written);
-        match decode(&body, version, INBOX_BYTES) {
-            Ok((records, written)) => Expected {
-                status: 204,
-                records,
-                written: v2(written),
+        // The receiver decompresses it, and transform decodes it: one that does not decode is one record that says so.
+        match prometheus::decompressed_len(&body) {
+            Ok(len) if body.len().saturating_add(len) > INBOX_BYTES => refused(413),
+            Ok(_) if prometheus::decompress(&body).is_ok() => Expected {
+                status: 202,
+                records: decode(&body, version.unwrap(), INBOX_BYTES).unwrap_or(1),
             },
-            Err(true) => refused(413),
-            Err(false) => Expected {
-                status: 400,
-                records: 0,
-                written: v2(Written::default()),
-            },
+            _ => refused(400),
         }
     };
     Sent {
@@ -1110,22 +943,6 @@ fn random_request(rng: &mut Rng, settings: &Settings, cov: &mut Coverage) -> Sen
         presents,
         expected,
     }
-}
-
-/// What a 2.0 answer says its request wrote, where it says.
-fn answered_written(answer: &Answer) -> Option<Written> {
-    let header = |name: &str| {
-        let line = answer
-            .head
-            .lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?;
-        line.trim().parse::<usize>().ok()
-    };
-    Some(Written {
-        samples: header("x-prometheus-remote-write-samples-written")?,
-        histograms: header("x-prometheus-remote-write-histograms-written")?,
-        exemplars: header("x-prometheus-remote-write-exemplars-written")?,
-    })
 }
 
 /// `sent` over a new connection to `at`, under TLS where `tls` says.
@@ -1141,10 +958,18 @@ fn exchange(at: SocketAddr, tls: Tls, pki: &Pki, sent: &Sent) -> Answer {
     receiver::exchange(at, tls, pki, &request)
 }
 
+/// The records `payloads` decode into on transform.
+fn decoded(payloads: &[smeltr::io::SourceRecord]) -> usize {
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
+    meta.decode_requests(payloads, &mut pool)
+        .map_or(0, |(records, _, _)| records.len())
+}
+
 /// What a Prometheus receiver documents it answers at `path` to `method`. 0 is no answer: a connection its TLS refused.
 fn documented(method: &str, path: &str) -> &'static [u16] {
     match (method, path) {
-        ("POST", prometheus::WRITE_PATH) => &[0, 204, 400, 401, 413, 415, 503],
+        ("POST", prometheus::WRITE_PATH) => &[0, 202, 400, 401, 413, 415, 503],
         (_, prometheus::WRITE_PATH) => &[0, 405],
         ("GET" | "HEAD", "/health") => &[0, 200, 503],
         (_, "/health") => &[0, 405],
@@ -1160,7 +985,7 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
     crate::certs::install_provider();
     let pki = Arc::new(Pki::new());
     let ipv6 = receiver::ipv6();
-    let statuses = [0, 200, 204, 400, 401, 404, 405, 413, 415];
+    let statuses = [0, 200, 202, 400, 401, 404, 405, 413, 415];
     let mut cov = Coverage::new(
         receiver::listen_names(ipv6)
             .map(|ip| format!("listen {ip}"))
@@ -1175,12 +1000,13 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
             .chain(BODIES.iter().chain(AUTHORIZATIONS).map(|s| s.to_string()))
             .chain([
                 "a body compressed twice".to_string(),
-                "records of a request answered 204".to_string(),
+                "records of a request answered 202".to_string(),
             ])
             .chain(CONTENT_TYPES.iter().map(|(t, _)| format!("Content-Type {t:?}")))
             .chain(ENCODINGS.iter().map(|(e, _)| format!("Content-Encoding {e:?}")))
             .chain(statuses.iter().map(|status| format!("answered {status}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..61, |seed| {
         let mut rng = Rng::seeded(seed);
@@ -1196,7 +1022,9 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut source = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut rng, &settings, &mut cov)).collect();
         let expected_records: usize = sent.iter().map(|s| s.expected.records).sum();
         let sending = Arc::new(sent);
@@ -1207,22 +1035,12 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                 .map(|sent| exchange(connect, tls, &pki, sent))
                 .collect::<Vec<Answer>>()
         });
-        // A valid request is answered once its records are committed, so they are taken as they arrive.
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut records = 0;
-        while !sender.is_finished() {
-            if Instant::now() > deadline {
-                return Err("the sender is still waiting".into());
-            }
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
-            records += batch.len();
-            commit(&mut source, &batch);
-        }
-        let answers = sender.join().unwrap();
-        records += source
-            .poll_batch(10_000, 1 << 26, Duration::from_millis(10))
-            .unwrap()
-            .len();
+        let answers =
+            receiver::take_while_sending(&mut source, sender, after_delivery, Duration::from_secs(60), |batch| {
+                records += decoded(batch);
+                Ok(())
+            })?;
 
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
             let what = format!(
@@ -1247,24 +1065,15 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                     answer.status, sent.expected.status, answer.head
                 ));
             }
-            if let Some(written) = sent.expected.written
-                && answered_written(answer) != Some(written)
-            {
-                return Err(format!(
-                    "{what}: wrote {:?}, not {written:?}: {}",
-                    answered_written(answer),
-                    answer.head
-                ));
-            }
             cov.reach(format!("answered {}", answer.status));
-            if answer.status == 204 && sent.expected.records > 0 {
-                cov.reach("records of a request answered 204");
+            if answer.status == 202 && sent.expected.records > 0 {
+                cov.reach("records of a request answered 202");
             }
         }
         match records == expected_records {
             true => receiver::holds_to_limits(settings.connect, &limits),
             false => Err(format!(
-                "{records} records arrived of the {expected_records} of the requests answered 204"
+                "{records} records arrived of the {expected_records} of the requests answered 202"
             )),
         }
     });
@@ -1440,7 +1249,8 @@ fn live_prometheus_remote_writes_under_random_configurations() {
     let mut prometheus: Option<Container> = None;
     // The receiver of the seed before, until Prometheus has reloaded away from it.
     let mut last: Option<Box<dyn Source>> = None;
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
+    let mut pool = smeltr::core::buffer::BufferPool::new();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
     let toggles = ["2.0", "native histograms", "exemplars", "metadata"];
@@ -1478,7 +1288,7 @@ fn live_prometheus_remote_writes_under_random_configurations() {
             "{per_send} per send, limit {}, listening on {}",
             settings.max_request_bytes, settings.listen
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let mut source = open(&settings, &pki, ConnectionLimits::default(), true);
         let config = format!(
             r#"global:
   scrape_interval: 1s
@@ -1538,7 +1348,8 @@ remote_write:
                     let stopping = stop.clone();
                     let drain = std::thread::spawn(move || {
                         while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(100)).unwrap();
+                            let batch =
+                                fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(100)).unwrap();
                             commit(&mut source, &batch);
                         }
                     });
@@ -1568,16 +1379,18 @@ remote_write:
         let started = Instant::now();
         let deadline = started + Duration::from_secs(60);
         loop {
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(200)).unwrap();
-            for record in &batch {
-                let row = meta.record_object(record, "");
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(200)).unwrap();
+            let decoded = meta.decode(&batch, None::<&[&str]>, None, None, &mut pool);
+            for row in 0..decoded.rows() {
+                let row = decoded.record_object(&meta, row);
                 well_formed(&row).map_err(|why| format!("{what}: {why}: {row:?}"))?;
                 up |= row.get("name").is_some_and(|n| n == "up") && row.get("value").is_some_and(|v| v == 1.0);
                 native |= row.get("type").is_some_and(|t| t == "exponentialHistogram");
                 exemplar |= row.get("exemplars").is_some();
                 family |= row.get("type").is_some() && row.get("time").is_none();
             }
-            records += batch.len();
+            records += decoded.rows();
+            decoded.batch.reclaim(&mut pool);
             commit(&mut source, &batch);
             if panicked.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(format!("{what}: the receiver panicked"));

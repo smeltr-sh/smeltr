@@ -3,8 +3,8 @@
 //! tree to the serializer, which writes at every object its fields, then its unclaimed fields a field does not name.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
+use crate::core::column::DataType;
 use crate::core::id::SlotId;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,21 +15,21 @@ pub enum Node {
 
 /// A slot's place in the tree: the leaf at a name, or the unclaimed fields of the object at a name. `""` is the root.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Place {
+pub(crate) enum Place {
     Leaf(String),
     Unclaimed(String),
 }
 
 impl Place {
     /// The name the place sits at: the leaf's, or the object's.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Place::Leaf(n) | Place::Unclaimed(n) => n,
         }
     }
 
     /// The same place under `prefix`.
-    pub fn under(&self, prefix: &str) -> Place {
+    pub(crate) fn under(&self, prefix: &str) -> Place {
         match self {
             Place::Leaf(n) => Place::Leaf(join(prefix, n)),
             Place::Unclaimed(n) => Place::Unclaimed(join(prefix, n)),
@@ -48,37 +48,53 @@ impl std::fmt::Display for Place {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Object {
-    pub fields: BTreeMap<String, Node>,
+    pub(crate) fields: rpds::RedBlackTreeMapSync<String, Node>,
     /// The keys a spread laid here that no field takes: a variant object per row. An object that has them is open
     /// (`DataType::Struct`'s second field): a read reaches them, each value a variant, and a write by key puts one
     /// there. One that has none is closed.
     pub unclaimed: Option<SlotId>,
     /// Keys of `unclaimed` that are gone, though its column still holds them: a step claimed each, and a rename then
     /// took the name away. Every reader of the column leaves them out, so the rename moves no data.
-    pub removed: Vec<String>,
+    pub(crate) removed: Vec<String>,
 }
 
 /// The root object's name in a pipeline: `$`, as in `$["@timestamp"]`. The tree's own name for it is `""`.
-pub const ROOT: &str = "$";
+pub(crate) const ROOT: &str = "$";
 
-/// What a record's field list names its root's unclaimed fields: a column holding one object per row, of every key
+/// How a capture names the column of its root's unclaimed fields: a column holding one object per row, of every key
 /// no field claims. No path spells it, so no field takes it.
 pub const UNCLAIMED: &str = "...";
 
-/// Whether `key`, a field of the root, is the engine's own: `__live` and a source's metadata. The serializer leaves
-/// them out of the record, and `$` does too.
-pub fn is_internal(key: &str) -> bool {
+/// How a capture names the column of the unclaimed fields of the object `name`: `destination....`, and `UNCLAIMED`
+/// for the root, whose name is `""`. No path spells it.
+pub(crate) fn unclaimed_entry(name: &str) -> String {
+    join(name, UNCLAIMED)
+}
+
+/// The object whose unclaimed fields a capture's column `entry` holds (`unclaimed_entry`): `""` for the root; `None`
+/// for a field's column.
+pub(crate) fn unclaimed_object(entry: &str) -> Option<&str> {
+    let object = entry.strip_suffix(UNCLAIMED)?;
+    match object.strip_suffix('.') {
+        Some(object) => (!object.is_empty()).then_some(object),
+        None => object.is_empty().then_some(""),
+    }
+}
+
+/// Whether `key`, a field of the root, is one the serializer leaves out of the record, as `$` does: a source's
+/// metadata, and every other field whose name starts with `__`.
+pub(crate) fn is_internal(key: &str) -> bool {
     key.starts_with("__")
 }
 
 /// Whether `key` is written bare in a name: it is not empty and holds none of `.` `[` `]` `"` `\`. Any other key is
 /// written as a JSON string in brackets, `labels["app.kubernetes.io/name"]`, the way code reads it.
-pub fn is_plain(key: &str) -> bool {
+pub(crate) fn is_plain(key: &str) -> bool {
     !key.is_empty() && !key.bytes().any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\\'))
 }
 
 /// Append `key`, one key, to the name `path`.
-pub fn push_key(path: &mut String, key: &str) {
+pub(crate) fn push_key(path: &mut String, key: &str) {
     if is_plain(key) {
         if !path.is_empty() {
             path.push('.');
@@ -92,7 +108,7 @@ pub fn push_key(path: &mut String, key: &str) {
 }
 
 /// `key`, a key a parser read, as a name: one key, or with `split_dots` a key at each of its dots.
-pub fn name_of(key: &str, split_dots: bool) -> Cow<'_, str> {
+pub(crate) fn name_of(key: &str, split_dots: bool) -> Cow<'_, str> {
     let plain = match split_dots {
         true => key.split('.').all(is_plain),
         false => is_plain(key),
@@ -109,7 +125,7 @@ pub fn name_of(key: &str, split_dots: bool) -> Cow<'_, str> {
 }
 
 /// `key`, one key, as a name.
-pub fn spell(key: &str) -> Cow<'_, str> {
+pub(crate) fn spell(key: &str) -> Cow<'_, str> {
     if is_plain(key) {
         return Cow::Borrowed(key);
     }
@@ -143,7 +159,7 @@ fn first(name: &str) -> (Cow<'_, str>, usize, usize) {
 }
 
 /// The first key of `name`, and the rest of the name below it where there is one.
-pub fn split_first(name: &str) -> (Cow<'_, str>, Option<&str>) {
+pub(crate) fn split_first(name: &str) -> (Cow<'_, str>, Option<&str>) {
     let (key, _, rest) = first(name);
     (key, (rest < name.len()).then(|| &name[rest..]))
 }
@@ -201,7 +217,7 @@ fn keys(name: &str) -> impl Iterator<Item = (Cow<'_, str>, usize)> {
 }
 
 /// `rest`, the rest of a name past the nesting bound, as the one key it is there: decoded where it spells one key.
-pub fn rest_key(rest: &str) -> Cow<'_, str> {
+pub(crate) fn rest_key(rest: &str) -> Cow<'_, str> {
     match first(rest) {
         (key, end, _) if end == rest.len() => key,
         _ => Cow::Borrowed(rest),
@@ -210,18 +226,30 @@ pub fn rest_key(rest: &str) -> Cow<'_, str> {
 
 /// The keys of `name`, decoded, `MAX_NESTING` at most: past the bound the rest of a name is one key, as the
 /// serializer writes it.
-pub fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
+pub(crate) fn segments(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     keys(name).map(|(key, _)| key)
 }
 
+/// `leaf` under `keys`, as the object type that holds it, each object on the way open or closed as `open` says. With
+/// no keys, it is `leaf` itself.
+pub(crate) fn nested<'k>(keys: impl Iterator<Item = Cow<'k, str>>, leaf: DataType, open: bool) -> DataType {
+    let keys: Vec<_> = keys.collect();
+    (keys.into_iter().rev()).fold(leaf, |ty, key| DataType::Struct(vec![(key.into_owned(), ty)], open))
+}
+
+/// The keys of the object `name`, decoded; the root's name is `""`, and it has no keys.
+pub(crate) fn object_keys(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    segments(name).filter(move |_| !name.is_empty())
+}
+
 /// The first key of `name`, as `name` spells it.
-pub fn head(name: &str) -> &str {
+pub(crate) fn head(name: &str) -> &str {
     &name[..first(name).1]
 }
 
 /// `text`, a name as written, with the `$.` that names the record before it taken off: `$` is the record, so
 /// `$.a` is the name `a` and `$["a.b"]` the name `["a.b"]`. Any other text is as it was.
-pub fn under_record(text: &str) -> &str {
+pub(crate) fn under_record(text: &str) -> &str {
     match text.strip_prefix(ROOT) {
         Some(rest) if rest.starts_with('[') => rest,
         Some(rest) if rest.len() > 1 && rest.starts_with('.') => &rest[1..],
@@ -230,7 +258,7 @@ pub fn under_record(text: &str) -> &str {
 }
 
 /// `name` and `path`, a name under it, joined. Under `$`, the record, `path` is its own name.
-pub fn join(name: &str, path: &str) -> String {
+pub(crate) fn join(name: &str, path: &str) -> String {
     match (name.is_empty() || name == ROOT && !path.is_empty(), path.is_empty()) {
         (true, _) => path.to_string(),
         (_, true) => name.to_string(),
@@ -240,7 +268,7 @@ pub fn join(name: &str, path: &str) -> String {
 }
 
 /// The name of the key `key` of the object `name`. Under `$`, the record, it is the key's own name.
-pub fn child(name: &str, key: &str) -> String {
+pub(crate) fn child(name: &str, key: &str) -> String {
     let mut out = match name {
         ROOT => String::new(),
         name => name.to_string(),
@@ -250,7 +278,7 @@ pub fn child(name: &str, key: &str) -> String {
 }
 
 /// `name`'s path from `prefix`, an object at or above it: what `join` joined to `prefix`.
-pub fn key_under<'n>(prefix: &str, name: &'n str) -> &'n str {
+pub(crate) fn key_under<'n>(prefix: &str, name: &'n str) -> &'n str {
     match name.strip_prefix(prefix) {
         Some(rest) if !prefix.is_empty() => rest.strip_prefix('.').unwrap_or(rest),
         _ => name,
@@ -258,7 +286,7 @@ pub fn key_under<'n>(prefix: &str, name: &'n str) -> &'n str {
 }
 
 /// The object `name` sits in, and its key there. The root's own fields sit in `""`.
-pub fn parent(name: &str) -> (&str, Cow<'_, str>) {
+pub(crate) fn parent(name: &str) -> (&str, Cow<'_, str>) {
     let (mut above, mut end, mut key) = (0, 0, Cow::Borrowed(""));
     for (k, e) in keys(name) {
         (above, end, key) = (end, e, k);
@@ -267,7 +295,7 @@ pub fn parent(name: &str) -> (&str, Cow<'_, str>) {
 }
 
 /// The names of the objects above `name`, the outermost first.
-pub fn ancestors(name: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn ancestors(name: &str) -> impl Iterator<Item = &str> {
     let mut ends = keys(name).map(|(_, end)| end).peekable();
     std::iter::from_fn(move || {
         let end = ends.next()?;
@@ -277,7 +305,7 @@ pub fn ancestors(name: &str) -> impl Iterator<Item = &str> {
 
 /// Read `text`, a name as a person writes one in a step's field, into its spelling here: keys joined by dots, a key
 /// that is not plain as a JSON string in brackets. The error says what is wrong with it.
-pub fn parse_name(text: &str) -> Result<String, String> {
+pub(crate) fn parse_name(text: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = under_record(text);
     while !rest.is_empty() {
@@ -325,7 +353,7 @@ pub fn parse_name(text: &str) -> Result<String, String> {
 }
 
 /// `key` as a JSON string.
-pub fn spell_quoted(key: &str) -> String {
+pub(crate) fn spell_quoted(key: &str) -> String {
     serde_json::to_string(key).expect("a str is JSON")
 }
 
@@ -355,7 +383,7 @@ impl Object {
     }
 
     /// `object`, to change it.
-    pub fn object_mut(&mut self, name: &str) -> Option<&mut Object> {
+    pub(crate) fn object_mut(&mut self, name: &str) -> Option<&mut Object> {
         if name.is_empty() {
             return Some(self);
         }
@@ -379,7 +407,7 @@ impl Object {
 
     /// The leaf a path under it meets on the way to `name`: the longest name before one of `name`'s dots that is a
     /// leaf, with its slot.
-    pub fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
+    pub(crate) fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
         let mut at = self;
         let keys: Vec<(Cow<str>, usize)> = keys(name).collect();
         for (key, end) in &keys[..keys.len().saturating_sub(1)] {
@@ -394,7 +422,7 @@ impl Object {
 
     /// The deepest object on the way to `name`, with its name, and the rest of `name` below it. `name` itself is
     /// not reached: a leaf or a missing name ends the walk at the object above it.
-    pub fn deepest<'s, 'n>(&'s self, name: &'n str) -> (&'s Object, &'n str, &'n str) {
+    pub(crate) fn deepest<'s, 'n>(&'s self, name: &'n str) -> (&'s Object, &'n str, &'n str) {
         let mut at = self;
         let mut end = 0;
         let keys: Vec<(Cow<str>, usize)> = keys(name).collect();
@@ -409,31 +437,40 @@ impl Object {
     }
 
     /// Remove the node at `name`. The objects above it stay, empty or not: each still claims its key.
-    pub fn take(&mut self, name: &str) -> Option<Node> {
+    pub(crate) fn take(&mut self, name: &str) -> Option<Node> {
         let (parent, key) = parent(name);
-        self.object_mut(parent)?.fields.remove(key.as_ref())
+        let fields = &mut self.object_mut(parent)?.fields;
+        let node = fields.get(key.as_ref()).cloned();
+        fields.remove_mut(key.as_ref());
+        node
     }
 
-    /// Put `node` at `name`, making each object on the way, and return what was there. A leaf on the way becomes an
-    /// object: a write under a leaf is refused before it gets here.
-    pub fn put(&mut self, name: &str, node: Node) -> Option<Node> {
+    /// Put `node` at `name`, making each object on the way. A leaf on the way becomes an object: a write under a leaf
+    /// is refused before it gets here.
+    pub(crate) fn put(&mut self, name: &str, node: Node) {
         let segs: Vec<Cow<str>> = segments(name).collect();
         let (last, path) = segs.split_last().expect("a name has a segment");
         let mut at = self;
         for seg in path {
-            let entry = at
-                .fields
-                .entry(seg.to_string())
-                .or_insert_with(|| Node::Object(Object::default()));
-            if let Node::Leaf(_) = entry {
-                *entry = Node::Object(Object::default());
+            if !matches!(at.fields.get(seg.as_ref()), Some(Node::Object(_))) {
+                at.fields.insert_mut(seg.to_string(), Node::Object(Object::default()));
             }
-            let Node::Object(o) = entry else {
+            let Some(Node::Object(o)) = at.fields.get_mut(seg.as_ref()) else {
                 unreachable!("made an object above")
             };
             at = o;
         }
-        at.fields.insert(last.to_string(), node)
+        at.fields.insert_mut(last.to_string(), node);
+    }
+
+    /// This object without its top-level fields whose names start with `__` (`is_internal`): the engine's own and the
+    /// open locals.
+    pub(crate) fn without_internal(&self) -> Object {
+        let mut o = self.clone();
+        for key in self.fields.keys().filter(|k| is_internal(k)) {
+            o.fields.remove_mut(key);
+        }
+        o
     }
 
     /// Every leaf under this object, with its name, sorted by name.
@@ -449,7 +486,7 @@ impl Object {
     }
 
     /// Every object under this one that holds unclaimed fields, this one included as `""`, with its slot.
-    pub fn unclaimed_slots(&self) -> Vec<(String, SlotId)> {
+    pub(crate) fn unclaimed_slots(&self) -> Vec<(String, SlotId)> {
         let mut out: Vec<(String, SlotId)> = self.unclaimed.map(|u| (String::new(), u)).into_iter().collect();
         self.walk("", &mut |name, node| {
             if let Node::Object(Object { unclaimed: Some(u), .. }) = node {
@@ -460,7 +497,7 @@ impl Object {
     }
 
     /// Every slot the tree names, by its place: its leaves and its unclaimed fields.
-    pub fn places(&self) -> Vec<(Place, SlotId)> {
+    pub(crate) fn places(&self) -> Vec<(Place, SlotId)> {
         let mut out: Vec<(Place, SlotId)> = self.leaves().into_iter().map(|(n, s)| (Place::Leaf(n), s)).collect();
         out.extend(
             self.unclaimed_slots()
@@ -471,12 +508,12 @@ impl Object {
     }
 
     /// Every slot the tree names.
-    pub fn slots(&self) -> Vec<SlotId> {
+    pub(crate) fn slots(&self) -> Vec<SlotId> {
         self.places().into_iter().map(|(_, s)| s).collect()
     }
 
     /// The slot at `place`.
-    pub fn slot(&self, place: &Place) -> Option<SlotId> {
+    pub(crate) fn slot(&self, place: &Place) -> Option<SlotId> {
         match place {
             Place::Leaf(n) => self.leaf(n),
             Place::Unclaimed(n) => self.object(n)?.unclaimed,
@@ -484,7 +521,7 @@ impl Object {
     }
 
     /// Every object under this one, with its name, parents before children. This one is not among them.
-    pub fn objects(&self) -> Vec<(String, &Object)> {
+    pub(crate) fn objects(&self) -> Vec<(String, &Object)> {
         let mut out = Vec::new();
         self.walk("", &mut |name, node| {
             if let Node::Object(o) = node {
@@ -509,6 +546,59 @@ impl Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `nested` puts a type under its keys, each object on the way open or closed as asked; with no keys it is the
+    /// type itself.
+    #[test]
+    fn nested_puts_a_type_at_its_path() {
+        let s = |k: &str, t, open| DataType::Struct(vec![(k.to_string(), t)], open);
+        assert_eq!(nested(object_keys(""), DataType::Str, true), DataType::Str);
+        assert_eq!(nested(segments(""), DataType::Str, false), s("", DataType::Str, false));
+        assert_eq!(
+            nested(segments("a"), DataType::Str, false),
+            s("a", DataType::Str, false)
+        );
+        assert_eq!(
+            nested(segments(&child("a", "b.c")), DataType::I64, true),
+            s("a", s("b.c", DataType::I64, true), true)
+        );
+    }
+
+    /// A copy of a tree keeps what it held when copied, whatever is put in or taken from the tree after.
+    #[test]
+    fn a_copy_keeps_the_tree_as_it_was() {
+        let mut tree = Object::default();
+        tree.put("a.b", Node::Leaf(SlotId::new(0)));
+        tree.put("c", Node::Leaf(SlotId::new(1)));
+        let copy = tree.clone();
+        tree.put("a.d", Node::Leaf(SlotId::new(2)));
+        tree.put("c.e", Node::Leaf(SlotId::new(3)));
+        assert_eq!(tree.take("a.b"), Some(Node::Leaf(SlotId::new(0))));
+        assert_eq!(
+            tree.leaves(),
+            [("a.d".into(), SlotId::new(2)), ("c.e".into(), SlotId::new(3))]
+        );
+        assert_eq!(
+            copy.leaves(),
+            [("a.b".into(), SlotId::new(0)), ("c".into(), SlotId::new(1))]
+        );
+    }
+
+    /// `without_internal` drops the top-level fields whose names start with `__`, keeps a nested one, and leaves the
+    /// original as it was.
+    #[test]
+    fn without_internal_leaves_out_the_top_level_internal_fields() {
+        let mut tree = Object::default();
+        tree.put("__engine", Node::Leaf(SlotId::new(0)));
+        tree.put("a.__kept", Node::Leaf(SlotId::new(1)));
+        tree.put("b", Node::Leaf(SlotId::new(2)));
+        let leaves = tree.without_internal().leaves();
+        assert_eq!(
+            leaves,
+            [("a.__kept".into(), SlotId::new(1)), ("b".into(), SlotId::new(2))]
+        );
+        assert_eq!(tree.leaves().len(), 3, "the tree itself keeps them");
+    }
 
     /// Every key a name can hold is spelled once and read back as itself.
     #[test]

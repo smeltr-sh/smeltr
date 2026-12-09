@@ -14,15 +14,17 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::column::DataType;
+use crate::io::parquet::OTHER_KEYS;
+use crate::io::settings::Records;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
-use crate::plan::topology::Records;
+use crate::plan::config::OtherKeys;
 
 /// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
-pub const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
 
 /// A primitive column type, as both formats have it.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Kind {
+pub(crate) enum Kind {
     Boolean,
     /// Delta's 8-bit integer.
     Byte,
@@ -43,7 +45,7 @@ pub enum Kind {
 
 impl Kind {
     /// The Parquet type a column of this kind is written as, where it is narrower than any record type (`parquet::narrows`).
-    pub fn narrowed(&self) -> Option<Arrow> {
+    pub(crate) fn narrowed(&self) -> Option<Arrow> {
         Some(match self {
             Kind::Byte => Arrow::Int8,
             Kind::Short => Arrow::Int16,
@@ -91,29 +93,77 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// The one record every route writing here writes. A table has one schema.
-pub fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
-    let mut found: Option<&DataType> = None;
-    for record in records.into_iter().flatten().map(|(_, record)| record) {
-        match found {
-            Some(first) if first != record => {
-                return Err("the routes writing here write different records, and a table has one schema".into());
-            }
-            _ => found = Some(record),
-        }
-    }
-    found.ok_or_else(|| "no route writes here, so there is no record to write".into())
+/// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
+pub(crate) const NOT_CREATED: &str =
+    "the table does not exist, and `auto-create` is off. Create the table, or turn on `auto-create`";
+
+/// Why a table lacking the record's `columns` is not written: its destination may not change its schema
+/// (`TableChanges::evolve_schema`).
+pub(crate) fn not_evolved(columns: &[String]) -> String {
+    format!(
+        "the record has fields the table has no columns for: {}. `evolve schema` is off, so remove those fields from \
+         the pipeline, add the columns to the table, or turn on `evolve schema`",
+        columns.join(", ")
+    )
 }
 
-/// The column at `names` in `batch`, or None when the record does not write it, or a struct on the way to it is null
-/// on row `at`: a column the table keeps and the record does not write is null in its files.
-pub fn column_at(batch: &arrow_array::RecordBatch, names: &[String], at: usize) -> Result<Option<ArrayRef>, String> {
+/// Why compile refuses a table destination whose routes write different records.
+pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
+
+/// The one record every route writing to this table writes, which compile guarantees by refusing a table whose routes
+/// write different records. Err when no route writes to it.
+pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
+    (records.and_then(|r| r.values().next()))
+        .ok_or_else(|| "no route writes here, so there is no record to write".into())
+}
+
+/// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
+/// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`); where it holds one of them as a column of
+/// its own (`OtherKeys::Each`), the chunk's is that key in `OTHER_KEYS`.
+pub(crate) fn in_chunk(record: &DataType, other_keys: &OtherKeys, names: &[String]) -> Vec<String> {
+    let mut ty = Some(record);
+    (names.iter())
+        .flat_map(|name| match ty {
+            Some(DataType::Struct(fields, open)) => match fields.iter().find(|(n, _)| n == name) {
+                Some((_, t)) => {
+                    ty = Some(t);
+                    vec![name.clone()]
+                }
+                None => {
+                    ty = None;
+                    match other_keys {
+                        OtherKeys::Column(column) if *open && **column == **name => vec![OTHER_KEYS.to_string()],
+                        OtherKeys::Each if *open => vec![OTHER_KEYS.to_string(), name.clone()],
+                        _ => vec![name.clone()],
+                    }
+                }
+            },
+            _ => {
+                ty = None;
+                vec![name.clone()]
+            }
+        })
+        .collect()
+}
+
+/// The column at `names` in `batch` and the row of it that row `at` reads: row `at`, or row 0 of the one-row column of
+/// a key of `OTHER_KEYS`. None when the record does not write it, a struct on the way to it is null on row `at`, or the
+/// row holds no such key: a column the table keeps and the record does not write is null in its files.
+pub(crate) fn column_at(
+    batch: &arrow_array::RecordBatch,
+    names: &[String],
+    at: usize,
+) -> Result<Option<(ArrayRef, usize)>, String> {
     let Some(mut column) = batch.column_by_name(&names[0]).cloned() else {
         return Ok(None);
     };
-    for name in &names[1..] {
+    for (k, name) in names.iter().enumerate().skip(1) {
         if column.is_null(at) {
             return Ok(None);
+        }
+        if names[k - 1] == OTHER_KEYS {
+            let key = crate::io::parquet::other_key(column.as_string::<i32>().value(at), name);
+            return Ok(key.filter(|_| k + 1 == names.len()).map(|key| (key, 0)));
         }
         let Some(parent) = column.as_struct_opt() else {
             return Err(format!(
@@ -127,16 +177,16 @@ pub fn column_at(batch: &arrow_array::RecordBatch, names: &[String], at: usize) 
             None => return Ok(None),
         }
     }
-    Ok(Some(column))
+    Ok(Some((column, at)))
 }
 
 /// `valid_date_days` for parts read as signed numbers; None for a negative or oversized one.
-pub fn date_days(y: i64, m: i64, d: i64) -> Option<i64> {
+pub(crate) fn date_days(y: i64, m: i64, d: i64) -> Option<i64> {
     valid_date_days(y, u32::try_from(m).ok()?, u32::try_from(d).ok()?)
 }
 
 /// `want` numbers joined by `-`, the first of which may carry a sign.
-pub fn signed_parts(s: &str, want: usize) -> Option<Vec<i64>> {
+pub(crate) fn signed_parts(s: &str, want: usize) -> Option<Vec<i64>> {
     let (negative, body) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -156,7 +206,7 @@ pub fn signed_parts(s: &str, want: usize) -> Option<Vec<i64>> {
 }
 
 /// Days since 1970-01-01 of `2026-10-10`, its year signed.
-pub fn parse_date(s: &str) -> Option<i64> {
+pub(crate) fn parse_date(s: &str) -> Option<i64> {
     let [y, m, d] = signed_parts(s, 3)?[..] else {
         return None;
     };
@@ -164,7 +214,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 }
 
 /// Microseconds of `2026-10-10T13:05:09.000123`; the fraction may have up to six digits, or be left out.
-pub fn parse_timestamp(s: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp(s: &str) -> Option<i64> {
     let (date, time) = s.split_once('T')?;
     let (hms, fraction) = time.split_once('.').unwrap_or((time, ""));
     let [h, m, sec] = hms
@@ -183,19 +233,9 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
         .checked_add(((h * 60 + m) * 60 + sec) * 1_000_000 + micros)
 }
 
-/// The bytes of `s`, two hex digits for each.
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    (s.len().is_multiple_of(2) && s.is_ascii()).then_some(())?;
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
-
 /// Row `at` of `column` as a value of the table's `kind`; None when null.
-pub fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Result<Option<Literal>, String> {
-    // A field that never holds a value is a null column, which keeps no null buffer.
-    if column.data_type() == &Arrow::Null || column.is_null(at) {
+pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Result<Option<Literal>, String> {
+    if column.is_null(at) {
         return Ok(None);
     }
     let value = match (kind, column.data_type()) {
@@ -242,7 +282,7 @@ pub fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) -> Resu
 
 /// Escapes `s` as Java's `URLEncoder` does: letters, digits and `.-*_` as they are, a space as `+`, every other byte
 /// of its UTF-8 as `%XX`.
-pub fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         match b {
@@ -255,7 +295,7 @@ pub fn url_encode(s: &str) -> String {
 }
 
 /// A date as Java's LocalDate writes it: four digits of year, more with a `+` past 9999.
-pub fn iso_date(days: i64) -> String {
+pub(crate) fn iso_date(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     let year = match y {
         10_000.. => format!("+{y}"),
@@ -267,7 +307,7 @@ pub fn iso_date(days: i64) -> String {
 
 /// A row group's min or max as the footer holds it.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Bound {
+pub(crate) enum Bound {
     Boolean(bool),
     Int(i32),
     Long(i64),
@@ -295,20 +335,20 @@ impl Bound {
 
 /// One leaf column's statistics across a file's row groups.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ColumnStats {
+pub(crate) struct ColumnStats {
     /// Compressed bytes.
-    pub size: i64,
+    pub(crate) size: i64,
     /// Values, nulls included.
-    pub values: i64,
+    pub(crate) values: i64,
     /// `None` when a row group does not count them.
-    pub nulls: Option<i64>,
+    pub(crate) nulls: Option<i64>,
     /// The least and the greatest value. `None` when the column takes no bounds or a row group with values lacks them.
-    pub bounds: Option<(Bound, Bound)>,
+    pub(crate) bounds: Option<(Bound, Bound)>,
 }
 
 /// The statistics of leaf `column` of the file `metadata` describes. `kind` is its type when the format keeps bounds
 /// for it; a leaf inside a list or a map, and a timestamp not in microseconds, has none.
-pub fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Option<&Kind>) -> ColumnStats {
+pub(crate) fn column_stats(metadata: &ParquetMetaData, column: usize, kind: Option<&Kind>) -> ColumnStats {
     let descr = metadata.file_metadata().schema_descr().column(column);
     let micros = match descr.logical_type_ref() {
         Some(LogicalType::Timestamp(t)) => matches!(t.unit, ParquetTimeUnit::MICROS),
@@ -391,6 +431,31 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and
+    /// under `each` a partition on a key's name is read from that key in `OTHER_KEYS`; every other name is read as it
+    /// is.
+    #[test]
+    fn the_other_keys_column_is_read_from_the_chunk_s_own() {
+        let names = |path: &[&str]| path.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let o = DataType::Struct(vec![("k".into(), DataType::I64)], true);
+        let record = DataType::Struct(vec![("o".into(), o), ("a".into(), DataType::Str)], true);
+        let column = OtherKeys::Column("extra".into());
+        assert_eq!(in_chunk(&record, &column, &names(&["extra"])), [OTHER_KEYS]);
+        assert_eq!(in_chunk(&record, &column, &names(&["o", "extra"])), ["o", OTHER_KEYS]);
+        assert_eq!(in_chunk(&record, &column, &names(&["o", "k"])), ["o", "k"]);
+        assert_eq!(in_chunk(&record, &OtherKeys::Drop, &names(&["extra"])), ["extra"]);
+        let each = OtherKeys::Each;
+        assert_eq!(in_chunk(&record, &each, &names(&["extra"])), [OTHER_KEYS, "extra"]);
+        assert_eq!(
+            in_chunk(&record, &each, &names(&["o", "extra"])),
+            ["o", OTHER_KEYS, "extra"]
+        );
+        assert_eq!(in_chunk(&record, &each, &names(&["o", "k"])), ["o", "k"]);
+        let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+        assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
+        assert_eq!(in_chunk(&closed, &each, &names(&["extra"])), ["extra"]);
+    }
 
     #[test]
     fn bounds_across_row_groups_put_negative_zero_below_zero() {

@@ -12,7 +12,9 @@
 //! A universal forwarder sends a file in chunks cut wherever it cut them, so a channel's chunks are one stream of
 //! bytes, broken into events here as an indexer breaks them. An event may take bytes of several forwarder events, so
 //! a forwarder event is acked only once every record holding any of its bytes is delivered: the ids a channel still
-//! holds bytes of are not acked until the event holding them is broken off.
+//! holds bytes of are not acked until the event holding them is broken off. A forwarder sends no more until acks free
+//! its window, so a line longer than the window is acked before it ends, and is lost if the receiver stops or crashes
+//! before then.
 //!
 //! Every byte is understood or the connection is closed. What the connection had admitted stays admitted; what the
 //! forwarder sent and no ack covers, it sends again.
@@ -23,17 +25,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::hec::{self, Filed};
 use super::line_breaker::{self, BREAK_SLACK, LineBreaker, Searched};
-use super::receiver::{Closed, Connection, Cutter, Held, Inlet, STREAM_STEP};
+use super::receiver::{Admits, Closed, Connection, Cutter, Held, Inlet, READ_STEP, admitted};
 use super::s2s::{self, Decoder, Escapes, Event, Format, Inflate, Key, Message, Value};
 use crate::core::variant;
-use crate::plan::topology::S2sReceiverConfig;
+use crate::io::settings::S2sReceiverConfig;
 
 /// How long a channel of a connection with acks may go without a chunk before the bytes it holds are its last event:
 /// a file that stopped mid-line. A forwarder whose window a held line fills sends heartbeats instead, which ack the
@@ -58,9 +59,6 @@ const HANDSHAKE_BYTES: usize = 64 * 1024;
 /// How much of a compressed stream is inflated before the frames in it are read: what the zlib stream may add to
 /// what the decoder holds.
 const INFLATE_STEP: usize = 64 * 1024;
-
-/// How much one read of the socket takes.
-const READ_STEP: usize = 64 * 1024;
 
 /// How many answers a connection's acks may wait behind. A forwarder that reads no acks stops being read once they
 /// fill, as a full inbox stops it, rather than holding the receiver's memory.
@@ -98,13 +96,33 @@ pub(super) struct Cuts {
 }
 
 impl Cuts {
-    fn push(&mut self, record: &[u8], filed: &Arc<Filed>) {
+    /// Adds `record`, filed under `filed`. A record before the first filed set is filed under nothing.
+    pub(super) fn push(&mut self, record: &[u8], filed: Option<&Arc<Filed>>) {
         let index = self.ends.len();
-        if !self.filed.last().is_some_and(|(_, last)| Arc::ptr_eq(last, filed)) {
+        if let Some(filed) = filed
+            && !self.filed.last().is_some_and(|(_, last)| Arc::ptr_eq(last, filed))
+        {
             self.filed.push((index, filed.clone()));
         }
         self.bytes.extend_from_slice(record);
         self.ends.push(self.bytes.len() as u32);
+    }
+
+    /// How many records it holds, taken or not.
+    pub(super) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Record `i`'s bytes.
+    pub(super) fn record(&self, i: usize) -> &[u8] {
+        let start = i.checked_sub(1).map_or(0, |before| self.ends[before] as usize);
+        &self.bytes[start..self.ends[i] as usize]
+    }
+
+    /// What record `i` is filed under.
+    pub(super) fn filed(&self, i: usize) -> Option<&Arc<Filed>> {
+        let set = self.filed.partition_point(|(first, _)| *first <= i).checked_sub(1)?;
+        Some(&self.filed[set].1)
     }
 
     fn is_empty(&self) -> bool {
@@ -113,7 +131,7 @@ impl Cuts {
 
     fn append(&mut self, other: Cuts) {
         for (record, filed) in other {
-            self.push(&record, &filed);
+            self.push(&record, Some(&filed));
         }
     }
 
@@ -156,7 +174,7 @@ pub(super) struct Handler {
     /// Where an event ends, by sourcetype.
     sourcetypes: BTreeMap<String, LineBreaker>,
     /// The tokens a forwarder may present. Empty admits whoever TLS admitted.
-    tokens: Vec<Vec<u8>>,
+    tokens: Vec<Admits>,
     /// The largest frame, v3 message or record.
     max_request_bytes: usize,
 }
@@ -210,7 +228,7 @@ impl Answering {
 }
 
 impl Handler {
-    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Vec<u8>>, max_request_bytes: usize) -> Handler {
+    pub(super) fn new(config: &S2sReceiverConfig, tokens: Vec<Admits>, max_request_bytes: usize) -> Handler {
         Handler {
             sourcetypes: config.sourcetypes.clone(),
             tokens,
@@ -357,13 +375,9 @@ impl Handler {
         let Some(presented) = info.get(b"__s2s_token") else {
             return Err("it presented no token");
         };
-        // Every token is compared, so the time taken says nothing about which one nearly matched.
-        let found = (self.tokens.iter()).fold(false, |found, token| {
-            found | verify_slices_are_equal(presented.trim_ascii(), token).is_ok()
-        });
-        match found {
-            true => Ok(()),
-            false => Err("its token is not one this receiver takes"),
+        match admitted(&self.tokens, &[presented.trim_ascii()]) {
+            Some(_) => Ok(()),
+            None => Err("its token is not one this receiver takes"),
         }
     }
 
@@ -417,14 +431,19 @@ impl Handler {
                     let range = acks.after(id, acks.open(channels));
                     admit(inlet, held, records, range, answers.as_ref()).await?;
                 }
-                // Room for what it holds, each buffer as much again as it may grow to, and the step it takes next.
-                let buffers = v4.memory() + channels.memory();
-                held.hold(read.len() + 2 * buffers + STREAM_STEP).await?;
+                // Room for what it holds: its buffers at the size each grows to next; the inflater's state, which does
+                // not grow; and the bytes of the step it takes next.
+                let grown = read.len() + v4.grown_memory() + channels.grown_memory() + v4.inflater_bytes();
+                if v4.inflate.is_some() {
+                    held.hold(grown + INFLATE_STEP).await?;
+                }
                 if v4.inflate_step()? {
                     // A read can inflate a thousandfold; between steps the other connections on this thread are served.
                     tokio::task::yield_now().await;
                     continue;
                 }
+                held.waits(read.len() + v4.memory() + channels.memory() + v4.inflater_bytes())
+                    .await?;
                 let quiet = answers.as_ref().and(channels.next_quiet());
                 let n = tokio::select! {
                     n = wire.reader.read(&mut read) => n,
@@ -448,6 +467,7 @@ impl Handler {
                 match n {
                     Ok(0) | Err(_) => return Err(End::Gone),
                     Ok(n) => {
+                        held.hold(grown + n).await?;
                         wire.taken += n as u64;
                         v4.push(&read[..n]);
                     }
@@ -691,9 +711,23 @@ impl V4 {
         }
     }
 
-    /// The memory it holds between reads: frames not yet whole, and what is not yet inflated.
+    /// The memory it holds between reads once its buffers next grow: frames not yet whole, to the longest frame; and
+    /// what is not yet inflated, a read or an inflate step, to twice what it is.
+    fn grown_memory(&self) -> usize {
+        let inflating = self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory);
+        self.decoder.grown_memory() + 2 * inflating
+    }
+
+    /// The memory its buffers hold now.
     fn memory(&self) -> usize {
         self.decoder.memory() + self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory)
+    }
+
+    /// The memory held for the inflater's state on a compressed connection.
+    fn inflater_bytes(&self) -> usize {
+        self.inflate
+            .as_ref()
+            .map_or(0, |_| crate::io::gzip::INFLATE_STATE_BYTES)
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -1112,7 +1146,7 @@ impl<'a> Channels<'a> {
         }
         match event.broken {
             true if event.raw.trim_ascii().is_empty() => {}
-            true => records.push(&event.raw, &from.filed),
+            true => records.push(&event.raw, Some(&from.filed)),
             false => held.chunk(&event.raw, &from, self.max, &mut records),
         }
         if event.done {
@@ -1141,7 +1175,12 @@ impl<'a> Channels<'a> {
         }
     }
 
-    /// The memory its channels hold for events not yet whole.
+    /// The memory its channels hold for events not yet whole, once each grows next.
+    fn grown_memory(&self) -> usize {
+        self.held.values().map(|held| held.grown_memory(self.max)).sum()
+    }
+
+    /// The memory its channels hold now for events not yet whole.
     fn memory(&self) -> usize {
         self.held.values().map(|held| held.tail.capacity()).sum()
     }
@@ -1224,13 +1263,13 @@ impl ChannelBytes {
     /// the sourcetype's line breaker breaks it, or without one at `\n`, `\r\n` or a lone `\r`, as an indexer's
     /// default LINE_BREAKER ends it.
     fn chunk(&mut self, mut bytes: &[u8], from: &Origin, max: usize, records: &mut Cuts) {
-        let limit = if self.line_breaker.is_some() {
+        let limit = self.most(max);
+        if self.line_breaker.is_some() {
             let before = self.tail.len();
-            self.hold(bytes, from);
+            self.hold(bytes, from, limit);
             if self.searched.due(self.tail.len()) {
                 self.break_tail(before, from, false, max, records);
             }
-            max + BREAK_SLACK
         } else {
             // A `\r` the last chunk ended on and the `\n` this one starts with are one line end.
             if self.after_cr && !bytes.is_empty() {
@@ -1242,35 +1281,48 @@ impl ChannelBytes {
                 match self.tail_from.take() {
                     None => cut(&bytes[..end], from, max, records),
                     Some(tail_from) => {
-                        let mut line = std::mem::take(&mut self.tail);
-                        line.extend_from_slice(&bytes[..end]);
-                        cut(&line, &tail_from, max, records);
+                        self.hold(&bytes[..end], from, limit);
+                        cut(&std::mem::take(&mut self.tail), &tail_from, max, records);
                     }
                 }
                 bytes = &bytes[next..];
             }
-            self.hold(bytes, from);
-            max
-        };
+            self.hold(bytes, from, limit);
+        }
         // An event longer than a record may be is cut where it reaches the limit; none of it is dropped. A line breaker
         // holds the slack past it first, so a break the limit falls in is taken whole.
         while self.tail.len() > limit {
             let piece: Vec<u8> = self.tail.drain(..max).collect();
             let tail_from = self.tail_from.as_ref().expect("held bytes came from somewhere");
-            records.push(&piece, &tail_from.filed);
+            records.push(&piece, Some(&tail_from.filed));
             self.searched.found();
         }
     }
 
-    /// Adds `bytes`, which came at `from`, to the partial last event.
-    fn hold(&mut self, bytes: &[u8], from: &Origin) {
+    /// Adds `bytes`, which came at `from`, to the partial last event, growing it to `most`.
+    fn hold(&mut self, bytes: &[u8], from: &Origin, most: usize) {
         if bytes.is_empty() {
             return;
         }
         if self.tail.is_empty() {
             self.tail_from = Some(from.clone());
         }
-        self.tail.extend_from_slice(bytes);
+        crate::io::framing::extend(&mut self.tail, bytes, most);
+    }
+
+    /// The most its partial last event holds before it is cut: `max`, and a line breaker's slack past it, so a break
+    /// the limit falls in is taken whole.
+    fn most(&self, max: usize) -> usize {
+        match self.line_breaker {
+            Some(_) => max + BREAK_SLACK,
+            None => max,
+        }
+    }
+
+    /// The memory its partial last event holds once it grows next.
+    fn grown_memory(&self, max: usize) -> usize {
+        let capacity = self.tail.capacity();
+        crate::io::framing::grown(capacity, capacity + 1, self.most(max))
     }
 
     /// Takes each whole event the line breaker breaks off the held bytes, of which the first `before` came before
@@ -1331,7 +1383,7 @@ fn cut(event: &[u8], from: &Origin, max: usize, records: &mut Cuts) {
         return;
     }
     for piece in event.chunks(max) {
-        records.push(piece, &from.filed);
+        records.push(piece, Some(&from.filed));
     }
 }
 
@@ -1483,7 +1535,7 @@ mod tests {
         assert_eq!(records, ["a", "b", "ERROR one", "ERROR two"]);
     }
 
-    /// A raw HEC body is broken as a stream of its sourcetype that ends with it, so the same bytes make the same events.
+    /// A raw HEC body is framed as a stream of its sourcetype that ends with it, so the same bytes make the same events.
     #[test]
     fn a_raw_hec_body_makes_the_events_a_channel_of_its_sourcetype_makes_of_the_same_bytes() {
         let rules = rule(AT_ERROR);
@@ -1496,10 +1548,17 @@ mod tests {
                 .into_iter()
                 .flat_map(|(r, _)| r)
                 .collect();
-            let mut raw = crate::io::api::Records::broken(body.to_vec(), rules.get(sourcetype).cloned());
-            let raw: Vec<String> = std::iter::from_fn(|| raw.next_record())
-                .map(|r| String::from_utf8(r).unwrap())
-                .collect();
+            let line_breaker = rules.get(sourcetype).unwrap_or(LineBreaker::per_line()).clone();
+            let raw: Vec<String> = (crate::io::framing::frame_whole(
+                crate::io::framing::Framing::LineBreaker(line_breaker),
+                1 << 20,
+                body.to_vec(),
+            ))
+            .unwrap()
+            .payloads()
+            .into_iter()
+            .map(|r| String::from_utf8(r).unwrap())
+            .collect();
             assert_eq!(raw, streamed, "{sourcetype}");
         }
     }
@@ -1733,9 +1792,9 @@ mod tests {
         let other = Arc::new(vec![("host".to_string(), b"web-2".to_vec())]);
         let mut cuts = Cuts::default();
         for record in [&b"a"[..], b"bc", b"d"] {
-            cuts.push(record, &filed);
+            cuts.push(record, Some(&filed));
         }
-        cuts.push(b"e", &other);
+        cuts.push(b"e", Some(&other));
         assert_eq!(cuts.filed.len(), 2, "one filed set for each chunk");
         assert_eq!(
             cuts.size(),
@@ -1814,7 +1873,7 @@ mod tests {
         let raw = br#"r9,1,"a,""b"" c""#;
         let event = decoded(&[0x13, 6, b'q', b'u', b'o', b't', b'e', b'd', 6, 9], 1, raw);
         let got = filed(&event).unwrap();
-        let encoded = &got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1;
+        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1);
         let member = crate::core::variant::member(encoded, "quoted").unwrap();
         assert_eq!(
             format!("{:?}", crate::core::variant::read(member)),
@@ -1854,7 +1913,7 @@ mod tests {
         assert_eq!(text("sourcetype").as_deref(), Some("access"));
         assert_eq!(text("index").as_deref(), Some("main"));
         assert_eq!(text("time").as_deref(), Some("1700000000123000"));
-        let encoded = &got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1;
+        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1);
         let read = |key: &str| {
             let member = crate::core::variant::member(encoded, key)?;
             Some(format!("{:?}", crate::core::variant::read(member)))

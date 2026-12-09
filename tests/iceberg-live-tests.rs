@@ -9,17 +9,18 @@
 //! rather than skips.
 
 use crate::harness;
+use crate::harness::iceberg_read_back::{self, ReadBack};
 use crate::live;
 
-use std::borrow::Cow;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use smeltr::io::iceberg::manifest::{read_manifest, read_manifest_list};
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::plan::topology::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, HeldSecrets, IcebergDestinationConfig, S3Access, SecretRef,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    AccessKey, AwsSignIn, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+    TableChanges,
 };
+use smeltr::io::{Destination, OwnedRecord};
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
 const BUCKET: &str = "iceberg-live";
@@ -44,26 +45,17 @@ fn stored(name: &str) -> SecretRef {
 
 /// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.deliver(batch, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
-    d.flush().expect("flushed");
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(c) = d
-            .poll_completions()
+    d.finish();
+    let done = harness::wait_for(&format!("batch {batch} to finish"), Duration::from_secs(90), || {
+        d.poll_completions()
             .expect("landed")
             .into_iter()
             .find(|c| c.batch == batch)
-        {
-            assert!(c.rejections.is_empty(), "{:?}", c.rejections);
-            return;
-        }
-        assert!(Instant::now() < deadline, "no completion");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(done.rejections.is_empty(), "{:?}", done.rejections);
 }
 
 /// The table's metadata as the catalog answers it.
@@ -85,6 +77,32 @@ fn current(metadata: &serde_json::Value) -> &serde_json::Value {
         .iter()
         .find(|s| &s["snapshot-id"] == id)
         .expect("the current snapshot")
+}
+
+/// The table `metadata` names, as `iceberg` reads it from the bucket.
+fn read_back(s3: &str, metadata: &serde_json::Value) -> ReadBack {
+    let location = metadata["metadata"]["location"].as_str().expect("the table's location");
+    let prefix = location
+        .strip_prefix(&format!("s3://{BUCKET}/"))
+        .expect("a table in the bucket");
+    let get = |key: &str| {
+        ureq::get(format!("{s3}/{BUCKET}/{key}"))
+            .call()
+            .expect("read")
+            .body_mut()
+            .read_to_vec()
+            .unwrap()
+    };
+    let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={prefix}/"))
+        .call()
+        .expect("listed")
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let objects = (listing.split("<Key>").skip(1))
+        .map(|k| &k[..k.find("</Key>").unwrap()])
+        .map(|key| (format!("s3://{BUCKET}/{key}"), get(key)));
+    iceberg_read_back::read(&metadata["metadata"], objects).expect("the table read back")
 }
 
 /// The current snapshot's summary.
@@ -115,6 +133,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     )]);
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
+        changes: TableChanges::ALL,
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -125,18 +145,14 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.clone()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
-        compression: Compression::Zstd,
-        tls: None,
+        compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -145,11 +161,10 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
-        &DestinationKind::Iceberg(config),
-        0,
-        "d",
+        &crate::harness::destination(DestinationKind::Iceberg(config)),
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),
@@ -215,25 +230,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     assert_eq!(s["total-records"], "4", "{s}");
     assert_eq!(s["total-data-files"], "3", "{s}");
 
-    // The files the snapshot's manifests name are the files in the bucket: one listing, and one read per manifest.
-    let read = |uri: &str| {
-        let key = uri.strip_prefix("s3://").expect("an S3 address");
-        ureq::get(format!("{s3}/{key}"))
-            .call()
-            .expect("read")
-            .body_mut()
-            .read_to_vec()
-            .unwrap()
-    };
-    let mut named = Vec::new();
-    for m in read_manifest_list(&read(current(&second)["manifest-list"].as_str().unwrap())).unwrap() {
-        named.extend(
-            read_manifest(&read(&m.manifest_path), &m)
-                .unwrap()
-                .into_iter()
-                .map(|e| e.file_path),
-        );
-    }
+    // The files the snapshot's manifests name are the files in the bucket.
+    let mut named: Vec<String> = read_back(&s3, &second).files.into_iter().map(|f| f.path).collect();
     named.sort();
     let listing = ureq::get(format!("{s3}/{BUCKET}?list-type=2&prefix={namespace}/access/data/"))
         .call()
@@ -292,6 +290,8 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     )]);
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
+        changes: TableChanges::ALL,
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -302,18 +302,14 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.clone()),
             auth_endpoint: None,
-            access_key: Some(AccessKey {
+            sign_in: AwsSignIn::Key(AccessKey {
                 id: stored("key-id"),
                 secret: stored("key"),
             }),
-            role: None,
         }),
-        compression: Compression::Zstd,
-        tls: None,
+        compression: Compression::Zstd(3),
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -322,11 +318,10 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
-    let mut d = smeltr::io::build_destination(
-        &DestinationKind::Iceberg(config),
-        0,
-        "d",
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+    let d = smeltr::io::build_destination(
+        &crate::harness::destination(DestinationKind::Iceberg(config)),
+        &crate::harness::queue_account(),
         metrics,
         &secrets,
         Some(&records),
@@ -348,7 +343,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             ..OwnedRecord::default()
         })
         .collect();
-    let (_, refused) = d.deliver(1, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
     assert_eq!(
         refused,
@@ -357,12 +352,10 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             "n is 4000000000, which a 32-bit integer column cannot hold".to_string()
         )]
     );
-    d.flush().expect("flushed");
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while !d.poll_completions().expect("landed").iter().any(|c| c.batch == 1) {
-        assert!(Instant::now() < deadline, "no completion");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    d.finish();
+    harness::wait_until("the batch to finish", Duration::from_secs(90), || {
+        d.poll_completions().expect("landed").iter().any(|c| c.batch == 1)
+    });
 
     let table = load(&catalog, &namespace, "narrow");
     let schema_id = &table["metadata"]["current-schema-id"];
@@ -394,30 +387,22 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             .read_to_vec()
             .unwrap()
     };
-    let list = read_manifest_list(&read(current(&table)["manifest-list"].as_str().unwrap())).unwrap();
-    let file = read_manifest(&read(&list[0].manifest_path), &list[0])
-        .unwrap()
-        .remove(0);
-    use smeltr::io::iceberg::metadata::Literal;
+    let file = read_back(&s3, &table).files.remove(0);
+    use iceberg::spec::Literal;
     assert_eq!(
         file.partition,
-        [Some(Literal::Date(20_756)), Some(Literal::Double(0.1f32 as f64))],
+        [Some(Literal::date(20_756)), Some(Literal::float(0.1f32))],
         "partitioned by its day and its ratio as a float"
     );
-    assert!(
-        file.file_path.contains("/at_day=2026-10-30/ratio=0.1/"),
-        "{}",
-        file.file_path
-    );
-    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(read(
-        &file.file_path,
-    )))
-    .unwrap()
-    .build()
-    .unwrap()
-    .next()
-    .unwrap()
-    .unwrap();
+    assert!(file.path.contains("/at_day=2026-10-30/ratio=0.1/"), "{}", file.path);
+    let batch =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(read(&file.path)))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
     let column = |name: &str| batch.column_by_name(name).expect("written").clone();
     let written: Vec<Arrow> = ["n", "ratio", "day", "at"]
         .map(|name| column(name).data_type().clone())

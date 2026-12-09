@@ -6,8 +6,9 @@
 
 use std::borrow::Cow;
 
-use crate::core::column::{Column, DataType, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
+use crate::core::variant;
 use crate::format::tag::{self, Tag};
 
 /// A function over an object's keys, as `IrKind::ObjectOp` carries it.
@@ -24,6 +25,10 @@ pub enum ObjectOp {
     /// `omit(o, k, ...)`: `o` without those keys. The compiler lowers it to an object whose unclaimed fields are a
     /// merge, so no kernel runs it.
     Omit,
+    /// `declared(o)`: `o`'s fields, without its unclaimed fields. The compiler lowers it to an object, as `omit`.
+    Declared,
+    /// `undeclared(o)`: `o`'s unclaimed fields, without its fields. The compiler lowers it to an object, as `omit`.
+    Undeclared,
     /// The value at the key argument 1 gives in unclaimed fields, argument 0: a variant, null where the row's object
     /// has no such key.
     Get,
@@ -31,7 +36,14 @@ pub enum ObjectOp {
 
 impl ObjectOp {
     /// The ones a pipeline calls by name.
-    pub const NAMED: [ObjectOp; 4] = [ObjectOp::Keys, ObjectOp::Entries, ObjectOp::FromEntries, ObjectOp::Omit];
+    pub const NAMED: [ObjectOp; 6] = [
+        ObjectOp::Keys,
+        ObjectOp::Entries,
+        ObjectOp::FromEntries,
+        ObjectOp::Omit,
+        ObjectOp::Declared,
+        ObjectOp::Undeclared,
+    ];
 
     /// The name a pipeline calls it by, where it has one.
     pub const fn name(self) -> Option<&'static str> {
@@ -40,26 +52,28 @@ impl ObjectOp {
             ObjectOp::Entries => Some("entries"),
             ObjectOp::FromEntries => Some("fromEntries"),
             ObjectOp::Omit => Some("omit"),
+            ObjectOp::Declared => Some("declared"),
+            ObjectOp::Undeclared => Some("undeclared"),
             ObjectOp::Get => None,
         }
     }
 
     /// The call `name` is, where it is one of these.
-    pub fn by_name(name: &str) -> Option<ObjectOp> {
+    pub(crate) fn by_name(name: &str) -> Option<ObjectOp> {
         ObjectOp::NAMED.into_iter().find(|op| op.name() == Some(name))
     }
 
     /// What its first argument must be, as a type error spells it.
-    pub const fn takes(self) -> &'static str {
+    pub(crate) const fn takes(self) -> &'static str {
         match self {
             ObjectOp::FromEntries => "array",
             _ => "object",
         }
     }
 
-    /// Whether its first argument may be of type `ty`: an object, or for `fromEntries` an array of `{key, value}`
-    /// objects whose keys are strings. Null is a `fromEntries` of nothing.
-    pub fn accepts(self, ty: &DataType) -> bool {
+    /// Whether its first argument may be of type `ty`: an object, an open one for `undeclared`, or for `fromEntries` an
+    /// array of `{key, value}` objects whose keys are strings. Null is a `fromEntries` of nothing.
+    pub(crate) fn accepts(self, ty: &DataType) -> bool {
         let entry = |e: &DataType| match e {
             DataType::Null => true,
             DataType::Struct(fields, _) => {
@@ -77,6 +91,7 @@ impl ObjectOp {
                 DataType::Array(e) => entry(e),
                 _ => false,
             },
+            ObjectOp::Undeclared => matches!(ty, DataType::Struct(_, true)),
             _ => matches!(ty, DataType::Struct(..)),
         }
     }
@@ -84,13 +99,13 @@ impl ObjectOp {
 
 /// `keys(o)` over `object`, a struct column: an `array<str>` per row, its unclaimed fields' keys among them where
 /// the column holds any.
-pub fn keys(ctx: &mut Ctx, object: &Column) -> Column {
+pub(crate) fn keys(ctx: &mut Ctx, object: &Column) -> Column {
     entry_list(ctx, object, |_, keys, _| keys)
 }
 
 /// `entries(o)` over `object`, a struct column: an `array<{key: str, value: T}>` per row, `value_ty` being `T`. The
 /// compiler met every value's type as `T` (`DataType::unify`), so each fits it.
-pub fn entries(ctx: &mut Ctx, object: &Column, value_ty: &DataType) -> Column {
+pub(crate) fn entries(ctx: &mut Ctx, object: &Column, value_ty: &DataType) -> Column {
     entry_list(ctx, object, |ctx, keys, values| {
         let total = keys.len();
         let value_col = column_of(ctx, &values, value_ty);
@@ -131,7 +146,7 @@ fn entry_list<'a>(
 
 /// `fromEntries(pairs)` over `pairs`, an array of `{key: str, value: T}`: a struct column with no fields and the
 /// pairs as its unclaimed fields.
-pub fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
+pub(crate) fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
     let rows = pairs.len();
     let objects: Vec<Option<Tag<'_>>> = match pairs.list() {
         Ok(list) => {
@@ -160,9 +175,32 @@ pub fn from_entries(ctx: &mut Ctx, pairs: &Column) -> Column {
 }
 
 /// The value at `key` in `objects`, unclaimed fields, on every row: a variant column.
-pub fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
+pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
     let rows = objects.len();
     let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
+    // A variant's member is read in place, with no copy of its object.
+    if let Ok(v) = objects.variant() {
+        // A key named in the step is one text on every row, read once.
+        let one = match key.constant_value() {
+            Some(Scalar::Str(k)) => Some(k.as_str()),
+            _ => None,
+        };
+        for row in 0..rows {
+            let member = match (one, v.validity.is_valid(row)) {
+                (_, false) => None,
+                (Some(k), true) => variant::member(v.get(row), k),
+                (None, true) => match tag::row_tag(key, row) {
+                    Some(Tag::Str(key)) => variant::member(v.get(row), &key),
+                    _ => None,
+                },
+            };
+            match member {
+                Some(m) => b.push_encoded(ctx.pool, m),
+                None => b.push_null(),
+            }
+        }
+        return b.finish();
+    }
     let mut buf = Vec::new();
     for row in 0..rows {
         let found = match (tag::row_tag(objects, row), tag::row_tag(key, row)) {
@@ -211,7 +249,7 @@ fn column_of(ctx: &mut Ctx, values: &[Option<Tag<'_>>], ty: &DataType) -> Column
         DataType::Null => Column::empty(DataType::Null, values.len()),
         ty => {
             let cells = values.iter().map(|v| v.as_ref().map(crate::format::typed::Cell::Tag));
-            crate::format::typed::build(cells, values.len(), ty, ctx.now_micros, ctx.pool).0
+            crate::format::typed::build(cells, values.len(), ty, ctx.now.as_micros(), ctx.pool).0
         }
     }
 }
@@ -223,4 +261,37 @@ fn valid_where(ctx: &mut Ctx, rows: usize, valid: impl Fn(usize) -> bool) -> cra
         v.set_valid(row, true);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+
+    /// A key named in the step reads the same members as the same key given as a value on every row, and a null
+    /// object or a missing key is null.
+    #[test]
+    fn a_constant_key_reads_what_a_key_per_row_reads() {
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let object = |k: &'static str, v: i64| Some(Tag::Object(vec![(Cow::Borrowed(k), Tag::I64(v))]));
+        let objects = tag::encode_column(&[object("a", 1), None, object("b", 2)], &mut pool);
+        let one = Column::constant(Scalar::Str("a".into()), 3);
+        let mut each = StrBuilder::new(&mut pool, VarType::Str, 3);
+        each.reserve(&mut pool, 3);
+        for _ in 0..3 {
+            each.push(b"a");
+        }
+        let each = each.finish();
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let (by_one, by_each) = (get(&mut ctx, &objects, &one), get(&mut ctx, &objects, &each));
+        for got in [&by_one, &by_each] {
+            let rows: Vec<Option<Tag<'_>>> = (0..3).map(|row| tag::row_tag(got, row)).collect();
+            assert_eq!(rows, [Some(Tag::I64(1)), None, None]);
+        }
+        for c in [objects, one, each, by_one, by_each] {
+            c.reclaim(ctx.pool);
+        }
+    }
 }

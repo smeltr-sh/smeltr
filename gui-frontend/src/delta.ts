@@ -26,6 +26,9 @@ const CATALOG_GIVES = [
   'roleArn',
   'externalId',
   'authEndpoint',
+  'rolesAnywhereCertificate',
+  'trustAnchorArn',
+  'profileArn',
 ] as const;
 
 /** The naming `d` makes. */

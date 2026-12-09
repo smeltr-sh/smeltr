@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use smeltr::io::http::{HttpTransport, Transport, agent_config};
-use smeltr::plan::topology::{HeldSecrets, Tls};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::Tls;
 
 /// What the bulk API answers when every document landed. Enough for the transport to call the request a success.
 const ACCEPTED: &str = r#"{"took":1,"errors":false,"items":[]}"#;
@@ -136,7 +137,7 @@ fn post(url: &str, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Vec<u8>, 
 }
 
 /// A connector's certificate reaches the far end, and its authority is what the far end is checked against.
-/// Neither is true of the default agent this replaced.
+/// Neither is true of a default agent.
 #[test]
 fn a_certificate_completes_a_mutual_tls_handshake() {
     let authority = certs::Authority::new("Acme Root CA");

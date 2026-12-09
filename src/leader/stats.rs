@@ -13,13 +13,15 @@
 //! decline it afterward. Every route sees every row, so the shares can sum past the rows polled. That is a fact
 //! about routing, not an error to reconcile, and a reader is told rather than shown a total that looks wrong.
 
+use crate::core::time::millis;
+use crate::core::time::now_millis;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::config_file::LoadedSystem;
-use crate::core::id::SourceId;
+use crate::core::id::{ById, FunctionId, SourceId};
 use crate::heartbeat::{MetricSampleDto, MetricValueDto};
 use crate::plan::config::{FunctionKind, Step};
 
@@ -33,20 +35,20 @@ use super::{
     BYTES_DELIVERED_METRIC, BYTES_POLLED_METRIC, ROUTE_MATCHED_METRIC, ROWS_DELIVERED_METRIC, ROWS_IN_METRIC,
     ROWS_SENT_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC,
 };
-/// `Transform::poll`'s time inside the source's own read, labeled with the source (`runtime.rs`).
+/// `Reader::step`'s time inside the source's own read, labeled with the source (`runtime/reader.rs`).
 const TICK_POLL_SECONDS_METRIC: &str = "smeltr_tick_poll_seconds_total";
 /// `plan::exec`'s per-step counts, labeled with the pipeline and the step within it.
 const FUNCTION_SECONDS_METRIC: &str = "smeltr_function_seconds_total";
 const ROWS_DROPPED_METRIC: &str = "smeltr_rows_dropped_total";
 const ROWS_ERRORED_METRIC: &str = "smeltr_rows_errored_total";
-/// `Transform::hand_off`'s per-destination counts of rows in a hand-over that failed (`runtime.rs`).
+/// `Transform::hand_off`'s per-destination counts of rows in a hand-over that failed (`runtime/transform.rs`).
 const ROWS_SEND_FAILED_METRIC: &str = "smeltr_rows_send_failed_total";
 const ROWS_REJECTED_METRIC: &str = "smeltr_rows_rejected_total";
-/// `egress::note_stall`'s count of times a destination stopped taking writes.
+/// `runtime::egress::note_stall`'s count of times a destination stopped taking writes.
 const DESTINATION_STALLS_METRIC: &str = "smeltr_destination_stalls_total";
-/// `egress::note_queue`'s level: what one worker's queue for a destination is holding.
+/// `runtime::egress::note_queue`'s level: what one worker's queue for a destination is holding.
 pub(super) const DESTINATION_QUEUE_BYTES_METRIC: &str = "smeltr_destination_queue_bytes";
-/// `egress::note_queue_budget`'s bound on it.
+/// `runtime::egress::note_queue_budget`'s bound on it.
 pub(super) const DESTINATION_QUEUE_BUDGET_METRIC: &str = "smeltr_destination_queue_budget_bytes";
 /// A Kafka producer's mean round trip to its brokers, off its freshest statistics (`io::kafka::publish_stats`).
 const DESTINATION_RTT_METRIC: &str = "smeltr_destination_rtt_seconds";
@@ -72,9 +74,9 @@ pub struct Live<'a> {
 /// One bucket of a [`Spread`]: when it started and what it measured.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SpreadPoint {
-    pub bucket_millis: i64,
-    pub value: f64,
+struct SpreadPoint {
+    bucket_millis: i64,
+    value: f64,
 }
 
 /// How one figure moved across the window's buckets: its least, its most, its mean, and the buckets themselves,
@@ -83,11 +85,11 @@ pub struct SpreadPoint {
 /// mean is over the buckets present.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Spread {
-    pub min: f64,
-    pub max: f64,
-    pub mean: f64,
-    pub buckets: Vec<SpreadPoint>,
+struct Spread {
+    min: f64,
+    max: f64,
+    mean: f64,
+    buckets: Vec<SpreadPoint>,
 }
 
 impl Spread {
@@ -109,97 +111,97 @@ impl Spread {
 /// One route out of a source, and how much of that source it took.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RouteShare {
+struct RouteShare {
     /// `RouteConfig::id`: minted, so it is a key rather than something to show.
-    pub route: String,
+    route: String,
     /// The pipeline this route feeds, by its author's id -- what names the share to a reader, since nobody names a
     /// route.
-    pub pipeline: String,
+    pipeline: String,
     /// Routes are unordered and each sees every row, which is why the shares can overlap.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub condition: Option<String>,
+    condition: Option<String>,
     /// Rows this route's condition matched over the window. An upper bound on what it delivered (module doc).
-    pub matched: f64,
+    matched: f64,
 }
 
 /// A source's window: everything it read, and where that went.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceStats {
+struct SourceStats {
     /// Rows read from the source over the window -- the denominator of the one exact ratio.
-    pub polled: f64,
+    polled: f64,
     /// Rows that met `Unmatched`: no route took them, or no delivery rule of the route that did.
-    pub unmatched: f64,
+    unmatched: f64,
     /// The answer to `Unmatched` (design doc, Exception taxonomy).
-    pub unmatched_policy: crate::config_file::AnswerDto,
+    unmatched_policy: crate::config_file::AnswerDto,
     /// This source's routes in the order they run, each with its share. A route that matched nothing over the
     /// window is still listed: that it took nothing is the answer to "where did this source's rows go".
-    pub routes: Vec<RouteShare>,
+    routes: Vec<RouteShare>,
     /// Rows read per second, bucket by bucket.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<Spread>,
+    rate: Option<Spread>,
     /// Payload bytes read per second, bucket by bucket.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bytes_rate: Option<Spread>,
+    bytes_rate: Option<Spread>,
     /// Microseconds inside the source's own read per row read, bucket by bucket. Only buckets that read a row count.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub poll_per_row: Option<Spread>,
+    poll_per_row: Option<Spread>,
     /// Its lag, bucket by bucket: each partition's highest reading in the bucket, summed over its partitions. Absent
     /// for a source that reports no lag.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lag: Option<Spread>,
+    lag: Option<Spread>,
     /// What the source was expected to read per second, bucket by bucket (`throughput::expected_over`). Empty while
     /// it has too little history.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub expected: Vec<ExpectedPoint>,
+    expected: Vec<ExpectedPoint>,
 }
 
 /// One step of a pipeline, and what it did to the rows that reached it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StepShare {
+struct StepShare {
     /// The step's own id, as its author wrote it (`PipelineConfig::step_ids`).
-    pub step: String,
+    step: String,
     /// Rows this step took out of the batch.
-    pub dropped: f64,
+    dropped: f64,
     /// Rows this step marked with an error, across every kind of error -- which kind is not broken out here.
-    pub errored: f64,
+    errored: f64,
     /// Microseconds spent in this step over the window.
-    pub micros: f64,
+    micros: f64,
 }
 
 /// A pipeline's window: what reached it, what left, and where the work went.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PipelineStats {
+struct PipelineStats {
     /// Rows handed to this pipeline: every route naming it, summed. Exact -- a route's matched mask is the batch
     /// the pipeline is run over (`plan::exec::run_scoped`'s `initial_live`).
-    pub rows_in: f64,
+    rows_in: f64,
     /// Rows still live when it finished: `rows_in` less what every step dropped. Exact for the same reason -- a row
-    /// leaves a pipeline only through a step that redefines `__live`, which is what a step's `dropped` counts.
-    pub rows_out: f64,
+    /// leaves a pipeline only through a `drop()`, which is what a step's `dropped` counts.
+    rows_out: f64,
     /// Microseconds spent per row over the window, which is what compares between pipelines and between windows. A
     /// total only says how much traffic there was. `None` when no row reached it, where a rate would be a division
     /// by zero dressed as an answer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub micros_per_row: Option<f64>,
+    micros_per_row: Option<f64>,
     /// Its steps in the order they run, whether or not each did anything.
-    pub steps: Vec<StepShare>,
+    steps: Vec<StepShare>,
     /// Rows handed to it per second, bucket by bucket.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<Spread>,
+    rate: Option<Spread>,
     /// Microseconds its steps spent per row, bucket by bucket. Only buckets that took a row count.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub per_row: Option<Spread>,
+    per_row: Option<Spread>,
 }
 
 /// Rows one source had refused by this destination. The only count carrying both ends: `smeltr_rows_sent_total` names the
 /// destination alone, so what *arrived* cannot be split by source, and refusals can.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceRefusals {
-    pub source: String,
-    pub rejected: f64,
+struct SourceRefusals {
+    source: String,
+    rejected: f64,
 }
 
 /// One worker's queue for a destination, as of that worker's freshest heartbeat.
@@ -209,59 +211,59 @@ pub struct SourceRefusals {
 /// reader must not take it as a queue somebody is holding now, nor lose sight of a worker that stopped reporting.
 ///
 /// Carried by the freshest heartbeat, but read before it: the egress thread samples its own queue
-/// (`egress::note_queue`), and it stops sampling while it sits out a retry backoff. A queue nobody is draining only
-/// grows, so a figure from a stalling destination is the least it was holding, not the most.
+/// (`runtime::egress::note_queue`), and it stops sampling while it sits out a retry backoff. A queue nobody is draining
+/// only grows, so a figure from a stalling destination is the least it was holding, not the most.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueueFill {
+pub(crate) struct QueueFill {
     /// The worker holding it. A destination has one queue per worker running it, each with its own budget.
-    pub worker: String,
-    /// Bytes held: queued, plus sent and not yet acknowledged (`egress::Queue::held`).
-    pub bytes: f64,
-    /// What that worker may hold before it refuses an offer (`plan::topology::DestinationKind::queue_bytes`).
-    pub budget: f64,
+    pub(crate) worker: String,
+    /// Bytes held: queued, plus sent and not yet acknowledged (`runtime::egress::Queue::held`).
+    bytes: f64,
+    /// What that worker may hold before it refuses an offer (`io::settings::DestinationConfig::queue_bytes`).
+    budget: f64,
     /// The worker's last heartbeat is older than [`stale_after_ms`]: this is the last fill it reported, not what it
     /// holds now.
-    pub stale: bool,
+    pub(crate) stale: bool,
 }
 
 /// A destination's window: what it took, what it would not, and what it cost to hand over.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DestinationStats {
+struct DestinationStats {
     /// Rows handed to this destination's buffer. Counted before dispatch and before any acknowledgment -- not
     /// evidence anything actually left this process.
-    pub received: f64,
+    received: f64,
     /// Rows this destination has acknowledged. The only count here that means a row actually arrived.
-    pub delivered: f64,
+    delivered: f64,
     /// Sends that failed for a reason that may pass: retried, not lost.
-    pub send_failed: f64,
+    send_failed: f64,
     /// Rows refused for good, which no retry would change.
-    pub rejected: f64,
+    rejected: f64,
     /// Times the destination stopped taking writes altogether.
-    pub stalls: f64,
+    stalls: f64,
     /// Which sources the refusals came from, worst first. Empty when nothing was refused.
-    pub rejected_by_source: Vec<SourceRefusals>,
+    rejected_by_source: Vec<SourceRefusals>,
     /// What each worker's queue for this destination is holding: fresh workers fullest first, then stale ones. Empty
     /// where no worker running it has ever reported one.
-    pub queues: Vec<QueueFill>,
+    queues: Vec<QueueFill>,
     /// The mean round trip to the brokers, in milliseconds, from the freshest worker reporting one. Bytes in flight
     /// over it are what the buffer reaches. `None` for a destination that does not measure it, or that no worker is
     /// running.
-    pub round_trip_ms: Option<f64>,
+    round_trip_ms: Option<f64>,
     /// Milliseconds the far end held requests back over the window, summed over concurrent requests. Above zero, the
     /// far end is what binds, and a bigger buffer buys nothing.
-    pub throttled_ms: f64,
+    throttled_ms: f64,
     /// Rows acknowledged per second, bucket by bucket.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<Spread>,
+    rate: Option<Spread>,
     /// Bytes acknowledged per second, bucket by bucket, as the queue measured them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub bytes_rate: Option<Spread>,
+    bytes_rate: Option<Spread>,
     /// The round trip in milliseconds, bucket by bucket. A gauge's bucket keeps its highest reading, so each point
     /// is that bucket's peak, and the least of them is the lowest peak, not the lowest sample.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub round_trip: Option<Spread>,
+    round_trip: Option<Spread>,
 }
 
 /// One object's counts. Its envelope is not `ok` for a subject this cannot answer for -- one the group does not
@@ -270,27 +272,27 @@ pub struct DestinationStats {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
-    pub group: String,
-    pub kind: NodeKind,
+    group: String,
+    kind: NodeKind,
     /// The author's own id for the object asked about.
-    pub id: String,
+    id: String,
     /// The window asked for, which every total covers.
-    pub window_millis: i64,
+    window_millis: i64,
     /// How wide each point of the chart over the window these totals were summed for is (`series::chart_point_ms`):
     /// how coarse the answer is, and how close to now its newest point can be.
-    pub bucket_millis: i64,
+    bucket_millis: i64,
     /// The leader's clock when it answered, which is the clock the buckets are on. A spread's grid ends at the
     /// bucket before the one holding this instant; the browser's own clock may sit a bucket off.
-    pub now_millis: i64,
+    now_millis: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<SourceStats>,
+    source: Option<SourceStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pipeline: Option<PipelineStats>,
+    pipeline: Option<PipelineStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination: Option<DestinationStats>,
+    destination: Option<DestinationStats>,
     /// The warnings about a source or destination that held at any time in the window, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<WarningSpan>,
+    warnings: Vec<WarningSpan>,
 }
 
 impl Stats {
@@ -327,9 +329,9 @@ pub fn build(
     live: Live<'_>,
 ) -> Envelope<Stats> {
     let point_ms = chart_point_ms(window);
-    let now_ms = super::warnings::now_millis();
+    let now_ms = now_millis();
     // From the start of the point the window begins in, so the chart's first point is read whole.
-    let since_ms = (now_ms - window.as_millis() as i64).div_euclid(point_ms) * point_ms;
+    let since_ms = (now_ms - millis(window)).div_euclid(point_ms) * point_ms;
     let totals = |metric: &str| match series_store {
         None => Vec::new(),
         Some(store) => totals_by_subject(store, metric, point_ms, since_ms),
@@ -343,7 +345,7 @@ pub fn build(
         group: group.to_string(),
         kind,
         id: id.to_string(),
-        window_millis: window.as_millis() as i64,
+        window_millis: millis(window),
         bucket_millis: point_ms,
         now_millis: now_ms,
         source: None,
@@ -379,7 +381,13 @@ pub fn build(
                 routes: route_shares(system, source.id, group, &totals(ROUTE_MATCHED_METRIC)),
                 expected: series_store
                     .map(|store| {
-                        throughput::expected_over(store, group, id, None, since_ms, now_ms, point_ms, &live.learning)
+                        let subject = throughput::Subject::source(group, id);
+                        let drawn = throughput::Drawn {
+                            since_ms,
+                            now_ms,
+                            point_ms,
+                        };
+                        throughput::expected_over(store, subject, drawn, &live.learning)
                     })
                     .transpose()
                     .unwrap_or_else(|e| {
@@ -498,19 +506,19 @@ fn pipeline_stats(
 /// skipped at compile (`plan::compile`), but both take a `FunctionId` and a place in `step_ids`, so listing that
 /// directly would show a reader steps that cost nothing because they do not exist at runtime.
 fn running_steps(system: &LoadedSystem, index: usize) -> Vec<String> {
-    fn walk(steps: &[Step], step_ids: &[String], out: &mut Vec<String>) {
+    fn walk(steps: &[Step], step_ids: &ById<FunctionId, String>, out: &mut Vec<String>) {
         for step in steps {
             match step {
                 Step::Function(f) => {
                     if !f.disabled
                         && !matches!(f.kind, FunctionKind::Comment { .. })
-                        && let Some(id) = step_ids.get(f.id as usize)
+                        && let Some(id) = step_ids.get(f.id)
                     {
                         out.push(id.clone());
                     }
                 }
                 Step::If { id, then, else_, .. } => {
-                    if let Some(step) = step_ids.get(*id as usize) {
+                    if let Some(step) = step_ids.get(*id) {
                         out.push(step.clone());
                     }
                     walk(then, step_ids, out);
@@ -876,7 +884,7 @@ mod tests {
 
     fn seeded() -> RegistryStore {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let put = |metric: &str, key: &str, value: f64| store.record_delta(metric, key, now, value).unwrap();
         put(ROWS_IN_METRIC, r#"[["group","g"],["source","orders-west"]]"#, 1000.0);
         put(
@@ -1066,7 +1074,7 @@ mod tests {
     #[test]
     fn a_spread_is_over_the_finished_buckets_and_leaves_out_the_one_still_filling() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let bucket = Tier::TenSeconds.bucket_ms();
         let key = r#"[["group","g"],["source","orders-west"]]"#;
         for (ago, rows) in [(3, 1000.0), (2, 3000.0), (1, 2000.0), (0, 50.0)] {
@@ -1096,7 +1104,7 @@ mod tests {
     #[test]
     fn a_long_window_counts_its_newest_buckets_from_the_finer_tiers() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let minute = Tier::OneMinute.bucket_ms();
         let key = r#"[["group","g"],["source","orders-west"]]"#;
         store
@@ -1136,7 +1144,7 @@ mod tests {
     #[test]
     fn per_row_time_is_bucket_by_bucket_and_skips_buckets_that_took_no_row() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let bucket = Tier::TenSeconds.bucket_ms();
         let rows = r#"[["group","g"],["source","orders-west"]]"#;
         store
@@ -1164,7 +1172,7 @@ mod tests {
     #[test]
     fn a_sources_lag_is_each_partitions_peak_in_the_bucket_summed() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let minute = Tier::OneMinute.align(now) - Tier::OneMinute.bucket_ms();
         let partition =
             |p: &str| format!(r#"[["group","g"],["partition","{p}"],["source","orders-west"],["topic","orders"]]"#);
@@ -1201,7 +1209,7 @@ mod tests {
     #[test]
     fn a_pipeline_adds_its_routes_per_bucket_and_a_destinations_round_trip_is_each_buckets_peak() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = super::super::warnings::now_millis();
+        let now = now_millis();
         let then = now - 2 * Tier::TenSeconds.bucket_ms();
         let route = |id: &str| format!(r#"[["group","g"],["route","{id}"],["source","orders-west"]]"#);
         store

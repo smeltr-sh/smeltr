@@ -12,7 +12,7 @@ use crate::plan::tree;
 
 /// A parse of `ParserKind::Grok`: a row parses where a candidate pattern matches it. The matcher is compiled once at
 /// plan-compile time (`Call::Parse::matcher`).
-pub struct Grok<'m> {
+pub(crate) struct Grok<'m> {
     matcher: &'m Matcher,
     /// Which capture group each output reads, per candidate pattern, by the output's index.
     groups: Vec<Vec<Option<Group>>>,
@@ -23,7 +23,7 @@ pub struct Grok<'m> {
 impl<'m> Grok<'m> {
     /// Each output's capture group is resolved once here, so the row loop indexes captures and stages by output index,
     /// hashing no name per row. A capture's name is the output's name, its key split at dots where `split_dots` says.
-    pub fn new(matcher: &'m Matcher, split_dots: bool, outputs: &[Output], input: &Column) -> Self {
+    pub(crate) fn new(matcher: &'m Matcher, split_dots: bool, outputs: &[Output], input: &Column) -> Self {
         let captures = matcher.capture_names();
         let capture = |name: &str| captures.iter().find(|c| tree::name_of(c, split_dots) == name).copied();
         let groups = (0..matcher.pattern_count())
@@ -82,6 +82,7 @@ mod tests {
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::core::error::ExceptionKind;
+    use crate::core::id::FunctionId;
     use crate::plan::compile::{Call, Op, Plan, compile};
     use crate::plan::config::{
         DeclaredField, FunctionConfig, FunctionKind, GrokConfig, ParserKind, PipelineConfig, Step,
@@ -101,7 +102,7 @@ mod tests {
             id: 0,
             name: "test".into(),
             body: vec![Step::Function(FunctionConfig::new(
-                0,
+                FunctionId::new(0),
                 FunctionKind::Parser {
                     input: "_raw".into(),
                     into: tree::ROOT.to_string(),
@@ -116,12 +117,12 @@ mod tests {
                         .collect(),
                 },
             ))],
-            step_ids: vec!["p".into()],
+            step_ids: vec!["p".into()].into(),
             lookup_tables: Default::default(),
             grok_patterns: Default::default(),
             produces,
         };
-        compile(&p, &crate::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
             panic!(
                 "compile failed: {}",
                 e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")

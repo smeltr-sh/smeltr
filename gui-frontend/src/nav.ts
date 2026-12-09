@@ -8,7 +8,7 @@
 // itself.
 
 import { untrack } from 'svelte';
-import { isAdministrator } from './access';
+import { isAdministrator, viewsAGroup } from './access';
 import { session } from './session';
 import { viewFromParams, type MetricsView } from './metricsView';
 import { SHARED_SCOPE, type MapNodeKind } from './api';
@@ -98,6 +98,7 @@ export type Route =
   | { tab: 'build'; page: 'sources'; json: boolean; focus?: string; only?: string[] }
   | { tab: 'build'; page: 'destinations'; json: boolean; focus?: string; only?: string[] }
   | { tab: 'build'; page: 'samples' }
+  | { tab: 'build'; page: 'tests'; only?: string[] }
   // `sample` carries the choice from a sample row's "Run in a pipeline"
   // link, so the list can say which sample opening a pipeline will preview.
   | { tab: 'build'; page: 'pipelines'; sample?: string; only?: string[] }
@@ -118,7 +119,7 @@ export type Route =
       chose?: { route: string; pipeline: string };
       group?: string;
       back?: string;
-      relock?: Relock;
+      test?: OpenTest;
     }
   // `sample`, carried the same way, is what the editor previews against on
   // load instead of defaulting to the first sample in the library.
@@ -132,14 +133,8 @@ export type Route =
       sample?: string;
       for?: Making;
       back?: string;
-      relock?: Relock;
+      test?: OpenTest;
     }
-  // `pipeline` absent locks an end-to-end test instead: the sample routed
-  // by its source, not one pipeline's output.
-  | { tab: 'build'; page: 'lock-test'; pipeline?: string; sample: string }
-  // A failing test locked again: its pipeline, sample, name and lock instant
-  // are read from the test, so the hash carries only its id.
-  | { tab: 'build'; page: 'lock-test'; relock: string }
   // One file's raw text, by its full path in the repository: the way to a file that does not
   // load, which no section editor can open. `back` is the page that sent you.
   | { tab: 'build'; page: 'file'; path: string; back: string }
@@ -164,22 +159,43 @@ export type Route =
  * new pipeline starts out producing the schemas they accept. */
 export type Making = { source: string; condition?: string; group?: string; to?: string[] };
 
-/** A failing test being locked again (`relockHash`): its id, and the sample it runs over. */
-export type Relock = { test: string; sample: string };
+/** A test opened where it is locked (`testHash`): its id, and the sample it runs over. */
+export type OpenTest = { test: string; sample: string };
 
-/** Where test `test` is locked again, on its sample: its pipeline's editor, or for an end-to-end test the routes
- * run over the sample. The fields and rows are chosen there, as for a fresh lock, and handed to its lock page. */
-export function relockHash(test: string, sample: string, pipeline?: string): string {
-  const relock = `relock=${encodeURIComponent(test)}`;
+/** Where test `test` is opened, on its sample: its pipeline's editor, or for an end-to-end test Route a sample. Its
+ * fields the rows still hold and its rows are on screen there, and Lock locks it again. */
+export function testHash(test: string, sample: string, pipeline?: string): string {
+  const opened = `test=${encodeURIComponent(test)}`;
   return pipeline
-    ? `#/build/pipelines/${encodeURIComponent(pipeline)}/for/${encodeURIComponent(sample)}?${relock}`
-    : `#/build/routes/sample?sample=${encodeURIComponent(sample)}&${relock}`;
+    ? `#/build/pipelines/${encodeURIComponent(pipeline)}/for/${encodeURIComponent(sample)}?${opened}`
+    : `#/build/routes/sample?sample=${encodeURIComponent(sample)}&${opened}`;
 }
 
-/** The test `params` lock again on `sample`, if they name one. */
-function relockFrom(params: URLSearchParams, sample: string | null): { relock?: Relock } {
-  const test = params.get('relock');
-  return test && sample ? { relock: { test, sample } } : {};
+/** Puts the test chosen on screen in the address, or takes it out if none is chosen, without navigating: the screen
+ * shows it already, and a reload or a copied address opens on it. */
+export function addressTest(opened?: OpenTest) {
+  history.replaceState(history.state, '', withTest(location.hash, opened));
+}
+
+/** `hash` (a pipeline editor's or Route a sample's), changed to open on test `opened`, or on no test. */
+export function withTest(hash: string, opened?: OpenTest): string {
+  const [path, query = ''] = hash.split('?');
+  const params = new URLSearchParams(query);
+  params.delete('test');
+  let at = path;
+  if (opened) {
+    if (path.startsWith('#/build/routes')) params.set('sample', opened.sample);
+    else at = `${path.replace(/\/for\/[^/]*$/, '')}/for/${encodeURIComponent(opened.sample)}`;
+    params.set('test', opened.test);
+  }
+  const rest = params.toString();
+  return rest ? `${at}?${rest}` : at;
+}
+
+/** The test `params` open on `sample`, if they name one. */
+function testFrom(params: URLSearchParams, sample: string | null): { test?: OpenTest } {
+  const test = params.get('test');
+  return test && sample ? { test: { test, sample } } : {};
 }
 
 /** The Routes page, opening a new route that takes `make`. Save returns to `back`. */
@@ -265,9 +281,9 @@ export function tabHome(tab: Tab): string {
 }
 
 /** Where the person signed in is sent instead of `route`, a page every read of which the leader
- * would refuse them, or `null` to stay. Admin and the fleet's logs are administrators' alone. */
+ * would refuse them, or `null` to stay. Admin is administrators' alone, and each person reads the logs of the groups they view. */
 export function sentFrom(route: Route): string | null {
-  if ((route.tab === 'admin' || route.page === 'logs') && !isAdministrator()) {
+  if ((route.tab === 'admin' && !isAdministrator()) || (route.page === 'logs' && !viewsAGroup())) {
     return TAB_HOME.status;
   }
   // The agent's screens wait for AI agents to be turned on (Admin -> System -> AI agents).
@@ -313,6 +329,7 @@ const SECTIONS: Partial<Record<Tab, SectionItem[]>> = {
  * are tabs rather than rail entries. */
 export const RESOURCES_TABS: SectionItem[] = [
   { label: 'Samples', hash: '#/build' },
+  { label: 'Tests', hash: '#/build/tests' },
   { label: 'Lookup tables', hash: '#/build/lookups' },
   { label: 'Grok patterns', hash: '#/build/grok' },
   { label: 'Schemas', hash: '#/build/schemas' },
@@ -369,13 +386,13 @@ const SECTION_OF: Record<Route['page'], string | null> = {
   sources: 'Sources',
   destinations: 'Destinations',
   samples: 'Resources',
+  tests: 'Resources',
   pipelines: 'Pipelines',
   routes: 'Routes',
   lookups: 'Resources',
   grok: 'Resources',
   schemas: 'Resources',
   pipeline: 'Pipelines',
-  'lock-test': 'Resources',
   file: null,
   changes: 'Branches',
   review: 'Branches',
@@ -391,9 +408,9 @@ const SECTION_OF: Record<Route['page'], string | null> = {
 };
 
 /** The section nav a page shows to the person signed in, or null where the tab has one page.
- * Logs are administrators' alone. */
+ * Each person reads the logs of the groups they view. */
 export function section(route: Route): { items: SectionItem[]; here: string } | null {
-  const items = SECTIONS[route.tab]?.filter((i) => i.label !== 'Logs' || isAdministrator());
+  const items = SECTIONS[route.tab]?.filter((i) => i.label !== 'Logs' || viewsAGroup());
   const here = SECTION_OF[route.page];
   return items && here ? { items, here } : null;
 }
@@ -407,13 +424,13 @@ const SCOPED_PAGES: ReadonlySet<Route['page']> = new Set([
   'sources',
   'destinations',
   'samples',
+  'tests',
   'pipelines',
   'pipeline',
   'routes',
   'lookups',
   'grok',
   'schemas',
-  'lock-test',
 ]);
 
 export function showsScope(route: Route): boolean {
@@ -573,28 +590,11 @@ export function parseRoute(hash: string): Route {
           ...(route && pipeline ? { chose: { route, pipeline } } : {}),
           ...(params.get('group') ? { group: params.get('group')! } : {}),
           ...backFrom(params),
-          ...relockFrom(params, params.get('sample')),
+          ...testFrom(params, params.get('sample')),
         };
       }
-      // The pipeline (or, for an end-to-end lock, nothing) and the sample
-      // are given, not chosen here, so both travel in the hash rather than
-      // being typed into the screen. An end-to-end lock needs its own
-      // marker word: `parts[3]` is read unconditionally as the pipeline
-      // below, so a sample alone at that position would be misread as one.
-      if (parts[1] === 'tests' && parts[2] === 'lock-e2e' && parts[3]) {
-        return { tab: 'build', page: 'lock-test', sample: decodeURIComponent(parts[3]) };
-      }
-      if (parts[1] === 'tests' && parts[2] === 'relock' && parts[3]) {
-        return { tab: 'build', page: 'lock-test', relock: decodeURIComponent(parts[3]) };
-      }
-      if (parts[1] === 'tests' && parts[2] === 'lock' && parts[3] && parts[4]) {
-        return {
-          tab: 'build',
-          page: 'lock-test',
-          pipeline: decodeURIComponent(parts[3]),
-          sample: decodeURIComponent(parts[4]),
-        };
-      }
+      if (parts[1] === 'tests' && !parts[2])
+        return { tab: 'build', page: 'tests', ...only(search) };
       if (parts[1] === 'pipelines') {
         if (!parts[2]) return { tab: 'build', page: 'pipelines', ...only(search) };
         // `for` is reserved the same way `json` is: it says a sample
@@ -610,7 +610,7 @@ export function parseRoute(hash: string): Route {
             id: decodeURIComponent(parts[2]),
             json: false,
             sample,
-            ...relockFrom(new URLSearchParams(search), sample),
+            ...testFrom(new URLSearchParams(search), sample),
           };
         }
         // List carrying a sample, no id: `for/<sample>`. `json` stays
@@ -711,10 +711,12 @@ function pipelineCrumb(id: string, names: PipelineNames): string {
  * themselves here, the same way a `RESOURCES_TABS` entry names itself in
  * the tab strip. */
 function drilledInto(route: Route, names: PipelineNames): Crumb[] {
-  const [samplesTab, lookupsTab, grokTab, schemasTab] = RESOURCES_TABS;
+  const [samplesTab, testsTab, lookupsTab, grokTab, schemasTab] = RESOURCES_TABS;
   switch (route.page) {
     case 'samples':
       return [{ label: samplesTab.label }];
+    case 'tests':
+      return [{ label: testsTab.label }];
     case 'lookups':
       return [{ label: lookupsTab.label }];
     case 'grok':
@@ -723,21 +725,6 @@ function drilledInto(route: Route, names: PipelineNames): Crumb[] {
       return [{ label: schemasTab.label }];
     case 'pipeline':
       return [{ label: pipelineCrumb(route.id, names) }];
-    case 'lock-test':
-      if ('relock' in route) return [{ label: 'lock a test again' }];
-      return route.pipeline
-        ? [
-            {
-              label: pipelineCrumb(route.pipeline, names),
-              hash: `#/build/pipelines/${encodeURIComponent(route.pipeline)}`,
-            },
-            { label: 'lock a test' },
-          ]
-        : [
-            { label: 'routes', hash: '#/build/routes' },
-            { label: 'route a sample', hash: '#/build/routes/sample' },
-            { label: 'lock a test' },
-          ];
     case 'review':
       return [{ label: route.branch }];
     case 'file':
@@ -783,16 +770,14 @@ export function trail(route: Route, names: PipelineNames = {}): Crumb[] {
 /** Where a page drilled into one thing goes back to, or `undefined` on a
  * page that is not drilled into, which the rail already places. That is the
  * trail's parent crumb, except a file, which goes back to the page that sent
- * you to it. A re-lock is opened from a change's tests, which no crumb names,
- * so it offers none and leaves the way back to its own Cancel. */
+ * you to it. */
 export function exitOf(route: Route, crumbs: Crumb[]): string | undefined {
   if (route.page === 'file') return route.back;
-  if (route.page === 'lock-test' && 'relock' in route) return undefined;
   if (!DRILL_INS.has(route.page)) return undefined;
   return crumbs.at(-2)?.hash;
 }
 
-const DRILL_INS = new Set<Route['page']>(['pipeline', 'review', 'lock-test']);
+const DRILL_INS = new Set<Route['page']>(['pipeline', 'review']);
 
 /** The five section files, by the Build page that edits each. */
 /** Where an unsaved edit `edits.ts` is holding gets edited. Its names are the

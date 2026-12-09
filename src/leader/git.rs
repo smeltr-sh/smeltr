@@ -3,18 +3,19 @@
 //! the commit [`DEPLOYED_REF`] names, a commit in `main`'s history, and what one group runs is its own subtree of that
 //! commit merged with `shared/`.
 //!
-//! Served by `git http-backend`, so a worker's `git fetch` is an unmodified git client. Read-only: a push is refused
-//! by the server itself.
+//! Served to workers by `upload_pack`, git's own protocol from this process. Read-only: a push is refused by the
+//! server itself.
 //!
-//! Nothing is ever checked out, and nothing spawns git: reads and writes go through the object database in this
-//! process (`gix`), and serving the repository is the one thing that still does. A read is of a commit, a save
+//! Nothing is ever checked out, and nothing spawns git: reads, writes and packing go through the object database in
+//! this process (`gix`). A read is of a commit, a save
 //! builds its tree in memory, and every ref moves by compare-and-swap on what the caller read -- so writers cannot
-//! interleave and none of them holds a lock.
+//! interleave and none of them waits on another. A repack waits until no handle is open before it removes anything
+//! ([`repack`]).
 
+use crate::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::envelope::ErrorKind;
 use super::store::Actor;
@@ -23,31 +24,31 @@ use super::store::Actor;
 /// refused it, which is what a route answers it at (`envelope::Refusal`).
 #[derive(Debug)]
 pub struct GitError {
-    pub kind: ErrorKind,
-    pub message: String,
+    pub(crate) kind: ErrorKind,
+    pub(crate) message: String,
 }
 
 impl GitError {
-    pub fn failed(message: impl Into<String>) -> Self {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
         GitError {
             kind: ErrorKind::Failed,
             message: message.into(),
         }
     }
 
-    pub fn conflict(message: impl Into<String>) -> Self {
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
         GitError::of(ErrorKind::Conflict, message)
     }
 
-    pub fn not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         GitError::of(ErrorKind::NotFound, message)
     }
 
-    pub fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         GitError::of(ErrorKind::Invalid, message)
     }
 
-    pub fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
         GitError {
             kind,
             message: message.into(),
@@ -70,9 +71,30 @@ impl From<GitError> for String {
 }
 
 /// The repository, opened for this call. Opening reads config and nothing more -- refs and objects are found on
-/// demand -- so a handle is not worth holding across threads, and `gix::Repository` is `!Sync` anyway.
-fn open(repo_path: &Path) -> Result<gix::Repository, GitError> {
-    gix::open(repo_path).map_err(|e| GitError::failed(format!("opening {}: {e}", repo_path.display())))
+/// demand -- so a handle is not worth holding across threads, and `gix::Repository` is `!Sync` anyway. Every handle
+/// on it is opened here, and holds [`OBJECTS`] shared for as long as it is open.
+pub(crate) fn open(repo_path: &Path) -> Result<Repo, GitError> {
+    let objects = OBJECTS.read();
+    let repo = gix::open(repo_path).map_err(|e| GitError::failed(format!("opening {}: {e}", repo_path.display())))?;
+    Ok(Repo {
+        repo,
+        _objects: objects,
+    })
+}
+
+/// An open handle on the repository, from [`open`].
+pub(crate) struct Repo {
+    repo: gix::Repository,
+    // Held so long as the handle is open, and used for nothing else ([`OBJECTS`]).
+    _objects: RwLockReadGuard<'static, ()>,
+}
+
+impl std::ops::Deref for Repo {
+    type Target = gix::Repository;
+
+    fn deref(&self) -> &gix::Repository {
+        &self.repo
+    }
 }
 
 /// What a rev names here: a branch, a commit id, or a tree id -- the same spec git would take.
@@ -118,7 +140,7 @@ pub fn init_bare_repo(path: &Path) -> Result<(), GitError> {
     }
     // Two requests creating it at once would build in one directory, and one could move the other's half into place.
     static CREATING: Mutex<()> = Mutex::new(());
-    let _creating = CREATING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _creating = CREATING.lock();
     if repo_ready(path) {
         return Ok(());
     }
@@ -345,7 +367,7 @@ pub fn seed_first_commit(repo_path: &Path, edits: &[FileEdit], message: &str) ->
 /// A slash separates segments and nothing else: `owner/what-they-are-doing` is how a fleet with more than one
 /// author keeps names apart, and it is what the storyboards draw. Every segment is checked on its own, so a
 /// separator can never smuggle in a `..` or an empty component that a joined path would collapse.
-pub fn check_branch_name(branch: &str) -> Result<(), GitError> {
+pub(crate) fn check_branch_name(branch: &str) -> Result<(), GitError> {
     let refused = || {
         Err(GitError::invalid(format!(
             "unsafe branch name {branch:?}: only letters, digits, '-', '_', '.' and '/' as a separator are \
@@ -420,9 +442,8 @@ pub fn create_branch(data_dir: &Path, branch: &str) -> Result<String, GitError> 
 /// is so the refusal names the branch in the way.
 fn name_collision(repo_path: &Path, branch: &str) -> Result<Option<String>, GitError> {
     let inside = format!("{branch}/");
-    Ok(list_branches(repo_path)?
-        .into_iter()
-        .map(|b| b.name)
+    Ok(branch_tips(repo_path)?
+        .into_keys()
         .find(|name| name.starts_with(&inside) || branch.starts_with(&format!("{name}/"))))
 }
 
@@ -548,7 +569,7 @@ fn tree_with(
 
 /// The tree a commit holds.
 fn tree_of(repo_path: &Path, commit: &str) -> Result<String, GitError> {
-    Ok(tree_at(&open(repo_path)?, commit)?.to_string())
+    Ok(tree_at(&*open(repo_path)?, commit)?.to_string())
 }
 
 /// Whether `commit` is reachable from `rev`. A commit with no ancestry in common is not, which is the same answer
@@ -817,7 +838,7 @@ fn edit_refs(repo: &gix::Repository, edits: Vec<gix::refs::transaction::RefEdit>
             }
         }
     }
-    forget_advertisement();
+    super::upload_pack::forget_listing();
     Ok(())
 }
 
@@ -850,7 +871,7 @@ fn delete_ref(repo: &gix::Repository, reference: &str, at: Option<gix::ObjectId>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
     /// Git's own mode: `100644` a file, `040000` a directory, `120000` a symlink.
-    pub mode: String,
+    mode: String,
     pub name: String,
 }
 
@@ -858,18 +879,18 @@ impl TreeEntry {
     /// Git stores a symlink as a blob holding its target text and never follows one resolving a path, so a symlink in
     /// a tree is not a way out of it -- but reading one hands back the target string as though it were the file, so it
     /// is refused where a file is wanted.
-    pub fn is_symlink(&self) -> bool {
+    pub(crate) fn is_symlink(&self) -> bool {
         self.mode == "120000"
     }
 
-    pub fn is_dir(&self) -> bool {
+    pub(crate) fn is_dir(&self) -> bool {
         self.mode == "040000"
     }
 }
 
 /// Whether `commit` and its tree are in the repository. [`list_tree`] reads a commit or tree it does not have as
 /// empty, which is not the same as a commit that holds nothing.
-pub fn has_commit(repo_path: &Path, commit: &str) -> Result<bool, GitError> {
+pub(crate) fn has_commit(repo_path: &Path, commit: &str) -> Result<bool, GitError> {
     let repo = open(repo_path)?;
     Ok(tree_at(&repo, commit).is_ok_and(|tree| repo.find_tree(tree).is_ok()))
 }
@@ -893,10 +914,20 @@ pub fn read_blobs(repo_path: &Path, commit: &str, paths: &[String]) -> Result<Ve
 /// `commit`'s tree, opened once for many reads: a bundle is read a file at a time, and opening the repository costs
 /// more than reading a file out of it.
 pub struct OpenTree {
-    repo: gix::Repository,
+    repo: Repo,
     commit: String,
     /// The root tree, or why `commit` names none.
     root: Result<gix::ObjectId, String>,
+    /// Each directory read so far, by path. A directory is decoded once however many of its files are read, so
+    /// reading every file of one costs its size rather than its size squared.
+    dirs: std::cell::RefCell<HashMap<String, std::rc::Rc<Dir>>>,
+}
+
+/// One directory's entries, in the tree's order, and where each name sits among them.
+#[derive(Default)]
+struct Dir {
+    entries: Vec<(String, gix::objs::tree::EntryMode, gix::ObjectId)>,
+    by_name: HashMap<String, usize>,
 }
 
 /// Opens `commit`, which may name a tree instead, for [`OpenTree::read`] and [`OpenTree::list`].
@@ -907,60 +938,79 @@ pub fn open_tree(repo_path: &Path, commit: &str) -> Result<OpenTree, GitError> {
         repo,
         commit: commit.to_string(),
         root,
+        dirs: Default::default(),
     })
 }
 
 impl OpenTree {
     /// The blob at `path`, `None` when the commit does not hold it.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, GitError> {
-        let commit = &self.commit;
-        let root = self.root.as_ref().map_err(|e| GitError::failed(e.clone()))?;
-        let tree = (self.repo.find_tree(*root)).map_err(|e| GitError::failed(format!("reading {commit}: {e}")))?;
-        let found = tree
-            .lookup_entry_by_path(path)
-            .map_err(|e| GitError::failed(format!("reading {path:?} of {commit}: {e}")))?;
-        Ok(match found {
-            Some(entry) => Some(
-                entry
-                    .object()
-                    .map_err(|e| GitError::failed(format!("reading {path:?} of {commit}: {e}")))?
-                    .detach()
-                    .data,
-            ),
-            None => None,
-        })
+        let read = |id| self.repo.find_object(id).map(|object| object.detach().data);
+        (self.id(path)?.map(read).transpose())
+            .map_err(|e| GitError::failed(format!("reading {path:?} of {}: {e}", self.commit)))
+    }
+
+    /// The size in bytes of the blob at `path`, learned without reading it; `None` when the commit does not hold it.
+    pub(crate) fn size(&self, path: &str) -> Result<Option<u64>, GitError> {
+        let size = |id| self.repo.find_header(id).map(|header| header.size());
+        (self.id(path)?.map(size).transpose())
+            .map_err(|e| GitError::failed(format!("reading {path:?} of {}: {e}", self.commit)))
+    }
+
+    /// The id of the blob at `path`, `None` when the commit does not hold it.
+    fn id(&self, path: &str) -> Result<Option<gix::ObjectId>, GitError> {
+        self.root.as_ref().map_err(|e| GitError::failed(e.clone()))?;
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = self.dir(parent)?;
+        Ok(dir.by_name.get(name).map(|&at| dir.entries[at].2))
     }
 
     /// The entries of the directory at `path`, the root when empty. A path that is not a directory here is
     /// "nothing here", which is how an absent `shared/` or `pipelines/` reads.
-    pub fn list(&self, path: &str) -> Result<Vec<TreeEntry>, GitError> {
-        let Ok(root) = &self.root else {
+    pub(crate) fn list(&self, path: &str) -> Result<Vec<TreeEntry>, GitError> {
+        if self.root.is_err() {
             return Ok(vec![]);
+        }
+        Ok(self
+            .dir(path)?
+            .entries
+            .iter()
+            .map(|(name, mode, _)| TreeEntry {
+                mode: mode_text(*mode),
+                name: name.clone(),
+            })
+            .collect())
+    }
+
+    /// The directory at `path`, decoded on its first read; empty where `path` is not a directory here.
+    fn dir(&self, path: &str) -> Result<std::rc::Rc<Dir>, GitError> {
+        if let Some(dir) = self.dirs.borrow().get(path) {
+            return Ok(dir.clone());
+        }
+        let id = if path.is_empty() {
+            self.root.as_ref().ok().copied()
+        } else {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent = self.dir(parent)?;
+            parent
+                .by_name
+                .get(name)
+                .map(|&at| &parent.entries[at])
+                .filter(|(_, mode, _)| mode.is_tree())
+                .map(|(_, _, id)| *id)
         };
-        let Ok(mut tree) = self.repo.find_tree(*root) else {
-            return Ok(vec![]);
-        };
-        if !path.is_empty() {
-            let Ok(Some(entry)) = tree.lookup_entry_by_path(path) else {
-                return Ok(vec![]);
-            };
-            let Ok(object) = entry.object() else {
-                return Ok(vec![]);
-            };
-            if object.kind != gix::object::Kind::Tree {
-                return Ok(vec![]);
+        let mut dir = Dir::default();
+        if let Some(tree) = id.and_then(|id| self.repo.find_tree(id).ok()) {
+            for entry in tree.iter() {
+                let entry = entry.map_err(|e| GitError::failed(format!("listing {path:?} of {}: {e}", self.commit)))?;
+                let name = entry.inner.filename.to_string();
+                dir.by_name.insert(name.clone(), dir.entries.len());
+                dir.entries.push((name, entry.inner.mode, entry.inner.oid.to_owned()));
             }
-            tree = object.into_tree();
         }
-        let mut entries = Vec::new();
-        for entry in tree.iter() {
-            let entry = entry.map_err(|e| GitError::failed(format!("listing {path:?} of {}: {e}", self.commit)))?;
-            entries.push(TreeEntry {
-                mode: mode_text(entry.inner.mode),
-                name: entry.inner.filename.to_string(),
-            });
-        }
-        Ok(entries)
+        let dir = std::rc::Rc::new(dir);
+        self.dirs.borrow_mut().insert(path.to_string(), dir.clone());
+        Ok(dir)
     }
 }
 
@@ -1186,20 +1236,8 @@ fn encoded(word: &str) -> String {
 }
 
 fn decoded(word: &str) -> Option<String> {
-    let bytes = word.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok().filter(|w| !w.is_empty())
+    let bytes = crate::ops::webops::percent_decode(word.as_bytes(), false, false)?;
+    String::from_utf8(bytes).ok().filter(|w| !w.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1297,7 +1335,7 @@ pub struct Change {
 }
 
 /// What a change without a reason is closed with: git has no empty commit message, and the absence is worth saying.
-pub const NO_REASON: &str = "Closed without a reason";
+const NO_REASON: &str = "Closed without a reason";
 
 /// Names the deployer on a deploy commit, since git's own two slots are spoken for: the author wrote the content
 /// and the committer is the leader that wrote the object.
@@ -1961,9 +1999,9 @@ fn saves(repo_path: &Path, branch: &str) -> Result<Vec<TimelineEvent>, GitError>
 }
 
 /// Forget a change entirely, which is what deleting its branch means.
-pub fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
+fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
     check_branch_name(branch)?;
-    delete_ref(&open(repo_path)?, &change_ref(branch), None)
+    delete_ref(&*open(repo_path)?, &change_ref(branch), None)
 }
 
 // -- deploying -------------------------------------------------------------
@@ -1977,7 +2015,7 @@ pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick
 /// bundle that will not load is one no worker in that group can run. A caller that refuses names the first and says
 /// what did not happen as a result, because that differs -- a merge leaves the branch alone, a deploy leaves `main`
 /// alone.
-pub fn groups_that_do_not_load(repo_path: &Path, tree: &str) -> Result<Vec<(String, String)>, GitError> {
+fn groups_that_do_not_load(repo_path: &Path, tree: &str) -> Result<Vec<(String, String)>, GitError> {
     Ok(super::tree::groups_at(repo_path, tree)?
         .into_iter()
         .filter_map(|group| {
@@ -2030,31 +2068,27 @@ fn deploy_change_from(data_dir: &Path, branch: &str, tip: Option<&str>, author: 
 /// A change squashed onto `main`'s head, every check of an approval passed, and nothing moved yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Squash {
-    pub branch: String,
-    pub title: String,
+    branch: String,
+    title: String,
     /// The squash commit, whose one parent is `head`.
-    pub commit: String,
+    pub(crate) commit: String,
     /// `main`'s head it was squashed onto.
-    pub head: String,
+    pub(crate) head: String,
     /// The branch's tip that was squashed. A save since is not part of the squash, and keeps the branch.
-    pub tip: String,
+    pub(crate) tip: String,
 }
 
-/// Squash `branch` onto `main` as Approve would deploy it, refusing what Approve refuses, and move nothing: the commit
-/// is written but no ref names it until [`deploy_squash`].
-pub fn squash_change(data_dir: &Path, branch: &str, author: &Actor) -> Result<Squash, GitError> {
-    squash_change_from(data_dir, branch, None, author)
-}
-
-/// [`squash_change`] of `branch` while it is at `tip`, refused once it has moved: what a caller judged is what is
+/// [`squash_change_from`] of `branch` while it is at `tip`, refused once it has moved: what a caller judged is what is
 /// squashed.
-pub fn squash_change_at(data_dir: &Path, branch: &str, tip: &str, author: &Actor) -> Result<Squash, GitError> {
+pub(crate) fn squash_change_at(data_dir: &Path, branch: &str, tip: &str, author: &Actor) -> Result<Squash, GitError> {
     squash_change_from(data_dir, branch, Some(tip), author)
 }
 
-/// [`squash_change`] of the tip `branch` is at, or with `expected` -- a whole commit id -- of that tip, refused when
-/// `branch` has moved from it. Every check reads that one tip, so a save landing meanwhile cannot slip past them.
-fn squash_change_from(
+/// Squash `branch` onto `main` as Approve would deploy it, refusing what Approve refuses, and move nothing: the commit
+/// is written but no ref names it until [`deploy_squash`]. With `expected` -- a whole commit id -- it squashes that
+/// tip, refused when `branch` has moved from it. Every check reads that one tip, so a save made meanwhile cannot slip
+/// past them.
+pub(crate) fn squash_change_from(
     data_dir: &Path,
     branch: &str,
     expected: Option<&str>,
@@ -2083,7 +2117,7 @@ fn squash_change_from(
         return Err(GitError::conflict(format!("{branch:?} is not open for review")));
     }
 
-    let (ahead, behind) = ahead_behind_in(&open(&repo)?, &tip)?;
+    let (ahead, behind) = ahead_behind_in(&*open(&repo)?, &tip)?;
     if ahead == 0 {
         return Err(GitError::conflict(format!("{branch:?} changes nothing")));
     }
@@ -2134,7 +2168,7 @@ fn squash_change_from(
 }
 
 /// Move `main` and the fleet to `squash` and delete its branch: the rest of an approval.
-pub fn deploy_squash(data_dir: &Path, squash: &Squash, author: &Actor) -> Result<(), GitError> {
+pub(crate) fn deploy_squash(data_dir: &Path, squash: &Squash, author: &Actor) -> Result<(), GitError> {
     let (repo, branch) = (repo_path(data_dir), squash.branch.as_str());
     // A rollback holds the fleet through an approval: only a release ends it.
     let git = open(&repo)?;
@@ -2237,7 +2271,7 @@ fn check_deployable(repo: &Path, commit: &str) -> Result<(), GitError> {
 /// Why the fleet does not run `commit` once `main` is there: the first group that does not load at `commit` but does
 /// where the fleet runs, or is not there at all. `None` when deploying it would break nothing that runs now. The rule
 /// Approve keeps, so a fix to one group lands while another is still broken.
-pub fn worse_than_running(repo_path: &Path, commit: &str) -> Result<Option<String>, GitError> {
+pub(crate) fn worse_than_running(repo_path: &Path, commit: &str) -> Result<Option<String>, GitError> {
     let broken_now = match deployed(repo_path) {
         Some(running) => groups_that_do_not_load(repo_path, &running)?,
         None => Vec::new(),
@@ -2250,13 +2284,13 @@ pub fn worse_than_running(repo_path: &Path, commit: &str) -> Result<Option<Strin
 
 /// What the leader knows of each branch on the remote it follows, under this prefix: `main` as last fetched, and every
 /// other branch as last pushed (`leader::remote`). Hidden from workers.
-pub const HOST_REFS: &str = "refs/remotes/origin/";
+const HOST_REFS: &str = "refs/remotes/origin/";
 
 /// Where the `main` of the remote this leader follows lands when fetched (`leader::remote`).
-pub const FETCHED_MAIN_REF: &str = "refs/remotes/origin/main";
+pub(crate) const FETCHED_MAIN_REF: &str = "refs/remotes/origin/main";
 
-/// The commit the fleet runs. Served to workers, so it sits outside the namespace `http_backend` hides.
-pub const DEPLOYED_REF: &str = "refs/smeltr/deployed";
+/// The commit the fleet runs. Served to workers (`upload_pack`), alone of the leader's own refs.
+pub(crate) const DEPLOYED_REF: &str = "refs/smeltr/deployed";
 
 /// One marker per move of [`DEPLOYED_REF`], newest last. Hidden from workers: it is the leader's bookkeeping.
 const DEPLOY_LOG_REF: &str = "refs/smeltr/deploys";
@@ -2282,21 +2316,21 @@ fn deployed_in(repo: &gix::Repository) -> Option<gix::ObjectId> {
 
 /// The commit the fleet runs. `None` before anything has been deployed.
 pub fn deployed(repo_path: &Path) -> Option<String> {
-    deployed_in(&open(repo_path).ok()?).map(|id| id.to_string())
+    deployed_in(&*open(repo_path).ok()?).map(|id| id.to_string())
 }
 
 /// What a deployment can read in the `group` and `shared` folders of a commit: each entry's name and object id, with
 /// `samples/` and `tests/` left out. `None` for a folder the commit does not hold.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ContentId {
-    pub group: Option<Vec<(String, gix::ObjectId)>>,
-    pub shared: Option<Vec<(String, gix::ObjectId)>>,
+pub(crate) struct ContentId {
+    pub(crate) group: Option<Vec<(String, gix::ObjectId)>>,
+    pub(crate) shared: Option<Vec<(String, gix::ObjectId)>>,
 }
 
 impl ContentId {
     /// A name for what a group runs that the leader can store. It is the same for two commits exactly when their
     /// `ContentId`s are equal.
-    pub fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         let mut hasher = twox_hash::XxHash64::with_seed(0);
         for (folder, entries) in [("group", &self.group), ("shared", &self.shared)] {
             std::hash::Hasher::write(&mut hasher, folder.as_bytes());
@@ -2321,8 +2355,8 @@ impl ContentId {
 /// compared equal to a running deployment that had no `shared/` -- so a commit that added one during a passing
 /// failure was represented without ever being deployed. A path the commit does not hold answers `None`, and a
 /// failure to read the commit at all is the only other case.
-pub fn content_id(repo_dir: &Path, commit: &str, group_id: &str) -> Result<ContentId, String> {
-    let repo = gix::open(repo_dir).map_err(|e| format!("opening {}: {e}", repo_dir.display()))?;
+pub(crate) fn content_id(repo_dir: &Path, commit: &str, group_id: &str) -> Result<ContentId, String> {
+    let repo = open(repo_dir).map_err(|e| e.message)?;
     let root = repo
         .rev_parse_single(format!("{commit}^{{tree}}").as_str())
         .map_err(|e| format!("{commit:?} names nothing here: {e}"))?;
@@ -2460,7 +2494,7 @@ fn swap_edit(
 /// it stays where it was.
 ///
 /// Every lookup file `commit` names must already be in the store; the caller fetches them first.
-pub fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
+pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
     let short = short(commit);
     let worse = worse_than_running(repo_path, commit)?.is_some();
     let git = open(repo_path)?;
@@ -2526,7 +2560,7 @@ fn rolled_back(git: &gix::Repository) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hold {
     /// What the fleet runs.
-    pub commit: String,
+    pub(crate) commit: String,
     /// `main`'s head, which it does not.
     pub head: String,
     /// Commits on `main` the fleet does not run.
@@ -2621,9 +2655,9 @@ pub struct FileChange {
     pub path: String,
     /// `A`, `M` or `D`. Rename detection is off, so a move is an add and a delete -- which is what a bundle's
     /// one-file-per-pipeline layout means anyway.
-    pub status: String,
-    pub added: u32,
-    pub removed: u32,
+    status: String,
+    added: u32,
+    removed: u32,
 }
 
 /// What two revisions differ in: each file, and the hunks of all of them or of one.
@@ -2683,25 +2717,15 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchSummary>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing branches: {e}"));
     let mut branches = Vec::new();
-    for reference in repo
-        .references()
-        .map_err(|e| failed(e.to_string()))?
-        .prefixed("refs/heads/")
-        .map_err(|e| failed(e.to_string()))?
-    {
-        let mut reference = reference.map_err(|e| failed(e.to_string()))?;
-        let name = reference.name().shorten().to_string();
-        let head = reference.peel_to_id().map_err(|e| failed(e.to_string()))?.detach();
-        let last_save = repo
-            .find_commit(head)
-            .map_err(|e| failed(e.to_string()))?
-            .time()
+    for (name, head) in branch_tips(repo_path)? {
+        let tip = gix::ObjectId::from_hex(head.as_bytes()).map_err(|e| failed(e.to_string()))?;
+        let last_save = (repo.find_commit(tip).map_err(|e| failed(e.to_string()))?.time())
             .map_err(|e| failed(e.to_string()))?
             .seconds;
         let (ahead, behind) = ahead_behind_in(&repo, &name)?;
         branches.push(BranchSummary {
             name,
-            head: head.to_string(),
+            head,
             last_save,
             ahead,
             behind,
@@ -2713,7 +2737,7 @@ pub fn list_branches(repo_path: &Path) -> Result<Vec<BranchSummary>, GitError> {
 /// How far `branch` has moved from `main`, and `main` from it. `(0, 0)` for `main` itself.
 pub fn ahead_behind(repo_path: &Path, branch: &str) -> Result<(u32, u32), GitError> {
     check_branch_name(branch)?;
-    ahead_behind_in(&open(repo_path)?, branch)
+    ahead_behind_in(&*open(repo_path)?, branch)
 }
 
 fn ahead_behind_in(repo: &gix::Repository, branch: &str) -> Result<(u32, u32), GitError> {
@@ -2739,6 +2763,11 @@ fn ahead_behind_in(repo: &gix::Repository, branch: &str) -> Result<(u32, u32), G
 /// What `branch` changes, against the `main` it branched from rather than against `main`'s tip: a commit that landed
 /// on `main` afterward is not this branch's doing.
 pub fn changed_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+    branch_changes(repo_path, branch).map(|(_, files)| files)
+}
+
+/// [`branch_base`] and [`changed_files`] of `branch`, finding where it left `main` once for both.
+pub fn branch_changes(repo_path: &Path, branch: &str) -> Result<(String, Vec<FileChange>), GitError> {
     check_branch_name(branch)?;
     diff_files(repo_path, branch)
 }
@@ -2747,13 +2776,13 @@ pub fn changed_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, 
 /// since the branch can move between the two.
 pub fn changed_files_at(repo_path: &Path, tip: &str) -> Result<Vec<FileChange>, GitError> {
     check_commit_id(tip)?;
-    diff_files(repo_path, tip)
+    diff_files(repo_path, tip).map(|(_, files)| files)
 }
 
 /// The commit `branch` left `main` at: what its changes are measured against ([`changed_files`]).
 pub fn branch_base(repo_path: &Path, branch: &str) -> Result<String, GitError> {
     check_branch_name(branch)?;
-    let (base, _) = since_main(&open(repo_path)?, branch)?;
+    let (base, _) = since_main(&*open(repo_path)?, branch)?;
     Ok(base.to_string())
 }
 
@@ -2854,10 +2883,11 @@ fn line_diff<'a>(
     (diff, input)
 }
 
-fn diff_files(repo_path: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+/// Where `branch` left `main`, and what it has changed since.
+fn diff_files(repo_path: &Path, branch: &str) -> Result<(String, Vec<FileChange>), GitError> {
     let repo = open(repo_path)?;
     let (base, tip) = since_main(&repo, branch)?;
-    files_between(&repo, base, tip)
+    Ok((base.to_string(), files_between(&repo, base, tip)?))
 }
 
 /// What two commits differ in, as one entry per file.
@@ -2931,7 +2961,7 @@ fn patch(
 
 /// What one file's change between `before` and `after` adds and removes, as a branch's file list shows it. `status`
 /// is `A`, `M` or `D`.
-pub fn file_change(path: String, status: &str, before: &[u8], after: &[u8]) -> FileChange {
+fn file_change(path: String, status: &str, before: &[u8], after: &[u8]) -> FileChange {
     // A binary file has no lines to count, which is the `-` git writes for both.
     let (added, removed) = if is_binary(before) || is_binary(after) {
         (0, 0)
@@ -2952,7 +2982,7 @@ pub fn file_change(path: String, status: &str, before: &[u8], after: &[u8]) -> F
 /// What the file's presence, mode and blob ids did is not repeated here: the response carries a `files` list beside
 /// this text, and the path, the status and the counts are already on it. The naming line stays, because it is what
 /// separates one file's hunks from the next's.
-pub fn file_patch(at: &str, before: &[u8], after: &[u8]) -> Result<String, GitError> {
+fn file_patch(at: &str, before: &[u8], after: &[u8]) -> Result<String, GitError> {
     let mut out = format!("diff --git a/{at} b/{at}\n");
     if is_binary(before) || is_binary(after) {
         out.push_str(&format!("Binary files a/{at} and b/{at} differ\n"));
@@ -3179,380 +3209,420 @@ fn blob_paths(changes: &[gix::object::tree::diff::ChangeDetached]) -> Vec<String
         .collect()
 }
 
-/// What `git http-backend` answered with: a CGI response, already parsed into the parts an HTTP response needs.
-#[derive(Clone)]
-pub struct CgiResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-/// Serve one git HTTP request through `git http-backend`, git's own server for the smart protocol.
-///
-/// Framing the protocol by hand -- a service announcement, pkt-lines, `upload-pack --stateless-rpc` -- is a second
-/// implementation of something git already ships, and it only ever covered the shapes we happened to exercise.
-/// `http-backend` is the one every other git host runs, so protocol v2 and every negotiation a real client attempts
-/// are somebody else's to get right.
-///
-/// Read-only by construction: `http.receivepack` is set false, so a push is refused here rather than relying on a
-/// route not existing.
-/// How long a ref advertisement is served from memory before git is asked again.
-///
-/// Every worker asks on every heartbeat, and a fetch that changes nothing is *only* this request -- the client reads
-/// the advertisement, sees it already holds that commit, and stops. Answering each one by spawning `http-backend`
-/// and `upload-pack` costs the leader far more than the few hundred bytes it produces, and the bytes are the same
-/// for every worker until a ref moves. A window shorter than the heartbeat keeps a deploy as prompt as it was while
-/// making the cost of a fleet asking independent of its size.
-const ADVERTISEMENT_TTL: Duration = Duration::from_secs(1);
-
-/// The last ref advertisement: which repository it describes, when it was made, and the bytes. A leader serves one
-/// repository, but the path is held so the answer for one can never be given for another.
-static ADVERTISEMENT: Mutex<Option<(PathBuf, Instant, CgiResponse)>> = Mutex::new(None);
-
-/// Whether this request is the ref advertisement, whose answer depends on the repository's refs and nothing about
-/// the caller.
-fn is_advertisement(path_info: &str, method: &str, query: &str) -> bool {
-    method == "GET" && path_info.ends_with("info/refs") && query.contains("service=git-upload-pack")
-}
-
-/// Drop the cached advertisement, so the next asker is answered from the repository. Called where the leader moves
-/// a ref itself; the TTL covers every other way one moves.
-pub(crate) fn forget_advertisement() {
-    *ADVERTISEMENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-pub fn http_backend(
-    repo_path: &Path,
-    path_info: &str,
-    method: &str,
-    query: &str,
-    content_type: Option<&str>,
-    body: &[u8],
-) -> Result<CgiResponse, GitError> {
-    backend(repo_path, path_info, method, query, content_type, body, false)
-}
-
-/// [`http_backend`] taking pushes too: a git host, for the tests of pushing to one.
-#[cfg(test)]
-pub fn http_backend_receiving(
-    repo_path: &Path,
-    path_info: &str,
-    method: &str,
-    query: &str,
-    content_type: Option<&str>,
-    body: &[u8],
-) -> Result<CgiResponse, GitError> {
-    backend(repo_path, path_info, method, query, content_type, body, true)
-}
-
-fn backend(
-    repo_path: &Path,
-    path_info: &str,
-    method: &str,
-    query: &str,
-    content_type: Option<&str>,
-    body: &[u8],
-    receive: bool,
-) -> Result<CgiResponse, GitError> {
-    let cacheable = !receive && is_advertisement(path_info, method, query);
-    if cacheable {
-        let cached = ADVERTISEMENT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_repo, made, response)) = cached.as_ref()
-            && cached_repo == repo_path
-            && made.elapsed() < ADVERTISEMENT_TTL
-        {
-            tracing::trace!(name: "served", target: "git", %path_info, method, push = receive, cached = true, "the leader's repository answered a git request");
-            return Ok(response.clone());
-        }
-    }
-
-    let (project_root, repo_name) = match (repo_path.parent(), repo_path.file_name()) {
-        (Some(root), Some(name)) => (root, name),
-        _ => {
-            return Err(GitError::failed(format!(
-                "{} is not a repository path",
-                repo_path.display()
-            )));
-        }
-    };
-
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "-c",
-        if receive {
-            "http.receivepack=true"
-        } else {
-            "http.receivepack=false"
-        },
-        // `refs/smeltr/` is the leader's own bookkeeping, change markers and the deploy log among it. A worker
-        // fetches `DEPLOYED_REF` and nothing else there, so it alone is served.
-        "-c",
-        "transfer.hideRefs=refs/smeltr",
-        "-c",
-        "transfer.hideRefs=!refs/smeltr/deployed",
-        // What the leader fetched from a remote it follows: `main` is what came of it.
-        "-c",
-        "transfer.hideRefs=refs/remotes",
-        "http-backend",
-    ])
-    .env("GIT_PROJECT_ROOT", project_root)
-    // The one repository this leader serves is the only thing under the project root, so there is nothing an
-    // export marker per repository would distinguish.
-    .env("GIT_HTTP_EXPORT_ALL", "1")
-    .env(
-        "PATH_INFO",
-        format!("/{}/{}", repo_name.to_string_lossy(), path_info.trim_start_matches('/')),
-    )
-    .env("REQUEST_METHOD", method)
-    .env("QUERY_STRING", query)
-    .env("CONTENT_LENGTH", body.len().to_string());
-    if let Some(ct) = content_type {
-        cmd.env("CONTENT_TYPE", ct);
-    }
-
-    let out = run(cmd, &["http-backend"], body)?;
-    let response = parse_cgi(&out)?;
-    tracing::trace!(
-        name: "served", target: "git",
-        %path_info,
-        method,
-        status = response.status,
-        bytes = response.body.len(),
-        push = receive,
-        cached = false,
-        "the leader's repository answered a git request"
-    );
-    if cacheable {
-        *ADVERTISEMENT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((repo_path.to_path_buf(), Instant::now(), response.clone()));
-    }
-    Ok(response)
-}
-
-/// Whether `git` runs here: `Err` says what a leader without it cannot do and what failed. Checked once at startup,
-/// because serving workers, stamping a new repository and pushing to a host all spawn it, and each would otherwise
-/// fail later with an error that names none of that.
-pub fn check_git_runs() -> Result<(), String> {
-    git_runs("git")
-}
-
-fn git_runs(program: &str) -> Result<(), String> {
-    let needed = |why: String| {
-        format!(
-            "the leader runs git to serve its configuration to workers, and `{program} --version` {why}. Install git \
-             and put it on this process's PATH -- for a service, the PATH of the account it runs as"
-        )
-    };
-    let mut cmd = Command::new(program);
-    cmd.arg("--version");
-    match crate::process::output_within(&mut cmd, Duration::from_secs(10)) {
-        Ok(crate::process::Outcome::Exited(out)) if out.status.success() => Ok(()),
-        Ok(crate::process::Outcome::Exited(out)) => Err(needed(format!(
-            "failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))),
-        Ok(crate::process::Outcome::Killed(_)) => Err(needed("did not answer within ten seconds".to_string())),
-        Err(e) => Err(needed(format!("could not run: {e}"))),
-    }
-}
-
 // -- pushing to the host ----------------------------------------------------
 //
-// `gix` cannot push, so a push runs the `git` binary, which the leader already needs to serve workers.
+// The leader speaks git's push protocol itself (`remote::push`); what it sends the host is packed here.
 
 /// What the host made of a push.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Pushed {
+pub(crate) enum Pushed {
     Done,
     /// The host's branch was not where the lease said: someone else pushed to it.
     Refused,
 }
 
-/// `git` aimed at the host at `url` on behalf of this leader: no credential but `authorization`, no prompt, and no
-/// redirect, which would carry the header to wherever the host pointed. The header travels in the environment, never
-/// in argv, where every process on this host could read it.
-fn git_to_host(repo_path: &Path, authorization: Option<&str>) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--git-dir").arg(repo_path).args([
-        "-c",
-        "credential.helper=",
-        "-c",
-        "http.followRedirects=false",
-        // A host that stops sending must not hold the push for good.
-        "-c",
-        "http.lowSpeedLimit=1024",
-        "-c",
-        "http.lowSpeedTime=60",
-    ]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // `check_url` admits only http(s), but git would follow any transport it is handed, and libcurl carries a dozen
-    // more protocols. This keeps both to the two a host is reached over.
-    cmd.env("GIT_ALLOW_PROTOCOL", "http:https");
-    if let Some(authorization) = authorization {
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-            .env("GIT_CONFIG_VALUE_0", format!("Authorization: {authorization}"));
-    }
-    cmd
+/// A pack of what `tips` reach and no commit of `haves` does: what a holder of `haves` lacks to take `tips` -- a git
+/// host the leader pushes to, or a worker fetching from it. A have this repository does not hold, or that is not a
+/// commit, tells nothing here and is passed over.
+pub(crate) fn pack_reaching(repo_path: &Path, tips: &[&str], haves: &[&str]) -> Result<Vec<u8>, GitError> {
+    let failed = |e: &dyn std::fmt::Display| GitError::failed(format!("packing {}: {e}", tips.join(", ")));
+    let repo = open(repo_path)?;
+    let tips = tips
+        .iter()
+        .map(|tip| resolve(&repo, tip))
+        .collect::<Result<Vec<_>, _>>()?;
+    let hidden: Vec<gix::ObjectId> = haves
+        .iter()
+        .filter_map(|have| gix::ObjectId::from_hex(have.as_bytes()).ok())
+        .filter(|id| repo.find_object(*id).is_ok_and(|o| o.kind == gix::object::Kind::Commit))
+        .collect();
+    let commits: Vec<gix::ObjectId> = repo
+        .rev_walk(tips)
+        .with_hidden(hidden)
+        .all()
+        .map_err(|e| failed(&e))?
+        .map(|info| info.map(|info| info.id).map_err(|e| failed(&e)))
+        .collect::<Result<_, _>>()?;
+    pack_of(
+        repo_path,
+        repo.object_hash(),
+        commits,
+        gix_pack::data::output::count::objects::ObjectExpansion::TreeAdditionsComparedToAncestor,
+    )
+    .map_err(|e| failed(&e))
 }
 
-/// Push `new` to `branch` on the host at `url`, or delete it there for `None`, but only while the host's branch is at
-/// `lease` -- `None` for "only while it does not exist". The lease is what keeps a push from overwriting work someone
-/// else pushed to the same branch.
-pub fn push(
+/// One pack of `commits` and the objects `expansion` reaches from them, written in memory: a configuration
+/// repository holds its files and the pointers to lookup files, never their bytes.
+pub(crate) fn pack_of(
     repo_path: &Path,
-    url: &str,
-    authorization: Option<&str>,
-    branch: &str,
-    new: Option<&str>,
-    lease: Option<&str>,
-) -> Result<Pushed, GitError> {
-    check_branch_name(branch)?;
-    for commit in new.iter().chain(lease.iter()) {
-        check_commit_id(commit)?;
+    hash: gix::hash::Kind,
+    commits: Vec<gix::ObjectId>,
+    expansion: gix_pack::data::output::count::objects::ObjectExpansion,
+) -> Result<Vec<u8>, String> {
+    use gix_pack::data::output;
+    let mut odb = gix::odb::at(repo_path.join("objects"), hash).map_err(|e| e.to_string())?;
+    // A merge reads from the packs it replaces, which must stay readable until it is done.
+    odb.prevent_pack_unload();
+    odb.ignore_replacements = true;
+    let (counts, _) = output::count::objects(
+        odb.clone(),
+        Box::new(commits.into_iter().map(Ok)),
+        &gix::progress::Discard,
+        &std::sync::atomic::AtomicBool::new(false),
+        output::count::objects::Options {
+            input_object_expansion: expansion,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let entries = u32::try_from(counts.len()).map_err(|e| e.to_string())?;
+    let chunks = output::entry::iter_from_counts(counts, odb, Box::new(gix::progress::Discard), Default::default())
+        .map_err(|e| e.to_string())?;
+    // In order: the threads finish chunks in any order, and a delta names its base by its place in the pack.
+    let mut bytes = output::bytes::FromEntriesIter::new(
+        gix::parallel::InOrderIter::from(chunks),
+        Vec::new(),
+        entries,
+        gix_pack::data::Version::V2,
+        hash,
+    );
+    for written in bytes.by_ref() {
+        written.map_err(|e| e.to_string())?;
     }
-    let lease = format!("--force-with-lease=refs/heads/{branch}:{}", lease.unwrap_or(""));
-    let refspec = format!("{}:refs/heads/{branch}", new.unwrap_or(""));
-    let output = git_to_host(repo_path, authorization)
-        .args(["push", "--porcelain", "--no-verify", &lease, url, &refspec])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| GitError::failed(format!("spawning git push: {e}")))?;
-    if output.status.success() {
-        return Ok(Pushed::Done);
-    }
-    // `--porcelain` says per ref what became of it; `!` is refused, and "stale info" is the lease.
-    let said = String::from_utf8_lossy(&output.stdout);
-    if said
-        .lines()
-        .any(|line| line.starts_with('!') && line.contains("(stale info)"))
-    {
-        return Ok(Pushed::Refused);
-    }
-    let why = said
-        .lines()
-        .find(|line| line.starts_with('!'))
-        .map(str::to_string)
-        .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_string());
-    // A host says why it refused on `remote:` lines -- a protected branch, say -- which the ref's line does not carry.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let host_said: Vec<&str> = stderr
-        .lines()
-        .filter_map(|line| line.strip_prefix("remote:"))
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let why = if host_said.is_empty() {
-        why
-    } else {
-        format!("{why}: {}", host_said.join(" "))
-    };
-    Err(GitError::failed(format!(
-        "pushing {branch} to {url} did not work: {why}"
-    )))
+    Ok(bytes.into_write())
 }
 
 /// The loose objects past which a repository is packed: git's own `gc.auto` default.
-pub const LOOSE_LIMIT: usize = 6700;
+const LOOSE_LIMIT: usize = 6700;
 
 /// The packs past which a repository's packs are merged: git's own `gc.autoPackLimit` default. A fetch adds one.
-pub const PACK_LIMIT: usize = 50;
+pub(crate) const PACK_LIMIT: usize = 50;
 
 /// How many loose objects and how many packs the repository at `repo_path` holds.
-pub fn object_files(repo_path: &Path) -> (usize, usize) {
-    let objects = repo_path.join("objects");
-    let count = |dir: &Path, wanted: &dyn Fn(&str) -> bool| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(wanted))
-            .count()
-    };
-    let fan_out = std::fs::read_dir(&objects)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().len() == 2 && e.path().is_dir());
-    let loose = fan_out.map(|dir| count(&dir.path(), &|_| true)).sum();
-    (loose, count(&objects.join("pack"), &|n| n.ends_with(".idx")))
+pub(crate) fn object_files(repo_path: &Path) -> (usize, usize) {
+    let loose = loose_objects(repo_path).map_or(0, |loose| loose.len());
+    (
+        loose,
+        packs_in(&repo_path.join("objects/pack")).map_or(0, |packs| packs.len()),
+    )
 }
 
-/// Pack the objects gix writes loose, and merge packs, once [`LOOSE_LIMIT`] or [`PACK_LIMIT`] is passed. What no ref
-/// reaches is dropped once git's own `gc.pruneExpire` has passed: a marker holds the commit it names as a parent.
-pub fn pack(repo_path: &Path) -> Result<(), GitError> {
+/// How long what no ref reaches is kept: git's own `gc.pruneExpire`. A save writes its objects before its ref moves,
+/// and a fetch its pack, so what is younger than this may be about to be reached.
+const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// Pack the objects gix writes loose, and merge packs, once [`LOOSE_LIMIT`] or [`PACK_LIMIT`] is passed.
+///
+/// Everything a ref reaches is written as one pack. What no ref reaches and was written within [`PRUNE_AFTER`] is
+/// written as a second, dated by the newest of it, so it still expires; the rest goes. A marker holds the commit it
+/// names as a parent, so what a marker names is kept with it. The new packs are written before anything is removed,
+/// and a pack whose index is not there yet -- a fetch still writing it -- or that git was told to keep is left alone.
+pub(crate) fn pack(repo_path: &Path) -> Result<(), GitError> {
     let (loose, packs) = object_files(repo_path);
     if loose <= LOOSE_LIMIT && packs <= PACK_LIMIT {
         return Ok(());
     }
-    let _pass = tracing::trace_span!(target: "git", "a background pass", task = "pack the git store").entered();
-    // Not `gc --auto`: the limits are counted here, the same way a worker counts its packs. A cruft pack is where
-    // `gc` keeps what no ref reaches until it expires, rather than loose, and before git 2.40 it has to be asked for.
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(repo_path)
-        .args([
-            "-c",
-            "gc.cruftPacks=true",
-            // Refs are gix's to write, and packing them would hold their lock against a save.
-            "-c",
-            "gc.packRefs=false",
-            "gc",
-            "--quiet",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| GitError::failed(format!("spawning git gc: {e}")))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(GitError::failed(format!(
-        "git gc did not work: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    repack(repo_path)
 }
 
-/// Where `branch` is on the host at `url`, or `None` when the host has no such branch.
-pub fn host_branch(
-    repo_path: &Path,
-    url: &str,
-    authorization: Option<&str>,
-    branch: &str,
-) -> Result<Option<String>, GitError> {
-    check_branch_name(branch)?;
-    let output = git_to_host(repo_path, authorization)
-        .args(["ls-remote", url, &format!("refs/heads/{branch}")])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| GitError::failed(format!("spawning git ls-remote: {e}")))?;
-    if !output.status.success() {
-        return Err(GitError::failed(format!(
-            "asking {url} where {branch} is did not work: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+/// [`pack`], whatever the limits.
+fn repack(repo_path: &Path) -> Result<(), GitError> {
+    use gix_pack::data::output::count::objects::ObjectExpansion;
+    let _pass = tracing::trace_span!(target: "git", "a background pass", task = "pack the git store").entered();
+    let failed = |e: &dyn std::fmt::Display| GitError::failed(format!("packing {}: {e}", repo_path.display()));
+    // Not through `open`: this pass takes `OBJECTS` alone, which a handle of its own, holding it shared, would block.
+    let repo = gix::open(repo_path).map_err(|e| failed(&e))?;
+    let hash = repo.object_hash();
+
+    // What is here before anything is written: each pack, when it was written and what it holds, and each loose
+    // object.
+    let dir = repo_path.join("objects/pack");
+    let mut before = Vec::new();
+    for pack in packs_in(&dir).map_err(|e| failed(&e))? {
+        if pack.with_extension("keep").exists() {
+            continue;
+        }
+        let Ok(index) = gix_pack::index::File::at(pack.with_extension("idx"), hash) else {
+            continue;
+        };
+        let written = modified(&pack).map_err(|e| failed(&e))?;
+        before.push((pack, written, index.iter().map(|e| e.oid).collect::<Vec<_>>()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string))
+    let loose = loose_objects(repo_path).map_err(|e| failed(&e))?;
+
+    // Everything a ref reaches: the commits, and any annotated tag on the way to one.
+    let refs = ref_targets(&repo).map_err(|e| failed(&e))?;
+    let (mut commits, mut tags) = (Vec::new(), Vec::new());
+    for (name, mut id) in refs.iter().cloned() {
+        loop {
+            let object = repo.find_object(id).map_err(|e| failed(&e))?;
+            match object.kind {
+                gix::object::Kind::Commit => break commits.push(id),
+                gix::object::Kind::Tag => {
+                    tags.push(id);
+                    id = object.into_tag().target_id().map_err(|e| failed(&e))?.detach();
+                }
+                kind => {
+                    return Err(failed(&format!("{name} names a {kind}, which nothing here writes")));
+                }
+            }
+        }
+    }
+    let history: Vec<gix::ObjectId> = repo
+        .rev_walk(commits)
+        .all()
+        .map_err(|e| failed(&e))?
+        .map(|info| info.map(|info| info.id).map_err(|e| failed(&e)))
+        .collect::<Result<_, _>>()?;
+    let mut kept = vec![
+        store_pack(
+            &dir,
+            hash,
+            &pack_of(repo_path, hash, history, ObjectExpansion::TreeContents).map_err(|e| failed(&e))?,
+        )
+        .map_err(|e| failed(&e))?,
+    ];
+    if !tags.is_empty() {
+        kept.push(
+            store_pack(
+                &dir,
+                hash,
+                &pack_of(repo_path, hash, tags, ObjectExpansion::AsIs).map_err(|e| failed(&e))?,
+            )
+            .map_err(|e| failed(&e))?,
+        );
+    }
+    let mut reached = std::collections::HashSet::new();
+    for pack in &kept {
+        let index = gix_pack::index::File::at(pack.with_extension("idx"), hash).map_err(|e| failed(&e))?;
+        reached.extend(index.iter().map(|e| e.oid));
+    }
+
+    // What nothing reaches and is young enough to keep.
+    let now = std::time::SystemTime::now();
+    let young = |written: std::time::SystemTime| now.duration_since(written).map_or(true, |age| age < PRUNE_AFTER);
+    let (mut unreached, mut newest) = (std::collections::BTreeSet::new(), None);
+    let sources = before
+        .iter()
+        .flat_map(|(_, written, ids)| ids.iter().map(move |id| (*id, *written)));
+    for (id, written) in sources.chain(loose.iter().map(|(_, id, written)| (*id, *written))) {
+        if !reached.contains(&id) && young(written) {
+            unreached.insert(id);
+            newest = newest.max(Some(written));
+        }
+    }
+    // And whatever those reach, however old, as git's cruft pack keeps it: a young commit keeps its history and its
+    // unchanged files.
+    let mut walk: Vec<gix::ObjectId> = unreached.iter().copied().collect();
+    while let Some(id) = walk.pop() {
+        for link in links(&repo, id).map_err(|e| failed(&e))? {
+            if !reached.contains(&link) && unreached.insert(link) {
+                walk.push(link);
+            }
+        }
+    }
+    if let Some(newest) = newest {
+        let pack =
+            pack_of(repo_path, hash, unreached.into_iter().collect(), ObjectExpansion::AsIs).map_err(|e| failed(&e))?;
+        let pack = store_pack(&dir, hash, &pack).map_err(|e| failed(&e))?;
+        for file in [pack.clone(), pack.with_extension("idx")] {
+            set_modified(&file, newest).map_err(|e| failed(&e))?;
+        }
+        kept.push(pack);
+    }
+
+    // A save reuses an object already here, so a ref moved since `refs` was read may name what is about to go. With
+    // `OBJECTS` held alone no save is part-way, and unchanged refs mean no save finished since `refs` was read.
+    // Otherwise this repack removes nothing.
+    let Some(_removing) = objects_alone() else {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a repository handle stayed open past the wait, so the old packs are kept until the next repack"
+        );
+        return Ok(());
+    };
+    if ref_targets(&repo).map_err(|e| failed(&e))? != refs {
+        tracing::info!(
+            name: "repack_kept_old_packs", target: "git",
+            "a ref moved during the repack, so the old packs are kept until the next repack"
+        );
+        return Ok(());
+    }
+    for (pack, _, _) in before.iter().filter(|(pack, _, _)| !kept.contains(pack)) {
+        remove_pack(pack);
+    }
+    for (path, _, _) in &loose {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Held shared by every open handle on any repository, and alone by [`repack`] while it removes objects. One lock for
+/// every repository of this process: a handle on any of them delays a repack of any.
+static OBJECTS: RwLock<()> = RwLock::new(());
+
+/// How long [`objects_alone`] waits before it looks again.
+const OBJECTS_FREE_POLL: Duration = Duration::from_millis(10);
+
+/// How long [`objects_alone`] waits for a moment nothing holds [`OBJECTS`]. A handle open longer, such as a fetch's,
+/// stops only that repack's removals.
+const OBJECTS_WAIT_AT_MOST: Duration = Duration::from_secs(5);
+
+/// Takes [`OBJECTS`] alone, polling for a moment nothing holds it rather than queuing: a queued request for it alone
+/// would stop new handles from opening, and a function that opens the repository while it holds a handle would then
+/// wait on itself. `upload_pack`'s listing cache relies on this too: `ls_refs` takes its lock and then opens a
+/// handle, and `edit_refs` takes it while holding one, and the two cannot deadlock only while no request for
+/// [`OBJECTS`] alone queues. `None` when no such moment came within [`OBJECTS_WAIT_AT_MOST`].
+fn objects_alone() -> Option<RwLockWriteGuard<'static, ()>> {
+    let deadline = std::time::Instant::now() + OBJECTS_WAIT_AT_MOST;
+    loop {
+        if let Some(alone) = OBJECTS.try_write() {
+            return Some(alone);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(OBJECTS_FREE_POLL);
+    }
+}
+
+/// Every ref that names an object, with that object, by the ref's name.
+fn ref_targets(repo: &gix::Repository) -> Result<Vec<(String, gix::ObjectId)>, String> {
+    let mut targets = Vec::new();
+    for reference in repo
+        .references()
+        .map_err(|e| e.to_string())?
+        .all()
+        .map_err(|e| e.to_string())?
+    {
+        let reference = reference.map_err(|e| e.to_string())?;
+        if let Some(id) = reference.target().try_id() {
+            targets.push((reference.name().as_bstr().to_string(), id.to_owned()));
+        }
+    }
+    Ok(targets)
+}
+
+/// The objects `id` names: a commit's tree and parents, a tree's entries, a tag's target. An object no longer here
+/// names nothing.
+fn links(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<gix::ObjectId>, String> {
+    let Ok(object) = repo.find_object(id) else {
+        return Ok(Vec::new());
+    };
+    Ok(match object.kind {
+        gix::object::Kind::Commit => {
+            let commit = object.into_commit();
+            let mut links = vec![commit.tree_id().map_err(|e| e.to_string())?.detach()];
+            links.extend(commit.parent_ids().map(|p| p.detach()));
+            links
+        }
+        // A submodule's commit lives in another repository.
+        gix::object::Kind::Tree => object
+            .into_tree()
+            .iter()
+            .filter_map(Result::ok)
+            .filter(|entry| !entry.mode().is_commit())
+            .map(|entry| entry.oid().to_owned())
+            .collect(),
+        gix::object::Kind::Tag => vec![object.into_tag().target_id().map_err(|e| e.to_string())?.detach()],
+        gix::object::Kind::Blob => Vec::new(),
+    })
+}
+
+/// When `path` was last written.
+fn modified(path: &Path) -> Result<std::time::SystemTime, String> {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("reading {}: {e}", path.display()))
+}
+
+/// Date `path` as written at `at`. gix writes packs read-only: their owner may date a read-only handle, and Windows
+/// needs a writable one.
+fn set_modified(path: &Path, at: std::time::SystemTime) -> Result<(), String> {
+    std::fs::File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
+        .and_then(|file| file.set_modified(at))
+        .map_err(|e| format!("dating {}: {e}", path.display()))
+}
+
+/// Each loose object: its file, its id and when it was written.
+fn loose_objects(repo_path: &Path) -> Result<Vec<(PathBuf, gix::ObjectId, std::time::SystemTime)>, String> {
+    let mut out = Vec::new();
+    for fan_out in std::fs::read_dir(repo_path.join("objects"))
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let prefix = fan_out.file_name().to_string_lossy().into_owned();
+        if prefix.len() != 2 || !fan_out.path().is_dir() {
+            continue;
+        }
+        for object in std::fs::read_dir(fan_out.path()).map_err(|e| e.to_string())?.flatten() {
+            let rest = object.file_name().to_string_lossy().into_owned();
+            // A file gix is still writing has a temporary name, and is not an object yet.
+            let Ok(id) = gix::ObjectId::from_hex(format!("{prefix}{rest}").as_bytes()) else {
+                continue;
+            };
+            out.push((object.path(), id, modified(&object.path())?));
+        }
+    }
+    Ok(out)
+}
+
+/// Write `pack` into `dir` with its index, and answer where the pack is.
+pub(crate) fn store_pack(dir: &Path, hash: gix::hash::Kind, pack: &[u8]) -> Result<PathBuf, String> {
+    let written = gix_pack::Bundle::write_to_directory(
+        &mut &pack[..],
+        Some(dir),
+        &mut gix::progress::Discard,
+        &std::sync::atomic::AtomicBool::new(false),
+        None::<gix::objs::find::Never>,
+        hash,
+        Default::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(keep) = &written.keep_path {
+        std::fs::remove_file(keep).map_err(|e| e.to_string())?;
+    }
+    written.data_path.ok_or_else(|| "no pack was written".to_string())
+}
+
+/// Remove a pack. The index first: a pack without one is not looked in, and an index without its pack would be. A
+/// pack still mapped cannot go on Windows, and goes with the next pass.
+pub(crate) fn remove_pack(pack: &Path) {
+    let _ = std::fs::remove_file(pack.with_extension("idx")).and_then(|()| std::fs::remove_file(pack));
+    for extension in ["rev", "bitmap", "mtimes"] {
+        let _ = std::fs::remove_file(pack.with_extension(extension));
+    }
+}
+
+/// The `.pack` files in `dir`.
+pub(crate) fn packs_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    Ok(entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+        .collect())
 }
 
 /// Every branch the leader knows the host to have, `main` among them, and where.
-pub fn host_branches(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub fn host_branches(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, HOST_REFS)
 }
 
 /// Every branch here, `main` among them, and where: [`list_branches`] without the walks that count commits.
-pub fn branch_tips(repo_path: &Path) -> Result<std::collections::HashMap<String, String>, GitError> {
+pub(crate) fn branch_tips(repo_path: &Path) -> Result<BTreeMap<String, String>, GitError> {
     tips_under(repo_path, "refs/heads/")
 }
 
-/// Every ref under `prefix`, by the rest of its name, and the commit it names.
-fn tips_under(repo_path: &Path, prefix: &str) -> Result<std::collections::HashMap<String, String>, GitError> {
+/// Every ref under `prefix`, by the rest of its name in name order, and the commit it names.
+fn tips_under(repo_path: &Path, prefix: &str) -> Result<BTreeMap<String, String>, GitError> {
     let repo = open(repo_path)?;
     let failed = |e: String| GitError::failed(format!("listing {prefix}: {e}"));
-    let mut out = std::collections::HashMap::new();
+    let mut out = BTreeMap::new();
     for reference in repo
         .references()
         .map_err(|e| failed(e.to_string()))?
@@ -3568,7 +3638,7 @@ fn tips_under(repo_path: &Path, prefix: &str) -> Result<std::collections::HashMa
 }
 
 /// Record that the host's `branch` is at `tip`, or that it has none. Only the leader's push and fetch write these.
-pub fn record_host_branch(repo_path: &Path, branch: &str, tip: Option<&str>) -> Result<(), GitError> {
+pub(crate) fn record_host_branch(repo_path: &Path, branch: &str, tip: Option<&str>) -> Result<(), GitError> {
     check_branch_name(branch)?;
     let repo = open(repo_path)?;
     let name = format!("{HOST_REFS}{branch}");
@@ -3598,99 +3668,11 @@ pub fn record_host_branch(repo_path: &Path, branch: &str, tip: Option<&str>) -> 
 
 /// Forget everything the leader knew of a host: what it fetched and what it pushed. Called when the remote changes,
 /// since none of it is about the new one.
-pub fn forget_host(repo_path: &Path) -> Result<(), GitError> {
+pub(crate) fn forget_host(repo_path: &Path) -> Result<(), GitError> {
     for branch in host_branches(repo_path)?.into_keys() {
         record_host_branch(repo_path, &branch, None)?;
     }
     Ok(())
-}
-
-/// Split a CGI response into headers and body. `Status:` is the response code, defaulting to 200 when the script
-/// does not set one, as CGI requires.
-fn parse_cgi(out: &[u8]) -> Result<CgiResponse, GitError> {
-    let split = out
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, i + 4))
-        .or_else(|| out.windows(2).position(|w| w == b"\n\n").map(|i| (i, i + 2)));
-    let Some((head_end, body_start)) = split else {
-        return Err(GitError::failed("git http-backend wrote no header block"));
-    };
-
-    let mut status = 200;
-    let mut headers = Vec::new();
-    for line in String::from_utf8_lossy(&out[..head_end]).lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if name.eq_ignore_ascii_case("status") {
-            status = value
-                .split_whitespace()
-                .next()
-                .and_then(|c| c.parse().ok())
-                .unwrap_or(200);
-        } else {
-            headers.push((name.to_string(), value.to_string()));
-        }
-    }
-    Ok(CgiResponse {
-        status,
-        headers,
-        body: out[body_start..].to_vec(),
-    })
-}
-
-/// `args` as an error may repeat them. A worker authenticates its fetch by passing its bearer token as a `-c
-/// http.extraHeader` argument, so the command line holds a credential -- and an error naming the command line
-/// would carry it to the console, to the leader's store, onto the Logs screen and out through any logs source
-/// the bundle declares. The design doc's secrets boundary is that a credential is named, never carried.
-pub(crate) fn redacted(args: &[&str]) -> Vec<String> {
-    args.iter()
-        .map(|arg| match arg.split_once("Authorization:") {
-            Some((before, _)) => format!("{before}Authorization: <redacted>"),
-            None => (*arg).to_string(),
-        })
-        .collect()
-}
-
-fn run(mut cmd: Command, args: &[&str], stdin_body: &[u8]) -> Result<Vec<u8>, GitError> {
-    let args = &redacted(args);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| GitError::failed(format!("spawning git {args:?}: {e}")))?;
-
-    // stdin is written on its own thread: `upload-pack` can fill its stdout pipe before this process finishes writing
-    // stdin.
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    let body = stdin_body.to_vec();
-    let writer = std::thread::spawn(move || {
-        use std::io::Write;
-        let _ = stdin.write_all(&body);
-    });
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| GitError::failed(format!("running git {args:?}: {e}")))?;
-    let _ = writer.join();
-
-    tracing::trace!(
-        name: "ran", target: "git",
-        args = ?args,
-        code = output.status.code(),
-        out_bytes = output.stdout.len(),
-        "the leader ran git"
-    );
-    if !output.status.success() {
-        return Err(GitError::failed(format!(
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(output.stdout)
 }
 
 /// The commit `branch` points at. `None` when there is no such branch.
@@ -3744,6 +3726,10 @@ pub(crate) fn commit_a_symlink(repo_path: &Path, branch: &str, path: &str, targe
 }
 
 #[cfg(test)]
+#[path = "../../tests/harness/wait.rs"]
+mod wait;
+
+#[cfg(test)]
 mod tests {
     /// Every ref moves through `edit_refs`, so every move is said. A second way to move one would move it unsaid.
     #[test]
@@ -3754,45 +3740,32 @@ mod tests {
         assert_eq!(code.matches(call).count(), 1, "only edit_refs calls {call}");
     }
 
-    /// A worker's fetch carries its bearer token on the command line, so an error naming that command line would
-    /// put a live credential on the Logs screen and in every store behind it.
+    /// A handle holds `OBJECTS` only if `open` opened it, so a handle opened any other way would let a repack remove
+    /// what its save is about to name. In the leader's code, only `open` and `repack` itself call `gix::open`.
     #[test]
-    fn an_error_never_repeats_the_credential_the_command_line_carried() {
-        let args = [
-            "-c",
-            "http.extraHeader=Authorization: Bearer 2fe9aa93f719235eaba13a06e5d5013170fdbb50",
-            "-c",
-            "http.sslCAInfo=/tmp/leader-ca.pem",
-            "fetch",
-        ];
-        let said = format!("{:?}", super::redacted(&args));
-        assert!(!said.contains("2fe9aa93"), "the token is gone: {said}");
-        assert!(
-            said.contains("Authorization: <redacted>"),
-            "and it is visibly gone: {said}"
+    fn every_handle_opens_through_one_place() {
+        let call = concat!("gix::", "open(");
+        let (mut calls, mut dirs) = (
+            0,
+            vec![PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/leader"))],
         );
-        // Everything that is not a credential still reads, or the message stops being worth having.
-        assert!(
-            said.contains("http.sslCAInfo=/tmp/leader-ca.pem") && said.contains("fetch"),
-            "{said}"
-        );
-    }
-
-    #[test]
-    fn git_runs_here() {
-        super::git_runs("git").expect("the git these tests use runs");
-    }
-
-    /// What an operator reads when the leader refuses to start: the cause, and what to do about it.
-    #[test]
-    fn a_missing_git_says_what_the_leader_needs_it_for() {
-        let e = super::git_runs("smeltr-no-such-git").unwrap_err();
-        assert!(e.contains("serve its configuration to workers"), "{e}");
-        assert!(e.contains("`smeltr-no-such-git --version` could not run"), "{e}");
-        assert!(e.contains("PATH"), "{e}");
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    calls += source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+                        .matches(call)
+                        .count();
+                }
+            }
+        }
+        assert_eq!(calls, 2, "only open and repack call {call}");
     }
 
     use super::*;
+    use std::process::Command;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("smeltr-git-test-{name}-{}", std::process::id()));
@@ -3834,23 +3807,9 @@ mod tests {
         let old: Vec<_> = (0..=LOOSE_LIMIT)
             .map(|n| odb.write_blob(format!("old {n}")).unwrap().detach())
             .collect();
-        let weeks_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 7 * 24 * 3600);
-        for dir in std::fs::read_dir(repo.join("objects")).unwrap().flatten() {
-            if dir.file_name().len() == 2 {
-                for object in std::fs::read_dir(dir.path()).unwrap().flatten() {
-                    // gix writes objects read-only. Their owner may set the time on a read-only handle, and Windows
-                    // needs a writable one.
-                    std::fs::File::options()
-                        .read(true)
-                        .write(cfg!(windows))
-                        .open(object.path())
-                        .unwrap()
-                        .set_modified(weeks_ago)
-                        .unwrap();
-                }
-            }
-        }
+        age_loose_objects(&repo);
         let recent = odb.write_blob("recent").unwrap().detach();
+        drop(odb);
         pack(&repo).unwrap();
 
         assert_eq!(object_files(&repo).0, 0, "past the limit, everything is packed");
@@ -3866,6 +3825,327 @@ mod tests {
         );
         assert!(main_head(&repo).is_some(), "and so does what a ref reaches");
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// Dates every loose object back one and a half times [`PRUNE_AFTER`].
+    fn age_loose_objects(repo: &Path) {
+        let weeks_ago = std::time::SystemTime::now() - 3 * PRUNE_AFTER / 2;
+        for dir in std::fs::read_dir(repo.join("objects")).unwrap().flatten() {
+            if dir.file_name().len() == 2 {
+                for object in std::fs::read_dir(dir.path()).unwrap().flatten() {
+                    // gix writes objects read-only. Their owner may set the time on a read-only handle, and Windows
+                    // needs a writable one.
+                    std::fs::File::options()
+                        .read(true)
+                        .write(cfg!(windows))
+                        .open(object.path())
+                        .unwrap()
+                        .set_modified(weeks_ago)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// How long a test waits for a repack to write its pack.
+    const PASS_WAIT: Duration = Duration::from_secs(30);
+
+    /// How long a test watches a repack that must not remove anything yet.
+    const PASS_HELD: Duration = Duration::from_millis(200);
+
+    /// A repack removes nothing while a handle is open, and what nothing reaches once none is open.
+    #[test]
+    fn a_pass_removes_nothing_while_a_handle_is_open() {
+        let data = temp_dir("pack-held");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let old = open(&repo).unwrap().write_blob("unreached").unwrap().detach();
+        age_loose_objects(&repo);
+
+        let handle = open(&repo).unwrap();
+        let pack_dir = repo.join("objects/pack");
+        let packs = packs_in(&pack_dir).unwrap().len();
+        let pass = {
+            let repo = repo.clone();
+            std::thread::spawn(move || repack(&repo))
+        };
+        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+            packs_in(&pack_dir).unwrap().len() > packs
+        });
+        std::thread::sleep(PASS_HELD);
+        assert!(handle.find_object(old).is_ok(), "nothing goes while a handle is open");
+        drop(handle);
+        pass.join().unwrap().unwrap();
+
+        assert!(
+            open(&repo).unwrap().find_object(old).is_err(),
+            "once none is, what nothing reaches goes"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A repack that finds a handle open for the whole of its wait removes nothing; what it left is there for the next
+    /// repack. The test waits out the whole of [`OBJECTS_WAIT_AT_MOST`]: that wait is the case under test.
+    #[test]
+    fn a_repack_removes_nothing_when_a_handle_stays_open() {
+        let data = temp_dir("pack-blocked");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let old = open(&repo).unwrap().write_blob("unreached").unwrap().detach();
+        age_loose_objects(&repo);
+
+        let handle = open(&repo).unwrap();
+        let repo_for_pass = repo.clone();
+        let said = std::thread::spawn(move || crate::logs::said(|| repack(&repo_for_pass).unwrap()))
+            .join()
+            .unwrap();
+        assert!(handle.find_object(old).is_ok(), "nothing went");
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and it says so"
+        );
+        drop(handle);
+
+        repack(&repo).unwrap();
+        assert!(
+            open(&repo).unwrap().find_object(old).is_err(),
+            "the next repack removes it"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A save names an object it finds already here, long unreached, without writing it again. A repack that read the
+    /// refs before that save moved its ref keeps the object.
+    #[test]
+    fn a_pass_keeps_an_old_object_a_save_names_while_it_runs() {
+        let data = temp_dir("pack-race");
+        let repo = repo_path(&data);
+        init_bare_repo(&repo).unwrap();
+        ensure_main_commit(&repo).unwrap();
+        let content = b"what a deleted branch held".to_vec();
+        let old = open(&repo).unwrap().write_blob(&content).unwrap().detach();
+        age_loose_objects(&repo);
+
+        // A save under way: its handle is open from before the pass reads the refs until after its ref moves.
+        let save = open(&repo).unwrap();
+        let pack_dir = repo.join("objects/pack");
+        let packs = packs_in(&pack_dir).unwrap().len();
+        let pass = {
+            let repo = repo.clone();
+            std::thread::spawn(move || crate::logs::said(|| repack(&repo).unwrap()))
+        };
+        super::wait::wait_until("the pass to write its pack", PASS_WAIT, || {
+            packs_in(&pack_dir).unwrap().len() > packs
+        });
+        let main = main_head(&repo).unwrap();
+        let edit = FileEdit {
+            path: "groups/a/system.json".to_string(),
+            content: Some(content),
+        };
+        let saved = commit_edits(&repo, "revert", &main, None, &[edit], "save", &Actor::system()).unwrap();
+        assert!(matches!(saved, Committed::At(_)), "the save was made");
+        drop(save);
+        let said = pass.join().unwrap();
+
+        assert!(
+            open(&repo).unwrap().find_object(old).is_ok(),
+            "the object the save names stays"
+        );
+        assert!(
+            said.iter().any(|(_, _, name, _)| name == "repack_kept_old_packs"),
+            "and the repack says so"
+        );
+        check_repo(&repo).unwrap();
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// Packing by moves: saves of small and large files, branches deleted and named again only by a marker, objects
+    /// nothing reaches written now or long ago, an annotated tag, a fetch's pack and one still being written. After
+    /// each pass the repository is whole, nothing is loose, what nothing reaches stays exactly while it is young, and
+    /// a pack without its index is left alone.
+    #[test]
+    fn pack_fuzz() {
+        use crate::fuzz::{Coverage, Rng, run};
+        let mut coverage = Coverage::new([
+            "save",
+            "save-large",
+            "delete-branch",
+            "marker",
+            "unreached-young",
+            "unreached-old",
+            "delete-young-on-old",
+            "tag",
+            "fetched-pack",
+            "pack-being-written",
+            "repack",
+            "repack-twice",
+        ]);
+        run(0..16, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let data = temp_dir(&format!("pack-fuzz-{seed}"));
+            let repo = repo_path(&data);
+            init_bare_repo(&repo).unwrap();
+            ensure_main_commit(&repo).unwrap();
+            let actor = Actor::system();
+            let weeks_ago = std::time::SystemTime::now() - 3 * PRUNE_AFTER / 2;
+            // Objects nothing reaches, and whether each is still young.
+            let mut unreached: Vec<(gix::ObjectId, bool)> = Vec::new();
+            let mut being_written = Vec::new();
+            let mut packed_once = false;
+            // Branches saved to since everything was aged: their tips are young, their history old.
+            let mut young_on_old = std::collections::HashSet::new();
+            for step in 0..24 {
+                let branch = *rng.pick(&["al/a", "al/b", "bo/c"]);
+                match rng.below(9) {
+                    0 | 1 => {
+                        let large = rng.chance(4);
+                        coverage.reach(if large { "save-large" } else { "save" });
+                        let bytes: Vec<u8> = match large {
+                            true => (0..64 << 10).map(|_| rng.next_u64() as u8).collect(),
+                            false => format!("{{\"n\":{}}}", rng.next_u64()).into_bytes(),
+                        };
+                        let tip = branch_tip(&repo, branch);
+                        let parent = tip.clone().unwrap_or_else(|| main_head(&repo).unwrap());
+                        let edit = FileEdit {
+                            path: format!("groups/g{}/pipelines/p{}.json", rng.below(3), rng.below(3)),
+                            content: Some(bytes),
+                        };
+                        commit_edits(&repo, branch, &parent, tip.as_deref(), &[edit], "save", &actor).unwrap();
+                        young_on_old.insert(branch);
+                    }
+                    2 => {
+                        if let Some(at) = branch_tip(&repo, branch) {
+                            coverage.reach(match young_on_old.remove(branch) {
+                                true => "delete-young-on-old",
+                                false => "delete-branch",
+                            });
+                            delete_ref(&open(&repo).unwrap(), &format!("refs/heads/{branch}"), None).unwrap();
+                            if rng.chance(2) {
+                                coverage.reach("marker");
+                                let trailers = [(AT_TRAILER, at)];
+                                let name = format!("kept-{step}");
+                                write_marker(&repo, &name, "a comment", MarkerKind::Comment, &trailers, None, &actor)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    3 => {
+                        coverage.reach("unreached-young");
+                        let id = open(&repo)
+                            .unwrap()
+                            .write_blob(format!("orphan {seed} {step}"))
+                            .unwrap()
+                            .detach();
+                        unreached.push((id, true));
+                    }
+                    4 => {
+                        // Everything here was written long ago.
+                        coverage.reach("unreached-old");
+                        for file in object_files_in(&repo) {
+                            set_modified(&file, weeks_ago).unwrap();
+                        }
+                        for (_, young) in &mut unreached {
+                            *young = false;
+                        }
+                        young_on_old.clear();
+                    }
+                    5 => {
+                        if let Some(head) = main_head(&repo) {
+                            coverage.reach("tag");
+                            let handle = open(&repo).unwrap();
+                            let tagger = gix::actor::Signature {
+                                name: "t".into(),
+                                email: "t@example.com".into(),
+                                time: gix::date::Time::now_utc(),
+                            };
+                            handle
+                                .tag(
+                                    format!("t{step}"),
+                                    gix::ObjectId::from_hex(head.as_bytes()).unwrap(),
+                                    gix::object::Kind::Commit,
+                                    Some(tagger.to_ref(&mut gix::date::parse::TimeBuf::default())),
+                                    "a tag",
+                                    gix::refs::transaction::PreviousValue::Any,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    6 => {
+                        if let Some(tip) = branch_tip(&repo, branch) {
+                            coverage.reach("fetched-pack");
+                            let pack = pack_reaching(&repo, &[&tip], &[]).unwrap();
+                            store_pack(&repo.join("objects/pack"), gix::hash::Kind::Sha1, &pack).unwrap();
+                        }
+                    }
+                    7 => {
+                        coverage.reach("pack-being-written");
+                        let path = repo.join(format!("objects/pack/pack-{:040x}.pack", rng.next_u64()));
+                        std::fs::write(&path, b"PACK, not yet indexed").unwrap();
+                        being_written.push(path);
+                    }
+                    _ => {
+                        coverage.reach(if packed_once { "repack-twice" } else { "repack" });
+                        packed_once = true;
+                        repack(&repo).map_err(|e| e.message)?;
+                        let (loose, _) = object_files(&repo);
+                        if loose != 0 {
+                            return Err(format!("{loose} objects are still loose"));
+                        }
+                        let fsck = std::process::Command::new("git")
+                            .arg("--git-dir")
+                            .arg(&repo)
+                            .args(["fsck", "--strict", "--no-dangling"])
+                            .output()
+                            .unwrap();
+                        if !fsck.status.success() {
+                            return Err(format!("not whole: {}", String::from_utf8_lossy(&fsck.stderr)));
+                        }
+                        let handle = open(&repo).unwrap();
+                        for pack in packs_in(&repo.join("objects/pack")).unwrap() {
+                            let Ok(index) =
+                                gix_pack::index::File::at(pack.with_extension("idx"), gix::hash::Kind::Sha1)
+                            else {
+                                continue;
+                            };
+                            for entry in index.iter() {
+                                for link in links(&handle, entry.oid).unwrap() {
+                                    if handle.find_object(link).is_err() {
+                                        return Err(format!("{} names {link}, which is gone", entry.oid));
+                                    }
+                                }
+                            }
+                        }
+                        for (id, young) in &unreached {
+                            if handle.find_object(*id).is_ok() != *young {
+                                return Err(format!("{id}, young: {young}, was kept: {}", !young));
+                            }
+                        }
+                        unreached.retain(|(_, young)| *young);
+                        if let Some(gone) = being_written.iter().find(|p| !p.exists()) {
+                            return Err(format!("{} was removed while being written", gone.display()));
+                        }
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&data).ok();
+            Ok(())
+        });
+        coverage.assert_complete();
+    }
+
+    /// Every file of the object store: loose objects and packs.
+    fn object_files_in(repo: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = loose_objects(repo)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .collect();
+        for pack in packs_in(&repo.join("objects/pack")).unwrap() {
+            files.extend([pack.with_extension("idx"), pack].into_iter().filter(|p| p.exists()));
+        }
+        files
     }
 
     /// A leader stopped while it created the repository left `HEAD` and no `config` beside it. The next start builds
@@ -4119,79 +4399,6 @@ mod tests {
         std::fs::remove_dir_all(repo.parent().unwrap()).ok();
     }
 
-    #[test]
-    fn info_refs_advertises_the_pushed_branch() {
-        let bare = repo_with_one_commit("advertise");
-        let served = http_backend(&bare, "info/refs", "GET", "service=git-upload-pack", None, &[]).unwrap();
-        assert_eq!(served.status, 200);
-        assert!(
-            served
-                .headers
-                .iter()
-                .any(|(n, v)| n.eq_ignore_ascii_case("content-type")
-                    && v == "application/x-git-upload-pack-advertisement"),
-            "{:?}",
-            served.headers
-        );
-        let text = String::from_utf8_lossy(&served.body);
-        assert!(text.contains("# service=git-upload-pack"), "{text}");
-        assert!(text.contains("refs/heads/main"), "{text}");
-    }
-
-    #[test]
-    fn info_refs_on_an_empty_repo_still_responds_without_erroring() {
-        let dir = temp_dir("advertise-empty");
-        init_bare_repo(&dir).unwrap();
-        let served = http_backend(&dir, "info/refs", "GET", "service=git-upload-pack", None, &[]).unwrap();
-        assert_eq!(served.status, 200);
-        assert!(String::from_utf8_lossy(&served.body).contains("# service=git-upload-pack"));
-    }
-
-    /// Read-only is a property of the server, not of which routes happen to exist.
-    #[test]
-    fn a_push_is_refused_by_the_server_itself() {
-        let bare = repo_with_one_commit("no-push");
-        let served = http_backend(&bare, "info/refs", "GET", "service=git-receive-pack", None, &[]).unwrap();
-        assert_ne!(served.status, 200, "receive-pack must not be advertised");
-
-        let served = http_backend(
-            &bare,
-            "git-receive-pack",
-            "POST",
-            "",
-            Some("application/x-git-receive-pack-request"),
-            b"0000",
-        )
-        .unwrap();
-        assert_ne!(served.status, 200, "a push must not be served");
-    }
-
-    /// The leader hands every path under `/api/worker/repo/` to this and keeps no list of its own, so this is the whole guard
-    /// on that route. A path a worker picks must never read a file git does not serve: not the repository's own
-    /// config, and not what sits beside the repository in the data directory.
-    #[test]
-    fn a_path_a_worker_picks_never_reads_a_file_git_does_not_serve() {
-        let data = temp_dir("not-git-to-serve");
-        let repo = repo_path(&data);
-        init_bare_repo(&repo).unwrap();
-        ensure_main_commit(&repo).unwrap();
-
-        let secret = "not-for-any-worker";
-        git_ok(&["config", "--file", "config", "smeltr.marker", secret], &repo);
-        std::fs::write(data.join("leader.db"), secret).unwrap();
-        std::fs::create_dir_all(data.join("tls")).unwrap();
-        std::fs::write(data.join("tls").join("ca-key.pem"), secret).unwrap();
-
-        for path in ["config", "../../leader.db", "../../tls/ca-key.pem"] {
-            // An error is a refusal too: the route answers it with a bare 500.
-            if let Ok(served) = http_backend(&repo, path, "GET", "", None, &[]) {
-                assert_ne!(served.status, 200, "{path} was served");
-                assert!(!String::from_utf8_lossy(&served.body).contains(secret), "{path} leaked");
-            }
-        }
-        std::fs::remove_dir_all(&data).ok();
-    }
-
     // -- saving -------------------------------------------------------------
 
     /// A commit on `branch`, the way a save lands one: built from the commit it is based on, with nothing checked
@@ -4418,6 +4625,22 @@ mod tests {
         let changed = changed_files(&repo_path(&data), "work").unwrap();
         let paths: Vec<&str> = changed.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, vec!["sources.json"], "not destinations.json, which main gained");
+    }
+
+    /// `branch_changes` gives a branch's base and its changes together, as `branch_base` and `changed_files` each do.
+    #[test]
+    fn a_branch_s_changes_come_with_its_base() {
+        let data = data_with_branch("branch-changes", "work");
+        save(&data, MAIN_BRANCH, &[("destinations.json", "[]")], "somebody deployed");
+        let repo = repo_path(&data);
+
+        let (base, changed) = branch_changes(&repo, "work").unwrap();
+        assert_eq!(base, branch_base(&repo, "work").unwrap());
+        assert_eq!(changed, changed_files(&repo, "work").unwrap());
+        assert_eq!(
+            changed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            ["sources.json"]
+        );
     }
 
     /// A branch's base stays where it left `main` while `main` moves on, and is in the history of both.
@@ -5458,6 +5681,12 @@ mod tests {
     }
 
     #[test]
+    fn a_trailer_word_decodes_only_whole_escapes() {
+        assert_eq!(decoded("Orders%20West").as_deref(), Some("Orders West"));
+        assert_eq!(decoded("%+5"), None);
+    }
+
+    #[test]
     fn an_anchor_that_names_nothing_is_refused() {
         let data = data_with_branch("comment-anchor-bad", "work");
         let repo = repo_path(&data);
@@ -5729,7 +5958,7 @@ mod tests {
         assert_eq!(read_change(&repo, "work").unwrap().unwrap(), closed);
     }
 
-    /// A commit signed for a request records it, as an audit row does: the gate then owes it nothing.
+    /// A commit signed for a request records it, as a security event does: the gate then owes it nothing.
     #[test]
     fn a_signed_commit_marks_its_request_recorded() {
         let data = data_with_branch("signed-recorded", "work");
@@ -6370,6 +6599,54 @@ mod tests {
         assert_eq!(merged, [table("table-11", "theirs"), table("table-22", "v1")]);
     }
 
+    /// Git merges these two edits cleanly but puts `main`'s edit to `s1` into the branch's copy of `s1`, so a
+    /// pipeline both sides changed is the author's choice.
+    #[test]
+    fn a_pipeline_both_sides_changed_is_the_authors_choice() {
+        let data = temp_dir("pipeline-both-changed");
+        let path = "shared/pipelines/p.json";
+        let step = |id: &str, edited: Option<(usize, &str)>| {
+            let assignments: Vec<serde_json::Value> = (0..8)
+                .map(|i| {
+                    let expr = match edited {
+                        Some((at, value)) if at == i => value.to_string(),
+                        _ => format!("v{i}"),
+                    };
+                    serde_json::json!({"target": format!("f{i}"), "expr": expr})
+                })
+                .collect();
+            serde_json::json!({"id": id, "type": "eval", "assignments": assignments})
+        };
+        let file = |steps: Vec<serde_json::Value>| {
+            serde_json::to_string_pretty(&serde_json::json!({"id": "p", "steps": steps})).unwrap()
+        };
+        save(&data, MAIN_BRANCH, &[(path, &file(vec![step("s1", None)]))], "base");
+        let work = file(vec![step("s2", None), step("s1", Some((0, "mine")))]);
+        save(&data, "work", &[(path, &work)], "work copies s1 and edits it");
+        save(
+            &data,
+            MAIN_BRANCH,
+            &[(path, &file(vec![step("s1", Some((1, "theirs")))]))],
+            "main edits s1",
+        );
+
+        let conflicts = conflicts_of(&data);
+        let asked: Vec<(&str, Option<&str>)> = conflicts
+            .conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.id.as_deref()))
+            .collect();
+        assert_eq!(asked, [(path, None)]);
+        bring_current(
+            &data,
+            "work",
+            &Actor::system(),
+            Some(&choose(&conflicts, crate::config_file::Side::Work)),
+        )
+        .unwrap();
+        assert_eq!(read_on(&data, "work", path).unwrap(), work);
+    }
+
     /// Edits to different fields of one object that git merges as text stay merged.
     #[test]
     fn edits_git_merges_are_no_conflict() {
@@ -6541,17 +6818,6 @@ mod tests {
         assert_eq!(hold(&repo).unwrap(), None);
     }
 
-    /// Workers are served the pointer and nothing of the leader's bookkeeping beside it.
-    #[test]
-    fn the_deployed_pointer_is_advertised_and_the_deploy_log_is_not() {
-        let data = data_with_branch("advertised", "one");
-        let repo = repo_path(&data);
-        let res = http_backend(&repo, "info/refs", "GET", "service=git-upload-pack", None, &[]).unwrap();
-        let text = String::from_utf8_lossy(&res.body);
-        assert!(text.contains(DEPLOYED_REF), "{text}");
-        assert!(!text.contains(DEPLOY_LOG_REF), "{text}");
-    }
-
     #[test]
     fn only_a_commit_main_has_run_can_be_deployed_again() {
         let data = data_with_branch("rollback-unknown", "work");
@@ -6609,53 +6875,6 @@ mod tests {
         let entries = log(&repo_path(&data), "work", 1).unwrap();
         assert_eq!(entries[0].subject, "before\u{1f}after");
         assert_eq!(entries[0].body, "and a body");
-    }
-
-    // -- the ref advertisement --------------------------------------------
-
-    fn advertise(repo: &Path) -> String {
-        let served = http_backend(repo, "info/refs", "GET", "service=git-upload-pack", None, &[])
-            .expect("the advertisement is served");
-        String::from_utf8_lossy(&served.body).into_owned()
-    }
-
-    /// A deploy is a ref moving. The window must not hold a worker back from one the leader made itself.
-    #[test]
-    fn moving_a_ref_is_advertised_at_once() {
-        let data = data_with_branch("advertise-moved", "work");
-        let repo = repo_path(&data);
-        forget_advertisement();
-
-        let before = advertise(&repo);
-        let deployed = save(&data, MAIN_BRANCH, &[("destinations.json", "[]")], "a deploy");
-
-        let after = advertise(&repo);
-        assert_ne!(after, before);
-        assert!(after.contains(&deployed), "the new commit is advertised: {after}");
-    }
-
-    /// One leader serves one repository, but a cached answer for one must never be given for another.
-    #[test]
-    fn an_advertisement_is_not_reused_across_repositories() {
-        let one = data_with_branch("advertise-repo-one", "work");
-        let two = data_with_branch("advertise-repo-two", "work");
-        // Two repositories built the same way in the same second hold the same commits: same tree, same author,
-        // same timestamp, so the same hashes. Give this one a commit of its own, or the two advertisements are
-        // equal whether the cache is keyed by repository or not.
-        save(
-            &two,
-            "work",
-            &[("destinations.json", "[]")],
-            "a commit the other repository does not have",
-        );
-        forget_advertisement();
-
-        let first = advertise(&repo_path(&one));
-        let second = advertise(&repo_path(&two));
-        assert_ne!(
-            first, second,
-            "the second repository is not answered with the first's refs"
-        );
     }
 
     /// Deciding what to write and writing it are one operation: a marker built against a chain that has since moved

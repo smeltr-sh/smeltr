@@ -14,9 +14,9 @@
 //! `kv-parser-tests.rs`, `grok-parser-tests.rs`), so there's nothing left
 //! for this file to pin about `Parser` specifically.
 
-use smeltr::core::batch::Batch;
+use smeltr::core::batch::{Batch, SLOT_LIVE};
 use smeltr::core::column::DataType;
-use smeltr::core::id::FunctionId;
+use smeltr::core::id::SlotId;
 use smeltr::format::json::scalar_text;
 use smeltr::plan::compile::Plan;
 use smeltr::plan::config::{FunctionKind, Step};
@@ -24,16 +24,15 @@ use smeltr::plan::config::{FunctionKind, Step};
 use crate::harness;
 use harness::*;
 
-fn drop_step(id: FunctionId, cond: &str) -> Step {
+fn drop_step(id: u32, cond: &str) -> Step {
     func(id, FunctionKind::Drop { cond: cond.to_string() })
 }
 
 /// The slot a name resolves to *at the end of compilation*. SSA means every
 /// assignment appends a fresh `SlotOrigin` rather than overwriting one, so a
-/// name reassigned more than once (`__live` across multiple `Drop`s, say)
-/// appears several times in `provenance` — the last one is the current
-/// binding.
-fn slot_named(plan: &Plan, name: &str) -> usize {
+/// name reassigned more than once appears several times in `provenance` — the
+/// last one is the current binding.
+fn slot_named(plan: &Plan, name: &str) -> SlotId {
     plan.provenance
         .iter()
         .rev()
@@ -85,8 +84,8 @@ fn drop_clears_live_for_matching_rows() {
     let mut b = Batch::new(&plan.slot_layout, 5, 0);
     env.exec(&plan, &mut b);
 
-    // `__live` starts all-true; Drop's condition is true for every row here.
-    let live = slot_named(&plan, "__live");
+    // The pipeline's mask starts all-true; Drop's condition is true for every row here.
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..5 {
         assert!(l.validity.is_valid(i), "row {i} should still be valid");
@@ -103,15 +102,15 @@ fn drop_with_an_unknown_condition_does_not_drop() {
     // A Drop condition that reads a null field (e.g. one nulled by an
     // upstream Unparsable) is neither definitely true nor definitely
     // false -- "unknown is not true", so the row
-    // must stay live. Before the fix, Kleene AND/NOT made the new `__live`
-    // binding itself invalid rather than `true`, and every `__live` reader
-    // treats an invalid row exactly like a dropped one.
+    // must stay live: a row whose condition is null does not leave the
+    // pipeline, since every reader of its mask treats an invalid row exactly
+    // like a dropped one.
     let plan = compile_ok(vec![code(0, "x: i64 = null;"), code(1, "if (x == 5) drop()")]);
     let mut env = Env::new();
     let mut b = Batch::new(&plan.slot_layout, 3, 0);
     env.exec(&plan, &mut b);
 
-    let live = slot_named(&plan, "__live");
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..3 {
         assert!(l.validity.is_valid(i), "row {i}'s liveness must be known");
@@ -133,7 +132,7 @@ fn drop_with_a_blank_condition_never_drops() {
     let mut b = Batch::new(&plan.slot_layout, 3, 0);
     env.exec(&plan, &mut b);
 
-    let live = slot_named(&plan, "__live");
+    let live = SLOT_LIVE;
     let l = b.get(live).bool().unwrap();
     for i in 0..3 {
         assert!(l.validity.is_valid(i));
@@ -235,7 +234,7 @@ fn unroll_releases_the_source_array_instead_of_copying_it_into_every_output_row(
     //
     // Measured on one ~400KB record holding 200_000 elements, that asked
     // for ~137GB. An allocation that size aborts the process instead of
-    // unwinding, so `Worker::tick`'s `catch_unwind` cannot contain it and
+    // unwinding, so `Transform::step`'s `catch_unwind` cannot contain it and
     // the batch never commits -- the worker dies and crash-loops on the
     // same record after restart. At a survivable 20_000 elements it was
     // still 5.6GB peak RSS against 2.4GB once the array is released.
@@ -256,8 +255,9 @@ fn unroll_releases_the_source_array_instead_of_copying_it_into_every_output_row(
     // slot is the one Unroll consumed and should have released.
     let array_slot = plan
         .slot_layout
-        .iter()
-        .position(|t| matches!(t, DataType::Array(_)))
+        .entries()
+        .find(|(_, t)| matches!(t, DataType::Array(_)))
+        .map(|(slot, _)| slot)
         .expect("the pre-unroll Array(I64) slot is still in the layout");
     assert!(
         b.get(array_slot).is_unbound(),

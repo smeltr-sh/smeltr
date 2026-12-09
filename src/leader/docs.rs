@@ -9,9 +9,9 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 /// The most hits one search answers.
-pub const MAX_HITS: usize = 20;
+const MAX_HITS: usize = 20;
 
-/// About how much of a section a hit quotes, either side of the first word it matched.
+/// The most bytes of a section a hit quotes on each side of the first word it matched.
 const SNIPPET: usize = 120;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -30,17 +30,17 @@ pub struct Section {
     pub level: u8,
     pub heading: String,
     /// Markdown, from the heading on; the opening also holds what stands before the title.
-    pub text: String,
+    text: String,
 }
 
 /// A section a search matched.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Hit {
-    pub path: String,
-    pub title: String,
-    pub section: String,
-    pub heading: String,
-    pub snippet: String,
+    path: String,
+    title: String,
+    section: String,
+    heading: String,
+    snippet: String,
 }
 
 /// The pages, by path.
@@ -81,7 +81,7 @@ impl Docs {
                         title: page.title.clone(),
                         section: section.id.clone(),
                         heading: section.heading.clone(),
-                        snippet: snippet(&section.text, &text, &words[0]),
+                        snippet: snippet(&section.text, &text, &words[0], SNIPPET),
                     });
                     if hits.len() == MAX_HITS {
                         return hits;
@@ -123,30 +123,21 @@ impl Docs {
     }
 }
 
-/// Up to [`SNIPPET`] bytes of `text` either side of where `word` first falls in `lower`, its lowercase.
-fn snippet(text: &str, lower: &str, word: &str) -> String {
-    // Lowercasing can change a character's length; where it did, quote the section's start.
+/// Up to `reach` bytes of `text` either side of where `word` first occurs in `lower`, its lowercase, cut on whole
+/// characters and marked with `…` at each cut.
+pub fn snippet(text: &str, lower: &str, word: &str, reach: usize) -> String {
+    // Lowercasing can change a character's length, so a position in `lower` may not be one in `text`; then quote the
+    // text's start.
     let at = if lower.len() == text.len() {
         lower.find(word).unwrap_or(0)
     } else {
         0
     };
-    let mut start = at.saturating_sub(SNIPPET);
-    while !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (at + word.len() + SNIPPET).min(text.len());
-    while !text.is_char_boundary(end) {
-        end += 1;
-    }
-    let mut quoted = text[start..end].to_string();
-    if start > 0 {
-        quoted.insert(0, '…');
-    }
-    if end < text.len() {
-        quoted.push('…');
-    }
-    quoted
+    let start = text.floor_char_boundary(at.saturating_sub(reach));
+    let end = text.floor_char_boundary(at + word.len() + reach);
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < text.len() { "…" } else { "" };
+    format!("{before}{}{after}", &text[start..end])
 }
 
 #[cfg(test)]
@@ -211,8 +202,11 @@ mod tests {
     #[test]
     fn a_snippet_quotes_around_the_word_on_char_boundaries() {
         let text = format!("{}needle{}", "é".repeat(100), "ü".repeat(100));
-        let quoted = snippet(&text, &text, "needle");
+        let quoted = snippet(&text, &text, "needle", SNIPPET);
         assert!(quoted.starts_with('…') && quoted.ends_with('…') && quoted.contains("needle"));
-        assert_eq!(snippet("short needle", "short needle", "needle"), "short needle");
+        assert_eq!(
+            snippet("short needle", "short needle", "needle", SNIPPET),
+            "short needle"
+        );
     }
 }

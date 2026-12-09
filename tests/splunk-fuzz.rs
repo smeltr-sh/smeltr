@@ -11,26 +11,29 @@
 //!
 //! Live, the same draws, pointed at the Splunk `just live-up` runs, land there and are searched back.
 
+use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Acknowledgement, DestinationConfig, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
+};
 use smeltr::io::{Destination, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Acknowledgement, DestinationKind, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig, take_zone,
-};
 
 use crate::harness::destination::{
     self, AUTHORITIES, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
 };
 use crate::harness::fuzz::Rng;
+use crate::harness::http::gunzip;
 use crate::live;
 
 const SEEDS: u64 = 300;
@@ -82,16 +85,15 @@ const OPTIONS: &[&str] = &[
     "acknowledgement.indexer",
     "acknowledgement.default",
     "acknowledgement.receipt",
+    "compression.none",
+    "compression.gzip",
+    "compressionLevel",
     "tls.trustedAuthorities",
     "tls.certificate",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "size.text",
-    "row.blank",
-    "row.padded",
-    "row.notObject",
     "row.time.datetime",
     "row.time.epochText",
     "row.time.number",
@@ -99,6 +101,11 @@ const OPTIONS: &[&str] = &[
     "row.filed",
     "row.filedNumber",
     "row.filedOther",
+    "row.raw",
+    "row.rawBlank",
+    "row.nested",
+    "row.array",
+    "row.null",
     "row.placement",
     "row.placementRefused",
     "row.text",
@@ -128,13 +135,12 @@ const OPTIONS: &[&str] = &[
     "broken.tls.plainHttp",
     "broken.stallAfterSecs",
     "broken.maxRequestBytes",
-    "broken.bufferBytes.range",
-    "broken.bufferBytes.belowRequest",
     "broken.inFlight.range",
-    "broken.inFlight.affords",
     "broken.endpoint",
     "broken.acknowledgement",
     "broken.format",
+    "broken.compression",
+    "broken.compressionLevel",
     "mangled",
 ];
 
@@ -261,6 +267,8 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         }
     }
 
+    destination::draw_request_compression(rng, cov, &mut d);
+
     for key in ["index", "sourcetype", "source", "host"] {
         // Splunk parses a raw line by its sourcetype, and `_json` is one line one event whatever the line holds.
         let value = if live && raw && key == "sourcetype" {
@@ -362,22 +370,9 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Str
         cov.reach("maxRequestBytes");
         d.insert("maxRequestBytes".into(), size(rng, cov, r));
     }
-    let request = request.unwrap_or(MIB);
-    // Unset, the buffer is the default or one whole request, whichever is larger.
-    let mut buffer = (64 * MIB).max(request);
-    if rng.chance(3) {
-        let fits: Vec<u64> = [4 * MIB, 8 * MIB, 64 * MIB, GIB]
-            .into_iter()
-            .filter(|b| *b >= request)
-            .collect();
-        buffer = *rng.pick(&fits);
-        cov.reach("bufferBytes");
-        d.insert("bufferBytes".into(), size(rng, cov, buffer));
-    }
-    let affords = (buffer / request).min(64) as usize;
     if rng.chance(2) {
         cov.reach("inFlight");
-        d.insert("inFlight".into(), json!(1 + rng.below(affords.min(8))));
+        d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 3, 8, 64])));
     }
     if rng.chance(3) {
         cov.reach("stallAfterSecs");
@@ -408,13 +403,12 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         "tls.plainHttp",
         "stallAfterSecs",
         "maxRequestBytes",
-        "bufferBytes.range",
-        "bufferBytes.belowRequest",
         "inFlight.range",
-        "inFlight.affords",
         "endpoint",
         "acknowledgement",
         "format",
+        "compression",
+        "compressionLevel",
     ];
     let what = *rng.pick(&breaks);
     cov.reach(format!("broken.{what}"));
@@ -485,35 +479,17 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             Broken::Field(Some("url"))
         }
         "stallAfterSecs" => {
-            set("stallAfterSecs", json!(rng.pick(&[0, 121, 3600])));
+            set("stallAfterSecs", json!(rng.pick(&[0, 3601, 86_400])));
             Broken::Field(Some("stallAfterSecs"))
         }
         "maxRequestBytes" => {
             let n = *rng.pick(&[0, 4 * KIB - 1, 100 * MIB + 1, GIB]);
-            d.remove("bufferBytes");
             d.insert("inFlight".into(), json!(1));
             d.insert("maxRequestBytes".into(), json!(n));
             Broken::Field(Some("maxRequestBytes"))
         }
-        "bufferBytes.range" => {
-            set("bufferBytes", json!(rng.pick(&[0, 4 * MIB - 1, GIB + 1])));
-            Broken::Field(Some("bufferBytes"))
-        }
-        "bufferBytes.belowRequest" => {
-            set("maxRequestBytes", json!(16 * MIB));
-            set("bufferBytes", json!(8 * MIB));
-            Broken::Field(Some("bufferBytes"))
-        }
         "inFlight.range" => {
             set("inFlight", json!(rng.pick(&[0, 65, 1000])));
-            Broken::Field(Some("inFlight"))
-        }
-        "inFlight.affords" => {
-            // A buffer of 128 MiB holds two requests of 64 MiB.
-            set("maxRequestBytes", json!("64 MiB"));
-            set("bufferBytes", json!(128 * MIB));
-            // Not 4: the default starts at what the buffer affords instead.
-            set("inFlight", json!(rng.pick(&[3, 5, 6])));
             Broken::Field(Some("inFlight"))
         }
         "endpoint" => {
@@ -528,6 +504,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             set("format", json!(rng.pick(&["ndjson", "JSON", "raw"])));
             Broken::Unread
         }
+        "compression" | "compressionLevel" => Broken::Field(Some(destination::break_request_compression(rng, d, what))),
         other => unreachable!("{other}"),
     }
 }
@@ -541,7 +518,7 @@ fn pki() -> &'static Pki {
 /// `draw` as a whole bundle: a Kafka source, one route to the destination, and the authority it trusts.
 fn bundle(draw: &Draw) -> Value {
     let mut b = json!({
-        "version": 1,
+        "version": smeltr::config_file::CURRENT_VERSION,
         "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
         "destinations": [Value::Object(draw.destination.clone())],
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
@@ -583,25 +560,36 @@ fn held(draw: &Draw, token: &str) -> (HeldSecrets, bool) {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(SplunkHecDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::SplunkHec(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::SplunkHec(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn splunk(d: &DestinationConfig) -> &SplunkHecDestinationConfig {
+    let DestinationKind::SplunkHec(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused as its break says, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<SplunkHecDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(json, draw.broken, destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
     // What the worker runs: its own zone's address, taken at deploy.
-    Ok(config.map(|(mut c, _)| {
-        take_zone(&mut c.url, &mut c.zone_urls, draw.zone);
-        c
+    Ok(config.map(|(mut d, _)| {
+        d.kind.take_zone(draw.zone);
+        d
     }))
 }
 
@@ -624,7 +612,8 @@ fn bytes_of(v: &Value) -> u64 {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = splunk(loaded);
     let d = &draw.destination;
     let s = |key: &str| d.get(key).map(|v| v.as_str().unwrap().to_string());
     let mut wrong = Vec::new();
@@ -633,11 +622,15 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
             wrong.push(format!("{what}: drawn {want}, loaded {got}"));
         }
     };
-    expect("url", s("url").unwrap(), c.url.clone());
+    expect(
+        "url",
+        destination::loaded_url(&s("url").unwrap()),
+        c.address.url.clone(),
+    );
     expect(
         "zoneUrls",
         format!("{:?}", destination::drawn_zones(d)),
-        format!("{:?}", c.zone_urls),
+        format!("{:?}", c.address.zone_urls),
     );
     let token = match &d["token"] {
         Value::String(var) => SecretRef::WorkerLocal(var.clone()),
@@ -663,12 +656,8 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or("_raw".to_string()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or("__source.bytes".to_string()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or("_raw".to_string())),
+        _ => Payload::bytes(&field.unwrap_or("__source.bytes".to_string())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let acknowledgement = match s("acknowledgement").as_deref() {
@@ -681,20 +670,25 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
         format!("{:?}", c.acknowledgement),
     );
     expect(
+        "compression",
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
+    );
+    expect(
         "tls",
         format!("{:?}", draw.tls),
-        format!("{:?}", c.tls.as_ref().map(|t| t.certificate.is_some())),
+        format!("{:?}", loaded.tls.as_ref().map(|t| t.certificate.is_some())),
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), bytes_of);
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
-    // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (c.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
-    let in_flight = d.get("inFlight").map_or(4.min(affords), |v| v.as_u64().unwrap());
+    let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     let named: Vec<String> = named.iter().map(|r| format!("{r:?}")).collect();
     expect(
         "credentials",
@@ -838,6 +832,27 @@ fn draw_filed(rng: &mut Rng, cov: &mut Reached, live: bool) -> (Value, Option<St
     }
 }
 
+/// The indexed fields HEC takes for one member of a document: an object's members under `name.key`, an array's
+/// elements each under `name{}`, and nothing for a `null`.
+fn indexed(name: &str, value: &Value, out: &mut Vec<(String, Value)>) {
+    match value {
+        Value::Object(m) => m.iter().for_each(|(k, v)| indexed(&format!("{name}.{k}"), v, out)),
+        Value::Array(a) => a.iter().for_each(|v| indexed(&format!("{name}{{}}"), v, out)),
+        Value::Null => {}
+        v => out.push((name.to_string(), v.clone())),
+    }
+}
+
+/// Indexed fields as Splunk keeps them: each name with all its values, in the order they came.
+fn multivalued(fields: Vec<(String, Value)>) -> Value {
+    let mut named: Map<String, Value> = Map::new();
+    for (name, value) in fields {
+        let values = named.entry(name).or_insert_with(|| json!([]));
+        values.as_array_mut().expect("an array").push(value);
+    }
+    Value::Object(named)
+}
+
 /// One row for `c`, numbered `n`, and what it must become. Live, every row carries `marker`, so a search finds it.
 /// `blanks` lets it be a row HEC refuses.
 fn row_for(
@@ -865,11 +880,14 @@ fn row_for(
         rng.pick(&pool).to_string()
     });
     let marker = marker.unwrap_or("fuzz");
-    let row = |value: Vec<u8>, payload: &Payload| OwnedRecord {
-        value,
-        payload: payload.clone(),
+    // The row as transform hands it over: the raw endpoint's as it is, the event endpoint's as the event it writes.
+    let payload = c.sent_payload();
+    let row = |value: Vec<u8>| OwnedRecord {
         placement: placement.clone(),
-        ..OwnedRecord::default()
+        ..match &payload {
+            Payload::Hec { .. } => crate::harness::written(&payload, std::str::from_utf8(&value).unwrap()),
+            _ => crate::harness::wrapped(&payload, &value),
+        }
     };
 
     if c.endpoint == Endpoint::Raw {
@@ -899,6 +917,13 @@ fn row_for(
                     .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\r', b'"', 0xe9, 0xff, 0x00, b'%']))
                     .collect()
             }
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. } => {
+                unreachable!("a Splunk HEC destination writes a record, text or bytes")
+            }
         };
         // The raw endpoint files every row of a request under the destination's index, so a row naming another is
         // refused alone, before it is sent.
@@ -909,7 +934,7 @@ fn row_for(
                 .as_deref()
                 .map_or("the token's default index".to_string(), |i| format!("{i:?}"));
             return Sent {
-                row: row(value, &c.payload),
+                row: row(value),
                 landed: None,
                 refused_for: Some(format!(
                     "names the index {own:?}, and the raw endpoint files every row under {filed}"
@@ -917,7 +942,7 @@ fn row_for(
             };
         }
         return Sent {
-            row: row(value.clone(), &c.payload),
+            row: row(value.clone()),
             landed: Some(Landed::Raw { query, line: value }),
             refused_for: None,
         };
@@ -945,53 +970,71 @@ fn row_for(
             let event = String::from_utf8_lossy(&value).into_owned();
             (value, json!(event))
         }
-        _ => match rng.below(8) {
-            0 if blanks => {
-                cov.reach("row.blank");
-                let blank: &[u8] = if live {
-                    b""
-                } else {
-                    rng.pick(&[&b""[..], b"  ", b"\n", b" \r\n "])
+        // Transform writes the record, an object, as the event.
+        _ => {
+            let mut doc = Map::new();
+            doc.insert("run".into(), json!(marker));
+            doc.insert("n".into(), json!(n));
+            doc.insert("msg".into(), json!(text(rng, live, true)));
+            if rng.chance(2) {
+                let (time, filed_at) = draw_time(rng, cov, live);
+                doc.insert("_time".into(), time);
+                if let Some(at) = filed_at {
+                    envelope.insert("time".into(), serde_json::from_str(at).unwrap());
+                }
+            }
+            for (key, at) in filed.iter_mut() {
+                if rng.chance(4) {
+                    let (value, text) = draw_filed(rng, cov, live);
+                    doc.insert(key.to_string(), value);
+                    *at = text;
+                }
+            }
+            if rng.chance(4) {
+                cov.reach("row.nested");
+                doc.insert(
+                    "ctx".into(),
+                    json!({"kind": text(rng, live, false), "id": n, "tag": {"on": true}}),
+                );
+            }
+            if rng.chance(4) {
+                cov.reach("row.array");
+                doc.insert("tags".into(), json!(["a", n, false]));
+                doc.insert("items".into(), json!([{"k": 1}, {"k": "two", "deep": [[3]]}]));
+            }
+            if rng.chance(4) {
+                cov.reach("row.null");
+                doc.insert("gone".into(), Value::Null);
+                doc.insert("empty".into(), json!({}));
+            }
+            let mut fields = Vec::new();
+            for (key, value) in &doc {
+                if !matches!(key.as_str(), "_time" | "sourcetype" | "source" | "host") {
+                    indexed(key, value, &mut fields);
+                }
+            }
+            if !fields.is_empty() {
+                envelope.insert("fields".into(), multivalued(fields));
+            }
+            let mut event = json!({});
+            if rng.chance(2) {
+                let raw = match rng.below(4) {
+                    0 => {
+                        cov.reach("row.rawBlank");
+                        rng.pick(&[json!(""), json!(" \t\n"), Value::Null]).clone()
+                    }
+                    _ => {
+                        cov.reach("row.raw");
+                        let raw = json!(format!("{marker} n={n} {}", text(rng, live, true)));
+                        event = raw.clone();
+                        raw
+                    }
                 };
-                (blank.to_vec(), json!(""))
+                doc.insert("_raw".into(), raw);
             }
-            1 => {
-                cov.reach("row.notObject");
-                let mut shapes = vec![json!([marker, n]), json!(format!("{marker} n={n}"))];
-                if !live {
-                    shapes.push(json!(n));
-                }
-                let doc = rng.pick(&shapes).clone();
-                (serde_json::to_vec(&doc).unwrap(), doc)
-            }
-            _ => {
-                let mut doc = Map::new();
-                doc.insert("run".into(), json!(marker));
-                doc.insert("n".into(), json!(n));
-                doc.insert("msg".into(), json!(text(rng, live, true)));
-                if rng.chance(2) {
-                    let (time, filed_at) = draw_time(rng, cov, live);
-                    doc.insert("_time".into(), time);
-                    if let Some(at) = filed_at {
-                        envelope.insert("time".into(), serde_json::from_str(at).unwrap());
-                    }
-                }
-                for (key, at) in filed.iter_mut() {
-                    if rng.chance(4) {
-                        let (value, text) = draw_filed(rng, cov, live);
-                        doc.insert(key.to_string(), value);
-                        *at = text;
-                    }
-                }
-                let doc = Value::Object(doc);
-                let mut value = serde_json::to_vec(&doc).unwrap();
-                if !live && rng.chance(4) {
-                    cov.reach("row.padded");
-                    value = [&b" \t"[..], &value, b"\r\n"].concat();
-                }
-                (value, doc)
-            }
-        },
+            let doc = Value::Object(doc);
+            (serde_json::to_vec(&doc).unwrap(), event)
+        }
     };
     if let Some(index) = index {
         envelope.insert("index".into(), json!(index));
@@ -1004,7 +1047,7 @@ fn row_for(
     let blank = event == json!("");
     envelope.insert("event".into(), event);
     Sent {
-        row: row(value, &c.payload),
+        row: row(value),
         landed: (!blank).then_some(Landed::Event(Value::Object(envelope))),
         refused_for: None,
     }
@@ -1064,7 +1107,15 @@ fn none_sent(sent: &[Vec<Sent>]) -> bool {
     sent.iter().flatten().all(|s| s.refused_for.is_some())
 }
 
-/// What the error says when the token's acknowledgement is not the destination's.
+/// Whether `refused` holds every row of `sent`: each refused before it went, or refused saying `says`.
+fn refused_saying(sent: &[Vec<Sent>], refused: &[Vec<Rejection>], says: &str) -> bool {
+    sent.iter().zip(refused).all(|(rows, refused)| {
+        refused.len() == rows.len()
+            && (refused.iter()).all(|r| rows[r.doc].refused_for.is_some() || r.reason.contains(says))
+    })
+}
+
+/// What a refusal says when the token's acknowledgement is not the destination's.
 fn mismatch_says(token_acks: bool) -> &'static str {
     if token_acks {
         "indexer acknowledgement on"
@@ -1081,9 +1132,9 @@ fn mismatch_option(c: &SplunkHecDestinationConfig) -> &'static str {
     }
 }
 
-fn build(c: &SplunkHecDestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
+fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(&DestinationKind::SplunkHec(c.clone()), 0, "d", metrics, secrets, None)
+    smeltr::io::build_destination(d, &crate::harness::queue_account(), metrics, secrets, None)
         .map_err(|e| e.to_string())
 }
 
@@ -1109,6 +1160,8 @@ struct Faults {
 struct Hec {
     token: String,
     acks_on: bool,
+    /// Whether every request, an acknowledgement poll among them, must come gzipped.
+    gzip: bool,
     base_path: &'static str,
     faults: Faults,
 }
@@ -1138,6 +1191,7 @@ struct Logged {
     landed: bool,
 }
 
+#[derive(Clone)]
 struct Request {
     method: String,
     target: String,
@@ -1203,7 +1257,7 @@ impl Drop for FakeHec {
 fn converse<S: Read + Write>(stream: S, hec: &Hec, seen: &Mutex<Seen>) {
     let mut reader = BufReader::new(stream);
     while let Some(request) = read_request(&mut reader) {
-        let (status, body) = answer(hec, &mut seen.lock().unwrap(), &request);
+        let (status, body) = answer(hec, &mut seen.lock(), &request);
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
@@ -1301,6 +1355,23 @@ fn answer(hec: &Hec, seen: &mut Seen, r: &Request) -> (u16, String) {
     if r.header("content-type") != Some("application/json") {
         seen.wrong.push(format!("content type {:?}", r.header("content-type")));
     }
+    // Splunk reads a body by its `Content-Encoding`, and refuses one that is not what it says.
+    let gzip = r.header("content-encoding") == Some("gzip");
+    if gzip != hec.gzip {
+        seen.wrong
+            .push(format!("content encoding {:?}", r.header("content-encoding")));
+    }
+    let decoded;
+    let r = if gzip {
+        let Ok(body) = gunzip(&r.body) else {
+            seen.wrong.push("a body that is not the gzip it says".to_string());
+            return (400, String::new());
+        };
+        decoded = Request { body, ..r.clone() };
+        &decoded
+    } else {
+        r
+    };
     let channel = r.header("x-splunk-request-channel").map(str::to_string);
     if let Some(c) = &channel
         && !is_guid(c)
@@ -1408,7 +1479,7 @@ fn data(
     let mut lines: Vec<Option<Landed>> = Vec::new();
     for (i, line) in body.split(|b| *b == b'\n').enumerate() {
         let Some(query) = &raw else {
-            let Ok(envelope) = serde_json::from_slice::<Value>(line) else {
+            let Ok(mut envelope) = serde_json::from_slice::<Value>(line) else {
                 seen.wrong.push(format!(
                     "an envelope that is no JSON: {:?}",
                     String::from_utf8_lossy(line)
@@ -1416,6 +1487,19 @@ fn data(
                 return (400, invalid_event("Invalid data format", 6, i));
             };
             check_envelope(&envelope, &mut seen.wrong);
+            if let Some(fields) = indexed_fields(line) {
+                if let Some((name, value)) = fields.iter().find(|(_, v)| v.is_object() || v.is_array()) {
+                    seen.wrong
+                        .push(format!("an indexed field {name} of {value}, which HEC refuses"));
+                    return (400, invalid_event("Error in handling indexed fields", 15, i));
+                }
+                // Splunk answers success to a blank event with fields, and keeps nothing.
+                if envelope["event"].as_str().is_some_and(|e| e.trim().is_empty()) {
+                    seen.wrong
+                        .push(format!("a blank event with fields, which Splunk drops: {envelope}"));
+                }
+                envelope["fields"] = multivalued(fields);
+            }
             match envelope.get("event") {
                 None => {
                     seen.wrong.push(format!("an envelope with no event: {envelope}"));
@@ -1467,6 +1551,36 @@ fn data(
     (200, json!({"text": "Success", "code": 0, "ackId": id}).to_string())
 }
 
+/// An envelope's `fields`, each name and value in the order sent, the repeats of a name included, which a JSON object
+/// would lose. `None` where it has none.
+fn indexed_fields(line: &[u8]) -> Option<Vec<(String, Value)>> {
+    struct Pairs(Vec<(String, Value)>);
+    impl<'de> serde::Deserialize<'de> for Pairs {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = Pairs;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Pairs, A::Error> {
+                    let mut pairs = Vec::new();
+                    while let Some(pair) = map.next_entry()? {
+                        pairs.push(pair);
+                    }
+                    Ok(Pairs(pairs))
+                }
+            }
+            d.deserialize_map(Visit)
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        fields: Option<Pairs>,
+    }
+    serde_json::from_slice::<Envelope>(line).ok()?.fields.map(|p| p.0)
+}
+
 /// Notes in `wrong` what an envelope holds that HEC does not file an event under.
 fn check_envelope(envelope: &Value, wrong: &mut Vec<String>) {
     let Some(fields) = envelope.as_object() else {
@@ -1478,6 +1592,7 @@ fn check_envelope(envelope: &Value, wrong: &mut Vec<String>) {
             "time" => value.is_number(),
             "index" | "sourcetype" | "source" | "host" => value.is_string(),
             "event" => true,
+            "fields" => value.is_object(),
             _ => false,
         };
         if !fits {
@@ -1576,7 +1691,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
             &mut rng,
             reached,
             &mut draw.destination,
-            &["unknownSetting", "compression", "channel", "indexes"],
+            &["unknownSetting", "gzip", "channel", "indexes"],
         );
     let json = bundle(&draw).to_string();
     if mangled {
@@ -1585,9 +1700,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = splunk(&config);
 
     // A token holding a line break would split the Authorization header: the build refuses it, naming the reference
     // and never the value.
@@ -1595,7 +1711,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         let broken = format!("{TOKEN}\n");
         let (secrets, _) = held(&draw, &broken);
         reached.keep_only(&[]);
-        return match build(&c, &secrets) {
+        return match build(&config, &secrets) {
             Err(e) if e.contains("line break or control character") && !e.contains(TOKEN) => {
                 reached.reach("token.lineBreak");
                 Ok(())
@@ -1605,7 +1721,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         };
     }
     let (secrets, names_unheld) = held(&draw, TOKEN);
-    let mut d = match (build(&c, &secrets), names_unheld) {
+    let mut d = match (build(&config, &secrets), names_unheld) {
         (Ok(d), false) => d,
         (Err(e), true) if e.contains(UNSET_VARIABLE) => {
             // Only the refusal to build was checked: nothing was delivered under the rest of the draw.
@@ -1618,10 +1734,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
 
     let mismatch = rng.chance(6);
     let token_acks = (c.acknowledgement == Acknowledgement::Indexer) != mismatch;
-    let sent = batches_for(&mut rng, reached, &c, None);
+    let sent = batches_for(&mut rng, reached, c, None);
     // Each wait fault costs 100 ms or more, so few seeds draw one, and none whose stall threshold all of them together
     // with the round trips of a split could come near.
-    let waits = !mismatch && c.stall_after >= Duration::from_secs(5);
+    let waits = !mismatch && config.stall_after >= Duration::from_secs(5);
     let faults = if mismatch {
         Faults::default()
     } else {
@@ -1644,6 +1760,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let hec = Hec {
         token: TOKEN.to_string(),
         acks_on: token_acks,
+        gzip: c.gzip.is_some(),
         base_path: draw.base_path,
         faults,
     };
@@ -1652,14 +1769,14 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let written = destination::write(d.as_mut(), &batches, Duration::from_secs(60));
     drop(d);
-    let seen = collector.seen.lock().unwrap();
+    let seen = collector.seen.lock();
     if mismatch {
         // No row was delivered, so what the rows drew was not checked.
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several");
         let says = mismatch_says(token_acks);
         return match written {
-            Err(e) if e.contains(says) && seen.landed.is_empty() => {
-                reached.reach(mismatch_option(&c));
+            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) && seen.landed.is_empty() => {
+                reached.reach(mismatch_option(c));
                 Ok(())
             }
             // Every row was refused before a request went, so the token was never asked.
@@ -1717,7 +1834,6 @@ fn live_options() -> Vec<&'static str> {
                     "token.workerLocal",
                     "token.lineBreak",
                     "row.placementRefused",
-                    "row.padded",
                     "row.filedOther",
                     "row.textLossy",
                     "row.bytes",
@@ -1755,7 +1871,9 @@ fn search(
             .send_form([
                 (
                     "search",
-                    format!("search index=main {marker} | table _raw _time host source sourcetype index").as_str(),
+                    // An object's marker is an indexed field, which a bare term does not find.
+                    format!("search index=main ({marker} OR run={marker}) | table _raw _time host source sourcetype index run n")
+                        .as_str(),
                 ),
                 ("output_mode", "json"),
                 ("earliest_time", "0"),
@@ -1771,7 +1889,7 @@ fn search(
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter_map(|v| {
                 let r = v.get("result")?;
-                let fields = ["host", "source", "sourcetype", "index"]
+                let fields = ["host", "source", "sourcetype", "index", "run", "n"]
                     .into_iter()
                     .filter_map(|k| Some((k.to_string(), r.get(k)?.as_str()?.to_string())))
                     .collect();
@@ -1810,6 +1928,12 @@ fn is(found: &Found, landed: &Landed) -> bool {
                 .collect();
             if let Some(time) = envelope.get("time") {
                 want.insert("_time".into(), six_decimals(time));
+            }
+            // Two of the indexed fields, as a search shows a field with one value.
+            for key in ["run", "n"] {
+                if let Some([value]) = envelope["fields"][key].as_array().map(Vec::as_slice) {
+                    want.insert(key.into(), value.as_str().map_or(value.to_string(), str::to_string));
+                }
             }
             (raw, want)
         }
@@ -1878,14 +2002,15 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
         mismatched(&mut draw.destination, seed / 4 % 3);
     }
     let json = bundle(&draw).to_string();
-    let c = check_save(&draw, &json)
+    let config = check_save(&draw, &json)
         .map_err(|e| format!("{e}\n{json}"))?
         .expect("a live draw is never broken");
+    let c = splunk(&config);
     let token_acks = (c.acknowledgement == Acknowledgement::Indexer) != mismatch;
     let token = if token_acks { &s.ack_token } else { &s.token };
     let (secrets, _) = held(&draw, token);
-    let mut d = build(&c, &secrets).map_err(|e| format!("does not build: {e}\n{json}"))?;
-    let sent = batches_for(&mut rng, reached, &c, Some(&marker));
+    let mut d = build(&config, &secrets).map_err(|e| format!("does not build: {e}\n{json}"))?;
+    let sent = batches_for(&mut rng, reached, c, Some(&marker));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let written = destination::write(d.as_mut(), &batches, Duration::from_secs(180));
     drop(d);
@@ -1901,13 +2026,13 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several" || overwritten(n));
         let says = mismatch_says(token_acks);
         return match written {
-            Err(e) if e.contains(says) => {
+            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) => {
                 // Nothing went out, so nothing turns up in the time a sent event takes to be searchable.
                 let found = search(s, &marker, |f| !f.is_empty(), Duration::from_secs(10))?;
                 if !found.is_empty() {
                     return Err(format!("stopped, yet landed {found:?}\n{json}"));
                 }
-                reached.reach(mismatch_option(&c));
+                reached.reach(mismatch_option(c));
                 Ok(())
             }
             // Every row was refused before a request went, so the token was never asked.

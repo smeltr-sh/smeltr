@@ -8,6 +8,7 @@
 use base64::Engine as _;
 
 use super::{Any, AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, Resource};
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::Next;
 pub(super) use crate::format::json_scan::Reader;
 
@@ -119,7 +120,7 @@ pub(super) fn bool(r: &mut Reader, name: &str) -> Result<bool, String> {
 
 /// A trace or span ID, as hex text.
 pub(super) fn id(r: &mut Reader, name: &str) -> Result<Vec<u8>, String> {
-    decoded(r, name, unhex, "hex")
+    decoded(r, name, |text| BytesForm::Hex.bytes(text.as_bytes()), "hex")
 }
 
 /// A list of integers, each a JSON number or decimal text.
@@ -147,17 +148,6 @@ pub(super) fn enumerated(r: &mut Reader, name: &str, values: &[&str]) -> Result<
         other => integer(other).and_then(|n| i32::try_from(n).ok()),
     };
     read.ok_or_else(|| format!("`{name}` is not one of its enum's numbers or names"))
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
-    let digit = |d: u8| (d as char).to_digit(16).map(|d| d as u8);
-    (digits.chunks(2))
-        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
-        .collect()
 }
 
 /// Base64 in either alphabet, padded or not, as protobuf's JSON takes bytes.

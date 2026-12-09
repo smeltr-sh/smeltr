@@ -10,20 +10,24 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Which store a connection is, for the lines [`say_statements`] says.
-pub enum Store {
+pub(crate) enum Store {
     Leader,
     Registry,
+    Ledgers,
 }
 
 /// Say at trace each statement `conn` runs, with how long it took. The text is the statement as written, with its
 /// parameters as placeholders, so no value it binds is said.
-pub fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::Result<()> {
+pub(crate) fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::Result<()> {
     // SQLite takes a plain function, so each store has its own.
     fn leader(event: rusqlite::trace::TraceEvent<'_>) {
         said("leader.db", event);
     }
     fn registry(event: rusqlite::trace::TraceEvent<'_>) {
         said("registry.db", event);
+    }
+    fn ledgers(event: rusqlite::trace::TraceEvent<'_>) {
+        said("ledgers.db", event);
     }
     fn said(store: &str, event: rusqlite::trace::TraceEvent<'_>) {
         // SQLite calls this for every statement at every level, so the text is built only when it will be said.
@@ -44,6 +48,7 @@ pub fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::Result<(
     let said: fn(rusqlite::trace::TraceEvent<'_>) = match store {
         Store::Leader => leader,
         Store::Registry => registry,
+        Store::Ledgers => ledgers,
     };
     conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE, Some(said))
 }
@@ -53,7 +58,7 @@ pub fn say_statements(conn: &mut Connection, store: Store) -> rusqlite::Result<(
 ///
 /// A step is appended and never edited: a file that has had it keeps its number forever. A file stopped anywhere in
 /// a step is left at the version before it, and the next start runs that step again.
-pub fn upgrade_sqlite(conn: &mut Connection, store: &str, steps: &[&str]) -> Result<(), String> {
+pub(crate) fn upgrade_sqlite(conn: &mut Connection, store: &str, steps: &[&str]) -> Result<(), String> {
     let applied: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|e| format!("reading {store}'s version: {e}"))?;
@@ -133,7 +138,7 @@ pub fn upgrade_sqlite(conn: &mut Connection, store: &str, steps: &[&str]) -> Res
 }
 
 /// Whether a build that knows `known` steps may use a store whose `min_reader` is as given.
-pub fn check(store: &str, min_reader: usize, known: usize) -> Result<(), String> {
+fn check(store: &str, min_reader: usize, known: usize) -> Result<(), String> {
     if min_reader > known {
         return Err(format!(
             "{store} needs a smeltr that knows {min_reader} of its steps, and this one knows {known}. A newer build \
@@ -150,7 +155,7 @@ pub fn check(store: &str, min_reader: usize, known: usize) -> Result<(), String>
 ///
 /// A change to what stored values mean, with no change to the schema, is a step too: one made only of a comment
 /// saying what changed, which counts as breaking.
-pub fn is_additive(step: &str) -> bool {
+pub(crate) fn is_additive(step: &str) -> bool {
     // What the statements say with comments dropped and every quoted string or name emptied, so neither can hide
     // or fake a keyword or a `;`.
     let mut code = String::new();
@@ -201,13 +206,13 @@ pub struct RepoStep {
     pub source: &'static str,
     /// Safe to run twice: a step and the version that records it cannot be written together, so a leader stopped
     /// between them runs the step again.
-    pub run: fn(&Path) -> Result<(), String>,
-    pub additive: bool,
+    run: fn(&Path) -> Result<(), String>,
+    pub(crate) additive: bool,
 }
 
 /// Every step the config repository has taken, oldest first, each in a file of its own. Append; never edit one that
 /// has shipped.
-pub const REPO_STEPS: &[RepoStep] = &[];
+pub(crate) const REPO_STEPS: &[RepoStep] = &[];
 
 /// Where the repository keeps how many steps it has had and its `min_reader`: its own git config, which is the
 /// leader's alone and never part of history a remote could hold.
@@ -215,7 +220,7 @@ const REPO_VERSION_KEY: &str = "smeltr.steps";
 const REPO_MIN_READER_KEY: &str = "smeltr.minReader";
 
 /// Record that the repository just created at `repo_path` has every step there is.
-pub fn stamp_new_repo(repo_path: &Path) -> Result<(), String> {
+pub(crate) fn stamp_new_repo(repo_path: &Path) -> Result<(), String> {
     let min_reader = REPO_STEPS.iter().rposition(|step| !step.additive).map_or(0, |i| i + 1);
     set_repo_key(repo_path, REPO_MIN_READER_KEY, min_reader)?;
     set_repo_key(repo_path, REPO_VERSION_KEY, REPO_STEPS.len())
@@ -232,7 +237,7 @@ fn upgrade_repo_with(repo_path: &Path, steps: &[RepoStep]) -> Result<(), String>
         return Ok(());
     }
     let store = repo_path.display().to_string();
-    let repo = gix::open(repo_path).map_err(|e| format!("opening {store}: {e}"))?;
+    let repo = super::git::open(repo_path).map_err(|e| e.message)?;
     // The repository's own file alone: a key in the user's or the system's git config, or the environment, would
     // otherwise stand in for one the repository never recorded.
     let config = gix::config::File::from_path_no_includes(repo_path.join("config"), gix::config::Source::Local)
@@ -272,17 +277,18 @@ fn upgrade_repo_with(repo_path: &Path, steps: &[RepoStep]) -> Result<(), String>
     Ok(())
 }
 
+/// Set `key` in the repository's own config file, written whole beside it and renamed over it.
 fn set_repo_key(repo_path: &Path, key: &str, value: usize) -> Result<(), String> {
-    let status = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(repo_path)
-        .args(["config", key, &value.to_string()])
-        .status()
-        .map_err(|e| format!("running git to set {key}: {e}"))?;
-    if !status.success() {
-        return Err(format!("git could not set {key} in {}: {status}", repo_path.display()));
-    }
-    Ok(())
+    let path = repo_path.join("config");
+    let failed = |e: &dyn std::fmt::Display| format!("setting {key} in {}: {e}", path.display());
+    let mut config =
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local).map_err(|e| failed(&e))?;
+    config
+        .set_raw_value(key, value.to_string().as_str())
+        .map_err(|e| failed(&e))?;
+    let mut bytes = Vec::new();
+    config.write_to(&mut bytes).map_err(|e| failed(&e))?;
+    crate::disk::write_whole(&path, &bytes, crate::disk::Readers::Owner).map_err(|e| failed(&e))
 }
 
 #[cfg(test)]

@@ -41,15 +41,17 @@
   <p>
     Asks <code>api.example.com</code> for its events every minute. The source sends the
     <code>Authorization</code> header from the worker-host variable <code>API_TOKEN</code>, reads
-    each element of the array at <code>/data</code> as one record, and follows the API's next links.
-    It asks only for what happened since its last poll, through the <code>since</code> query parameter.
+    each answer as one record, and follows the API's next links. It asks only for what happened
+    since its last poll, through the <code>since</code> query parameter. A pipeline makes a record
+    of each event in the answer's <code>data</code> array with a step that reads the answer with
+    <code>json</code> and an <a href="/docs/steps/unroll">unroll</a> step.
   </p>
   <pre><code>{@html highlight(json(examples.httpApiSource))}</code></pre>
   <ProductScreenshot
     source="http-api-source-form"
     height={2300}
-    crop={{ x: 608, y: 419, width: 1664, height: 1462 }}
-    alt="The HTTP API form on the Sources page: id events, the URL, records array at /data, pages follow next links, since parameter since."
+    crop={{ x: 608, y: 380, width: 1664, height: 1540 }}
+    alt="The HTTP API form on the Sources page: id events, the URL, pages follow next links, since parameter since."
     caption="The same source in the Sources page's add dialog, before you add its credential."
   />
 
@@ -57,9 +59,8 @@
   <ul>
     <li>
       Find the address that lists what you want, and check that a GET to it, or a POST of the body
-      it asks for, answers with JSON or lines of text. If the answer is a JSON object, note the
-      <a href="https://www.rfc-editor.org/rfc/rfc6901">JSON pointer</a> to the array that holds the
-      records, such as <code>/data</code>.
+      it asks for, answers with JSON or lines of text. Each answer is one record; with
+      <code>framing</code> set to <code>lines</code>, each line of text is one.
     </li>
     <li>
       Find out how the API pages. This source follows a
@@ -82,8 +83,10 @@
 
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
-    Each record holds its text exactly as the API wrote it. <code>__source.url</code> holds the address
-    of the page the source read it from.
+    Each record's <code>__source.bytes</code> is what the API sent for it, and its
+    <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.url</code> holds the address of the page
+    the source read it from.
   </p>
   <FieldsTable names={kind(SOURCES, 'httpApi').fields ?? []} />
 
@@ -148,8 +151,9 @@
     </dd>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      Check that <code>records</code> matches the answer, and with <code>array</code> that
-      <code>recordsAt</code> points at the array. An answer with nothing at the pointer holds no records.
+      Check that <code>framing</code> matches the answer, that the pipeline reads the answer with
+      <code>json</code>, and that its <a href="/docs/steps/unroll">unroll</a> step names the array the
+      events are in.
     </dd>
   </dl>
 

@@ -26,6 +26,7 @@ use axum::extract::State;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::access::{Access, ByAgent, Level, given_by};
 use smeltr::leader::accounts;
 use smeltr::leader::auth::hash_secret;
@@ -34,7 +35,6 @@ use smeltr::leader::envelope::{Reason, Refusal, log_refused};
 use smeltr::leader::sessions::{Refused, Sessions};
 use smeltr::leader::store::{Actor, AuthSource, Recorded, Store, StoreError, UserRecord};
 use smeltr::leader::throttle::LoginThrottle;
-use smeltr::leader::warnings::now_millis;
 
 use crate::policy;
 
@@ -162,12 +162,6 @@ impl Origin {
         )
     }
 }
-
-/// What a session whose account must change its password may reach. Everything else answers `403` until it has.
-///
-/// The session is on the list, and signing out is deleting it: an operator who cannot finish must still be able to
-/// leave.
-const RESTRICTED: &[&str] = &["/api/auth/session", "/api/auth/password"];
 
 /// A refusal, as the envelope every route answers in, so no route under the gate answers a browser's `fetch` with
 /// HTML it will try to parse. The message is the one error, and the GUI shows it as the reason.
@@ -314,8 +308,9 @@ pub async fn require_principal(
     };
 
     // Before any authorization an ordinary route would do: an account that has not chosen its own password has
-    // no business loading the fleet, and this is what keeps the GUI from asking for it.
-    if session.must_change && !RESTRICTED.contains(&path.as_str()) {
+    // no business loading the fleet, and this is what keeps the GUI from asking for it. Changing the password and
+    // signing out are auth routes, which are outside the gate.
+    if session.must_change {
         return refuse(
             StatusCode::FORBIDDEN,
             "choose a new password before doing anything else",
@@ -333,11 +328,11 @@ pub async fn require_principal(
 
 /// Let in a caller the gate has named, if what they hold meets what the route needs.
 ///
-/// An `Actor` is what an audit row and a git author both take: who is asking is one fact, and a second type for it
+/// An `Actor` is what a security event and a git author both take: who is asking is one fact, and a second type for it
 /// would be a second fact to keep in step. The gate constructs it and nothing else does, so no field of a request
 /// body reaches it.
 ///
-/// A change that recorded nothing -- no audit row, no signed commit -- is recorded here instead, under the
+/// A change that recorded nothing -- no security event, no signed commit -- is recorded here instead, under the
 /// method and path it came in by, and said at warn so the handler that forgot is found.
 async fn admit(
     auth: &Auth,
@@ -401,7 +396,7 @@ async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Act
             && presented.last_used_at.is_none_or(|at| now - at >= LAST_USED_EVERY)
             && let Err(e) = store.mark_api_key_used(&presented.id, now)
         {
-            tracing::warn!(name: "identity_unavailable", target: "enrollment", error = %e, "a key's last use could not be written");
+            tracing::warn!(name: "identity_unavailable", target: "accounts", error = %e, "a key's last use could not be written");
         }
         Ok::<_, StoreError>(Some((user, access)))
     })
@@ -1055,6 +1050,8 @@ mod tests {
         /// recorded itself, or that changes nothing, is not recorded twice.
         #[tokio::test]
         async fn a_change_that_records_nothing_is_recorded_by_the_gate() {
+            smeltr::logs::start();
+            let tap = smeltr::logs::tap();
             let store = store();
             let admins = Role {
                 name: ADMINISTRATOR.into(),
@@ -1071,7 +1068,7 @@ mod tests {
                 .route(
                     "/api/careful",
                     put(move |axum::Extension(actor): axum::Extension<Actor>| async move {
-                        accounts::record(recording.as_ref(), &actor, "careful", "", "ok");
+                        accounts::record_async(recording.clone(), &actor, "careful", "", "ok").await;
                         "changed"
                     }),
                 )
@@ -1086,18 +1083,21 @@ mod tests {
             ] {
                 assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
             }
-            let rows: Vec<(String, String)> = store
-                .list_security_events(10)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e.actor == person.id)
-                .map(|e| (e.action, e.target))
-                .collect();
+            // They reach the tap on a thread of their own.
+            let mut rows = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rows.len() < 2 && std::time::Instant::now() < deadline {
+                let theirs = crate::accounts_fuzz::recorded(&tap)
+                    .into_iter()
+                    .filter(|(actor, ..)| *actor == person.id);
+                rows.extend(theirs.map(|(_, action, subject)| (action, subject)));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(
                 rows,
                 vec![
-                    ("careful".to_string(), String::new()),
                     ("unrecorded".to_string(), "PUT /api/forgetful".to_string()),
+                    ("careful".to_string(), String::new()),
                 ]
             );
         }

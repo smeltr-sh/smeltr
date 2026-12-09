@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
+use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
@@ -166,7 +167,7 @@ struct PutSettings {
 const MOST_TEXT: usize = 1024;
 const MOST_AUTHORITY: usize = 64 * 1024;
 
-/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, in the transaction that sets it.
+/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, once the transaction that sets it commits.
 async fn put_settings(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,
@@ -248,9 +249,9 @@ async fn put_settings(
         directory != was.directory || eab_key_id != was.eab_key_id,
     );
     let token = SecretSave::sent(request.cloudflare_token, dns_provider != was.dns_provider);
-    let key_moved = hmac.held(was.eab_hmac.as_deref()) != was.eab_hmac.as_deref();
-    let token_moved = token.held(was.cloudflare_token.as_deref()) != was.cloudflare_token.as_deref();
-    let token_held = token.held(was.cloudflare_token.as_deref()).is_some();
+    let key_moved = hmac.changes(was.eab_hmac.as_ref());
+    let token_moved = token.changes(was.cloudflare_token.as_ref());
+    let token_held = token.held(was.cloudflare_token.as_ref()).is_some();
     if request.enabled
         && request.challenge == acme::Challenge::Dns01
         && dns_provider == acme_dns::Kind::Cloudflare
@@ -261,7 +262,7 @@ async fn put_settings(
             "DNS-01 through Cloudflare needs an API token",
         );
     }
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (directory != was.directory, "directory"),
@@ -273,14 +274,7 @@ async fn put_settings(
         (key_moved, "external account key"),
         (dns_provider != was.dns_provider, "DNS provider"),
         (token_moved, "Cloudflare API token"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(&actor, "acme-change", &what, "ok");
     let store = state.auth.store.clone();
     let challenge = request.challenge;
@@ -380,7 +374,7 @@ async fn run(
     required: &[String],
     serve: bool,
 ) -> Result<(), String> {
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     tracing::info!(name: "order_started", target: "certificates", names = %settings.names.join(","), challenge = settings.challenge.as_str(), "ordering a certificate");
     let progress = &serving.ordering.progress;
     let _cleared = Cleared(progress);
@@ -440,7 +434,7 @@ async fn order_once(
     } else {
         ("certificate-ordered", issued.certificate.fingerprint.clone())
     };
-    certificates_api::record(auth, actor, what, &subject).await?;
+    certificates_api::record(auth, actor, what, &subject).await;
     let store = auth.store.clone();
     let listed = issued.clone();
     let entry = tokio::task::spawn_blocking(move || acme::list(store.as_ref(), &listed))
@@ -480,7 +474,7 @@ pub(crate) async fn renew_if_due(auth: &Auth, serving: &Arc<Tls>) {
     let Ok(_one) = serving.ordering.one.clone().try_lock_owned() else {
         return;
     };
-    let now_ms = smeltr::leader::warnings::now_millis();
+    let now_ms = now_millis();
     let (due, served) = match (acme::state(&serving.dir), acme::source(&serving.dir)) {
         (Ok(state), Ok(source)) => (acme::renews(&state, now_ms), source == acme::Source::Acme),
         (Err(e), _) | (_, Err(e)) => {

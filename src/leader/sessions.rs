@@ -16,25 +16,26 @@
 //! using; absolute expiry ends one somebody is, and always wins. Times for an operator to read are wall-clock and
 //! live in the audit, not here.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::auth;
+use super::secrets::Secret;
 
 /// How long a session survives with nothing but automatic traffic on it, until an operator says otherwise.
-pub const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// How long a session survives at all, however busy, until an operator says otherwise. Re-authenticating once a
 /// working day is the point.
-pub const DEFAULT_ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
+const DEFAULT_ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// The shortest either deadline may be set to.
 ///
-/// Above [`ACTIVITY_GRANULARITY`] rather than equal to it: an idle deadline of exactly one granularity can never
-/// be pushed back, because the first report that would move it arrives at the instant expiry is checked, and
-/// expiry is checked first. A setting that cannot be extended by working is not an idle timeout, it is a session
-/// length -- so the floor is the smallest value activity can actually hold open.
+/// It is above the GUI's report interval, once a minute (`gui-frontend/src/session.ts`), not equal to it: an idle
+/// deadline of exactly one interval can never be pushed back, because the first report that would move it arrives at
+/// the instant expiry is checked, and expiry is checked first. A setting that cannot be extended by working is not an
+/// idle timeout, it is a session length -- so the floor is the smallest value activity can actually hold open.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(120);
 
 /// The longest a session may live. "Never expires" is not a session, so there is a ceiling rather than an option
@@ -95,8 +96,8 @@ impl Lifetimes {
 
     /// The key each deadline is stored under. Seconds, because a unit in the value would be a second thing to
     /// parse and a second thing to get wrong; the form converts.
-    pub const IDLE_KEY: &'static str = "session.idle_seconds";
-    pub const ABSOLUTE_KEY: &'static str = "session.absolute_seconds";
+    pub(crate) const IDLE_KEY: &'static str = "session.idle_seconds";
+    pub(crate) const ABSOLUTE_KEY: &'static str = "session.absolute_seconds";
 
     /// What the store holds, falling back to the defaults for whatever it does not.
     ///
@@ -120,7 +121,7 @@ impl Lifetimes {
         )
     }
 
-    /// Both deadlines and the row saying who set them, as one transaction.
+    /// Both deadlines, as one transaction, and the security event saying who set them once it commits.
     pub fn write(
         &self,
         store: &super::store::Store,
@@ -138,20 +139,12 @@ impl Lifetimes {
     }
 }
 
-/// The most often an activity report moves the idle deadline. The GUI sends one per interaction; this is what
-/// stops a person holding a key down from spending a request per keystroke.
-pub const ACTIVITY_GRANULARITY: Duration = Duration::from_secs(60);
-
-// The floor has to stay above the granularity, and the two are declared apart, so the relationship is asserted
-// where changing either one would break it rather than left to be noticed.
-const _: () = assert!(MIN_LIFETIME.as_secs() > ACTIVITY_GRANULARITY.as_secs());
-
 /// Sessions one account may hold at once. A person has a laptop, a phone and a spare tab; the sixth sign-in ends
 /// the oldest, which is theirs to notice rather than an attacker's to exploit.
-pub const MAX_PER_USER: usize = 5;
+const MAX_PER_USER: usize = 5;
 
 /// Sessions the process holds at once, across everyone. A ceiling on what an authenticated flood can allocate.
-pub const MAX_TOTAL: usize = 10_000;
+const MAX_TOTAL: usize = 10_000;
 
 /// What the cookie is worth, resolved. Copied out under the lock so no caller holds it across a store call.
 #[derive(Clone, Debug)]
@@ -170,24 +163,15 @@ pub struct Session {
 }
 
 /// What refreshes an OIDC session at its provider.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Grant {
-    pub refresh_token: String,
+    pub refresh_token: Secret,
     /// The nonce the session's ID token was issued with. A refreshed ID token that carries one must carry this.
     pub nonce: String,
-    /// The provider that issued the grant. A grant from a provider no longer configured is not refreshed.
+    /// The provider (`issuer`) and client (`client_id`) the grant was issued to. A grant whose provider or client
+    /// is no longer the one configured can never be spent, so its session ends.
     pub issuer: String,
-}
-
-// Written out so a log line or a panic message carrying a grant does not carry the credential in it.
-impl std::fmt::Debug for Grant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grant")
-            .field("refresh_token", &"<redacted>")
-            .field("nonce", &self.nonce)
-            .field("issuer", &self.issuer)
-            .finish()
-    }
+    pub client_id: String,
 }
 
 /// Names one session to this module without being able to sign in as it: the digest of its token, which is
@@ -196,8 +180,7 @@ impl std::fmt::Debug for Grant {
 pub struct SessionKey(String);
 
 /// A grant whose refresh is due, handed out to the one caller that will make it. Until that caller answers with
-/// [`Sessions::renewed`], [`Sessions::retry_later`], [`Sessions::drop_grant`] or [`Sessions::end`], the grant
-/// is not handed out again.
+/// [`Sessions::renewed`], [`Sessions::retry_later`] or [`Sessions::end`], the grant is not handed out again.
 #[derive(Debug)]
 pub struct Due {
     pub key: SessionKey,
@@ -265,7 +248,7 @@ impl Sessions {
             csrf: auth::generate_secret(),
             must_change,
         };
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         held.entries.retain(|_, entry| !entry.expired(now, lifetimes));
 
@@ -305,7 +288,7 @@ impl Sessions {
     /// session that resolves here is not yet a principal.
     pub fn resolve(&self, token: &str, now: Instant) -> Result<Session, Refused> {
         let digest = auth::hash_secret(token);
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         match held.entries.get(&digest) {
             None => Err(Refused::Unknown),
@@ -317,13 +300,12 @@ impl Sessions {
         }
     }
 
-    /// Move the idle deadline, at most once per [`ACTIVITY_GRANULARITY`]. Absolute expiry is untouched, so this
-    /// can never extend a session past it.
+    /// Move the idle deadline. Absolute expiry is untouched, so this can never extend a session past it.
     ///
     /// Answers whether the session is still live, so a caller need not resolve it first.
     pub fn touch(&self, token: &str, now: Instant) -> bool {
         let digest = auth::hash_secret(token);
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         let Some(entry) = held.entries.get_mut(&digest) else {
             return false;
@@ -332,9 +314,7 @@ impl Sessions {
             held.entries.remove(&digest);
             return false;
         }
-        if now.duration_since(entry.last_activity) >= ACTIVITY_GRANULARITY {
-            entry.last_activity = now;
-        }
+        entry.last_activity = now;
         true
     }
 
@@ -342,12 +322,7 @@ impl Sessions {
     /// error to report.
     pub fn remove(&self, token: &str) -> bool {
         let digest = auth::hash_secret(token);
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .remove(&digest)
-            .is_some()
+        self.0.lock().entries.remove(&digest).is_some()
     }
 
     /// End every session one account holds, and answer how many.
@@ -355,7 +330,7 @@ impl Sessions {
     /// Belt to the account generation's braces: the generation is what makes a revocation hold against a session
     /// this process never saw, and this is what frees the memory of the ones it did.
     pub fn remove_all_for(&self, user_id: &str) -> usize {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let before = held.entries.len();
         held.entries.retain(|_, entry| entry.session.user_id != user_id);
         before - held.entries.len()
@@ -367,29 +342,31 @@ impl Sessions {
         let _pass =
             tracing::trace_span!(target: "accounts", "a background pass", task = "drop expired sign-in sessions")
                 .entered();
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         let before = held.entries.len();
         held.entries.retain(|_, entry| !entry.expired(now, lifetimes));
         before - held.entries.len()
     }
 
-    pub fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().entries.len()
     }
 
     /// The deadlines in force.
     pub fn lifetimes(&self) -> Lifetimes {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).lifetimes
+        self.0.lock().lifetimes
     }
 
     /// Replace them. Live sessions are measured against the new values on their next request, so shortening a
     /// timeout ends the sessions it should already have ended rather than waiting for the old deadline.
     pub fn set_lifetimes(&self, lifetimes: Lifetimes) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).lifetimes = lifetimes;
+        self.0.lock().lifetimes = lifetimes;
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -397,7 +374,7 @@ impl Sessions {
     /// comes one interval after sign-in. False when there is no live session to attach it to.
     pub fn give_grant(&self, token: &str, grant: Grant, now: Instant) -> bool {
         let digest = auth::hash_secret(token);
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         let Some(entry) = held.entries.get_mut(&digest) else {
             return false;
@@ -417,7 +394,7 @@ impl Sessions {
     /// Every grant on a live session last refreshed at least `every` ago, marked in flight as it is handed out so
     /// an overlapping round does not refresh it a second time.
     pub fn due_grants(&self, now: Instant, every: Duration) -> Vec<Due> {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         let lifetimes = held.lifetimes;
         let mut due = Vec::new();
         for (digest, entry) in held.entries.iter_mut() {
@@ -442,7 +419,7 @@ impl Sessions {
 
     /// The provider accepted the grant. The clock restarts at `now`; a provider that rotates refresh tokens hands
     /// back the one to use next time.
-    pub fn renewed(&self, key: &SessionKey, refresh_token: Option<String>, now: Instant) {
+    pub fn renewed(&self, key: &SessionKey, refresh_token: Option<Secret>, now: Instant) {
         self.with_grant(key, |g| {
             g.in_flight = false;
             g.refreshed = now;
@@ -461,25 +438,14 @@ impl Sessions {
         });
     }
 
-    /// Stop refreshing this session and leave it signed in, for when the provider's settings changed under it.
-    pub fn drop_grant(&self, key: &SessionKey) {
-        if let Some(entry) = self.0.lock().unwrap_or_else(|e| e.into_inner()).entries.get_mut(&key.0) {
-            entry.grant = None;
-        }
-    }
-
-    /// End the session `key` names, for when the provider refused its grant. Whether there was one to end.
+    /// Ends the session `key` names, when its grant was refused or can no longer be spent. Answers whether there was
+    /// one.
     pub fn end(&self, key: &SessionKey) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .remove(&key.0)
-            .is_some()
+        self.0.lock().entries.remove(&key.0).is_some()
     }
 
     fn with_grant(&self, key: &SessionKey, f: impl FnOnce(&mut Held)) {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.0.lock();
         if let Some(g) = held.entries.get_mut(&key.0).and_then(|e| e.grant.as_mut()) {
             f(g);
         }
@@ -509,7 +475,7 @@ mod tests {
         let s = Sessions::default();
         let now = Instant::now();
         let token = issued(&s, "u_1", now);
-        let held = s.0.lock().unwrap();
+        let held = s.0.lock();
         assert_eq!(held.entries.len(), 1);
         assert!(
             held.entries.contains_key(&auth::hash_secret(&token)),
@@ -570,6 +536,20 @@ mod tests {
         let later = now + Duration::from_secs(20 * 60);
         assert!(s.touch(&token, later));
         assert!(s.resolve(&token, later + DEFAULT_IDLE - Duration::from_secs(1)).is_ok());
+    }
+
+    /// Every report counts, however soon after the last: the GUI decides how often to send one.
+    #[test]
+    fn every_report_moves_the_idle_deadline() {
+        let s = Sessions::default();
+        let now = Instant::now();
+        let token = issued(&s, "u_1", now);
+        let soon = now + Duration::from_secs(1);
+        assert!(s.touch(&token, soon));
+        assert!(
+            s.resolve(&token, soon + DEFAULT_IDLE - Duration::from_millis(1))
+                .is_ok()
+        );
     }
 
     /// The one that always wins. A session somebody is using all day still ends.
@@ -651,9 +631,10 @@ mod tests {
 
     fn grant(refresh_token: &str) -> Grant {
         Grant {
-            refresh_token: refresh_token.to_string(),
+            refresh_token: Secret::from(refresh_token.to_string()),
             nonce: "n_1".to_string(),
             issuer: "https://idp.example".to_string(),
+            client_id: "smeltr".to_string(),
         }
     }
 
@@ -673,7 +654,7 @@ mod tests {
         let due = s.due_grants(now + EVERY, EVERY);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].user_id, "u_1");
-        assert_eq!(due[0].grant.refresh_token, "rt_1");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_1");
     }
 
     #[test]
@@ -704,19 +685,22 @@ mod tests {
         let key = s.due_grants(now + EVERY, EVERY).remove(0).key;
 
         let renewed_at = now + EVERY + Duration::from_secs(10);
-        s.renewed(&key, Some("rt_2".to_string()), renewed_at);
+        s.renewed(&key, Some(Secret::from("rt_2".to_string())), renewed_at);
         assert!(
             s.due_grants(renewed_at + EVERY - Duration::from_secs(1), EVERY)
                 .is_empty()
         );
         let due = s.due_grants(renewed_at + EVERY, EVERY);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].grant.refresh_token, "rt_2");
+        assert_eq!(due[0].grant.refresh_token.expose(), "rt_2");
 
         // A provider that does not rotate leaves the token as it was.
         s.renewed(&key, None, renewed_at + EVERY);
         assert_eq!(
-            s.due_grants(renewed_at + EVERY * 2, EVERY)[0].grant.refresh_token,
+            s.due_grants(renewed_at + EVERY * 2, EVERY)[0]
+                .grant
+                .refresh_token
+                .expose(),
             "rt_2"
         );
     }
@@ -734,15 +718,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_grant_is_never_due_and_the_session_stays() {
-        let s = Sessions::default();
-        let now = Instant::now();
-        let token = signed_in(&s, "u_1", now);
-        let key = s.due_grants(now + EVERY, EVERY).remove(0).key;
-
-        s.drop_grant(&key);
-        assert!(s.due_grants(now + EVERY * 3, EVERY).is_empty());
-        assert!(s.resolve(&token, now + EVERY * 3).is_ok());
+    fn a_grant_prints_no_part_of_its_refresh_token() {
+        let printed = format!("{:?}", grant("rt_secret_1"));
+        assert!(!printed.contains("rt_secret_1"), "{printed}");
+        assert!(
+            printed.contains("https://idp.example"),
+            "the rest is still shown: {printed}"
+        );
     }
 
     #[test]
@@ -824,9 +806,8 @@ mod lifetime_tests {
 mod floor_tests {
     use super::*;
 
-    /// The shortest idle timeout an operator may choose has to be one that working can hold open. At exactly one
-    /// granularity it cannot be: the report that would move the deadline arrives at the instant expiry is
-    /// checked, and expiry is checked first, so a session doing something every second still dies at the minute.
+    /// The shortest idle timeout an operator may choose has to be one that working can hold open, with the GUI
+    /// reporting once a minute.
     #[test]
     fn a_session_at_the_shortest_idle_timeout_can_be_held_open() {
         let s = Sessions::default();
@@ -835,10 +816,10 @@ mod floor_tests {
         let start = Instant::now();
         let token = s.issue("u_1", 1, false, start).unwrap().token;
 
-        // Somebody working: a report every granularity, which is as often as one is counted.
+        // Somebody working: a report a minute, which is as often as the GUI sends one.
         let mut now = start;
         for _ in 0..5 {
-            now += ACTIVITY_GRANULARITY;
+            now += Duration::from_secs(60);
             assert!(s.touch(&token, now), "the session died while it was being used");
         }
         assert!(s.resolve(&token, now).is_ok(), "activity did not hold it open");

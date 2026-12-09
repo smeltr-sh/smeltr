@@ -8,10 +8,11 @@ use prost::Message as _;
 use super::json::{self, Reader, each, enumerated, fields, oneof};
 use super::rows;
 use super::{
-    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Nested, Number, Resource, Row, Shape, id, int, micros, nest,
-    nonzero, pairs, put_pairs, text, variant_of,
+    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Number, Resource, Row, Shape, id, int, micros, nonzero, pairs,
+    put_pairs, text, variant_of,
 };
 use crate::core::variant::{begin_array, begin_object, end, put_datetime, put_f64, put_i64, put_key, put_str};
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportMetricsServiceRequest {
@@ -380,6 +381,7 @@ impl Metrics {
         Ok(Metrics::new(request))
     }
 
+    #[cfg(test)]
     pub(super) fn encoded(&self) -> Vec<u8> {
         self.request.encode_to_vec()
     }
@@ -430,15 +432,15 @@ struct Point {
     scale: Option<Cell>,
     zero_count: Option<Cell>,
     zero_threshold: Option<Cell>,
-    positive: Option<Cell>,
-    negative: Option<Cell>,
+    positive: [Option<Cell>; 2],
+    negative: [Option<Cell>; 2],
     quantile_values: Option<Cell>,
     exemplars: Option<Cell>,
 }
 
 /// A point's fields, in `SourceMeta::otlp(Signal::Metrics)`'s order.
 fn row(head: &Head, point: Point) -> Row {
-    Row(vec![
+    Row([
         head.name.clone(),
         head.description.clone(),
         head.unit.clone(),
@@ -460,11 +462,12 @@ fn row(head: &Head, point: Point) -> Row {
         point.scale,
         point.zero_count,
         point.zero_threshold,
-        point.positive,
-        point.negative,
-        point.quantile_values,
-        point.exemplars,
-    ])
+    ]
+    .into_iter()
+    .chain(point.positive)
+    .chain(point.negative)
+    .chain([point.quantile_values, point.exemplars])
+    .collect())
 }
 
 /// A metric's own fields and its points; none for a metric with no data.
@@ -574,8 +577,8 @@ fn exponential_point(p: ExponentialHistogramDataPoint) -> Point {
         scale: Some(Cell::Int(p.scale.into())),
         zero_count: Some(Cell::Float(count(p.zero_count))),
         zero_threshold: (p.zero_threshold != 0.0).then_some(Cell::Float(p.zero_threshold)),
-        positive: p.positive.as_ref().map(buckets),
-        negative: p.negative.as_ref().map(buckets),
+        positive: p.positive.as_ref().map(buckets).unwrap_or_default(),
+        negative: p.negative.as_ref().map(buckets).unwrap_or_default(),
         exemplars: exemplars(&p.exemplars),
         ..Point::default()
     }
@@ -619,16 +622,12 @@ fn put_counts(out: &mut Vec<u8>, counts: &[u64]) {
     end(out, open, counts.len());
 }
 
-/// An exponential histogram's buckets on one side of zero, as `{offset, bucketCounts}`.
-fn buckets(b: &Buckets) -> Cell {
-    Cell::Variant(variant_of(|out| {
-        let open = begin_object(out);
-        put_key(out, "offset");
-        put_i64(out, b.offset.into());
-        put_key(out, "bucketCounts");
-        put_counts(out, &b.bucket_counts);
-        end(out, open, 2);
-    }))
+/// An exponential histogram's buckets on one side of zero, as its `offset` and its `bucketCounts`.
+fn buckets(b: &Buckets) -> [Option<Cell>; 2] {
+    [
+        Some(Cell::Int(b.offset.into())),
+        Some(Cell::Variant(variant_of(|out| put_counts(out, &b.bucket_counts)))),
+    ]
 }
 
 /// `exemplars` as a list of objects, each leaving out what it does not carry; null for none.
@@ -675,19 +674,6 @@ fn put_exemplar(out: &mut Vec<u8>, e: &Exemplar) {
     end(out, open, count);
 }
 
-/// The metrics request of `resources`, each with its scopes, each with its metrics.
-pub(super) fn request(resources: Nested<Metric>) -> Vec<u8> {
-    let resource_metrics = nest(
-        resources,
-        |scope, metrics| ScopeMetrics { scope, metrics },
-        |resource, scope_metrics| ResourceMetrics {
-            resource,
-            scope_metrics,
-        },
-    );
-    ExportMetricsServiceRequest { resource_metrics }.encode_to_vec()
-}
-
 /// One data point of any metric's type.
 #[derive(Clone, Debug)]
 pub(super) enum DataPoint {
@@ -698,31 +684,27 @@ pub(super) enum DataPoint {
 }
 
 impl DataPoint {
-    pub(super) fn encoded_len(&self) -> usize {
+    pub(super) fn encode_to_vec(&self) -> Vec<u8> {
         match self {
-            DataPoint::Number(p) => p.encoded_len(),
-            DataPoint::Histogram(p) => p.encoded_len(),
-            DataPoint::Exponential(p) => p.encoded_len(),
-            DataPoint::Summary(p) => p.encoded_len(),
+            DataPoint::Number(p) => p.encode_to_vec(),
+            DataPoint::Histogram(p) => p.encode_to_vec(),
+            DataPoint::Exponential(p) => p.encode_to_vec(),
+            DataPoint::Summary(p) => p.encode_to_vec(),
         }
     }
 }
 
-/// `metric`, which holds no points, holding `points`, each of its type.
-pub(super) fn with_points(mut metric: Metric, points: impl Iterator<Item = DataPoint>) -> Metric {
-    for point in points {
-        match (&mut metric.data, point) {
-            (
-                Some(Data::Gauge(Gauge { data_points })) | Some(Data::Sum(Sum { data_points, .. })),
-                DataPoint::Number(p),
-            ) => data_points.push(p),
-            (Some(Data::Histogram(h)), DataPoint::Histogram(p)) => h.data_points.push(p),
-            (Some(Data::ExponentialHistogram(h)), DataPoint::Exponential(p)) => h.data_points.push(p),
-            (Some(Data::Summary(s)), DataPoint::Summary(p)) => s.data_points.push(p),
-            _ => unreachable!("a point is read with its metric's type"),
-        }
-    }
-    metric
+/// `metric`, which holds no points, as encoded apart: its fields but its data, the field of it that holds its data,
+/// and that data's message, which holds its points as field 1.
+pub(super) fn encoded_apart(mut metric: Metric) -> (Vec<u8>, u32, Vec<u8>) {
+    let (field, data) = match metric.data.take().expect("a point's metric has its type") {
+        Data::Gauge(d) => (5, d.encode_to_vec()),
+        Data::Sum(d) => (7, d.encode_to_vec()),
+        Data::Histogram(d) => (9, d.encode_to_vec()),
+        Data::ExponentialHistogram(d) => (10, d.encode_to_vec()),
+        Data::Summary(d) => (11, d.encode_to_vec()),
+    };
+    (metric.encode_to_vec(), field, data)
 }
 
 /// A row of a data point, as `SourceMeta::otlp(Signal::Metrics)` names its fields, read before its `type` says which
@@ -758,33 +740,35 @@ pub(super) struct PointRow {
 
 impl PointRow {
     /// Reads field `key` of a row, where it is one of a data point's or its metric's.
-    pub(super) fn field(&mut self, key: &str, r: &mut Reader) -> Result<bool, String> {
+    pub(super) fn field(&mut self, key: &str, v: RowValue) -> Result<bool, String> {
         match key {
-            "name" => self.name = json::text(r, key)?,
-            "description" => self.description = json::text(r, key)?,
-            "unit" => self.unit = json::text(r, key)?,
-            "type" => self.kind = Some(json::text(r, key)?),
-            "metadata" => self.metadata = rows::attributes(r, key)?,
-            "aggregationTemporality" => self.aggregation_temporality = temporality(r)?,
-            "isMonotonic" => self.is_monotonic = json::bool(r, key)?,
-            "startTime" => self.start_time = rows::time(r, key)?,
-            "time" => self.time = rows::time(r, key)?,
-            "attributes" => self.attributes = rows::attributes(r, key)?,
-            "flags" => self.flags = json::int(r, key)?,
-            "value" => self.value = Some(number(r, key)?),
-            "count" => self.count = rows::count(r, key)?,
-            "sum" => self.sum = Some(json::double(r, key)?),
-            "min" => self.min = Some(json::double(r, key)?),
-            "max" => self.max = Some(json::double(r, key)?),
-            "bucketCounts" => self.bucket_counts = rows::counts(r, key)?,
-            "explicitBounds" => self.explicit_bounds = rows::doubles(r, key)?,
-            "scale" => self.scale = json::int(r, key)?,
-            "zeroCount" => self.zero_count = rows::count(r, key)?,
-            "zeroThreshold" => self.zero_threshold = json::double(r, key)?,
-            "positive" => self.positive = Some(buckets_of(r, "positive")?),
-            "negative" => self.negative = Some(buckets_of(r, "negative")?),
-            "quantileValues" => self.quantile_values = rows::objects(r, key, quantile_field)?,
-            "exemplars" => self.exemplars = rows::objects(r, key, exemplar_field)?,
+            "name" => self.name = rows::text(v, key)?,
+            "description" => self.description = rows::text(v, key)?,
+            "unit" => self.unit = rows::text(v, key)?,
+            "type" => self.kind = Some(rows::text(v, key)?),
+            "metadata" => self.metadata = rows::attributes(v, key)?,
+            "aggregationTemporality" => {
+                self.aggregation_temporality = rows::enumerated(v, "aggregationTemporality", TEMPORALITIES)?
+            }
+            "isMonotonic" => self.is_monotonic = rows::bool(v, key)?,
+            "startTime" => self.start_time = rows::time(v, key)?,
+            "time" => self.time = rows::time(v, key)?,
+            "attributes" => self.attributes = rows::attributes(v, key)?,
+            "flags" => self.flags = rows::int(v, key)?,
+            "value" => self.value = Some(number(v, key)?),
+            "count" => self.count = rows::count(v, key)?,
+            "sum" => self.sum = Some(rows::double(v, key)?),
+            "min" => self.min = Some(rows::double(v, key)?),
+            "max" => self.max = Some(rows::double(v, key)?),
+            "bucketCounts" => self.bucket_counts = rows::counts(v, key)?,
+            "explicitBounds" => self.explicit_bounds = rows::doubles(v, key)?,
+            "scale" => self.scale = rows::int(v, key)?,
+            "zeroCount" => self.zero_count = rows::count(v, key)?,
+            "zeroThreshold" => self.zero_threshold = rows::double(v, key)?,
+            "positive" => self.positive = Some(buckets_of(v, "positive")?),
+            "negative" => self.negative = Some(buckets_of(v, "negative")?),
+            "quantileValues" => self.quantile_values = rows::objects(v, key, quantile_field)?,
+            "exemplars" => self.exemplars = rows::objects(v, key, exemplar_field)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -898,20 +882,20 @@ impl PointRow {
 }
 
 /// A point's or an exemplar's value: an int, or a double where the row writes a fraction or an exponent.
-fn number(r: &mut Reader, name: &str) -> Result<PointValue, String> {
-    match rows::any(r, name)?.value {
+fn number(v: RowValue, name: &str) -> Result<PointValue, String> {
+    match rows::any(v, name)?.value {
         Some(super::Any::Int(i)) => Ok(PointValue::AsInt(i)),
         Some(super::Any::Double(d)) => Ok(PointValue::AsDouble(d)),
         _ => Err(format!("`{name}` is not a number")),
     }
 }
 
-fn buckets_of(r: &mut Reader, name: &str) -> Result<Buckets, String> {
+fn buckets_of(v: RowValue, name: &str) -> Result<Buckets, String> {
     let mut buckets = Buckets::default();
-    fields(r, &format!("`{name}`"), |key, r| {
+    rows::fields(v, &format!("`{name}`"), |key, v| {
         match key {
-            "offset" => buckets.offset = json::int(r, &format!("{name}.offset"))?,
-            "bucketCounts" => buckets.bucket_counts = rows::counts(r, &format!("{name}.bucketCounts"))?,
+            "offset" => buckets.offset = rows::int(v, &format!("{name}.offset"))?,
+            "bucketCounts" => buckets.bucket_counts = rows::counts(v, &format!("{name}.bucketCounts"))?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -919,27 +903,27 @@ fn buckets_of(r: &mut Reader, name: &str) -> Result<Buckets, String> {
     Ok(buckets)
 }
 
-fn quantile_field(key: &str, r: &mut Reader, q: &mut ValueAtQuantile) -> Result<bool, String> {
+fn quantile_field(key: &str, v: RowValue, q: &mut ValueAtQuantile) -> Result<bool, String> {
     match key {
-        "quantile" => q.quantile = json::double(r, "quantileValues.quantile")?,
-        "value" => q.value = json::double(r, "quantileValues.value")?,
+        "quantile" => q.quantile = rows::double(v, "quantileValues.quantile")?,
+        "value" => q.value = rows::double(v, "quantileValues.value")?,
         _ => return Ok(false),
     }
     Ok(true)
 }
 
-fn exemplar_field(key: &str, r: &mut Reader, e: &mut Exemplar) -> Result<bool, String> {
+fn exemplar_field(key: &str, v: RowValue, e: &mut Exemplar) -> Result<bool, String> {
     match key {
-        "time" => e.time_unix_nano = rows::time(r, "exemplars.time")?,
+        "time" => e.time_unix_nano = rows::time(v, "exemplars.time")?,
         "value" => {
-            e.value = Some(match number(r, "exemplars.value")? {
+            e.value = Some(match number(v, "exemplars.value")? {
                 PointValue::AsInt(i) => ExemplarValue::AsInt(i),
                 PointValue::AsDouble(d) => ExemplarValue::AsDouble(d),
             })
         }
-        "traceId" => e.trace_id = rows::trace_id(r, "exemplars.traceId")?,
-        "spanId" => e.span_id = rows::span_id(r, "exemplars.spanId")?,
-        "filteredAttributes" => e.filtered_attributes = rows::attributes(r, "exemplars.filteredAttributes")?,
+        "traceId" => e.trace_id = rows::trace_id(v, "exemplars.traceId")?,
+        "spanId" => e.span_id = rows::span_id(v, "exemplars.spanId")?,
+        "filteredAttributes" => e.filtered_attributes = rows::attributes(v, "exemplars.filteredAttributes")?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -1061,13 +1045,15 @@ fn metric(r: &mut Reader) -> Result<Metric, String> {
 
 /// `aggregationTemporality`: its number, as OTLP/JSON writes an enum, or its name, as protobuf's JSON also reads one.
 fn temporality(r: &mut Reader) -> Result<i32, String> {
-    const NAMES: &[&str] = &[
-        "AGGREGATION_TEMPORALITY_UNSPECIFIED",
-        "AGGREGATION_TEMPORALITY_DELTA",
-        "AGGREGATION_TEMPORALITY_CUMULATIVE",
-    ];
-    enumerated(r, "aggregationTemporality", NAMES)
+    enumerated(r, "aggregationTemporality", TEMPORALITIES)
 }
+
+/// `aggregationTemporality`'s names, by number.
+pub(super) const TEMPORALITIES: &[&str] = &[
+    "AGGREGATION_TEMPORALITY_UNSPECIFIED",
+    "AGGREGATION_TEMPORALITY_DELTA",
+    "AGGREGATION_TEMPORALITY_CUMULATIVE",
+];
 
 fn number_data_point(r: &mut Reader) -> Result<NumberDataPoint, String> {
     let mut point = NumberDataPoint::default();
@@ -1415,7 +1401,7 @@ mod tests {
             panic!("a value is a variant")
         };
         assert!(
-            matches!(variant::read(value), variant::Value::I64(-4)),
+            matches!(variant::read(variant::Encoded::check(value)), variant::Value::I64(-4)),
             "an int value stays an int"
         );
         for (_, filed) in &read {
@@ -1759,9 +1745,9 @@ mod tests {
             // Seven lists of one: the resource's, the gauge's metadata, its point's and its exemplar's, the
             // exponential point's, and each of the two histogram exemplars'.
             + (4 * 7) * size_of::<KeyValue>();
-        // Seven numbers in all: three bucket counts, two bounds and two exponential bucket counts, each eight bytes
-        // and as much again of spare room.
-        let numbers = 7 * 16;
+        // Seven numbers in three vectors: three bucket counts, two bounds and two exponential bucket counts, each eight
+        // bytes and as much again of spare room, and sixteen more for each vector, as a vector takes room for four.
+        let numbers = 7 * 16 + 3 * 16;
         assert_eq!(size, body.len() + structs + numbers);
         assert_eq!(
             Export::protobuf(Signal::Metrics, &body).unwrap().decoded_size(),
@@ -1799,7 +1785,7 @@ mod tests {
             many.len() - none.len() < 1100,
             "a byte each, and the lengths around them"
         );
-        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16);
+        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16 + 16);
     }
 
     /// A metric's points are rendered as they are taken, not all at once.
@@ -1825,12 +1811,73 @@ mod tests {
     fn a_count_is_a_double() {
         assert_eq!(count(7), 7.0);
         assert_eq!(count(u64::MAX), u64::MAX as f64);
-        let Cell::Variant(b) = buckets(&Buckets {
+        let [Some(Cell::Int(offset)), Some(Cell::Variant(counts))] = buckets(&Buckets {
             offset: 3,
             bucket_counts: vec![2],
         }) else {
             unreachable!()
         };
-        assert_eq!(shown(&b), json!({"offset": 3, "bucketCounts": [2.0]}));
+        assert_eq!((offset, shown(&counts)), (3, json!([2.0])));
+    }
+
+    /// The point a destination makes of a row of `fields`, as `export::payload` reads them.
+    fn point_of(fields: &[(&str, RowValue)]) -> Result<(Metric, DataPoint), String> {
+        let mut row = PointRow::default();
+        for (key, value) in fields {
+            assert!(row.field(key, *value).unwrap(), "{key} is a point's field");
+        }
+        row.point()
+    }
+
+    /// A NaN or an infinity is sent as it is, a NaN with its bits: a summary of no observations has NaN quantiles.
+    #[test]
+    fn a_nan_or_an_infinity_is_sent_as_it_is() {
+        use crate::core::column::Scalar;
+        use crate::core::variant::Encoded;
+        let stale = crate::io::prometheus::STALE;
+        let (nan, inf, time) = (Scalar::F64(stale), Scalar::F64(f64::NEG_INFINITY), Scalar::DateTime(1));
+        let name = Scalar::Str("m".into());
+        let is_stale = |d: f64| d.to_bits() == stale.to_bits();
+
+        for (kind, value, sent) in [("gauge", &nan, stale), ("sum", &inf, f64::NEG_INFINITY)] {
+            let kind = Scalar::Str(kind.into());
+            let point = point_of(&[
+                ("name", RowValue::Scalar(&name)),
+                ("type", RowValue::Scalar(&kind)),
+                ("time", RowValue::Scalar(&time)),
+                ("value", RowValue::Scalar(value)),
+            ]);
+            let Ok((_, DataPoint::Number(p))) = point else {
+                panic!("{point:?}")
+            };
+            assert!(
+                matches!(p.value, Some(PointValue::AsDouble(d)) if d.to_bits() == sent.to_bits()),
+                "{p:?}"
+            );
+        }
+
+        let quantiles = variant_of(|out| {
+            let list = begin_array(out);
+            let q = begin_object(out);
+            put_key(out, "quantile");
+            put_f64(out, 0.5);
+            put_key(out, "value");
+            put_f64(out, stale);
+            end(out, q, 2);
+            end(out, list, 1);
+        });
+        let summary = Scalar::Str("summary".into());
+        let point = point_of(&[
+            ("name", RowValue::Scalar(&name)),
+            ("type", RowValue::Scalar(&summary)),
+            ("time", RowValue::Scalar(&time)),
+            ("sum", RowValue::Scalar(&nan)),
+            ("quantileValues", RowValue::Variant(Encoded::check(&quantiles))),
+        ]);
+        let Ok((_, DataPoint::Summary(p))) = point else {
+            panic!("{point:?}")
+        };
+        assert!(is_stale(p.sum), "{p:?}");
+        assert!(is_stale(p.quantile_values[0].value), "{p:?}");
     }
 }

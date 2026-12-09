@@ -8,24 +8,35 @@
 //!
 //! The last fuzzer runs the destination against a real Prometheus, where what it sends is read back by a query.
 
-use std::borrow::Cow;
+use smeltr::core::id::DestId;
+use smeltr::core::time::now_millis;
+use smeltr::core::variant;
+use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use smeltr::io::http::{HttpDestination, Response, Transport, Unwritten, agent_config, credential_headers};
-use smeltr::io::prometheus::{Samples, Version, Written};
+use smeltr::io::http::{
+    HttpDestination, HttpDestinationBuilder, Response, Transport, Unwritten, agent_config, credential_headers,
+};
+use smeltr::io::otlp::Cell;
+use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::remote_write::{RemoteWrite, transport};
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, Receiver, RemoteWriteVersion};
+use smeltr::io::{IoError, OwnedRecord, Rejection, Source};
+use smeltr::plan::compile::Plan;
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{DestinationKind, HeldSecrets, PrometheusDestinationConfig, RemoteWriteVersion};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::certs;
+use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::receiver::free_loopback;
+use crate::harness::receiver::{self, Pki, Presents, Request, Tls, commit, free_loopback};
+use crate::harness::{remote_write, wait_until};
 
 /// One of `items`, owned.
 fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
@@ -37,23 +48,125 @@ fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
 /// holds, never its size.
 const READ_LIMIT: usize = 1 << 40;
 
-/// Reads `body` as the Prometheus receiver does, every record of it taken.
-fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<Written, String> {
+/// What the receiver read of the bodies of one seed.
+#[derive(Default)]
+struct ReadBack {
+    /// Whether a record is a histogram.
+    histograms: bool,
+    /// Whether a record carries exemplars.
+    exemplars: bool,
+    /// The name and bits of each sample whose value is NaN or an infinity.
+    unwritable: Vec<(String, u64)>,
+}
+
+/// Reads `body` as the Prometheus receiver and transform do, every record of it taken.
+fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<ReadBack, String> {
     let version = match version {
         RemoteWriteVersion::V1 => Version::V1,
         RemoteWriteVersion::V2 => Version::V2,
     };
-    let mut samples = Samples::snappy(body, version, READ_LIMIT)?;
-    let written = samples.check()?;
-    while samples.next_record().is_some() {}
-    Ok(written)
+    let mut samples = Samples::read(&prometheus::decompress(body)?, version, READ_LIMIT)?;
+    let meta = SourceMeta::prometheus_receiver();
+    let at = |name| {
+        (meta.record().iter())
+            .position(|(e, _)| e.field() == Some(name))
+            .unwrap()
+    };
+    let (time, name, kind, exemplars, value) = (at("time"), at("name"), at("type"), at("exemplars"), at("value"));
+    let mut read = ReadBack::default();
+    while let Some(row) = samples.next_record() {
+        // A metadata record names its family's type, and has no time.
+        read.histograms |=
+            row.0[time].is_some() && matches!(&row.0[kind], Some(Cell::Text(t)) if t.ends_with("istogram"));
+        read.exemplars |= row.0[exemplars].is_some();
+        if let Some(Cell::Variant(v)) = &row.0[value]
+            && let variant::Value::F64(f) = variant::read(variant::Encoded::check(v))
+            && !f.is_finite()
+        {
+            let name = match &row.0[name] {
+                Some(Cell::Text(name)) => name.clone(),
+                other => format!("{other:?}"),
+            };
+            read.unwritable.push((name, f.to_bits()));
+        }
+    }
+    Ok(read)
 }
 
-fn row(value: Vec<u8>) -> OwnedRecord {
-    OwnedRecord {
-        value,
-        payload: Payload::Record,
-        ..OwnedRecord::default()
+fn row(document: Vec<u8>) -> OwnedRecord {
+    // A source decodes its payloads to text before a pipeline reads them as JSON.
+    crate::harness::encoded(&Payload::RemoteWrite, &String::from_utf8_lossy(&document))
+}
+
+const RELAY_HEADERS: &[u8] =
+    b"Authorization: Bearer s3cret\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: snappy\r\n";
+
+/// smeltr's own Prometheus receiver and a pipeline that changes nothing: the way a sample's NaN or infinity reaches
+/// the destination.
+struct Relay {
+    source: Box<dyn Source>,
+    at: std::net::SocketAddr,
+    pki: Pki,
+    plan: Plan,
+}
+
+impl Relay {
+    fn open() -> Relay {
+        let at = free_loopback();
+        let pki = Pki::new();
+        let (config, secrets) = receiver::configured(
+            Receiver::Prometheus,
+            at,
+            Tls::None,
+            &["s3cret".into()],
+            "relay",
+            1 << 20,
+            &pki,
+        );
+        Relay {
+            source: receiver::opened(config, &secrets),
+            at,
+            pki,
+            plan: crate::harness::compile_ok_for(SourceMeta::prometheus_receiver(), Vec::new()),
+        }
+    }
+
+    /// Rows of samples of values JSON cannot hold, as the pipeline hands them to the destination, each sent to the
+    /// receiver and taken from it; and the bits of each value. The series of value `i` is named `relayed_{first + i}`.
+    fn rows(&mut self, rng: &mut Rng, first: usize) -> (Vec<OwnedRecord>, Vec<u64>) {
+        let bits: Vec<u64> = (0..1 + rng.below(4))
+            .map(|_| rng.pick(&crate::harness::UNWRITABLE).0.to_bits())
+            .collect();
+        let series = (bits.iter().enumerate())
+            .map(|(i, &value)| {
+                let name = format!("relayed_{}", first + i);
+                remote_write::series(&[("__name__", &name)], &[(f64::from_bits(value), 1_791_741_600_000)])
+            })
+            .collect();
+        let body = remote_write::body(series);
+        let meta = SourceMeta::prometheus_receiver();
+        let Relay { source, at, pki, plan } = self;
+        let records = std::thread::scope(|s| {
+            let sent = s.spawn(|| {
+                let request = Request {
+                    method: "POST",
+                    path: "/api/v1/write",
+                    headers: RELAY_HEADERS,
+                    body: &body,
+                    chunked: false,
+                    presents: Presents::Nothing,
+                };
+                receiver::exchange(*at, Tls::None, pki, &request).status
+            });
+            let polled = receiver::poll_decoded(source, &meta, bits.len());
+            commit(source, &polled);
+            assert_eq!(sent.join().unwrap(), 202, "the receiver took what was relayed");
+            polled.records
+        });
+        let rows = crate::harness::carry(&meta, plan, &records, |env, plan, batch| {
+            env.run_payloads(plan, batch, &Payload::RemoteWrite)
+        });
+        (rows, bits)
     }
 }
 
@@ -83,7 +196,7 @@ const WRITTEN_HEADERS: [&str; 3] = [
 
 impl Transport for FuzzStore {
     fn post(&mut self, _path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push(body.to_vec());
+        self.sent.lock().push(body.to_vec());
         // The answer follows from the body and how often it was sent, not from how many requests came before it:
         // how many a batch makes before its stall deadline is timing.
         let mut hasher = DefaultHasher::new();
@@ -93,7 +206,7 @@ impl Transport for FuzzStore {
         *attempt += 1;
         let rng = &mut Rng::seeded(self.seed ^ key ^ *attempt);
         let mut headers = Vec::new();
-        let mut answered = self.answered.lock().unwrap();
+        let mut answered = self.answered.lock();
         let status = match rng.below(100) {
             0..=57 => {
                 // A 2.0 store names what it wrote, and one of only 1.0 names nothing.
@@ -104,12 +217,14 @@ impl Transport for FuzzStore {
                         }
                     }
                 }
-                answered.push(match (self.version, headers.is_empty()) {
-                    (RemoteWriteVersion::V2, true) => "answer 2xx naming nothing",
-                    (RemoteWriteVersion::V2, false) => "answer 2xx naming what it wrote",
+                let status = *rng.pick(&[200, 201, 202, 204, 204, 299]);
+                answered.push(match (self.version, headers.is_empty(), status) {
+                    (RemoteWriteVersion::V2, true, 202) => "answer 202 naming nothing",
+                    (RemoteWriteVersion::V2, true, _) => "answer 2xx naming nothing",
+                    (RemoteWriteVersion::V2, false, _) => "answer 2xx naming what it wrote",
                     _ => "answer 2xx",
                 });
-                *rng.pick(&[200, 201, 204, 204, 299])
+                status
             }
             58..=83 => {
                 // A 2.0 store that wrote part of the request says so, and one that refused it whole says 0 or nothing.
@@ -123,7 +238,7 @@ impl Transport for FuzzStore {
                 }
                 *rng.pick(&[400, 409, 413, 422])
             }
-            // Each costs a backoff of up to the stall threshold, so they are kept rare.
+            // Each hands its batch back, so they are kept rare: a batch meeting one checks nothing after it.
             84..=87 => {
                 let retry_after = *rng.pick(&[None, Some("0"), Some("1"), Some("soon"), Some("-5")]);
                 answered.push("answer retry");
@@ -245,7 +360,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one Prometheus destination of random settings, and the settings it sets. Half the systems take every setting from values the check passes, so valid ones are reached as often as
 /// refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option<Taken>) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -258,6 +373,27 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         }
     } else {
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
+    }
+    // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
+    let mut taken = None;
+    if rng.chance(3) {
+        if loose(rng) {
+            if rng.chance(2) {
+                destination::break_zones(rng, &mut d);
+            } else {
+                let zones = any(
+                    rng,
+                    vec![
+                        json!({"us-east-1a": "ftp://collector.example"}),
+                        json!({"us-east-1a": 3}),
+                        json!(["us-east-1a"]),
+                    ],
+                );
+                d.insert("zoneUrls".into(), zones);
+            }
+        } else {
+            taken = destination::draw_taken(rng, &mut d);
+        }
     }
     if rng.chance(2) {
         let version = if loose(rng) {
@@ -328,15 +464,21 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         };
         d.insert("trustPublic".into(), trusts);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let in_flight = if loose(rng) {
+            any(rng, vec![json!(0), json!(65), json!(-1), json!("4")])
+        } else {
+            any(rng, vec![json!(1), json!(4), json!(16)])
+        };
+        d.insert("inFlight".into(), in_flight);
+    }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -360,7 +502,10 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["store"]}]}],
     });
-    (system.to_string(), set)
+    if let Some(taken) = &taken {
+        set.push(format!("zoneUrls {}", taken.outcome));
+    }
+    (system.to_string(), set, taken)
 }
 
 /// How far a bundle's settings got.
@@ -378,7 +523,7 @@ enum Reached {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one sample through the destination to a store that takes it.
-fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -388,31 +533,45 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
-    let kind = &system.topology.destinations[0].kind;
-    let DestinationKind::Prometheus(c) = kind else {
+    let destination = &system.topology.destinations[0];
+    // What the worker runs: its own zone's address, taken at deploy.
+    let mut kind = destination.kind.clone();
+    kind.take_zone(taken.and_then(|t| t.zone));
+    let DestinationKind::Prometheus(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
     };
+    if let Some(taken) = taken {
+        let expect = taken.expected_url();
+        if c.address.url != expect {
+            return Err(format!(
+                "a worker in zone {:?} sends to {}, not {expect}",
+                taken.zone, c.address.url
+            ));
+        }
+    }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("prometheus destination", &c.credentials, secrets),
-        agent_config(c.tls.as_ref(), secrets),
+        agent_config(destination.tls.as_ref(), secrets),
     ) else {
         return Ok(Reached::Unresolved);
     };
     // Built as a worker builds it, though never asked to connect: the bundle's host is no store.
     let _ = transport(c, &credentials, &agent);
     let sent = Sent::default();
-    let store = Lands {
-        sent: Arc::clone(&sent),
+    let landed = Arc::clone(&sent);
+    let store = move || Lands {
+        sent: Arc::clone(&landed),
     };
-    let mut d = HttpDestination::new(store, RemoteWrite::new(c))
+    let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
-        .with_stall_after(c.stall_after);
+        .with_stall_after(destination.stall_after)
+        .with_senders_from(store, c.in_flight, &crate::harness::queue_account());
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {
         return Err(format!("a sample was refused: {}", refused[0].reason));
     }
-    for body in sent.lock().unwrap().iter() {
+    for body in sent.lock().iter() {
         read_back(body, c.version).map_err(|e| format!("the receiver cannot read what was sent: {e}"))?;
     }
     Ok(Reached::Delivered)
@@ -425,7 +584,7 @@ struct Lands {
 
 impl Transport for Lands {
     fn post(&mut self, _path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent.lock().unwrap().push(body.to_vec());
+        self.sent.lock().push(body.to_vec());
         Ok(Response {
             status: 204,
             headers: vec![(WRITTEN_HEADERS[0].to_string(), "1".to_string())],
@@ -434,30 +593,26 @@ impl Transport for Lands {
     }
 }
 
+/// Hands `rows` over as one batch, and waits for its answer.
 fn deliver<T: Transport>(
     d: &mut HttpDestination<RemoteWrite, T>,
     rows: Vec<OwnedRecord>,
 ) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, refused) = d.deliver(0, Cow::Owned(rows))?;
-    assert_eq!(
-        dispatched,
-        Dispatched::Complete,
-        "a destination of no senders answers before it returns"
-    );
-    Ok(refused)
+    send_and_wait(d, 0, rows)
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 10] = [
+const SETTINGS: [&str; 11] = [
     "url",
+    "zoneUrls",
     "version",
     "headers",
     "credentials",
     "certificate",
     "trustedAuthorities",
     "trustPublic",
+    "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 
@@ -483,12 +638,13 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
         (SETTINGS.iter().map(|s| s.to_string()))
             .chain(SETTINGS.iter().map(|s| delivering(s)))
             .chain(["version 2.0 in a destination that delivers".to_string()])
+            .chain(["zoneUrls own", "zoneUrls other", "zoneUrls noZone"].map(delivering))
             .chain(["Unparsed", "Refused", "Delivered", "Unresolved"].map(String::from)),
     );
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
-        let (json, set) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets))) {
+        let (json, set, taken) = random_system(&mut rng, &authority.pem);
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, taken.as_ref()))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -569,7 +725,7 @@ fn time(rng: &mut Rng) -> Value {
     }
 }
 
-/// A number field's value. JSON holds no NaN nor infinity, so one that was arrives as null.
+/// A number field's value. JSON holds no NaN nor infinity: those come relayed through the receiver.
 fn number(rng: &mut Rng) -> Value {
     match rng.below(18) {
         0 => Value::Null,
@@ -734,7 +890,8 @@ fn side(rng: &mut Rng) -> (Value, Vec<Value>) {
 /// doubles. None where one is no count.
 fn total(counts: &[Value]) -> Option<Value> {
     let counts: Vec<f64> = (counts.iter())
-        .map(|c| c.as_f64().filter(|c| *c >= 0.0))
+        // A count may be written as text, and the destination reads text as a count.
+        .map(|c| (c.as_f64().or_else(|| c.as_str()?.parse().ok())).filter(|c| *c >= 0.0 && c.is_finite()))
         .collect::<Option<_>>()?;
     if counts.iter().all(|c| c.fract() == 0.0 && *c <= 9_007_199_254_740_992.0) {
         return Some(json!(counts.iter().map(|c| *c as u64).sum::<u64>()));
@@ -1039,12 +1196,14 @@ const ROW_OPTIONS: &[&str] = &[
     "answer 2xx",
     "answer 2xx naming what it wrote",
     "answer 2xx naming nothing",
+    "answer 202 naming nothing",
     "answer split",
     "answer 2.0 refusal naming what it wrote",
     "answer retry",
     "answer Retry-After",
     "answer other",
     "a row refused",
+    "a batch throttled",
     "a batch failed by the store",
     "a batch stalled",
     "read 1.0",
@@ -1054,11 +1213,15 @@ const ROW_OPTIONS: &[&str] = &[
     "exemplars read 1.0",
     "exemplars read 2.0",
     "miscounted body refused by the receiver",
+    "a staleness marker read back",
+    "NaN read back",
+    "+Inf read back",
+    "-Inf read back",
 ];
 
 /// One seed: a destination of random version and request size, over a store answering at random, delivered
 /// several random batches; then every body it sent, read back by the receiver.
-fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
+fn fuzz_one(seed: u64, relay: &mut Relay, coverage: &mut Coverage) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     let version = *rng.pick(&[RemoteWriteVersion::V1, RemoteWriteVersion::V2]);
     let named = |v: RemoteWriteVersion| if v == RemoteWriteVersion::V2 { "2.0" } else { "1.0" };
@@ -1068,7 +1231,7 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         usize::MAX => "maxRequestBytes unbounded".to_string(),
         n => format!("maxRequestBytes {n}"),
     });
-    // A throttled answer naps up to the stall threshold, so most are short.
+    // Most are short, so the stall threshold is reached.
     let stall_after = *rng.pick(&[0, 2, 20, 20, 50, 50, 50, 300]);
     coverage.reach(format!("stall {stall_after}ms"));
     let sent = Sent::default();
@@ -1081,37 +1244,41 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         answered: Arc::clone(&answered),
     };
     let config = PrometheusDestinationConfig {
-        url: rng
-            .pick(&[
-                "http://store/api/v1/write",
-                "http://store/api/v1/write//",
-                "http://store",
-            ])
-            .to_string(),
+        address: Address::new(*rng.pick(&[
+            "http://store/api/v1/write",
+            "http://store/api/v1/write//",
+            "http://store",
+        ])),
         version,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
+        in_flight: 4,
         max_request_bytes,
-        buffer_bytes: max_request_bytes,
-        stall_after: Duration::from_millis(stall_after),
     };
     let unwritten = Unwritten::new(
         smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "remote-write-fuzz"),
-        0,
+        DestId::new(0),
         "d",
     );
-    let mut d = HttpDestination::new(store, RemoteWrite::new(&config).with_unwritten(unwritten))
+    let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
-        .with_stall_after(config.stall_after);
+        .with_stall_after(Duration::from_millis(stall_after))
+        .with_senders(vec![store], 1);
     // Miscounted histograms come only in seeds of their own, which the receiver may refuse, so every other seed
     // holds the round trip to every body.
     let miscount = rng.chance(8);
+    // The bits of every value relayed, so that what is read back can be held to them.
+    let mut relayed = Vec::new();
     // Several batches through one destination, as 2.0 remembers each family's metadata across them.
     for _ in 0..1 + rng.below(3) {
-        let rows: Vec<OwnedRecord> = (0..rng.below(40))
+        let mut rows: Vec<OwnedRecord> = (0..rng.below(40))
             .map(|_| row(random_row(&mut rng, miscount, coverage)))
             .collect();
+        if rng.chance(4) {
+            let (more, bits) = relay.rows(&mut rng, relayed.len());
+            rows.extend(more);
+            relayed.extend(bits);
+        }
         let given = rows.clone();
         let shown = || {
             (given.iter())
@@ -1140,30 +1307,47 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
                     coverage.reach("a row refused");
                 }
             }
+            // A store asking for less: the rows go back to egress, with the wait it asked for.
+            Ok(Err(e)) if e.throttled_wait().is_some() => coverage.reach("a batch throttled"),
             // The store's own answer, or the stall threshold passed: an error the destination names.
-            Ok(Err(e)) if e.message.starts_with("the store ") => coverage.reach("a batch failed by the store"),
+            Ok(Err(e)) if e.message.starts_with("prometheus: the store ") => {
+                coverage.reach("a batch failed by the store")
+            }
             Ok(Err(e)) if e.message.contains("still undelivered after") => coverage.reach("a batch stalled"),
             Ok(Err(e)) => return Err(format!("failed a batch for another reason: {e:?}")),
         }
     }
-    for answer in answered.lock().unwrap().iter() {
+    for answer in answered.lock().iter() {
         coverage.reach(*answer);
     }
     let v = named(version);
-    for body in sent.lock().unwrap().iter() {
+    for body in sent.lock().iter() {
         match catch_unwind(|| read_back(body, version)) {
             Err(_) => {
                 return Err(format!(
                     "the receiver panicked reading what the destination sent: {body:02x?}"
                 ));
             }
-            Ok(Ok(written)) => {
+            Ok(Ok(read)) => {
                 coverage.reach(format!("read {v}"));
-                if written.histograms > 0 {
+                if read.histograms {
                     coverage.reach(format!("histograms read {v}"));
                 }
-                if written.exemplars > 0 {
+                if read.exemplars {
                     coverage.reach(format!("exemplars read {v}"));
+                }
+                // A store's answer can drop a batch or have it sent again, so each value read back is held to its
+                // series' own, and not counted.
+                for (series, bits) in read.unwritable {
+                    let at = series.strip_prefix("relayed_").and_then(|i| i.parse::<usize>().ok());
+                    if at.and_then(|i| relayed.get(i)) != Some(&bits) {
+                        return Err(format!("sent {series} as bits {bits:#x}; relayed {relayed:#x?}"));
+                    }
+                    let (_, name) = crate::harness::UNWRITABLE
+                        .iter()
+                        .find(|(f, _)| f.to_bits() == bits)
+                        .expect("relayed");
+                    coverage.reach(format!("{name} read back"));
                 }
             }
             Ok(Err(e)) if miscount && e.contains("observations") => {
@@ -1176,11 +1360,13 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
 }
 
 /// Random batches against random answers: the destination never panics, fails a batch only for the store's answer
-/// or its stall threshold, refuses only rows it was given, each once, and sends only what the receiver reads.
+/// or its stall threshold, refuses only rows it was given, each once, and sends only what the receiver reads. A NaN,
+/// staleness marker or infinity relayed through the receiver is sent with its bits.
 #[test]
 fn random_rows_and_answers_send_only_what_the_receiver_reads() {
     let mut coverage = Coverage::new(ROW_OPTIONS.iter().copied());
-    fuzz::run(1..1_200, |seed| fuzz_one(seed, &mut coverage));
+    let mut relay = Relay::open();
+    fuzz::run(1..1_200, |seed| fuzz_one(seed, &mut relay, &mut coverage));
     coverage.assert_complete();
 }
 
@@ -1234,11 +1420,9 @@ fn run_prometheus(image: &str, out_of_order: bool) -> (Container, String) {
     let container = Container { name, dir };
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
     let base = format!("http://{web}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while ureq::get(&format!("{base}/-/ready")).call().is_err() {
-        assert!(std::time::Instant::now() < deadline, "Prometheus never became ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    wait_until("Prometheus to be ready", Duration::from_secs(60), || {
+        ureq::get(&format!("{base}/-/ready")).call().is_ok()
+    });
     (container, base)
 }
 
@@ -1295,6 +1479,15 @@ enum Landed {
     },
 }
 
+/// The newest of `newest` and the times of `name`'s points in `landing`. A series' points go in time order within a
+/// batch too: Prometheus refuses a point older than one it holds, from this batch or one before.
+fn landed(landing: &[(String, i64, Landed)], name: &str, newest: i64) -> i64 {
+    (landing.iter())
+        .filter(|(n, _, _)| n == name)
+        .map(|(_, t, _)| *t)
+        .fold(newest, i64::max)
+}
+
 /// One run against `base`: a destination of random settings, several batches of rows whose fate is known, and a
 /// check that Prometheus holds what it took, and that what it did not take was refused or counted unwritten.
 fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) -> Result<(), String> {
@@ -1313,28 +1506,25 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
         headers.push(("X-Scope-OrgID".to_string(), format!("tenant-{}", rng.below(3))));
     }
     let c = PrometheusDestinationConfig {
-        url: format!("{base}/api/v1/write"),
+        address: Address::new(format!("{base}/api/v1/write")),
         version,
         headers,
         credentials: Vec::new(),
-        tls: None,
+        in_flight: 4,
         max_request_bytes,
-        buffer_bytes: *rng.pick(&[4 << 20, 64 << 20]).max(&max_request_bytes),
-        stall_after: Duration::from_secs(*rng.pick(&[5, 10, 30])),
     };
+    let stall_after = Duration::from_secs(*rng.pick(&[5, 10, 30]));
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let unwritten = Unwritten::new(
         smeltr::metrics::MetricsHandle::new(Arc::clone(&registry), "live"),
-        0,
+        DestId::new(0),
         "d",
     );
-    let mut d = HttpDestination::new(
-        transport(&c, &[], &agent),
-        RemoteWrite::new(&c).with_unwritten(unwritten),
-    )
-    .with_max_request_bytes(c.max_request_bytes)
-    .with_stall_after(c.stall_after);
+    let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&c).with_unwritten(unwritten))
+        .with_max_request_bytes(c.max_request_bytes)
+        .with_stall_after(stall_after)
+        .with_senders(vec![transport(&c, &[], &agent)], 1);
     let run = format!(
         "fuzz_{seed}_{}",
         if version == RemoteWriteVersion::V2 { "v2" } else { "v1" }
@@ -1345,10 +1535,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     let mut expected: std::collections::BTreeMap<String, Expected> = Default::default();
     // Every point lies in the ten minutes before now, each series' a second or more apart, so Prometheus holds all
     // of them and none is another's duplicate.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = now_millis();
     let mut clock = now - 600_000;
     // Every point's series and time, so no two points of a series share a millisecond.
     let mut taken: std::collections::HashSet<(String, i64)> = Default::default();
@@ -1374,11 +1561,12 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 0..=4 => {
                     let name = rng.pick(&floats).clone();
                     let newest = expected.get(&name).map_or(i64::MIN, |e| e.newest);
+                    let sent = landed(&landing, &name, newest);
                     // Older than what Prometheus already holds of the series: out of order.
                     let (t, late) = if batch > 0 && newest > now - 590_000 && rng.chance(8) {
                         (unique(&name, newest - 1000 - rng.below(5000) as i64), true)
                     } else {
-                        (unique(&name, t.max(newest.saturating_add(1))), false)
+                        (unique(&name, t.max(sent.saturating_add(1))), false)
                     };
                     // Prometheus does not take it.
                     let refused = late && !out_of_order;
@@ -1407,7 +1595,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 5 | 6 => {
                     let name = rng.pick(&natives).clone();
                     let newest = expected.get(&name).map_or(i64::MIN, |e| e.newest);
-                    let t = unique(&name, t.max(newest.saturating_add(1)));
+                    let t = unique(&name, t.max(landed(&landing, &name, newest).saturating_add(1)));
                     let scale = rng.below(16) as i64 - 4;
                     let positive: Vec<u64> = (0..rng.below(6)).map(|_| rng.below(5) as u64).collect();
                     let negative: Vec<u64> = (0..rng.below(3)).map(|_| rng.below(5) as u64).collect();
@@ -1437,8 +1625,9 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
                 }
                 7 => {
                     let name = rng.pick(&classics).clone();
-                    let newest = expected.get(&format!("{name}_count")).map_or(i64::MIN, |e| e.newest);
-                    let t = unique(&name, t.max(newest.saturating_add(1)));
+                    let count_name = format!("{name}_count");
+                    let newest = expected.get(&count_name).map_or(i64::MIN, |e| e.newest);
+                    let t = unique(&name, t.max(landed(&landing, &count_name, newest).saturating_add(1)));
                     let counts: Vec<u64> = (0..4).map(|_| rng.below(5) as u64).collect();
                     let count: u64 = counts.iter().sum();
                     let row = json!({"time": iso(t), "name": name, "type": "histogram",

@@ -1,9 +1,15 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
-import CertificatePicker from './CertificatePicker.svelte';
+import CertificatePicker, { type Use } from './CertificatePicker.svelte';
 
-const listed = (name: string, forServers: boolean, forClients: boolean) => ({
+// Signed in as someone who may list certificates.
+vi.mock('./access', async (actual) => ({
+  ...(await actual<object>()),
+  holdsSomewhere: () => true,
+}));
+
+const listed = (name: string, forServers: boolean, forClients: boolean, forSigning = true) => ({
   name,
   description: '',
   versions: [{ version: 1, setAt: 0, usable: true }],
@@ -11,6 +17,7 @@ const listed = (name: string, forServers: boolean, forClients: boolean) => ({
   served: false,
   forServers,
   forClients,
+  forSigning,
 });
 
 let picker: ReturnType<typeof mount> | undefined;
@@ -21,7 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function options(usableAs: 'server' | 'client', value?: string): Promise<string[]> {
+async function options(usableAs: Use, value?: string): Promise<string[]> {
   vi.stubGlobal(
     'fetch',
     vi.fn(
@@ -34,6 +41,7 @@ async function options(usableAs: 'server' | 'client', value?: string): Promise<s
               listed('web', true, false),
               listed('mtls', false, true),
               listed('both', true, true),
+              listed('encrypts', true, true, false),
             ],
           }),
           { headers: { 'content-type': 'application/json' } },
@@ -50,16 +58,27 @@ async function options(usableAs: 'server' | 'client', value?: string): Promise<s
   return [...document.querySelectorAll('option')].map((o) => o.textContent!.trim());
 }
 
-// A worker refuses a certificate it cannot present from its side, so the picker does not offer one.
-it('offers only certificates usable from the side they are presented from', async () => {
-  expect(await options('client')).toEqual(['none', 'mtls', 'both']);
+const error = () => document.querySelector('.error')?.textContent?.trim();
+
+// Every certificate is listed, one the use refuses included, so nobody is left wondering why theirs is missing.
+it('offers every certificate, whatever it is used for', async () => {
+  expect(await options('client')).toEqual(['none', 'web', 'mtls', 'both', 'encrypts']);
+  expect(error()).toBeUndefined();
 });
 
-it('keeps a chosen certificate that is not usable, and says so', async () => {
-  expect(await options('server', 'mtls')).toEqual([
-    'none',
-    'web',
-    'both',
-    'mtls (not usable as a server certificate)',
-  ]);
+it('says why a chosen certificate cannot be used for what it is picked for', async () => {
+  await options('server', 'mtls');
+  expect(error()).toBe(
+    'This certificate cannot be used for a server: its Extended Key Usage or Key Usage does not permit server authentication.',
+  );
+});
+
+it('takes a certificate for signing whatever its Extended Key Usage', async () => {
+  await options('signing', 'web');
+  expect(error()).toBeUndefined();
+});
+
+it('refuses a certificate for signing whose key may not sign', async () => {
+  await options('signing', 'encrypts');
+  expect(error()).toContain('IAM Roles Anywhere requires');
 });

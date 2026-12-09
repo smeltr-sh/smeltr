@@ -7,9 +7,10 @@ use prost::Message as _;
 use super::json::{self, Reader, each, fields};
 use super::rows;
 use super::{
-    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Nested, Resource, Row, Shape, id, int, micros, nest,
-    pairs, put_any, text, variant_of,
+    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros, pairs,
+    put_any, text, variant_of,
 };
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportLogsServiceRequest {
@@ -127,6 +128,7 @@ impl Logs {
         Ok(Logs::new(request))
     }
 
+    #[cfg(test)]
     pub(super) fn encoded(&self) -> Vec<u8> {
         self.request.encode_to_vec()
     }
@@ -161,31 +163,21 @@ fn row(log: LogRecord) -> Row {
     ])
 }
 
-/// The logs request of `resources`, each with its scopes, each with its log records.
-pub(super) fn request(resources: Nested<LogRecord>) -> Vec<u8> {
-    let resource_logs = nest(
-        resources,
-        |scope, log_records| ScopeLogs { scope, log_records },
-        |resource, scope_logs| ResourceLogs { resource, scope_logs },
-    );
-    ExportLogsServiceRequest { resource_logs }.encode_to_vec()
-}
-
 impl LogRecord {
     /// Reads field `key` of a row, as `SourceMeta::OTLP_LOGS` names it, where it is one of a log record's.
-    pub(super) fn field(&mut self, key: &str, r: &mut Reader) -> Result<bool, String> {
+    pub(super) fn field(&mut self, key: &str, v: RowValue) -> Result<bool, String> {
         match key {
-            "time" => self.time_unix_nano = rows::time(r, key)?,
-            "observedTime" => self.observed_time_unix_nano = rows::time(r, key)?,
-            "severityNumber" => self.severity_number = json::int(r, key)?,
-            "severityText" => self.severity_text = json::text(r, key)?,
-            "body" => self.body = Some(rows::any(r, key)?),
-            "attributes" => self.attributes = rows::attributes(r, key)?,
-            "traceId" => self.trace_id = rows::trace_id(r, key)?,
-            "spanId" => self.span_id = rows::span_id(r, key)?,
-            "flags" => self.flags = json::int(r, key)?,
-            "eventName" => self.event_name = json::text(r, key)?,
-            "droppedAttributesCount" => self.dropped_attributes_count = json::int(r, key)?,
+            "time" => self.time_unix_nano = rows::time(v, key)?,
+            "observedTime" => self.observed_time_unix_nano = rows::time(v, key)?,
+            "severityNumber" => self.severity_number = rows::int(v, key)?,
+            "severityText" => self.severity_text = rows::text(v, key)?,
+            "body" => self.body = Some(rows::any(v, key)?),
+            "attributes" => self.attributes = rows::attributes(v, key)?,
+            "traceId" => self.trace_id = rows::trace_id(v, key)?,
+            "spanId" => self.span_id = rows::span_id(v, key)?,
+            "flags" => self.flags = rows::int(v, key)?,
+            "eventName" => self.event_name = rows::text(v, key)?,
+            "droppedAttributesCount" => self.dropped_attributes_count = rows::int(v, key)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -310,7 +302,7 @@ mod tests {
         };
         assert!(
             matches!(
-                variant::read(variant::member(attributes, "whole").unwrap()),
+                variant::read(variant::member(variant::Encoded::check(attributes), "whole").unwrap()),
                 variant::Value::F64(2.0)
             ),
             "a whole double stays a double"
@@ -357,7 +349,6 @@ mod tests {
         };
         let read = read(&request);
         assert_eq!(shown_row(&read[0].0), json!({}));
-        assert_eq!(read[0].0.size(), 0);
         assert!(read[0].1.is_empty(), "an empty resource and scope file nothing");
         assert_eq!(shown_row(&read[1].0), json!({}), "less than a microsecond is no time");
     }
@@ -456,7 +447,7 @@ mod tests {
             panic!("a body is a variant")
         };
         assert_eq!(shown(body), json!({"list": ["a", null, 1.0, {"deep": []}], "dup": 2}));
-        let keys: Vec<&str> = match variant::read(body) {
+        let keys: Vec<&str> = match variant::read(variant::Encoded::check(body)) {
             variant::Value::Object(entries) => entries.map(|(k, _)| k).collect(),
             _ => unreachable!(),
         };

@@ -1,7 +1,6 @@
 //! The OTLP destination (`io::otlp::export` over `io::http`) between two of smeltr's own OTLP receivers: what one
 //! receiver takes, carried through a pipeline that keeps its resource and scope, arrives at the other as it was.
 
-use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -9,16 +8,20 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use smeltr::core::batch::Batch;
-use smeltr::io::http::{HttpDestination, agent_config};
+use smeltr::io::http::{HttpDestinationBuilder, agent_config};
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
-use smeltr::io::{Destination, Dispatched, OwnedRecord, Source, SourceRecord, build_source, http_post};
-use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, Signal,
-    SourceKind, SourceMeta,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::IgzipLevel;
+use smeltr::io::settings::{
+    Address, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
 };
+use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
+use smeltr::plan::config::Payload;
+use smeltr::plan::fields::{Signal, SourceMeta};
 
+use crate::harness::destination::send_and_wait;
+use crate::harness::fake;
 use crate::harness::receiver::free_loopback;
 use crate::harness::{Env, code, compile_ok_for};
 
@@ -40,14 +43,21 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: true,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
+    .expect("opens")
 }
 
 /// POSTs `body`, an OTLP export of `content_type`, to `at`, and answers the status.
@@ -67,8 +77,9 @@ pub fn post(at: SocketAddr, signal: Signal, content_type: &str, body: &[u8]) -> 
     answer.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
-/// `n` records of `source`, each batch committed once read, so its sender hears it answered.
-fn take(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
+/// `n` records of `source`, a receiver of `signal`, decoded on transform, each batch committed once read, so its
+/// sender hears it answered.
+fn take(source: &mut Box<dyn Source>, signal: Signal, n: usize) -> Vec<SourceRecord> {
     let mut records = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while records.len() < n {
@@ -77,9 +88,9 @@ fn take(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
             "only {} of {n} records arrived",
             records.len()
         );
-        let batch = source.poll_batch(1000, 1 << 24, Duration::from_millis(100)).unwrap();
+        let batch = fake::poll(source.as_mut(), 1000, 1 << 24, Duration::from_millis(100)).unwrap();
         crate::harness::receiver::commit(source, &batch);
-        records.extend(batch);
+        records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
     }
     records
 }
@@ -90,50 +101,49 @@ fn read(signal: Signal, records: &[SourceRecord]) -> Vec<Value> {
     let filed = meta.objects(records, Some("in"));
     (records.iter().zip(filed))
         .map(|(record, mut filed)| {
-            let fields: Value = serde_json::from_slice(&meta.record_json(record, "")).unwrap();
+            let fields: Value = serde_json::from_slice(&meta.record_json(record)).unwrap();
             filed.retain(|key, _| key == "resource" || key.starts_with("scope"));
             json!({"record": fields, "filed": filed})
         })
         .collect()
 }
 
-/// The JSON rows a pipeline running [`CARRY`] makes of `records`, as egress hands them to a destination. A batch is
-/// one chunk's records, as a poll ends where what they came under changes.
+/// The rows a pipeline running [`CARRY`] makes of `records`, as egress hands them to an OTLP destination of
+/// `signal`. A batch is one chunk's records, as a poll ends where what they came under changes.
 pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
+    carry(signal, records, |env, plan, columns| {
+        env.run_payloads(plan, columns, &Payload::Otlp { signal })
+    })
+}
+
+/// The JSON documents of the records a pipeline running [`CARRY`] makes of `records`, to compare and to show.
+pub fn documents(signal: Signal, records: &[SourceRecord]) -> Vec<Vec<u8>> {
+    carry(signal, records, |env, plan, columns| env.run(plan, columns))
+}
+
+fn carry<T>(
+    signal: Signal,
+    records: &[SourceRecord],
+    run: impl Fn(&mut Env, &smeltr::plan::compile::Plan, &mut Batch) -> Vec<T>,
+) -> Vec<T> {
     let meta = SourceMeta::otlp(signal);
     let plan = compile_ok_for(meta.clone(), vec![code(0, CARRY)]);
-    let mut env = Env::new();
-    let mut rows = Vec::new();
-    for batch in records.chunk_by(|a, b| Arc::ptr_eq(&a.chunk, &b.chunk)) {
-        let mut columns = Batch::new(&plan.slot_layout, batch.len(), 0);
-        let none: &[&str] = &[];
-        meta.ingest(&mut columns, batch, none, Some("in"), |_| true, &mut env.pool);
-        rows.extend(env.run(&plan, &mut columns).into_iter().map(|value| OwnedRecord {
-            value,
-            payload: Payload::Record,
-            ..OwnedRecord::default()
-        }));
-        columns.reclaim(&mut env.pool);
-    }
-    rows
+    crate::harness::carry(&meta, &plan, records, run)
 }
 
 /// An OTLP destination of `signal` sending to `to`.
-fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> OtlpDestinationConfig {
+fn destination(to: SocketAddr, signal: Signal, gzip: Option<IgzipLevel>) -> OtlpDestinationConfig {
     OtlpDestinationConfig {
-        http: smeltr::plan::topology::HttpDestinationConfig {
-            url: format!("http://{to}"),
-            zone_urls: Default::default(),
+        http: smeltr::io::settings::HttpDestinationConfig {
+            address: Address::new(format!("http://{to}")),
             body: Default::default(),
             payload: Payload::Record,
-            compression,
+            newlines: Default::default(),
+            gzip,
             headers: vec![("Authorization".into(), "Bearer s3cret".into())],
             credentials: Vec::new(),
-            tls: None,
             in_flight: 1,
             max_request_bytes: 1 << 20,
-            buffer_bytes: 1 << 22,
-            stall_after: Duration::from_secs(20),
         },
         signal,
     }
@@ -141,26 +151,23 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
 
 /// Receives `export` at one receiver, carries its records through [`CARRY`] to an OTLP destination, and answers what
 /// each receiver read.
-fn round_trip(signal: Signal, export: &Value, items: usize, compression: Compression) -> (Vec<Value>, Vec<Value>) {
+fn round_trip(signal: Signal, export: &Value, items: usize, gzip: Option<IgzipLevel>) -> (Vec<Value>, Vec<Value>) {
     let (from, to) = (free_loopback(), free_loopback());
     let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));
     let body = export.to_string().into_bytes();
     let sent = std::thread::spawn(move || post(from, signal, "application/json", &body));
-    let received = take(&mut first, items);
+    let received = take(&mut first, signal, items);
     assert_eq!(sent.join().unwrap(), 200);
 
-    let config = destination(to, signal, compression);
+    let config = destination(to, signal, gzip);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let transport = http_post::transport_as(&config.http, Encoding::Protobuf.content_type(), &[], &agent);
     let rows = carried(signal, &received);
     let delivered = std::thread::spawn(move || {
-        let mut d = HttpDestination::new(transport, Otlp::new(&config));
-        d.deliver(0, Cow::Owned(rows)).map(|(dispatched, refused)| {
-            assert_eq!(dispatched, Dispatched::Complete);
-            refused.into_iter().map(|r| r.reason).collect::<Vec<_>>()
-        })
+        let mut d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
+        send_and_wait(&mut d, 0, rows).map(|refused| refused.into_iter().map(|r| r.reason).collect::<Vec<_>>())
     });
-    let arrived = take(&mut second, items);
+    let arrived = take(&mut second, signal, items);
     let refused = delivered.join().unwrap().expect("delivers");
     assert!(refused.is_empty(), "refused: {refused:?}");
     (read(signal, &received), read(signal, &arrived))
@@ -210,9 +217,9 @@ fn log_records_arrive_as_they_were_received() {
             {"body": {"kvlistValue": {"values": [{"key": "n", "value": {"intValue": "7"}}]}}},
         ])
     });
-    for compression in [Compression::None, Compression::Gzip] {
-        let (received, arrived) = round_trip(Signal::Logs, &logs, 6, compression);
-        assert_eq!(arrived, received, "{compression:?}");
+    for gzip in [None, Some(IgzipLevel::DEFAULT)] {
+        let (received, arrived) = round_trip(Signal::Logs, &logs, 6, gzip);
+        assert_eq!(arrived, received, "{gzip:?}");
     }
 }
 
@@ -233,7 +240,7 @@ fn spans_arrive_as_they_were_received() {
             {"traceId": TRACE, "spanId": "0000000000000001"},
         ])
     });
-    let (received, arrived) = round_trip(Signal::Traces, &traces, 6, Compression::None);
+    let (received, arrived) = round_trip(Signal::Traces, &traces, 6, None);
     assert_eq!(arrived, received);
 }
 
@@ -266,8 +273,39 @@ fn metric_points_arrive_as_they_were_received() {
                 "quantileValues": [{"quantile": 0.5, "value": 2.0}, {"quantile": 0.99, "value": 4.5}]}))]}},
         ])
     });
-    let (received, arrived) = round_trip(Signal::Metrics, &metrics, 18, Compression::Gzip);
+    let (received, arrived) = round_trip(Signal::Metrics, &metrics, 18, Some(IgzipLevel::DEFAULT));
     assert_eq!(arrived, received);
+}
+
+/// A pipeline writes and removes a field under an object a point declares, and the object's other field stays.
+#[test]
+fn a_pipeline_writes_under_a_points_buckets() {
+    let metrics = json!({"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+        {"name": "size", "exponentialHistogram": {"aggregationTemporality": 2, "dataPoints": [{
+            "timeUnixNano": "1700000060000000000", "count": "6", "scale": 3,
+            "positive": {"offset": -2, "bucketCounts": ["1", "0", "5"]},
+            "negative": {"offset": 1, "bucketCounts": ["0"]}}]}},
+    ]}]}]});
+    let at = free_loopback();
+    let mut source = receiver(at, Signal::Metrics);
+    let body = metrics.to_string().into_bytes();
+    let sent = std::thread::spawn(move || post(at, Signal::Metrics, "application/json", &body));
+    let received = take(&mut source, Signal::Metrics, 1);
+    assert_eq!(sent.join().unwrap(), 200);
+
+    let meta = SourceMeta::otlp(Signal::Metrics);
+    let step = "positive.offset = positive.offset + 1; negative.offset = null;";
+    let plan = compile_ok_for(meta.clone(), vec![code(0, step)]);
+    let mut env = Env::new();
+    let mut columns = Batch::new(&plan.slot_layout, received.len(), 0);
+    meta.ingest(&mut columns, &received, None, None, Some("in"), &mut env.pool);
+    let rows = env.run_json(&plan, &mut columns);
+    assert_eq!(
+        rows[0]["positive"],
+        json!({"offset": -1, "bucketCounts": [1.0, 0.0, 5.0]})
+    );
+    assert_eq!(rows[0]["negative"], json!({"bucketCounts": [0.0]}));
+    columns.reclaim(&mut env.pool);
 }
 
 /// A row without the fields it came under is sent under an empty resource and scope, and one OTLP has no place for
@@ -276,14 +314,10 @@ fn metric_points_arrive_as_they_were_received() {
 fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
     let to = free_loopback();
     let mut second = receiver(to, Signal::Traces);
-    let config = destination(to, Signal::Traces, Compression::None);
+    let config = destination(to, Signal::Traces, None);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let transport = http_post::transport_as(&config.http, Encoding::Protobuf.content_type(), &[], &agent);
-    let row = |json: &str| OwnedRecord {
-        value: json.as_bytes().to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    };
+    let row = |json: &str| crate::harness::encoded(&Payload::Otlp { signal: Signal::Traces }, json);
     let rows = vec![
         row(&format!(
             r#"{{"traceId":"{TRACE}","spanId":"{SPAN}","name":"bare","other":1}}"#
@@ -292,10 +326,10 @@ fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
         row(&format!(r#"{{"traceId":"{TRACE}","spanId":"short"}}"#)),
     ];
     let delivered = std::thread::spawn(move || {
-        let mut d = HttpDestination::new(transport, Otlp::new(&config));
-        d.deliver(0, Cow::Owned(rows)).map(|(_, refused)| refused)
+        let d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
+        d.send(0, &rows)
     });
-    let arrived = read(Signal::Traces, &take(&mut second, 1));
+    let arrived = read(Signal::Traces, &take(&mut second, Signal::Traces, 1));
     let refused = delivered.join().unwrap().expect("delivers");
     assert_eq!(
         arrived,
@@ -324,8 +358,8 @@ fn an_otlp_destination_loads_from_a_bundle() {
         panic!("loads as {:?}", system.topology.destinations[0].kind);
     };
     assert_eq!(c.signal, Signal::Traces);
-    assert_eq!(c.http.compression, Compression::Gzip);
-    assert_eq!(c.http.url, "https://collector.example.com:4318/");
+    assert_eq!(c.http.gzip, Some(IgzipLevel::DEFAULT));
+    assert_eq!(c.http.address.url, "https://collector.example.com:4318/");
     assert_eq!(c.http.headers, vec![("X-Tenant".to_string(), "a".to_string())]);
 }
 

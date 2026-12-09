@@ -7,6 +7,10 @@
   `shared/`'s, changed in `shared/`. A row opens to the schema's fields, narrowed to the search.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
+  import RowMenu from './RowMenu.svelte';
+  import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
+  import type { Area } from './areas';
   import EditInShared from './EditInShared.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
   import SectionShell from './SectionShell.svelte';
@@ -22,7 +26,6 @@
   import JsonEditPage from './JsonEditPage.svelte';
   import SchemaFields from './SchemaFields.svelte';
   import NewSchema, { schemaOf, type SchemaDraft } from './NewSchema.svelte';
-  import CrossButton from './CrossButton.svelte';
   import { RESOURCES_TABS } from './nav';
   import {
     exportSchema,
@@ -36,7 +39,8 @@
     type Requirement,
     type SchemaFieldDto,
   } from './api';
-  import { downloadJson, fileName, matchesOf, userHash, usersOf, type User } from './schemas';
+  import { fileName, matchesOf, userHash, usersOf, type User } from './schemas';
+  import { downloadJson } from './download';
   import { idProblem } from './ids';
   import { count } from './time';
   import { editable } from './access';
@@ -45,6 +49,9 @@
   let { showJson = false, open }: { showJson?: boolean; open?: string } = $props();
 
   const readOnly = !editable();
+  /** The schema being moved into another area (`MoveDialog`), by id. */
+  let moving = $state<MoveTarget | null>(null);
+  let areas: Area[] = $state([]);
 
   let schemas: SchemaDto[] = $state([]);
   /** What `shared/` declares, which this group's pipelines may name as well. Never saved from here. */
@@ -185,11 +192,10 @@
       {/if}
 
       <div class="toolbar">
-        <input
-          type="search"
+        <SearchBox
+          bind:query={q}
           placeholder="Search {count(total, 'schema')} and their fields"
-          aria-label="Search schemas"
-          bind:value={q}
+          label="Search schemas"
         />
         <span class="grow"></span>
         {#if !readOnly}
@@ -201,7 +207,7 @@
         {/if}
       </div>
 
-      <table class="list">
+      <table class="readings">
         <thead>
           <tr>
             <th class="name">Name</th>
@@ -245,11 +251,19 @@
                 <td class="used">
                   {@render usedBy(users.get(s.id))}
                   {#if !readOnly}
-                    <CrossButton
-                      removes
-                      label="Remove {s.id || 'unnamed'}"
-                      onclick={() => schemas.splice(n, 1)}
-                    />
+                    <RowMenu label="More actions for {s.id || 'unnamed'}">
+                      {#if areas.length > 1 && s.id}
+                        <button
+                          type="button"
+                          class="pick"
+                          onclick={() => (moving = { part: 'schema', id: s.id })}
+                          >Move to&hellip;</button
+                        >
+                      {/if}
+                      <button type="button" class="pick remove" onclick={() => schemas.splice(n, 1)}
+                        >Remove</button
+                      >
+                    </RowMenu>
                   {/if}
                 </td>
               </tr>
@@ -263,8 +277,10 @@
           {/if}
 
           {#if sharedSchemas.length > 0}
-            <tr class="band"
-              ><th colspan="4">from shared/ &mdash; every worker group may name these</th></tr
+            <tr class="bandrow"
+              ><td class="whole" colspan="4"
+                >from shared/ &mdash; every worker group may name these</td
+              ></tr
             >
             {#each sharedSchemas as s (s.id)}
               {#if shown(s.id)}
@@ -278,6 +294,13 @@
       {#if matches !== null && matches.size === 0}
         <p class="dim">No schema or field matches “{q.trim()}”.</p>
       {/if}
+      <MoveDialog
+        bind:moving
+        bind:areas
+        dirty={editor.isDirty}
+        readAt={editor.readAtCommit}
+        onmoved={() => void editor.load()}
+      />
       <SaveBar
         dirty={editor.isDirty}
         saving={editor.saving}
@@ -299,7 +322,7 @@
 {#snippet row(id: string, kind: string, description: string, fromShared = false)}
   <tr class="fixed" class:fromshared={fromShared}>
     <td class="name">
-      <button
+      {#if fromShared}<span class="shared-dot" title="from shared/"></span>{/if}<button
         type="button"
         class="opener mono"
         aria-expanded={opened.has(id)}
@@ -367,32 +390,6 @@
 {/snippet}
 
 <style>
-  .list {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    padding: 0.25rem 0.5rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: middle;
-  }
-
-  thead th,
-  .band th {
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-  }
-
-  .band th {
-    padding-top: 1rem;
-  }
-
   .name {
     width: 16rem;
   }
@@ -414,11 +411,6 @@
 
   .about {
     overflow-wrap: anywhere;
-  }
-
-  /* `shared/`'s own: shown, because a group's pipelines may name them, and not editable here. */
-  .fromshared td:first-child {
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   }
 
   .opener {
@@ -456,10 +448,6 @@
     gap: 0.6rem;
     align-items: center;
     margin: 1.2rem 0;
-  }
-
-  .toolbar input {
-    width: 18rem;
   }
 
   .grow {

@@ -5,7 +5,8 @@
 
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
-use crate::core::id::{DestId, FunctionId};
+use crate::core::id::{ById, DestId, FunctionId};
+use crate::expr::ast::Span;
 use crate::plan::parse_call::split_dots_default;
 
 #[derive(Clone, Debug)]
@@ -16,10 +17,10 @@ pub struct PipelineConfig {
     /// Each step's own string id, indexed by the `FunctionId` `config_file::load` assigned it -- stable across a
     /// `call` step's inlining, where the position a `FunctionId` counts is not. Every step left once calls are inlined
     /// takes a `FunctionId` and an entry here, an `if` included.
-    pub step_ids: Vec<String>,
+    pub step_ids: ById<FunctionId, String>,
     /// The bundle's lookup tables, by id, for a `lookup` in code to name. `Err` says why a table's source does not
     /// resolve; a lookup naming it reports that.
-    pub lookup_tables: std::collections::HashMap<String, Result<LookupSource, String>>,
+    pub lookup_tables: std::collections::HashMap<String, Result<LookupTable, String>>,
     /// The bundle's grok patterns, for any grok in the pipeline to name.
     pub grok_patterns: GrokPatterns,
     /// The schemas the pipeline produces. They give a field a parse finds its type, where nothing else types it.
@@ -28,15 +29,15 @@ pub struct PipelineConfig {
 
 impl PipelineConfig {
     /// The `FunctionId` of the step the file names `id`: what `step_ids` holds at it.
-    pub fn function_id(&self, id: &str) -> Option<FunctionId> {
-        self.step_ids.iter().position(|s| s == id).map(|i| i as FunctionId)
+    pub(crate) fn function_id(&self, id: &str) -> Option<FunctionId> {
+        self.step_ids.entries().find(|(_, s)| *s == id).map(|(f, _)| f)
     }
 }
 
 /// A bundle's named grok patterns, by name: what any grok in the group's pipelines can name, between its own
 /// `GrokConfig::custom_patterns` and the built-ins. `config_file::load` checked that each expands on its own and
 /// that none takes a built-in's name.
-pub type GrokPatterns = std::collections::BTreeMap<String, String>;
+pub(crate) type GrokPatterns = std::collections::BTreeMap<String, String>;
 
 /// The field a tagged or delivered row carries its exceptions in, unless the group or the route names another.
 pub const DEFAULT_TAG_FIELD: &str = "smeltr.exception";
@@ -111,7 +112,7 @@ impl Answer {
     }
 
     /// `self` and `other` as one row's answer: the stronger of the two, and every target of both where both deliver.
-    pub fn join(&mut self, other: &Answer) {
+    pub(crate) fn join(&mut self, other: &Answer) {
         if other.strength() > self.strength() {
             *self = other.clone();
         } else if let (Answer::Deliver(mine), Answer::Deliver(theirs)) = (self, other) {
@@ -124,7 +125,7 @@ impl Answer {
     }
 
     /// Where this answer sends a row: none unless it delivers.
-    pub fn targets(&self) -> &[DestId] {
+    pub(crate) fn targets(&self) -> &[DestId] {
         match self {
             Answer::Deliver(to) => to,
             _ => &[],
@@ -132,7 +133,7 @@ impl Answer {
     }
 
     /// The answer's name, as a config spells it.
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             Answer::Ignore => "ignore",
             Answer::Tag => "tag",
@@ -143,23 +144,109 @@ impl Answer {
     }
 }
 
-/// What a destination writes of each row, as its `format` names it.
+/// What a destination writes of each row, as its `format` names it, finished as the destination's stream holds it:
+/// transform writes it, and the destination only frames it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Payload {
     /// One `bytes` field of the source record as it was read, byte for byte, once per source record: by default
     /// `__source.bytes`, the payload as the source read it.
-    Bytes { field: std::sync::Arc<str> },
-    /// The record as far as it got: the pipeline's output, or, where no pipeline ran, its decoded text as `_raw`.
+    Bytes { field: std::sync::Arc<str>, wrap: Wrap },
+    /// The record as far as it got: the pipeline's output, or, where no pipeline ran, the record as decoded (`_raw` for
+    /// a text source); a record too big to decode within the memory budget is not decoded, so this form refuses it.
     Record,
     /// One field's text.
-    Text { field: std::sync::Arc<str> },
+    Text { field: std::sync::Arc<str>, wrap: Wrap },
+    /// The record as an OTLP export of `signal` carries it, encoded from its fields.
+    Otlp { signal: crate::plan::fields::Signal },
+    /// The record as remote_write's series, encoded from its fields.
+    RemoteWrite,
+    /// The record in Avro's binary encoding, with its route's record type as the schema (`io::avro::row`).
+    Avro { other_keys: OtherKeys },
+    /// The record as one line of CSV, a cell for each leaf of its route's record (`io::csv`).
+    Csv { other_keys: OtherKeys },
+    /// The record as a Splunk HEC event (`io::splunk::event`), filed by these where it names none of its own. The
+    /// destination adds the index, which the row's placement names.
+    Hec { defaults: std::sync::Arc<HecDefaults> },
+}
+
+/// How a destination's stream holds one text or bytes payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    /// As it is.
+    #[default]
+    AsIs,
+    /// On one line: a line break is escaped or refuses the row, as `Newlines` says (`io::lines::one_line`).
+    Line(crate::io::settings::Newlines),
+    /// As a JSON string, its text read as UTF-8 with any invalid sequence replaced.
+    JsonString,
+    /// As base64, in a JSON string.
+    Base64String,
+    /// As base64 on a line of its own.
+    Base64Line,
+    /// As a Splunk HEC event's text, filed by these.
+    Hec(std::sync::Arc<HecDefaults>),
+}
+
+/// What files a HEC event that names nothing of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HecDefaults {
+    pub sourcetype: Option<String>,
+    pub source: Option<String>,
+    pub host: Option<String>,
+}
+
+/// What a format that writes the route's record type writes of an object's other keys: the keys an open struct holds
+/// that none of its fields declares.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OtherKeys {
+    /// All of them as one JSON object, in a column of this name beside the struct's fields.
+    Column(std::sync::Arc<str>),
+    /// None of them.
+    Drop,
+    /// Each in a variant column of its own, named by its key, added the first time the key arrives; a destination
+    /// with no variant type writes it as a string (`io::other_keys`).
+    Each,
+}
+
+impl OtherKeys {
+    /// The column's name where none is set.
+    pub const COLUMN: &str = "rest";
+}
+
+impl Default for OtherKeys {
+    fn default() -> Self {
+        OtherKeys::Column(OtherKeys::COLUMN.into())
+    }
 }
 
 impl Payload {
     /// Each source record's payload as the source read it: `Bytes` of `__source.bytes`.
     pub fn source_bytes() -> Payload {
+        Payload::bytes(crate::plan::fields::SOURCE_BYTES)
+    }
+
+    /// `field`'s text, as it is.
+    pub fn text(field: &str) -> Payload {
+        Payload::Text {
+            field: field.into(),
+            wrap: Wrap::AsIs,
+        }
+    }
+
+    /// `field`'s bytes, as they are.
+    pub fn bytes(field: &str) -> Payload {
         Payload::Bytes {
-            field: crate::plan::topology::SOURCE_BYTES.into(),
+            field: field.into(),
+            wrap: Wrap::AsIs,
+        }
+    }
+
+    /// This payload held as `wrap` says, where it is text or bytes; any other is written whole by its format.
+    pub fn wrapped(self, wrap: Wrap) -> Payload {
+        match self {
+            Payload::Text { field, .. } => Payload::Text { field, wrap },
+            Payload::Bytes { field, .. } => Payload::Bytes { field, wrap },
+            other => other,
         }
     }
 }
@@ -185,7 +272,7 @@ pub enum Step {
 
 #[derive(Clone, Debug)]
 pub struct FunctionConfig {
-    pub id: FunctionId,
+    pub(crate) id: FunctionId,
     /// The same mechanism as an enclosing `If`, shown by the GUI as a field on the function row.
     pub filter: Option<String>,
     pub disabled: bool,
@@ -211,24 +298,36 @@ impl FunctionConfig {
 #[derive(Clone, Debug)]
 pub enum FunctionKind {
     /// Emits nothing.
-    Comment { text: String },
+    Comment {
+        text: String,
+    },
 
     /// `target = expr`, in order. Clobber-always: a reassignment binds a fresh slot.
-    Eval { assignments: Vec<(String, String)> },
+    Eval {
+        assignments: Vec<(String, String)>,
+    },
 
     /// A statement block (design doc, Language), compiled to the same instructions `Eval` emits. `let` binds a
     /// block-scoped local, never
     /// a field; a bare assignment writes whatever the name resolves to.
-    Code { body: String },
+    Code {
+        body: String,
+    },
 
     /// `live' = live && !(cond && guard)`. A blank `cond` never drops.
-    Drop { cond: String },
+    Drop {
+        cond: String,
+    },
 
     /// Compile-time rebinding; emits no instruction.
-    Rename { pairs: Vec<(String, String)> },
+    Rename {
+        pairs: Vec<(String, String)>,
+    },
 
     /// Each of `fields` leaves the record; under a filter it is null on the rows selected. Compile-time, as Rename.
-    Remove { fields: Vec<String> },
+    Remove {
+        fields: Vec<String>,
+    },
 
     /// Structured parse of a field. Its slots are exactly `declared`, each pinned to its type; a dynamic parser
     /// (`ParserKind::is_dynamic`) lays every other key into the unclaimed fields as it arrived.
@@ -240,17 +339,7 @@ pub enum FunctionKind {
         declared: Vec<DeclaredField>,
     },
 
-    /// Join `input` against the bundle's table `table`, writing each of `outputs` as its own field. A miss writes the
-    /// output's `default` (or null), never an exception.
-    Lookup {
-        input: String,
-        table: String,
-        match_kind: MatchKind,
-        multiplicity: Multiplicity,
-        /// The table column holding the key. Unused for `Mmdb`.
-        key_column: String,
-        outputs: Vec<LookupOutput>,
-    },
+    Lookup(LookupStep),
 
     /// Fan out one row per element of `field`, rebinding `field` to the element type. A null or empty array, or a
     /// dropped row, contributes no rows.
@@ -258,7 +347,10 @@ pub enum FunctionKind {
     /// `keep_parent_fields: false` (the default) releases every other user-visible field, `_raw` and the unclaimed
     /// fields included: keeping an O(N)-byte record on each of its N output rows is quadratic. `__`-prefixed control fields
     /// and the step's locals are always kept.
-    Unroll { field: String, keep_parent_fields: bool },
+    Unroll {
+        field: String,
+        keep_parent_fields: bool,
+    },
 }
 
 /// One field of a `Parser`'s `declared` list. `ty` is always the type an expression reading the field sees --
@@ -307,7 +399,7 @@ impl ParserKind {
     /// Only JSON, key-value and CEF take a field's name from the record. Grok reads its names off the pattern and CSV off
     /// its column table, so both produce exactly `declared`. A dynamic parser is refused under a guard, and each name a
     /// step after it writes claims the record's key of that name (the parse's `dropped`).
-    pub fn is_dynamic(&self) -> bool {
+    pub(crate) fn is_dynamic(&self) -> bool {
         match self {
             ParserKind::Json { .. } | ParserKind::KeyValue(_) | ParserKind::Cef { .. } | ParserKind::Variant => true,
             ParserKind::Csv(_) | ParserKind::Grok(_) => false,
@@ -315,7 +407,7 @@ impl ParserKind {
     }
 
     /// Whether a key this parser reads is split at its dots into a path, rather than read as one key.
-    pub fn split_dots(&self) -> bool {
+    pub(crate) fn split_dots(&self) -> bool {
         match self {
             ParserKind::Json { split_dots }
             | ParserKind::Cef { split_dots }
@@ -435,7 +527,7 @@ pub struct LookupFile {
 
 impl LookupFile {
     /// What to call the file when something about it has to be said.
-    pub fn shown(&self) -> String {
+    pub(crate) fn shown(&self) -> String {
         match &self.at {
             LookupAt::Path(path) => path.display().to_string(),
             LookupAt::InCommit { .. } => self.text.clone(),
@@ -450,7 +542,7 @@ impl LookupFile {
     }
 
     /// `map`, and where the lookup store keeps the file, when it does.
-    pub fn map_stored(&self) -> Result<(memmap2::Mmap, Option<std::path::PathBuf>), crate::lookup::LookupError> {
+    pub(crate) fn map_stored(&self) -> Result<(memmap2::Mmap, Option<std::path::PathBuf>), crate::lookup::LookupError> {
         let named = self.shown();
         let path = match &self.at {
             LookupAt::Path(path) => {
@@ -490,13 +582,31 @@ fn commit_pointer(
     path: &str,
     named: &str,
 ) -> Result<crate::lookup::store::Pointer, crate::lookup::LookupError> {
-    let failed = |e: String| crate::lookup::LookupError(format!("couldn't read lookup file `{named}`: {e}"));
-    let blob = crate::leader::git::read_blobs(repo, commit, &[path.to_string()])
-        .map_err(|e| failed(e.message))?
-        .pop()
-        .flatten()
-        .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))?;
-    crate::lookup::store::pointer_in(&blob, named)
+    crate::lookup::store::pointer_at(repo, commit, path, named)?
+        .ok_or_else(|| crate::lookup::LookupError(format!("lookup file `{named}` is not in commit {commit}")))
+}
+
+/// A lookup step: join `input` against the bundle's table `table`, writing each of `outputs`, a column or an MMDB
+/// path, at its own path under `into`, at the type the table gives it. A miss writes null, never an exception.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LookupStep {
+    pub input: String,
+    /// The object the outputs go under; `$`, the record.
+    pub into: String,
+    pub table: String,
+    pub match_kind: MatchKind,
+    pub multiplicity: Multiplicity,
+    /// The table column holding the key. Unused for `Mmdb`.
+    pub key_column: String,
+    pub outputs: Vec<String>,
+}
+
+/// A bundle's lookup table: where its rows come from, and the type of each column or MMDB path it names. A column or
+/// path not named here is a `variant`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LookupTable {
+    pub source: LookupSource,
+    pub fields: Vec<DeclaredField>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -551,7 +661,7 @@ pub struct CompileError {
     /// Which pipeline this came from. `FunctionId`s are local to one pipeline (`load::to_pipeline` restarts the
     /// count at every pipeline), so once more than one pipeline is compiled together a bare `function` is
     /// ambiguous without this.
-    pub pipeline: Option<usize>,
+    pub(crate) pipeline: Option<usize>,
     /// An eval step's assignment this error happened while compiling, by its position in the step's own
     /// assignment list. `None` for every other kind of error, including one raised elsewhere in an eval step (its
     /// filter, say) -- there is no assignment to place it at. The editor uses this to put the message on the one
@@ -560,29 +670,50 @@ pub struct CompileError {
     /// By position, not by the assignment's own target field: `Eval` clobbers-always (a reassignment binds a
     /// fresh slot), so two assignments can share one target, and a name would then place every error naming it
     /// on all of them rather than the one that actually raised it.
-    pub assignment_index: Option<u32>,
+    pub(crate) assignment_index: Option<u32>,
     /// The route this came from, by its position in the topology's routes.
     pub route: Option<usize>,
     /// The route's delivery rule whose `when` this came from, by its position in the route's own list. `None` on a
     /// route's error means its own condition.
     pub rule: Option<u32>,
+    /// The destination this is about, for an error about no route or step.
+    pub(crate) destination: Option<DestId>,
+    /// The setting at fault: a step's text, by its name in the file (`filter`, `condition`, `body` or `expr`), or a
+    /// destination's setting. `None` for a route's error, whose `rule` says which text, and for an error about no one
+    /// setting.
+    pub(crate) field: Option<&'static str>,
+    /// The part of that text at fault, so an editor can underline it. `None` where the compiler cannot place it.
+    pub(crate) span: Option<Span>,
     pub message: String,
 }
 
 impl CompileError {
-    pub fn new(function: Option<FunctionId>, message: impl Into<String>) -> CompileError {
+    pub(crate) fn new(function: Option<FunctionId>, message: impl Into<String>) -> CompileError {
         CompileError {
             function,
             pipeline: None,
             assignment_index: None,
             route: None,
             rule: None,
+            destination: None,
+            field: None,
+            span: None,
             message: crate::expr::inline::user_names(&message.into()).into_owned(),
         }
     }
 
-    pub fn in_pipeline(mut self, id: usize) -> Self {
+    pub(crate) fn in_pipeline(mut self, id: usize) -> Self {
         self.pipeline = Some(id);
+        self
+    }
+
+    pub(crate) fn on_destination(mut self, id: DestId, field: Option<&'static str>) -> Self {
+        (self.destination, self.field) = (Some(id), field);
+        self
+    }
+
+    pub(crate) fn at(mut self, span: Option<Span>) -> Self {
+        self.span = span;
         self
     }
 }

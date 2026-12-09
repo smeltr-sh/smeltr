@@ -1,4 +1,5 @@
-use super::super::*;
+use super::super::clouds::AccessDto;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 
@@ -7,37 +8,45 @@ use serde::{Deserialize, Serialize};
 pub struct DeltaDestinationDto {
     /// The table's root, `s3://bucket/path`. Exactly one of `location` and `unityCatalog`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
+    location: Option<String>,
     /// A Unity Catalog external table, whose root and storage credentials the catalog gives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unity_catalog: Option<UnityCatalogDto>,
+    pub(crate) unity_catalog: Option<UnityCatalogDto>,
     /// The columns a created table is partitioned by, each a top-level column of the record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub partition_by: Vec<String>,
+    partition_by: Vec<String>,
     /// How the bucket is reached and signed for. None of its fields set takes the host's.
     #[serde(flatten)]
-    pub access: S3AccessDto,
+    access: S3AccessDto,
     #[serde(flatten)]
-    pub tls: TlsDto,
+    tls: TlsDto,
     /// Absent is zstd.
     #[serde(default = "CompressionDto::zstd", skip_serializing_if = "CompressionDto::is_zstd")]
-    pub compression: CompressionDto,
+    pub(crate) compression: CompressionDto,
+    /// When absent, the codec's default level is used (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression_level: Option<u8>,
     /// Parts of one file uploading at once.
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
-    pub in_flight: InFlight,
+    pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
-    pub max_object_bytes: ObjectBytes,
-    /// Memory for records not yet committed. Unset is `BufferBytes::OBJECT_DEFAULT`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buffer_bytes: Option<BufferBytes>,
+    pub(crate) max_object_bytes: ObjectBytes,
     /// Seconds one store call, or one commit, may take before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub stall_after_secs: StallAfter,
+    pub(crate) stall_after_secs: StallAfter,
     /// Seconds files stay open before they are committed and their batches acknowledged.
     #[serde(default, skip_serializing_if = "FileInterval::is_default")]
-    pub file_interval_secs: FileInterval,
+    pub(crate) file_interval_secs: FileInterval,
+    /// What the table holds of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys_column: Option<String>,
+    #[serde(flatten)]
+    changes: TableChangesDto,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for DeltaDestinationDto {
@@ -51,20 +60,25 @@ impl DestinationSpec for DeltaDestinationDto {
             partition_by,
             access,
             tls,
-            compression: _,
+            compression,
+            compression_level,
             in_flight,
             max_object_bytes,
-            buffer_bytes,
             stall_after_secs,
             file_interval_secs,
+            other_keys,
+            other_keys_column,
+            changes: _,
         } = self;
         let id = d.id.as_str();
+        check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
         check_http_delivery(
             &HttpDelivery {
                 id,
-                url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
+                },
                 request_field: "maxObjectBytes",
                 tls,
                 // A file's parts, not requests: checked below.
@@ -73,15 +87,13 @@ impl DestinationSpec for DeltaDestinationDto {
                 request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
                 request_what: "a data file size",
                 limit_why: "a file is finished early at this size",
-                // Bounded below, against a file's own limits: files upload in parts, so it need not hold one.
-                buffer_bytes: None,
                 stall_after: *stall_after_secs,
             },
             errors,
         );
-        check_file_limits(id, *in_flight, *buffer_bytes, errors);
+        check_file_limits(id, *in_flight, errors);
         let what = format!("destination {id:?}");
-        check_s3_access(access, &what, errors);
+        access.check(&what, errors);
         match (location, unity_catalog) {
             (Some(_), Some(_)) => errors.at("location").push(format!(
                 "{what} names both a location and a unityCatalog table. Name the table's root in S3 as location, or its \
@@ -119,22 +131,26 @@ impl DestinationSpec for DeltaDestinationDto {
             }
         }
         check_file_interval(*file_interval_secs, &what, "committed", errors);
+        check_other_keys(id, true, *other_keys, other_keys_column, errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             location,
             unity_catalog,
             partition_by,
             access,
-            tls,
+            tls: _,
             compression,
+            compression_level,
             in_flight,
             max_object_bytes,
-            buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
             file_interval_secs,
+            other_keys,
+            other_keys_column,
+            changes,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
             // Naming both, or neither, is refused where the fields are checked.
@@ -147,13 +163,12 @@ impl DestinationSpec for DeltaDestinationDto {
             }),
             partition_by: partition_by.clone(),
             storage: to_s3_access(access),
-            compression: compression.to_plan(),
-            tls: to_tls(tls, of, Side::Client),
+            compression: compression.to_plan(*compression_level, Compressor::Parquet),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
-            buffer_bytes: buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0),
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
+            other_keys: to_other_keys(*other_keys, other_keys_column),
+            changes: changes.to_plan(),
         })
     }
 
@@ -186,7 +201,11 @@ impl DestinationSpec for DeltaDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
+    fn access_certificates(&self) -> Vec<(&'static str, &str)> {
+        self.access.certificates()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

@@ -176,8 +176,9 @@
     request go oldest first.
   </p>
   <p>
-    The destination sends one request at a time, and each lands before the next is sent, so a
-    series' samples arrive in order.
+    The destination sends requests side by side: <code>inFlight</code> at once to start, and up to 64
+    while its memory holds them. Nothing orders one request against another. A store that refuses a sample
+    older than its series' newest takes those only within its out-of-order window.
   </p>
 
   <h2 id="answers">Answers</h2>
@@ -200,18 +201,19 @@
         >
         <tr
           ><th scope="row">400, 409, 413, 422</th><td
-            >splits the request in halves and sends each. Halves the store takes land; a sample it
-            still refuses on its own, the destination refuses alone.</td
+            >splits the request in halves, and those halves again, until the store takes each part.
+            A sample the store refuses on its own is refused.</td
           ></tr
         >
         <tr
-          ><th scope="row">415, or a success that stored nothing, to 2.0</th><td
-            >stalls, and reports that the store takes only remote_write 1.0.</td
+          ><th scope="row">a 415, or a success that stored nothing when sent remote_write 2.0</th
+          ><td
+            >refuses every record the request carried, saying the store takes only remote_write 1.0.</td
           ></tr
         >
         <tr
-          ><th scope="row">401, 403</th><td
-            >stalls, and reports that the store refused its credentials.</td
+          ><th scope="row">any other 4xx, such as 401 or 403</th><td
+            >refuses every record the request carried, naming the status.</td
           ></tr
         >
         <tr

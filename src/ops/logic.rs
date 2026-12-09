@@ -3,11 +3,11 @@
 //! `&&`, `||` and `!` read null as false (design doc, Language), so none of them yields null. `??` takes the first non-null operand per row. None of these may use `short_circuit_empty`.
 //! Each reads a literal operand as one value.
 
-use super::arrayops;
 use super::helpers::{self, One, Operand, Side, side};
+use super::pieces::{self, Piece};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, Scalar, SealedRows, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 
 /// A Bool column's `(values, validity)` words; an unbound operand reads as all-null (`zero` for both).
@@ -124,7 +124,7 @@ fn winners(ins: &[&Column], len: usize) -> Vec<Vec<u64>> {
 
 /// Set the bits of `out` for the rows `c` holds a value in; the rest keep what they were. A constant holds one in
 /// every row. A struct holds one where any leaf or its unclaimed fields do. An unbound column holds none.
-pub fn rows_with_a_value(c: &Column, len: usize, out: &mut [u64]) {
+pub(crate) fn rows_with_a_value(c: &Column, len: usize, out: &mut [u64]) {
     match (c.constant_value(), c.validity()) {
         (Some(_), _) => bits::fill_valid(out, len),
         (None, Some(v)) => {
@@ -157,12 +157,27 @@ pub fn rows_with_a_value(c: &Column, len: usize, out: &mut [u64]) {
 /// field any source has; a field a source lacks is null on the rows that source wins. Each field meets at the type its
 /// columns hold (`meet`), so a field held as text beside one held as a variant is taken as a variant, each value as
 /// it is.
-pub(crate) fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Column {
+fn take(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Column {
     match ty {
         // A `null` type holds no value: its column is `Empty`, as `build`'s is.
         DataType::Null => Column::empty(DataType::Null, len),
         DataType::Str | DataType::Bytes | DataType::Variant => take_varlen(ctx, ins, takes, ty, len),
-        DataType::Array(elem_ty) => arrayops::take_list(ctx, ins, takes, elem_ty, len),
+        // Each run of rows one source wins is one `Piece` for `build`.
+        DataType::Array(_) => {
+            let taker = bits::index_of_set(takes, len);
+            let mut pieces = Vec::new();
+            let mut start = 0;
+            for row in 1..=len {
+                if row == len || taker[row] != taker[start] {
+                    pieces.push(match taker[start] {
+                        Some(k) => Piece::Span(ins[k as usize], start, row),
+                        None => Piece::Null(row - start),
+                    });
+                    start = row;
+                }
+            }
+            pieces::build(ctx.pool, ty, &pieces, len)
+        }
         DataType::Struct(..) => {
             // An unbound struct has no fields to read, and the rows it wins are null.
             let (cols, takes): (Vec<&Column>, Vec<&[u64]>) = ins
@@ -254,6 +269,12 @@ fn meet(ins: &[&Column]) -> DataType {
     ty
 }
 
+/// A constant `take_varlen` writes in each row it wins. Text is pushed as text, so the column need not check it again.
+enum Constant<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
 /// A varlen column cannot be patched in place, so text is a rebuild. The reserve is what every source holds, read
 /// off its offsets, rather than a pass over the rows to find each winner's length first.
 fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, len: usize) -> Column {
@@ -262,17 +283,27 @@ fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, 
         DataType::Variant => VarType::Variant,
         _ => VarType::Str,
     };
-    let readers: Vec<_> = ins
+    // A source's rows are copied as they are; a constant's text is pushed in each row it wins.
+    let readers: Vec<Option<Side<'_, SealedRows<'_>, Constant<'_>>>> = ins
         .iter()
-        .map(|c| match var_type {
-            VarType::Variant => c.variant().ok().map(|v| {
-                let validity = v.validity;
-                Side::Rows(v, validity)
-            }),
-            _ => side::var(c),
+        .map(|c| match (c.sealed_rows(), c.constant_value()) {
+            (Ok(_), _) if (var_type == VarType::Variant) != (c.data_type() == DataType::Variant) => None,
+            (Ok(r), _) => {
+                let validity = r.rows.validity;
+                Some(Side::Rows(r, validity))
+            }
+            (Err(_), Some(Scalar::Str(s))) if var_type != VarType::Variant => Some(Side::One(Constant::Text(s))),
+            (Err(_), Some(Scalar::Bytes(b))) if var_type != VarType::Variant => Some(Side::One(Constant::Bytes(b))),
+            (Err(_), _) => None,
         })
         .collect();
-    let total: usize = readers.iter().flatten().map(|r| r.total_bytes(len)).sum();
+    let total: usize = (readers.iter().flatten())
+        .map(|r| match r {
+            Side::Rows(r, _) => r.rows.total_bytes(),
+            Side::One(Constant::Text(s)) => s.len() * len,
+            Side::One(Constant::Bytes(s)) => s.len() * len,
+        })
+        .sum();
     let mut b = StrBuilder::new(ctx.pool, var_type, len);
     b.reserve(ctx.pool, total);
     // A word at a time: which source holds a value under its mask, for 64 rows at once.
@@ -285,16 +316,27 @@ fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, 
                 .map_or(0, |r| take[w] & r.validity().map_or(!0, |v| v.bits()[w]));
             any |= *h;
         }
-        for bit in 0..(len - w * 64).min(64) {
-            if any >> bit & 1 == 0 {
-                b.push_null();
+        let end = (len - w * 64).min(64);
+        let mut bit = 0;
+        while bit < end {
+            // The run of rows that no source holds a value for, up to the next row some source does, is pushed as nulls at
+            // once.
+            let nulls = ((any >> bit).trailing_zeros() as usize).min(end - bit);
+            if nulls > 0 {
+                b.push_nulls(nulls);
+                bit += nulls;
                 continue;
             }
             let k = held
                 .iter()
                 .position(|h| h >> bit & 1 != 0)
                 .expect("a source holds this row");
-            b.push(readers[k].as_ref().expect("held").at(w * 64 + bit));
+            match readers[k].as_ref().expect("held") {
+                Side::Rows(r, _) => b.push_row(r, w * 64 + bit),
+                Side::One(Constant::Text(s)) => b.push_text(s),
+                Side::One(Constant::Bytes(s)) => b.push(s),
+            }
+            bit += 1;
         }
     }
     b.finish()
@@ -416,4 +458,48 @@ pub fn is_null(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         o.validity.set_all_valid();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::error::ErrorSink;
+
+    /// `??` over text keeps each row's first non-null value, and a row where no operand holds one is null and empty,
+    /// wherever the null rows start and end against the 64-row words.
+    #[test]
+    fn text_rows_no_operand_holds_are_null_across_words() {
+        const ROWS: usize = 150;
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let text = |pool: &mut BufferPool, held: &[usize]| {
+            let mut b = StrBuilder::new(pool, VarType::Str, ROWS);
+            b.reserve(pool, ROWS * 4);
+            for row in 0..ROWS {
+                if held.contains(&row) {
+                    b.push(row.to_string().as_bytes())
+                } else {
+                    b.push_null()
+                }
+            }
+            b.finish()
+        };
+        let a = text(&mut pool, &[0, 63, 64, 100]);
+        let b = text(&mut pool, &[64, 130, 149]);
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let out = coalesce_n(&mut ctx, &[&a, &b]);
+        let v = out.str().unwrap();
+        for row in 0..ROWS {
+            let held = [0, 63, 64, 100, 130, 149].contains(&row);
+            assert_eq!(out.is_valid(row), held, "row {row}");
+            assert_eq!(
+                v.get(row),
+                if held { row.to_string() } else { String::new() },
+                "row {row}"
+            );
+        }
+        for c in [a, b, out] {
+            c.reclaim(ctx.pool);
+        }
+    }
 }

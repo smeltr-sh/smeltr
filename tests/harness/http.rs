@@ -1,11 +1,12 @@
 //! A service on this host for the fuzzers of the destinations on the HTTP destination core (`io::http`), and the
 //! checks they share of what it read.
 
+use smeltr::sync::Mutex;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -21,6 +22,8 @@ pub struct Sent {
     pub item: Vec<u8>,
     /// The service refuses any request carrying it.
     pub poison: bool,
+    /// Why the destination refuses it before it is sent, if it does: the row's `unfit`, or what the destination's kind refuses.
+    pub refused: Option<String>,
 }
 
 /// One request as the service read it.
@@ -150,7 +153,7 @@ fn serve<S: Read + Write, A: Answers>(stream: S, script: &Mutex<A>, conn: usize)
             headers,
             body,
         };
-        let answer = script.lock().unwrap().answer(&seen, conn);
+        let answer = script.lock().answer(&seen, conn);
         let close = answer.headers.iter().any(|(n, _)| n == "Connection");
         let mut head = format!(
             "HTTP/1.1 {} Fuzz\r\nContent-Length: {}\r\n",
@@ -215,7 +218,7 @@ pub fn wrong_rows(ids: &[Id], sent: &[Vec<Sent>], max: usize) -> Vec<String> {
 /// lands: one each time the next row would pass the limit, and one for the rest.
 pub fn requests_for(max: usize, rows: &[Sent]) -> usize {
     let (mut count, mut held) = (0, 0);
-    for s in rows.iter().filter(|s| s.row.unfit.is_none()) {
+    for s in rows.iter().filter(|s| s.refused.is_none()) {
         let size = s.item.len() + 1;
         if held > 0 && held + size > max {
             count += 1;
@@ -226,22 +229,22 @@ pub fn requests_for(max: usize, rows: &[Sent]) -> usize {
     count + usize::from(held > 0)
 }
 
-/// Checks that every row of `sent` landed once, by `landed`, or was refused as it had to be: an unfit row for why it
-/// is unfit, and a poisoned one for the status `split` the service refused it with.
+/// Checks that every row of `sent` was delivered once, by `landed`, or was refused as it had to be: a row the destination
+/// refuses for why it does, and a poisoned one for the status `split` the service refused it with.
 pub fn check_landed(
     sent: &[Vec<Sent>],
     refused: &[Vec<Rejection>],
     landed: &BTreeMap<Id, usize>,
     split: u16,
 ) -> Result<(), String> {
-    super::destination::check_refused(sent, refused, |s| s.poison || s.row.unfit.is_some())?;
+    super::destination::check_refused(sent, refused, |s| s.poison || s.refused.is_some())?;
     for (batch, rows) in sent.iter().enumerate() {
         for Rejection {
             doc: i, reason: why, ..
         } in &refused[batch]
         {
-            let because = match &rows[*i].row.unfit {
-                Some(unfit) => unfit.clone(),
+            let because = match &rows[*i].refused {
+                Some(why) => why.clone(),
                 None => format!("HTTP {split}"),
             };
             if !why.contains(&because) {
@@ -250,7 +253,7 @@ pub fn check_landed(
         }
         for (i, s) in rows.iter().enumerate() {
             let times = landed.get(&(batch, i)).copied().unwrap_or(0);
-            let once = usize::from(!s.poison && s.row.unfit.is_none());
+            let once = usize::from(!s.poison && s.refused.is_none());
             if times != once {
                 return Err(format!("batch {batch} row {i} landed {times} times, not {once}"));
             }

@@ -3,8 +3,6 @@
 //! `SMELTR_LIVE_TESTS=required` (set by `just check-live`) turns a missing
 //! service into a failure.
 
-#![allow(dead_code)]
-
 /// The address of a live Kafka broker, or `None` to skip this test.
 pub fn kafka(test_name: &str) -> Option<String> {
     service(test_name, "KAFKA_TEST_BROKERS", "a Kafka broker (`just live-up`)")

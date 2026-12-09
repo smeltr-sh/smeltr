@@ -36,7 +36,7 @@
   <ProductScreenshot
     source="gcs-destination-form"
     height={2500}
-    crop={{ x: 608, y: 644, width: 1664, height: 1212 }}
+    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
     alt="The Google Cloud Storage form on the Destinations page: id archive, bucket acme-logs, format ndjson."
     caption="A Google Cloud Storage destination on the Destinations page, signed in with the host's Application Default Credentials."
   />
@@ -79,8 +79,8 @@
       >&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
     >, and finishes it when it reaches <code>maxObjectBytes</code> on disk, when
     <code>fileIntervalSecs</code>
-    passes, when <code>bufferBytes</code> fills on the worker, or when a 65th object opens and this one
-    was written least recently. A batch is acknowledged once every object holding its records has landed.
+    passes, when its share of the worker's memory fills, or when a 65th object opens and this one was
+    written least recently. A batch is acknowledged once every object holding its records has been written.
     Two objects never share a key, so records written again after a failure make new objects.
   </p>
 

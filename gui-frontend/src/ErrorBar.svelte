@@ -7,6 +7,7 @@
   in the app's notice (`tell`), and stays here once read.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import { errors, pageOf } from './errors.svelte';
   import { tell } from './Confirm.svelte';
   import { keepClear } from './keepClear';
@@ -58,13 +59,14 @@
                   e.preventDefault();
                   error.go();
                 }}
-                >{#if error.where}<span class="where">{error.where}</span
-                  >{' '}{/if}{error.message}</a
+                >{#if error.where}<span class="where">{error.where}</span>{' '}{/if}<Ticked
+                  text={error.message}
+                /></a
               >
             </li>
           {/each}
           {#each entry.errors as error, i (i)}
-            <li>{error.message}</li>
+            <li><Ticked text={error.message} /></li>
           {/each}
         </ul>
         <CrossButton label="Dismiss" onclick={() => errors.dismiss(entry)} />

@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,41 +6,38 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtlpDestinationDto {
-    /// The endpoint, which each request goes to with its signal's path, `/v1/logs`, `/v1/metrics` or
-    /// `/v1/traces`, after it.
-    pub url: String,
+    /// The endpoint. Each request goes to it with its signal's path after it, `/v1/logs`, `/v1/metrics` or
+    /// `/v1/traces`. Each zone may have its own.
+    #[serde(flatten)]
+    address: AddressDto,
     /// The signal it sends. Absent is logs.
     #[serde(default, skip_serializing_if = "is_logs")]
-    pub signal: Signal,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub compression: CompressionDto,
+    signal: Signal,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     /// Header name -> the credential holding its value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub credentials: BTreeMap<String, SecretRefDto>,
+    credentials: BTreeMap<String, SecretRefDto>,
     #[serde(flatten)]
-    pub tls: TlsDto,
+    tls: TlsDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
-    pub in_flight: InFlight,
+    pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
-    pub max_request_bytes: RequestBytes,
-    /// Unset means the default, or one whole request if that is larger.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub buffer_bytes: Option<BufferBytes>,
+    pub(crate) max_request_bytes: RequestBytes,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
-    pub stall_after_secs: StallAfter,
+    pub(crate) stall_after_secs: StallAfter,
     #[serde(flatten, default)]
-    pub unknown: NoUnknownKeys,
+    unknown: NoUnknownKeys,
 }
 
 impl DestinationSpec for OtlpDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
+            address,
             signal: _,
             compression,
             headers,
@@ -48,16 +45,13 @@ impl DestinationSpec for OtlpDestinationDto {
             tls,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
             stall_after_secs,
             unknown: _,
         } = self;
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: None,
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -65,20 +59,28 @@ impl DestinationSpec for OtlpDestinationDto {
                 request_limits: (RequestBytes::MIN, RequestBytes::MAX),
                 request_what: "a request size",
                 limit_why: "a request is held whole in memory until the service answers it",
-                buffer_bytes: *buffer_bytes,
                 stall_after: *stall_after_secs,
             },
             errors,
         );
-        check_http_compression(&d.id, compression, errors);
+        compression.check(&d.id, errors);
         // An exporter's per-signal endpoint, as `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` holds one, names its path.
         let signals = [Signal::Logs, Signal::Metrics, Signal::Traces].map(crate::io::otlp::http_path);
-        if let Some(path) = (signals.into_iter()).find(|path| url.trim().trim_end_matches('/').ends_with(path)) {
-            errors.at("url").push(format!(
-                "destination {:?} has a url ending in {path}; remove {path}, which the destination adds \
+        for (field, url) in address.urls() {
+            if let Some(path) = signals
+                .iter()
+                .find(|path| url.trim().trim_end_matches('/').ends_with(*path))
+            {
+                let named = match field {
+                    "url" => "a `url`".to_string(),
+                    _ => format!("the `zone URL` {url:?}"),
+                };
+                errors.at(field).push(format!(
+                    "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \
                      itself for its signal",
-                d.id
-            ));
+                    d.id
+                ));
+            }
         }
         check_http_headers(
             &format!("destination {:?}", d.id),
@@ -90,40 +92,32 @@ impl DestinationSpec for OtlpDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
+            address,
             signal,
             compression,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                compression: compression.to_plan(),
+                gzip: compression.gzip(),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-                ..to_http_core(
-                    as_parsed(url),
-                    to_tls(tls, of, Side::Client),
-                    in_flight,
-                    max_request_bytes.0,
-                    *buffer_bytes,
-                    stall_after_secs,
-                )
+                ..to_http_core(address.to_address(), in_flight, max_request_bytes.0)
             },
             signal: *signal,
         })
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        vec![("url", &self.url)]
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
@@ -138,7 +132,7 @@ impl DestinationSpec for OtlpDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 }

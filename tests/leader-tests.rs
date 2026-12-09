@@ -3,7 +3,6 @@
 //! does. Every worker-facing call goes through the real enroll-then-
 //! authenticate flow.
 
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -17,11 +16,11 @@ use smeltr::leader::{AppState, router};
 /// name, for a `data_dir` or a clone destination.
 ///
 /// A counter, not the clock: these tests run in parallel and share a pid, so
-/// `SystemTime::now()` was the only thing keeping two of them apart -- and on
+/// `SystemTime::now()` would be the only thing keeping two of them apart -- and on
 /// Windows it advances in ~15 ms steps, not nanoseconds. Two leaders that
-/// started inside one tick got the same `data_dir`, and then raced on
-/// `git init --bare` for the same worker group; the loser's group was never
-/// created, which surfaced much later as an empty group list.
+/// start inside one tick would get the same `data_dir`, and then race on
+/// `git init --bare` for the same worker group; the loser's group is never
+/// created, which surfaces much later as an empty group list.
 fn scratch_dir(prefix: &str) -> std::path::PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -213,14 +212,9 @@ fn start_leader_tls() -> (String, Vec<u8>) {
 fn wait_until_serving(base: &str, ca_pem: &[u8]) {
     let agent = smeltr::heartbeat::agent_trusting(Some(ca_pem), true, smeltr::heartbeat::REQUEST_BUDGET).unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if agent.get(format!("{base}/api/health")).call().is_ok() {
-            return;
-        }
-        assert!(std::time::Instant::now() < deadline, "{base} never answered");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    crate::harness::wait_until(&format!("{base} to answer"), std::time::Duration::from_secs(30), || {
+        agent.get(format!("{base}/api/health")).call().is_ok()
+    });
 }
 
 fn mint_code(base: &str) -> String {
@@ -530,6 +524,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
         .report_capture(&smeltr::heartbeat::CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
+            seq: Some(1),
             batches: vec![smeltr::heartbeat::CaptureBatch {
                 columns: vec![smeltr::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -542,8 +537,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
                 }],
             }],
             finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         })
         .expect("a capture over pinned TLS succeeds");
 }
@@ -645,58 +639,18 @@ fn two_workers_in_one_group_can_report_different_policies() {
     assert_eq!(for_worker("w2"), None);
 }
 
-/// The build a worker names on every request for the repository, which the leader must share to serve it.
-fn build_header() -> String {
-    format!(
-        "http.extraHeader={}: {}",
-        smeltr::leader::BUILD_HEADER,
-        smeltr::version::commit()
-    )
-}
-
-/// Clone the running leader the way a worker does, and answer what it deploys.
-fn clone_and_read_deployed(base: &str, token: &str, dest: &std::path::Path) -> String {
-    let status = git_without_prompting()
-        .args([
-            "-c",
-            &format!("http.extraHeader=Authorization: Bearer {token}"),
-            "-c",
-            &build_header(),
-            "clone",
-            "--quiet",
-            &format!("{base}/api/worker/repo"),
-            dest.to_str().unwrap(),
-        ])
-        .status()
-        .expect("git clone runs");
-    assert!(status.success(), "git clone against the running leader failed");
-    fetch_deployed(token, dest)
-}
-
-/// Fetch what the leader deploys into an existing clone and answer the commit it names -- exactly what the worker
-/// does every heartbeat (`worker::fetch_deployed`).
-fn fetch_deployed(token: &str, dest: &std::path::Path) -> String {
-    let status = git_without_prompting()
-        .args([
-            "-c",
-            &format!("http.extraHeader=Authorization: Bearer {token}"),
-            "-c",
-            &build_header(),
-            "-C",
-            dest.to_str().unwrap(),
-            "fetch",
-            "--quiet",
-            "origin",
-            smeltr::leader::git::DEPLOYED_REF,
-        ])
-        .status()
-        .expect("git fetch runs");
-    assert!(status.success(), "git fetch against the running leader failed");
-    let out = Command::new("git")
-        .args(["-C", dest.to_str().unwrap(), "rev-parse", "FETCH_HEAD"])
-        .output()
-        .expect("rev-parse runs");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+/// Fetch what the running leader deploys into `dest` exactly as a worker does every heartbeat
+/// (`worker::fetch::fetch_deployed`), cloning first if `dest` holds nothing, and answer the commit it names.
+fn fetch_deployed(base: &str, token: &str, dest: &std::path::Path) -> Result<String, String> {
+    static ROOTS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        let dir = scratch_dir("smeltr-leader-test-roots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = smeltr::leader::remote::roots_path(&dir);
+        smeltr::io::trust::write_pem_file(smeltr::io::trust::public(), &path).unwrap();
+        path
+    });
+    smeltr::worker::fetch::fetch_deployed(dest, base, token, roots)
 }
 
 /// Deploying a commit is moving the pointer workers fetch: nothing names it to a worker, and fetching is how the
@@ -711,7 +665,7 @@ fn a_deployed_commit_is_what_a_worker_fetches() {
     let east = commit_for_group(&data_dir, "prod-east", Some("e1"));
 
     let dest = scratch_dir("smeltr-leader-test-fetch");
-    assert_eq!(clone_and_read_deployed(&base, &token, &dest), east);
+    assert_eq!(fetch_deployed(&base, &token, &dest).unwrap(), east);
 }
 
 #[test]
@@ -721,51 +675,20 @@ fn a_second_commit_moves_what_a_worker_fetches() {
 
     let first = commit_for_group(&data_dir, "prod-orders", None);
     let dest = scratch_dir("smeltr-leader-test-fetch-twice");
-    assert_eq!(clone_and_read_deployed(&base, &token, &dest), first);
+    assert_eq!(fetch_deployed(&base, &token, &dest).unwrap(), first);
 
     let second = commit_for_group(&data_dir, "prod-orders", Some("s1"));
     assert_ne!(first, second);
-    assert_eq!(fetch_deployed(&token, &dest), second, "the fetch sees the new commit");
+    assert_eq!(
+        fetch_deployed(&base, &token, &dest).unwrap(),
+        second,
+        "the fetch sees the new commit"
+    );
 }
 
 #[derive(serde::Deserialize)]
 struct HealthResponse {
     threads: Vec<serde_json::Value>,
-    groups: Vec<GroupHealthOut>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GroupHealthOut {
-    group_id: String,
-    transform_threads: usize,
-    readers: usize,
-    egress_threads: usize,
-}
-
-#[test]
-fn health_rolls_up_threads_by_their_current_group() {
-    let base = start_leader();
-    let w1 = enroll_worker(&base, "w1");
-    let w2 = enroll_worker(&base, "w2");
-    heartbeat_one_thread(&base, &w1, "w1", "t0", "pool");
-    heartbeat_one_thread(&base, &w1, "w1", "t1", "pool");
-    heartbeat_one_thread(&base, &w2, "w2", "t0", "prod-orders");
-
-    let health: HealthResponse = ureq::get(format!("{base}/api/health"))
-        .call()
-        .expect("request succeeds")
-        .body_mut()
-        .read_json()
-        .expect("valid JSON response");
-
-    assert_eq!(health.threads.len(), 3);
-    let pool = health.groups.iter().find(|g| g.group_id == "pool").unwrap();
-    assert_eq!(pool.readers, 2);
-    assert_eq!(pool.transform_threads, 0, "these fixtures report readers only");
-    assert_eq!(pool.egress_threads, 0);
-    let dedicated = health.groups.iter().find(|g| g.group_id == "prod-orders").unwrap();
-    assert_eq!(dedicated.readers, 1);
 }
 
 // -- worker authentication ---------------------------------------------
@@ -779,6 +702,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
     let report = smeltr::heartbeat::CaptureReport {
         session: "s1".to_string(),
         worker_id: "w1".to_string(),
+        seq: Some(1),
         batches: vec![smeltr::heartbeat::CaptureBatch {
             columns: vec![smeltr::heartbeat::CaptureColumn {
                 name: "_raw".to_string(),
@@ -791,8 +715,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
             }],
         }],
         finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-        sql: None,
-        avro: Vec::new(),
+        ..Default::default()
     };
     let status = ureq::post(format!("{base}/api/worker/capture-report"))
         .header("Authorization", &format!("Bearer {token}"))
@@ -879,25 +802,25 @@ fn heartbeat_with_a_garbage_token_is_rejected() {
     assert!(matches!(status, ureq::Error::StatusCode(401)));
 }
 
-/// A worker gzips its heartbeat, and the leader holds the body to `HEARTBEAT_BODY_LIMIT` as inflated, so a few
-/// kilobytes on the wire cannot become more than the limit in the leader's memory.
+/// A worker sends its heartbeat in zstd, and the leader holds the body to `HEARTBEAT_BODY_LIMIT` as inflated, so a
+/// few kilobytes on the wire cannot become more than the limit in the leader's memory.
 #[test]
-fn a_gzipped_heartbeat_is_held_to_the_limit_as_inflated() {
+fn a_zstd_heartbeat_is_held_to_the_limit_as_inflated() {
     use std::io::Write;
 
     let base = start_leader();
     let token = enroll_worker(&base, "w1");
     let send = |inflated: usize| {
         let beat = br#"{"workerId":"w1","threads":[]}"#;
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(beat).unwrap();
+        let mut zstd = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        zstd.write_all(beat).unwrap();
         // Whitespace, so the JSON is valid at any length and only its size can refuse it.
-        gz.write_all(&vec![b' '; inflated - beat.len()]).unwrap();
-        let body = gz.finish().unwrap();
+        zstd.write_all(&vec![b' '; inflated - beat.len()]).unwrap();
+        let body = zstd.finish().unwrap();
         match ureq::post(format!("{base}/api/worker/heartbeat"))
             .header("Authorization", &format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .header("Content-Encoding", "gzip")
+            .header("Content-Encoding", "zstd")
             .send(&body[..])
         {
             Ok(r) => r.status().as_u16(),
@@ -906,14 +829,14 @@ fn a_gzipped_heartbeat_is_held_to_the_limit_as_inflated() {
         }
     };
     let limit = smeltr::heartbeat::HEARTBEAT_BODY_LIMIT;
-    assert_eq!(send(limit), 200, "a gzipped heartbeat at the limit was refused");
-    assert_eq!(send(limit + 1), 413, "a gzipped heartbeat past the limit was taken");
+    assert_eq!(send(limit), 200, "a zstd heartbeat at the limit was refused");
+    assert_eq!(send(limit + 1), 413, "a zstd heartbeat past the limit was taken");
 }
 
-/// The leader answers gzipped to a client that takes it, and as it is to one that does not. Read off the socket:
-/// `ureq` inflates an answer and drops the header that said it was gzipped.
+/// The leader answers in zstd to a client that takes it, gzipped to one that takes only gzip, and as it is to one
+/// that takes neither. Read off the socket: `ureq` inflates an answer and drops the header that said how.
 #[test]
-fn an_answer_is_gzipped_for_a_client_that_takes_it() {
+fn an_answer_is_compressed_as_the_client_takes_it() {
     use std::io::{Read, Write};
 
     let base = start_leader();
@@ -935,6 +858,7 @@ fn an_answer_is_gzipped_for_a_client_that_takes_it() {
             .find_map(|l| l.strip_prefix("content-encoding: "))
             .map(str::to_string)
     };
+    assert_eq!(encoding("gzip, zstd").as_deref(), Some("zstd"));
     assert_eq!(encoding("gzip").as_deref(), Some("gzip"));
     assert_eq!(encoding("identity"), None);
 }
@@ -1014,7 +938,7 @@ fn an_ephemeral_enrollment_code_has_no_cap_and_no_expiry() {
     }
     let workers = roster(&base);
     assert_eq!(workers.len(), 60);
-    assert!(workers.iter().all(|w| w.kind == "ephemeral"));
+    assert!(workers.iter().all(|w| w.kind.as_deref() == Some("ephemeral")));
 }
 
 /// A heartbeat from `worker_id`, saying it is stopping or not, answered with its status.
@@ -1225,14 +1149,6 @@ fn revoking_an_unknown_worker_fails() {
     assert!(!revoke_worker(&base, "nope").ok);
 }
 
-/// `git`, with credential prompting turned off. An empty `credential.helper` resets the helper list rather than
-/// appending to it.
-fn git_without_prompting() -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "credential.helper="]).env("GIT_TERMINAL_PROMPT", "0");
-    cmd
-}
-
 /// Two groups in one repository, each in its own subtree: a commit for one leaves the other where it was.
 #[test]
 fn committing_one_group_leaves_another_groups_subtree_alone() {
@@ -1244,41 +1160,22 @@ fn committing_one_group_leaves_another_groups_subtree_alone() {
     commit_for_group(&data_dir, "prod-west", Some("west-2"));
 
     let dest = scratch_dir("smeltr-leader-test-two-groups");
-    let status = git_without_prompting()
-        .args([
-            "-c",
-            &format!("http.extraHeader=Authorization: Bearer {token}"),
-            "-c",
-            &build_header(),
-            "clone",
-            "--quiet",
-            &format!("{base}/api/worker/repo"),
-            dest.to_str().unwrap(),
-        ])
-        .status()
-        .expect("git clone runs");
-    assert!(status.success());
+    let deployed = fetch_deployed(&base, &token, &dest).unwrap();
+    let tree = smeltr::leader::git::open_tree(&dest, &deployed).unwrap();
+    let read = |path: &str| String::from_utf8(tree.read(path).unwrap().expect(path)).unwrap();
 
-    let west = std::fs::read_to_string(dest.join("groups/prod-west/sources.json")).unwrap();
-    let east = std::fs::read_to_string(dest.join("groups/prod-east/sources.json")).unwrap();
+    let west = read("groups/prod-west/sources.json");
+    let east = read("groups/prod-east/sources.json");
     assert!(west.contains("west-2"), "west has its latest: {west}");
     assert!(east.contains("east-1"), "east is untouched: {east}");
 }
 
 #[test]
-fn a_git_clone_without_a_token_is_rejected() {
+fn a_fetch_without_a_token_is_refused() {
     let (base, data_dir) = start_leader_with_data_dir();
     commit_for_group(&data_dir, "prod-orders", None);
 
     let dest = scratch_dir("smeltr-leader-test-clone-unauth");
-    let status = git_without_prompting()
-        .args([
-            "clone",
-            "--quiet",
-            &format!("{base}/api/worker/repo"),
-            dest.to_str().unwrap(),
-        ])
-        .status()
-        .expect("git clone runs");
-    assert!(!status.success(), "an unauthenticated clone must fail");
+    let refused = fetch_deployed(&base, "", &dest);
+    assert!(refused.is_err(), "a fetch with no token must be refused: {refused:?}");
 }

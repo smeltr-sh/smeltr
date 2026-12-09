@@ -1,4 +1,4 @@
-use super::super::*;
+use super::super::shared::*;
 use super::SourceSpec;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct LogsSourceDto {
     /// The lowest severity it carries. See [`LevelLabel`].
     #[serde(default, skip_serializing_if = "LevelLabel::is_default")]
-    pub min_level: LevelLabel,
+    pub(crate) min_level: LevelLabel,
 }
 
 impl SourceSpec for LogsSourceDto {
@@ -23,7 +23,7 @@ impl SourceSpec for LogsSourceDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
         let Self { min_level } = self;
         SourceKind::Logs(LogsSourceConfig {

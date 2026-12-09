@@ -4,8 +4,8 @@
 //! Each `index` or `create` action's document is one record, the document as it was sent. What the action names for it,
 //! its index, id and ingest pipeline, rides with the record as its `__source` fields. An `update` or `delete` action
 //! changes a stored document, which a receiver has none of, so it is answered with an error of its own and takes
-//! nothing; so is a document that is not a JSON object. The rest of the request is taken all the same, as
-//! Elasticsearch answers each action of a bulk request by itself.
+//! nothing. The rest of the request is taken all the same, as Elasticsearch answers each action of a bulk request by
+//! itself. A document line is read no further than its end: only transform reads inside a payload.
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -14,45 +14,40 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
-use crate::format::json::write_json_string;
+use crate::format::json::{json_string_len, write_json_string};
 use crate::format::json_scan::{Next, Reader};
 
 /// What a document is filed under, as `hec::Filed` is.
-pub type Filed = super::hec::Filed;
+pub(crate) type Filed = super::hec::Filed;
 
 /// The keys a document is filed under, beside `hec::NAMED`'s `index`, by the `__source` field each is read as.
-pub const ID: &str = "id";
-pub const PIPELINE: &str = "pipeline";
+pub(crate) const ID: &str = "id";
+pub(crate) const PIPELINE: &str = "pipeline";
 
 /// `hec::NAMED`'s key for the index, so a document's index is read as a HEC event's is.
 const INDEX: &str = super::hec::NAMED[3];
 
-/// What answering one action holds at most, besides the body it was read from: its item, kept until the request is
-/// answered, and the item's JSON once it is.
-pub const ANSWER_BYTES: usize = 256;
-
-/// What reading `body` and answering its actions holds at most: the body, and an answer for each line, as each line
-/// may be an action. Known before `body` is read, so a request too large to answer is refused before it is.
-pub fn holds(body: &[u8]) -> usize {
-    let lines = body.iter().filter(|b| **b == b'\n').count() + 1;
-    body.len().saturating_add(lines.saturating_mul(ANSWER_BYTES))
-}
-
 /// The Elasticsearch version a receiver names itself as, which a client checks before it sends.
-pub const VERSION: &str = "8.17.0";
+const VERSION: &str = "8.17.0";
+
+/// The longest index name Elasticsearch takes, in bytes.
+const INDEX_BYTES: usize = 255;
+
+/// The most an item's answer holds besides its index and id, plus the bytes that begin and end the whole answer.
+const ITEM_BYTES: usize = 320;
 
 /// What a request's path and query name for each action that names none itself.
 #[derive(Default)]
-pub struct Defaults<'a> {
-    pub index: Option<&'a str>,
-    pub pipeline: Option<&'a str>,
+pub(crate) struct Defaults {
+    pub(crate) index: Option<String>,
+    pub(crate) pipeline: Option<String>,
 }
 
 /// Why a whole bulk request is refused: Elasticsearch's error type and its reason.
 #[derive(Debug, PartialEq)]
-pub struct Invalid {
-    pub kind: &'static str,
-    pub reason: String,
+pub(crate) struct Invalid {
+    pub(crate) kind: &'static str,
+    pub(crate) reason: String,
 }
 
 impl Invalid {
@@ -71,180 +66,248 @@ impl Invalid {
     }
 }
 
-/// The documents of a bulk body that are taken, cut one at a time.
-pub struct Documents {
+/// The documents of a bulk body that are taken, one at a time as each is cut. `read` has checked every line, so none
+/// is refused here.
+pub(crate) struct Documents {
     body: Vec<u8>,
-    /// Each taken document's place in `body` and what it is filed under, in the order sent.
-    taken: std::vec::IntoIter<(Range<usize>, Filed)>,
+    lines: Lines,
+    defaults: Defaults,
 }
 
 impl Documents {
     /// The next taken document, as sent, and what it is filed under.
-    pub fn next_record(&mut self) -> Option<(Vec<u8>, Filed)> {
-        let (range, filed) = self.taken.next()?;
-        Some((self.body[range].to_vec(), filed))
+    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Filed)> {
+        while let Some(action) = next_action(&self.body, &mut self.lines, &self.defaults).expect("a body read whole") {
+            if let Some((document, filed)) = action.taken() {
+                return Some((&self.body[document], filed));
+            }
+        }
+        None
     }
 }
 
-/// The answer to each action of a bulk body, in the order they were sent.
-pub struct Items {
-    items: Vec<Item>,
+/// The fields of a bulk answer that a request's `filter_path` keeps: all of them when it names none, or names a path
+/// in a form this does not read (an exclusion or a partial wildcard).
+pub(crate) struct Filter(Option<Vec<Vec<String>>>);
+
+impl Filter {
+    pub(crate) fn of(filter_path: Option<&str>) -> Filter {
+        let paths = filter_path.map(|paths| {
+            let paths = paths.split(',').map(str::trim).filter(|p| !p.is_empty());
+            paths.map(|p| p.split('.').map(str::to_string).collect())
+        });
+        let read = |paths: &Vec<Vec<String>>| {
+            !paths.is_empty()
+                && (paths.iter().flatten()).all(|key| !key.starts_with('-') && (key == "*" || !key.contains('*')))
+        };
+        Filter(paths.map(Iterator::collect).filter(read))
+    }
+
+    /// Whether the field at `path` is written: it is within a path kept, or holds a kept path.
+    fn keeps(&self, path: &[&str]) -> bool {
+        let within = |kept: &Vec<String>| kept.iter().zip(path).all(|(kept, key)| kept == "*" || kept == key);
+        self.0.as_ref().is_none_or(|kept| kept.iter().any(within))
+    }
 }
 
-struct Item {
-    action: &'static str,
+/// A bulk answer except for its `took`.
+pub(crate) struct Answer {
+    took: bool,
+    errors: Option<bool>,
+    /// The end of the answer: `"items":[...]}`, or only the `}` when `filter_path` keeps no item.
+    pub(crate) items: Vec<u8>,
+}
+
+impl Answer {
+    /// The answer as JSON, `took` and `errors` written before the items in the room left for them.
+    pub(crate) fn json(mut self, took: Duration) -> Vec<u8> {
+        let took = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        let mut head = String::from("{");
+        head.extend(self.took.then(|| format!(r#""took":{took},"#)));
+        head.extend(self.errors.map(|errors| format!(r#""errors":{errors},"#)));
+        if self.items == b"}" && head.ends_with(',') {
+            head.pop();
+        }
+        self.items.splice(0..0, head.into_bytes());
+        self.items
+    }
+}
+
+/// `body`'s documents and the answer to each of its actions, with the answer's fields as `filter` keeps them, or why
+/// the whole request is refused. Every line is read here, so none of a refused request is taken. `hold` is given the
+/// room the answer takes, in all, before it grows to it.
+pub(crate) fn read<E: From<Invalid>>(
+    body: Vec<u8>,
+    defaults: Defaults,
+    filter: &Filter,
+    mut hold: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(Documents, Answer), E> {
+    hold(ITEM_BYTES)?;
+    let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::with_capacity(ITEM_BYTES), 0, false);
+    let keeps = filter.keeps(&["items"]);
+    while let Some(action) = next_action(&body, &mut lines, &defaults)? {
+        let id = action.id.as_deref().map_or(0, json_string_len);
+        let most = items.len() + ITEM_BYTES + json_string_len(&action.index) + id;
+        if keeps && most > items.capacity() {
+            let room = most.max(2 * items.capacity());
+            hold(room)?;
+            items.reserve_exact(room - items.len());
+        }
+        if keeps {
+            items.extend_from_slice(if actions == 0 { br#""items":["# } else { b"," });
+            action.answer(filter, &mut items);
+        }
+        actions += 1;
+        errors |= !action.takes();
+    }
+    if actions == 0 {
+        return Err(Invalid::validation("no requests added").into());
+    }
+    items.extend_from_slice(if keeps { b"]}" } else { b"}" });
+    let answer = Answer {
+        took: filter.keeps(&["took"]),
+        errors: filter.keeps(&["errors"]).then_some(errors),
+        items,
+    };
+    let lines = Lines::default();
+    Ok((Documents { body, lines, defaults }, answer))
+}
+
+/// One action of a bulk body: what it names for its document, and its document line when it has one.
+struct Action {
+    name: &'static str,
     index: String,
     id: Option<String>,
-    /// The error type and reason of an action that took nothing.
-    failed: Option<(&'static str, String)>,
+    pipeline: Option<String>,
+    document: Option<Range<usize>>,
 }
 
-impl Items {
-    /// The bulk answer once the taken documents are delivered, as JSON: `took`, `errors` and an item per action. Each
-    /// item is written as it is made, so answering holds the answer's bytes and one item.
-    pub fn answer(&self, took: Duration) -> Vec<u8> {
-        let took = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-        let errors = self.items.iter().any(|item| item.failed.is_some());
-        let mut answer = format!(r#"{{"took":{took},"errors":{errors},"items":["#).into_bytes();
-        for (n, item) in self.items.iter().enumerate() {
-            if n > 0 {
-                answer.push(b',');
-            }
-            item.answer(&mut answer);
+impl Action {
+    /// Whether it takes its document: an `update` or `delete` changes a stored one, which a receiver has none of.
+    fn takes(&self) -> bool {
+        matches!(self.name, "index" | "create")
+    }
+
+    /// The document it takes, and what that is filed under.
+    fn taken(self) -> Option<(Range<usize>, Filed)> {
+        let document = self.document.clone().filter(|_| self.takes())?;
+        let mut filed = vec![(INDEX.to_string(), self.index.into_bytes())];
+        filed.extend(self.id.map(|id| (ID.to_string(), id.into_bytes())));
+        filed.extend(self.pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
+        Some((document, filed))
+    }
+
+    /// Appends its item, `{"<action>":{...}}`, to `out`, with its fields as `filter` keeps them.
+    fn answer(&self, filter: &Filter, out: &mut Vec<u8>) {
+        let (mut index, mut id, name) = (Vec::new(), Vec::new(), self.name);
+        write_json_string(self.index.as_bytes(), &mut index);
+        match (&self.id, self.takes()) {
+            (Some(text), _) => write_json_string(text.as_bytes(), &mut id),
+            (None, true) => write_json_string(generated_id().as_bytes(), &mut id),
+            (None, false) => id.extend_from_slice(b"null"),
         }
-        answer.extend_from_slice(b"]}");
-        answer
+        let error = format!(
+            "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] actions \
+             only: it holds no stored document to {name}\"}}"
+        );
+        let fields: &[(&str, &[u8])] = match self.takes() {
+            true => &[
+                ("_index", &index),
+                ("_id", &id),
+                ("_version", b"1"),
+                ("result", br#""created""#),
+                ("_shards", br#"{"total":1,"successful":1,"failed":0}"#),
+                ("_seq_no", b"0"),
+                ("_primary_term", b"1"),
+                ("status", b"201"),
+            ],
+            false => &[
+                ("_index", &index),
+                ("_id", &id),
+                ("status", b"400"),
+                ("error", error.as_bytes()),
+            ],
+        };
+        out.extend_from_slice(format!(r#"{{"{name}":{{"#).as_bytes());
+        let kept = fields.iter().filter(|(key, _)| filter.keeps(&["items", name, key]));
+        for (n, (key, value)) in kept.enumerate() {
+            out.extend_from_slice(if n == 0 { b"\"" } else { b",\"" });
+            out.extend_from_slice(key.as_bytes());
+            out.extend_from_slice(b"\":");
+            out.extend_from_slice(value);
+        }
+        out.extend_from_slice(b"}}");
     }
 }
 
-impl Item {
-    /// The item's JSON, `{"<action>":{...}}`, appended to `out`.
-    fn answer(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"{\"");
-        out.extend_from_slice(self.action.as_bytes());
-        out.extend_from_slice(b"\":{\"_index\":");
-        write_json_string(self.index.as_bytes(), out);
-        out.extend_from_slice(b",\"_id\":");
-        match &self.id {
-            Some(id) => write_json_string(id.as_bytes(), out),
-            None => out.extend_from_slice(b"null"),
-        }
-        match &self.failed {
-            None => out.extend_from_slice(
-                br#","_version":1,"result":"created","_shards":{"total":1,"successful":1,"failed":0},"_seq_no":0,"_primary_term":1,"status":201}}"#,
-            ),
-            Some((kind, reason)) => {
-                out.extend_from_slice(br#","status":400,"error":{"type":"#);
-                write_json_string(kind.as_bytes(), out);
-                out.extend_from_slice(br#","reason":"#);
-                write_json_string(reason.as_bytes(), out);
-                out.extend_from_slice(b"}}}");
-            }
-        }
-    }
-}
-
-/// `body`'s documents and the answer to each of its actions, or why the whole request is refused. Every line is read
-/// here, so none of a refused request is taken.
-pub fn read(body: Vec<u8>, defaults: Defaults<'_>) -> Result<(Documents, Items), Invalid> {
-    let mut lines = Lines {
-        body: &body,
-        at: 0,
-        n: 0,
-    }
-    .filter(|(_, range)| !body[range.clone()].trim_ascii().is_empty());
-    let (mut taken, mut items) = (Vec::new(), Vec::new());
-    while let Some((n, range)) = lines.next() {
-        let (action, meta) = action(&body[range], n)?;
-        // A value of another type names nothing, and is not taken for one that is absent.
-        // A control character is refused, as serde_json refused it: the answer echoes `_index` and `_id`, and would
-        // write each one as six bytes, past what `holds` charges.
-        let text = |key: &str, value: &Option<Option<String>>| match value {
-            None => Ok(None),
-            Some(Some(text)) if text.chars().any(char::is_control) => {
-                Err(Invalid::malformed(n, &format!("[{key}] holds a control character")))
-            }
-            Some(Some(text)) => Ok(Some(text.clone())),
-            Some(None) => Err(Invalid::malformed(n, &format!("[{key}] is not a string"))),
-        };
-        let index = text("_index", &meta.index)?
-            .or(defaults.index.map(str::to_string))
-            .ok_or_else(|| Invalid::validation("index is missing"))?;
-        let id = text("_id", &meta.id)?;
-        let pipeline = text("pipeline", &meta.pipeline)?.or(defaults.pipeline.map(str::to_string));
-        let document = match action {
-            "delete" => None,
-            _ => Some(
-                lines
-                    .next()
-                    .ok_or_else(|| Invalid::malformed(n, &format!("the [{action}] action has no document line")))?
-                    .1,
-            ),
-        };
-        let failed = match (action, document) {
-            ("index" | "create", Some(document)) if is_object(&body[document.clone()]) => {
-                let mut filed = vec![(INDEX.to_string(), index.clone().into_bytes())];
-                filed.extend(id.iter().map(|id| (ID.to_string(), id.clone().into_bytes())));
-                filed.extend(pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
-                taken.push((document, filed));
-                None
-            }
-            ("index" | "create", _) => Some((
-                "document_parsing_exception",
-                "failed to parse: the document is not a JSON object".to_string(),
-            )),
-            _ => Some((
-                "illegal_argument_exception",
-                format!("a receiver takes [index] and [create] actions only: it holds no stored document to {action}"),
-            )),
-        };
-        let id = match (&failed, id) {
-            (None, None) => Some(generated_id()),
-            (_, id) => id,
-        };
-        items.push(Item {
-            action,
-            index,
-            id,
-            failed,
-        });
-    }
-    if items.is_empty() {
-        return Err(Invalid::validation("no requests added"));
-    }
-    let documents = Documents {
-        body,
-        taken: taken.into_iter(),
+/// `body`'s next action after `lines`, or why the request is refused at it.
+fn next_action(body: &[u8], lines: &mut Lines, defaults: &Defaults) -> Result<Option<Action>, Invalid> {
+    let Some((n, line)) = lines.next(body) else {
+        return Ok(None);
     };
-    Ok((documents, Items { items }))
+    let (name, meta) = action(&body[line], n)?;
+    // A value of another type names nothing, and is not taken for one that is absent.
+    // A control character is refused, as serde_json does.
+    let text = |key: &str, value: Option<Option<String>>| match value {
+        None => Ok(None),
+        Some(Some(text)) if text.chars().any(char::is_control) => {
+            Err(Invalid::malformed(n, &format!("[{key}] holds a control character")))
+        }
+        Some(Some(text)) => Ok(Some(text)),
+        Some(None) => Err(Invalid::malformed(n, &format!("[{key}] is not a string"))),
+    };
+    let index = text("_index", meta.index)?
+        .or_else(|| defaults.index.clone())
+        .ok_or_else(|| Invalid::validation("index is missing"))?;
+    if index.len() > INDEX_BYTES {
+        return Err(Invalid::validation(&format!(
+            "index name is longer than {INDEX_BYTES} bytes"
+        )));
+    }
+    let id = text("_id", meta.id)?;
+    let pipeline = text("pipeline", meta.pipeline)?.or_else(|| defaults.pipeline.clone());
+    let document = match name {
+        "delete" => None,
+        _ => Some(
+            lines
+                .next(body)
+                .ok_or_else(|| Invalid::malformed(n, &format!("the [{name}] action has no document line")))?
+                .1,
+        ),
+    };
+    Ok(Some(Action {
+        name,
+        index,
+        id,
+        pipeline,
+        document,
+    }))
 }
 
-/// A body's lines, each numbered from 1 with its place in the body, without its `\n` or `\r\n`.
-struct Lines<'a> {
-    body: &'a [u8],
+/// A cursor over a body's lines: it hands out each line numbered from 1 with its place in the body, without its `\n`
+/// or `\r\n`, and passes over blank lines.
+#[derive(Default)]
+struct Lines {
     at: usize,
     n: usize,
 }
 
-impl Iterator for Lines<'_> {
-    type Item = (usize, Range<usize>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.body.len() {
-            return None;
+impl Lines {
+    fn next(&mut self, body: &[u8]) -> Option<(usize, Range<usize>)> {
+        while self.at < body.len() {
+            let start = self.at;
+            let end = body[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(body.len(), |i| start + i);
+            self.at = end + 1;
+            self.n += 1;
+            if !body[start..end].trim_ascii().is_empty() {
+                let end = if body[..end].ends_with(b"\r") { end - 1 } else { end };
+                return Some((self.n, start..end));
+            }
         }
-        let start = self.at;
-        let end = self.body[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(self.body.len(), |i| start + i);
-        self.at = end + 1;
-        self.n += 1;
-        let end = match self.body[start..end].last() {
-            Some(b'\r') => end - 1,
-            _ => end,
-        };
-        Some((self.n, start..end))
+        None
     }
 }
 
@@ -310,11 +373,6 @@ fn is_json(text: &[u8]) -> bool {
     Reader::new(text).is_ok_and(|mut r| r.skip().is_ok() && r.end())
 }
 
-/// Whether a document line is a JSON object, the only document Elasticsearch indexes.
-fn is_object(document: &[u8]) -> bool {
-    document.trim_ascii_start().first() == Some(&b'{') && is_json(document)
-}
-
 /// An id for a document whose action names none, 20 URL-safe base64 characters as Elasticsearch's are. The time this
 /// process first made one, with a count after it, keeps each distinct from every other this process makes and from a
 /// process started at another time.
@@ -334,7 +392,7 @@ fn generated_id() -> String {
 }
 
 /// An Elasticsearch error body, as JSON: its `error`, of `kind` for `reason`, and the `status` it is answered with.
-pub fn error(status: u16, kind: &str, reason: &str) -> Vec<u8> {
+pub(crate) fn error(status: u16, kind: &str, reason: &str) -> Vec<u8> {
     let (mut kind_json, mut reason_json) = (Vec::new(), Vec::new());
     write_json_string(kind.as_bytes(), &mut kind_json);
     write_json_string(reason.as_bytes(), &mut reason_json);
@@ -350,12 +408,12 @@ pub fn error(status: u16, kind: &str, reason: &str) -> Vec<u8> {
 
 /// What `GET /_license` answers, as JSON: a basic license, active, which a Beat checks it may send under before it
 /// sends.
-pub fn license() -> Vec<u8> {
+pub(crate) fn license() -> Vec<u8> {
     br#"{"license":{"status":"active","uid":"c2tlbHRyLWxpY2Vuc2U","type":"basic","issue_date":"2024-12-11T00:00:00.000Z","issue_date_in_millis":1733875200000,"max_nodes":1000,"max_resource_units":null,"issued_to":"smeltr","issuer":"smeltr","start_date_in_millis":-1}}"#.to_vec()
 }
 
 /// What `GET /` answers, as JSON: the cluster a receiver names itself as, at [`VERSION`].
-pub fn cluster() -> Vec<u8> {
+pub(crate) fn cluster() -> Vec<u8> {
     format!(
         r#"{{"name":"smeltr","cluster_name":"smeltr","cluster_uuid":"c2tlbHRyLXJlY2VpdmVy","version":{{"number":"{VERSION}","build_flavor":"default","build_type":"docker","build_hash":"0000000000000000000000000000000000000000","build_date":"2024-12-11T12:08:05.663969764Z","build_snapshot":false,"lucene_version":"9.12.0","minimum_wire_compatibility_version":"7.17.0","minimum_index_compatibility_version":"7.0.0"}},"tagline":"You Know, for Search"}}"#
     )
@@ -366,14 +424,21 @@ pub fn cluster() -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn defaults() -> Defaults<'static> {
+    fn defaults() -> Defaults {
         Defaults::default()
     }
 
+    /// `body` read with nothing filtered out of its answer, and room for all of it.
+    fn read(body: Vec<u8>, defaults: Defaults) -> Result<(Documents, Answer), Invalid> {
+        super::read(body, defaults, &Filter::of(None), |_| Ok(()))
+    }
+
     fn records(documents: &mut Documents) -> Vec<(String, Filed)> {
-        std::iter::from_fn(|| documents.next_record())
-            .map(|(record, filed)| (String::from_utf8(record).unwrap(), filed))
-            .collect()
+        let mut records = Vec::new();
+        while let Some((record, filed)) = documents.next_record() {
+            records.push((String::from_utf8(record.to_vec()).unwrap(), filed));
+        }
+        records
     }
 
     fn filed(pairs: &[(&str, &str)]) -> Filed {
@@ -396,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn takes_index_and_create_and_answers_each_action_in_order() {
+    fn takes_index_and_create_of_any_document_and_answers_each_action_in_order() {
         let body = concat!(
             "{\"index\":{\"_index\":\"logs\",\"_id\":\"a\"}}\n",
             "{\"msg\":\"one\"}\n",
@@ -414,24 +479,24 @@ mod tests {
             vec![
                 ("{\"msg\":\"one\"}".to_string(), filed(&[("index", "logs"), (ID, "a")])),
                 ("{\"msg\":\"two\"}".to_string(), filed(&[("index", "logs")])),
+                ("[1,2]".to_string(), filed(&[("index", "logs")])),
             ]
         );
-        let answer = serde_json::from_slice::<serde_json::Value>(&items_.answer(Duration::from_millis(7))).unwrap();
+        let answer = serde_json::from_slice::<serde_json::Value>(&items_.json(Duration::from_millis(7))).unwrap();
         assert_eq!(answer["took"], 7);
         assert_eq!(answer["errors"], true);
         let items = items(&answer);
         let actions: Vec<_> = items.iter().map(|(a, _)| a.as_str()).collect();
         assert_eq!(actions, ["index", "delete", "create", "update", "index"]);
         let statuses: Vec<_> = items.iter().map(|(_, r)| r["status"].as_u64().unwrap()).collect();
-        assert_eq!(statuses, [201, 400, 201, 400, 400]);
+        assert_eq!(statuses, [201, 400, 201, 400, 201]);
         assert_eq!(items[0].1["_id"], "a");
         assert_eq!(items[0].1["result"], "created");
         assert_eq!(items[0].1["_shards"]["successful"], 1);
         assert_eq!(items[1].1["_id"], "b");
         assert_eq!(items[1].1["error"]["type"], "illegal_argument_exception");
         assert_eq!(items[3].1["error"]["type"], "illegal_argument_exception");
-        assert_eq!(items[4].1["error"]["type"], "document_parsing_exception");
-        assert_eq!(items[4].1["_id"], serde_json::Value::Null);
+        assert_eq!(items[4].1["result"], "created");
         assert_eq!(items[4].1["_index"], "logs");
     }
 
@@ -439,7 +504,7 @@ mod tests {
     fn errors_is_false_when_every_action_is_taken() {
         let body = b"{\"index\":{\"_index\":\"i\"}}\n{\"a\":1}\n".to_vec();
         let (_, items) = read(body, defaults()).unwrap();
-        let answer = serde_json::from_slice::<serde_json::Value>(&items.answer(Duration::ZERO)).unwrap();
+        let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         assert_eq!(answer["errors"], false);
         assert_eq!(answer["took"], 0);
     }
@@ -466,7 +531,7 @@ mod tests {
         let body = b"{\"delete\":{\"_index\":\"i\",\"_id\":\"1\"}}\n{\"index\":{\"_index\":\"i\"}}\n{\"a\":1}\n";
         let (mut documents, items) = read(body.to_vec(), defaults()).unwrap();
         assert_eq!(records(&mut documents).len(), 1);
-        let answer = serde_json::from_slice::<serde_json::Value>(&items.answer(Duration::ZERO)).unwrap();
+        let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         let actions: Vec<_> = self::items(&answer).into_iter().map(|(a, _)| a).collect();
         assert_eq!(actions, ["delete", "index"]);
     }
@@ -499,10 +564,116 @@ mod tests {
         }
     }
 
+    /// An answer filtered by `filter_path`, as JSON.
+    fn filtered(body: &str, filter_path: &str) -> serde_json::Value {
+        let (_, answer) = super::read(
+            body.as_bytes().to_vec(),
+            defaults(),
+            &Filter::of(Some(filter_path)),
+            |_| Ok::<_, Invalid>(()),
+        )
+        .unwrap();
+        serde_json::from_slice(&answer.json(Duration::ZERO)).unwrap()
+    }
+
+    /// Filebeat's `filter_path` and the Elasticsearch destination's are answered with only the fields each asks for.
     #[test]
-    fn what_a_body_holds_counts_an_answer_for_each_line() {
-        assert_eq!(holds(b"{}"), 2 + ANSWER_BYTES);
-        assert_eq!(holds(b"{\"delete\":{}}\n{\"delete\":{}}\n"), 28 + 3 * ANSWER_BYTES);
+    fn an_answer_holds_only_what_filter_path_keeps() {
+        let body = "{\"create\":{\"_index\":\"logs\"}}\n{}\n{\"delete\":{\"_index\":\"logs\",\"_id\":\"a\"}}\n";
+        let filebeat = filtered(body, "errors,items.*.error,items.*.status");
+        let why = "a receiver takes [index] and [create] actions only: it holds no stored document to delete";
+        let error = serde_json::json!({"type": "illegal_argument_exception", "reason": why});
+        let items = serde_json::json!([{"create": {"status": 201}}, {"delete": {"status": 400, "error": error}}]);
+        assert_eq!(filebeat, serde_json::json!({"errors": true, "items": items}));
+        let ours = "errors,items.*.status,items.*.error.type,items.*.error.reason,items.*.failure_store";
+        assert_eq!(filtered(body, ours), filebeat);
+        // A field is kept whole, so a path within it keeps all of it.
+        let errors = serde_json::json!([{"create": {}}, {"delete": {"error": error}}]);
+        assert_eq!(
+            filtered(body, "items.*.error.type"),
+            serde_json::json!({"items": errors})
+        );
+        assert_eq!(filtered(body, " errors , items.*.status,,items.*.error "), filebeat);
+        assert_eq!(filtered(body, "took"), serde_json::json!({"took": 0}));
+        assert_eq!(
+            filtered(body, "errors,took"),
+            serde_json::json!({"took": 0, "errors": true})
+        );
+    }
+
+    /// A `filter_path` this does not read, an exclusion or a partial wildcard, leaves the answer whole.
+    #[test]
+    fn a_filter_path_not_read_leaves_the_answer_whole() {
+        let body = "{\"create\":{\"_index\":\"logs\",\"_id\":\"a\"}}\n{}\n";
+        let (_, whole) = read(body.as_bytes().to_vec(), defaults()).unwrap();
+        let whole: serde_json::Value = serde_json::from_slice(&whole.json(Duration::ZERO)).unwrap();
+        for filter_path in ["-took", "items.*.err*", "**.status", "errors,-items", "", " , "] {
+            assert_eq!(filtered(body, filter_path), whole, "{filter_path}");
+        }
+    }
+
+    /// An index past Elasticsearch's 255 bytes refuses the whole request, whether an action or the path names it.
+    #[test]
+    fn an_index_past_255_bytes_refuses_the_whole_request() {
+        let longest = "i".repeat(INDEX_BYTES);
+        let body = |index: &str| format!("{{\"create\":{{\"_index\":\"{index}\"}}}}\n{{}}\n").into_bytes();
+        assert!(read(body(&longest), defaults()).is_ok());
+        let invalid = read(body(&format!("{longest}i")), defaults()).err().unwrap();
+        assert_eq!(invalid.kind, "action_request_validation_exception");
+        let from_path = Defaults {
+            index: Some(format!("{longest}i")),
+            pipeline: None,
+        };
+        assert_eq!(read(b"{\"create\":{}}\n{}\n".to_vec(), from_path).err(), Some(invalid));
+    }
+
+    /// The answer reserves its room before it grows, never more than `hold` is told of; a `hold` that refuses the room
+    /// refuses the request.
+    #[test]
+    fn the_answer_holds_its_room_before_it_grows() {
+        let mut body = String::new();
+        for n in 0..200 {
+            let quoted = "\\\"".repeat(n % 7);
+            body.push_str(&format!(
+                "{{\"create\":{{\"_index\":\"i{quoted}\",\"_id\":\"{quoted}{n}\"}}}}\n{{}}\n"
+            ));
+            body.push_str(&format!("{{\"delete\":{{\"_index\":\"{quoted}\"}}}}\n"));
+        }
+        let mut held = 0;
+        let hold = |room| {
+            held = room;
+            Ok::<_, Invalid>(())
+        };
+        let (_, answer) = super::read(body.clone().into_bytes(), defaults(), &Filter::of(None), hold).unwrap();
+        assert_eq!(answer.items.capacity(), held, "it grew to the room it was given");
+        assert_eq!(
+            answer.json(Duration::MAX).capacity(),
+            held,
+            "and no further once it is written whole"
+        );
+        let mut held = 0;
+        let hold = |room| {
+            held = room;
+            Ok::<_, Invalid>(())
+        };
+        let (_, head) = super::read(
+            body.clone().into_bytes(),
+            defaults(),
+            &Filter::of(Some("took,errors")),
+            hold,
+        )
+        .unwrap();
+        assert_eq!(
+            head.json(Duration::MAX).capacity(),
+            held,
+            "an answer that keeps no item has room for the rest"
+        );
+        let refused = Invalid::validation("no room");
+        let none = |_| Err(Invalid::validation("no room"));
+        assert_eq!(
+            super::read(body.into_bytes(), defaults(), &Filter::of(None), none).err(),
+            Some(refused)
+        );
     }
 
     #[test]
@@ -539,8 +710,8 @@ mod tests {
     #[test]
     fn defaults_apply_where_an_action_names_none() {
         let defaults = Defaults {
-            index: Some("from-path"),
-            pipeline: Some("from-query"),
+            index: Some("from-path".to_string()),
+            pipeline: Some("from-query".to_string()),
         };
         let body = concat!(
             "{\"index\":{}}\n{\"a\":1}\n",
@@ -560,7 +731,7 @@ mod tests {
                 ),
             ]
         );
-        let answer = serde_json::from_slice::<serde_json::Value>(&items.answer(Duration::ZERO)).unwrap();
+        let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         let items = self::items(&answer);
         assert_eq!(items[0].1["_index"], "from-path");
         assert_eq!(items[1].1["_index"], "own");
@@ -575,7 +746,7 @@ mod tests {
                 .iter()
                 .all(|(_, filed)| filed == &self::filed(&[("index", "i")]))
         );
-        let answer = serde_json::from_slice::<serde_json::Value>(&items.answer(Duration::ZERO)).unwrap();
+        let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         let mut ids: Vec<String> = self::items(&answer)
             .into_iter()
             .map(|(_, r)| r["_id"].as_str().unwrap().to_string())
@@ -604,15 +775,9 @@ mod tests {
     }
 
     #[test]
-    fn a_document_not_utf8_is_not_an_object() {
-        assert!(!is_object(b"{\"a\":\"\xff\"}"));
-        assert!(is_object("{\"a\":\"\u{e9}\"}".as_bytes()));
-    }
-
-    #[test]
-    fn documents_and_items_cross_threads() {
+    fn documents_and_answers_cross_threads() {
         fn send_sync<T: Send + Sync>() {}
         send_sync::<Documents>();
-        send_sync::<Items>();
+        send_sync::<Answer>();
     }
 }

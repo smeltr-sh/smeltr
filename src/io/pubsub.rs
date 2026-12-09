@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::IoError;
 use super::object_source::{Message, ObjectRef, Queue, receive_polling};
-use super::objects::{Gcp, Signed};
+use super::objects::{Gcp, Signed, Until};
 
 /// The most ack ids one call carries, well under Pub/Sub's request size.
 const BATCH_MAX: usize = 1000;
@@ -30,7 +30,7 @@ struct Failed {
 }
 
 /// One subscription, reached at its endpoint.
-pub struct PubSub {
+pub(crate) struct PubSub {
     /// `<endpoint>/v1/projects/<project>/subscriptions/<subscription>`, to which each call's `:<verb>` is added.
     url: String,
     signed: Signed<Gcp>,
@@ -39,7 +39,7 @@ pub struct PubSub {
 impl PubSub {
     /// `subscription`, at `endpoint` or else Google's in `gcp`'s universe, signed with `gcp`'s credentials, its calls
     /// run on `runtime`.
-    pub fn new(
+    pub(crate) fn new(
         subscription: &str,
         endpoint: Option<&str>,
         gcp: Gcp,
@@ -59,7 +59,13 @@ impl PubSub {
             http::Request::post(format!("{}:{verb}", self.url)).header(http::header::CONTENT_TYPE, "application/json");
         let answered = self
             .signed
-            .call(request, HttpRequestBody::from(body.to_string()), verb, CALL_TIMEOUT)
+            .call(
+                request,
+                HttpRequestBody::from(body.to_string()),
+                verb,
+                CALL_TIMEOUT,
+                Until::Answer,
+            )
             .map_err(|why| Failed {
                 why,
                 answer: Value::Null,
@@ -129,8 +135,12 @@ impl Queue for PubSub {
         &self.url
     }
 
+    fn stop(&self) {
+        self.signed.stop();
+    }
+
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
-        receive_polling(wait, || self.pull(max, visibility))
+        receive_polling(wait, |pause| self.signed.pause(pause), || self.pull(max, visibility))
     }
 
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)> {

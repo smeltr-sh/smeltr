@@ -21,7 +21,9 @@ use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::heartbeat::SecretDelivery;
 use crate::io::line_breaker::PER_LINE;
-use crate::plan::topology::{HeldSecrets, Receiver, SecretRef, SourceKind, SourceMeta, Transport};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{Receiver, SecretRef, SourceKind, Transport};
+use crate::plan::fields::SourceMeta;
 
 /// The source's id in every generated file.
 const HEC: &str = "hec";
@@ -32,9 +34,10 @@ const MAX_REQUEST_BYTES: Pool = &[
     ("2048", false),
     ("10485760", false),
     ("67108864", false),
+    ("67108865", false),
+    ("18446744073709551615", false),
     ("0", true),
     ("2047", true),
-    ("67108865", true),
 ];
 
 /// A token's name, and a sourcetype's.
@@ -528,15 +531,15 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     }
 
     let named = field("certificate").and_then(Value::as_str);
-    if r.tls.as_ref().and_then(|t| t.certificate.as_deref()) != named {
-        return Err(format!("named the certificate {named:?}, built {:?}", r.tls));
+    if source.tls.as_ref().and_then(|t| t.certificate.as_deref()) != named {
+        return Err(format!("named the certificate {named:?}, built {:?}", source.tls));
     }
     let listed = |key: &str| -> Vec<String> {
         (field(key).and_then(Value::as_array).into_iter().flatten())
             .map(|v| v.as_str().unwrap().to_string())
             .collect()
     };
-    let senders = r.tls.as_ref().map(|t| t.senders.clone()).unwrap_or_default();
+    let senders = source.tls.as_ref().map(|t| t.senders.clone()).unwrap_or_default();
     let fingerprints: Vec<_> = (listed("senderFingerprints").iter())
         .map(|f| crate::io::senders::Fingerprint::parse(f).unwrap())
         .collect();
@@ -550,8 +553,8 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if r.max_request_bytes as u64 != max {
         return Err(format!("built maxRequestBytes {}, not {max}", r.max_request_bytes));
     }
-    if source.kind.meta() != SourceMeta::HEC_RECEIVER.with_encoding(source.kind.encoding()) {
-        return Err(format!("built meta {:?}", source.kind.meta()));
+    if source.meta() != SourceMeta::HEC_RECEIVER.with_encoding(source.encoding) {
+        return Err(format!("built meta {:?}", source.meta()));
     }
     system
         .compile_topology()

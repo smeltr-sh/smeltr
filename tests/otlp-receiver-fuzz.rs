@@ -19,10 +19,12 @@ use serde_json::{Map, Value, json};
 use smeltr::core::column::{Column, DataType};
 use smeltr::core::variant;
 use smeltr::io::otlp::Encoding;
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, Signal, SourceMeta};
+use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
 
@@ -84,7 +86,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
 }
 
 /// The receivers `settings` names, each opened on the port in turn.
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal, Box<dyn Source>)> {
+fn open(
+    settings: &Settings,
+    pki: &Pki,
+    limits: ConnectionLimits,
+    after_delivery: bool,
+) -> Vec<(Signal, Box<dyn Source>)> {
     (settings.receivers.iter())
         .map(|taking| {
             let otlp = Receiver::Otlp(taking.signal);
@@ -98,7 +105,8 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Vec<(Signal
                     taking.max_request_bytes,
                     pki,
                 );
-                config.connections = limits;
+                receiver::receiver_of(&mut config).connections = limits;
+                receiver::receiver_of(&mut config).answer_after_delivery = after_delivery;
                 receiver::opened(config, &secrets)
             };
             (taking.signal, source)
@@ -143,7 +151,7 @@ impl T {
 }
 
 /// A variant as `T`.
-fn variant_t(encoded: &[u8]) -> T {
+fn variant_t(encoded: variant::Encoded) -> T {
     use variant::Value as V;
     match variant::read(encoded) {
         V::Null => T::Null,
@@ -170,7 +178,7 @@ fn column_t(column: &Column, row: usize) -> T {
             S::DateTime(micros) => T::Time(*micros),
             S::Str(s) => T::Text(s.clone()),
             S::Bytes(b) => T::Bytes(b.clone()),
-            S::Variant(v) => variant_t(v),
+            S::Variant(v) => variant_t(v.get()),
             S::Duration(_) => panic!("an OTLP record holds no duration"),
         };
     }
@@ -221,28 +229,27 @@ struct Filed {
     scope_attributes: Option<T>,
 }
 
-fn read_back(signal: Signal, records: &[SourceRecord]) -> Vec<Got> {
+/// The records `payloads` decode into on transform.
+fn read_back(signal: Signal, payloads: &[SourceRecord]) -> Vec<Got> {
     let meta = SourceMeta::otlp(signal);
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let (records, _, _) = meta.decode_requests(payloads, &mut pool).unwrap_or_default();
     (records.iter())
         .map(|record| {
             let fields = (meta.record().iter().enumerate())
                 .map(|(i, (name, _))| (name.to_string(), column_t(record.chunk.column(i), record.row as usize)))
                 .collect();
-            let mut filed = Filed::default();
-            for (key, value) in record.chunk.filed().into_iter().flatten() {
-                let text = || String::from_utf8(value.clone()).unwrap();
-                match key.as_str() {
-                    "resource" => filed.resource = Some(variant_t(value)),
-                    "scope.name" => filed.scope_name = Some(text()),
-                    "scope.version" => filed.scope_version = Some(text()),
-                    "scope.attributes" => filed.scope_attributes = Some(variant_t(value)),
-                    other => panic!("a record filed under {other}"),
-                }
-            }
+            let text = |name| record.text(name).map(|t| t.into_owned());
+            let filed = Filed {
+                resource: record.variant("__source.resource").map(variant_t),
+                scope_name: text("__source.scope.name"),
+                scope_version: text("__source.scope.version"),
+                scope_attributes: record.variant("__source.scope.attributes").map(variant_t),
+            };
             Got {
                 fields,
                 filed,
-                remote: record.topic.to_string(),
+                remote: record.text("__source.remote").unwrap().to_string(),
             }
         })
         .collect()
@@ -256,8 +263,8 @@ pub struct Gen {
     pub labels: Vec<String>,
     /// Draws only what an OpenTelemetry Collector passes on as it was given.
     pub collected: bool,
-    /// Draws only doubles that a row and an OTLP request each carry as they are: no NaN or infinity, which a row's
-    /// JSON leaves out, and no -0, which protobuf writes as no value.
+    /// Draws only doubles that a row and an OTLP request each carry as they are: no -0, which protobuf writes as no
+    /// value.
     pub exact: bool,
 }
 
@@ -599,9 +606,11 @@ fn double(g: &mut Gen) -> f64 {
         false => *g.pick(DOUBLES),
     };
     // Protobuf writes a -0 as no value, which reads back as 0, as the collector does.
-    match ((g.collected || g.exact) && d == 0.0, g.exact && !d.is_finite()) {
-        (true, _) => 0.0,
-        (_, true) => 1.5,
+    match d {
+        0.0 if g.collected || g.exact => 0.0,
+        // A NaN of its own bits, which a row and a request must carry as it is, drawn only where they are held to it
+        // so that no other fuzzer's seeds move.
+        _ if g.exact && d.is_nan() && g.chance(2) => crate::harness::STALE,
         _ => d,
     }
 }
@@ -1077,8 +1086,8 @@ struct PointT {
     scale: Option<T>,
     zero_count: Option<T>,
     zero_threshold: Option<T>,
-    positive: Option<T>,
-    negative: Option<T>,
+    positive: Option<[T; 2]>,
+    negative: Option<[T; 2]>,
     quantile_values: Option<T>,
 }
 
@@ -1107,14 +1116,11 @@ fn metric_fields(metric: &Metric) -> Vec<Vec<(&'static str, T)>> {
     let floats = |xs: &[f64]| list_t(xs, |x| T::float(*x));
     let counts = |xs: &[u64]| list_t(xs, |n| count_t(*n));
     let buckets = |b: &Option<Buckets>| {
-        b.as_ref().map_or(T::Null, |b| {
-            T::Object(vec![
-                ("offset".into(), T::Int(b.offset.into())),
-                (
-                    "bucketCounts".into(),
-                    T::List(b.counts.iter().map(|n| count_t(*n)).collect()),
-                ),
-            ])
+        b.as_ref().map(|b| {
+            [
+                T::Int(b.offset.into()),
+                T::List(b.counts.iter().map(|n| count_t(*n)).collect()),
+            ]
         })
     };
     // Each point's base, value, exemplars and own fields.
@@ -1153,8 +1159,8 @@ fn metric_fields(metric: &Metric) -> Vec<Vec<(&'static str, T)>> {
                     scale: Some(T::Int(p.scale.into())),
                     zero_count: Some(count_t(p.zero_count)),
                     zero_threshold: (p.zero_threshold != 0.0).then_some(T::float(p.zero_threshold)),
-                    positive: Some(buckets(&p.positive)),
-                    negative: Some(buckets(&p.negative)),
+                    positive: buckets(&p.positive),
+                    negative: buckets(&p.negative),
                     ..PointT::default()
                 };
                 (&p.base, T::Null, list_t(&p.exemplars, exemplar), own)
@@ -1178,6 +1184,8 @@ fn metric_fields(metric: &Metric) -> Vec<Vec<(&'static str, T)>> {
     let null = |t: Option<T>| t.unwrap_or(T::Null);
     (points.into_iter())
         .map(|(base, value, exemplars, own)| {
+            let [positive_offset, positive_counts] = own.positive.unwrap_or([T::Null, T::Null]);
+            let [negative_offset, negative_counts] = own.negative.unwrap_or([T::Null, T::Null]);
             vec![
                 ("name", text_t(&metric.name)),
                 ("description", text_t(&metric.description)),
@@ -1200,8 +1208,10 @@ fn metric_fields(metric: &Metric) -> Vec<Vec<(&'static str, T)>> {
                 ("scale", null(own.scale)),
                 ("zeroCount", null(own.zero_count)),
                 ("zeroThreshold", null(own.zero_threshold)),
-                ("positive", null(own.positive)),
-                ("negative", null(own.negative)),
+                ("positive.offset", positive_offset),
+                ("positive.bucketCounts", positive_counts),
+                ("negative.offset", negative_offset),
+                ("negative.bucketCounts", negative_counts),
                 ("quantileValues", null(own.quantile_values)),
                 ("exemplars", exemplars),
             ]
@@ -2593,20 +2603,47 @@ fn http_request(g: &mut Gen, settings: &Settings, order: &mut Order, sent: &mut 
         order.reach("a body that inflates past its limit");
         order.decide(true, Expected::Otlp(413, answered_in));
     }
-    if let Some(spoil) = spoil {
-        order.reach(spoil);
-        order.decide(true, Expected::Otlp(400, answered_in));
-    }
-    // What the export holds counts only where its records are read back.
-    content.into_iter().for_each(|label| order.reach(label));
+    let records = read(order, spoil, content, signal, &export, remote);
     order.decide(true, Expected::Otlp(200, answered_in));
-    sent.records = Some((signal, records_of(&export, remote)));
+    sent.records = Some((signal, records));
     sent.headers
         .extend(content_type.map(|t| ("content-type", t.to_string())));
     sent.headers
         .extend(content_encoding.map(|e| ("content-encoding", e.to_string())));
     sent.headers.extend(authorization.map(|a| ("authorization", a)));
     sent.body = body;
+}
+
+/// The records an export taken reads back as: those it holds, or, where it is spoiled, one record that says it does
+/// not decode. What it holds counts only where its records are read back.
+fn read(
+    order: &mut Order,
+    spoil: Option<&str>,
+    content: Vec<String>,
+    signal: Signal,
+    export: &Export,
+    remote: &str,
+) -> Vec<Got> {
+    match spoil {
+        Some(spoil) => {
+            order.reach(spoil);
+            let meta = SourceMeta::otlp(signal);
+            let fields = meta
+                .record()
+                .iter()
+                .map(|(name, _)| (name.to_string(), T::Null))
+                .collect();
+            vec![Got {
+                fields,
+                filed: Filed::default(),
+                remote: remote.into(),
+            }]
+        }
+        None => {
+            content.into_iter().for_each(|label| order.reach(label));
+            records_of(export, remote)
+        }
+    }
 }
 
 fn grpc_request(g: &mut Gen, settings: &Settings, order: &mut Order, sent: &mut Sent, remote: &str) {
@@ -2705,14 +2742,9 @@ fn grpc_request(g: &mut Gen, settings: &Settings, order: &mut Order, sent: &mut 
         order.reach("a body that inflates past its limit");
         order.decide(true, Expected::Grpc(3));
     }
-    if let Some(spoil) = spoil {
-        order.reach(spoil);
-        order.decide(true, Expected::Grpc(3));
-    }
-    // What the export holds counts only where its records are read back.
-    content.into_iter().for_each(|label| order.reach(label));
+    let records = read(order, spoil, content, signal, &export, remote);
     order.decide(true, Expected::Grpc(0));
-    sent.records = Some((signal, records_of(&export, remote)));
+    sent.records = Some((signal, records));
     sent.headers
         .extend(content_type.map(|t| ("content-type", t.to_string())));
     sent.headers
@@ -2997,7 +3029,8 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
             )
             .chain([0, 200, 400, 401, 404, 405, 413, 415].map(|status| format!("answered {status}")))
             .chain([0, 3, 12, 16].map(|code| format!("grpc-status {code}")))
-            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string())),
+            .chain(receiver::CONNECTION_LIMITS.iter().map(|s| s.to_string()))
+            .chain(receiver::ANSWERS.iter().map(|s| s.to_string())),
     );
     fuzz::run(1..151, |seed| {
         let mut g = Gen {
@@ -3021,7 +3054,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let (limits, limited) = receiver::random_connection_limits(&mut g.rng);
         cov.reach(limited);
-        let mut sources = open(&settings, &pki, limits);
+        let (after_delivery, answered) = receiver::answer_of(seed);
+        cov.reach(answered);
+        let mut sources = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut g, &settings)).collect();
         let connect = settings.connect;
         let sending = Arc::new((settings, sent));
@@ -3037,14 +3072,20 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
                 .map(|sent| runtime.block_on(exchange(settings, &senders_pki, sent)))
                 .collect::<Vec<Answer>>()
         });
-        // An export is answered once its records are committed, so they are taken as they arrive.
+        // An export answered after delivery waits for its records to be committed, so they are committed as they
+        // arrive. One answered on receipt does not, so nothing is committed until every export is answered.
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
+        let mut held: Vec<(usize, fake::Batches)> = Vec::new();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>, wait: u64| {
-            for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
-                let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
-                commit(source, &batch);
+            for (i, ((signal, source), (_, took))) in sources.iter_mut().zip(&mut took).enumerate() {
+                let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
                 took.extend(read_back(*signal, &batch));
+                if after_delivery {
+                    commit(source, &batch);
+                } else {
+                    held.push((i, batch));
+                }
             }
         };
         while !sender.is_finished() {
@@ -3055,6 +3096,9 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         }
         let answers = sender.join().unwrap();
         poll(&mut sources, 50);
+        for (i, batch) in &held {
+            commit(&mut sources[*i].1, batch);
+        }
 
         let (settings, sent) = &*sending;
         let mut expected_records: Vec<(Signal, Vec<Got>)> =
@@ -3245,7 +3289,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
             "under {:?}, listening on {}, exporting {exporters:?}",
             settings.tls, settings.listen
         );
-        let mut sources = open(&settings, &pki, ConnectionLimits::default());
+        let mut sources = open(&settings, &pki, ConnectionLimits::default(), true);
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-otlp-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;
@@ -3329,7 +3373,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>| {
             for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
-                let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(20)).unwrap();
+                let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(20)).unwrap();
                 commit(source, &batch);
                 took.extend(read_back(*signal, &batch));
             }

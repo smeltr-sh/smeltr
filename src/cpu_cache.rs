@@ -13,14 +13,14 @@ const LEAST_SLICE_BYTES: usize = 256 * 1024;
 
 /// Raw bytes a transform thread runs through its pipelines at once: half the L2 one hardware thread of this machine
 /// can count on, since what a record decodes to is several times its raw bytes. Read once per process.
-pub fn slice_bytes() -> usize {
+pub(crate) fn slice_bytes() -> usize {
     static SLICE: OnceLock<usize> = OnceLock::new();
     *SLICE.get_or_init(|| slice_for(platform::l2_per_thread()))
 }
 
 fn slice_for(l2_per_thread: Option<usize>) -> usize {
     l2_per_thread.map_or(UNKNOWN_SLICE_BYTES, |l2| {
-        (l2 / 2).clamp(LEAST_SLICE_BYTES, crate::worker::TICK_MAX_BYTES)
+        (l2 / 2).clamp(LEAST_SLICE_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
     })
 }
 
@@ -30,7 +30,7 @@ mod platform {
 
     /// The least L2 any hardware thread has to itself: each L2's size over the threads sharing it, the least over
     /// every CPU, since a transform thread may run on any of them and a hybrid CPU's cores differ.
-    pub fn l2_per_thread() -> Option<usize> {
+    pub(crate) fn l2_per_thread() -> Option<usize> {
         l2_per_thread_in(Path::new("/sys/devices/system/cpu"))
     }
 
@@ -106,9 +106,10 @@ mod platform {
     };
 
     /// The least L2 any hardware thread has to itself: each L2's size over the threads its mask names.
-    pub fn l2_per_thread() -> Option<usize> {
+    pub(crate) fn l2_per_thread() -> Option<usize> {
         let mut len = 0u32;
         // Asked once with no buffer for the length it needs.
+        // SAFETY: a null buffer with a length of zero is how the call is asked for the length, and it writes only `len`.
         unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut len) };
         if len == 0 {
             return None;
@@ -117,6 +118,7 @@ mod platform {
         // holds every kind, so a whole struct's worth more keeps a reference to the last record inside the buffer.
         let mut buffer = vec![0u64; (len as usize + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()).div_ceil(8)];
         let at = buffer.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+        // SAFETY: `at` is the start of a buffer of at least `len` bytes, aligned for the records the call writes.
         if unsafe { GetLogicalProcessorInformationEx(RelationCache, at, &mut len) } == 0 {
             return None;
         }
@@ -138,10 +140,13 @@ mod platform {
             if record.Relationship != RelationCache {
                 continue;
             }
+            // SAFETY: the record is a `RelationCache` one, so `Cache` is the member the call wrote.
             let cache = unsafe { &record.Anonymous.Cache };
             if cache.Level != 2 || cache.Type == CacheInstruction {
                 continue;
             }
+            // SAFETY: `GroupMask` and `GroupMasks` lay the first group's mask over the same bytes, so it reads whichever
+            // the call wrote.
             let sharing = (unsafe { cache.Anonymous.GroupMask.Mask }.count_ones() as usize).max(1);
             let per_thread = cache.CacheSize as usize / sharing;
             least = Some(least.map_or(per_thread, |l| l.min(per_thread)));
@@ -158,7 +163,7 @@ mod tests {
     fn a_slice_is_half_the_l2_within_its_bounds() {
         assert_eq!(slice_for(Some(2 << 20)), 1 << 20);
         assert_eq!(slice_for(Some(256 << 10)), LEAST_SLICE_BYTES);
-        assert_eq!(slice_for(Some(64 << 20)), crate::worker::TICK_MAX_BYTES);
+        assert_eq!(slice_for(Some(64 << 20)), crate::worker::deploy::TICK_MAX_BYTES);
         assert_eq!(slice_for(None), UNKNOWN_SLICE_BYTES);
     }
 

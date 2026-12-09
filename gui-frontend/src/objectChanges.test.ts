@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { pastedTable } from './capture';
 import type { FileConfigDto, Outcome, TestResult, TestSummary } from './api';
 import {
   canonicalJson,
@@ -44,7 +45,7 @@ const lookup = {
   matchKind: 'exact',
   multiplicity: 'best',
   keyColumn: 'app',
-  outputs: [{ source: 'risk', field: 'risk' }],
+  outputs: ['risk'],
 };
 const code = {
   type: 'code',
@@ -109,6 +110,30 @@ describe('compareSteps', () => {
       { kind: 'removed', text: 'b = 2' },
       { kind: 'added', text: 'b = 20' },
       { kind: 'folded', count: 1 },
+    ]);
+  });
+
+  it('shows an added or removed step part by part, every part marked', () => {
+    const pairs = [
+      { from: 'a', to: 'b' },
+      { from: 'ccc', to: 'd' },
+    ];
+    const [added] = compareSteps([], [{ ...rename, pairs }], NO_NAMES);
+    expect(added.parts).toEqual([
+      { kind: 'added', text: 'a   → b' },
+      { kind: 'added', text: 'ccc → d' },
+    ]);
+    const [removed] = compareSteps([{ ...rename, pairs }], [], NO_NAMES);
+    expect(removed.parts?.map((p) => p.kind)).toEqual(['removed', 'removed']);
+  });
+
+  it('lines up a changed step by its longest target at either end, so a longer one changes no other line', () => {
+    const before = { type: 'eval', id: 'e1', assignments: [{ target: 'a', expr: '1' }] };
+    const after = { ...before, assignments: [...before.assignments, { target: 'abc', expr: '2' }] };
+    const [step] = compareSteps([before], [after], NO_NAMES);
+    expect(step.parts).toEqual([
+      { kind: 'same', text: 'a   = 1' },
+      { kind: 'added', text: 'abc = 2' },
     ]);
   });
 
@@ -303,17 +328,20 @@ describe('sample and test cards', () => {
     id: 'orders',
     name,
     source: 'kafka',
-    records: raws.map((raw) => ({ _raw: raw })),
+    ...pastedTable(raws.map((raw) => ({ _raw: raw }))),
   });
+  /** A test locking `rows`, as the leader stores it: its fields as columns, a row it lacks a field on holding null. */
   const test = (rows: Outcome[], fields = ['a']) => ({
     id: 'orders-out',
     name: 'Orders out',
     pipeline: 'p',
     sample: 'orders',
-    lockedAt: 1,
     rowsIn: 2,
-    fields,
-    rows,
+    table: {
+      columns: fields.map((name) => ({ name, type: 'i64' })),
+      rows: rows.map((o) => ({ values: fields.map((f) => o.values?.[f] ?? null) })),
+    },
+    shown: rows.map((o) => ({ row: o.row, ...(o.values ? {} : { dropped: true }) })),
   });
 
   it('reads a sample or test from its path within a bundle, and nothing else', () => {
@@ -321,6 +349,37 @@ describe('sample and test cards', () => {
     expect(fileOf('tests/orders-out.json')).toEqual({ kind: 'tests', id: 'orders-out' });
     expect(fileOf('pipelines.json')).toBeNull();
     expect(fileOf('samples/nested/x.json')).toBeNull();
+  });
+
+  it('shows a cell that stops failing its type as a change to its record', () => {
+    const invoices = (failed: number[]) => ({
+      id: 'invoices',
+      name: 'invoices',
+      columns: [{ name: 'note', type: 'str' }],
+      rows: [{ values: ['late'], failed }, { values: ['ok'] }],
+    });
+    const [card] = objectChanges([
+      {
+        scope: 'shared',
+        before: side,
+        after: side,
+        files: [
+          {
+            kind: 'samples',
+            id: 'invoices',
+            status: 'M',
+            before: invoices([0]),
+            after: invoices([]),
+          },
+        ],
+      },
+    ]);
+    expect(card.headers).toEqual(['record', 'failed']);
+    expect(card.rows).toEqual([
+      { status: 'added', cells: ['{"note":"late"}', ''] },
+      { status: 'same', cells: ['{"note":"ok"}', ''] },
+      { status: 'removed', cells: ['{"note":"late"}', 'note'] },
+    ]);
   });
 
   it('shows a changed sample by its fields and the records it added and removed, after the sections', () => {
@@ -379,6 +438,22 @@ describe('sample and test cards', () => {
       { status: 'added', cells: ['row 0: a 2'] },
       { status: 'same', cells: ['row 1: dropped'] },
       { status: 'removed', cells: ['row 0: a 1'] },
+    ]);
+  });
+
+  it('shows a test locked again over a field whose type changed, though its values read the same', () => {
+    const before = test([{ row: 0, values: { a: 10 } }]);
+    const after = { ...before, table: { ...before.table, columns: [{ name: 'a', type: 'f64' }] } };
+    const [card] = objectChanges([
+      {
+        scope: 'north',
+        before: side,
+        after: side,
+        files: [{ kind: 'tests', id: 'orders-out', status: 'M', before, after }],
+      },
+    ]);
+    expect(card.fields).toEqual([
+      { key: 'checks', kind: 'changed', before: 'a i64', after: 'a f64' },
     ]);
   });
 

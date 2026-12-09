@@ -29,6 +29,7 @@ pub use validity::Validity;
 use crate::core::{
     bits,
     buffer::{Buffer, BufferPool},
+    variant::{Encoded, EncodedBuf},
 };
 
 // ---------------------------------------------------------------------------
@@ -91,11 +92,21 @@ pub enum Scalar {
     Str(String),
     Bytes(Vec<u8>),
     /// One variant value, in its encoded form.
-    Variant(Vec<u8>),
+    Variant(EncodedBuf),
+}
+
+/// A variable-length value's bytes, or `None` for a fixed-width one.
+fn scalar_bytes(value: &Scalar) -> Option<&[u8]> {
+    match value {
+        Scalar::Str(s) => Some(s.as_bytes()),
+        Scalar::Bytes(b) => Some(b),
+        Scalar::Variant(v) => Some(v.get().bytes()),
+        _ => None,
+    }
 }
 
 impl Scalar {
-    pub fn data_type(&self) -> DataType {
+    fn data_type(&self) -> DataType {
         match self {
             Scalar::Bool(_) => DataType::Bool,
             Scalar::I64(_) => DataType::I64,
@@ -155,7 +166,7 @@ pub struct BitsMut<'a> {
 #[derive(Debug)]
 pub struct VarLen<'a> {
     pub offsets: &'a [u32],
-    pub data: &'a [u8],
+    pub(crate) data: &'a [u8],
     pub validity: &'a Validity,
     pub ascii: bool,
 }
@@ -169,13 +180,13 @@ impl<'a> VarLen<'a> {
     }
 
     #[inline]
-    pub fn row_len(&self, row: usize) -> usize {
+    pub(crate) fn row_len(&self, row: usize) -> usize {
         (self.offsets[row + 1] - self.offsets[row]) as usize
     }
 
     /// Total bytes across all rows, from the offsets alone.
     #[inline]
-    pub fn total_bytes(&self) -> usize {
+    pub(crate) fn total_bytes(&self) -> usize {
         let n = self.offsets.len();
         if n == 0 {
             0
@@ -183,6 +194,52 @@ impl<'a> VarLen<'a> {
             (self.offsets[n - 1] - self.offsets[0]) as usize
         }
     }
+}
+
+/// A `Str` column's rows. Its bytes were checked as UTF-8 once, when the column was sealed (`StrBuilder`'s `finish`
+/// or `finish_growing`), so a row is read as text with no check of its own.
+#[derive(Debug)]
+pub(crate) struct StrRows<'a>(VarLen<'a>);
+
+impl<'a> StrRows<'a> {
+    #[inline]
+    pub(crate) fn get(&self, row: usize) -> &'a str {
+        // SAFETY: only a sealed `Str` column makes a `StrRows`. Sealing one checked that its whole buffer is UTF-8 and
+        // that each row starts on a character boundary, so each row is UTF-8 too.
+        unsafe { std::str::from_utf8_unchecked(self.0.get(row)) }
+    }
+
+    /// The rows as bytes, with their validity.
+    #[inline]
+    pub(crate) fn rows(&self) -> &VarLen<'a> {
+        &self.0
+    }
+}
+
+/// A variant column's rows. Their strings and keys were checked as UTF-8 once, when the column was sealed
+/// (`StrBuilder`'s `finish` or `finish_growing`), so a row is read with no check of its own.
+#[derive(Debug)]
+pub struct VariantRows<'a> {
+    rows: VarLen<'a>,
+    pub validity: &'a Validity,
+}
+
+impl<'a> VariantRows<'a> {
+    /// A valid row's value. A null row has no bytes, and reading it panics.
+    #[inline]
+    pub fn get(&self, row: usize) -> Encoded<'a> {
+        // SAFETY: only a sealed variant column makes a `VariantRows`, and sealing one checked each row's strings and
+        // keys.
+        unsafe { Encoded::unchecked(self.rows.get(row)) }
+    }
+}
+
+/// A sealed column's rows as bytes, with the type of the column they came from, so a builder of that type copies them
+/// with no check of their text.
+#[derive(Debug)]
+pub(crate) struct SealedRows<'a> {
+    var_type: VarType,
+    pub(crate) rows: VarLen<'a>,
 }
 
 #[derive(Debug)]
@@ -221,7 +278,7 @@ impl Column {
     }
 
     /// `len` rows of `value` as buffers: what a constant column becomes when a kernel asks for rows.
-    pub fn filled(pool: &mut BufferPool, value: &Scalar, len: usize) -> Column {
+    pub(crate) fn filled(pool: &mut BufferPool, value: &Scalar, len: usize) -> Column {
         match value {
             Scalar::I64(x) => {
                 let mut c = Column::alloc(pool, &DataType::I64, len);
@@ -255,17 +312,29 @@ impl Column {
                 }
                 c
             }
-            Scalar::Str(text) => Column::repeated(pool, VarType::Str, text.as_bytes(), len),
-            Scalar::Bytes(bytes) => Column::repeated(pool, VarType::Bytes, bytes, len),
-            Scalar::Variant(value) => Column::repeated(pool, VarType::Variant, value, len),
+            Scalar::Str(text) => Column::repeated(pool, VarType::Str, text.len(), len, |b, _| b.push_text(text)),
+            Scalar::Bytes(bytes) => Column::repeated(pool, VarType::Bytes, bytes.len(), len, |b, _| b.push(bytes)),
+            Scalar::Variant(value) => {
+                let v = value.get();
+                Column::repeated(pool, VarType::Variant, v.bytes().len(), len, |b, pool| {
+                    b.push_encoded(pool, v)
+                })
+            }
         }
     }
 
-    fn repeated(pool: &mut BufferPool, var_type: VarType, bytes: &[u8], len: usize) -> Column {
+    /// `len` rows of `row_bytes` bytes each, each written by `push`.
+    fn repeated(
+        pool: &mut BufferPool,
+        var_type: VarType,
+        row_bytes: usize,
+        len: usize,
+        push: impl Fn(&mut StrBuilder, &mut BufferPool),
+    ) -> Column {
         let mut b = StrBuilder::new(pool, var_type, len);
-        b.reserve(pool, bytes.len() * len);
+        b.reserve(pool, row_bytes * len);
         for _ in 0..len {
-            b.push(bytes);
+            push(&mut b, pool);
         }
         b.finish()
     }
@@ -275,7 +344,7 @@ impl Column {
     /// Every accessor refuses an unexpanded constant, the way it refuses an `Empty`: a reader either uses
     /// `constant_value` or calls this first. That is what keeps the rows pooled. Built from a pool of its own they
     /// would be a fresh allocation, zeroed, where `take` hands back a recycled buffer for nothing.
-    pub fn expand(&mut self, pool: &mut BufferPool) {
+    pub(crate) fn expand(&mut self, pool: &mut BufferPool) {
         let Storage::Constant(value) = &self.storage else {
             return;
         };
@@ -407,7 +476,7 @@ impl Column {
 
     /// `None` for a column that carries no bitmap: `Empty` (every row null), `Struct` (each field carries its own),
     /// and an unexpanded `Constant` (every row valid). `has_nulls` and `is_valid` answer for all three without one.
-    pub fn validity(&self) -> Option<&Validity> {
+    pub(crate) fn validity(&self) -> Option<&Validity> {
         match &self.storage {
             Storage::Empty(_) | Storage::Struct(..) | Storage::Constant(_) => None,
             Storage::Fixed { validity, .. }
@@ -443,13 +512,6 @@ impl Column {
             Storage::Struct(..) | Storage::Constant(_) => true,
             _ => self.validity().unwrap().is_valid(row),
         }
-    }
-
-    /// Turn this column into an all-null one of the same type, returning its buffers to the pool.
-    pub fn set_all_null(&mut self, pool: &mut BufferPool) {
-        let ty = self.data_type();
-        self.reclaim_in_place(pool);
-        self.storage = Storage::Empty(ty);
     }
 
     // -- typed accessors -----------------------------------------------------
@@ -560,19 +622,80 @@ impl Column {
         }
     }
 
+    /// A `Str` column's rows, as text.
+    pub(crate) fn str(&self) -> Result<StrRows<'_>, TypeError> {
+        match &self.storage {
+            Storage::VarLen {
+                var_type: VarType::Str, ..
+            } => self.varlen().map(StrRows),
+            _ => Err(self.wrong("Str")),
+        }
+    }
+
     /// A variant column's rows, each one encoded value (`core::variant`).
-    pub fn variant(&self) -> Result<VarLen<'_>, TypeError> {
+    pub fn variant(&self) -> Result<VariantRows<'_>, TypeError> {
         match &self.storage {
             Storage::VarLen {
                 var_type: VarType::Variant,
                 ..
-            } => self.varlen(),
+            } => self.varlen().map(|rows| VariantRows {
+                validity: rows.validity,
+                rows,
+            }),
             _ => Err(self.wrong("Variant")),
         }
     }
 
+    /// Adds the bytes each row holds to its entry of `sizes`, one per row: a variable-length value's bytes, a
+    /// constant's value, an array's items, an object's fields and unclaimed fields, and eight for any other value.
+    pub(crate) fn add_row_sizes(&self, sizes: &mut [u32]) {
+        fn spans(offsets: &Buffer, len: usize) -> std::slice::Windows<'_, u32> {
+            offsets.as_slice::<u32>()[..len + 1].windows(2)
+        }
+        match &self.storage {
+            Storage::VarLen { offsets, .. } => {
+                for (size, span) in sizes.iter_mut().zip(spans(offsets, self.len)) {
+                    *size = size.saturating_add(span[1] - span[0]);
+                }
+            }
+            Storage::List { offsets, child, .. } => {
+                let mut items = vec![0; child.len()];
+                child.add_row_sizes(&mut items);
+                for (size, span) in sizes.iter_mut().zip(spans(offsets, self.len)) {
+                    let held = &items[span[0] as usize..span[1] as usize];
+                    *size = held.iter().fold(*size, |s, &i| s.saturating_add(i));
+                }
+            }
+            Storage::Struct(fields, unclaimed) => {
+                for column in fields.iter().map(|(_, c)| c).chain(unclaimed.as_deref()) {
+                    column.add_row_sizes(sizes);
+                }
+            }
+            // A constant counts as its value in each row, since gathering it with other columns' rows copies the value
+            // into each.
+            Storage::Constant(value) => {
+                let held = u32::try_from(scalar_bytes(value).map_or(8, <[u8]>::len)).unwrap_or(u32::MAX);
+                sizes.iter_mut().for_each(|size| *size = size.saturating_add(held));
+            }
+            Storage::Empty(_) | Storage::Fixed { .. } | Storage::Bits { .. } => {
+                sizes.iter_mut().for_each(|size| *size = size.saturating_add(8));
+            }
+        }
+    }
+
+    /// The rows of any variable-length column, to copy into a builder (`StrBuilder::push_row`).
+    pub(crate) fn sealed_rows(&self) -> Result<SealedRows<'_>, TypeError> {
+        match &self.storage {
+            Storage::VarLen { var_type, .. } => self.varlen().map(|rows| SealedRows {
+                var_type: *var_type,
+                rows,
+            }),
+            _ => Err(self.wrong("Str, Bytes or Variant")),
+        }
+    }
+
     /// The rows of any variable-length column, whatever its bytes mean. For code that moves rows and reads none.
-    pub fn varlen(&self) -> Result<VarLen<'_>, TypeError> {
+    pub(crate) fn varlen(&self) -> Result<VarLen<'_>, TypeError> {
         match &self.storage {
             Storage::VarLen {
                 offsets,
@@ -617,7 +740,7 @@ impl Column {
 
     /// A struct's unclaimed fields: the keys a declared object met that it does not name, a variant object per row.
     /// `None` where there are none, and for any other column.
-    pub fn unclaimed_fields(&self) -> Option<&Column> {
+    pub(crate) fn unclaimed_fields(&self) -> Option<&Column> {
         match &self.storage {
             Storage::Struct(_, unclaimed_fields) => unclaimed_fields.as_deref(),
             _ => None,
@@ -625,7 +748,7 @@ impl Column {
     }
 
     /// Build a struct column from its field columns and its unclaimed fields, each `len` rows.
-    pub fn struct_with_unclaimed_fields(
+    pub(crate) fn struct_with_unclaimed_fields(
         fields: Vec<(String, Column)>,
         unclaimed_fields: Option<Column>,
         len: usize,
@@ -708,7 +831,7 @@ impl Drop for Column {
 impl Column {
     /// Deep copy into pool-backed buffers. What `x = y` needs: an owned column to `put` where the evaluator only has a
     /// borrow.
-    pub fn deep_copy(&self, pool: &mut BufferPool) -> Column {
+    pub(crate) fn deep_copy(&self, pool: &mut BufferPool) -> Column {
         match &self.storage {
             Storage::Empty(t) => Column::empty(t.clone(), self.len),
             Storage::Constant(value) => Column::constant(value.clone(), self.len),
@@ -793,9 +916,60 @@ impl Column {
         }
     }
 
+    /// What its buffers' allocations hold, which is what a memory account is charged for it. A constant holds its one
+    /// value.
+    pub(crate) fn charged(&self) -> usize {
+        match &self.storage {
+            Storage::Empty(_) => 0,
+            Storage::Constant(value) => std::mem::size_of::<Scalar>() + scalar_bytes(value).map_or(0, <[u8]>::len),
+            Storage::Fixed { buffer, validity, .. } => buffer.charged() + validity.charged(),
+            Storage::Bits { values, validity } => values.charged() + validity.charged(),
+            Storage::VarLen {
+                offsets,
+                data,
+                validity,
+                ..
+            } => offsets.charged() + data.charged() + validity.charged(),
+            Storage::List {
+                offsets,
+                child,
+                validity,
+            } => offsets.charged() + child.charged() + validity.charged(),
+            Storage::Struct(fields, unclaimed) => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, c)| name.capacity() + c.charged())
+                    .sum::<usize>();
+                fields + unclaimed.as_deref().map_or(0, Column::charged)
+            }
+        }
+    }
+
+    /// Row `row` of an integer or time column, or `None` when it is null or the column holds neither.
+    pub(crate) fn int_at(&self, row: usize) -> Option<i64> {
+        match &self.storage {
+            Storage::Constant(Scalar::I64(n) | Scalar::DateTime(n)) => Some(*n),
+            Storage::Fixed {
+                fixed_type: FixedType::I64 | FixedType::DateTime,
+                buffer,
+                validity,
+            } if validity.is_valid(row) => Some(buffer.as_slice::<i64>()[row]),
+            _ => None,
+        }
+    }
+
+    /// Row `row` of a variable-length column, or `None` when it is null or the column holds no such values.
+    pub(crate) fn bytes_at(&self, row: usize) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Constant(value) => scalar_bytes(value),
+            _ if !self.is_valid(row) => None,
+            _ => self.varlen().ok().map(|v| v.get(row)),
+        }
+    }
+
     /// Row selection: a new column of `indices.len()` rows, row `i` copied from row `indices[i]`. Every index must be
     /// in bounds. The building block of `Batch::gather`, and handles every storage variant.
-    pub fn gather(&self, pool: &mut BufferPool, indices: &[u32]) -> Column {
+    pub(crate) fn gather(&self, pool: &mut BufferPool, indices: &[u32]) -> Column {
         let n = indices.len();
         match &self.storage {
             Storage::Empty(t) => Column::empty(t.clone(), n),
@@ -857,14 +1031,14 @@ impl Column {
             }
 
             Storage::VarLen { var_type, .. } => {
-                let v = self.varlen().expect("VarLen storage matched varlen()");
-                let total: usize = indices.iter().map(|&r| v.row_len(r as usize)).sum();
+                let v = self.sealed_rows().expect("VarLen storage matched sealed_rows()");
+                let total: usize = indices.iter().map(|&r| v.rows.row_len(r as usize)).sum();
                 let mut b = StrBuilder::new(pool, *var_type, n);
                 b.reserve(pool, total);
                 for &r in indices {
                     let r = r as usize;
-                    if v.validity.is_valid(r) {
-                        b.push(v.get(r));
+                    if v.rows.validity.is_valid(r) {
+                        b.push_row(&v, r);
                     } else {
                         b.push_null();
                     }

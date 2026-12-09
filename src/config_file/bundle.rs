@@ -31,7 +31,7 @@ use super::dto::{
     DestinationDto, FileConfig, GrokPatternDto, LookupTableDto, PipelineDto, RouteDto, SchemaDto, SourceDto,
 };
 use super::load::{BundleAt, LoadError};
-use super::{CURRENT_VERSION, LoadedSystem};
+use super::{CURRENT_VERSION, LoadedSystem, upgrade};
 
 /// `system.json`. A key it does not know fails the load, as in every DTO, so a misspelled or retired key cannot run the
 /// default in its place. The key is caught here rather than refused by serde, so the GUI's read keeps the fields it
@@ -260,11 +260,31 @@ fn require(files: &mut dyn FileSet, path: &str) -> Result<Vec<u8>, BundleError> 
         .ok_or_else(|| io_err(path, std::io::ErrorKind::NotFound.into()))
 }
 
-fn read_optional_array<T: DeserializeOwned>(files: &mut dyn FileSet, path: &str) -> Result<Vec<T>, BundleError> {
+/// The array file at `path`, brought from the bundle's version to the current one; empty when there is none. A bundle
+/// with no manifest, such as `shared/`, names no version, so its files take every step.
+fn read_optional_array<T: DeserializeOwned>(
+    files: &mut dyn FileSet,
+    path: &str,
+    version: Option<u32>,
+) -> Result<Vec<T>, BundleError> {
     match files.read(path).map_err(|e| io_err(path, e))? {
-        Some(bytes) => parse_json(path, &bytes),
+        Some(bytes) => array_at(path, version, &bytes).map_err(|source| BundleError::Json {
+            path: path.to_string(),
+            source,
+        }),
         None => Ok(Vec::new()),
     }
+}
+
+/// The array file `path` holds as `bytes`, written at `version`. A current one parses as it is, so an error keeps its
+/// line and column.
+fn array_at<T: DeserializeOwned>(path: &str, version: Option<u32>, bytes: &[u8]) -> Result<Vec<T>, serde_json::Error> {
+    if version == Some(CURRENT_VERSION) {
+        return serde_json::from_slice(bytes);
+    }
+    let mut items: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
+    upgrade::array(path, version.unwrap_or(0), &mut items);
+    serde_json::from_value(serde_json::Value::Array(items))
 }
 
 /// One bundle's files, parsed and not yet validated. Split out from [`load_bundle_from`] so two of them can be merged
@@ -292,7 +312,7 @@ fn read_parts(files: &mut dyn FileSet, at: &str) -> Result<Parts, BundleError> {
         None => None,
     };
     if let Some(m) = &manifest
-        && m.version != CURRENT_VERSION
+        && !upgrade::reads(m.version)
     {
         return Err(BundleError::UnsupportedVersion {
             path: named("system.json"),
@@ -315,13 +335,14 @@ fn read_parts(files: &mut dyn FileSet, at: &str) -> Result<Parts, BundleError> {
         schemas.push(read_per_file(files, "schema", &path, named, |s: &SchemaDto| &s.id)?);
     }
 
+    let version = manifest.as_ref().map(|m| m.version);
     Ok(Parts {
+        sources: read_optional_array(files, "sources.json", version).map_err(|e| at_path(e, at))?,
+        destinations: read_optional_array(files, "destinations.json", version).map_err(|e| at_path(e, at))?,
+        routes: read_optional_array(files, "routes.json", version).map_err(|e| at_path(e, at))?,
+        lookup_tables: read_optional_array(files, "lookup-tables.json", version).map_err(|e| at_path(e, at))?,
+        grok_patterns: read_optional_array(files, GROK_PATTERNS_FILE, version).map_err(|e| at_path(e, at))?,
         manifest,
-        sources: read_optional_array(files, "sources.json").map_err(|e| at_path(e, at))?,
-        destinations: read_optional_array(files, "destinations.json").map_err(|e| at_path(e, at))?,
-        routes: read_optional_array(files, "routes.json").map_err(|e| at_path(e, at))?,
-        lookup_tables: read_optional_array(files, "lookup-tables.json").map_err(|e| at_path(e, at))?,
-        grok_patterns: read_optional_array(files, GROK_PATTERNS_FILE).map_err(|e| at_path(e, at))?,
         schemas,
         pipelines,
     })
@@ -354,7 +375,8 @@ fn assemble_at(
     declared_at: &crate::config_file::DeclaredAt,
 ) -> Result<LoadedSystem, BundleError> {
     let file = FileConfig {
-        version: manifest.version,
+        // `read_parts` refused a version this build does not read, and brought the sources of any other to this one.
+        version: CURRENT_VERSION,
         on_exception: manifest.on_exception,
         name: manifest.name,
         sources: parts.sources,
@@ -365,7 +387,7 @@ fn assemble_at(
         grok_patterns: parts.grok_patterns,
         schemas: parts.schemas,
     };
-    let loaded = super::validate_at(file, declared_at).map_err(BundleError::Load);
+    let loaded = super::validate(file, declared_at).map_err(BundleError::Load);
     match &loaded {
         Ok(system) => tracing::trace!(
             name: "loaded", target: "deploy",
@@ -388,7 +410,7 @@ pub fn load_bundle_dir(root: &Path) -> Result<LoadedSystem, BundleError> {
 /// Read and validate one bundle out of `files`. A relative lookup path in it resolves against `at`, which is where
 /// `files` reads from -- a directory, or a commit.
 #[tracing::instrument(level = "trace", target = "deploy", name = "a bundle load", skip_all, fields(at = %at))]
-pub fn load_bundle_from(files: &mut dyn FileSet, at: &BundleAt) -> Result<LoadedSystem, BundleError> {
+fn load_bundle_from(files: &mut dyn FileSet, at: &BundleAt) -> Result<LoadedSystem, BundleError> {
     let mut parts = read_parts(files, "")?;
     let Some(manifest) = parts.manifest.take() else {
         return Err(io_err("system.json", std::io::ErrorKind::NotFound.into()));
@@ -402,14 +424,14 @@ pub const GROUPS_DIR: &str = "groups";
 pub const SHARED_DIR: &str = "shared";
 
 /// A bundle's section files: each a JSON array of objects keyed by a unique `id`.
-pub const SECTION_FILES: [&str; 5] = [
+pub(crate) const SECTION_FILES: [&str; 5] = [
     "sources.json",
     "destinations.json",
     "routes.json",
     LOOKUP_TABLES_FILE,
     GROK_PATTERNS_FILE,
 ];
-pub const LOOKUP_TABLES_FILE: &str = "lookup-tables.json";
+pub(crate) const LOOKUP_TABLES_FILE: &str = "lookup-tables.json";
 pub const GROK_PATTERNS_FILE: &str = "grok-patterns.json";
 /// The directories of a bundle's per-file objects, one JSON file per object named by `slugify` of its id.
 pub const PIPELINES_DIR: &str = "pipelines";
@@ -433,7 +455,7 @@ pub fn is_safe_group_id(group_id: &str) -> bool {
 }
 
 /// The message an unsafe id is refused with, written once so every caller says the same thing.
-pub fn unsafe_group_id(group_id: &str) -> String {
+fn unsafe_group_id(group_id: &str) -> String {
     format!(
         "unsafe worker group id {group_id:?}: only letters, digits, '-', '_' and '.' are allowed, \
          it may not start with '.', and it must be 1-100 characters"
@@ -443,7 +465,7 @@ pub fn unsafe_group_id(group_id: &str) -> String {
 /// Whether `name` is usable as a secret's name. A name is written into a bundle, listed in the GUI, and bound into
 /// the sealing of its own value, so it has to be stable and unambiguous across all three: one spelling, no
 /// whitespace to lose, and nothing that reads differently in JSON than on screen.
-pub fn is_safe_secret_name(name: &str) -> bool {
+pub(crate) fn is_safe_secret_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && name
@@ -452,7 +474,7 @@ pub fn is_safe_secret_name(name: &str) -> bool {
 }
 
 /// The message an unusable secret name is refused with, written once so every caller says the same thing.
-pub fn unsafe_secret_name(name: &str) -> String {
+pub(crate) fn unsafe_secret_name(name: &str) -> String {
     format!(
         "unusable secret name {name:?}: only letters, digits, '-', '_' and '.' are allowed, \
          and it must be 1-100 characters"
@@ -637,15 +659,31 @@ fn kind_file(kind: &str) -> &'static str {
 pub struct RawBundle {
     pub file: FileConfig,
     pub unreadable: Vec<(String, String)>,
+    /// The version the bundle's files were written at, which a save that writes `system.json` alone keeps. When no
+    /// manifest names one, it is the oldest version this build reads, since every upgrade step leaves what is already
+    /// current as it is.
+    pub files_at: u32,
+}
+
+impl RawBundle {
+    /// `file` as a bundle that reads whole, written at this build's version.
+    pub fn current(file: FileConfig) -> RawBundle {
+        RawBundle {
+            file,
+            unreadable: Vec::new(),
+            files_at: CURRENT_VERSION,
+        }
+    }
 }
 
 fn read_array_lenient<T: DeserializeOwned>(
     files: &mut dyn FileSet,
     path: &str,
+    version: Option<u32>,
     unreadable: &mut Vec<(String, String)>,
 ) -> Vec<T> {
     match files.read(path) {
-        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+        Ok(Some(bytes)) => match array_at(path, version, &bytes) {
             Ok(v) => v,
             Err(e) => {
                 unreadable.push((path.to_string(), format!("invalid JSON: {e}")));
@@ -660,8 +698,10 @@ fn read_array_lenient<T: DeserializeOwned>(
     }
 }
 
-/// Read a bundle without discarding a file because another one is broken. For the GUI's reads only; a deployment
-/// loads through `load_group_dir`, which is all-or-nothing.
+/// Read a bundle without discarding a file because another one is broken. Each file is brought from the version its
+/// manifest names up to this build's; a bundle with no manifest takes every step. A file that does not load, and a
+/// manifest that names a version this build does not read, are listed in `unreadable` with their errors. A
+/// deployment loads through `load_group_dir`, which is all-or-nothing.
 pub fn read_raw_from(files: &mut dyn FileSet) -> RawBundle {
     let mut unreadable = Vec::new();
 
@@ -669,10 +709,12 @@ pub fn read_raw_from(files: &mut dyn FileSet) -> RawBundle {
     // and so can one of a version this build does not read, which is otherwise the one problem validation reports.
     let mut on_exception = None;
     let mut name = None;
+    let mut written_at = None;
     let version = match files.read("system.json") {
         Ok(Some(bytes)) => match serde_json::from_slice::<Manifest>(&bytes) {
             Ok(m) => {
-                if m.version != CURRENT_VERSION {
+                written_at = Some(m.version);
+                if !upgrade::reads(m.version) {
                     let unsupported = LoadError::UnsupportedVersion(m.version).to_string();
                     unreadable.push(("system.json".to_string(), unsupported));
                 }
@@ -695,16 +737,17 @@ pub fn read_raw_from(files: &mut dyn FileSet) -> RawBundle {
         }
     };
 
-    let sources = read_array_lenient(files, "sources.json", &mut unreadable);
-    let destinations = read_array_lenient(files, "destinations.json", &mut unreadable);
-    let routes = read_array_lenient(files, "routes.json", &mut unreadable);
-    let lookup_tables = read_array_lenient(files, "lookup-tables.json", &mut unreadable);
-    let grok_patterns = read_array_lenient(files, GROK_PATTERNS_FILE, &mut unreadable);
+    let sources = read_array_lenient(files, "sources.json", written_at, &mut unreadable);
+    let destinations = read_array_lenient(files, "destinations.json", written_at, &mut unreadable);
+    let routes = read_array_lenient(files, "routes.json", written_at, &mut unreadable);
+    let lookup_tables = read_array_lenient(files, "lookup-tables.json", written_at, &mut unreadable);
+    let grok_patterns = read_array_lenient(files, GROK_PATTERNS_FILE, written_at, &mut unreadable);
 
     let pipelines = read_per_file_lenient(files, PIPELINES_DIR, files_under::pipelines, &mut unreadable);
     let schemas = read_per_file_lenient(files, SCHEMAS_DIR, files_under::schemas, &mut unreadable);
 
     RawBundle {
+        files_at: written_at.unwrap_or(upgrade::OLDEST_VERSION),
         file: FileConfig {
             version,
             on_exception,
@@ -751,10 +794,10 @@ fn read_per_file_lenient<T: DeserializeOwned>(
 /// `FileSet`'s listings as plain functions, so a lenient read can be handed one.
 mod files_under {
     use super::FileSet;
-    pub fn pipelines(files: &mut dyn FileSet) -> std::io::Result<Vec<String>> {
+    pub(crate) fn pipelines(files: &mut dyn FileSet) -> std::io::Result<Vec<String>> {
         files.pipeline_paths()
     }
-    pub fn schemas(files: &mut dyn FileSet) -> std::io::Result<Vec<String>> {
+    pub(crate) fn schemas(files: &mut dyn FileSet) -> std::io::Result<Vec<String>> {
         files.schema_paths()
     }
 }
@@ -823,11 +866,11 @@ fn to_json_bytes<T: Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec_pretty(v).expect("a config_file DTO always serializes")
 }
 
-/// `system.json` for `file`: everything a bundle holds outside its own sections. The GUI's per-section save writes
-/// this too, so the manifest has one writer.
-pub fn manifest_bytes(file: &FileConfig) -> Vec<u8> {
+/// `system.json` for `file`: everything a bundle holds outside its own sections, and `files_at`, the version the
+/// files beside it are written at. The GUI's per-section save writes this too, so the manifest has one writer.
+pub fn manifest_bytes(file: &FileConfig, files_at: u32) -> Vec<u8> {
     to_json_bytes(&Manifest {
-        version: file.version,
+        version: files_at,
         on_exception: file.on_exception.clone(),
         name: file.name.clone(),
         unknown: BTreeMap::new(),
@@ -838,7 +881,7 @@ pub fn manifest_bytes(file: &FileConfig) -> Vec<u8> {
 /// a directory or committed into a tree. The inverse of `load_bundle_dir`'s split, over the config as authored.
 pub fn bundle_files(file: &FileConfig) -> Result<Vec<(String, Vec<u8>)>, BundleError> {
     let mut files = vec![
-        ("system.json".to_string(), manifest_bytes(file)),
+        ("system.json".to_string(), manifest_bytes(file, CURRENT_VERSION)),
         ("sources.json".to_string(), to_json_bytes(&file.sources)),
         ("destinations.json".to_string(), to_json_bytes(&file.destinations)),
         ("routes.json".to_string(), to_json_bytes(&file.routes)),
@@ -951,7 +994,7 @@ mod tests {
                 .sources
                 .iter()
                 .map(|s| match &s.kind {
-                    crate::plan::topology::SourceKind::Kafka(k) => k.group_id.as_str(),
+                    crate::io::settings::SourceKind::Kafka(k) => k.group_id.as_str(),
                     _ => unreachable!(),
                 })
                 .collect();
@@ -1210,6 +1253,49 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A version 1 bundle's sources load as this version's, in the strict read and the lenient one. Its manifest,
+    /// written alone, stays at version 1, since the files beside it are.
+    #[test]
+    fn a_version_1_bundle_loads_as_the_current_version() {
+        let dir = temp_dir("version-1");
+        std::fs::write(dir.join("system.json"), br#"{"version":1}"#).unwrap();
+        std::fs::write(
+            dir.join("sources.json"),
+            br#"[{"id":"fw","type":"syslogReceiver","port":6514,"allowFrom":["10.0.0.0/8"]}]"#,
+        )
+        .unwrap();
+        let is_syslog = |s: &SourceDto| {
+            matches!(&s.kind, super::super::dto::SourceKindDto::SocketReceiver(r)
+                if r.framing.framing == Some(super::super::dto::FramingDto::Syslog))
+        };
+        let system = load_bundle_dir(&dir).unwrap();
+        assert_eq!(system.topology.sources.len(), 1);
+        let raw = read_raw_from(&mut DirFileSet { root: &dir });
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        assert!(is_syslog(&raw.file.sources[0]), "{:?}", raw.file.sources[0]);
+        assert_eq!(raw.file.version, CURRENT_VERSION);
+        let written: serde_json::Value = serde_json::from_slice(&manifest_bytes(&raw.file, raw.files_at)).unwrap();
+        assert_eq!(written["version"], 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The lenient read brings a version 2 bundle's destinations to this version, as the deployment's read does.
+    #[test]
+    fn a_lenient_read_upgrades_an_older_bundle_s_destinations() {
+        let dir = temp_dir("raw-version-2-destinations");
+        std::fs::write(dir.join("system.json"), br#"{"version":2}"#).unwrap();
+        std::fs::write(
+            dir.join("destinations.json"),
+            br#"[{"id":"d","type":"http","url":"https://intake.example/","compression":"gzip","compressionLevel":9}]"#,
+        )
+        .unwrap();
+        let raw = read_raw_from(&mut DirFileSet { root: &dir });
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        let read = serde_json::to_value(&raw.file.destinations[0]).unwrap();
+        assert_eq!(read["compressionLevel"], 3, "{read}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The lenient read names the manifest as the file that does not load, and reads the rest as the current
     /// version, so the GUI shows the bundle beside the one file to fix.
     #[test]
@@ -1380,7 +1466,7 @@ mod tests {
             schemas: vec![],
         };
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("system.json"), manifest_bytes(&file)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&file, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert!(raw.unreadable.is_empty());
         assert_eq!(raw.file.on_exception, Some(exceptions));
@@ -1404,17 +1490,17 @@ mod tests {
             schemas: vec![],
         };
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("system.json"), manifest_bytes(&file)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&file, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert!(raw.unreadable.is_empty());
         assert_eq!(raw.file.name.as_deref(), Some("Order Processing"));
 
         let unnamed = FileConfig { name: None, ..file };
-        std::fs::write(dir.join("system.json"), manifest_bytes(&unnamed)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&unnamed, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert_eq!(raw.file.name, None, "no name was set, so none is invented on load");
         assert!(
-            !String::from_utf8_lossy(&manifest_bytes(&unnamed)).contains("name"),
+            !String::from_utf8_lossy(&manifest_bytes(&unnamed, CURRENT_VERSION)).contains("name"),
             "an absent name is not written either"
         );
         std::fs::remove_dir_all(&dir).ok();

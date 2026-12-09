@@ -12,6 +12,7 @@
     { id: 'settings', title: 'Settings' },
     { id: 'fields-it-gives', title: 'Fields it gives' },
     { id: 'how-it-works', title: 'How it works' },
+    { id: 'when-it-reads', title: 'When it reads a file' },
     { id: 'verify', title: 'Verify' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'see-also', title: 'See also' },
@@ -31,7 +32,7 @@
   </p>
   <p>
     The source finds files by listing the directory every poll interval. It reads a file once two
-    listings in a row find it unchanged, since an upload to it may still be under way. Only one
+    listings in a row find it the same, since an upload to it may still be under way. Only one
     worker of each group reads this source at a time.
   </p>
 
@@ -44,7 +45,7 @@
   <ProductScreenshot
     source="sftp-source-form"
     height={3000}
-    crop={{ x: 608, y: 458, width: 1664, height: 2084 }}
+    crop={{ x: 608, y: 392, width: 1664, height: 2216 }}
     alt="The SFTP form on the Sources page: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
     caption="The same source in the Sources page's add dialog, before you pick its private key."
   />
@@ -88,8 +89,8 @@
     subdirectory that may hold a path starting with <code>prefix</code>. It reads regular files
     only: it skips a link. A file's version is its size and modification time. The source reads a
     file it finds new or changed once the next listing finds it the same, and reads it again whole
-    if it changes after that. The source does not see a rewrite to the same size within the same
-    second as a change.
+    if it changes after that. <code>readWhen</code> sets another wait. The source does not see a rewrite
+    to the same size within the same second as a change.
   </p>
   <p>
     The source decompresses a gzip, zstd, framed snappy or framed lz4 file first and reads any other
@@ -140,9 +141,12 @@
   </p>
   <h3>Start</h3>
   <p>
-    <code>start</code> <code>everything</code> reads every file the first listing finds.
-    <code>new</code> records what the first listing finds as read, and reads only what arrives or
-    changes after it. It needs <code>afterCommit</code> <code>keep</code>.
+    <code>start</code> says what the source reads first. <code>everything</code> reads every file
+    its first listing finds. <code>new</code> reads only files that arrive or change after the source
+    first starts. After a restart, it also reads those that arrived while it was stopped. It goes by each
+    file's modification time on the server. It skips a file whose time is before the source start time,
+    even a file that arrives later. Such a file is, for example, one copied in with its original time
+    kept.
   </p>
   <p>
     The source's progress belongs to its name and to its user, host, port, directory and prefix.
@@ -159,11 +163,65 @@
     pinned. The source refuses a server offering any other key before it signs in.
   </p>
 
+  <h2 id="when-it-reads">When it reads a file</h2>
+  <p>
+    A file read while it is still being written is read only in part. <code>readWhen</code> sets how the
+    source waits for the writer to finish. Pick it by how files are written:
+  </p>
+  <table>
+    <thead
+      ><tr
+        ><th scope="col"><code>readWhen</code></th><th scope="col">Pick it when</th><th scope="col"
+          >Reads a file</th
+        ><th scope="col">Trade-off</th></tr
+      ></thead
+    >
+    <tbody>
+      <tr
+        ><td><code>unchanged</code>, the default</td><td
+          >The writer may still be writing when a listing runs.</td
+        ><td
+          >Once two listings in a row find it the same: one to two poll intervals after its last
+          write.</td
+        ><td
+          >Every new file waits for a second listing, even one written long ago. The source
+          remembers at most 10,000 waiting files. More wait for later listings.</td
+        ></tr
+      >
+      <tr
+        ><td><code>immediately</code></td><td
+          >The writer uploads each file whole, or writes it under another name and renames it into
+          place when done.</td
+        ><td>At the first listing that shows it.</td><td
+          >A file still being written is read only in part.</td
+        ></tr
+      >
+      <tr
+        ><td><code>settled</code></td><td
+          >As for <code>unchanged</code>, when more than 10,000 new files can wait at once.</td
+        ><td
+          >Once a poll interval has passed since its modification time, so a file written long ago
+          is read at the first listing.</td
+        ><td
+          >A file still being written is read if the server's clock is a poll interval or more
+          behind the worker's.</td
+        ></tr
+      ></tbody
+    >
+  </table>
+  <p>
+    With <code>unchanged</code> or <code>settled</code>, a writer that pauses in the middle of a
+    file for a poll interval or more looks finished. Set <code>pollIntervalSecs</code> above the longest
+    pause. Every read then waits longer.
+  </p>
+
   <h2 id="verify">Verify</h2>
   <p>
     Upload a file with a line you can recognize to the directory, under the prefix, then find that
-    line at the destination once the next two listings have passed. With <code>delete</code> the
-    file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
+    line at the destination once the source has read it, within two poll intervals. With <code
+      >delete</code
+    >
+    the file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
   </p>
   <p>
     On the Sources page, the <strong>worker</strong> column names the worker holding the source, and
@@ -193,8 +251,9 @@
     </dd>
     <dt><strong>Nothing arrives</strong></dt>
     <dd>
-      The source reads a file only once two listings in a row find it the same, so allow two poll
-      intervals. Check that the file's path under <code>directory</code> starts with
+      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
+      file, so allow two poll intervals. Check that the file's path under <code>directory</code>
+      starts with
       <code>prefix</code>, and the worker log for the reason a listing failed. With
       <code>keep</code>, a subdirectory under the prefix that the user may not read fails the whole
       listing; with <code>delete</code> or

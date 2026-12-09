@@ -13,11 +13,12 @@
   a fetch, a search box, the group filter and a click.
 -->
 <script lang="ts">
+  import Ticked from './Ticked.svelte';
   import Button, { BUSY } from './Button.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { store, stored } from './stored';
+  import { escapeTaken } from './escape';
   import PageHeader from './PageHeader.svelte';
   import {
     getConfig,
@@ -80,7 +81,8 @@
     sharedCopies,
     statsHash,
     chartRange,
-    DEFAULT_CHART_RANGE,
+    lastChartRange,
+    rememberChartRange,
     survivors,
     cardKey,
     objectCount,
@@ -104,6 +106,7 @@
   import type { State } from './stateGlyphs';
   import { canEdit, mayCapture } from './access';
   import { newRouteHash } from './nav';
+  import { Polled } from './poll.svelte';
 
   /** The selected node and which tab of its panel shows. Read from the route (`App.svelte`)
    * rather than held here, so selecting one is a link and the back button undoes it. */
@@ -235,32 +238,29 @@
     );
   }
 
-  /** Bumped by every poll, so a slow one cannot land over a newer one's readings. */
-  let pollSeq = 0;
-  async function poll() {
+  async function readMeasurements() {
     const round = layoutRound;
-    const seq = ++pollSeq;
-    try {
-      // A stream is reported as workers beat, so the gaps refresh with the readings.
-      const [m, streams] = await Promise.all([
-        getMapMeasurements(),
-        streamsIn(SHARED_SCOPE).catch(() => null),
-      ]);
-      if (!m.ok || round !== layoutRound || seq !== pollSeq) return;
-      measurements = m;
-      if (streams) unmatched = streams;
-      readAt = Date.now();
-      if (m.commit && mapResult?.commit && m.commit !== mapResult.commit) topologyChanged = true;
-      // A warning that comes or goes on a shared object no line touches adds or drops a card.
-      const now = mapResult?.ok ? usedNodes(mapResult.nodes, allEdges, drawn) : nodes;
-      if (now.length !== nodes.length || now.some((n, i) => n !== nodes[i])) topologyChanged = true;
-      // A problem that comes or goes moves its object into or out of a stack.
-      const listed = listedKeys();
-      if (listed.size !== layoutListed.size || [...listed].some((k) => !layoutListed.has(k)))
-        topologyChanged = true;
-    } catch {
-      // The last readings stay on screen, and their age says how old they are.
-    }
+    // A stream is reported as workers beat, so the gaps refresh with the readings.
+    const [m, streams] = await Promise.all([
+      getMapMeasurements(),
+      streamsIn(SHARED_SCOPE).catch(() => null),
+    ]);
+    return { round, m, streams };
+  }
+
+  function adoptMeasurements({ round, m, streams }: Awaited<ReturnType<typeof readMeasurements>>) {
+    if (!m.ok || round !== layoutRound) return;
+    measurements = m;
+    if (streams) unmatched = streams;
+    readAt = Date.now();
+    if (m.commit && mapResult?.commit && m.commit !== mapResult.commit) topologyChanged = true;
+    // A warning that comes or goes on a shared object no line touches adds or drops a card.
+    const now = mapResult?.ok ? usedNodes(mapResult.nodes, allEdges, drawn) : nodes;
+    if (now.length !== nodes.length || now.some((n, i) => n !== nodes[i])) topologyChanged = true;
+    // A problem that comes or goes moves its object into or out of a stack.
+    const listed = listedKeys();
+    if (listed.size !== layoutListed.size || [...listed].some((k) => !layoutListed.has(k)))
+      topologyChanged = true;
   }
 
   /** Redraws at the commit the branch is at now, keeping the selection, search and fold. */
@@ -271,13 +271,11 @@
     updating = false;
   }
 
+  // A failed read keeps the last readings on screen, with their age shown.
+  new Polled(readMeasurements, { every: () => pollMs, wait: true, apply: adoptMeasurements });
   $effect(() => {
-    const id = setInterval(poll, pollMs);
     const tick = setInterval(() => (now = Date.now()), 1000);
-    return () => {
-      clearInterval(id);
-      clearInterval(tick);
-    };
+    return () => clearInterval(tick);
   });
 
   /** Where a node's own editor is -- `kind` and its author id are all it takes, so this also
@@ -671,20 +669,12 @@
   /** The charts' range the last panel showed, so the next one opens on it too. Kept in this
    * browser between visits; a link that names a range still wins, and one that names none, from
    * another page, keeps it. */
-  const RANGE_KEY = 'smeltr.map.chartRange';
-  let lastRange = $state(storedRange());
-  function storedRange(): string {
-    try {
-      return chartRange(stored(RANGE_KEY) ?? undefined).range;
-    } catch {
-      return DEFAULT_CHART_RANGE;
-    }
-  }
+  let lastRange = $state(lastChartRange().range);
   $effect(() => {
     if (!stats || stats.stack || stats.range === undefined) return;
     const shown = chartRange(stats.range).range;
     lastRange = shown;
-    store(RANGE_KEY, shown);
+    rememberChartRange(shown);
   });
 
   /** The link to an object's panel, as wide as the open one is, so moving on from a widened panel
@@ -794,13 +784,10 @@
     if (stats && !(e.target as Element).closest('.node')) location.hash = '#/map';
   }
 
-  /** Escape narrows a widened panel, then clears the selection, unless a field or the search box
-   * is taking the key. */
+  /** Escape narrows a widened panel, then clears the selection, unless a field, a dialog or a
+   * popover is taking the key. */
   function onWindowKey(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || !stats || e.defaultPrevented) return;
-    // An open help popover takes this Escape for itself.
-    if (document.querySelector(':popover-open')) return;
-    if ((e.target as Element).closest('input, textarea, select, [contenteditable]')) return;
+    if (e.key !== 'Escape' || !stats || e.defaultPrevented || escapeTaken(e)) return;
     location.hash = wide && selected ? hashOf(selected, panelTab, lastRange, false) : '#/map';
   }
 
@@ -899,9 +886,9 @@
             <li>
               {#if link}
                 <a class="link" href={link.hash}>{link.label}</a>
-                <span> &mdash; {message}</span>
+                <span> &mdash; <Ticked text={message} /></span>
               {:else}
-                {message}
+                <Ticked text={message} />
               {/if}
             </li>
           {/each}
@@ -1001,7 +988,7 @@
                   {#snippet rest(left)}
                     <ul class="problems">
                       {#each left as message}
-                        <li>{message}</li>
+                        <li><Ticked text={message} /></li>
                       {/each}
                     </ul>
                   {/snippet}

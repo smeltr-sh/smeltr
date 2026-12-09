@@ -19,6 +19,9 @@
 //!
 //! The authority is written once and kept; losing `ca-key.pem` means a new authority and a visit to every worker.
 
+use crate::core::time::millis;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,8 +31,8 @@ use rcgen::{
 };
 use time::OffsetDateTime;
 
-use super::private_file;
 use super::store::{Issued, Kept, Store};
+use crate::disk::{self, Readers, write_whole};
 
 /// The authority's certificate. The file an operator copies to every worker.
 pub const CA_CERT: &str = "ca.pem";
@@ -55,7 +58,7 @@ const AUTHORITY_SUBJECT: &str = "smeltr leader certificate authority";
 
 /// The entry of the certificate list this leader issues itself, for the names it is reached by. Served unless an
 /// admin chooses another, and served in place of one a start cannot serve.
-pub const OWN_ENTRY: &str = "leader";
+pub(crate) const OWN_ENTRY: &str = "leader";
 
 /// How long before an authority expires a rotation stops waiting for the fleet.
 ///
@@ -106,7 +109,7 @@ pub struct Entry {
 /// Where the list cannot hold the leader's own entry because the secrets encryption key is lost, a start serves a
 /// certificate it issues and holds in memory only, so an admin can reach the page that regenerates the key.
 pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[String]) -> Result<Materials, String> {
-    private_file::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    disk::create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     recover_rotation(dir)?;
     let _replacing = changing();
     let (own, authority_created) = match own_entry(dir, &sans, validity) {
@@ -198,7 +201,7 @@ fn serve_temporary(dir: &Path, sans: &[String], validity: Duration, failed: Stri
 
 /// The certificate [`serve_temporary`] holds, if it holds one.
 fn temporary(dir: &Path) -> Option<Temporary> {
-    let held = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = GENERATIONS.lock();
     held.as_ref()
         .and_then(|all| all.get(dir))
         .and_then(|held| held.temporary.clone())
@@ -207,7 +210,7 @@ fn temporary(dir: &Path) -> Option<Temporary> {
 /// What an admin is told while the list entry this leader serves is not what its socket presents, since the start
 /// that found it could not serve it: why, and what to do. Cleared by the next replacement of what is served.
 pub fn unserved(dir: &Path) -> Option<String> {
-    let held = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = GENERATIONS.lock();
     held.as_ref()
         .and_then(|all| all.get(dir))
         .and_then(|held| held.unserved.clone())
@@ -218,20 +221,18 @@ pub fn unserved(dir: &Path) -> Option<String> {
 pub fn read_list(dir: &Path, list: std::sync::Arc<Store>) {
     LISTS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert(dir.to_path_buf(), list);
 }
 
 /// Per directory, the certificate list its entries come from. A process holding several leaders, as a test binary
 /// does, holds one each.
-static LISTS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::sync::Arc<Store>>>> =
-    std::sync::Mutex::new(None);
+static LISTS: crate::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::sync::Arc<Store>>>> =
+    crate::sync::Mutex::new(None);
 
 fn list_of(dir: &Path) -> Result<std::sync::Arc<Store>, String> {
     LISTS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|all| all.get(dir).cloned())
         .ok_or_else(|| format!("no certificate list is open for {}", dir.display()))
@@ -330,7 +331,7 @@ fn own_current(dir: &Path, issued: &Issued) -> Result<Entry, String> {
     let (entry, stored, key) = own_newest(dir)?;
     let signing = authority_held(dir)?.2.fingerprint;
     let described = describe_each(stored.as_bytes(), "the certificate")?;
-    if let Some(due) = super::warnings::issued_due(&described, &signing, super::warnings::now_millis()) {
+    if let Some(due) = super::warnings::issued_due(&described, &signing, now_millis()) {
         return Err(format!("{OWN_ENTRY:?} is due: {due:?}"));
     }
     check_supplied(
@@ -346,7 +347,7 @@ fn own_current(dir: &Path, issued: &Issued) -> Result<Entry, String> {
 /// The newest version of the leader's own entry, with its chain as stored and its private key.
 fn own_newest(dir: &Path) -> Result<(Entry, String, String), String> {
     let list = list_of(dir)?;
-    let (version, chain, key) = super::newest_certificate(list.as_ref(), OWN_ENTRY)
+    let (version, chain, key) = super::certificates::newest_certificate(list.as_ref(), OWN_ENTRY)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the certificate list holds no {OWN_ENTRY:?} this leader can open"))?;
     let (_, ca) = split_root(chain.as_bytes(), b"")?
@@ -382,7 +383,7 @@ fn issue_own(dir: &Path, issued: &Issued) -> Result<(), String> {
 /// A certificate this leader's authority issues for `names`, as a chain ending at that root and its private key,
 /// both PEM. For an entry of the certificate list, which a receiver serves and a client presents, so it permits
 /// both server and client authentication. Never outlives the authority.
-pub fn issue(dir: &Path, names: Vec<String>, validity: Duration) -> Result<(String, String), String> {
+pub(crate) fn issue(dir: &Path, names: Vec<String>, validity: Duration) -> Result<(String, String), String> {
     let _reading = changing();
     issue_held(dir, names, validity, "those names cannot be put in a certificate")
 }
@@ -413,7 +414,7 @@ fn issue_held(dir: &Path, names: Vec<String>, validity: Duration, unusable: &str
 }
 
 /// The fingerprint of the root [`issue`] signs under now: after a rotation's cutover, the incoming one.
-pub fn signing_root_fingerprint(dir: &Path) -> Result<String, String> {
+pub(crate) fn signing_root_fingerprint(dir: &Path) -> Result<String, String> {
     let _reading = changing();
     Ok(authority_held(dir)?.2.fingerprint)
 }
@@ -422,7 +423,7 @@ pub fn signing_root_fingerprint(dir: &Path) -> Result<String, String> {
 fn authority_held(dir: &Path) -> Result<(Vec<u8>, String, Described), String> {
     let ca_cert_path = dir.join(CA_CERT);
     let ca_key_path = dir.join(CA_KEY);
-    private_file::check(&ca_key_path, "the certificate authority's private key")?;
+    disk::check_private(&ca_key_path, "the certificate authority's private key")?;
     let ca_pem = std::fs::read(&ca_cert_path).map_err(|e| format!("{}: {e}", ca_cert_path.display()))?;
     let ca_key_pem = std::fs::read_to_string(&ca_key_path).map_err(|e| format!("{}: {e}", ca_key_path.display()))?;
     // The root this leader signs with, not the file's first. A rotation leaves two in there, and reading the
@@ -500,7 +501,7 @@ pub fn dir_of(data_dir: &Path) -> std::path::PathBuf {
 /// An upload and a withdrawal move whole directories. A reader between those moves can pair one set's authority
 /// with another's certificate and conclude that neither vouches for the other. A leader holds its data directory
 /// alone (`leader::lock`), so one lock in this process covers every reader and writer of it.
-static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CHANGING: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Which state of a TLS directory's files is on disk, and which one the socket serving them loaded.
 ///
@@ -518,7 +519,7 @@ static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///
 /// A directory nothing has replaced has no entry and agrees: a leader serving plain HTTP replaces nothing and
 /// builds no socket, and needs nothing to notice that it has no socket at all.
-static GENERATIONS: std::sync::Mutex<Option<Generations>> = std::sync::Mutex::new(None);
+static GENERATIONS: crate::sync::Mutex<Option<Generations>> = crate::sync::Mutex::new(None);
 
 type Generations = std::collections::HashMap<PathBuf, Held>;
 
@@ -543,14 +544,14 @@ struct Temporary {
 
 /// The state of `dir` on disk, and the state of it the socket loaded.
 fn generations(dir: &Path) -> (u64, u64) {
-    let held = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = GENERATIONS.lock();
     held.as_ref()
         .and_then(|all| all.get(dir))
         .map_or((0, 0), |held| (held.disk, held.socket))
 }
 
 fn with_generations<T>(dir: &Path, change: impl FnOnce(&mut Held) -> T) -> T {
-    let mut held = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = GENERATIONS.lock();
     change(
         held.get_or_insert_with(Default::default)
             .entry(dir.to_path_buf())
@@ -627,7 +628,7 @@ pub fn on_reload(reload: impl Fn(&Path) + Send + Sync + 'static) {
 
 /// Makes the socket serving `dir` take what is on disk. Does nothing where nothing registered a way to, which is
 /// a leader serving plain HTTP and having no socket to reload.
-pub fn reload(dir: &Path) {
+pub(crate) fn reload(dir: &Path) {
     if let Some(reload) = RELOAD.get() {
         reload(dir);
     }
@@ -660,8 +661,8 @@ fn replaced_what_is_served(dir: &Path) {
     reload(dir);
 }
 
-fn changing() -> std::sync::MutexGuard<'static, ()> {
-    CHANGING.lock().unwrap_or_else(|e| e.into_inner())
+fn changing() -> crate::sync::MutexGuard<'static, ()> {
+    CHANGING.lock()
 }
 
 /// Whether a certificate of this leader's own is on disk, or a list entry is named to serve.
@@ -673,7 +674,7 @@ fn changing() -> std::sync::MutexGuard<'static, ()> {
 /// folded into `false`. `exists()` makes that same fold, and a caller reading its `false` as "no certificate" would
 /// mint an enrollment code naming no root, or spend one that names none, for a leader a moment's read failure never
 /// actually asked.
-pub fn has_own_material(dir: &Path) -> Result<bool, String> {
+pub(crate) fn has_own_material(dir: &Path) -> Result<bool, String> {
     for name in [CA_CERT, SERVED] {
         let path = dir.join(name);
         if path.try_exists().map_err(|e| format!("{}: {e}", path.display()))? {
@@ -689,7 +690,7 @@ pub fn has_own_material(dir: &Path) -> Result<bool, String> {
 /// replacement takes. Asked apart, a caller can be handed the certificate from before a cutover and the rotation
 /// from after it -- `None` where a moment ago it was `Some` -- and a root read that way is one this leader had
 /// already stopped signing under by the time it was named.
-pub fn current_and_rotation(dir: &Path) -> Result<(Materials, Option<Rotation>), String> {
+pub(crate) fn current_and_rotation(dir: &Path) -> Result<(Materials, Option<Rotation>), String> {
     let _reading = changing();
     Ok((current_held(dir)?, rotation(dir)?))
 }
@@ -860,7 +861,7 @@ fn write_served(dir: &Path, entry: &Entry) -> Result<(), String> {
     replaced_what_is_served(dir);
     let path = dir.join(SERVED);
     let json = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?;
-    write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Everything a list entry has to satisfy to be served. Run when it is chosen, and again at every start and at a
@@ -995,7 +996,7 @@ pub struct Rotation {
     pub incoming: String,
     /// The root still being served, so a caller can say which of the two in the bundle is which without matching
     /// keys to certificates itself.
-    pub outgoing: String,
+    outgoing: String,
     pub started_millis: i64,
     /// When this leader signs under the incoming root whatever the fleet has reported. An operator rotating the
     /// leader's own authority sets it, because only they know how long their workers take to come round, and
@@ -1008,7 +1009,7 @@ pub struct Rotation {
     pub installs: Installs,
     /// The list entry the cutover serves, for [`Installs::Supplied`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<Entry>,
+    pub(crate) entry: Option<Entry>,
 }
 
 /// What cutting over puts in force. The overlap before it, and the recovery around it, do not depend on this.
@@ -1101,10 +1102,16 @@ pub fn rotation_may_begin(dir: &Path, installs: Installs) -> Result<(), Refused>
 /// Mints the incoming authority and publishes it beside the outgoing one, changing nothing about what is served.
 ///
 /// `deadline_millis` is when [`cut_over_if_due`] stops waiting for the fleet.
-pub fn begin_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i64) -> Result<Rotation, String> {
+///
+/// `Refused::Conflict` is a rotation that may not begin, and `Refused::Unavailable` one that failed to.
+pub fn begin_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
     let _changing = changing();
-    rotation_may_begin(dir, Installs::NextKey).map_err(|e| e.message().to_string())?;
+    rotation_may_begin(dir, Installs::NextKey)?;
+    mint_rotation(dir, validity, deadline_millis, now_ms).map_err(Refused::Unavailable)
+}
 
+/// What [`begin_rotation`] does once a rotation may begin. Its `Err` is the file or key step that failed.
+fn mint_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i64) -> Result<Rotation, String> {
     let ca_cert_path = dir.join(CA_CERT);
     let ca_key_path = dir.join(CA_KEY);
     let serving = std::fs::read(&ca_cert_path).map_err(|e| format!("{}: {e}", ca_cert_path.display()))?;
@@ -1122,7 +1129,7 @@ pub fn begin_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_
     // nothing left to cut over to. `SMELTR_LEADER_CA_VALIDITY` goes down to a day, so a fortnight's wait is a
     // reachable way to ask for both.
     // Short of either expiry rather than up to it, by [`CUTOVER_MARGIN`].
-    let margin = CUTOVER_MARGIN.as_millis() as i64;
+    let margin = millis(CUTOVER_MARGIN);
     let deadline_millis = deadline_millis
         .min(outgoing.not_after_millis - margin)
         .min(incoming.not_after_millis - margin)
@@ -1142,7 +1149,7 @@ pub fn begin_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_
     // recoverable, and [`recover`] is where each is put right: a key nothing claims is removed, and an intent
     // whose root never reached `ca.pem` puts it there from the copy it carries.
     let next_key_path = dir.join(NEXT_CA_KEY);
-    private_file::replace(&next_key_path, key.serialize_pem().as_bytes())
+    write_whole(&next_key_path, key.serialize_pem().as_bytes(), Readers::Owner)
         .map_err(|e| format!("{}: {e}", next_key_path.display()))?;
     if let Err(e) = open(dir, &state, now_ms) {
         // A rotation whose root reached no file is one nothing can finish: promoting its key would leave
@@ -1196,7 +1203,7 @@ fn switch_deadline(
     incoming_root: &Described,
     now_ms: i64,
 ) -> Result<i64, String> {
-    let margin = CUTOVER_MARGIN.as_millis() as i64;
+    let margin = millis(CUTOVER_MARGIN);
     let served = describe(served, "the certificate")?;
     let incoming = describe(incoming_chain, "the incoming certificate")?;
     Ok((served.not_after_millis - margin)
@@ -1217,7 +1224,7 @@ fn latest_deadline_held(dir: &Path, state: &Rotation) -> Result<i64, String> {
     let incoming = describe(state.incoming_pem.as_bytes(), "the incoming authority")?;
     match state.installs {
         Installs::NextKey => {
-            let margin = CUTOVER_MARGIN.as_millis() as i64;
+            let margin = millis(CUTOVER_MARGIN);
             let outgoing = signing_root(&materials.ca_pem, &materials.served)?;
             Ok((outgoing.not_after_millis - margin).min(incoming.not_after_millis - margin))
         }
@@ -1239,10 +1246,8 @@ fn incoming_chain(dir: &Path, state: &Rotation) -> Result<Vec<u8>, String> {
 ///
 /// A time already past is refused rather than taken as "now": cutting over at once is its own act, and an
 /// operator asks for it by name.
-pub fn deadline_may_move(dir: &Path, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
-    let state = rotation(dir)
-        .map_err(Refused::Unavailable)?
-        .ok_or_else(|| Refused::Conflict("no rotation is open, so there is no cutover to move.".to_string()))?;
+pub fn deadline_may_move(dir: &Path, incoming: &str, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
+    let state = rotation_named(dir, incoming)?;
     if deadline_millis <= now_ms {
         return Err(Refused::Conflict(
             "that time has passed. Pick a later one, or cut over now.".to_string(),
@@ -1258,9 +1263,9 @@ pub fn deadline_may_move(dir: &Path, deadline_millis: i64, now_ms: i64) -> Resul
 }
 
 /// Moves the open rotation's deadline, which [`cut_over_if_due`] reads afresh each time it asks.
-pub fn set_deadline(dir: &Path, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
+pub fn set_deadline(dir: &Path, incoming: &str, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
     let _changing = changing();
-    let mut state = deadline_may_move(dir, deadline_millis, now_ms)?;
+    let mut state = deadline_may_move(dir, incoming, deadline_millis, now_ms)?;
     state.deadline_millis = deadline_millis;
     write_rotation(dir, &state).map_err(Refused::Unavailable)?;
     Ok(state)
@@ -1304,7 +1309,7 @@ fn self_signed_authority(pem: &[u8]) -> Result<bool, String> {
 }
 
 /// The root `chain` is signed under, as the one PEM block of `ca` that holds it.
-pub(crate) fn signing_root_pem(ca: &[u8], chain: &[u8]) -> Result<(Described, String), String> {
+fn signing_root_pem(ca: &[u8], chain: &[u8]) -> Result<(Described, String), String> {
     let root = signing_root(ca, chain)?;
     let mut only = Vec::new();
     for block in blocks(ca)? {
@@ -1390,7 +1395,7 @@ pub fn cut_over_if_due(
     if state.installs == Installs::NextKey && serves_another(dir)? {
         return Ok(false);
     }
-    // No worker has been handed the incoming root while this holds: `leader::authority_to_hand` withholds the
+    // No worker has been handed the incoming root while this holds: `leader::registry::authority_to_hand` withholds the
     // bundle for exactly the same reason, so the deadline would otherwise sign under a root nobody in the fleet
     // could have. Held open rather than cut over, and the aging warning comes back to say so.
     //
@@ -1411,7 +1416,9 @@ pub fn cut_over_if_due(
         );
         return Ok(false);
     }
-    cut_over(dir, sans, validity)?;
+    // By name: the decision above was made on the rotation read there, and another can be open by the time the
+    // lock is taken.
+    cut_over(dir, &state.incoming, sans, validity)?;
     tracing::info!(
         name: "authority_cut_over", target: "enrollment",
         incoming = %state.incoming,
@@ -1432,11 +1439,9 @@ pub fn cut_over_if_due(
 ///
 /// Each kind has one step nothing comes back from, and [`promoted`] reads whether it ran. Everything after it is
 /// asked again by a retry and by [`recover_rotation`], so a cutover interrupted anywhere finishes.
-pub fn cut_over(dir: &Path, sans: Vec<String>, validity: Duration) -> Result<(), String> {
+pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duration) -> Result<(), String> {
     let _changing = changing();
-    let Some(state) = rotation(dir)? else {
-        return Err("this leader is not rotating its authority, so there is nothing to cut over to.".to_string());
-    };
+    let state = rotation_named(dir, incoming).map_err(|e| e.message().to_string())?;
 
     match state.installs {
         Installs::NextKey => {
@@ -1449,14 +1454,14 @@ pub fn cut_over(dir: &Path, sans: Vec<String>, validity: Duration) -> Result<(),
                 // Asked at the moment the key is promoted, not when the rotation opened. The rename below drops
                 // the outgoing key, and an incoming root that can no longer vouch for a certificate leaves this
                 // leader with no key that can sign one.
-                still_signs(&state, super::warnings::now_millis())?;
+                still_signs(&state, now_millis())?;
                 // Re-asked here, under the lock, because that is the only place the answer holds still: a reissue
                 // can replace and fail to reload between a caller's check and this one, and a cutover reached
-                // that way promotes a root while [`leader::authority_to_hand`] is withholding it from every
+                // that way promotes a root while [`leader::registry::authority_to_hand`] is withholding it from every
                 // worker.
                 socket_agrees(dir)?;
                 let next_key_path = dir.join(NEXT_CA_KEY);
-                private_file::check(&next_key_path, "the incoming authority's private key")?;
+                disk::check_private(&next_key_path, "the incoming authority's private key")?;
                 rename_durably(&next_key_path, &dir.join(CA_KEY))?;
             }
             // The certificate before the intent. A cutover that promoted the key and then could not write a
@@ -1527,26 +1532,10 @@ fn incoming_serves(dir: &Path, state: &Rotation) -> Result<Entry, String> {
 /// A worker that took the pair holds a root for an authority that will never sign anything, which costs it
 /// nothing: a trust store is a list, and one entry of it going unused is the ordinary state of every machine.
 ///
-/// `expected_incoming` is the rotation the caller means, and it is checked here rather than trusted. A caller
-/// looks, decides and writes an audit row, and a cutover due on the deadline can run in any of those gaps: this
-/// is where "the rotation you asked about is not the one on disk" stops being reported as an abandonment that
-/// happened.
-pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refused> {
+/// `incoming` names the rotation the caller means, as [`rotation_named`] reads it.
+pub fn abandon_rotation(dir: &Path, incoming: &str) -> Result<(), Refused> {
     let _changing = changing();
-    let Some(state) = rotation(dir).map_err(Refused::Unavailable)? else {
-        return Err(Refused::Conflict(
-            "this leader finished the rotation while the request to abandon it was in flight, so there is \
-             nothing to abandon. What it serves is signed under the authority it was rotating to."
-                .to_string(),
-        ));
-    };
-    if state.incoming != expected_incoming {
-        return Err(Refused::Conflict(
-            "this leader is rotating to a different authority than the one this request names, so nothing was \
-             abandoned. Look at the rotation again."
-                .to_string(),
-        ));
-    }
+    let state = rotation_named(dir, incoming)?;
     // Past the promotion there is nothing to go back to: the outgoing key was renamed over rather than kept.
     // Dropping the incoming root here would leave `ca-key.pem` signing for an authority no file holds, which is a
     // leader that cannot start.
@@ -1569,6 +1558,22 @@ pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refus
         }
     };
     undo().map_err(Refused::Unavailable)
+}
+
+/// The open rotation, refused unless its incoming root is the one `incoming` names.
+///
+/// Every act on a rotation names the one it means: a caller looks, decides and logs a security event, and in any of
+/// those gaps the rotation can be abandoned and another begun, or finished by its deadline. Asked under the lock
+/// that makes the answer binding, this is where an act meant for one rotation stops landing on another.
+pub fn rotation_named(dir: &Path, incoming: &str) -> Result<Rotation, Refused> {
+    match rotation(dir).map_err(Refused::Unavailable)? {
+        Some(state) if state.incoming == incoming => Ok(state),
+        _ => Err(Refused::Conflict(
+            "this leader is not rotating to the authority this request names, so nothing changed. Look at the \
+             rotation again."
+                .to_string(),
+        )),
+    }
 }
 
 /// Whether [`cut_over`] would run, for a caller about to write down that it did.
@@ -1595,25 +1600,17 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
             // A cutover fails for good on a key it cannot read, and a rotation that cannot cut over is stuck
             // rather than under way -- which is what decides whether the authority's own expiry is worth warning
             // about.
-            private_file::check(&dir.join(NEXT_CA_KEY), "the incoming authority's private key")
+            disk::check_private(&dir.join(NEXT_CA_KEY), "the incoming authority's private key")
                 .map_err(Refused::Unavailable)?;
-            still_signs(&state, super::warnings::now_millis()).map_err(Refused::Conflict)
+            still_signs(&state, now_millis()).map_err(Refused::Conflict)
         }
         Installs::Supplied => incoming_serves(dir, &state).map(|_| ()).map_err(Refused::Conflict),
     }
 }
 
-/// Whether the open rotation can still reach a cutover -- there is one, and nothing standing in its way.
-///
-/// What tells a rotation under way from one that is stuck, for a warning that would otherwise stay silent on the
-/// grounds that an answer is already coming.
-pub fn rotation_can_finish(dir: &Path) -> bool {
-    matches!(rotation(dir), Ok(Some(_))) && cut_over_is_possible(dir).is_ok()
-}
-
 /// Refuses while a replacement of what is served is on its way to the socket ([`reload_pending`]).
 ///
-/// A rotation is a promise carried on the heartbeat, and [`leader::authority_to_hand`] withholds the bundle for
+/// A rotation is a promise carried on the heartbeat, and [`leader::registry::authority_to_hand`] withholds the bundle for
 /// as long as the two are parted -- so no worker can have been handed the incoming root, and a cutover reached
 /// past a replacement in flight would move the rotation past a fleet that never saw it.
 fn socket_agrees(dir: &Path) -> Result<(), String> {
@@ -1636,7 +1633,7 @@ fn socket_agrees(dir: &Path) -> Result<(), String> {
 /// past its end, refused by the leader's own verify and by every client after it.
 fn still_signs(state: &Rotation, now_ms: i64) -> Result<(), String> {
     let incoming = describe(state.incoming_pem.as_bytes(), "the incoming authority")?;
-    if incoming.not_after_millis - CUTOVER_MARGIN.as_millis() as i64 <= now_ms {
+    if incoming.not_after_millis - millis(CUTOVER_MARGIN) <= now_ms {
         return Err(
             "the authority this leader is rotating to has too little life left to sign a certificate that would \
              serve, so cutting over to it would leave this leader unable to issue one at all. Abandon the \
@@ -1680,7 +1677,7 @@ fn retire(bundle_path: &Path, fingerprint: &str) -> Result<(), String> {
         return Ok(());
     }
     let kept = without(&bundle, fingerprint)?;
-    write_durably(bundle_path, &kept).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
+    write_whole(bundle_path, &kept, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
     tracing::info!(
         name: "authority_retired", target: "enrollment",
         fingerprint = %fingerprint,
@@ -1704,7 +1701,7 @@ fn retire_overlap(dir: &Path, state: &Rotation) -> Result<(), String> {
 /// The bundle at `bundle_path` as `serving` plus the rotation's incoming root, written whole.
 fn publish_bundle(bundle_path: &Path, serving: &[u8], state: &Rotation) -> Result<(), String> {
     let bundle = with_incoming(serving, state)?;
-    write_durably(bundle_path, &bundle).map_err(|e| format!("{}: {e}", bundle_path.display()))
+    write_whole(bundle_path, &bundle, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))
 }
 
 /// `serving` with the incoming root of `state` after it, unless it carries that root already.
@@ -1761,7 +1758,7 @@ fn without(pem: &[u8], dropping: &str) -> Result<Vec<u8>, String> {
 fn write_rotation(dir: &Path, state: &Rotation) -> Result<(), String> {
     let path = dir.join(ROTATION);
     let json = serde_json::to_vec_pretty(state).map_err(|e| format!("write {ROTATION}: {e}"))?;
-    write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn remove_rotation(dir: &Path) -> Result<(), String> {
@@ -1775,7 +1772,7 @@ fn remove_file_durably(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    warn_unsynced(path, private_file::sync_parent(path));
+    warn_unsynced(path, disk::sync_parent(path));
     Ok(())
 }
 
@@ -1831,7 +1828,7 @@ fn root_of_key(ca_pem: &[u8], key_pem: &str) -> Result<Described, String> {
 ///
 /// The check the leader already makes about its own certificate, offered to the certificate list, which refuses a
 /// chain and a key that do not belong together: nothing else would notice until a handshake failed.
-pub fn is_pair(chain: &[u8], key: &[u8]) -> Result<(), String> {
+pub(crate) fn is_pair(chain: &[u8], key: &[u8]) -> Result<(), String> {
     rustls_config(chain, key).map(|_| ())
 }
 
@@ -1859,13 +1856,13 @@ fn rustls_config(chain: &[u8], key: &[u8]) -> Result<rustls::ServerConfig, Strin
 #[serde(rename_all = "camelCase")]
 pub struct Described {
     /// The subject's common name, or the whole distinguished name when it carries no common name.
-    pub subject: String,
+    pub(crate) subject: String,
     /// SHA-256 over the certificate's DER, lowercase hex. What a worker is told to expect out of band, and the one
     /// short string that says two certificates are the same one.
     pub fingerprint: String,
     /// The names a client may reach this certificate by. Empty on an authority, which is reached by no name.
     pub names: Vec<String>,
-    pub not_before_millis: i64,
+    pub(crate) not_before_millis: i64,
     pub not_after_millis: i64,
 }
 
@@ -1994,14 +1991,9 @@ fn from_der(der: &[u8], what: &str) -> Result<Described, String> {
 }
 
 /// SHA-256 over DER, lowercase hex. The form an operator compares by eye and a worker is given out of band.
-pub fn fingerprint(der: &[u8]) -> String {
-    use std::fmt::Write;
-
+pub(crate) fn fingerprint(der: &[u8]) -> String {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
-    digest.as_ref().iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+    BytesForm::Hex.text(digest.as_ref())
 }
 
 /// The first certificate in a PEM file, as DER. `what` names the file for whoever has to fix it.
@@ -2046,31 +2038,10 @@ fn create_authority(cert_path: &Path, key_path: &Path, validity: Duration) -> Re
     // re-reads `ca.pem` to check, so this ordering carries it, and both writes persist their directory entry as
     // well as their contents: half a name is half an authority, and a start that finds one mints another.
     let _ = std::fs::remove_file(key_path);
-    write_durably(cert_path, cert.pem().as_bytes()).map_err(|e| format!("{}: {e}", cert_path.display()))?;
-    private_file::replace(key_path, key.serialize_pem().as_bytes()).map_err(|e| format!("{}: {e}", key_path.display()))
-}
-
-/// Writes `path` and waits for the disk to have it. A plain write returns once the kernel has the bytes, which is
-/// too early for anything another file's presence is meant to promise.
-pub(crate) fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    // Written beside and renamed over, like `private_file::replace` and for the same two reasons: a reader never
-    // sees half a certificate, and an interrupted write leaves the previous one rather than part of this one. The
-    // mode is the default, because everything this writes is public.
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(".new");
-    let beside = PathBuf::from(beside);
-    let _ = std::fs::remove_file(&beside);
-
-    let mut file = std::fs::File::create(&beside)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&beside, path)?;
-    // The name as well as the contents. A file whose directory entry is not durable is one the next start may not
-    // find, which is the whole of what another file's presence is meant to promise.
-    private_file::sync_parent(path)
+    write_whole(cert_path, cert.pem().as_bytes(), Readers::Anyone)
+        .map_err(|e| format!("{}: {e}", cert_path.display()))?;
+    write_whole(key_path, key.serialize_pem().as_bytes(), Readers::Owner)
+        .map_err(|e| format!("{}: {e}", key_path.display()))
 }
 
 /// Renames `from` to `to` and persists the new name.
@@ -2082,7 +2053,7 @@ fn rename_durably(from: &Path, to: &Path) -> Result<(), String> {
     // The move is the result. A sync that fails after it leaves the new name in place and only its survival of a
     // crash in doubt, and a caller told the rename failed would go back over a move that already took. What a crash
     // here costs is this change, which the next start reads off the disk as it finds it.
-    warn_unsynced(to, private_file::sync_parent(to));
+    warn_unsynced(to, disk::sync_parent(to));
     Ok(())
 }
 
@@ -2186,6 +2157,11 @@ fn window(validity: Duration) -> Result<(OffsetDateTime, OffsetDateTime), String
 pub(crate) mod tests {
     use super::*;
 
+    /// The incoming root of the rotation open in `dir`, which every act on it names.
+    pub(crate) fn open_incoming(dir: &Path) -> String {
+        rotation(dir).unwrap().expect("a rotation is open").incoming
+    }
+
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         socket_follows();
         let dir = std::env::temp_dir().join(format!("smeltr-tls-{}-{tag}", std::process::id()));
@@ -2211,7 +2187,7 @@ pub(crate) mod tests {
 
     /// `chain` and `key` as the newest version of the entry `supplied` in `dir`'s list, served with the root in `ca`
     /// that signs it, as the upload form chooses it.
-    pub(crate) fn listed(dir: &Path, chain: &[u8], key: &[u8], ca: &[u8]) -> Entry {
+    fn listed(dir: &Path, chain: &[u8], key: &[u8], ca: &[u8]) -> Entry {
         let list = list_of(dir).expect("a list");
         let (chain, key) = (std::str::from_utf8(chain).unwrap(), std::str::from_utf8(key).unwrap());
         let version = match list.add_certificate_version("supplied", chain, key, None) {
@@ -2271,17 +2247,17 @@ pub(crate) mod tests {
     }
 
     /// The certificate the socket in `dir` presents, without its root.
-    pub(crate) fn served_cert(dir: &Path) -> Result<Vec<u8>, String> {
+    fn served_cert(dir: &Path) -> Result<Vec<u8>, String> {
         Ok(to_serve(dir)?.1)
     }
 
     /// The private key of [`served_cert`].
-    pub(crate) fn served_key(dir: &Path) -> Result<Vec<u8>, String> {
+    fn served_key(dir: &Path) -> Result<Vec<u8>, String> {
         Ok(to_serve(dir)?.2)
     }
 
     /// A new version of the leader's own entry, served, as the renewal pass issues one.
-    pub(crate) fn renew(dir: &Path) -> Result<(), String> {
+    fn renew(dir: &Path) -> Result<(), String> {
         issue_own(
             dir,
             &Issued {
@@ -2372,7 +2348,7 @@ pub(crate) mod tests {
         let dir = rotating("cutover");
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert_eq!(
             signing(&dir),
@@ -2404,7 +2380,8 @@ pub(crate) mod tests {
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
 
         // A name no certificate can carry, which is where `prepare` refuses before anything is written.
-        let refused = cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        let refused =
+            cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(!refused.is_empty());
 
         // The promotion stands and the intent is still there, which is the pair `recover` reads as a cutover that
@@ -2421,7 +2398,7 @@ pub(crate) mod tests {
         // A short-lived authority, so a decade-long certificate under the incoming root would be obvious.
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
         begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, names(), A_DECADE).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_DECADE).expect("a cutover");
 
         let pem = std::fs::read(dir.join(CA_CERT)).unwrap();
         let served = served_cert(&dir).unwrap();
@@ -2465,7 +2442,10 @@ pub(crate) mod tests {
         install(&dir, &chain, &key, &materials.ca_pem, &names(), &[]).expect("a supplied set");
 
         let refused = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect_err("not this leader's to rotate");
-        assert!(refused.contains("supplied"), "{refused}");
+        assert!(
+            matches!(&refused, Refused::Conflict(why) if why.contains("supplied")),
+            "{refused}"
+        );
     }
 
     /// The deadline is what stops one worker that never comes back from holding the fleet.
@@ -2520,7 +2500,7 @@ pub(crate) mod tests {
         let dir = rotating("torn-bundle");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
         let outgoing_only = without(&std::fs::read(dir.join(CA_CERT)).unwrap(), &state.incoming).unwrap();
-        write_durably(&dir.join(CA_CERT), &outgoing_only).unwrap();
+        write_whole(&dir.join(CA_CERT), &outgoing_only, Readers::Anyone).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
         assert!(
             roots(&dir).contains(&state.incoming),
@@ -2579,7 +2559,7 @@ pub(crate) mod tests {
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
 
         assert!(
-            private_file::check(&dir.join(CA_KEY), "a private key").is_ok(),
+            disk::check_private(&dir.join(CA_KEY), "a private key").is_ok(),
             "{CA_KEY} is readable by more than its owner"
         );
     }
@@ -2647,8 +2627,7 @@ pub(crate) mod tests {
             .unwrap();
         let third = ensure(&dir, names(), half, &[]).expect("a start with its newest due");
         assert_eq!(served(&dir).unwrap().unwrap().version, 4, "the due version was served");
-        let lasts = describe(&third.served, "the certificate").unwrap().not_after_millis
-            - crate::leader::warnings::now_millis();
+        let lasts = describe(&third.served, "the certificate").unwrap().not_after_millis - now_millis();
         assert!(lasts > 180 * 24 * 60 * 60 * 1000, "the minute-long version was served");
     }
 
@@ -2839,7 +2818,7 @@ pub(crate) mod tests {
         );
 
         cut_over_is_possible(&dir).expect("the operator's cutover refused");
-        cut_over(&dir, names(), A_YEAR).expect("the operator's cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the operator's cutover");
         assert_eq!(served(&dir).unwrap(), Some(next));
         assert!(unserved(&dir).is_none());
         assert!(socket_has_what_is_on_disk(&dir));
@@ -3097,10 +3076,10 @@ pub(crate) mod tests {
     fn a_cutover_that_failed_after_promoting_can_be_finished() {
         let dir = rotating("retry");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(!dir.join(NEXT_CA_KEY).exists(), "the key was promoted");
 
-        cut_over(&dir, names(), A_YEAR).expect("the cutover finishes from where it stopped");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the cutover finishes from where it stopped");
         assert_eq!(signing(&dir), state.incoming);
         assert!(rotation(&dir).unwrap().is_none());
     }
@@ -3111,7 +3090,7 @@ pub(crate) mod tests {
     fn a_rotation_past_its_promotion_cannot_be_abandoned() {
         let dir = rotating("no-abandon");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing to go back to");
         assert!(
@@ -3149,7 +3128,7 @@ pub(crate) mod tests {
         // An authority with a day in it, against a fortnight's wait. Real time, because the dates being compared
         // are the ones `ensure` wrote from the clock.
         ensure(&dir, names(), Duration::from_secs(24 * 60 * 60), &[]).expect("an authority");
-        let now_ms = crate::leader::warnings::now_millis();
+        let now_ms = now_millis();
         let a_fortnight = now_ms + 14 * 24 * 60 * 60 * 1000;
         let state = begin_rotation(&dir, Duration::from_secs(24 * 60 * 60), a_fortnight, now_ms).expect("a rotation");
 
@@ -3172,7 +3151,7 @@ pub(crate) mod tests {
         let dir = scratch("margin");
         let a_day = Duration::from_secs(24 * 60 * 60);
         ensure(&dir, names(), a_day, &[]).expect("an authority");
-        let now_ms = crate::leader::warnings::now_millis();
+        let now_ms = now_millis();
         let state = begin_rotation(&dir, a_day, now_ms + 14 * 24 * 60 * 60 * 1000, now_ms).expect("a rotation");
 
         let incoming = describe(state.incoming_pem.as_bytes(), "the incoming authority").unwrap();
@@ -3182,7 +3161,7 @@ pub(crate) mod tests {
         );
 
         // And a cutover at that deadline issues something that verifies, which is the whole of the margin.
-        cut_over(&dir, names(), a_day).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), a_day).expect("a cutover");
         let pem = std::fs::read(dir.join(CA_CERT)).unwrap();
         let served = served_cert(&dir).unwrap();
         verify(&pem, &served, "localhost").expect("a certificate issued under the incoming root verifies");
@@ -3201,7 +3180,7 @@ pub(crate) mod tests {
         let stale = describe(&stale_pem, CA_CERT).unwrap();
         let mut bundle = std::fs::read(dir.join(CA_CERT)).unwrap();
         bundle.extend_from_slice(&stale_pem);
-        write_durably(&dir.join(CA_CERT), &bundle).unwrap();
+        write_whole(&dir.join(CA_CERT), &bundle, Readers::Anyone).unwrap();
 
         // Long enough after that it has run out.
         let later = NOW + 400 * 24 * 60 * 60 * 1000;
@@ -3230,7 +3209,7 @@ pub(crate) mod tests {
         );
 
         let promoted = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("another rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(
             cut_over_began(&dir).unwrap(),
             "the key was promoted and this does not say so"
@@ -3246,7 +3225,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mint_that_cannot_publish_its_root_leaves_nothing_behind() {
         let dir = rotating("mint-fails");
-        // The name `write_durably` writes beside, taken by a directory: reading `ca.pem` still works, so the key
+        // The name `disk::write_whole` writes beside, taken by a directory: reading `ca.pem` still works, so the key
         // and the intent land, and only the publish cannot.
         let beside = dir.join(format!("{CA_CERT}.new"));
         std::fs::create_dir(&beside).unwrap();
@@ -3322,7 +3301,7 @@ pub(crate) mod tests {
         let issuer = rcgen::Issuer::new(issuing, key);
         let served = leaf.signed_by(&leaf_key, &issuer).unwrap();
 
-        // Outgoing first, which is the order that used to decide it.
+        // Outgoing first: the order they are listed in does not decide it.
         let bundle = format!("{}{}", outgoing.pem(), incoming.pem());
         let named = signing_root(bundle.as_bytes(), served.pem().as_bytes()).expect("a root");
         let expected = describe(incoming.pem().as_bytes(), "the renewed root").unwrap();
@@ -3573,7 +3552,7 @@ pub(crate) mod tests {
         // Less life than a certificate signed under it would need, so it is already past signing one that serves.
         let state = begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
 
-        let refused = cut_over(&dir, names(), A_YEAR).expect_err("an authority that cannot sign");
+        let refused = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("an authority that cannot sign");
         assert!(refused.contains("too little life left"), "{refused}");
         assert_eq!(
             std::fs::read(dir.join(CA_KEY)).expect("the outgoing key"),
@@ -3608,14 +3587,48 @@ pub(crate) mod tests {
     fn abandoning_a_rotation_that_finished_underneath_is_refused() {
         let dir = rotating("finished-underneath");
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, names(), A_YEAR).expect("the cutover finishes");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the cutover finishes");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing was abandoned");
-        assert!(refused.message().contains("finished the rotation"), "{refused}");
+        assert!(refused.message().contains("not rotating to the authority"), "{refused}");
+    }
+
+    /// Each act on a rotation names the one it means. A page still showing a rotation that another administrator
+    /// abandoned, and then began another, acts on nothing; the rotation open now is left as it was.
+    #[test]
+    fn an_act_naming_a_rotation_no_longer_open_is_refused() {
+        let dir = rotating("named");
+        let shown = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("the rotation the page shows");
+        abandon_rotation(&dir, &shown.incoming).expect("abandoned in another tab");
+        let open = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("and begun again");
+        assert_ne!(open.incoming, shown.incoming);
+        let signer = signing(&dir);
+
+        let refusals = [
+            cut_over(&dir, &shown.incoming, names(), A_YEAR).expect_err("cut over"),
+            set_deadline(&dir, &shown.incoming, NOW + 60 * 60 * 1000, NOW)
+                .expect_err("deadline moved")
+                .message()
+                .to_string(),
+            abandon_rotation(&dir, &shown.incoming)
+                .expect_err("abandoned")
+                .message()
+                .to_string(),
+        ];
+        for refused in refusals {
+            assert!(
+                refused.contains("not rotating to the authority this request names"),
+                "{refused}"
+            );
+        }
+        assert_eq!(signing(&dir), signer, "the rotation open now was cut over");
+        let still = rotation(&dir).unwrap().expect("the rotation open now");
+        assert_eq!(still.incoming, open.incoming);
+        assert_eq!(still.deadline_millis, open.deadline_millis, "its deadline moved");
     }
 
     /// The preflight a caller uses before writing down that a cutover happened has to refuse on exactly what the
-    /// cutover refuses on, or the audit log and the reply describe different events.
+    /// cutover refuses on, or the security event and the reply describe different outcomes.
     #[test]
     fn what_may_be_cut_over_and_what_cuts_over_agree() {
         let dir = rotating("possible");
@@ -3626,23 +3639,18 @@ pub(crate) mod tests {
 
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
         assert!(cut_over_is_possible(&dir).is_ok(), "an open rotation is cuttable");
-        assert!(rotation_can_finish(&dir), "an open rotation reads as stuck");
-        cut_over(&dir, names(), A_YEAR).expect("and so it cuts over");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("and so it cuts over");
         assert_eq!(signing(&dir), state.incoming);
 
         // An incoming root with no room left: refused, in the same words, and no longer counted as under way.
         let dir = rotating("possible-expired");
         begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
         let preflight = cut_over_is_possible(&dir).expect_err("no room to sign");
-        let attempted = cut_over(&dir, names(), A_YEAR).expect_err("no room to sign");
+        let attempted = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("no room to sign");
         assert_eq!(
             preflight.message(),
             attempted,
             "the preflight and the act give different reasons"
-        );
-        assert!(
-            !rotation_can_finish(&dir),
-            "a rotation that cannot cut over reads as under way"
         );
     }
 
@@ -3667,15 +3675,18 @@ pub(crate) mod tests {
     fn a_rotation_whose_incoming_key_is_gone_is_stuck_rather_than_under_way() {
         let dir = rotating("key-gone");
         begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
-        assert!(rotation_can_finish(&dir), "an untouched rotation reads as stuck");
+        assert!(
+            cut_over_is_possible(&dir).is_ok(),
+            "an untouched rotation reads as stuck"
+        );
 
         std::fs::remove_file(dir.join(NEXT_CA_KEY)).expect("the incoming key");
         assert!(
-            cut_over(&dir, names(), A_YEAR).is_err(),
+            cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).is_err(),
             "a cutover ran without the key that signs"
         );
         assert!(
-            !rotation_can_finish(&dir),
+            cut_over_is_possible(&dir).is_err(),
             "a rotation that can never cut over still silences the aging warning"
         );
     }
@@ -3690,11 +3701,7 @@ pub(crate) mod tests {
 
         let refused = rotation_may_begin(&dir, Installs::NextKey).expect_err("one is already open");
         let attempted = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect_err("one is already open");
-        assert_eq!(
-            refused.message(),
-            attempted,
-            "the preflight and the act give different reasons"
-        );
+        assert_eq!(refused, attempted, "the preflight and the act give different reasons");
         assert!(matches!(refused, Refused::Conflict(_)), "a conflict read as a failure");
     }
 
@@ -3710,7 +3717,7 @@ pub(crate) mod tests {
         );
 
         // A rotation nothing can parse: the request is fine and the leader is not.
-        write_durably(&dir.join(ROTATION), b"not a rotation").expect("written");
+        write_whole(&dir.join(ROTATION), b"not a rotation", Readers::Anyone).expect("written");
         assert!(
             matches!(
                 rotation_may_begin(&dir, Installs::NextKey),
@@ -3835,7 +3842,7 @@ pub(crate) mod tests {
             "a start dropped the overlap"
         );
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert_eq!(
             what_is_served(&dir),
@@ -3910,7 +3917,7 @@ pub(crate) mod tests {
             "a start dropped the overlap"
         );
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert!(!current(&dir).unwrap().supplied, "the supplied set is still in force");
         assert_eq!(in_force_signing(&dir), own);
@@ -3972,7 +3979,8 @@ pub(crate) mod tests {
 
         let ready = vec![vec![state.outgoing.clone(), state.incoming.clone()]];
         assert!(!cut_over_if_due(&dir, names(), A_YEAR, Some(&ready), state.deadline_millis).unwrap());
-        let refused = cut_over(&dir, names(), A_YEAR).expect_err("promoted beneath a supplied set");
+        let refused =
+            cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("promoted beneath a supplied set");
         assert!(refused.contains("Leader issued"), "{refused}");
         assert!(cut_over_is_possible(&dir).is_err());
         assert!(rotation(&dir).unwrap().is_some(), "the rotation was dropped");
@@ -4025,7 +4033,7 @@ pub(crate) mod tests {
         let served_until = describe(&what_is_served(&dir), "the certificate")
             .unwrap()
             .not_after_millis;
-        assert_eq!(state.deadline_millis, served_until - CUTOVER_MARGIN.as_millis() as i64);
+        assert_eq!(state.deadline_millis, served_until - millis(CUTOVER_MARGIN));
 
         let behind = vec![vec![state.outgoing.clone()]];
         assert!(!cut_over_if_due(&dir, names(), A_YEAR, Some(&behind), NOW).unwrap());
@@ -4046,8 +4054,14 @@ pub(crate) mod tests {
         let state = rotate_to(&dir, &chain, &key, &ca, &names(), &[], NOW).expect("a rotation");
         let latest = state.deadline_millis;
 
-        assert!(matches!(set_deadline(&dir, NOW, NOW), Err(Refused::Conflict(_))));
-        assert!(matches!(set_deadline(&dir, latest + 1, NOW), Err(Refused::Conflict(_))));
+        assert!(matches!(
+            set_deadline(&dir, &state.incoming, NOW, NOW),
+            Err(Refused::Conflict(_))
+        ));
+        assert!(matches!(
+            set_deadline(&dir, &state.incoming, latest + 1, NOW),
+            Err(Refused::Conflict(_))
+        ));
         assert_eq!(
             rotation(&dir).unwrap().unwrap().deadline_millis,
             latest,
@@ -4055,12 +4069,20 @@ pub(crate) mod tests {
         );
 
         let sooner = NOW + 60 * 60 * 1000;
-        assert_eq!(set_deadline(&dir, sooner, NOW).expect("moved").deadline_millis, sooner);
+        assert_eq!(
+            set_deadline(&dir, &state.incoming, sooner, NOW)
+                .expect("moved")
+                .deadline_millis,
+            sooner
+        );
         let behind = vec![vec![state.outgoing.clone()]];
         assert!(!cut_over_if_due(&dir, names(), A_YEAR, Some(&behind), sooner - 1).unwrap());
         assert!(cut_over_if_due(&dir, names(), A_YEAR, Some(&behind), sooner).unwrap());
         assert!(
-            matches!(set_deadline(&dir, sooner + 1, NOW), Err(Refused::Conflict(_))),
+            matches!(
+                set_deadline(&dir, &state.incoming, sooner + 1, NOW),
+                Err(Refused::Conflict(_))
+            ),
             "nothing is open"
         );
     }
@@ -4137,7 +4159,7 @@ pub(crate) mod tests {
             Err(Refused::Conflict(_))
         ));
         cut_over_is_possible(&dir).expect("finishable from here");
-        cut_over(&dir, names(), A_YEAR).expect("finished");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("finished");
         assert_eq!(
             roots(&dir),
             vec![state.outgoing],
@@ -4195,12 +4217,12 @@ pub(crate) mod tests {
         assert!(json.contains("\"installs\": \"nextKey\""), "{json}");
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
         old.as_object_mut().unwrap().remove("installs");
-        write_durably(&dir.join(ROTATION), old.to_string().as_bytes()).unwrap();
+        write_whole(&dir.join(ROTATION), old.to_string().as_bytes(), Readers::Anyone).unwrap();
 
         let read = rotation(&dir).unwrap().expect("still a rotation");
         assert_eq!(read.installs, Installs::NextKey);
         assert_eq!(read.incoming, state.incoming);
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
         assert_eq!(signing(&dir), state.incoming);
     }
 
@@ -4375,7 +4397,7 @@ mod certificate_fuzz {
                     coverage.reach("upload-renewal-while-open");
                     if state.installs == Installs::NextKey {
                         // Parked: the operator's button refuses until the leader's own is served again.
-                        cut_over(dir, names(), A_YEAR)
+                        cut_over(dir, &state.incoming, names(), A_YEAR)
                             .err()
                             .ok_or("the leader's own key was promoted beneath a supplied set")?;
                         cut_over_is_possible(dir)
@@ -4428,19 +4450,20 @@ mod certificate_fuzz {
                     }
                     return Ok("the leader's own rotation refused".to_string());
                 }
-                begun?;
+                begun.map_err(|e| e.to_string())?;
                 coverage.reach("rotate-own");
                 Ok("the leader's own rotation".to_string())
             }
             "cutover-nextKey" | "cutover-supplied" => {
                 let Some(state) = open else {
-                    cut_over(dir, names(), A_YEAR)
+                    // Any root names nothing while no rotation is open.
+                    cut_over(dir, "a root", names(), A_YEAR)
                         .err()
                         .ok_or("a cutover with no rotation")?;
                     return Ok("cutover refused".to_string());
                 };
                 if state.installs == Installs::NextKey && supplied {
-                    cut_over(dir, names(), A_YEAR)
+                    cut_over(dir, &state.incoming, names(), A_YEAR)
                         .err()
                         .ok_or("the leader's own key was promoted beneath a supplied set")?;
                     cut_over_is_possible(dir)
@@ -4449,7 +4472,7 @@ mod certificate_fuzz {
                     coverage.reach("cutover-parked");
                     return Ok("cutover refused: parked under a supplied set".to_string());
                 }
-                cut_over(dir, names(), A_YEAR)?;
+                cut_over(dir, &state.incoming, names(), A_YEAR)?;
                 coverage.reach(format!("cutover-{}", kind(state.installs)));
                 if in_force_signing(dir)? != state.incoming {
                     return Err("a cutover did not sign under the incoming root".to_string());
@@ -4555,7 +4578,8 @@ mod certificate_fuzz {
                 if open.is_some() {
                     return Ok("nothing stray while a rotation is open".to_string());
                 }
-                write_durably(&dir.join(NEXT_CA_KEY), b"a key nothing claims").map_err(|e| e.to_string())?;
+                write_whole(&dir.join(NEXT_CA_KEY), b"a key nothing claims", Readers::Anyone)
+                    .map_err(|e| e.to_string())?;
                 coverage.reach(step);
                 restart(dir)?;
                 Ok("a beginning that died before its intent, then a start".to_string())

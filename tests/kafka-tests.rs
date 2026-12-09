@@ -10,22 +10,25 @@
 //! a payload diff rather than a word about partitions, so
 //! `tests/live/compose.live.yaml` pins it.
 
+use smeltr::core::id::{DestId, SourceId};
+use smeltr::core::time::now_millis;
 use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 
-use smeltr::format::encoding::Encoding;
-use smeltr::handoff::{Handoff, reports};
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
-use smeltr::io::{CommitMap, Destination, OutgoingRecord, OwnedRecord, Source, TopicPartition};
-use smeltr::plan::topology::{KafkaDestinationConfig, KafkaSourceConfig, StartPosition, StopPosition};
+use smeltr::io::settings::{
+    DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition, StopPosition,
+};
+use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
+use smeltr::runtime::handoff::{Handoff, reports};
 use smeltr::runtime::{Polled, Reader};
-use std::borrow::Cow;
 
-/// Hand `rows` to `dest` as one batch.
+/// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    dest.deliver(0, Cow::Owned(rows)).unwrap();
+    dest.send(0, &rows).unwrap();
+    crate::harness::fake::answered(dest, 1).unwrap();
 }
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
@@ -33,6 +36,8 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
     smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test")
 }
 
+use crate::harness::fake::{self, Batches};
+use crate::harness::{wait_for, wait_until};
 use crate::live;
 
 fn live_brokers(test_name: &str) -> Option<String> {
@@ -50,26 +55,30 @@ fn unique(prefix: &str) -> String {
 
 /// A `KafkaDestination` with `topic` as its default.
 fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
-    KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.to_string(),
-            default_topic: topic.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
+    smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: brokers.to_string(),
+                default_topic: topic.to_string(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
-        0,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap()
 }
+
+/// Long enough for the clock to move on, so a time taken between two writes falls strictly between them.
+const CLOCK_MOVES: Duration = Duration::from_millis(50);
 
 /// Nothing listens here: port 1 is reserved, never a real service.
 const UNREACHABLE: &str = "127.0.0.1:1";
@@ -80,13 +89,11 @@ const UNREACHABLE: &str = "127.0.0.1:1";
 #[test]
 fn a_streaming_source_accepts_many_topics() {
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: UNREACHABLE.to_string(),
         topics: vec!["a".to_string(), "b".to_string(), "c".to_string()],
         group_id: "g".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -99,7 +106,7 @@ fn a_streaming_source_accepts_many_topics() {
     // unreachable one is fine here -- what is under test is that the
     // multi-topic config is accepted at all.
     assert!(
-        KafkaSource::new(&config, &Default::default()).is_ok(),
+        KafkaSource::new(&config, None, &Default::default()).is_ok(),
         "a streaming source must accept several topics"
     );
 }
@@ -107,13 +114,11 @@ fn a_streaming_source_accepts_many_topics() {
 #[test]
 fn kafka_source_rejects_zero_topics() {
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: UNREACHABLE.to_string(),
         topics: vec![],
         group_id: "g".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -122,7 +127,7 @@ fn kafka_source_rejects_zero_topics() {
         props: Default::default(),
         avro: None,
     };
-    let Err(err) = KafkaSource::new(&config, &Default::default()) else {
+    let Err(err) = KafkaSource::new(&config, None, &Default::default()) else {
         panic!("expected construction to reject a zero-topic config");
     };
     assert!(err.to_string().contains("at least one topic"), "{err}");
@@ -135,13 +140,11 @@ fn kafka_source_rejects_zero_topics() {
 #[test]
 fn kafka_source_construction_does_not_require_a_reachable_broker() {
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: UNREACHABLE.to_string(),
         topics: vec!["a-topic".to_string()],
         group_id: "a-group".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -150,7 +153,7 @@ fn kafka_source_construction_does_not_require_a_reachable_broker() {
         props: Default::default(),
         avro: None,
     };
-    KafkaSource::new(&config, &Default::default()).expect("construction should not touch the network");
+    KafkaSource::new(&config, None, &Default::default()).expect("construction should not touch the network");
 }
 
 /// An operator's own librdkafka properties reach the real client. A
@@ -161,25 +164,26 @@ fn kafka_source_construction_does_not_require_a_reachable_broker() {
 /// and prove nothing.
 #[test]
 fn operator_properties_reach_the_producer() {
-    let mut props = smeltr::plan::topology::KafkaProps::default();
+    let mut props = smeltr::io::settings::KafkaProps::default();
     props.literal.push(("compression.type".into(), "not-a-codec".into()));
-    let err = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: UNREACHABLE.into(),
-            default_topic: "t".into(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props,
-            avro: None,
+    let err = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: UNREACHABLE.into(),
+                default_topic: "t".into(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props,
+                avro: None,
+            }))
         },
-        0,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let err = match err {
         Err(e) => e,
@@ -197,28 +201,29 @@ fn operator_properties_reach_the_producer() {
 /// no way to tell that from a broker refusing them.
 #[test]
 fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
-    let mut props = smeltr::plan::topology::KafkaProps::default();
+    let mut props = smeltr::io::settings::KafkaProps::default();
     props.credentials.push((
         "sasl.password".into(),
-        smeltr::plan::topology::SecretRef::WorkerLocal("SMELTR_TEST_DEFINITELY_UNSET_VAR".into()),
+        smeltr::io::settings::SecretRef::WorkerLocal("SMELTR_TEST_DEFINITELY_UNSET_VAR".into()),
     ));
-    let err = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: UNREACHABLE.into(),
-            default_topic: "t".into(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props,
-            avro: None,
+    let err = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: UNREACHABLE.into(),
+                default_topic: "t".into(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props,
+                avro: None,
+            }))
         },
-        0,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let msg = match err {
         Err(e) => e.to_string(),
@@ -233,35 +238,36 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
 /// than the bundle was built for.
 #[test]
 fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
-    let mut props = smeltr::plan::topology::KafkaProps::default();
+    let mut props = smeltr::io::settings::KafkaProps::default();
     props.credentials.push((
         "sasl.password".into(),
-        smeltr::plan::topology::SecretRef::LeaderStored {
+        smeltr::io::settings::SecretRef::LeaderStored {
             name: "kafka-west-sasl".into(),
             version: 7,
         },
     ));
-    let mut stale = smeltr::plan::topology::HeldSecrets::default();
+    let mut stale = smeltr::io::secrets::HeldSecrets::default();
     stale.set_stored([("kafka-west-sasl".to_string(), 6, "old".to_string())]);
 
-    for held in [smeltr::plan::topology::HeldSecrets::default(), stale] {
-        let err = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: smeltr::plan::config::Payload::Record,
-                compression: smeltr::plan::topology::Compression::None,
-                acks: smeltr::plan::topology::Acks::All,
-                stall_after: std::time::Duration::from_secs(30),
-                brokers: UNREACHABLE.into(),
-                default_topic: "t".into(),
-                service: smeltr::plan::topology::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
-                props: props.clone(),
-                avro: None,
+    for held in [smeltr::io::secrets::HeldSecrets::default(), stale] {
+        let err = smeltr::io::kafka::KafkaDestination::new(
+            &DestinationConfig {
+                id: DestId::new(0),
+                ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                    payload: smeltr::plan::config::Payload::Record,
+                    compression: smeltr::io::settings::Compression::None,
+                    delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                    brokers: UNREACHABLE.into(),
+                    default_topic: "t".into(),
+                    service: smeltr::io::settings::KafkaService::Kafka,
+                    props: props.clone(),
+                    avro: None,
+                }))
             },
-            0,
+            crate::harness::tick::QUEUE_BYTES,
             kafka_metrics(),
             &held,
+            None,
         );
         let msg = match err {
             Err(e) => e.to_string(),
@@ -278,19 +284,22 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
 fn kafka_destination_construction_does_not_require_a_reachable_broker() {
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        compression: smeltr::plan::topology::Compression::None,
-        acks: smeltr::plan::topology::Acks::All,
-        stall_after: std::time::Duration::from_secs(30),
+        compression: smeltr::io::settings::Compression::None,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         brokers: UNREACHABLE.to_string(),
         default_topic: "out".to_string(),
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        tls: None,
-        buffer_bytes: 64 * 1024 * 1024,
+        service: smeltr::io::settings::KafkaService::Kafka,
         props: Default::default(),
         avro: None,
     };
-    KafkaDestination::new(&config, 0, kafka_metrics(), &Default::default())
-        .expect("construction goes ahead without the broker");
+    smeltr::io::kafka::KafkaDestination::new(
+        &crate::harness::destination(DestinationKind::Kafka(config)),
+        crate::harness::tick::QUEUE_BYTES,
+        kafka_metrics(),
+        &Default::default(),
+        None,
+    )
+    .expect("construction goes ahead without the broker");
 }
 
 /// The real point of this test: `poll_batch`'s deadline math and `Timeout`
@@ -306,13 +315,11 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
 #[test]
 fn poll_batch_against_an_unreachable_broker_times_out_empty_not_hung() {
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: UNREACHABLE.to_string(),
         topics: vec!["a-topic".to_string()],
         group_id: "a-group".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -321,12 +328,11 @@ fn poll_batch_against_an_unreachable_broker_times_out_empty_not_hung() {
         props: Default::default(),
         avro: None,
     };
-    let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+    let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
     let budget = Duration::from_millis(500);
     let start = Instant::now();
-    let batch = source
-        .poll_batch(10, 1_000_000, budget)
+    let batch = fake::poll(&mut source, 10, 1_000_000, budget)
         .expect("a transient connection error is not an error at this layer");
     let elapsed = start.elapsed();
 
@@ -360,13 +366,11 @@ fn poll_batch_against_an_unreachable_broker_times_out_empty_not_hung() {
 #[test]
 fn poll_batch_max_rows_zero_returns_empty_immediately() {
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: UNREACHABLE.to_string(),
         topics: vec!["a-topic".to_string()],
         group_id: "a-group".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -375,10 +379,10 @@ fn poll_batch_max_rows_zero_returns_empty_immediately() {
         props: Default::default(),
         avro: None,
     };
-    let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+    let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
     let start = Instant::now();
-    let batch = source.poll_batch(0, 1_000_000, Duration::from_secs(30)).unwrap();
+    let batch = fake::poll(&mut source, 0, 1_000_000, Duration::from_secs(30)).unwrap();
     assert!(batch.is_empty());
     assert!(
         start.elapsed() < Duration::from_millis(500),
@@ -391,13 +395,12 @@ fn poll_batch_max_rows_zero_returns_empty_immediately() {
 /// partial batch on any single call (that's its whole contract) -- a test
 /// that wants a known count needs its own outer loop, the same as a real
 /// driver loop's caller would.
-fn drain_at_least(source: &mut KafkaSource, want: usize, overall_budget: Duration) -> Vec<smeltr::io::SourceRecord> {
+fn drain_at_least(source: &mut KafkaSource, want: usize, overall_budget: Duration) -> Batches {
     let deadline = Instant::now() + overall_budget;
-    let mut out = Vec::new();
+    let mut out = Batches::default();
     while out.len() < want && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut batch = source.poll_batch(want - out.len(), 10_000_000, remaining).unwrap();
-        out.append(&mut batch);
+        out.extend(fake::poll(source, want - out.len(), 10_000_000, remaining).unwrap());
     }
     out
 }
@@ -416,17 +419,14 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![topic],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -435,24 +435,64 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
     let timeout = Duration::from_secs(20);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (batch, took) = loop {
+    let (batch, took) = wait_for("the three records", Duration::from_secs(30), || {
         let start = Instant::now();
-        let batch = source.poll_batch(1_000, 1_000_000, timeout).unwrap();
-        if !batch.is_empty() || Instant::now() > deadline {
-            break (batch, start.elapsed());
-        }
-    };
-    assert!(!batch.is_empty(), "the three records never arrived");
+        let batch = fake::poll(&mut source, 1_000, 1_000_000, timeout).unwrap();
+        (!batch.is_empty()).then(|| (batch, start.elapsed()))
+    })
+    .unwrap();
     assert!(
         took < timeout / 2,
         "a batch of {} took {took:?}: it waited for records that were not coming",
         batch.len()
     );
+}
+
+/// A reader with nothing to read is woken once the client has routed what librdkafka already holds, not by the first
+/// record: woken by the first, it would hand out a batch of a fetch's first few records, and every stage after it pays
+/// per batch.
+#[test]
+fn live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch() {
+    let Some(brokers) = live_brokers("live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch") else {
+        return;
+    };
+    const RECORDS: usize = 2_000;
+    let topic = unique("whole-fetch");
+    let mut dest = dest_for(&brokers, &topic);
+    let values: Vec<String> = (0..RECORDS).map(|i| format!("record {i}")).collect();
+    let rows: Vec<OutgoingRecord<'_>> = values.iter().map(|v| OutgoingRecord::new(v.as_bytes())).collect();
+    hand(&mut dest, &rows);
+
+    let mut source = KafkaSource::new(
+        &KafkaSourceConfig {
+            service: smeltr::io::settings::KafkaService::Kafka,
+            fetch_bytes: 64 * 1024 * 1024,
+            brokers,
+            topics: vec![topic],
+            group_id: unique("group"),
+            start: StartPosition::Earliest,
+            stop: None,
+            deployed_at: 0,
+            member: None,
+            rack: None,
+            props: Default::default(),
+            avro: None,
+        },
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let batch = wait_for("a batch", Duration::from_secs(30), || {
+        let batch = fake::poll(&mut source, 4_000, 64 * 1024 * 1024, Duration::from_secs(20)).unwrap();
+        (!batch.is_empty()).then_some(batch)
+    })
+    .unwrap();
+    assert_eq!(batch.len(), RECORDS, "the first batch took only part of the fetch");
 }
 
 /// The actual point of the `offset + 1` translation in `KafkaSource::commit`
@@ -477,24 +517,23 @@ fn live_a_static_member_that_comes_back_takes_back_its_partition_without_a_rebal
     let member = |id: &str| {
         let mut source = KafkaSource::new(
             &KafkaSourceConfig {
-                service: smeltr::plan::topology::KafkaService::Kafka,
-                encoding: Encoding::Auto,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 fetch_bytes: 64 * 1024 * 1024,
                 brokers: brokers.clone(),
                 topics: vec![topic.clone()],
                 group_id: group.clone(),
-                tls: None,
                 start: StartPosition::Earliest,
                 stop: None,
                 deployed_at: 0,
                 member: Some(id.to_string()),
                 rack: None,
-                props: smeltr::plan::topology::KafkaProps {
+                props: smeltr::io::settings::KafkaProps {
                     literal: vec![("heartbeat.interval.ms".to_string(), HEARTBEAT.as_millis().to_string())],
                     credentials: Vec::new(),
                 },
                 avro: None,
             },
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -502,28 +541,27 @@ fn live_a_static_member_that_comes_back_takes_back_its_partition_without_a_rebal
         source
     };
     let owned = |source: &mut KafkaSource| {
-        source.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
+        fake::poll(source, 10, 1 << 20, Duration::from_millis(100)).unwrap();
         source.assigned_partitions()
     };
 
     let mut first = member("worker-a");
     let mut second = member("worker-b");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !(owned(&mut first).len() == 1 && owned(&mut second).len() == 1) {
-        assert!(Instant::now() < deadline, "the group never shared its two partitions");
-    }
+    wait_until("the group to share its two partitions", Duration::from_secs(60), || {
+        owned(&mut first).len() == 1 && owned(&mut second).len() == 1
+    });
     let (taken, kept) = (first.assigned_partitions(), second.assigned_partitions());
 
     drop(first);
     let mut again = member("worker-a");
-    let deadline = Instant::now() + HEARTBEAT / 2;
-    while owned(&mut again) != taken {
-        assert!(
-            Instant::now() < deadline,
-            "the member that came back waited for a rebalance"
-        );
-        assert_eq!(owned(&mut second), kept, "the group rebalanced");
-    }
+    wait_until(
+        "the member that came back to take back its partition",
+        HEARTBEAT / 2,
+        || {
+            assert_eq!(owned(&mut second), kept, "the group rebalanced");
+            owned(&mut again) == taken
+        },
+    );
     // Long enough for the member that stayed to hear of a rebalance, were there one.
     let settled = Instant::now() + Duration::from_secs(10);
     while Instant::now() < settled {
@@ -569,7 +607,6 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     // First consumer reads all three (offsets 0, 1, 2) but only commits
     // through offset 1 ("b") -- "c" is deliberately left uncommitted, to
@@ -578,13 +615,11 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
     {
         let mut source = KafkaSource::new(
             &KafkaSourceConfig {
-                service: smeltr::plan::topology::KafkaService::Kafka,
-                encoding: Encoding::Auto,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 fetch_bytes: 64 * 1024 * 1024,
                 brokers: brokers.clone(),
                 topics: vec![topic.clone()],
                 group_id: group.clone(),
-                tls: None,
                 start: StartPosition::Earliest,
                 stop: None,
                 deployed_at: 0,
@@ -593,16 +628,15 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
                 props: Default::default(),
                 avro: None,
             },
+            None,
             &Default::default(),
         )
         .unwrap();
-        let records = drain_at_least(&mut source, 3, Duration::from_secs(15));
-        assert_eq!(records.len(), 3);
-
-        let mut commit = CommitMap::new();
-        // topic's partition 0, last processed offset 1 ("b")
-        commit.insert(TopicPartition::new(Arc::from(topic.as_str()), 0), 1);
-        source.commit(&commit).unwrap();
+        let done = drain_at_least(&mut source, 2, Duration::from_secs(15));
+        let held = drain_at_least(&mut source, 1, Duration::from_secs(15));
+        assert_eq!((done.len(), held.len()), (2, 1));
+        // "a" and "b" are done; "c" never is.
+        source.commit(&done.ids).unwrap();
     }
 
     // Second consumer, same group id: should resume from the committed
@@ -611,13 +645,11 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
     {
         let mut source = KafkaSource::new(
             &KafkaSourceConfig {
-                service: smeltr::plan::topology::KafkaService::Kafka,
-                encoding: Encoding::Auto,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 fetch_bytes: 64 * 1024 * 1024,
                 brokers,
                 topics: vec![topic],
                 group_id: group,
-                tls: None,
                 start: StartPosition::Earliest,
                 stop: None,
                 deployed_at: 0,
@@ -626,6 +658,7 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
                 props: Default::default(),
                 avro: None,
             },
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -636,7 +669,7 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
             "expected exactly the one uncommitted record to redeliver"
         );
         assert_eq!(records[0].bytes().unwrap(), b"c");
-        assert_eq!(records[0].offset, 2);
+        assert_eq!(crate::harness::offset(&records[0]), 2);
     }
 }
 
@@ -652,17 +685,14 @@ fn live_lag_reports_the_read_positions_distance_from_the_watermark() {
     let mut dest = dest_for(&brokers, &topic);
     let rows: Vec<OutgoingRecord<'_>> = ["a", "b"].iter().map(|m| OutgoingRecord::new(m.as_bytes())).collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![topic.clone()],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -671,37 +701,30 @@ fn live_lag_reports_the_read_positions_distance_from_the_watermark() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
 
-    let records = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    let first = records
-        .iter()
-        .find(|r| r.offset == 0)
-        .expect("offset 0 among what was read");
-    let mut commit = CommitMap::new();
-    commit.insert(TopicPartition::new(Arc::from(topic.as_str()), first.partition), 0);
-    source.commit(&commit).unwrap();
+    let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
+    assert_eq!(crate::harness::offset(&first[0]), 0);
+    let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
+    source.commit(&first.ids).unwrap();
 
     // Lag is measured on a thread of its own, once at start -- before the group assigned anything, so empty -- and
     // then every `LAG_SAMPLE_INTERVAL`. The first sample with the partition in it comes from the second round.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let samples = loop {
+    let samples = wait_for("the source to report lag", Duration::from_secs(20), || {
         let samples = source.lag();
-        if !samples.is_empty() {
-            break samples;
-        }
-        assert!(Instant::now() < deadline, "no lag sample within 20s");
-        std::thread::sleep(Duration::from_millis(200));
-    };
+        (!samples.is_empty()).then_some(samples)
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
     assert_eq!(samples.len(), 1, "one assigned partition, one sample");
     let sample = &samples[0];
     assert_eq!(sample.partition.topic.as_ref(), topic);
     assert_eq!(sample.partition.partition, 0);
     assert_eq!(
         sample.lag,
-        2 - records.len() as i64,
+        2 - (first.len() + second.len()) as i64,
         "one record committed, lag counts from what was read"
     );
 }
@@ -719,17 +742,14 @@ fn live_placement_routes_to_a_different_topic() {
         &mut dest,
         &[OutgoingRecord::new(b"goes-to-override").with_placement(Some(&override_topic))],
     );
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![override_topic],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -738,6 +758,7 @@ fn live_placement_routes_to_a_different_topic() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -813,13 +834,11 @@ fn live_timestamp_backfill_reads_exactly_the_bounded_window() {
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![topic],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Timestamp(window_start),
             stop: Some(StopPosition::Timestamp(window_stop)),
             deployed_at: 0,
@@ -828,6 +847,7 @@ fn live_timestamp_backfill_reads_exactly_the_bounded_window() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -848,7 +868,7 @@ fn live_timestamp_backfill_reads_exactly_the_bounded_window() {
     // left to give), and the source should now report itself exhausted --
     // the signal a one-shot backfill job uses to know when to stop asking
     // and exit, rather than a normal streaming source's "poll forever."
-    let extra = source.poll_batch(10, 1_000_000, Duration::from_secs(2)).unwrap();
+    let extra = fake::poll(&mut source, 10, 1_000_000, Duration::from_secs(2)).unwrap();
     assert!(extra.is_empty(), "expected nothing past the stop boundary");
     assert!(
         source.is_exhausted(),
@@ -872,16 +892,13 @@ fn live_bounded_read_resumes_from_committed_offset_on_restart() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: brokers.clone(),
         topics: vec![topic.clone()],
         group_id: group.clone(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -894,19 +911,17 @@ fn live_bounded_read_resumes_from_committed_offset_on_restart() {
     // First run: reads "a", "b" (offsets 0, 1) and commits through 1,
     // then stops (simulating a job that got killed partway through).
     {
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let records = drain_at_least(&mut source, 2, Duration::from_secs(15));
         assert_eq!(records.len(), 2);
-        let mut commit = CommitMap::new();
-        commit.insert(TopicPartition::new(Arc::from(topic.as_str()), 0), 1);
-        source.commit(&commit).unwrap();
+        source.commit(&records.ids).unwrap();
     }
 
     // Second run, same group_id, same `start` in the config --
     // should resume from the commit (offset 2, "c") rather than replaying
     // "a"/"b" from the configured `start` again.
     {
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let records = drain_at_least(&mut source, 2, Duration::from_secs(15));
         let payloads: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
         assert_eq!(
@@ -931,13 +946,11 @@ fn live_a_range_restarted_at_its_stop_is_exhausted_once_assigned() {
     seed_with_timestamps(&brokers, &topic, &[(stop - 1_000, b"only-record"), (stop, b"at-stop")]);
 
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: brokers.clone(),
         topics: vec![topic.clone()],
         group_id: group.clone(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: Some(StopPosition::Timestamp(stop)),
         deployed_at: 0,
@@ -949,24 +962,21 @@ fn live_a_range_restarted_at_its_stop_is_exhausted_once_assigned() {
 
     // First run: consumes the one record and commits past it.
     {
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let records = drain_at_least(&mut source, 1, Duration::from_secs(15));
         assert_eq!(records.len(), 1);
-        let mut commit = CommitMap::new();
-        commit.insert(TopicPartition::new(Arc::from(topic.as_str()), 0), 0);
-        source.commit(&commit).unwrap();
+        source.commit(&records.ids).unwrap();
     }
 
     // Second run: resumes at the committed offset (1), the record at the
     // stop.
     {
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !source.is_exhausted() {
-            assert!(Instant::now() < deadline, "a range restarted at its stop never ended");
-            let read = source.poll_batch(10, 1_000_000, Duration::from_millis(200)).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        wait_until("a range restarted at its stop to end", Duration::from_secs(30), || {
+            let read = fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(read.is_empty(), "a range restarted at its stop reads nothing");
-        }
+            source.is_exhausted()
+        });
     }
 }
 
@@ -983,13 +993,11 @@ fn live_a_read_from_a_time_with_no_stop_stays_open() {
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: brokers.clone(),
             topics: vec![topic.clone()],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Timestamp(t0 + 1),
             stop: None,
             deployed_at: 0,
@@ -998,6 +1006,7 @@ fn live_a_read_from_a_time_with_no_stop_stays_open() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -1022,44 +1031,46 @@ fn live_a_read_from_a_time_with_no_stop_stays_open() {
 /// librdkafka's own range check refuses is refused here.
 #[test]
 fn the_producer_buffer_bound_reaches_librdkafka() {
-    let ok = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: UNREACHABLE.into(),
-            default_topic: "t".into(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 8 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
+    let ok = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: UNREACHABLE.into(),
+                default_topic: "t".into(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
-        0,
+        8 * 1024 * 1024,
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
 
     // librdkafka's own minimum for this property is 1 kbyte.
-    let err = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: UNREACHABLE.into(),
-            default_topic: "t".into(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 0,
-            props: Default::default(),
-            avro: None,
+    let err = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: UNREACHABLE.into(),
+                default_topic: "t".into(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
         0,
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let err = match err {
         Err(e) => e,
@@ -1076,13 +1087,11 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
 fn the_consumer_fetch_bound_reaches_librdkafka() {
     let ok = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 16 * 1024 * 1024,
             brokers: UNREACHABLE.into(),
             topics: vec!["t".into()],
             group_id: "fetch-bound-ok".into(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -1091,6 +1100,7 @@ fn the_consumer_fetch_bound_reaches_librdkafka() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     );
     assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
@@ -1098,13 +1108,11 @@ fn the_consumer_fetch_bound_reaches_librdkafka() {
     // librdkafka's own minimum for this property is 1 kbyte.
     let err = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 0,
             brokers: UNREACHABLE.into(),
             topics: vec!["t".into()],
             group_id: "fetch-bound-bad".into(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -1113,6 +1121,7 @@ fn the_consumer_fetch_bound_reaches_librdkafka() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     );
     let msg = match err {
@@ -1138,19 +1147,16 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         let bodies: Vec<String> = (0..50).map(|i| format!("row-{i}")).collect();
         let rows: Vec<OutgoingRecord<'_>> = bodies.iter().map(|b| OutgoingRecord::new(b.as_bytes())).collect();
         hand(&mut dest, &rows);
-        dest.flush().unwrap();
     }
 
     let mut waited = Vec::new();
     for at_limit in [false, true] {
         let config = KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: brokers.clone(),
             topics: topics.to_vec(),
             group_id: unique("depth-group"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -1159,46 +1165,45 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
             props: Default::default(),
             avro: None,
         };
-        let source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         // Nothing acknowledges what this reader hands over, as when its destination is down.
         let limit = if at_limit { 1 } else { usize::MAX };
-        let mut reader = Reader::new(0, Box::new(source), vec![0], limit, kafka_metrics());
+        let mut reader = Reader::new(SourceId::new(0), Box::new(source), limit, kafka_metrics());
         let handoff = Handoff::new();
-        let (_reports, acks) = reports();
+        let (_reports, acks) = reports(
+            smeltr::core::id::SourceId::new(0),
+            Arc::new(smeltr::runtime::handoff::Ready::new()).lane(),
+        );
         let step = |reader: &mut Reader| {
             let polled = reader
                 .step(&handoff, &acks, 10, 1 << 20, Duration::from_millis(100))
                 .unwrap();
             // Below its limit the reader goes on polling, so what it hands over is taken off the queue.
-            while let smeltr::handoff::Taken::Batch(_) = handoff.pop(Duration::ZERO) {}
+            while let smeltr::runtime::handoff::Taken::Batch(_) = handoff.pop(Duration::ZERO) {}
             polled
         };
 
         // The first member takes both partitions and reads until it is where the case under test puts it.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let polled = step(&mut reader);
-            let there = if at_limit {
-                matches!(polled, Polled::Full)
-            } else {
-                reader.source.assigned_partitions().len() == 2
-            };
-            if there {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "at_limit={at_limit}: the first member never got there"
-            );
-        }
+        wait_until(
+            &format!("the first member to get there, at_limit={at_limit}"),
+            Duration::from_secs(60),
+            || {
+                let polled = step(&mut reader);
+                if at_limit {
+                    matches!(polled, Polled::Full)
+                } else {
+                    reader.source.assigned_partitions().len() == 2
+                }
+            },
+        );
 
         // The second member joins. The first goes on stepping, as a deployed reader loop does.
-        let mut second = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let started = Instant::now();
         let deadline = started + Duration::from_secs(30);
         let joined = loop {
             step(&mut reader);
-            second.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
+            fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
             if !second.assigned_partitions().is_empty() {
                 break true;
             }
@@ -1229,13 +1234,11 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         make_topic(&brokers, topic, 1);
         let mut probe = KafkaSource::new(
             &KafkaSourceConfig {
-                service: smeltr::plan::topology::KafkaService::Kafka,
-                encoding: Encoding::Auto,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 fetch_bytes: 64 * 1024 * 1024,
                 brokers: brokers.clone(),
                 topics: vec![topic.clone()],
                 group_id: unique("probe"),
-                tls: None,
                 start: StartPosition::Earliest,
                 stop: None,
                 deployed_at: 0,
@@ -1244,24 +1247,22 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
                 props: Default::default(),
                 avro: None,
             },
+            None,
             &Default::default(),
         )
         .unwrap();
         // A topic just created is assigned once its partition has a leader.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while probe.assigned_partitions().is_empty() {
-            probe.poll_batch(1, 1 << 20, Duration::from_millis(100)).unwrap();
-            assert!(Instant::now() < deadline, "{topic} was never assigned");
-        }
+        wait_until(&format!("{topic} to be assigned"), Duration::from_secs(30), || {
+            fake::poll(&mut probe, 1, 1 << 20, Duration::from_millis(100)).unwrap();
+            !probe.assigned_partitions().is_empty()
+        });
     }
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: brokers.clone(),
         topics: topics.to_vec(),
         group_id: unique("blocked-group"),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -1270,14 +1271,17 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         props: Default::default(),
         avro: None,
     };
-    let mut first = KafkaSource::new(&config, &Default::default()).unwrap();
-    let mut second = KafkaSource::new(&config, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
-        first.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
-        second.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
-        assert!(Instant::now() < deadline, "the two members never split the partitions");
-    }
+    let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
+    let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
+    wait_until(
+        "the two members to split the partitions",
+        Duration::from_secs(60),
+        || {
+            fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+            first.assigned_partitions().len() == 1 && second.assigned_partitions().len() == 1
+        },
+    );
 
     first.block().unwrap();
     for topic in &topics {
@@ -1285,24 +1289,27 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         let bodies: Vec<String> = (0..20).map(|i| format!("row-{i}")).collect();
         let rows: Vec<OutgoingRecord<'_>> = bodies.iter().map(|b| OutgoingRecord::new(b.as_bytes())).collect();
         hand(&mut dest, &rows);
-        dest.flush().unwrap();
     }
     // The second member leaves, and its partition moves to the blocked one.
     drop(second);
 
-    let deadline = Instant::now() + Duration::from_secs(60);
     let mut supplied = 0;
-    while first.assigned_partitions().len() != 2 {
-        supplied += first.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap().len();
-        assert!(
-            Instant::now() < deadline,
-            "the blocked member never took the other partition"
-        );
-    }
+    wait_until(
+        "the blocked member to take the other partition",
+        Duration::from_secs(60),
+        || {
+            supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
+                .unwrap()
+                .len();
+            first.assigned_partitions().len() == 2
+        },
+    );
     // Long enough for an unpaused partition to fetch.
     let settle = Instant::now() + Duration::from_secs(5);
     while Instant::now() < settle {
-        supplied += first.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap().len();
+        supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
+            .unwrap()
+            .len();
     }
     assert_eq!(supplied, 0, "a blocked source supplied records");
 
@@ -1310,19 +1317,20 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut after = 0;
     while after < 40 {
-        after += first
-            .poll_batch(100, 1 << 20, Duration::from_millis(100))
+        after += fake::poll(&mut first, 100, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .len();
         assert!(Instant::now() < deadline, "released, it read {after} of 40");
     }
 }
 
-/// A partition the group moves to another member is reported revoked by the member that lost it, so the reader can
-/// stop any batch read from it before the move from committing there.
+/// A partition the group moves to another member commits nothing its old member read before the move: once the old
+/// member's batches are done, the partition is committed no further than where the new member started, and the new
+/// member reads its record again.
 #[test]
-fn live_a_partition_moved_to_another_member_is_reported_revoked() {
-    let Some(brokers) = live_brokers("live_a_partition_moved_to_another_member_is_reported_revoked") else {
+fn live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved() {
+    let Some(brokers) = live_brokers("live_a_partition_moved_to_another_member_commits_nothing_read_before_it_moved")
+    else {
         return;
     };
     // Two single-partition topics, so a group of two has a partition each to share.
@@ -1330,16 +1338,13 @@ fn live_a_partition_moved_to_another_member_is_reported_revoked() {
     for topic in &topics {
         let mut dest = dest_for(&brokers, topic);
         hand(&mut dest, &[OutgoingRecord::new(b"row")]);
-        dest.flush().unwrap();
     }
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes: 64 * 1024 * 1024,
         brokers: brokers.clone(),
         topics: topics.to_vec(),
         group_id: unique("revoked-group"),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -1348,26 +1353,54 @@ fn live_a_partition_moved_to_another_member_is_reported_revoked() {
         props: Default::default(),
         avro: None,
     };
-    let mut first = KafkaSource::new(&config, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while first.assigned_partitions().len() != 2 {
-        first.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
-        assert!(Instant::now() < deadline, "the first member never took both partitions");
-    }
-    assert!(first.take_revoked().is_empty(), "nothing moved yet");
+    let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
+    let mut read = Batches::default();
+    wait_until(
+        "the first member to read both partitions",
+        Duration::from_secs(60),
+        || {
+            read.extend(fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            first.assigned_partitions().len() == 2 && read.len() >= 2
+        },
+    );
 
-    let mut second = KafkaSource::new(&config, &Default::default()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut revoked = Vec::new();
-    while second.assigned_partitions().is_empty() {
-        first.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
-        second.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap();
-        revoked.extend(first.take_revoked());
-        assert!(Instant::now() < deadline, "the second member never got a partition");
-    }
+    let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
+    let mut again = Batches::default();
+    wait_until("the second member to get a partition", Duration::from_secs(60), || {
+        fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+        again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+        !second.assigned_partitions().is_empty()
+    });
     let moved = second.assigned_partitions();
-    let revoked: Vec<(String, i32)> = revoked.iter().map(|tp| (tp.topic.to_string(), tp.partition)).collect();
-    assert_eq!(revoked, moved, "what the first member lost is what the second took");
+    assert_eq!(moved.len(), 1);
+    first.commit(&read.ids).unwrap();
+    let kept = first.assigned_partitions();
+    assert!(!kept.contains(&moved[0]), "the first member no longer holds {moved:?}");
+
+    let mut asker = rdkafka::ClientConfig::new();
+    asker
+        .set("bootstrap.servers", &brokers)
+        .set("group.id", &config.group_id);
+    wait_for(
+        "the first member to commit the partition it kept",
+        Duration::from_secs(30),
+        || (committed_at(&asker, &kept[0].0).0 == rdkafka::Offset::Offset(1)).then_some(()),
+    )
+    .unwrap();
+    assert_eq!(
+        committed_at(&asker, &moved[0].0).0,
+        rdkafka::Offset::Offset(0),
+        "the partition that moved is committed where the second member placed its start, not past what the first read"
+    );
+    wait_until(
+        "the second member to read the moved partition's record",
+        Duration::from_secs(30),
+        || {
+            again.extend(fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap());
+            !again.is_empty()
+        },
+    );
+    assert_eq!(again[0].bytes().unwrap(), b"row");
 }
 
 /// A record's headers reach `SourceRecord::headers` once the source is asked to keep them, and not before. A header
@@ -1405,13 +1438,11 @@ fn live_headers_are_kept_once_asked_for() {
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            encoding: Encoding::Auto,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![topic],
             group_id: unique("group"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -1420,16 +1451,20 @@ fn live_headers_are_kept_once_asked_for() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
 
     let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
     assert_eq!(first.len(), 1, "one at a time, so the second is read after asking");
-    assert!(first[0].headers.is_none(), "not asked for yet");
+    assert!(crate::harness::headers(&first[0]).is_none(), "not asked for yet");
     source.keep_headers(true);
     let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    assert_eq!(second[0].headers, Some(vec![("trace".to_string(), b"t1".to_vec())]));
+    assert_eq!(
+        crate::harness::headers(&second[0]),
+        Some(vec![("trace".to_string(), b"t1".to_vec())])
+    );
 }
 
 /// Writes `count` records of `size` bytes to `topic`, a single-partition topic, each with one header, `i`, holding
@@ -1464,13 +1499,11 @@ fn seed_with_headers(brokers: &str, topic: &str, count: usize, size: usize) {
 /// A source for these header tests: from the start of `topics`, `fetch_bytes` at a time, in a group of its own.
 fn header_source_config(brokers: &str, topics: &[String], fetch_bytes: usize) -> KafkaSourceConfig {
     KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
+        service: smeltr::io::settings::KafkaService::Kafka,
         fetch_bytes,
         brokers: brokers.to_string(),
         topics: topics.to_vec(),
         group_id: unique("headers-group"),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -1487,10 +1520,14 @@ fn read_exactly(source: &mut KafkaSource, want: usize, batch: usize) -> Vec<smel
     let mut out = Vec::new();
     while out.len() < want {
         assert!(Instant::now() < deadline, "read {} of {want} records", out.len());
-        let mut got = source
-            .poll_batch(batch.min(want - out.len()), usize::MAX, Duration::from_millis(500))
-            .unwrap();
-        out.append(&mut got);
+        let got = fake::poll(
+            source,
+            batch.min(want - out.len()),
+            usize::MAX,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        out.extend(got);
     }
     out
 }
@@ -1498,8 +1535,11 @@ fn read_exactly(source: &mut KafkaSource, want: usize, batch: usize) -> Vec<smel
 /// Asserts `records` read from `topic` are each of its offsets in `from..to` exactly once, in order, each carrying
 /// its header when `headers` and none otherwise.
 fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to: i64, headers: bool) {
-    let mine: Vec<&smeltr::io::SourceRecord> = records.iter().filter(|r| r.topic.as_ref() == topic).collect();
-    let offsets: Vec<i64> = mine.iter().map(|r| r.offset).collect();
+    let mine: Vec<&smeltr::io::SourceRecord> = records
+        .iter()
+        .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+        .collect();
+    let offsets: Vec<i64> = mine.iter().map(|r| crate::harness::offset(r)).collect();
     assert_eq!(
         offsets,
         (from..to).collect::<Vec<_>>(),
@@ -1508,25 +1548,27 @@ fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to:
     for r in mine {
         if headers {
             assert_eq!(
-                r.headers,
-                Some(vec![("i".to_string(), r.offset.to_string().into_bytes())]),
+                crate::harness::headers(r),
+                Some(vec![(
+                    "i".to_string(),
+                    crate::harness::offset(r).to_string().into_bytes()
+                )]),
                 "{topic}@{} carries its own header",
-                r.offset
+                crate::harness::offset(r)
             );
         } else {
             assert_eq!(
-                r.headers, None,
+                crate::harness::headers(r),
+                None,
                 "{topic}@{} was read before headers were asked for",
-                r.offset
+                crate::harness::offset(r)
             );
         }
     }
 }
 
-/// Lets the client fill the source's inbox before the case under test.
-fn let_the_inbox_fill() {
-    std::thread::sleep(Duration::from_secs(2));
-}
+/// Long enough for the client to fill the source's inbox.
+const INBOX_FILLS: Duration = Duration::from_secs(2);
 
 /// Headers asked for mid-read reach every record not read yet, across several partitions, each record exactly once:
 /// those already in the inbox are fetched again with theirs.
@@ -1541,24 +1583,29 @@ fn live_headers_asked_for_mid_read_reach_every_record_not_read_yet() {
     }
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, &topics, 64 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
 
     let before = read_exactly(&mut source, 60, 60);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     source.keep_headers(true);
     let after = read_exactly(&mut source, 900 - 60, 100);
 
-    let read_before = |topic: &str| before.iter().filter(|r| r.topic.as_ref() == topic).count() as i64;
+    let read_before = |topic: &str| {
+        before
+            .iter()
+            .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+            .count() as i64
+    };
     for topic in &topics {
         let split = read_before(topic);
         assert_read(&before, topic, 0, split, false);
         assert_read(&after, topic, split, 300, true);
     }
     assert!(
-        source
-            .poll_batch(10, usize::MAX, Duration::from_secs(1))
+        fake::poll(&mut source, 10, usize::MAX, Duration::from_secs(1))
             .unwrap()
             .is_empty(),
         "nothing is read twice"
@@ -1577,12 +1624,13 @@ fn live_headers_asked_for_with_a_full_inbox_reach_every_record_not_read_yet() {
     seed_with_headers(&brokers, &topic, 3000, 1024);
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, std::slice::from_ref(&topic), 4 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
 
     let before = read_exactly(&mut source, 10, 10);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     source.keep_headers(true);
     let after = read_exactly(&mut source, 2990, 500);
 
@@ -1601,15 +1649,16 @@ fn live_headers_asked_for_while_blocked_reach_every_record_read_once_released() 
     seed_with_headers(&brokers, &topic, 500, 100);
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, std::slice::from_ref(&topic), 64 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
 
     let before = read_exactly(&mut source, 10, 10);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     source.block().unwrap();
     source.keep_headers(true);
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(INBOX_FILLS);
     source.release().unwrap();
     let after = read_exactly(&mut source, 490, 100);
 
@@ -1627,24 +1676,25 @@ fn live_headers_turned_on_off_and_on_again_follow_each_switch() {
     seed_with_headers(&brokers, &topic, 400, 100);
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, std::slice::from_ref(&topic), 64 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
 
     let first = read_exactly(&mut source, 10, 10);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     source.keep_headers(true);
     let second = read_exactly(&mut source, 90, 90);
     source.keep_headers(false);
     // Read without headers, from what the inbox already held with them.
     let third = read_exactly(&mut source, 100, 100);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     source.keep_headers(true);
     let fourth = read_exactly(&mut source, 200, 100);
 
     assert_read(&first, &topic, 0, 10, false);
     assert_read(&second, &topic, 10, 100, true);
-    let third_offsets: Vec<i64> = third.iter().map(|r| r.offset).collect();
+    let third_offsets: Vec<i64> = third.iter().map(crate::harness::offset).collect();
     assert_eq!(
         third_offsets,
         (100..200).collect::<Vec<_>>(),
@@ -1664,6 +1714,7 @@ fn live_headers_asked_for_while_records_arrive_reach_every_record_read_after() {
     seed_with_headers(&brokers, &topic, 1, 100);
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, std::slice::from_ref(&topic), 64 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -1684,18 +1735,21 @@ fn live_headers_asked_for_while_records_arrive_reach_every_record_read_after() {
     writer.join().unwrap();
 
     during.insert(0, before.into_iter().next().unwrap());
-    let offsets: Vec<i64> = during.iter().chain(&after).map(|r| r.offset).collect();
+    let offsets: Vec<i64> = during.iter().chain(&after).map(crate::harness::offset).collect();
     assert_eq!(offsets, (0..2001).collect::<Vec<_>>(), "each offset once, in order");
     assert!(
-        during.iter().all(|r| r.headers.is_none()),
+        during.iter().all(|r| crate::harness::headers(r).is_none()),
         "read before headers were asked for"
     );
     for r in &after {
         assert_eq!(
-            r.headers,
-            Some(vec![("i".to_string(), ((r.offset - 1) % 100).to_string().into_bytes())]),
+            crate::harness::headers(r),
+            Some(vec![(
+                "i".to_string(),
+                ((crate::harness::offset(r) - 1) % 100).to_string().into_bytes()
+            )]),
             "@{} carries its own header",
-            r.offset
+            crate::harness::offset(r)
         );
     }
 }
@@ -1713,12 +1767,13 @@ fn live_headers_asked_for_by_one_source_on_a_shared_client_leave_the_other_alone
     seed_with_headers(&brokers, &b, 300, 100);
     let clients = Arc::new(smeltr::io::kafka::Clients::default());
     let config = header_source_config(&brokers, std::slice::from_ref(&a), 64 * 1024 * 1024);
-    let mut first = KafkaSource::open(&config, &Default::default(), &clients).unwrap();
+    let mut first = KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
     let mut second = KafkaSource::open(
         &KafkaSourceConfig {
             topics: vec![b.clone()],
             ..config
         },
+        None,
         &Default::default(),
         &clients,
     )
@@ -1726,7 +1781,7 @@ fn live_headers_asked_for_by_one_source_on_a_shared_client_leave_the_other_alone
 
     let first_before = read_exactly(&mut first, 10, 10);
     let second_before = read_exactly(&mut second, 10, 10);
-    let_the_inbox_fill();
+    std::thread::sleep(INBOX_FILLS);
     first.keep_headers(true);
     let first_after = read_exactly(&mut first, 290, 100);
     let second_after = read_exactly(&mut second, 290, 100);
@@ -1752,6 +1807,7 @@ fn live_a_topic_pattern_reads_every_matching_topic_and_those_created_later() {
     let pattern = format!("^{}-(a|b|later)", regex::escape(&prefix));
     let mut source = KafkaSource::new(
         &header_source_config(&brokers, &[pattern, other.clone()], 64 * 1024 * 1024),
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -1767,8 +1823,7 @@ fn live_a_topic_pattern_reads_every_matching_topic_and_those_created_later() {
     assert_read(&second, &later, 0, 50, false);
     assert_read(&second, &other, 0, 50, false);
     assert!(
-        source
-            .poll_batch(10, usize::MAX, Duration::from_secs(2))
+        fake::poll(&mut source, 10, usize::MAX, Duration::from_secs(2))
             .unwrap()
             .is_empty(),
         "nothing more: a topic the pattern does not match whole is not read"
@@ -1788,12 +1843,13 @@ fn live_topic_patterns_on_a_shared_client_each_read_their_own_topics() {
     let escaped = regex::escape(&prefix);
     let clients = Arc::new(smeltr::io::kafka::Clients::default());
     let config = header_source_config(&brokers, &[format!("^{escaped}-a")], 64 * 1024 * 1024);
-    let mut first = KafkaSource::open(&config, &Default::default(), &clients).unwrap();
+    let mut first = KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
     let mut second = KafkaSource::open(
         &KafkaSourceConfig {
             topics: vec![format!("^{escaped}-b")],
             ..config
         },
+        None,
         &Default::default(),
         &clients,
     )
@@ -1821,12 +1877,13 @@ fn live_overlapping_topic_patterns_on_a_shared_client_leave_a_shared_topic_to_on
     let escaped = regex::escape(&prefix);
     let clients = Arc::new(smeltr::io::kafka::Clients::default());
     let config = header_source_config(&brokers, &[format!("^{escaped}-(a|both)")], 64 * 1024 * 1024);
-    let mut first = KafkaSource::open(&config, &Default::default(), &clients).unwrap();
+    let mut first = KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
     let mut second = KafkaSource::open(
         &KafkaSourceConfig {
             topics: vec![format!("^{escaped}-(both|b)")],
             ..config
         },
+        None,
         &Default::default(),
         &clients,
     )
@@ -1838,8 +1895,7 @@ fn live_overlapping_topic_patterns_on_a_shared_client_leave_a_shared_topic_to_on
     assert_read(&from_first, &both, 0, 50, false);
     assert_read(&from_second, &b, 0, 50, false);
     assert!(
-        second
-            .poll_batch(100, usize::MAX, Duration::from_secs(2))
+        fake::poll(&mut second, 100, usize::MAX, Duration::from_secs(2))
             .unwrap()
             .is_empty(),
         "the topic the first source reads is not read again by the second"
@@ -1869,58 +1925,59 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
         "routes": [{"id": "r", "source": "azure-logs", "pipeline": "p", "deliver": [{"to": ["es"]}]}]
     });
     let system = smeltr::config_file::load_str(&json.to_string()).unwrap();
-    let smeltr::plan::topology::SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
+    let smeltr::io::settings::SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
         panic!("an eventHubs source loads as a Kafka source");
     };
-    let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
 
     // Sent with the same settings the source signs in with, the password written out.
     let mut props = config.props.clone();
     props.credentials.clear();
     props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: Duration::from_secs(30),
-            brokers: config.brokers.clone(),
-            default_topic: hub.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props,
-            avro: None,
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: config.brokers.clone(),
+                default_topic: hub.to_string(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props,
+                avro: None,
+            }))
         },
-        0,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     let run = unique("event");
     let sent: Vec<String> = (0..3).map(|i| format!("{run}-{i}")).collect();
     let rows: Vec<OutgoingRecord<'_>> = sent.iter().map(|m| OutgoingRecord::new(m.as_bytes())).collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
-    let mut source = KafkaSource::new(config, &secrets).unwrap();
+    let mut source = KafkaSource::new(config, None, &secrets).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut seen = Vec::new();
-    let mut commit = CommitMap::new();
+    let mut read = Batches::default();
     while seen.len() < sent.len() {
         assert!(Instant::now() < deadline, "read {seen:?} of {sent:?}");
-        for r in source.poll_batch(100, 10_000_000, Duration::from_secs(5)).unwrap() {
+        let polled = fake::poll(&mut source, 100, 10_000_000, Duration::from_secs(5)).unwrap();
+        for r in polled.iter() {
             let raw = String::from_utf8_lossy(r.bytes().unwrap()).into_owned();
             if raw.starts_with(&run) {
                 seen.push(raw);
             }
-            commit.insert(TopicPartition::new(Arc::from(hub), r.partition), r.offset);
         }
+        read.extend(polled);
     }
     seen.sort();
     assert_eq!(seen, sent);
-    source.commit(&commit).unwrap();
+    source.commit(&read.ids).unwrap();
 }
 
 /// Commits `offset` for `topic`'s partition 0 under `config`'s group with a metadata string, and answers the
@@ -1954,7 +2011,6 @@ fn live_a_committed_offset_keeps_its_metadata() {
     let topic = unique("metadata");
     let mut dest = dest_for(&brokers, &topic);
     hand(&mut dest, &[OutgoingRecord::new(b"one")]);
-    dest.flush().unwrap();
     let mut config = rdkafka::ClientConfig::new();
     config
         .set("bootstrap.servers", &brokers)
@@ -2007,19 +2063,13 @@ fn committed_at(config: &rdkafka::ClientConfig, topic: &str) -> (rdkafka::Offset
 }
 
 /// Reads everything `source` delivers for `how_long`, committing it, and answers the offsets it read.
-fn read_committing(source: &mut KafkaSource, topic: &str, how_long: Duration) -> Vec<i64> {
+fn read_committing(source: &mut KafkaSource, how_long: Duration) -> Vec<i64> {
     let deadline = Instant::now() + how_long;
     let mut offsets = Vec::new();
     while Instant::now() < deadline {
-        let batch = source.poll_batch(100, 10_000_000, Duration::from_millis(200)).unwrap();
-        let mut commit = CommitMap::new();
-        for r in &batch {
-            commit.insert(TopicPartition::new(Arc::from(topic), r.partition), r.offset);
-            offsets.push(r.offset);
-        }
-        if !commit.is_empty() {
-            source.commit(&commit).unwrap();
-        }
+        let batch = fake::poll(source, 100, 10_000_000, Duration::from_millis(200)).unwrap();
+        offsets.extend(batch.iter().map(crate::harness::offset));
+        source.commit(&batch.ids).unwrap();
     }
     offsets
 }
@@ -2042,15 +2092,10 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
             OutgoingRecord::new(b"c"),
         ],
     );
-    dest.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(CLOCK_MOVES);
+    let at = now_millis();
+    std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
-    dest.flush().unwrap();
 
     let config = |start, deployed_at| KafkaSourceConfig {
         start,
@@ -2060,14 +2105,14 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         group_id: group.clone(),
         ..header_source_config(&brokers, std::slice::from_ref(&topic), 64 * 1024 * 1024)
     };
-    let mut source = KafkaSource::new(&config(StartPosition::Earliest, 1), &Default::default()).unwrap();
-    let read = read_committing(&mut source, &topic, Duration::from_secs(10));
+    let mut source = KafkaSource::new(&config(StartPosition::Earliest, 1), None, &Default::default()).unwrap();
+    let read = read_committing(&mut source, Duration::from_secs(10));
     assert_eq!(read, [0, 1, 2, 3, 4], "the group reads to the end before the change");
     drop(source);
 
     let moved = config(StartPosition::Timestamp(at), 2);
-    let mut source = KafkaSource::new(&moved, &Default::default()).unwrap();
-    assert_eq!(read_committing(&mut source, &topic, Duration::from_secs(10)), [3, 4]);
+    let mut source = KafkaSource::new(&moved, None, &Default::default()).unwrap();
+    assert_eq!(read_committing(&mut source, Duration::from_secs(10)), [3, 4]);
     drop(source);
     let mut asker = rdkafka::ClientConfig::new();
     asker.set("bootstrap.servers", &brokers).set("group.id", &group);
@@ -2076,9 +2121,9 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         (rdkafka::Offset::Offset(5), format!("smeltr-start=ts:{at};at=2"))
     );
 
-    let mut source = KafkaSource::new(&moved, &Default::default()).unwrap();
+    let mut source = KafkaSource::new(&moved, None, &Default::default()).unwrap();
     assert!(
-        read_committing(&mut source, &topic, Duration::from_secs(5)).is_empty(),
+        read_committing(&mut source, Duration::from_secs(5)).is_empty(),
         "moved once"
     );
 }
@@ -2099,7 +2144,6 @@ fn live_an_older_deploy_does_not_move_a_partition_a_newer_one_holds_at_the_same_
     let records: Vec<_> = (0..5).map(|n| n.to_string()).collect();
     let records: Vec<_> = records.iter().map(|r| OutgoingRecord::new(r.as_bytes())).collect();
     hand(&mut dest, &records);
-    dest.flush().unwrap();
 
     let config = |start, deployed_at| KafkaSourceConfig {
         start,
@@ -2110,8 +2154,8 @@ fn live_an_older_deploy_does_not_move_a_partition_a_newer_one_holds_at_the_same_
         ..header_source_config(&brokers, std::slice::from_ref(&topic), 64 * 1024 * 1024)
     };
     let read = |start, deployed_at| {
-        let mut source = KafkaSource::new(&config(start, deployed_at), &Default::default()).unwrap();
-        read_committing(&mut source, &topic, Duration::from_secs(5))
+        let mut source = KafkaSource::new(&config(start, deployed_at), None, &Default::default()).unwrap();
+        read_committing(&mut source, Duration::from_secs(5))
     };
     // Commit 2 reads from the beginning. Commit 4 has the same start. Commit 3, between them, moved to the end.
     assert_eq!(read(StartPosition::Earliest, 2), [0, 1, 2, 3, 4]);
@@ -2145,44 +2189,42 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
         "routes": [{"id": "r", "source": "azure-logs", "pipeline": "p", "deliver": [{"to": ["es"]}]}]
     });
     let system = smeltr::config_file::load_str(&json.to_string()).unwrap();
-    let smeltr::plan::topology::SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
+    let smeltr::io::settings::SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
         panic!("an eventHubs source loads as a Kafka source");
     };
     let mut config = config.clone();
-    let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut props = config.props.clone();
     props.credentials.clear();
     props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: Duration::from_secs(30),
-            brokers: config.brokers.clone(),
-            default_topic: hub.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props,
-            avro: None,
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
+                brokers: config.brokers.clone(),
+                default_topic: hub.to_string(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props,
+                avro: None,
+            }))
         },
-        0,
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     let run = unique("moved");
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
-    dest.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    config.start = StartPosition::Timestamp(now.as_millis() as i64);
-    config.deployed_at = now.as_secs() as i64;
+    std::thread::sleep(CLOCK_MOVES);
+    let now = now_millis();
+    config.start = StartPosition::Timestamp(now);
+    config.deployed_at = now / 1000;
 
     let mut asker = rdkafka::ClientConfig::new();
     asker
@@ -2205,9 +2247,9 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
         older.commit(&held, rdkafka::consumer::CommitMode::Sync).unwrap();
     }
 
-    let mut source = KafkaSource::new(&config, &secrets).unwrap();
+    let mut source = KafkaSource::new(&config, None, &secrets).unwrap();
     // Every partition is placed at the time, which the move commits at once, before anything more is sent.
-    let tag = format!("smeltr-start=ts:{};at={}", now.as_millis(), now.as_secs());
+    let tag = format!("smeltr-start=ts:{now};at={}", now / 1000);
     let placed = |asker: &rdkafka::ClientConfig| {
         use rdkafka::consumer::{BaseConsumer, Consumer};
         let consumer: BaseConsumer = asker.clone().set("group.id", "smeltr-reset").create().unwrap();
@@ -2221,25 +2263,25 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let mut seen = Vec::new();
     while !placed(&asker) {
         assert!(Instant::now() < deadline, "the move was never committed");
-        for r in source.poll_batch(100, 10_000_000, Duration::from_millis(500)).unwrap() {
+        for r in fake::poll(&mut source, 100, 10_000_000, Duration::from_millis(500)).unwrap() {
             seen.push(String::from_utf8_lossy(r.bytes().unwrap()).into_owned());
         }
     }
     let after = format!("{run}-after");
     hand(&mut dest, &[OutgoingRecord::new(after.as_bytes())]);
-    dest.flush().unwrap();
     seen.retain(|raw| raw.starts_with(&run));
-    let mut commit = CommitMap::new();
+    let mut read = Batches::default();
     while !seen.contains(&after) {
         assert!(Instant::now() < deadline, "read {seen:?}");
-        for r in source.poll_batch(100, 10_000_000, Duration::from_secs(1)).unwrap() {
+        let polled = fake::poll(&mut source, 100, 10_000_000, Duration::from_secs(1)).unwrap();
+        for r in polled.iter() {
             let raw = String::from_utf8_lossy(r.bytes().unwrap()).into_owned();
             if raw.starts_with(&run) {
                 seen.push(raw);
             }
-            commit.insert(TopicPartition::new(Arc::from(hub), r.partition), r.offset);
         }
+        read.extend(polled);
     }
     assert_eq!(seen, [after], "what was sent before the time is skipped");
-    source.commit(&commit).unwrap();
+    source.commit(&read.ids).unwrap();
 }

@@ -21,6 +21,7 @@ use super::store::HeldSource;
 use super::throughput;
 use super::warnings::{self, SubjectKind};
 use super::{ROWS_DELIVERED_METRIC, ROWS_IN_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC, subject_label};
+use crate::core::time::now_millis;
 use crate::heartbeat::SourceKey;
 
 /// How many closed buckets back a rate still counts as current. One poll can land just after a bucket closes, before
@@ -85,69 +86,69 @@ impl Measurements {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeReading {
-    pub group: String,
-    pub kind: NodeKind,
+    group: String,
+    kind: NodeKind,
     /// The author's id, as `map::MapNode::author_id` names it.
-    pub id: String,
+    id: String,
     /// Rows per second over the newest closed bucket: read for a source, acknowledged for a destination. Absent when
     /// that bucket is older than the last [`CURRENT_BUCKETS`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate: Option<f64>,
+    rate: Option<f64>,
     /// When the newest bucket holding any report for this node closed. Present with `rate` absent, it says how
     /// stale the last reading is.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_seen_millis: Option<i64>,
+    last_seen_millis: Option<i64>,
     /// A destination's queues, across the workers of its group.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub queue: Option<QueueSummary>,
+    queue: Option<QueueSummary>,
     /// A source's Kafka lag in records, summed over its partitions' current readings.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lag: Option<f64>,
+    lag: Option<f64>,
     /// The worker holding a single-worker source at the place it reads now.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub holder: Option<String>,
+    holder: Option<String>,
     /// When this leader last heard from `holder`. Absent with `holder` present: not heard since the leader started.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub holder_heard_millis: Option<i64>,
+    holder_heard_millis: Option<i64>,
     /// How many items that hold's ledger keeps. Present with `holder`; 0 for a source that keeps a cursor instead.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ledger_entries: Option<u64>,
+    ledger_entries: Option<u64>,
     /// A source's rows per second that no route claimed, over the same current bucket as `rate`. Absent when that
     /// bucket is not current.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub unmatched: Option<f64>,
+    unmatched: Option<f64>,
     /// A source's normal rows per second at this time of day (`throughput`). Absent while it has too little
     /// history to have one.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected: Option<Expected>,
+    expected: Option<Expected>,
     /// The warning catalog's warnings naming this node in this group, one per condition.
-    pub warnings: Vec<warnings::Warning>,
+    warnings: Vec<warnings::Warning>,
 }
 
 /// The rates a source's normal holds, in rows per second.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Expected {
-    pub low: f64,
-    pub high: f64,
+struct Expected {
+    low: f64,
+    high: f64,
 }
 
 /// One destination's queues, summed up the way a card draws them: by its busiest worker, never by an average that
 /// would hide one full worker among idle ones.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueueSummary {
+struct QueueSummary {
     /// The fullest current worker's held bytes over its budget. Can pass 1. Absent when no current worker reports.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub busiest: Option<f64>,
+    busiest: Option<f64>,
     /// Current workers at or past [`NEAR_CAPACITY`].
-    pub near_capacity: u32,
+    near_capacity: u32,
     /// Workers whose current heartbeat reports this queue.
-    pub fresh: u32,
+    fresh: u32,
     /// Workers that reported this queue but whose last heartbeat is stale.
-    pub stale: u32,
+    stale: u32,
     /// Every worker the leader knows in this group, silent ones included: each runs every destination its group
     /// deploys, so this is how many queues there should be.
-    pub workers: u32,
+    workers: u32,
 }
 
 /// Who holds the single-worker sources: every hold the store keeps, and the holds that are at the place their
@@ -170,7 +171,7 @@ pub fn reading_now(
     held: &[HeldSource],
     seen: impl Fn(&HeldSource) -> Option<Seen>,
 ) -> BTreeMap<(String, SourceKey), Option<i64>> {
-    let now = warnings::now_millis();
+    let now = now_millis();
     let mut holds_of: HashMap<(&str, &str), usize> = HashMap::new();
     for h in held {
         *holds_of.entry((&h.group, &h.key.source)).or_default() += 1;
@@ -474,7 +475,7 @@ mod tests {
     #[test]
     fn a_rate_is_the_newest_closed_bucket_per_second() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         let key = r#"[["group","g"],["source","orders"]]"#;
         store.record_delta(ROWS_IN_METRIC, key, open - 10_000, 1200.0).unwrap();
@@ -491,7 +492,7 @@ mod tests {
     #[test]
     fn unmatched_rows_are_a_rate_off_the_rate_bucket() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         let metrics = r#"[["group","g"],["source","metrics"]]"#;
         let logs = r#"[["group","g"],["source","logs"]]"#;
@@ -513,7 +514,7 @@ mod tests {
     #[test]
     fn a_quiet_node_has_an_age_and_no_rate() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         let key = r#"[["destination","es-prod"],["group","g"]]"#;
         store
@@ -531,7 +532,7 @@ mod tests {
     #[test]
     fn a_rate_is_current_for_the_last_closed_buckets_only() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         store
             .record_delta(
@@ -561,7 +562,7 @@ mod tests {
     #[test]
     fn the_same_id_in_two_groups_is_two_readings() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         store
             .record_delta(
@@ -589,7 +590,7 @@ mod tests {
     #[test]
     fn lag_sums_current_partitions_only() {
         let store = store();
-        let now = warnings::now_millis();
+        let now = now_millis();
         let open = Tier::TenSeconds.align(now);
         let key = |p: &str| format!(r#"[["group","g"],["partition","{p}"],["source","orders"],["topic","t"]]"#);
         store
@@ -620,7 +621,7 @@ mod tests {
             silent,
         ];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), warnings::now_millis());
+        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
         let queue = reading(&answer, NodeKind::Destination, "es-prod")
             .queue
             .clone()
@@ -647,7 +648,7 @@ mod tests {
         now_in.report.group_id = "h".to_string();
         let fleet = [holding("w-stays", "es-prod", 20.0, 100.0, 0), left, now_in];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), warnings::now_millis());
+        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
         let in_g = answer
             .nodes
             .iter()
@@ -689,7 +690,7 @@ mod tests {
             },
         ];
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), warnings::now_millis());
+        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis());
         assert_eq!(answer.nodes.len(), 2, "{:?}", answer.nodes);
         let conditions = |kind, id| -> Vec<Condition> {
             reading(&answer, kind, id)
@@ -740,7 +741,7 @@ mod tests {
         ];
         let payments = Access::Areas(BTreeMap::from([("payments".to_string(), Level::Viewer)]));
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), warnings::now_millis()).visible_to(&payments);
+        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis()).visible_to(&payments);
         let groups: BTreeSet<&str> = answer.nodes.iter().map(|n| n.group.as_str()).collect();
         assert_eq!(groups, BTreeSet::from(["payments"]));
         assert_eq!(answer.group_warnings, vec![warnings[2].clone()]);
@@ -791,7 +792,7 @@ mod tests {
             held: &holds,
             reading_now: &reading_now,
         };
-        let answer = build(&warnings, None, holding, live(&[]), warnings::now_millis());
+        let answer = build(&warnings, None, holding, live(&[]), now_millis());
         let logs = reading(&answer, NodeKind::Source, "logs");
         assert_eq!((logs.holder.as_deref(), logs.ledger_entries), (Some("w1"), Some(42)));
         assert_eq!(logs.holder_heard_millis, Some(1_000));
@@ -831,7 +832,7 @@ mod tests {
             outside: None,
             gap: None,
         };
-        let answer = build(&[], None, no_holds(), live(&[]), warnings::now_millis()).with_expected(&[reading]);
+        let answer = build(&[], None, no_holds(), live(&[]), now_millis()).with_expected(&[reading]);
         assert_eq!(answer.nodes.len(), 1);
         assert_eq!(
             (answer.nodes[0].kind, answer.nodes[0].id.as_str()),
@@ -866,7 +867,7 @@ mod tests {
         let sources: Vec<&str> = current.keys().map(|(_, k)| k.source.as_str()).collect();
         assert_eq!(sources, ["alone", "answered"]);
         let answered = current.iter().find(|((_, k), _)| k.source == "answered").unwrap().1;
-        let ago = warnings::now_millis() - answered.expect("heard");
+        let ago = now_millis() - answered.expect("heard");
         assert!((5_000..6_000).contains(&ago), "{ago}");
         assert_eq!(current.iter().find(|((_, k), _)| k.source == "alone").unwrap().1, &None);
     }

@@ -27,7 +27,7 @@
   import type { Attachment } from 'svelte/attachments';
   import { editable } from './access';
   import { lessMotion } from './glide';
-  import type { DeliverRuleDto, RouteDto } from './api';
+  import type { ApiError, DeliverRuleDto, RouteDto } from './api';
   import { answerText, type Answer } from './exceptions';
   import {
     at,
@@ -231,19 +231,25 @@
   const ruleErrors = $derived.by(() => {
     void validation?.answered;
     return untrack(() => {
-      const byRule = new Map<DeliverRuleDto, Placed[]>();
-      for (const e of validation?.placed ?? []) {
-        const rule =
-          e.rule === null ? undefined : routes.find((r) => r.id === e.item.id)?.deliver?.[e.rule];
-        if (rule && e.field === 'deliver.when') byRule.set(rule, [...(byRule.get(rule) ?? []), e]);
-      }
-      return byRule;
+      const ruleOf = (e: Placed) =>
+        e.rule === null ? undefined : routes.find((r) => r.id === e.item.id)?.deliver?.[e.rule];
+      const placed = (validation?.placed ?? []).filter(
+        (e) => e.field === 'deliver.when' && ruleOf(e),
+      );
+      return Map.groupBy(placed, (e) => ruleOf(e)!);
     });
   });
   /** What a rule's `when` was refused for, or null. */
   function whenError(rule: DeliverRuleDto): string | null {
     const errors = (ruleErrors.get(rule) ?? []).filter((e) => validation?.placed.includes(e));
     return errors.length > 0 ? errors.map((e) => e.message).join('\n') : null;
+  }
+  /** Where in a rule's `when` its first error the compiler places is, or null. */
+  function whenSpan(rule: DeliverRuleDto): ApiError['span'] {
+    return (
+      (ruleErrors.get(rule) ?? []).find((e) => e.span && validation?.placed.includes(e))?.span ??
+      null
+    );
   }
   /** A condition box as the place its save errors are focused: a route's condition, or each error tied to `rule`. */
   function errorPlace(route: RouteDto, rule?: DeliverRuleDto): Attachment<HTMLElement> {
@@ -817,6 +823,7 @@
         ask={askAt?.({ source: route.source })}
         bind:value={() => route.condition ?? '', (v) => setCondition(route, v)}
         forced={validation?.message(route.id, 'condition') ?? null}
+        at={validation?.span(route.id, 'condition') ?? null}
         autocomplete="condition"
         wrap
         placeholder="true; every row"
@@ -891,6 +898,7 @@
         ask={askAt?.({ when: route.id })}
         bind:value={() => rule.when ?? '', (v) => setWhen(route, rule, v)}
         forced={whenError(rule)}
+        at={whenSpan(rule)}
         autocomplete="condition"
         wrap
         placeholder="true; every row"

@@ -4,6 +4,9 @@
 //! it. A route not listed here needs an administrator: a route added without a decision about who may use it is
 //! closed until somebody makes one.
 //!
+//! A move names the area it moves to in its body: the gate judges the area moved from, and `move_objects` the one
+//! moved to.
+//!
 //! Some routes cannot be judged from the request line, because the area is in the body, a branch or a capture. The
 //! gate asks [`Need::Somewhere`] of those, and the handler checks the rest once it knows the area (`start_capture` and
 //! the captures it opened, `review_change`, `deploy_change`, `deploy_commit`, and a change's own tests).
@@ -100,7 +103,7 @@ pub fn need(method: &Method, path: &str) -> Need {
         (Method::POST, ["captures"] | ["captures", "paste"])
         | (Method::GET | Method::HEAD | Method::DELETE, ["captures", _])
         | (Method::POST, ["captures", _, "stop"])
-        | (Method::GET | Method::HEAD, ["captures", _, "download" | "records"]) => Need::Somewhere(Level::Viewer),
+        | (Method::GET | Method::HEAD, ["captures", _, "records"]) => Need::Somewhere(Level::Viewer),
         // Names, versions and where each is used, never a value: what a secret picker offers whoever saves a form.
         (Method::GET | Method::HEAD, ["secrets"]) | (Method::GET | Method::HEAD, ["certificates"]) => {
             Need::Somewhere(Level::Editor)
@@ -127,9 +130,11 @@ pub fn need(method: &Method, path: &str) -> Need {
         }
 
         // What the Status, Metrics and Map pages read, the warnings as Prometheus scrapes them, the area picker, and
-        // what a source or destination form asks of the build. The streams, the series and the warnings are filtered
-        // by their handlers to the groups the caller views.
-        (Method::GET | Method::HEAD, ["cluster"])
+        // what a source or destination form asks of the build. The heartbeats, the workers, the streams, the series,
+        // the warnings and the logs are filtered by their handlers to the groups the caller views.
+        (Method::GET | Method::HEAD, ["health"])
+        | (Method::GET | Method::HEAD, ["workers"])
+        | (Method::GET | Method::HEAD, ["logs"])
         | (Method::GET | Method::HEAD, ["streams"])
         | (Method::GET | Method::HEAD, ["warnings"])
         | (Method::GET | Method::HEAD, ["metrics"])
@@ -175,7 +180,7 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
             | ["sources", _, "past" | "chart"]
             | ["sources", _, "senders"]
             | ["sources", _, "senders", "past" | "chart"]
-            | ["lookups", "file" | "mmdb"]
+            | ["lookups", "file" | "mmdb" | "columns"]
             | [_, _, "connections"],
         ) => Level::Viewer,
         (
@@ -187,6 +192,10 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
             ["sources" | "destinations" | "routes" | "lookups" | "grok-patterns" | "schemas" | "manifest"],
         )
         | (Method::POST, ["undo"] | ["lookups", "upload"] | ["test-runs"] | ["imports"]) => Level::Editor,
+        // In the area moved from. The one moved to is in the body, and the handler judges it (`move_objects`).
+        (Method::POST, ["moves"] | ["preview", "moves"]) => Level::Editor,
+        // What an import would take: it lists the credentials it matches, so it needs what the import itself needs.
+        (Method::POST, ["preview", "imports"]) => Level::Editor,
         // What an admin says about a source's rows warning: it changes no configuration and touches no worker.
         (Method::POST, ["sources", _, "reset-history" | "mark"])
         | (Method::PUT, ["sources", _, "preset"])
@@ -195,7 +204,7 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
 
         // Samples, and what a preview of them shows.
         (Method::GET | Method::HEAD, ["samples"])
-        | (Method::POST, ["preview", "pipeline" | "routes" | "schema-import"]) => Level::Viewer,
+        | (Method::POST, ["preview", "pipeline" | "routes" | "schema-import" | "test-lock"]) => Level::Viewer,
         (Method::GET | Method::HEAD | Method::PUT | Method::DELETE, ["samples", _]) => read,
         (Method::POST, ["samples"]) => Level::Editor,
         _ => return None,
@@ -247,6 +256,8 @@ mod tests {
     fn only_what_changes_nothing_is_exempt_from_the_audit() {
         assert!(changes_nothing(&Method::POST, "/api/agent/conversations/c1/messages"));
         assert!(changes_nothing(&Method::POST, "/api/areas/shared/preview/routes"));
+        assert!(changes_nothing(&Method::POST, "/api/areas/shared/preview/moves"));
+        assert!(!changes_nothing(&Method::POST, "/api/areas/shared/moves"));
         assert!(changes_nothing(&Method::POST, "/api/areas/shared/test-runs"));
         assert!(!changes_nothing(&Method::DELETE, "/api/agent/conversations/c1"));
         assert!(!changes_nothing(&Method::POST, "/api/something-new"));
@@ -271,7 +282,6 @@ mod tests {
             (Method::GET, "/api/roles"),
             (Method::PUT, "/api/roles/smeltr-payments"),
             (Method::DELETE, "/api/roles/smeltr-payments"),
-            (Method::GET, "/api/security-events"),
             (Method::GET, "/api/settings/sessions"),
             (Method::PUT, "/api/settings/oidc"),
             (Method::GET, "/api/settings/agent"),
@@ -281,11 +291,8 @@ mod tests {
             (Method::GET, "/api/secrets/s1/versions/1"),
             (Method::POST, "/api/certificates"),
             (Method::PUT, "/api/certificates/c1"),
-            (Method::GET, "/api/workers"),
             (Method::POST, "/api/workers/w1/restart"),
             (Method::GET, "/api/enrollment-codes"),
-            (Method::GET, "/api/logs"),
-            (Method::GET, "/api/health"),
             (Method::POST, "/api/worker-groups"),
             (Method::PUT, "/api/worker-groups/payments"),
             (Method::DELETE, "/api/worker-groups/payments"),
@@ -312,6 +319,7 @@ mod tests {
             "/api/areas/payments/stats",
             "/api/areas/payments/lookups/file",
             "/api/areas/payments/lookups/mmdb",
+            "/api/areas/payments/lookups/columns",
             "/api/areas/payments/files/sources.json",
         ] {
             assert_eq!(get(path), area("payments", Level::Viewer), "{path}");
@@ -376,6 +384,7 @@ mod tests {
             (Method::POST, "/api/areas/payments/preview/pipeline"),
             (Method::POST, "/api/areas/payments/preview/routes"),
             (Method::POST, "/api/areas/payments/preview/schema-import"),
+            (Method::POST, "/api/areas/payments/preview/test-lock"),
         ] {
             assert_eq!(need(&method, path), area("payments", Level::Viewer), "{method} {path}");
         }
@@ -383,6 +392,9 @@ mod tests {
             (Method::POST, "/api/areas/payments/samples"),
             (Method::PUT, "/api/areas/payments/samples/s1"),
             (Method::DELETE, "/api/areas/payments/samples/s1"),
+            (Method::POST, "/api/areas/payments/moves"),
+            (Method::POST, "/api/areas/payments/preview/moves"),
+            (Method::POST, "/api/areas/payments/preview/imports"),
             (Method::POST, "/api/areas/payments/test-runs"),
         ] {
             assert_eq!(need(&method, path), area("payments", Level::Editor), "{method} {path}");
@@ -408,7 +420,6 @@ mod tests {
             (Method::GET, "/api/captures/mine"),
             (Method::POST, "/api/captures/paste"),
             (Method::POST, "/api/captures/c1/stop"),
-            (Method::GET, "/api/captures/c1/download"),
             (Method::GET, "/api/captures/c1/records"),
             (Method::DELETE, "/api/captures/c1"),
         ] {
@@ -516,11 +527,13 @@ mod tests {
     }
 
     #[test]
-    fn what_status_and_map_read_needs_viewer_somewhere() {
+    fn what_status_map_and_logs_read_needs_viewer_somewhere() {
         for path in [
-            "/api/cluster",
+            "/api/health",
+            "/api/workers",
             "/api/warnings",
             "/api/metrics",
+            "/api/logs",
             "/api/streams",
             "/api/flow",
             "/api/series",

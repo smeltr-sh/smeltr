@@ -8,33 +8,27 @@
 //! recorded anywhere. None of that needs a live cluster to test — a canned
 //! response body exercises every branch of it exactly.
 
-use std::sync::{Arc, Mutex};
+use smeltr::core::id::DestId;
+use smeltr::sync::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::io::elastic::{Elastic, PendingDoc, bulk_body, classify_response};
-use smeltr::io::http::{HttpDestination, Outcome, Protocol, Response, Transport};
-use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
-use smeltr::plan::topology::BulkAction;
-use std::borrow::Cow;
+use smeltr::io::elastic::{Elastic, bulk_item, classify_response};
+use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Outcome, Protocol, Response, Transport};
+use smeltr::io::settings::BulkAction;
+use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 
-use crate::harness::destination::read_request;
+use crate::harness::destination::{read_request, send_and_answer, send_and_wait};
 
-fn doc(index: &str, body: &str) -> PendingDoc {
-    PendingDoc {
-        index: index.to_string(),
-        id: None,
-        body: body.as_bytes().to_vec(),
-    }
+fn doc(index: &str, body: &str) -> Vec<u8> {
+    bulk_item(BulkAction::Create, index, None, body.as_bytes())
 }
 
 // --- the bulk body ------------------------------------------------------
 
 #[test]
 fn a_bulk_body_is_action_and_document_lines() {
-    let body = bulk_body(
-        &[doc("logs", r#"{"a":1}"#), doc("audit", r#"{"b":2}"#)],
-        BulkAction::Create,
-    );
+    let body = Elastic::new("logs").body(&[doc("logs", r#"{"a":1}"#), doc("audit", r#"{"b":2}"#)]);
     assert_eq!(
         String::from_utf8(body).unwrap(),
         "{\"create\":{\"_index\":\"logs\"}}\n{\"a\":1}\n\
@@ -46,8 +40,7 @@ fn a_bulk_body_is_action_and_document_lines() {
 /// is data rather than a literal and has to be escaped like any other.
 #[test]
 fn an_index_name_is_escaped_not_interpolated() {
-    let body = bulk_body(&[doc(r#"we"ird"#, "{}")], BulkAction::Create);
-    let text = String::from_utf8(body).unwrap();
+    let text = String::from_utf8(doc(r#"we"ird"#, "{}")).unwrap();
     assert!(text.starts_with(r#"{"create":{"_index":"we\"ird"}}"#), "{text}");
     // And the result is still parseable as the action line it claims to be.
     let action: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -59,13 +52,8 @@ fn an_index_name_is_escaped_not_interpolated() {
 /// first copy is kept, `index` replaces it so the last copy is.
 #[test]
 fn the_policy_chooses_the_bulk_action() {
-    let d = || PendingDoc {
-        index: "logs".into(),
-        id: Some("x".into()),
-        body: b"{}".to_vec(),
-    };
-    let create = String::from_utf8(bulk_body(&[d()], BulkAction::Create)).unwrap();
-    let index = String::from_utf8(bulk_body(&[d()], BulkAction::Index)).unwrap();
+    let d = |action| String::from_utf8(bulk_item(action, "logs", Some("x"), b"{}")).unwrap();
+    let (create, index) = (d(BulkAction::Create), d(BulkAction::Index));
     assert!(create.starts_with(r#"{"create":"#), "{create}");
     assert!(index.starts_with(r#"{"index":"#), "{index}");
 }
@@ -115,6 +103,21 @@ fn a_busy_cluster_is_retryable_and_a_bad_document_is_not() {
     assert_eq!(out.permanent[0].0, 1);
 }
 
+/// A document the cluster failed on with a 5xx is sent again, as the failure clears on its own; only the cluster's own
+/// refusal of the document refuses it.
+#[test]
+fn a_document_the_cluster_failed_on_is_sent_again() {
+    let body = br#"{"errors":true,"items":[
+        {"create":{"status":500,"error":{"type":"illegal_state_exception","reason":"failed"}}},
+        {"create":{"status":502,"error":{"type":"node_disconnected_exception","reason":"gone"}}},
+        {"create":{"status":404,"error":{"type":"index_not_found_exception","reason":"no such index"}}}
+    ]}"#;
+    let out = classify_response(body, 3, BulkAction::Create).unwrap();
+    assert_eq!(out.retryable, vec![0, 1]);
+    assert_eq!(out.permanent.len(), 1);
+    assert!(out.permanent[0].1.contains("index_not_found_exception"));
+}
+
 /// A version conflict under `Create` is the at-least-once re-send arriving
 /// twice -- which is the whole outcome that action exists to produce.
 /// Counting it as an error would turn it into a stall.
@@ -162,11 +165,11 @@ fn a_busy_cluster_sends_every_document_again() {
 /// Every document has to be accounted for. A response that answers fewer
 /// than it was asked about is a failure rather than a partial success --
 /// assuming the rest were fine is exactly the silent loss this is for.
-/// A status that says the cluster is down or refusing the credential answers no document, so the whole request
-/// fails and is sent again; the error says why. Each body
+/// A cluster that refuses the credential refuses the whole request, as it will until someone changes the credential;
+/// one that is down fails it, to be sent again. The error says why. Each body
 /// is what Elasticsearch 8.15 sent for that status, or its shape.
 #[test]
-fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer() {
+fn an_unauthorized_cluster_refuses_the_whole_request_a_down_one_fails_it_and_each_quotes_the_answer() {
     let answers: &[(u16, &str)] = &[
         (
             401,
@@ -186,9 +189,10 @@ fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer(
             body: body.as_bytes().to_vec(),
         };
         let e = Elastic::new("logs").read(&answer, &[doc("logs", "{}")]).unwrap_err();
-        assert!(
-            !e.is_rejection(),
-            "{status} answers no document, so it refuses none: {e}"
+        assert_eq!(
+            e.is_rejection(),
+            status < 500,
+            "{status}: a refused credential refuses the request, a cluster that is down fails it: {e}"
         );
         let quoted: String = body.chars().take(40).collect();
         assert!(
@@ -208,7 +212,7 @@ fn a_request_refused_whole_is_split_down_to_the_documents_at_fault() {
         let clean = (200, r#"{"errors":false}"#);
         // [0 1 2 3] refused; [0 1] lands; [2 3] refused; [2] lands; [3] refused alone.
         let (t, sent) = answered(&[Ok(refused), Ok(clean), Ok(refused), Ok(clean), Ok(refused)]);
-        let mut d = HttpDestination::new(t, Elastic::new("logs"));
+        let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
         let rows: Vec<_> = (0..4).map(|n| format!(r#"{{"n":{n}}}"#)).collect();
         let rows: Vec<_> = rows.iter().map(|r| OutgoingRecord::new(r.as_bytes())).collect();
         let rejections = deliver(&mut d, &rows).expect("a refused document is a rejection, not a failed hand-over");
@@ -220,7 +224,7 @@ fn a_request_refused_whole_is_split_down_to_the_documents_at_fault() {
             "{}",
             rejections[0].reason
         );
-        let sent = sent.lock().unwrap();
+        let sent = sent.lock();
         let carried = |i: usize| {
             (0..4)
                 .filter(|n| sent[i].contains(&format!(r#"{{"n":{n}}}"#)))
@@ -243,7 +247,7 @@ fn a_document_the_mapping_refuses_is_rejected_alone() {
     let (t, sent) = scripted(&[Ok(
         r#"{"errors":true,"items":[{"create":{"status":400,"error":{"type":"document_parsing_exception","reason":"[1:22] failed to parse: data stream timestamp field [@timestamp] is missing"}}},{"create":{"status":201}},{"create":{"status":400,"error":{"type":"document_parsing_exception","reason":"[1:6] failed to parse field [n] of type [long] in document with id 'tWhPBKEBBF-BgoODp5mw'. Preview of field's value: 'abc'"}}},{"create":{"status":201}},{"create":{"status":400,"error":{"type":"strict_dynamic_mapping_exception","reason":"[1:6] mapping set to strict, dynamic introduction of [b] within [_doc] is not allowed"}}}]}"#,
     )]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     let rows = [
         OutgoingRecord::new(br#"{"msg":"no timestamp"}"#),
         OutgoingRecord::new(br#"{"@timestamp":"2026-10-04T00:00:00Z"}"#),
@@ -252,7 +256,7 @@ fn a_document_the_mapping_refuses_is_rejected_alone() {
         OutgoingRecord::new(br#"{"b":1}"#),
     ];
     let rejections = deliver(&mut d, &rows).expect("the documents that fit landed, so the hand-over succeeded");
-    assert_eq!(sent.lock().unwrap().len(), 1, "a refusal is never retried");
+    assert_eq!(sent.lock().len(), 1, "a refusal is never retried");
     let refused: Vec<(usize, &str, &[u8])> = rejections
         .iter()
         .map(|r| (r.doc, r.reason.as_str(), r.record.as_ref().unwrap().value.as_slice()))
@@ -294,10 +298,7 @@ struct ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn post(&mut self, _path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push(String::from_utf8_lossy(body).into_owned());
+        self.sent.lock().push(String::from_utf8_lossy(body).into_owned());
         match self.responses.remove(0) {
             Ok(r) => Ok(r),
             Err(e) => Err(IoError::transient(e)),
@@ -332,70 +333,57 @@ fn answered(responses: &[Result<(u16, &str), &str>]) -> (ScriptedTransport, Arc<
     )
 }
 
-/// Hand `rows` over as one batch. These destinations have no senders, so the batch is posted and answered before
-/// `deliver` returns.
+/// Hand `rows` over as one batch, and wait for its answer.
 fn deliver(
     d: &mut HttpDestination<Elastic, ScriptedTransport>,
     rows: &[OutgoingRecord<'_>],
 ) -> Result<Vec<Rejection>, IoError> {
-    let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let (dispatched, refused) = d.deliver(0, Cow::Owned(rows))?;
-    assert_eq!(dispatched, Dispatched::Complete);
-    Ok(refused)
+    send_and_wait(d, 0, rows.iter().map(OwnedRecord::from).collect())
 }
 
 #[test]
 fn a_clean_hand_over_posts_once() {
     let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     deliver(
         &mut d,
         &[OutgoingRecord::new(br#"{"a":1}"#), OutgoingRecord::new(br#"{"b":2}"#)],
     )
     .unwrap();
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(sent.lock().len(), 1);
     // A batch with nothing in it must not post an empty body.
     deliver(&mut d, &[]).unwrap();
-    d.flush().unwrap();
-    assert_eq!(sent.lock().unwrap().len(), 1);
+    assert_eq!(sent.lock().len(), 1);
 }
 
-/// The retry carries only the documents that failed. Resending the ones
-/// the cluster already took would duplicate every one of them -- which is
-/// the failure mode that makes "just retry the batch" wrong.
+/// Only the documents that failed go back. Resending the ones the cluster already took would duplicate every one of
+/// them -- which is the failure mode that makes "just retry the batch" wrong.
 #[test]
-fn a_retry_resends_only_the_failed_documents() {
-    let (t, sent) = scripted(&[
-        Ok(r#"{"errors":true,"items":[
+fn only_the_busy_documents_go_back() {
+    let (t, sent) = scripted(&[Ok(r#"{"errors":true,"items":[
             {"create":{"status":201}},
             {"create":{"status":429,"error":{"type":"es_rejected_execution_exception","reason":"busy"}}},
             {"create":{"status":201}}
-        ]}"#),
-        Ok(r#"{"errors":false}"#),
-    ]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
-    deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"n":1}"#),
-            OutgoingRecord::new(br#"{"n":2}"#),
-            OutgoingRecord::new(br#"{"n":3}"#),
-        ],
-    )
-    .unwrap();
-
-    let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 2);
-    assert!(sent[0].contains(r#"{"n":1}"#) && sent[0].contains(r#"{"n":3}"#));
-    assert!(
-        sent[1].contains(r#"{"n":2}"#),
-        "the retry must carry the failed document: {}",
-        sent[1]
+        ]}"#)]);
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
+    let rows = [
+        OutgoingRecord::new(br#"{"n":1}"#),
+        OutgoingRecord::new(br#"{"n":2}"#),
+        OutgoingRecord::new(br#"{"n":3}"#),
+    ];
+    let answer = send_and_answer(&mut d, 0, rows.iter().map(OwnedRecord::from).collect()).unwrap();
+    let undelivered = answer.undelivered.expect("the busy document goes back");
+    assert!(undelivered.error.throttled_wait().is_some(), "{}", undelivered.error);
+    assert_eq!(
+        undelivered.rows,
+        vec![1],
+        "only the busy document, for egress to send again"
     );
-    assert!(
-        !sent[1].contains(r#"{"n":1}"#) && !sent[1].contains(r#"{"n":3}"#),
-        "and must not carry the ones already indexed: {}",
-        sent[1]
+    assert!(answer.refused.is_empty());
+    assert_eq!(
+        sent.lock().len(),
+        1,
+        "the busy document goes back to egress, not again at once"
     );
 }
 
@@ -411,13 +399,13 @@ fn a_permanent_failure_is_reported_as_a_rejection_not_a_flush_error() {
         {"create":{"status":201}},
         {"create":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}}
     ]}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     let rejections = deliver(
         &mut d,
         &[OutgoingRecord::new(br#"{"a":1}"#), OutgoingRecord::new(br#"{"a":2}"#)],
     )
     .expect("the good document landed, so the hand-over succeeded");
-    assert_eq!(sent.lock().unwrap().len(), 1, "no retry");
+    assert_eq!(sent.lock().len(), 1, "no retry");
 
     assert_eq!(rejections.len(), 1);
     assert_eq!(rejections[0].doc, 1, "the second document handed over");
@@ -429,112 +417,52 @@ fn a_permanent_failure_is_reported_as_a_rejection_not_a_flush_error() {
     );
 }
 
-/// A rejection's index has to survive a retry, which compacts the pending
-/// list down to only the documents that failed. Document 2 is refused and
-/// document 1 is merely busy, so after the retry the numbering must still
-/// point at the second document handed over, not at its position in the
-/// compacted list.
+/// A refused document and a busy one are each named by their position in the batch, though the request's pending
+/// list is compacted down to the busy ones: the first document is busy and the second refused.
 #[test]
-fn a_rejection_index_survives_a_retry_compaction() {
-    let (t, _sent) = scripted(&[
-        Ok(r#"{"errors":true,"items":[
+fn a_refused_and_a_busy_document_keep_their_positions() {
+    let (t, _sent) = scripted(&[Ok(r#"{"errors":true,"items":[
             {"create":{"status":429,"error":{"type":"es_rejected_execution_exception","reason":"busy"}}},
             {"create":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}},
             {"create":{"status":201}}
-        ]}"#),
-        Ok(r#"{"errors":false}"#),
-    ]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
-    let bodies: Vec<String> = (0..3).map(|n| format!("{{\"n\":{n}}}")).collect();
-    let rows: Vec<OutgoingRecord<'_>> = bodies.iter().map(|b| OutgoingRecord::new(b.as_bytes())).collect();
-    let rejections = deliver(&mut d, &rows).unwrap();
-    assert_eq!(rejections.len(), 1);
-    assert_eq!(rejections[0].doc, 1, "the second document handed over");
+        ]}"#)]);
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
+    let rows: Vec<OwnedRecord> = (0..3)
+        .map(|n| OwnedRecord::from(&OutgoingRecord::new(format!("{{\"n\":{n}}}").as_bytes())))
+        .collect();
+    let answer = send_and_answer(&mut d, 0, rows).unwrap();
+    assert_eq!(answer.refused.len(), 1);
+    assert_eq!(answer.refused[0].doc, 1, "the second document handed over");
+    assert_eq!(answer.undelivered.map(|u| u.rows), Some(vec![0]), "the first, busy");
 }
 
-/// A bulk request is newline-delimited, so a document holding a newline would end its line early and every
-/// action/document pair after it would be read against the wrong partner -- a whole request misfiled, from one
-/// record. Refused at hand-over, which is where the destination gets to look at it.
-///
-/// Reachable now that a row can be delivered without a pipeline: an unmatched destination and the poison DLQ hand over the
-/// record's own bytes, and a multi-line record is ordinary.
+/// A request stays within `maxBulkBytes` with every byte it carries counted: each document's action line, its index
+/// and id escaped, and its newlines, not the document alone. Small documents with a long index and id make the action
+/// lines most of the request.
 #[test]
-fn a_document_holding_a_newline_is_refused_rather_than_breaking_the_request() {
-    let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":1}"#),
-            OutgoingRecord::new(b"line one\nline two"),
-            OutgoingRecord::new(br#"{"a":3}"#),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        rejections.len(),
-        1,
-        "refused, not failed: the same bytes would be refused forever"
-    );
-    assert_eq!(rejections[0].doc, 1);
-    assert!(rejections[0].reason.contains("newline"), "{}", rejections[0].reason);
-
-    let body = sent.lock().unwrap()[0].clone();
-    assert_eq!(
-        body, "{\"create\":{\"_index\":\"logs\"}}\n{\"a\":1}\n{\"create\":{\"_index\":\"logs\"}}\n{\"a\":3}\n",
-        "the refused document is absent and the pairs around it are intact"
-    );
-}
-
-/// A refused document still counts as handed over: `Rejection` reports against its position in the rows handed over.
-#[test]
-fn a_newline_refusal_does_not_shift_a_later_rejection_s_index() {
-    let (t, _sent) = scripted(&[Ok(r#"{"errors":true,"items":[
-        {"create":{"status":201}},
-        {"create":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}}
-    ]}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":0}"#),
-            OutgoingRecord::new(b"two\nlines"),
-            OutgoingRecord::new(br#"{"a":2}"#),
-        ],
-    )
-    .unwrap();
-
-    let docs: Vec<usize> = rejections.iter().map(|r| r.doc).collect();
-    assert_eq!(
-        docs,
-        vec![1, 2],
-        "the newline, then the third document handed over rather than the second posted"
-    );
-}
-
-/// Retries are bounded by total time, not by attempt count, because the
-/// budget belongs to Kafka's poll interval rather than to Elasticsearch.
-#[test]
-fn retries_stop_at_the_flush_budget() {
-    let busy = r#"{"errors":true,"items":[
-        {"create":{"status":429,"error":{"type":"es_rejected_execution_exception","reason":"busy"}}}
-    ]}"#;
-    let (t, sent) = scripted(&vec![Ok(busy); 40]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs")).with_stall_after(Duration::from_millis(300));
-
-    let started = std::time::Instant::now();
-    let e = deliver(&mut d, &[OutgoingRecord::new(br#"{"a":1}"#)]).unwrap_err();
-    let elapsed = started.elapsed();
-
-    assert!(e.to_string().contains("still undelivered"), "{e}");
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "the budget bounds the whole hand-over, not one attempt: {elapsed:?}"
-    );
-    assert!(
-        sent.lock().unwrap().len() > 1,
-        "it should have retried at least once before giving up"
-    );
+fn a_request_of_small_documents_stays_within_its_limit() {
+    const LIMIT: usize = 1000;
+    let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#); 20]);
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs"))
+        .with_max_request_bytes(LIMIT)
+        .with_senders(vec![t], 1);
+    let index = "logs-\"application\"-2026.12.06";
+    let ids: Vec<String> = (0..40).map(|i| format!("id-{i:04}-\u{1}-0123456789")).collect();
+    let rows: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            OutgoingRecord::new(b"{}")
+                .with_placement(Some(index))
+                .with_doc_id(Some(id))
+        })
+        .collect();
+    deliver(&mut d, &rows).unwrap();
+    let sent = sent.lock();
+    assert!(sent.len() > 1, "the rows need more than one request");
+    for body in sent.iter() {
+        assert!(body.len() <= LIMIT, "{} bytes past a limit of {LIMIT}", body.len());
+    }
+    assert_eq!(sent.iter().map(|b| b.lines().count()).sum::<usize>(), 2 * ids.len());
 }
 
 /// A row's `__destination.index` picks its index; a row without one goes to the
@@ -542,7 +470,7 @@ fn retries_stop_at_the_flush_budget() {
 #[test]
 fn a_placement_picks_the_index() {
     let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("fallback"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("fallback")).with_senders(vec![t], 1);
     deliver(
         &mut d,
         &[
@@ -551,7 +479,7 @@ fn a_placement_picks_the_index() {
         ],
     )
     .unwrap();
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert!(sent[0].contains(r#""_index":"logs-2026-08-29""#), "{}", sent[0]);
     assert!(sent[0].contains(r#""_index":"fallback""#), "{}", sent[0]);
 }
@@ -561,13 +489,13 @@ fn a_placement_picks_the_index() {
 #[test]
 fn a_transport_failure_fails_the_hand_over_and_keeps_nothing() {
     let (t, sent) = scripted(&[Err("connection refused"), Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     let rows = [OutgoingRecord::new(br#"{"a":1}"#), OutgoingRecord::new(br#"{"a":2}"#)];
     let e = deliver(&mut d, &rows).unwrap_err();
     assert!(!e.is_rejection(), "no answer is worth another try: {e}");
     deliver(&mut d, &rows).unwrap();
 
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 2, "the second hand-over posts again");
     for doc in [r#"{"a":1}"#, r#"{"a":2}"#] {
         assert_eq!(sent[1].matches(doc).count(), 1, "{doc} goes once: {}", sent[1]);
@@ -579,7 +507,9 @@ fn a_transport_failure_fails_the_hand_over_and_keeps_nothing() {
 #[test]
 fn a_batch_past_the_bulk_size_is_posted_in_rounds() {
     let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#), Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs")).with_max_request_bytes(16);
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs"))
+        .with_max_request_bytes(16)
+        .with_senders(vec![t], 1);
     deliver(
         &mut d,
         &[
@@ -588,7 +518,7 @@ fn a_batch_past_the_bulk_size_is_posted_in_rounds() {
         ],
     )
     .unwrap();
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     assert_eq!(sent.len(), 2);
     assert!(
         sent[0].contains("0123456789") && !sent[0].contains(r#"{"b":1}"#),
@@ -604,7 +534,7 @@ fn a_batch_past_the_bulk_size_is_posted_in_rounds() {
 #[test]
 fn a_row_with_no_doc_id_gets_a_generated_one() {
     let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     deliver(
         &mut d,
         &[
@@ -613,7 +543,7 @@ fn a_row_with_no_doc_id_gets_a_generated_one() {
         ],
     )
     .unwrap();
-    let sent = sent.lock().unwrap();
+    let sent = sent.lock();
     let lines: Vec<&str> = sent[0].lines().collect();
     assert_eq!(lines[0], r#"{"create":{"_index":"logs","_id":"has-one"}}"#);
     assert_eq!(lines[2], r#"{"create":{"_index":"logs"}}"#);
@@ -628,31 +558,60 @@ fn a_row_with_no_doc_id_gets_a_generated_one() {
 #[test]
 fn a_document_id_is_not_a_partition_key() {
     let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestination::new(t, Elastic::new("logs"));
+    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
     deliver(&mut d, &[OutgoingRecord::new(b"{}").with_key(Some(b"partition-key"))]).unwrap();
     assert!(
-        !sent.lock().unwrap()[0].contains("partition-key"),
+        !sent.lock()[0].contains("partition-key"),
         "a partition key is not a document identity: {}",
-        sent.lock().unwrap()[0]
+        sent.lock()[0]
     );
 }
 
 #[test]
-fn a_failed_batch_comes_back_beside_the_batch_a_flush_collected() {
+fn a_failed_batch_comes_back_beside_a_delivered_one() {
     let (sender, _) = scripted(&[Ok(r#"{"errors":false}"#), Err("cluster said no")]);
-    let mut d = HttpDestination::new(scripted(&[]).0, Elastic::new("logs")).with_senders(vec![sender], 1);
+    let d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![sender], 1);
     let row = [OwnedRecord::from(&OutgoingRecord::new(br#"{"a":1}"#))];
-    assert_eq!(d.deliver(1, Cow::Borrowed(&row)).unwrap().0, Dispatched::InFlight);
-    d.flush().unwrap();
-    d.deliver(2, Cow::Borrowed(&row)).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let mut done = d.poll_completions().expect("the landed batch comes first");
-    done.extend(d.poll_completions().expect("and the failed one beside it"));
+    d.send(1, &row).unwrap();
+    d.send(2, &row).unwrap();
+    let mut done = crate::harness::fake::answered(&d, 2).expect("a failed request is its batch's answer");
+    done.sort_by_key(|c| c.batch);
     let got: Vec<_> = done
         .iter()
         .map(|c| (c.batch, c.undelivered.as_ref().map(|u| u.rows.clone())))
         .collect();
     assert_eq!(got, vec![(1, None), (2, Some(vec![0]))]);
+}
+
+/// A document the cluster is too busy to take comes back with its batch's answer at once, undelivered and throttled,
+/// so egress sends it again and the pacing model counts it lost within the round trip that drew it. The documents
+/// the cluster took are delivered, and none is sent twice.
+#[test]
+fn a_busy_document_comes_back_at_once_to_be_sent_again() {
+    let (sender, sent) = scripted(&[Ok(r#"{"errors":true,"items":[
+        {"create":{"status":201}},
+        {"create":{"status":429,"error":{"type":"es_rejected_execution_exception","reason":"busy"}}},
+        {"create":{"status":201}}
+    ]}"#)]);
+    let d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![sender], 1);
+    let rows: Vec<OwnedRecord> = (1..=3)
+        .map(|n| OwnedRecord::from(&OutgoingRecord::new(format!(r#"{{"n":{n}}}"#).as_bytes())))
+        .collect();
+    d.send(1, &rows).unwrap();
+    let done = crate::harness::fake::answered(&d, 1).unwrap();
+    let busy = done[0]
+        .undelivered
+        .as_ref()
+        .expect("the busy document was not delivered");
+    assert_eq!(busy.rows, vec![1]);
+    assert_eq!(
+        busy.error.throttled_wait(),
+        Some(Duration::ZERO),
+        "{}",
+        busy.error.message
+    );
+    assert!(done[0].throttled);
+    assert_eq!(sent.lock().len(), 1, "sent again by egress, not within the request");
 }
 
 /// The answer lists a status per document unless the request filters it, and a bulk of many small documents would
@@ -675,7 +634,7 @@ fn a_bulk_request_asks_only_for_what_the_answer_is_read_for() {
         .unwrap();
         format!("{} {} HTTP/1.1", head.method, head.path)
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::plan::topology::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     let mut transport = smeltr::io::elastic::transport(&url, None, &config);
     transport
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
@@ -705,7 +664,7 @@ fn a_loopback_destination_skips_the_environment_proxy() {
         conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"errors\":false}")
             .unwrap();
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::plan::topology::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     smeltr::io::elastic::transport(&url, None, &config)
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
         .unwrap();
@@ -727,7 +686,7 @@ fn a_pipeline_maps_as_it_compiled_and_as_its_sample_shows() {
         0,
         "status: i64; req: {path: str}; Object.assign($, json(_raw)); took = 1.5;",
     )]);
-    let plan = smeltr::plan::compile::compile(&p, &smeltr::plan::topology::SourceMeta::NONE).unwrap();
+    let plan = smeltr::plan::compile::compile(&p, &smeltr::plan::fields::SourceMeta::NONE).unwrap();
     let record = record_type(&plan, "smeltr.exception");
     let compiled = json!({
         "_raw": { "type": "keyword", "ignore_above": 1024 },
@@ -768,7 +727,7 @@ fn a_document_a_failure_store_took_lands_and_counts_unwritten() {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let unwritten = smeltr::io::http::Unwritten::new(
         smeltr::metrics::MetricsHandle::new(registry.clone(), "egress-4"),
-        4,
+        DestId::new(4),
         "d",
     );
     let answer = Response {

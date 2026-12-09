@@ -10,15 +10,16 @@ use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVe
 
 use super::auth;
 use super::store::{AccountError, Actor, LocalCredentialRecord, NewLocalUser, SecurityEvent, Store, StoreError};
+use crate::core::time::now_millis;
 
 /// The account bootstrap creates and recovery restores. Fixed, so recovery always has a target and never has to be
 /// told which account to reach for.
-pub const BOOTSTRAP_USERNAME: &str = "admin";
+pub(crate) const BOOTSTRAP_USERNAME: &str = "admin";
 
 /// The shortest password accepted. Length is the only composition rule: OWASP's guidance is that a minimum length
 /// with no character-class requirement produces stronger passwords than the reverse, because the rules are what
 /// push people toward `Password1!`.
-pub const MIN_PASSWORD_LEN: usize = 15;
+const MIN_PASSWORD_LEN: usize = 15;
 
 /// The longest, in bytes rather than characters, because the cost being bounded is the hash's input. Long enough
 /// for any passphrase and any password manager's output; refused rather than truncated, so a password is never
@@ -53,10 +54,10 @@ impl std::fmt::Display for PasswordRefused {
 impl std::error::Error for PasswordRefused {}
 
 /// What a stored hash says about the password that just matched it.
-pub struct Verified {
+struct Verified {
     /// The hash was written with weaker parameters than [`hash_password`] uses now. The caller holds the only
     /// plaintext there will be until the next login, so this is the moment to rewrite it.
-    pub needs_rehash: bool,
+    needs_rehash: bool,
 }
 
 fn argon2() -> Argon2<'static> {
@@ -66,7 +67,7 @@ fn argon2() -> Argon2<'static> {
 
 /// Bounds a password before it costs anything to process. Callers check this before taking a hashing permit, so an
 /// oversized body cannot spend one.
-pub fn check_password(password: &str) -> Result<(), PasswordRefused> {
+fn check_password(password: &str) -> Result<(), PasswordRefused> {
     // Characters for the floor, bytes for the ceiling: the first is about how much a person typed, the second
     // about how much work the hash is asked to do.
     if password.chars().count() < MIN_PASSWORD_LEN {
@@ -83,13 +84,13 @@ const SALT_BYTES: usize = 16;
 
 /// A PHC string carrying the salt and the parameters it was written with.
 ///
-/// The salt comes from [`auth::random_bytes`] rather than the hashing crate's own generator, so every
+/// The salt comes from [`crate::crypto::random_bytes`] rather than the hashing crate's own generator, so every
 /// unpredictable value in the leader has one source.
 ///
 /// Expensive by construction -- tens of milliseconds and [`MEMORY_KIB`] of memory. Never call it on a thread that
 /// serves requests or while holding the store's mutex.
 pub fn hash_password(password: &str) -> Result<String, StoreError> {
-    let salt = auth::random_bytes(SALT_BYTES);
+    let salt = crate::crypto::random_bytes(SALT_BYTES);
     argon2()
         .hash_password_with_salt(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
@@ -100,7 +101,7 @@ pub fn hash_password(password: &str) -> Result<String, StoreError> {
 /// which is not the same thing and must not be reported to the caller as a wrong password.
 ///
 /// As expensive as [`hash_password`], and under the same rule about where it may run.
-pub fn verify_password(password: &str, stored: &str) -> Result<Option<Verified>, StoreError> {
+fn verify_password(password: &str, stored: &str) -> Result<Option<Verified>, StoreError> {
     let parsed =
         PasswordHash::new(stored).map_err(|e| StoreError::failed(format!("reading a stored password hash: {e}")))?;
     match argon2().verify_password(password.as_bytes(), &parsed) {
@@ -138,7 +139,7 @@ const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// Hyphens are separators rather than password material, and they count toward [`MIN_PASSWORD_LEN`] like any
 /// other character, which is why the generated form is comfortably longer than the floor.
 pub fn generate_password() -> String {
-    let raw = auth::random_bytes(20);
+    let raw = crate::crypto::random_bytes(20);
     let mut out = String::with_capacity(23);
     for (i, byte) in raw.iter().enumerate() {
         if i > 0 && i % 5 == 0 {
@@ -167,7 +168,7 @@ pub fn canonical_username(raw: &str) -> Option<String> {
 }
 
 /// An opaque account id. Never a username: a display name changes and a name is only unique among the names, so
-/// what a preference, an audit row and a git author address are keyed by has to be neither.
+/// what a preference, a security event and a git author address are keyed by has to be neither.
 pub fn generate_user_id() -> String {
     format!("u_{}", auth::generate_secret().split_at(24).0)
 }
@@ -411,11 +412,11 @@ pub fn choose_first_password(
     written(store.set_local_password(user_id, &hash, false, Some(generation), Some(&event))?)
 }
 
-/// One audit row, for a caller to hand to the store operation it belongs to.
+/// One security event, for a caller to hand to the store operation it belongs to.
 pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> SecurityEvent {
     SecurityEvent {
         id: auth::generate_secret().split_at(24).0.to_string(),
-        at: super::warnings::now_millis(),
+        at: now_millis(),
         actor: actor.id.clone(),
         action: action.to_string(),
         target: target.to_string(),
@@ -424,38 +425,76 @@ pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> Se
     }
 }
 
-/// Write one audit row on its own, for something with no durable mutation to ride along with: a sign-in, a
-/// sign-out, a refused attempt. A mutation records itself in the transaction that makes it.
-pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let event = event_for(actor, action, target, outcome);
-    if let Err(e) = store.record_security_event(&event) {
-        tracing::error!(
-            name: "security_event_lost", target: "accounts",
-            action, outcome, error = %e,
-            "a security event could not be recorded"
-        );
+/// What a settings save changed, for its security event: the name of each field that moved, in the order given, joined
+/// with ", ", or "nothing". Each of `fields` is whether the field moved, then its name.
+pub fn changed(fields: &[(bool, &str)]) -> String {
+    let moved: Vec<&str> = fields
+        .iter()
+        .filter(|(moved, _)| *moved)
+        .map(|(_, name)| *name)
+        .collect();
+    match moved.is_empty() {
+        true => "nothing".to_string(),
+        false => moved.join(", "),
     }
 }
 
-/// [`record`] from async code: on the blocking pool, where the store is read and written, and awaited, so the row
-/// is there before the answer goes out.
+/// Say one security event from code already on the blocking pool. It waits on the store's connection, so async code
+/// calls [`record_async`].
+pub(crate) fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
+    store.record_security_event(&event_for(actor, action, target, outcome));
+}
+
+/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
+/// sign-out, a refused attempt. A write says its own once its transaction commits.
+///
+/// The store reads the names the line carries on the blocking pool, and the line is said before this returns, so
+/// before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let (actor, action, target, outcome) = (
-        actor.clone(),
-        action.to_string(),
-        target.to_string(),
-        outcome.to_string(),
-    );
-    let _ = super::blocking(move || {
-        record(store.as_ref(), &actor, &action, &target, &outcome);
-        Ok::<(), StoreError>(())
+    let event = event_for(actor, action, target, outcome);
+    let _ = audited(store, async { Ok::<(), StoreError>(()) }, move |_| Some(event)).await;
+}
+
+/// Runs `change` and, once it succeeds, says the security event `event` returns for its result, if any. Both run in a
+/// task of their own, so a request dropped while `change` runs still says who did what `change` did. A change that
+/// fails says nothing, and one that panics fails with `Panicked`.
+pub async fn audited<T, E>(
+    store: std::sync::Arc<Store>,
+    change: impl Future<Output = Result<T, E>> + Send + 'static,
+    event: impl FnOnce(&T) -> Option<SecurityEvent> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<super::Panicked> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let done = change.await?;
+        if let Some(event) = event(&done) {
+            let _ = super::blocking(move || {
+                store.record_security_event(&event);
+                Ok::<(), StoreError>(())
+            })
+            .await;
+        }
+        Ok(done)
     })
-    .await;
+    .await
+    .unwrap_or_else(|e| Err(E::from(super::Panicked(format!("internal error: {e}")))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_names_the_fields_that_moved_in_order_or_nothing() {
+        assert_eq!(changed(&[(false, "issuer"), (false, "client id")]), "nothing");
+        assert_eq!(changed(&[]), "nothing");
+        assert_eq!(
+            changed(&[(true, "issuer"), (false, "client id"), (true, "client secret")]),
+            "issuer, client secret"
+        );
+    }
 
     /// Cheap parameters. The tests here are about what the code decides, not about how long Argon2 takes, and the
     /// real cost is what makes a suite that hashes dozens of times unusable.
@@ -465,7 +504,7 @@ mod tests {
 
     fn cheap_hash(password: &str) -> String {
         cheap()
-            .hash_password_with_salt(password.as_bytes(), &auth::random_bytes(SALT_BYTES))
+            .hash_password_with_salt(password.as_bytes(), &crate::crypto::random_bytes(SALT_BYTES))
             .unwrap()
             .to_string()
     }

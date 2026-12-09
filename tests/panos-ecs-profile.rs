@@ -1,7 +1,7 @@
 //! What a real normalization pipeline costs, in the unit an operator
 //! sizes with. PAN-OS TRAFFIC syslog through Grok, a positional CSV
 //! parse, three enrichment lookups and an ECS field mapping, driven
-//! through `Worker::tick` with a generating source and a counting
+//! through `TickDriver::tick` with a generating source and a counting
 //! destination.
 //!
 //! No broker: the workload is the pipeline, and a Kafka hop on both ends
@@ -22,7 +22,12 @@
 
 use std::sync::Arc;
 
+mod certs;
+#[allow(dead_code)]
+mod harness;
+#[allow(dead_code)]
 mod panos;
+#[allow(dead_code)]
 mod reference;
 use panos::Stage;
 use reference::{Counter, GB, Run};

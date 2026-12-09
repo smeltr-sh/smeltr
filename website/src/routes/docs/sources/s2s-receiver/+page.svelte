@@ -50,7 +50,7 @@ token = 0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40`;
   <ProductScreenshot
     source="s2s-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 508, width: 1664, height: 988 }}
+    crop={{ x: 608, y: 426, width: 1664, height: 1148 }}
     alt="The S2S receiver form on the Sources page: id forwarders, port 9997, no tokens yet, the sourcetype java:app with its date line breaker, and access_combined with ([\r\n]+)."
     caption="The same source in the Sources page's add dialog, with its sourcetypes, before you add its token and certificate."
   />
@@ -173,7 +173,9 @@ token = 0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40`;
   <p>
     The receiver acknowledges an event once every record holding its bytes has reached every
     destination. Set <code>useACK = true</code> on every forwarder whose events must all arrive; an
-    event can then arrive twice, never be lost. Splunk's
+    event can then arrive twice. A line longer than what the forwarder sends before it waits for an
+    acknowledgement is acknowledged early, so it is lost if its worker stops or crashes before the
+    line ends. Splunk's
     <a
       href="https://help.splunk.com/en/splunk-enterprise/forward-and-process-data/forwarding-and-receiving-data/10.2/perform-advanced-configuration/protect-against-loss-of-in-flight-data"
       >Protect against loss of in-flight data</a

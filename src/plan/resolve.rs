@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::core::column::DataType;
-use crate::core::id::{FunctionId, PatternId, SlotId};
+use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Expr, ExprKind, PatternSrc, Site, Span, Value};
 use crate::expr::inline::PRELUDE_FUNCTIONS;
 use crate::expr::ir::{Ir, IrKind, Layer};
@@ -46,8 +46,8 @@ pub enum Origin {
 
 /// Interned compile-time constants.
 #[derive(Clone, Default, Debug)]
-pub struct ResourceBuilder {
-    pub patterns: Vec<PatternSrc>,
+pub(crate) struct ResourceBuilder {
+    pub(crate) patterns: ById<PatternId, PatternSrc>,
 }
 
 impl ResourceBuilder {
@@ -55,12 +55,9 @@ impl ResourceBuilder {
     ///
     /// The grammar guarantees every regex is a compile-time constant, which is what makes this possible — a pattern
     /// built from a runtime value could not be compiled once and shared across every batch.
-    pub fn intern(&mut self, p: &PatternSrc) -> PatternId {
-        if let Some(i) = self.patterns.iter().position(|q| q == p) {
-            return i;
-        }
-        self.patterns.push(p.clone());
-        self.patterns.len() - 1
+    fn intern(&mut self, p: &PatternSrc) -> PatternId {
+        let held = self.patterns.entries().find(|(_, q)| *q == p).map(|(id, _)| id);
+        held.unwrap_or_else(|| self.patterns.push(p.clone()))
     }
 }
 
@@ -69,24 +66,24 @@ impl ResourceBuilder {
 #[derive(Clone)]
 pub struct SymbolTable {
     root: Object,
-    pub layout: Vec<DataType>,
-    pub origins: Vec<SlotOrigin>,
-    pub warnings: Vec<CompileError>,
+    pub(crate) layout: Slots<DataType>,
+    pub(crate) origins: Slots<SlotOrigin>,
+    pub(crate) warnings: Vec<CompileError>,
     /// The slots bound to a local, rather than to the record's field.
-    pub local_slots: HashSet<SlotId>,
+    pub(crate) local_slots: HashSet<SlotId>,
     /// The slots `delete` took out of the record.
-    pub deleted_slots: HashSet<SlotId>,
+    pub(crate) deleted_slots: HashSet<SlotId>,
     /// Each copy that shares a slot rather than fill one: the slot, the name it was put at, how many slots there
     /// were then, so a later write of that name is told from an earlier one, and the step that made the copy.
-    pub aliases: Vec<(SlotId, String, usize, FunctionId)>,
+    pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
     /// Each open local, innermost last.
     open: Vec<Scope>,
     /// How many locals have been opened: the next one's serial.
     opened: usize,
     /// Slots null on every row: bound to the null literal where nothing, or only null, was before.
-    pub nulls: HashSet<SlotId>,
+    pub(crate) nulls: HashSet<SlotId>,
     /// Slots a parse or a lookup wrote over what its name held before: its output, else the prior.
-    pub blends: HashSet<SlotId>,
+    pub(crate) blends: HashSet<SlotId>,
     /// Names whose read is a slot's value where it holds one, else what the tree reads there (`over_plan_output`).
     laid: Vec<(String, SlotId)>,
     /// The tree without the laid names: what a laid name's own read falls back to. A read above one sees it in `root`.
@@ -95,20 +92,13 @@ pub struct SymbolTable {
     reads_only: bool,
 }
 
-/// A local's binding, opened before the local is bound and closed when its block ends. Opening hides an object bound
-/// at the name outside the block; closing puts back what the name was.
+/// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
+/// (`inline::lexical`), so nothing outside the block is bound at it.
 #[derive(Clone, Debug)]
 pub struct Scope {
     name: String,
-    saved: Option<Node>,
     /// Which local this is: two of one name, nested or one after the other, have two serials.
     serial: usize,
-}
-
-impl Scope {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
 }
 
 impl SymbolTable {
@@ -119,10 +109,10 @@ impl SymbolTable {
     /// straight at the finished batch. Nothing is bound here and nothing may be: this table describes a batch that
     /// already exists, so `layout` is the plan's own and allocating into it would name a slot the batch has no column
     /// for. A field reads with the type it had inside the pipeline.
-    pub fn over_plan_output(
+    pub(crate) fn over_plan_output(
         layout: &[DataType],
         tree: &Object,
-        ingest: &[(&str, DataType)],
+        ingest: &[(Place, DataType)],
         // Names laid over the tree at slots past the plan's own -- the route's tag field, written over whatever the row
         // holds there. A read is the slot's value where it holds one, else the row's own (`SymbolTable::laid`).
         laid: &[(&str, SlotId)],
@@ -130,9 +120,11 @@ impl SymbolTable {
         let mut root = tree.clone();
         // The ingest names sit at their fixed slots, the same ones the batch lays them in -- `_raw` is readable from a
         // `when` for the same reason a route condition can read it.
-        for (i, (name, _)) in ingest.iter().enumerate() {
-            if *name != tree::UNCLAIMED && root.get(name).is_none() {
-                root.put(name, Node::Leaf(i));
+        for (i, (place, _)) in ingest.iter().enumerate() {
+            if let Place::Leaf(name) = place
+                && root.get(name).is_none()
+            {
+                root.put(name, Node::Leaf(SlotId::at(i)));
             }
         }
         let under = root.clone();
@@ -144,14 +136,14 @@ impl SymbolTable {
             laid: laid.iter().map(|(name, slot)| (name.to_string(), *slot)).collect(),
             under,
             reads_only: true,
-            layout: layout.to_vec(),
+            layout: layout.iter().cloned().collect(),
             // Origins are logs only (`logs`'s slot listing); a `when` never binds, so nothing here is ever read
             // back.
             origins: layout
                 .iter()
                 .enumerate()
                 .map(|(slot, ty)| SlotOrigin {
-                    slot,
+                    slot: SlotId::at(slot),
                     name: String::new(),
                     ty: ty.clone(),
                     origin: Origin::Ingest,
@@ -168,11 +160,11 @@ impl SymbolTable {
         }
     }
 
-    pub fn new(ingest: &[(&str, DataType)]) -> SymbolTable {
+    pub(crate) fn new(ingest: &[(Place, DataType)]) -> SymbolTable {
         let mut t = SymbolTable {
             root: Object::default(),
-            layout: Vec::new(),
-            origins: Vec::new(),
+            layout: Slots::new(),
+            origins: Slots::new(),
             warnings: Vec::new(),
             local_slots: HashSet::new(),
             deleted_slots: HashSet::new(),
@@ -185,18 +177,20 @@ impl SymbolTable {
             under: Object::default(),
             reads_only: false,
         };
-        for (name, ty) in ingest {
-            let slot = t.layout.len();
-            t.layout.push(ty.clone());
-            match *name {
-                tree::UNCLAIMED => t.root.unclaimed = Some(slot),
-                name => {
+        for (i, (place, ty)) in ingest.iter().enumerate() {
+            let slot = t.layout.push(ty.clone());
+            match place {
+                // The prefix is the runtime's own: laid out and named in the plan's origins, but bound to no name in
+                // any scope.
+                _ if i < crate::core::batch::PREFIX_SLOTS => {}
+                Place::Unclaimed(object) => t.set_unclaimed(object, Some(slot)),
+                Place::Leaf(name) => {
                     t.root.put(name, Node::Leaf(slot));
                 }
             }
             t.origins.push(SlotOrigin {
                 slot,
-                name: name.to_string(),
+                name: place.to_string(),
                 ty: ty.clone(),
                 origin: Origin::Ingest,
             });
@@ -205,74 +199,58 @@ impl SymbolTable {
     }
 
     /// The record: every name bound right now.
-    pub fn root(&self) -> &Object {
+    pub(crate) fn root(&self) -> &Object {
         &self.root
     }
 
-    /// The record as `$` names it: the root, less the engine's own fields (`tree::is_internal`) and the open locals.
-    pub fn record(&self) -> Object {
-        let mut o = self.root.clone();
-        o.fields.retain(|k, _| !tree::is_internal(k) && !self.is_local(k));
-        o
+    /// The record as `$` names it: the root, less the fields whose names start with `__`: the engine's own and the open
+    /// locals (`tree::is_internal`).
+    pub(crate) fn record(&self) -> Object {
+        self.root.without_internal()
     }
 
     /// The slot of the leaf `name`.
-    pub fn lookup(&self, name: &str) -> Option<SlotId> {
+    pub(crate) fn lookup(&self, name: &str) -> Option<SlotId> {
         self.root.leaf(name)
     }
 
-    /// The slot of the record's own leaf `name`, a top-level name, where a local hides it too.
-    pub fn field_lookup(&self, name: &str) -> Option<SlotId> {
-        match self.open.iter().find(|s| s.name == name) {
-            Some(scope) => match &scope.saved {
-                Some(Node::Leaf(s)) => Some(*s),
-                _ => None,
-            },
-            None => self.lookup(name),
-        }
-    }
-
     /// The node `name` is: a leaf or an object.
-    pub fn node(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn node(&self, name: &str) -> Option<&Node> {
         self.root.get(name)
     }
 
-    /// The node `name` names, with the tree's name for it: `$` is the record, which the tree names `""`.
-    pub fn named<'n>(&self, name: &'n str) -> (&'n str, Option<Node>) {
+    /// The node `name` names, with the name the tree knows it by. `$` and `""` both name the record; the tree's name
+    /// for it is `""`.
+    pub(crate) fn named<'n>(&self, name: &'n str) -> (&'n str, Option<Node>) {
         match name {
-            tree::ROOT => ("", Some(Node::Object(self.record()))),
+            tree::ROOT | "" => ("", Some(Node::Object(self.record()))),
             name => (name, self.node(name).cloned()),
         }
     }
 
     /// The object `name` is. `""` is the record.
-    pub fn object(&self, name: &str) -> Option<&Object> {
+    pub(crate) fn object(&self, name: &str) -> Option<&Object> {
         self.root.object(name)
     }
 
     /// The deepest object on `name`'s path, with its name and the rest of `name` below it.
-    pub fn deepest<'n>(&self, name: &'n str) -> (&Object, &'n str, &'n str) {
+    pub(crate) fn deepest<'n>(&self, name: &'n str) -> (&Object, &'n str, &'n str) {
         self.root.deepest(name)
     }
 
     /// The leaf a path meets on its way to `name`, with its slot.
-    pub fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
+    pub(crate) fn leaf_above<'n>(&self, name: &'n str) -> Option<(&'n str, SlotId)> {
         self.root.leaf_above(name)
     }
 
     /// The slot at `place`.
-    pub fn slot_of(&self, place: &Place) -> Option<SlotId> {
+    pub(crate) fn slot_of(&self, place: &Place) -> Option<SlotId> {
         self.root.slot(place)
     }
 
-    pub fn open_scope(&mut self, name: &str) -> Scope {
-        let saved = self.root.get(name).cloned();
-        if let Some(Node::Object(_)) = saved {
-            self.root.take(name);
-        }
+    pub(crate) fn open_scope(&mut self, name: &str) -> Scope {
         let scope = Scope {
             name: name.to_string(),
-            saved,
             serial: self.opened,
         };
         self.opened += 1;
@@ -280,93 +258,64 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was: what the scope saved, or what `field_bind` bound there since.
-    pub fn close_scope(&mut self, scope: &Scope) {
-        let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
-            Some(i) => self.open.remove(i).saved,
-            None => scope.saved.clone(),
-        };
-        self.root.take(&scope.name);
-        if let Some(node) = saved {
-            self.root.put(&scope.name, node);
+    /// Close `scope`: its name is no longer bound.
+    pub(crate) fn close_scope(&mut self, scope: &Scope) {
+        if let Some(i) = self.open.iter().rposition(|s| s.name == scope.name) {
+            self.open.remove(i);
         }
+        self.root.take(&scope.name);
     }
 
     /// Whether `name` is an open local's name or a path under it.
-    pub fn is_local(&self, name: &str) -> bool {
+    pub(crate) fn is_local(&self, name: &str) -> bool {
         self.local_index(name).is_some()
+    }
+
+    /// Whether the head of `name` (`x` of `x.y`) is what the user wrote for an open local.
+    pub(crate) fn names_a_local(&self, name: &str) -> bool {
+        (self.open.iter()).any(|s| crate::expr::inline::user_names(&s.name) == tree::head(name))
     }
 
     /// Where the open local `name` names, or is a path under, stands among the open locals: the `local_count` when it
     /// was opened.
-    pub fn local_index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn local_index(&self, name: &str) -> Option<usize> {
         let head = tree::head(name);
         self.open.iter().rposition(|s| s.name == head)
     }
 
     /// Which binding `name`, or a path under it, means here: the open local's serial, or `None` for the record's field.
-    pub fn binding(&self, name: &str) -> Option<usize> {
+    pub(crate) fn binding(&self, name: &str) -> Option<usize> {
         self.local_index(name).map(|i| self.open[i].serial)
     }
 
     /// Note that `slot` is null on every row.
-    pub fn note_null(&mut self, slot: SlotId) {
+    pub(crate) fn note_null(&mut self, slot: SlotId) {
         self.nulls.insert(slot);
     }
 
     /// Whether `slot` is null on every row.
-    pub fn is_null(&self, slot: SlotId) -> bool {
+    pub(crate) fn is_null(&self, slot: SlotId) -> bool {
         self.nulls.contains(&slot)
     }
 
     /// Whether `o` is known to hold no key besides its fields, so a read of another is a compile error.
-    pub fn no_keys(&self, o: &Object) -> bool {
+    pub(crate) fn no_keys(&self, o: &Object) -> bool {
         o.unclaimed.is_none_or(|u| self.is_null(u))
     }
 
-    /// Every slot an open local hides, which its block's end puts back.
-    pub fn hidden_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for scope in &self.open {
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
-    }
-
-    /// The slots of the record's fields an open local hides, less smeltr's own `__` fields. A local that hides a
-    /// local outside it hides no field.
-    pub fn hidden_field_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for (i, scope) in self.open.iter().enumerate() {
-            if scope.name.starts_with("__") || self.open[..i].iter().any(|outer| outer.name == scope.name) {
-                continue;
-            }
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
-    }
-
     /// How many locals are open.
-    pub fn local_count(&self) -> usize {
+    pub(crate) fn local_count(&self) -> usize {
         self.open.len()
     }
 
     /// Take `name` out of the tree, with everything under it: a read of it after this is a compile error
     /// (`unresolved`) until a step binds it again.
-    pub fn unbind(&mut self, name: &str) -> Option<Node> {
+    pub(crate) fn unbind(&mut self, name: &str) -> Option<Node> {
         self.root.take(name)
     }
 
     /// Take the slot at `place` out of the tree: the leaf, or the object's unclaimed fields.
-    pub fn unbind_place(&mut self, place: &Place) {
+    pub(crate) fn unbind_place(&mut self, place: &Place) {
         match place {
             Place::Leaf(name) => {
                 if self.lookup(name).is_some() {
@@ -378,7 +327,7 @@ impl SymbolTable {
     }
 
     /// Bind `place` to a fresh slot of type `ty`: a leaf, or an object's unclaimed fields, which are a variant.
-    pub fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
+    pub(crate) fn bind_place(&mut self, place: &Place, ty: DataType, origin: Origin) -> SlotId {
         match place {
             Place::Leaf(name) => self.bind(name, ty, origin),
             Place::Unclaimed(name) => self.bind_unclaimed(name, origin),
@@ -386,7 +335,7 @@ impl SymbolTable {
     }
 
     /// Put the slot `slot` at `place`, in place of whatever was there: a copy, which moves no data.
-    pub fn put_place(&mut self, place: &Place, slot: SlotId) {
+    pub(crate) fn put_place(&mut self, place: &Place, slot: SlotId) {
         match place {
             Place::Leaf(name) => {
                 self.root.put(name, Node::Leaf(slot));
@@ -396,33 +345,33 @@ impl SymbolTable {
     }
 
     /// Put `node` at `name`, in place of whatever was there.
-    pub fn put(&mut self, name: &str, node: Node) {
+    fn put(&mut self, name: &str, node: Node) {
         self.root.put(name, node);
     }
 
-    pub fn type_of(&self, slot: SlotId) -> &DataType {
+    pub(crate) fn type_of(&self, slot: SlotId) -> &DataType {
         &self.layout[slot]
     }
 
-    /// Whether `name` is a leaf bound to a variant.
-    pub fn is_dynamic(&self, name: &str) -> bool {
-        self.lookup(name)
-            .is_some_and(|slot| self.layout[slot] == DataType::Variant)
-    }
-
-    pub fn slot_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
         self.layout.len()
     }
 
+    /// The slot the next allocation takes.
+    pub(crate) fn next_slot(&self) -> SlotId {
+        self.layout.next_id()
+    }
+
     /// Every slot the tree names right now, by its place. What `rebound_since` compares against.
-    pub fn bindings(&self) -> HashMap<Place, SlotId> {
+    pub(crate) fn bindings(&self) -> HashMap<Place, SlotId> {
         self.root.places().into_iter().collect()
     }
 
     /// Every place bound by an assignment to a slot made since `before` was taken, when `first` was the next slot, with
     /// its slot then and now: what a loop body compiled in between assigned. In the order the places first bound,
     /// which is the order the body assigns them.
-    pub fn rebound_since(
+    pub(crate) fn rebound_since(
         &self,
         before: &HashMap<Place, SlotId>,
         first: SlotId,
@@ -434,7 +383,9 @@ impl SymbolTable {
             .filter(|&(_, slot)| slot >= first && assigned(&self.origins[slot]))
             .map(|(place, slot)| {
                 let name = place.to_string();
-                let first_bound = self.origins[first..]
+                let first_bound = self
+                    .origins
+                    .starting_at(first)
                     .iter()
                     .find(|o| o.name == name && assigned(o))
                     .map_or(slot, |o| o.slot);
@@ -454,7 +405,7 @@ impl SymbolTable {
     /// SSA: `x = x + 1` does not mutate `x`'s column, it allocates a new one and rebinds the name. The old slot becomes
     /// dead — which is what makes "mutate in place when a slot is provably dead" a *derivable* optimization rather than
     /// a hand-audited one. Whatever was at `name` goes: a leaf replaces an object whole.
-    pub fn bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
+    pub(crate) fn bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.alloc(name.to_string(), ty, origin);
         if self.is_local(name) {
             self.local_slots.insert(slot);
@@ -463,19 +414,8 @@ impl SymbolTable {
         slot
     }
 
-    /// Bind the record's own leaf `name`, a top-level name, to a fresh slot, where a local hides it too: the block's
-    /// end puts that slot back.
-    pub fn field_bind(&mut self, name: &str, ty: DataType, origin: Origin) -> SlotId {
-        let Some(i) = self.open.iter().position(|s| s.name == name) else {
-            return self.bind(name, ty, origin);
-        };
-        let slot = self.alloc(name.to_string(), ty, origin);
-        self.open[i].saved = Some(Node::Leaf(slot));
-        slot
-    }
-
     /// Give the object `name`, made where it is not one yet, a fresh slot for its unclaimed fields.
-    pub fn bind_unclaimed(&mut self, name: &str, origin: Origin) -> SlotId {
+    pub(crate) fn bind_unclaimed(&mut self, name: &str, origin: Origin) -> SlotId {
         let slot = self.alloc(
             Place::Unclaimed(name.to_string()).to_string(),
             DataType::Variant,
@@ -486,7 +426,7 @@ impl SymbolTable {
     }
 
     /// Make `name` an empty object where nothing is bound there: it claims its key though it holds nothing.
-    pub fn make_object(&mut self, name: &str) {
+    pub(crate) fn make_object(&mut self, name: &str) {
         if !name.is_empty() && self.root.get(name).is_none() {
             self.root.put(name, Node::Object(Object::default()));
         }
@@ -494,7 +434,7 @@ impl SymbolTable {
 
     /// Set the slot of the object `name`'s unclaimed fields, making the object where it is not one yet. `None` takes
     /// them away. The new column has no key removed.
-    pub fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
+    pub(crate) fn set_unclaimed(&mut self, name: &str, slot: Option<SlotId>) {
         if self.root.object(name).is_none() {
             if slot.is_none() {
                 return;
@@ -507,7 +447,7 @@ impl SymbolTable {
     }
 
     /// Take `key` out of the object `name`'s unclaimed fields, where it has some, without touching their column.
-    pub fn remove_key(&mut self, name: &str, key: &str) {
+    pub(crate) fn remove_key(&mut self, name: &str, key: &str) {
         if let Some(o) = self.root.object_mut(name)
             && o.unclaimed.is_some()
             && !o.removed.iter().any(|k| k == key)
@@ -517,27 +457,26 @@ impl SymbolTable {
     }
 
     /// The keys taken out of the object `name`'s unclaimed fields (`tree::Object::removed`).
-    pub fn removed(&self, name: &str) -> &[String] {
+    pub(crate) fn removed(&self, name: &str) -> &[String] {
         self.root.object(name).map_or(&[], |o| &o.removed)
     }
 
     /// Give the object `name` the unclaimed fields `slot` less `removed`: a copy, which moves no data.
-    pub fn put_unclaimed(&mut self, name: &str, slot: SlotId, removed: &[String]) {
+    pub(crate) fn put_unclaimed(&mut self, name: &str, slot: SlotId, removed: &[String]) {
         self.set_unclaimed(name, Some(slot));
         self.root.object_mut(name).expect("made above").removed = removed.to_vec();
     }
 
     /// A fresh slot of type `ty`, named `name` in provenance and bound to nothing: what an instruction writes before
     /// a write binds it.
-    pub fn alloc(&mut self, name: String, ty: DataType, origin: Origin) -> SlotId {
-        let slot = self.layout.len();
-        self.layout.push(ty.clone());
+    pub(crate) fn alloc(&mut self, name: String, ty: DataType, origin: Origin) -> SlotId {
+        let slot = self.layout.push(ty.clone());
         self.origins.push(SlotOrigin { slot, name, ty, origin });
         slot
     }
 
     /// An unnamed slot — a guard column, or a blend's output.
-    pub fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
+    pub(crate) fn temp(&mut self, ty: DataType, origin: Origin) -> SlotId {
         let slot = self.layout.len();
         self.alloc(format!("<t{slot}>"), ty, origin)
     }
@@ -546,7 +485,8 @@ impl SymbolTable {
     ///
     /// **Emits no instruction and moves no data.** The columns stay exactly where they are; only the names pointing at
     /// them change.
-    pub fn rebind(&mut self, from: &str, to: &str) -> Result<(), CompileError> {
+    #[cfg(test)]
+    pub(crate) fn rebind(&mut self, from: &str, to: &str) -> Result<(), CompileError> {
         let Some(node) = self.root.take(from) else {
             return Err(CompileError::new(
                 None,
@@ -567,13 +507,13 @@ impl SymbolTable {
 
     /// A read of `name`, which nothing bound: a compile error, wherever it appears. A record key a step reads is a
     /// field its parser declares.
-    pub fn unresolved(&self, name: &str) -> CompileError {
+    fn unresolved(&self, name: &str) -> CompileError {
         CompileError::new(None, format!("`{name}` is not a field"))
     }
 
     /// Why a write at `name` is refused, where a leaf stands above it: a path under a variant or a scalar is no place
     /// to write. A leaf that holds nothing, `null`, gives way to the object.
-    pub fn write_refused(&self, name: &str) -> Option<CompileError> {
+    pub(crate) fn write_refused(&self, name: &str) -> Option<CompileError> {
         let (above, slot) = self.leaf_above(name)?;
         let ty = self.type_of(slot);
         let message = match ty {
@@ -589,7 +529,12 @@ impl SymbolTable {
 }
 
 /// Lower one expression. The node carries the type the checker judged (`expr::ir::Ir::ty`).
-pub fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+pub(crate) fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+    // An error points at the innermost expression that raised it.
+    resolve_node(e, syms, res).map_err(|err| if err.span.is_some() { err } else { err.at(Some(e.span)) })
+}
+
+fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     Ok(match &e.kind {
         ExprKind::Literal(v) => Ir::new(
             v.data_type().unwrap_or(DataType::Null),
@@ -710,19 +655,18 @@ pub fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> R
 
 /// Whether the language gives `name` a meaning as a call: a statement's, a parser's or a function's. A pipeline's own
 /// function needs a name of its own, since there is one namespace.
-pub fn is_builtin(name: &str) -> bool {
+pub(crate) fn is_builtin(name: &str) -> bool {
     STATEMENT_CALLS.contains(&name)
         || PARSE_FNS.contains(&name)
         || PRELUDE_FUNCTIONS.contains(&name)
-        || name == "rest"
         || name == crate::expr::unpack::UNPACK
         || name == crate::expr::unpack::PACK
         || ObjectOp::by_name(name).is_some()
         || StdFunc::by_name(name).is_some()
 }
 
-/// Lower `keys`, `entries`, `fromEntries` and `omit`. A value read from a key is one of the types the object's values
-/// meet as, and a value in unclaimed fields is one a variant holds.
+/// Lower `keys`, `entries`, `fromEntries`, `omit`, `declared` and `undeclared`. A value read from a key is one of the
+/// types the object's values meet as, and a value in unclaimed fields is one a variant holds.
 fn resolve_object_op(
     op: ObjectOp,
     args: &[Expr],
@@ -755,6 +699,16 @@ fn resolve_object_op(
     };
     let ir = resolve(object, syms, res)?;
     refuse_variant(&ir, object, syms)?;
+    if let (ObjectOp::Undeclared, DataType::Struct(_, false)) = (op, &ir.ty) {
+        let this = match &object.kind {
+            ExprKind::Field(name) => format!("`{name}`"),
+            _ => "this one".to_string(),
+        };
+        return fail(format!(
+            "`undeclared` takes an object that may hold undeclared keys, and {this} is {}",
+            ir.ty.spell()
+        ));
+    }
     if !op.accepts(&ir.ty) {
         return fail(format!("`{word}` takes an object, found {}", ir.ty.spell()));
     }
@@ -762,7 +716,28 @@ fn resolve_object_op(
         unreachable!("`accepts` takes only an object here");
     };
     match op {
-        ObjectOp::Keys | ObjectOp::Entries if !keys.is_empty() => fail(format!("`{word}` takes one object")),
+        ObjectOp::Keys | ObjectOp::Entries | ObjectOp::Declared | ObjectOp::Undeclared if !keys.is_empty() => {
+            fail(format!("`{word}` takes one object"))
+        }
+        ObjectOp::Declared => Ok(Ir::new(
+            DataType::Struct(fields, false),
+            span,
+            IrKind::Object {
+                fields: object_parts(ir).0,
+                unclaimed: None,
+            },
+        )),
+        ObjectOp::Undeclared => {
+            let (_, unclaimed) = object_parts(ir);
+            Ok(Ir::new(
+                DataType::Struct(Vec::new(), true),
+                span,
+                IrKind::Object {
+                    fields: Vec::new(),
+                    unclaimed: unclaimed.map(Box::new),
+                },
+            ))
+        }
         ObjectOp::Keys => Ok(Ir::new(
             DataType::Array(Box::new(DataType::Str)),
             span,
@@ -818,7 +793,7 @@ fn omit_ir(o: Ir, keys: &[Ir], span: Span) -> Ir {
 /// names takes `fit(name, type, named)`, the value as the field's type where `named` holds, and a null value takes
 /// the field out; else the unclaimed fields of `o`, where it is open, take it. A literal key reaches only its own
 /// field, and a null value there drops the field from the type. The record's internal fields stay as they are.
-pub fn lay_key(
+pub(crate) fn lay_key(
     o: Ir,
     key: &Ir,
     value: &Ir,
@@ -973,7 +948,7 @@ fn resolve_call(
         return resolve_object_op(op, &arg_exprs, span, syms, res);
     }
     let Some(func) = StdFunc::by_name(method) else {
-        if PARSE_FNS.contains(&name) || name == "rest" {
+        if PARSE_FNS.contains(&name) {
             return Err(CompileError::new(
                 None,
                 format!("`{name}(…)` is the whole value of a write: write `x = {name}(…);`, then read `x`"),
@@ -1056,7 +1031,7 @@ fn resolve_call(
 }
 
 /// The error a use of a variant gets. It names the value only where the expression is a name the user wrote.
-pub fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
+pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
     if ir.ty != DataType::Variant {
         return Ok(());
     }
@@ -1069,12 +1044,13 @@ pub fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<(), Compi
             }
             None => format!("this value {}", variant_use(None)),
         },
-    ))
+    )
+    .at(Some(e.span)))
 }
 
 /// The conversion that gives `name`, a variant, a type: `name: type = name;`, or, for a key under a variant, the
 /// variant's conversion to an open object holding it. Where nothing may be bound, `name as type`.
-pub fn conversion_hint(name: &str, syms: &SymbolTable) -> String {
+fn conversion_hint(name: &str, syms: &SymbolTable) -> String {
     if syms.reads_only {
         return format!("`{name} as type`");
     }
@@ -1099,7 +1075,7 @@ fn named_expr(e: &Expr) -> Option<String> {
 
 /// How `e` reads in an error: its name where it has one (`named_expr`), a literal as written, a call as `f(...)`,
 /// and "the value" for anything else.
-pub fn describe_expr(e: &Expr) -> String {
+pub(crate) fn describe_expr(e: &Expr) -> String {
     if let Some(name) = named_expr(e) {
         return name;
     }
@@ -1134,7 +1110,7 @@ pub fn describe_expr(e: &Expr) -> String {
 
 /// `ir` coerced to `to` by the coercion table, or `ir` itself where it is that type already. A pair the table has
 /// no row for is a compile error.
-pub fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
+pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
     let ty = match &ir.ty {
         from if from == to => return Ok(ir),
         DataType::Null => return Ok(Ir::new(to.clone(), span, IrKind::Literal(Value::Null))),
@@ -1159,7 +1135,7 @@ pub fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> 
 
 /// `ir` widened to `ty` where its type meets `ty` as the narrower: the `i64` side of a blend, an `i64` element
 /// beside an `f64`, an argument the result widened. A null reads as any type as it is.
-pub fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
+pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileError> {
     // A blend into a variant keeps each side as it is; the select holds them.
     if ir.ty == *ty || ir.ty == DataType::Null || *ty == DataType::Variant || !fits(&ir.ty, ty) {
         return Ok(ir);
@@ -1210,7 +1186,21 @@ fn check_ir(ir: Ir, e: &Expr, to: &DataType, site: &Site, span: Span, syms: &Sym
 
 /// Whether a value of `from` may stand where `to` is declared, by `check_ir`'s rule. A closed value has no unclaimed
 /// fields, so it fits an open object, which may have some; an open one does not fit a closed object.
-pub fn fits(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn fits(from: &DataType, to: &DataType) -> bool {
+    fits_with(from, to, Unnamed::Refused)
+}
+
+/// What [`fits_with`] does with a field of `from` that `to` has no name for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unnamed {
+    /// `from` does not fit `to`.
+    Refused,
+    /// The field joins the unclaimed fields of `to`, an open object.
+    JoinsUnclaimed,
+}
+
+/// [`fits`], where `unnamed` decides what happens to a field of `from` that `to` has no name for.
+pub(crate) fn fits_with(from: &DataType, to: &DataType, unnamed: Unnamed) -> bool {
     use DataType::*;
     match (from, to) {
         _ if from == to => true,
@@ -1218,12 +1208,12 @@ pub fn fits(from: &DataType, to: &DataType) -> bool {
         // A variant holds any value as it is.
         (_, Variant) => true,
         (I64, F64) => true,
-        (Array(f), Array(t)) => fits(f, t),
+        (Array(f), Array(t)) => fits_with(f, t, unnamed),
         (Struct(have, open), Struct(want, wanted)) => {
             (!*open || *wanted)
                 && have.iter().all(|(n, f)| match want.iter().find(|(m, _)| m == n) {
-                    Some((_, t)) => fits(f, t),
-                    None => false,
+                    Some((_, t)) => fits_with(f, t, unnamed),
+                    None => *wanted && unnamed == Unnamed::JoinsUnclaimed,
                 })
         }
         _ => false,
@@ -1232,7 +1222,7 @@ pub fn fits(from: &DataType, to: &DataType) -> bool {
 
 /// The coercion table's rows (design doc, Language), as a question about types: whether any value of
 /// `from` may coerce to `to`. A `null` holds no value to refuse.
-pub fn coercible(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn coercible(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     // A variant is decoded row by row: a row it does not fit is refused, never the pair.
     if matches!(from, Null | Variant) {
@@ -1468,7 +1458,11 @@ fn part_ir(
 }
 
 /// What `source` computes, the value of a place under what lays it down.
-pub fn source_ir(source: &Source, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+pub(crate) fn source_ir(
+    source: &Source,
+    syms: &mut SymbolTable,
+    res: &mut ResourceBuilder,
+) -> Result<Ir, CompileError> {
     let span = Span::default();
     Ok(match source {
         Source::Expr(e) => resolve(e, syms, res)?,
@@ -1572,8 +1566,8 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 }
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
-/// key: the key's value in its unclaimed fields, a variant, and on down the path from there. `None` where that object
-/// holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
+/// the key out. `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
     if syms.no_keys(o) {
@@ -1584,17 +1578,14 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     if o.fields.contains_key(key.as_ref()) {
         return Ok(None);
     }
-    let unclaimed = unclaimed_or_null(o, span);
-    let ir = unclaimed_member(unclaimed, str_ir(&key, span), span);
+    // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
+    let ir = match o.unclaimed {
+        Some(u) if !o.removed.iter().any(|k| *k == *key) => {
+            unclaimed_member(field_ir(u, span, syms), str_ir(&key, span), span)
+        }
+        _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
+    };
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
-}
-
-/// The unclaimed fields of `o`, or null where it has none.
-fn unclaimed_or_null(o: &Object, span: Span) -> Ir {
-    match o.unclaimed {
-        Some(u) => unclaimed_ir(u, &o.removed, span),
-        None => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
-    }
 }
 
 /// The value at `key` in `unclaimed`, an open object's unclaimed fields: a variant.
@@ -1688,7 +1679,7 @@ fn key_names(key: &Ir, name: &str, span: Span) -> Ir {
 }
 
 /// Whether `key` may name an object's key: text, or null, which names none.
-pub fn object_key(key: &Ir, key_expr: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
+pub(crate) fn object_key(key: &Ir, key_expr: &Expr, syms: &SymbolTable) -> Result<(), CompileError> {
     refuse_variant(key, key_expr, syms)?;
     match &key.ty {
         DataType::Str | DataType::Null => Ok(()),
@@ -1716,7 +1707,7 @@ fn object_ir(
 }
 
 /// The unclaimed fields in `slot`, less the keys `removed` takes out of them (`tree::Object::removed`).
-pub fn unclaimed_ir(slot: SlotId, removed: &[String], span: Span) -> Ir {
+pub(crate) fn unclaimed_ir(slot: SlotId, removed: &[String], span: Span) -> Ir {
     let column = Ir::new(DataType::Variant, span, IrKind::Field(slot));
     if removed.is_empty() {
         return column;
@@ -1741,7 +1732,7 @@ fn field_ir(slot: SlotId, span: Span, syms: &SymbolTable) -> Ir {
 /// `name` read through the leaf a path meets on its way to it: a variant gives a member, a variant, where the row's
 /// value has it; a struct gives its field, with the field's type. A path under a scalar is a compile error. `None`
 /// where no leaf stands above `name`, or where the leaf is an array or null, which have no member to read.
-pub fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
+pub(crate) fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let Some((above, slot)) = syms.leaf_above(name) else {
         return Ok(None);
     };
@@ -1761,7 +1752,7 @@ pub fn member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir
 /// `keys` read in turn under `ir`, the value at `receiver`: a variant gives a member, a variant; a struct its field,
 /// or where it is open and has no such field, the key's value in its unclaimed fields. A path under a scalar is a
 /// compile error, and so is a key a closed struct lacks.
-fn path_under<'k>(
+pub(crate) fn path_under<'k>(
     mut ir: Ir,
     receiver: &str,
     keys: impl Iterator<Item = Cow<'k, str>>,
@@ -1813,7 +1804,7 @@ fn path_under<'k>(
 /// The pieces an object bound to `name` is: each field of `value`, a struct, a leaf read from it, a struct field an
 /// object, and its unclaimed fields the object's where its type is open. Each by its place, with what fills it. An
 /// object bound to a name is its leaves, wherever it came from: an array's element, a coercion, a parse.
-pub fn split_struct(name: &str, value: &Ir) -> Vec<(Place, Ir)> {
+pub(crate) fn split_struct(name: &str, value: &Ir) -> Vec<(Place, Ir)> {
     let mut out = Vec::new();
     split_into(name, value, &mut out);
     out
@@ -1850,7 +1841,13 @@ fn split_into(name: &str, value: &Ir, out: &mut Vec<(Place, Ir)>) {
 
 /// Bind `name` to an array's element, the slot `element`: the slot itself, or, for an element that is an object, the
 /// leaves `split_struct` reads from it, each a fresh slot. The leaves go to `out`, for what visits the elements to fill.
-pub fn bind_element(syms: &mut SymbolTable, name: &str, element: SlotId, origin: &Origin, out: &mut Vec<(SlotId, Ir)>) {
+pub(crate) fn bind_element(
+    syms: &mut SymbolTable,
+    name: &str,
+    element: SlotId,
+    origin: &Origin,
+    out: &mut Vec<(SlotId, Ir)>,
+) {
     let ty = syms.type_of(element).clone();
     if !matches!(ty, DataType::Struct(..)) {
         syms.put(name, Node::Leaf(element));
@@ -2017,7 +2014,7 @@ fn resolve_element_access(
 /// that fits any name.
 /// The exception for a use of the variant `name` where it reads from the record's fields the source does not declare
 /// (`SourceMeta::opened`), and nothing in the pipeline gives it a value. `hint` is the declaration that types `name`.
-pub fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<String> {
+pub(crate) fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<String> {
     let (object, at, _) = syms.root.deepest(name);
     let ingested = object
         .unclaimed
@@ -2030,13 +2027,13 @@ pub fn undeclared_use(name: &str, hint: &str, syms: &SymbolTable) -> Option<Stri
     })
 }
 
-pub fn variant_use(hint: Option<&str>) -> String {
+pub(crate) fn variant_use(hint: Option<&str>) -> String {
     let hint = hint.unwrap_or("`name: type = name;`");
     format!("is a variant: give it a type first -- {hint}")
 }
 
 /// Whether `t` is `null` or holds it: an array's element, a struct's field.
-pub fn holds_null(t: &DataType) -> bool {
+pub(crate) fn holds_null(t: &DataType) -> bool {
     match t {
         DataType::Null => true,
         DataType::Array(e) => holds_null(e),
@@ -2055,7 +2052,7 @@ fn operand_types(a: &DataType, b: &DataType) -> (DataType, DataType) {
 }
 
 /// Whether `from` holds an `i64` where `to` holds an `f64`, at any depth: a value that widens to meet it.
-pub fn widens(from: &DataType, to: &DataType) -> bool {
+fn widens(from: &DataType, to: &DataType) -> bool {
     use DataType::*;
     match (from, to) {
         (I64, F64) => true,
@@ -2069,7 +2066,7 @@ pub fn widens(from: &DataType, to: &DataType) -> bool {
 
 /// `ir` widened where it holds an `i64` that `to` holds as an `f64`; otherwise `ir`. A run-time kernel never meets an
 /// `i64` beside an `f64`.
-pub fn widen_number(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
+fn widen_number(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
     if !widens(&ir.ty, to) {
         return Ok(ir);
     }
@@ -2124,14 +2121,14 @@ pub fn unop_result(op: UnOp, t: &DataType) -> Result<DataType, String> {
 }
 
 /// Whether `t` is what a condition must be: `Bool`, or `null`, which reads false.
-pub fn is_condition(t: &DataType) -> bool {
+pub(crate) fn is_condition(t: &DataType) -> bool {
     matches!(t, DataType::Null | DataType::Bool)
 }
 
 /// `cond ? then : else_`, or `then ?? else_` with no condition: the one blend, at `then`'s span. Its parts meet as
 /// `DataType::unify` says, `f64` for `i64` with `f64`; a pair that does not meet is a variant, which moves each row's
 /// value as it is (Language).
-pub fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, CompileError> {
+pub(crate) fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, CompileError> {
     let (ty, span) = (then.ty.unify(&else_.ty).unwrap_or(DataType::Variant), then.span);
     let (then, else_) = (
         Box::new(widen_to(then, &ty, span)?),
@@ -2154,7 +2151,7 @@ pub fn blend(cond: Option<Ir>, then: Ir, else_: Ir) -> Result<Ir, CompileError> 
 
 /// `cond ? a : b`. The condition must be `Bool` (no truthiness). The branches meet as `DataType::unify` says; a pair
 /// that does not meet, or a variant branch, makes the whole a variant: the blend moves both values and reads neither.
-pub fn ternary_result(cond: &DataType, then: &DataType, else_: &DataType) -> Result<DataType, String> {
+fn ternary_result(cond: &DataType, then: &DataType, else_: &DataType) -> Result<DataType, String> {
     if !is_condition(cond) {
         return Err(format!(
             "ternary condition must be bool, found {} (no truthiness coercion)",
@@ -2179,19 +2176,46 @@ mod tests {
     use crate::ops::stdfuncs::{Arg, ROWS, StdFunc};
     use crate::ops::testing::rows_of;
 
+    /// A field that `to`, an open object, has no name for fits only as one that joins its unclaimed fields; a field it
+    /// names fits by its type either way, and a closed object takes no field it has no name for.
+    #[test]
+    fn an_unnamed_field_fits_an_open_object_only_where_it_joins_the_unclaimed_fields() {
+        let object = |fields: &[(&str, DataType)], open| {
+            DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
+        };
+        let from = object(&[("a", DataType::I64), ("b", DataType::Str)], false);
+        let open = object(&[("a", DataType::F64)], true);
+        let closed = object(&[("a", DataType::F64)], false);
+        assert!(!fits_with(&from, &open, Unnamed::Refused));
+        assert!(fits_with(&from, &open, Unnamed::JoinsUnclaimed));
+        assert!(!fits_with(&from, &closed, Unnamed::JoinsUnclaimed));
+        let wrong = object(&[("a", DataType::Bool)], true);
+        assert!(!fits_with(
+            &object(&[("a", DataType::I64)], false),
+            &wrong,
+            Unnamed::JoinsUnclaimed
+        ));
+        assert!(fits_with(
+            &DataType::Array(Box::new(from)),
+            &DataType::Array(Box::new(open)),
+            Unnamed::JoinsUnclaimed
+        ));
+    }
+
     fn table() -> SymbolTable {
+        let leaf = |name: &str, ty| (Place::Leaf(name.to_string()), ty);
         SymbolTable::new(&[
-            ("__live", DataType::Bool),
-            ("__source.offset", DataType::I64),
-            ("_raw", DataType::Str),
-            ("__source.topic", DataType::Str),
+            leaf("<live>", DataType::Bool),
+            leaf("__source.offset", DataType::I64),
+            leaf("_raw", DataType::Str),
+            leaf("__source.topic", DataType::Str),
         ])
     }
 
     fn with_fields(fields: &[(&str, DataType)]) -> SymbolTable {
         let mut t = table();
         for (n, ty) in fields {
-            t.bind(n, ty.clone(), Origin::Function(0));
+            t.bind(n, ty.clone(), Origin::Function(FunctionId::new(0)));
         }
         t
     }
@@ -2210,9 +2234,9 @@ mod tests {
             let col = rows_of(&mut pool, ty);
             batch.put(t.lookup(name).unwrap(), col, &mut pool);
         }
-        let patterns = [CompiledPattern {
+        let patterns = ById::from(vec![CompiledPattern {
             regex: regex::Regex::new("x").unwrap(),
-        }];
+        }]);
         let mut errors = ErrorSink::new();
         let out = {
             let mut ctx = Ctx::new(&mut pool, &mut errors);
@@ -2261,8 +2285,8 @@ mod tests {
     fn bind_allocates_a_fresh_slot_each_time() {
         // SSA. `x = x + 1` must not reuse x's slot.
         let mut t = table();
-        let first = t.bind("x", DataType::I64, Origin::Function(0));
-        let second = t.bind("x", DataType::I64, Origin::Function(1));
+        let first = t.bind("x", DataType::I64, Origin::Function(FunctionId::new(0)));
+        let second = t.bind("x", DataType::I64, Origin::Function(FunctionId::new(1)));
         assert_ne!(first, second);
         assert_eq!(t.lookup("x"), Some(second), "the name follows the new slot");
     }
@@ -2312,8 +2336,8 @@ mod tests {
     #[test]
     fn binding_a_scalar_over_an_object_replaces_it() {
         let mut t = with_fields(&[("source.ip", DataType::Str), ("source.port", DataType::I64)]);
-        t.bind_unclaimed("source", Origin::Function(0));
-        let slot = t.bind("source", DataType::Str, Origin::Function(1));
+        t.bind_unclaimed("source", Origin::Function(FunctionId::new(0)));
+        let slot = t.bind("source", DataType::Str, Origin::Function(FunctionId::new(1)));
         assert_eq!(t.node("source"), Some(&Node::Leaf(slot)));
         let under: Vec<Place> = t
             .root()
@@ -2332,7 +2356,7 @@ mod tests {
         // either.
         let mut t = with_fields(&[("source.ip", DataType::Str)]);
         let before = t.warnings.len();
-        t.bind("source.port", DataType::I64, Origin::Function(0));
+        t.bind("source.port", DataType::I64, Origin::Function(FunctionId::new(0)));
         assert_eq!(t.warnings.len(), before, "siblings aren't a conflict");
     }
 
@@ -2342,7 +2366,7 @@ mod tests {
         // binding a DIFFERENT, dot-nested name is flagged.
         let mut t = with_fields(&[("x", DataType::I64)]);
         let before = t.warnings.len();
-        t.bind("x", DataType::I64, Origin::Function(1));
+        t.bind("x", DataType::I64, Origin::Function(FunctionId::new(1)));
         assert_eq!(t.warnings.len(), before);
     }
 
@@ -2352,7 +2376,7 @@ mod tests {
         // test.
         let mut t = with_fields(&[("source", DataType::Str)]);
         let before = t.warnings.len();
-        t.bind("sourceX", DataType::Str, Origin::Function(0));
+        t.bind("sourceX", DataType::Str, Origin::Function(FunctionId::new(0)));
         assert_eq!(t.warnings.len(), before);
     }
 
@@ -2432,10 +2456,10 @@ mod tests {
             None,
             "not even by the name provenance shows"
         );
-        t.bind("b", DataType::I64, Origin::Function(0));
+        t.bind("b", DataType::I64, Origin::Function(FunctionId::new(0)));
         // The runtime reads a slot's provenance at the slot's index.
         assert_eq!(t.origins.len(), t.slot_count());
-        assert!(t.origins.iter().enumerate().all(|(i, o)| o.slot == i));
+        assert!(t.origins.entries().all(|(slot, o)| o.slot == slot));
         assert_eq!(t.origins[s].origin, Origin::Guard);
     }
 
@@ -2468,7 +2492,7 @@ mod tests {
         // Under the null propagation every other operator gets, `x != null` would be null on every row and guard
         // nothing. `d` is a variant. Row 1 of each field is its null.
         let mut t = with_fields(&[("s", DataType::Str)]);
-        t.bind("d", DataType::Variant, Origin::Function(0));
+        t.bind("d", DataType::Variant, Origin::Function(FunctionId::new(0)));
         let fields = [("s", DataType::Str), ("d", DataType::I64)];
         let is_null = [Some(false), Some(true), Some(false), Some(false)];
         let not_null = [Some(true), Some(false), Some(true), Some(true)];
@@ -2490,7 +2514,7 @@ mod tests {
     #[test]
     fn a_variant_is_refused_by_an_operator_and_read_by_a_nullness_test() {
         let mut t = table();
-        t.bind("kind", DataType::Variant, Origin::Function(0));
+        t.bind("kind", DataType::Variant, Origin::Function(FunctionId::new(0)));
         let e = lower("kind == \"a\"", &mut t).unwrap_err();
         assert!(e.message.contains("`kind` is a variant"), "{}", e.message);
         assert!(e.message.contains("`kind: type = kind;`"), "{}", e.message);
