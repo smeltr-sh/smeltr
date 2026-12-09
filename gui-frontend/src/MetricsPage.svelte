@@ -251,16 +251,16 @@
   let search = $state('');
   /** The metrics, in the website's reference groups, narrowed by `search`. */
   let groups = $derived.by(() => {
-    const by = new Map<string, { m: StoredMetricDto; what: string }[]>();
     // Beside others, the list offers only the metrics that fit beside them.
     const others = view.metrics.filter((_, i) => i !== pickingFor).flatMap((n) => stored(n) ?? []);
-    for (const m of metrics ?? []) {
-      if (!fitsBeside(m, others)) continue;
-      const { group, what } = described(m.name, Object.keys(m.labels));
-      if (search && !`${m.name} ${what}`.toLowerCase().includes(search.toLowerCase())) continue;
-      by.set(group, [...(by.get(group) ?? []), { m, what }]);
-    }
-    return [...by];
+    const offered = (metrics ?? [])
+      .filter((m) => fitsBeside(m, others))
+      .map((m) => ({ m, ...described(m.name, Object.keys(m.labels)) }))
+      .filter(
+        ({ m, what }) =>
+          !search || `${m.name} ${what}`.toLowerCase().includes(search.toLowerCase()),
+      );
+    return [...Map.groupBy(offered, ({ group }) => group)];
   });
   function choose(m: StoredMetricDto) {
     picking = false;

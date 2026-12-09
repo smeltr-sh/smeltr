@@ -26,7 +26,7 @@ impl LineFormat {
 
 impl FileFormat for LineFormat {
     /// Transform wrote the row as this destination's line (`DestinationKind::payload`).
-    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, super::files::Refused> {
         Ok(FileRow::Line(row.value.clone()))
     }
 

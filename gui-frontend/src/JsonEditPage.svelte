@@ -72,7 +72,7 @@
 
 <main class="column json-page">
   <PageHeader {title} help={help ? helpText : undefined}>
-    <button type="button" class="back-link" onclick={back}>&larr; Back</button>
+    <button type="button" class="link" onclick={back}>&larr; Back</button>
   </PageHeader>
   <!-- Read, not changed, where the scope is not the person's to change (`access.ts`). -->
   <textarea class="json-editor" bind:value={draft} spellcheck="false" readonly={readOnly}
@@ -89,15 +89,6 @@
 </main>
 
 <style>
-  .back-link {
-    background: none;
-    border: none;
-    color: var(--ink);
-    font-size: var(--text-body);
-    padding: 0;
-    cursor: pointer;
-  }
-
   .json-editor {
     width: 100%;
     box-sizing: border-box;

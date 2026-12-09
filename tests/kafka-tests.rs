@@ -11,6 +11,7 @@
 //! `tests/live/compose.live.yaml` pins it.
 
 use smeltr::core::id::{DestId, SourceId};
+use smeltr::core::time::now_millis;
 use std::time::{Duration, Instant};
 
 use std::sync::Arc;
@@ -668,7 +669,7 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
             "expected exactly the one uncommitted record to redeliver"
         );
         assert_eq!(records[0].bytes().unwrap(), b"c");
-        assert_eq!(records[0].offset, 2);
+        assert_eq!(crate::harness::offset(&records[0]), 2);
     }
 }
 
@@ -706,7 +707,7 @@ fn live_lag_reports_the_read_positions_distance_from_the_watermark() {
     .unwrap();
 
     let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    assert_eq!(first[0].offset, 0);
+    assert_eq!(crate::harness::offset(&first[0]), 0);
     let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
     source.commit(&first.ids).unwrap();
 
@@ -1457,10 +1458,13 @@ fn live_headers_are_kept_once_asked_for() {
 
     let first = drain_at_least(&mut source, 1, Duration::from_secs(15));
     assert_eq!(first.len(), 1, "one at a time, so the second is read after asking");
-    assert!(first[0].headers.is_none(), "not asked for yet");
+    assert!(crate::harness::headers(&first[0]).is_none(), "not asked for yet");
     source.keep_headers(true);
     let second = drain_at_least(&mut source, 1, Duration::from_secs(15));
-    assert_eq!(second[0].headers, Some(vec![("trace".to_string(), b"t1".to_vec())]));
+    assert_eq!(
+        crate::harness::headers(&second[0]),
+        Some(vec![("trace".to_string(), b"t1".to_vec())])
+    );
 }
 
 /// Writes `count` records of `size` bytes to `topic`, a single-partition topic, each with one header, `i`, holding
@@ -1531,8 +1535,11 @@ fn read_exactly(source: &mut KafkaSource, want: usize, batch: usize) -> Vec<smel
 /// Asserts `records` read from `topic` are each of its offsets in `from..to` exactly once, in order, each carrying
 /// its header when `headers` and none otherwise.
 fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to: i64, headers: bool) {
-    let mine: Vec<&smeltr::io::SourceRecord> = records.iter().filter(|r| r.topic.as_ref() == topic).collect();
-    let offsets: Vec<i64> = mine.iter().map(|r| r.offset).collect();
+    let mine: Vec<&smeltr::io::SourceRecord> = records
+        .iter()
+        .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+        .collect();
+    let offsets: Vec<i64> = mine.iter().map(|r| crate::harness::offset(r)).collect();
     assert_eq!(
         offsets,
         (from..to).collect::<Vec<_>>(),
@@ -1541,16 +1548,20 @@ fn assert_read(records: &[smeltr::io::SourceRecord], topic: &str, from: i64, to:
     for r in mine {
         if headers {
             assert_eq!(
-                r.headers,
-                Some(vec![("i".to_string(), r.offset.to_string().into_bytes())]),
+                crate::harness::headers(r),
+                Some(vec![(
+                    "i".to_string(),
+                    crate::harness::offset(r).to_string().into_bytes()
+                )]),
                 "{topic}@{} carries its own header",
-                r.offset
+                crate::harness::offset(r)
             );
         } else {
             assert_eq!(
-                r.headers, None,
+                crate::harness::headers(r),
+                None,
                 "{topic}@{} was read before headers were asked for",
-                r.offset
+                crate::harness::offset(r)
             );
         }
     }
@@ -1582,7 +1593,12 @@ fn live_headers_asked_for_mid_read_reach_every_record_not_read_yet() {
     source.keep_headers(true);
     let after = read_exactly(&mut source, 900 - 60, 100);
 
-    let read_before = |topic: &str| before.iter().filter(|r| r.topic.as_ref() == topic).count() as i64;
+    let read_before = |topic: &str| {
+        before
+            .iter()
+            .filter(|r| r.text("__source.topic").unwrap().as_ref() == topic)
+            .count() as i64
+    };
     for topic in &topics {
         let split = read_before(topic);
         assert_read(&before, topic, 0, split, false);
@@ -1678,7 +1694,7 @@ fn live_headers_turned_on_off_and_on_again_follow_each_switch() {
 
     assert_read(&first, &topic, 0, 10, false);
     assert_read(&second, &topic, 10, 100, true);
-    let third_offsets: Vec<i64> = third.iter().map(|r| r.offset).collect();
+    let third_offsets: Vec<i64> = third.iter().map(crate::harness::offset).collect();
     assert_eq!(
         third_offsets,
         (100..200).collect::<Vec<_>>(),
@@ -1719,18 +1735,21 @@ fn live_headers_asked_for_while_records_arrive_reach_every_record_read_after() {
     writer.join().unwrap();
 
     during.insert(0, before.into_iter().next().unwrap());
-    let offsets: Vec<i64> = during.iter().chain(&after).map(|r| r.offset).collect();
+    let offsets: Vec<i64> = during.iter().chain(&after).map(crate::harness::offset).collect();
     assert_eq!(offsets, (0..2001).collect::<Vec<_>>(), "each offset once, in order");
     assert!(
-        during.iter().all(|r| r.headers.is_none()),
+        during.iter().all(|r| crate::harness::headers(r).is_none()),
         "read before headers were asked for"
     );
     for r in &after {
         assert_eq!(
-            r.headers,
-            Some(vec![("i".to_string(), ((r.offset - 1) % 100).to_string().into_bytes())]),
+            crate::harness::headers(r),
+            Some(vec![(
+                "i".to_string(),
+                ((crate::harness::offset(r) - 1) % 100).to_string().into_bytes()
+            )]),
             "@{} carries its own header",
-            r.offset
+            crate::harness::offset(r)
         );
     }
 }
@@ -2049,7 +2068,7 @@ fn read_committing(source: &mut KafkaSource, how_long: Duration) -> Vec<i64> {
     let mut offsets = Vec::new();
     while Instant::now() < deadline {
         let batch = fake::poll(source, 100, 10_000_000, Duration::from_millis(200)).unwrap();
-        offsets.extend(batch.iter().map(|r| r.offset));
+        offsets.extend(batch.iter().map(crate::harness::offset));
         source.commit(&batch.ids).unwrap();
     }
     offsets
@@ -2074,10 +2093,7 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         ],
     );
     std::thread::sleep(CLOCK_MOVES);
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let at = now_millis();
     std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
 
@@ -2206,11 +2222,9 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
     std::thread::sleep(CLOCK_MOVES);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    config.start = StartPosition::Timestamp(now.as_millis() as i64);
-    config.deployed_at = now.as_secs() as i64;
+    let now = now_millis();
+    config.start = StartPosition::Timestamp(now);
+    config.deployed_at = now / 1000;
 
     let mut asker = rdkafka::ClientConfig::new();
     asker
@@ -2235,7 +2249,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
 
     let mut source = KafkaSource::new(&config, None, &secrets).unwrap();
     // Every partition is placed at the time, which the move commits at once, before anything more is sent.
-    let tag = format!("smeltr-start=ts:{};at={}", now.as_millis(), now.as_secs());
+    let tag = format!("smeltr-start=ts:{now};at={}", now / 1000);
     let placed = |asker: &rdkafka::ClientConfig| {
         use rdkafka::consumer::{BaseConsumer, Consumer};
         let consumer: BaseConsumer = asker.clone().set("group.id", "smeltr-reset").create().unwrap();

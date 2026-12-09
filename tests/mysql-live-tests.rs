@@ -147,7 +147,12 @@ fn config(query: &str, mode: Mode, fields: &[(&str, DataType)]) -> SqlSourceConf
 }
 
 fn source(server: &Server, config: SqlSourceConfig) -> SqlSource<MySqlDriver> {
-    SqlSource::new(driver(server, READER), config, &smeltr::memory_bank::MemoryBank::new(0))
+    SqlSource::new(
+        driver(server, READER),
+        config,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
+    )
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
@@ -527,6 +532,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
             driver(&server, OWNER),
             config(&query, Mode::EveryPoll, &fields),
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         );
         let e = failure(&mut s, "a write");
         assert!(e.contains("READ ONLY transaction"), "{e}");
@@ -839,6 +845,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
                 &Arc::new(smeltr::metrics::Subjects::default()),
                 &secrets,
                 &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .expect("opens")
         };
@@ -861,7 +868,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
         assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
         assert_eq!(
-            &*got[0].topic,
+            &*got[0].text("__source.topic").unwrap(),
             format!("{}:{}/{DATABASE}", server.host, server.port),
             "__source.database"
         );

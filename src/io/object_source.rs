@@ -24,15 +24,17 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
+use crate::core::column::DataType;
 use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pacer::Backoff;
 use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
-    BatchId, ChunkRows, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    BatchId, ChunkRows, IoError, Meta, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, Source, SourceColumn,
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
@@ -206,6 +208,7 @@ pub fn open(
     tls: Option<&Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
@@ -259,16 +262,21 @@ pub fn open(
                     (sftp, &f.directory)
                 }
             };
+            let settings = crate::io::listing::Settings {
+                poll_interval: *poll_interval,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
             let queue = crate::io::listing::Listing::new(
                 store.clone(),
                 bucket,
                 prefix,
-                *poll_interval,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
-            )?
-            .read_when(*read_when);
+                sources,
+                ledgers,
+            )?;
             let stores = move |_: &str| Ok(store.clone());
             (Arc::new(queue), Box::new(stores))
         }
@@ -332,6 +340,20 @@ struct Held {
     until: Instant,
     /// Its objects not yet read to the end and committed. At none, the message is finished: it is recorded, and then waits for its delete if the queue deletes it.
     open: usize,
+    /// The backoff of its failed delete: when it is tried again.
+    delete: Backoff,
+}
+
+impl Held {
+    /// Whether it is read and committed, so it waits only for its delete.
+    fn finished(&self) -> bool {
+        self.open == 0
+    }
+
+    /// Whether it is finished and not waiting out a failed delete.
+    fn due(&self) -> bool {
+        self.finished() && !self.delete.retrying()
+    }
 }
 
 /// The object being read now.
@@ -421,7 +443,7 @@ pub struct ObjectSource {
     deleting: Option<Call<Deleted>>,
     /// A receive failing, said once per change and on the interval.
     receive_failing: Relog,
-    /// Deleting finished messages failing, said once per change and on the interval: every tend tries again.
+    /// Whether deleting finished messages is failing; this is said once per change and on the interval.
     delete_failing: Relog,
 }
 
@@ -500,7 +522,8 @@ impl ObjectSource {
     }
 
     /// Takes what the delete under way answered, then, if none is under way, starts a delete of every finished
-    /// message. A delete whose thread cannot start is tried again on the next tend.
+    /// message not waiting out its backoff. A delete whose thread cannot start backs off each message it would have
+    /// deleted.
     fn delete_finished(&mut self) {
         if let Some(deleting) = &self.deleting {
             let Ok(deleted) = deleting.1.try_recv() else {
@@ -509,18 +532,25 @@ impl ObjectSource {
             self.deleting = None;
             self.deleted(deleted);
         }
-        if self.held.lock().values().any(|h| h.open == 0) {
+        if self.held.lock().values().any(Held::due) {
             let (queue, held) = (self.queue.clone(), self.held.clone());
-            match call("object-source-delete", move || delete(&*queue, &held)) {
+            match call("object-source-delete", move || delete(&*queue, &held, Held::due)) {
                 Ok(deleting) => self.deleting = Some(deleting),
-                Err(e) => tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
-                    "a source could not start deleting its finished messages; trying again"),
+                Err(e) => {
+                    self.held
+                        .lock()
+                        .values_mut()
+                        .filter(|h| h.due())
+                        .for_each(|h| h.delete.failed(None));
+                    tracing::warn!(name: "delete_failed", target: "sources", error = %e.message,
+                        "a source could not start deleting its finished messages; trying again");
+                }
             }
         }
     }
 
     /// Counts what a delete deleted, and reports the ones that failed. A message whose delete failed stays kept
-    /// hidden, and the next tend tries it again.
+    /// hidden, and a tend tries it again once its own backoff has passed.
     fn deleted(&mut self, (deleted, failed): Deleted) {
         self.messages_finished += deleted as u64;
         match failed.first() {
@@ -595,6 +625,7 @@ impl ObjectSource {
                     handle: message.handle,
                     until,
                     open: objects.len(),
+                    delete: Backoff::default(),
                 },
             );
             self.waiting.extend(objects.into_iter().map(|o| (id, o)));
@@ -667,10 +698,10 @@ impl ObjectSource {
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
-        let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
+        let (runtime, object, counted) = (self.runtime.clone(), object.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, version, cutting, &tx, counted))
+            .spawn(move || fetch(store, runtime, path, &object, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched { blocks, shared })
     }
@@ -721,7 +752,7 @@ impl Drop for ObjectSource {
         {
             self.deleted(deleted);
         }
-        let deleted = delete(&*self.queue, &self.held);
+        let deleted = delete(&*self.queue, &self.held, Held::finished);
         self.deleted(deleted);
         // The keeper stops before the rest is shown again below, so it extends none of it.
         if let Some((stop, thread)) = self.keeper.take() {
@@ -755,17 +786,25 @@ impl Drop for ObjectSource {
     }
 }
 
-/// Deletes each finished message in `held` and drops each one deleted from `held` at once, so the keeper never extends
-/// a message already deleted. Answers how many it deleted, and the ones it failed on.
-fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>) -> Deleted {
-    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| h.open == 0))
+/// Deletes each message in `held` that `which` picks, and drops each one deleted from `held` at once, so the keeper never
+/// extends a message already deleted; one that failed waits its backoff. Returns how many it deleted, and which ones
+/// failed.
+fn delete(queue: &dyn Queue, held: &Mutex<HashMap<u64, Held>>, which: fn(&Held) -> bool) -> Deleted {
+    let (ids, handles): (Vec<u64>, Vec<String>) = (held.lock().iter().filter(|(_, h)| which(h)))
         .map(|(id, h)| (*id, h.handle.clone()))
         .unzip();
     let failed = queue.delete(&handles);
     let undeleted: HashSet<&String> = failed.iter().map(|(h, _)| h).collect();
     let mut held = held.lock();
-    let deleted = ids.iter().zip(&handles).filter(|(_, h)| !undeleted.contains(h));
-    (deleted.filter_map(|(id, _)| held.remove(id)).count(), failed)
+    let mut deleted = 0;
+    for (id, handle) in ids.iter().zip(&handles) {
+        if !undeleted.contains(handle) {
+            deleted += usize::from(held.remove(id).is_some());
+        } else if let Some(h) = held.get_mut(id) {
+            h.delete.failed(None);
+        }
+    }
+    (deleted, failed)
 }
 
 /// Extends each message in `held` before it shows again, until `stop` disconnects. On a thread of its own, so a read
@@ -877,16 +916,8 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    let (offset, partition, topic) = self.reads.hand_out(batch);
-                    let (chunk, row) = rows.take();
-                    records.push(SourceRecord {
-                        chunk,
-                        row,
-                        offset,
-                        partition,
-                        topic,
-                        headers: None,
-                    });
+                    self.reads.hand_out(batch);
+                    records.push(rows.take());
                     bytes += size;
                 }
                 Ok(false) => self.end_current(),
@@ -1028,23 +1059,38 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
-/// Reads the object at `path` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, counting in
-/// `shared` the bytes sent and not yet taken, whether it waited for the reader, and what it holds besides. An error,
-/// after the records before it, says why it is unreadable. Ends early once the receiver of `tx` is dropped.
+/// Reads `object`, at `path` in its store, to its end, decompressed, frames it as `cutting` says and sends it into
+/// `tx`, each record with its bucket, key and place in the object, counting in `shared` the bytes sent and not yet
+/// taken, whether it waited for the reader, and what it holds besides. An error, after the records before it, says why
+/// it is unreadable. Ends early once the receiver of `tx` is dropped.
 fn fetch(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
-    version: Option<String>,
+    object: &ObjectRef,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
+    let sent = std::cell::Cell::new(0);
     let send = |fetch: Fetch| -> Result<(), Stop> {
-        if let Fetch::Rows(_, size) = &fetch {
-            shared.wait_for_reader()?;
-            shared.queue(*size as u64)?;
-        }
+        let fetch = match fetch {
+            Fetch::Rows(chunk, payloads) => {
+                let from = sent.get();
+                sent.set(from + chunk.len() as i64);
+                let offsets = (from..sent.get()).map(Meta::I64);
+                let chunk = (chunk.with_constant("__source.bucket", Meta::Str(object.bucket.as_bytes())))
+                    .with_constant("__source.key", Meta::Str(object.key.as_bytes()))
+                    .with_source(SourceColumn::of("__source.offset", DataType::I64, offsets));
+                // What the payloads hold is held already; what the fields beside them hold is not.
+                let size = (0..chunk.len()).map(|row| chunk.row_size(row)).sum::<usize>();
+                shared.hold(size.saturating_sub(payloads) as u64, &runtime)?;
+                shared.wait_for_reader()?;
+                shared.queue(size as u64)?;
+                Fetch::Rows(chunk, size)
+            }
+            Fetch::End => Fetch::End,
+        };
         tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
     };
     let hold = {
@@ -1052,7 +1098,7 @@ fn fetch(
         move |bytes: u64| shared.hold(bytes, &runtime)
     };
     let cut = hold(CHUNK)
-        .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
+        .and_then(|()| open_object(store, runtime.clone(), path, object.version.clone(), hold.clone()))
         .and_then(|mut lines| match cutting {
             Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
             Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
@@ -1092,8 +1138,8 @@ fn frames(
             0 => framer.finish(&mut records),
             _ => framer.cut(&mut records).map(|()| 0),
         };
-        shared.free(copy - records.size() as u64);
-        send_rows(records.into_records(), send)?;
+        shared.free(copy - records.payload_bytes() as u64);
+        send_rows(records, send)?;
         unreadable(cut)?;
         if n == 0 {
             return Ok(());
@@ -1118,11 +1164,11 @@ fn values(
     }
     let container = Container::open(lines)?;
     // Each chunk carries the file's schema, so the schema is held only while the file's records are.
-    let rows = |out: RecordChunkBuilder| {
+    let rows = |out: Framed| {
         if out.is_empty() {
             return Ok(());
         }
-        let size = out.size();
+        let size = out.payload_bytes();
         send(Fetch::Rows(
             out.into_chunk().written_with(id, container.schema.clone()),
             size,
@@ -1154,23 +1200,23 @@ fn values(
             }
             ahead -= size;
             records.push_parts(&[&prefix, value]);
-            match records.size() >= READ_AHEAD {
-                true => rows(std::mem::take(&mut records).into_records()),
+            match records.payload_bytes() >= READ_AHEAD {
+                true => rows(std::mem::take(&mut records)),
                 false => Ok(()),
             }
         })?;
-        rows(records.into_records())?;
+        rows(records)?;
         shared.free(ahead + block.held);
     }
     Ok(())
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
-fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
+fn send_rows(out: Framed, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
     if out.is_empty() {
         return Ok(());
     }
-    let size = out.size();
+    let size = out.payload_bytes();
     send(Fetch::Rows(out.into_chunk(), size))
 }
 
@@ -2150,7 +2196,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let fetching = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || fetch(store, runtime, path, None, cutting, &tx, second))
+            let object = ObjectRef {
+                bucket: "bucket".into(),
+                key: "object".into(),
+                version: None,
+            };
+            std::thread::spawn(move || fetch(store, runtime, path, &object, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
         while second.waiting().held() <= before {

@@ -222,7 +222,6 @@ struct Reader {
     /// When it opened, between these two: nothing mirrored that was said before is handed to it. No event here is said
     /// between them, so which side of its opening each falls on is known.
     opened: (SystemTime, SystemTime),
-    next_offset: i64,
 }
 
 impl Reader {
@@ -285,7 +284,6 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                     min_level: min_level.min(super::CARRIED_AT_MOST),
                     queue: VecDeque::new(),
                     opened,
-                    next_offset: 0,
                 });
             }
             // A burst now and then fills a queue.
@@ -413,14 +411,10 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                         if !event.fields.is_empty() && event.fields.iter().all(|(_, v)| unwritable(v)) {
                             cov.reach("an event with fields of which none can be written");
                         }
-                        if record.offset != reader.next_offset || &*record.topic != LOGS_TOPIC || record.partition != 0
-                        {
-                            return Err(format!(
-                                "{what}: a record at {}/{}/{}, not at offset {}",
-                                record.topic, record.partition, record.offset, reader.next_offset
-                            ));
+                        let topic = record.text("__source.topic");
+                        if topic.as_deref() != Some(LOGS_TOPIC) {
+                            return Err(format!("{what}: a record of the topic {topic:?}"));
                         }
-                        reader.next_offset += 1;
                     }
                 }
             }

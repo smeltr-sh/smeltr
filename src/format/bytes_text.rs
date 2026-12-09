@@ -126,6 +126,12 @@ impl BytesForm {
         }
         ok
     }
+
+    /// Returns the bytes `text` spells in this form, or `None` when `text` is not in this form.
+    pub(crate) fn bytes(self, text: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read(text, &mut out).then_some(out)
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +165,8 @@ mod tests {
             (BytesForm::Base64, &b"not base64!"[..]),
             (BytesForm::Hex, b"abc"),
             (BytesForm::Hex, b"zz"),
+            (BytesForm::Hex, b"+a+b"),
+            (BytesForm::Hex, "é".as_bytes()),
             (BytesForm::Binary, b"0101"),
             (BytesForm::Binary, b"01010102"),
         ] {
@@ -175,6 +183,13 @@ mod tests {
         out.clear();
         assert!(BytesForm::Hex.read(b"E9e9", &mut out));
         assert_eq!(out, b"\xe9\xe9");
+    }
+
+    #[test]
+    fn bytes_reads_a_whole_text_or_nothing() {
+        assert_eq!(BytesForm::Hex.bytes(b"00ff10"), Some(vec![0, 255, 16]));
+        assert_eq!(BytesForm::Hex.bytes(b""), Some(vec![]));
+        assert_eq!(BytesForm::Hex.bytes(b"+a+b"), None);
     }
 
     #[test]

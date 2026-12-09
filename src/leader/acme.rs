@@ -19,6 +19,7 @@
 //! given the root that signed it and nothing about serving it is new. What this module keeps is under `tls/acme/`:
 //! the account, and when the next order is due.
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -479,7 +480,7 @@ pub struct Progress(Mutex<Option<(Step, i64)>>);
 
 impl Progress {
     pub fn set(&self, step: Step) {
-        *self.0.lock() = Some((step, crate::leader::warnings::now_millis()));
+        *self.0.lock() = Some((step, now_millis()));
     }
 
     pub fn clear(&self) {
@@ -826,7 +827,7 @@ mod tests {
 
     /// The clock, where a date on a certificate issued now is compared with it.
     fn now() -> i64 {
-        crate::leader::warnings::now_millis()
+        now_millis()
     }
 
     fn names() -> Vec<String> {
@@ -1386,7 +1387,7 @@ mod tests {
             if issued.rotates {
                 tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR).unwrap();
             }
-            let (_, chain, _) = crate::leader::newest_certificate(store.as_ref(), ENTRY)
+            let (_, chain, _) = crate::leader::certificates::newest_certificate(store.as_ref(), ENTRY)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -1402,7 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.versions.len(), 2);
         assert_eq!(store.kept_certificates().unwrap().get(ENTRY), Some(&Kept::Acme));
-        assert_eq!(crate::leader::served_names(&dir).unwrap(), [ENTRY]);
+        assert_eq!(crate::leader::certificates::served_names(&dir).unwrap(), [ENTRY]);
 
         let other = scratch("listed-taken");
         let taken = tls::tests::list_in(&other);

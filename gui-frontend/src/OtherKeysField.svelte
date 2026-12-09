@@ -15,7 +15,9 @@
     Keys an object holds that no field declares.<br />
     <code>one column</code>: all of them in one object, written as JSON text, in the column named
     below.<br />
-    <code>a column each</code>: a column for each key, added the first time the key arrives.<br />
+    <code>a column each</code>: a column for each key. The destination adds it when the key first
+    arrives, unless it writes a table with <code>evolve schema</code> off: then it refuses the row.<br
+    />
     <code>drop</code>: not written.
   {/snippet}
   <select

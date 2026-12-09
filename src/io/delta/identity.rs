@@ -17,6 +17,7 @@
 //!   W->>S: a data commit raises the mark a block when what is left runs low
 //! ```
 
+use crate::core::time::now_millis;
 use crate::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use serde_json::{Value, json};
 
-use super::log::{Log, Metadata, Snapshot, commit_name, line, now_ms};
+use super::log::{Log, Metadata, Snapshot, commit_name, line};
 use super::schema::{self, StructField, StructType};
 use crate::io::files::{CommitError, Retry};
 use crate::io::parquet::{Columns, Computed};
@@ -278,7 +279,7 @@ impl Sequences {
                 None => {
                     let why = match error {
                         CommitError::Conflict => "other writers committed first, every time".to_string(),
-                        CommitError::Transient(why) | CommitError::Unknown(why) => why,
+                        CommitError::Transient(why) | CommitError::Unknown(why) | CommitError::Unfit(why) => why,
                     };
                     return Err(format!("no identity values could be reserved: {why}"));
                 }
@@ -289,7 +290,7 @@ impl Sequences {
     fn commit(&self, snapshot: &Snapshot, raised: Raised) -> Result<(), CommitError> {
         let version = snapshot.version + 1;
         let body = [
-            line("commitInfo", &snapshot.commit_info(now_ms(), "CHANGE COLUMN")),
+            line("commitInfo", &snapshot.commit_info(now_millis(), "CHANGE COLUMN")),
             line("metaData", &raised.metadata),
         ]
         .join("\n");

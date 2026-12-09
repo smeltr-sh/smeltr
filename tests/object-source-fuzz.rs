@@ -17,7 +17,7 @@ use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -1494,10 +1494,10 @@ fn commit(source: &mut dyn Source, done: &[BatchId]) -> Result<(), String> {
     source.commit(done).map_err(|e| format!("commit: {e:?}"))
 }
 
-/// Checks `records` are `objects`' records, each object's in order under its own topic and offsets, and nothing more.
+/// Checks `records` are `objects`' records, each object's in order at its own offsets, and nothing more.
 /// An Avro record is its record object as JSON, whose keys `serde_json` writes in order.
 fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Object]) -> Result<(), String> {
-    let mut got: BTreeMap<String, Vec<(i32, i64, Vec<u8>)>> = BTreeMap::new();
+    let mut got: BTreeMap<String, Vec<(i64, Vec<u8>)>> = BTreeMap::new();
     // Decoded as transform decodes them.
     let mut pool = smeltr::core::buffer::BufferPool::new();
     let decoded = (c.avro.as_ref()).map(|avro| {
@@ -1517,9 +1517,9 @@ fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Ob
             }
             None => r.bytes().ok_or("a record with no bytes")?.to_vec(),
         };
-        got.entry(r.topic.to_string())
+        got.entry(crate::harness::object_of(r))
             .or_default()
-            .push((r.partition, r.offset, bytes));
+            .push((crate::harness::offset(r), bytes));
     }
     let mut want: BTreeMap<String, &Vec<Vec<u8>>> = BTreeMap::new();
     for o in objects.iter().filter(|o| !o.records.is_empty()) {
@@ -1531,15 +1531,11 @@ fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Ob
         return Err(format!("read the objects {got_topics:?}, wanted {want_topics:?}"));
     }
     for (topic, rows) in &got {
-        let partitions: BTreeSet<i32> = rows.iter().map(|r| r.0).collect();
-        if partitions.len() != 1 {
-            return Err(format!("{topic} came on the partitions {partitions:?}"));
-        }
-        let offsets: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        let offsets: Vec<i64> = rows.iter().map(|r| r.0).collect();
         if offsets != (0..rows.len() as i64).collect::<Vec<_>>() {
             return Err(format!("{topic} came at the offsets {offsets:?}"));
         }
-        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.2).collect();
+        let bytes: Vec<&Vec<u8>> = rows.iter().map(|r| &r.1).collect();
         let wanted: Vec<&Vec<u8>> = want[topic].iter().collect();
         if bytes != wanted {
             let show = |b: &[&Vec<u8>]| -> Vec<String> {
@@ -1704,6 +1700,13 @@ impl Backend<'_> {
         put(self.stores[bucket].as_ref(), self.runtime, key, bytes)
     }
 
+    /// When the store says `key` was last written.
+    fn modified(&self, bucket: &str, key: &str) -> Result<SystemTime, String> {
+        let path = Path::parse(key).map_err(|e| format!("{key:?} is no path: {e}"))?;
+        let head = self.runtime.block_on(self.stores[bucket].head(&path));
+        Ok(head.map_err(|e| format!("head {key:?}: {e}"))?.last_modified.into())
+    }
+
     /// Every key in `bucket`, with its bytes.
     fn all(&self, bucket: &str) -> BTreeMap<String, Vec<u8>> {
         let store = &self.stores[bucket];
@@ -1855,6 +1858,16 @@ fn read_listing(
             o.key = format!("{prefix}old-{}", &o.key[prefix.len()..]);
             backend.put(&bucket, &o.key, &o.body)?;
         }
+        // A store that keeps only the second an object was written in may have written it anywhere in that second, so
+        // a source that starts within it reads the object. The source starts once each such second is past.
+        let mut past = SystemTime::now();
+        for o in &old {
+            let at = backend.modified(&bucket, &o.key)?;
+            if at.duration_since(UNIX_EPOCH).is_ok_and(|d| d.subsec_nanos() == 0) {
+                past = past.max(at + Duration::from_secs(1));
+            }
+        }
+        std::thread::sleep(past.duration_since(SystemTime::now()).unwrap_or_default());
     }
     let mut source = open()?;
     source
@@ -1986,6 +1999,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             config.tls.as_ref(),
             &secrets,
             &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
         ),
         unheld,
     ) {
@@ -2018,17 +2032,22 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             } else {
                 OFFLINE.poll
             };
+            let settings = smeltr::io::listing::Settings {
+                poll_interval: poll,
+                start: *start,
+                after_commit: after_commit.clone(),
+                read_when: *read_when,
+            };
             let listing = smeltr::io::listing::Listing::new(
                 store.clone(),
                 &list_root(place),
                 prefix,
-                poll,
-                *start,
-                after_commit.clone(),
+                settings,
                 runtime.clone(),
+                &MemoryBank::new(1 << 30),
+                &crate::harness::ledgers(),
             )
-            .map_err(|e| format!("no listing: {e:?}"))?
-            .read_when(*read_when);
+            .map_err(|e| format!("no listing: {e:?}"))?;
             in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
@@ -2147,6 +2166,7 @@ fn live_fuzz(
                 config.tls.as_ref(),
                 &secrets,
                 &smeltr::memory_bank::MemoryBank::new(0),
+                &crate::harness::ledgers(),
             )
             .map_err(|e| format!("does not build: {e:?}"))
         };

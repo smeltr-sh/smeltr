@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::LookupError;
+use crate::format::bytes_text::BytesForm;
 
 /// The store's folder inside a repository's git directory. Git leaves a folder it does not know alone, and neither
 /// clones nor fetches carry it.
@@ -175,7 +176,7 @@ impl Incoming {
             &mut self.digest,
             aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         );
-        let oid: String = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let oid = BytesForm::Hex.text(digest.finish().as_ref());
         let pointer = Pointer { oid, size: self.size };
         if let Some(expected) = expected
             && expected != &pointer
@@ -310,7 +311,7 @@ pub fn remove_damaged(repo: &Path) -> Vec<(String, std::io::Result<()>)> {
 }
 
 /// The SHA-256 of the file at `path`, in lowercase hex.
-fn hash_of(path: &Path) -> std::io::Result<String> {
+pub fn hash_of(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buf = vec![0; 1 << 20];
@@ -320,7 +321,7 @@ fn hash_of(path: &Path) -> std::io::Result<String> {
             n => digest.update(&buf[..n]),
         }
     }
-    Ok(digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(BytesForm::Hex.text(digest.finish().as_ref()))
 }
 
 /// Whether `name` in `repo`'s store is derived from a stored file that is gone.
@@ -369,6 +370,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(&map(&path_of(&repo, &pointer.oid)).unwrap()[..], b"abc");
+        assert_eq!(hash_of(&path_of(&repo, &pointer.oid)).unwrap(), pointer.oid);
         assert_eq!(
             std::fs::read_dir(repo.join(STORE_DIR)).unwrap().count(),
             1,

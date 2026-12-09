@@ -613,9 +613,11 @@ pub fn read_manifest(bytes: &[u8], manifest: &ManifestFile) -> Result<Vec<DataFi
 }
 
 /// The groups of `manifests` worth merging, each a list of indices to rewrite into one manifest: small data
-/// manifests of one partition spec, packed in order up to `target_bytes`, once a spec has `min_count` of them. A
-/// group holds two manifests or more.
+/// manifests of one partition spec, packed in order up to `target_bytes` or [`TARGET_SIZE_BYTES`], whichever is less,
+/// once a spec has `min_count` of them. A group holds two manifests or more.
 pub(crate) fn merge_plan(manifests: &[ManifestFile], target_bytes: u64, min_count: usize) -> Vec<Vec<usize>> {
+    // A group is held whole while it is merged.
+    let target_bytes = target_bytes.min(TARGET_SIZE_BYTES);
     let mut by_spec: Vec<(i32, Vec<usize>)> = Vec::new();
     for (i, m) in manifests.iter().enumerate() {
         // A manifest listed with no sequence number was written before format version 2: its files' sequence
@@ -1760,6 +1762,17 @@ mod tests {
         ];
         assert_eq!(merge_plan(&manifests, 100, 3), vec![vec![0, 1], vec![2, 4]]);
         assert_eq!(merge_plan(&manifests, 100, 6), Vec::<Vec<usize>>::new());
+    }
+
+    #[test]
+    fn a_table_target_above_ours_packs_groups_up_to_ours() {
+        let half = TARGET_SIZE_BYTES as i64 / 2;
+        let manifests = [
+            listed(0, half, Content::Data),
+            listed(0, half, Content::Data),
+            listed(0, half, Content::Data),
+        ];
+        assert_eq!(merge_plan(&manifests, u64::MAX, 2), vec![vec![0, 1]]);
     }
 
     #[test]

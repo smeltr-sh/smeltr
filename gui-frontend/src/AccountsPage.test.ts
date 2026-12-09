@@ -323,7 +323,7 @@ describe('the Accounts tab', () => {
 
   it('finds an account by its display name, username or provider login', async () => {
     await accountsTab();
-    const search = target.querySelector<HTMLInputElement>('input[type="search"]')!;
+    const search = target.querySelector<HTMLInputElement>('input[aria-label="Search accounts"]')!;
     const find = (text: string) => {
       search.value = text;
       search.dispatchEvent(new Event('input'));

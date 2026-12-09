@@ -39,6 +39,7 @@ use super::sql_source::{
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::format::bytes_text::BytesForm;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
@@ -893,26 +894,20 @@ fn numeric_bytes(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn uuid_text(raw: [u8; 16]) -> String {
-    let mut text = String::with_capacity(36);
-    for (i, b) in raw.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        write!(text, "{b:02x}").expect("writing to a String");
-    }
-    text
+    let hex = BytesForm::Hex.text(&raw);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     let hex: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, pair) in hex.chunks(2).enumerate() {
-        out[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(out)
+    BytesForm::Hex.bytes(&hex)?.try_into().ok()
 }
 
 /// An inet or cidr as PostgreSQL prints it: the address, and its prefix length where it is not the whole address
@@ -1397,6 +1392,8 @@ mod tests {
         let id = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
         let bytes = encode(1, &Type::UUID, &Value::Str(id.into())).unwrap();
         assert_eq!(uuid_text(bytes.try_into().unwrap()), id);
+        let signed = "+a0ebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(encode(1, &Type::UUID, &Value::Str(signed.into())).is_err());
         assert!(encode(1, &Type::NUMERIC, &Value::Str("x".into())).is_err());
         assert_eq!(
             numeric_text(&encode(1, &Type::NUMERIC, &Value::Float(0.1)).unwrap()).unwrap(),

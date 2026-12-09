@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use crate::io::client_credentials::TokenAuth;
+use crate::io::http::said;
 
 /// The most a discovery document may hold.
 pub(crate) const MAX_DISCOVERY: usize = 64 * 1024;
@@ -164,14 +165,4 @@ pub(crate) fn token_endpoint(
     let methods = document.found.token_endpoint_auth_methods_supported.take();
     let token = document.found.token_endpoint.take();
     Ok((document.endpoint("token_endpoint", token)?, methods))
-}
-
-/// At most 200 bytes of what a provider sent, as one line of text.
-pub(crate) fn said(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
 }

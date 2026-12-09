@@ -1,12 +1,10 @@
 //! Records as a sample and a capture hold them: rows of cells under a table's columns. They are read once per request,
 //! or at most a capture's bound of rows, so `serde_json` holds them.
 
-use std::sync::Arc;
-
-use super::{RecordChunk, SourceRecord, elastic_receiver, hec, otlp};
+use super::{Meta, RecordChunk, SourceColumn};
 use crate::core::column::DataType;
 use crate::heartbeat::{CaptureColumn, CapturedRow};
-use crate::plan::fields::Entry;
+use crate::plan::fields::{Entry, SOURCE_BYTES};
 
 /// A record as an object: each of its fields by name, as the source read it.
 pub type RecordObject = serde_json::Map<String, serde_json::Value>;
@@ -195,36 +193,6 @@ pub fn raw_object(text: impl Into<String>) -> RecordObject {
     RecordObject::from_iter([("_raw".to_string(), serde_json::Value::from(text.into()))])
 }
 
-impl SourceRecord {
-    /// Row `row` of `chunk`, read at what `fields`, a record's `__source` object, says. A coordinate `fields` lacks is
-    /// zero or empty, as a pasted record's are.
-    pub(crate) fn read(chunk: Arc<RecordChunk>, row: u32, fields: &SourceFields) -> SourceRecord {
-        let int = |key: &str| fields.get(key).and_then(serde_json::Value::as_i64).unwrap_or(0);
-        let headers = match fields.get("headers") {
-            Some(serde_json::Value::Object(h)) => Some(
-                h.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.as_bytes().to_vec())))
-                    .collect(),
-            ),
-            _ => receiver_filed(fields),
-        };
-        SourceRecord {
-            chunk,
-            row,
-            offset: int("offset"),
-            partition: int("partition") as i32,
-            // What a kind names its topic: an API source's page, a receiver's sender.
-            topic: Arc::from(
-                ["topic", "url", "remote"]
-                    .into_iter()
-                    .find_map(|key| fields.get(key)?.as_str())
-                    .unwrap_or(""),
-            ),
-            headers,
-        }
-    }
-}
-
 impl RecordChunk {
     /// A chunk of `rows` of a capture's table under `columns`, read as `fields` declare (`Cells::of`). A value that is
     /// not its field's type is null and counted failed, as a source counts one, and so is a cell its row lists as
@@ -305,43 +273,52 @@ impl RecordChunk {
     }
 }
 
-/// What a stored receiver's record was filed under (`hec::Filed`), from its `__source` object: a HEC event's
-/// envelope, or an OTLP log record's resource and scope. `None` for a record that names none of it.
-fn receiver_filed(fields: &SourceFields) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut filed = Vec::new();
-    for key in hec::NAMED
-        .into_iter()
-        .chain([elastic_receiver::ID, elastic_receiver::PIPELINE])
-    {
-        if let Some(serde_json::Value::String(text)) = fields.get(key) {
-            filed.push((key.to_string(), text.clone().into_bytes()));
+impl RecordChunk {
+    /// This chunk with the `__source` fields of `declared` that a source reads, a row of each from its `__source`
+    /// object in `objects`, as a sample holds it. A row whose object lacks a field, or holds it as another type, is
+    /// null in it.
+    pub(crate) fn with_stored_source(
+        mut self,
+        declared: &[(&'static str, DataType)],
+        objects: &[SourceFields],
+    ) -> Self {
+        use serde_json::Value;
+        let read = declared
+            .iter()
+            .filter(|(name, _)| !matches!(*name, "__source.name" | "__source.type" | SOURCE_BYTES));
+        for (name, data_type) in read {
+            let key = name
+                .strip_prefix("__source.")
+                .expect("a source field is under `__source`");
+            // A key with a dot names a field inside an object: `scope.name` is `name` in the `scope` object.
+            let values: Vec<Option<&Value>> = (objects.iter())
+                .map(|fields| match key.split_once('.') {
+                    Some((outer, inner)) => fields.get(outer)?.get(inner),
+                    None => fields.get(key),
+                })
+                .collect();
+            let encoded: Vec<Vec<u8>> = (values.iter())
+                .map(|v| {
+                    let mut out = Vec::new();
+                    if let (Some(v), DataType::Variant) = (v, data_type) {
+                        put_variant(&mut out, v);
+                    }
+                    out
+                })
+                .collect();
+            let meta = values.iter().zip(&encoded).map(|(v, encoded)| match (v, data_type) {
+                (Some(Value::String(text)), DataType::Str) => Meta::Str(text.as_bytes()),
+                (Some(v), DataType::I64) => v.as_i64().map_or(Meta::Null, Meta::I64),
+                (Some(Value::String(text)), DataType::DateTime) => {
+                    crate::ops::timeparse::parse_auto(text).map_or(Meta::Null, Meta::Time)
+                }
+                (Some(_), DataType::Variant) => Meta::Variant(encoded, false),
+                _ => Meta::Null,
+            });
+            self = self.with_source(SourceColumn::of(name, data_type.clone(), meta));
         }
+        self
     }
-    if let Some(micros) = fields
-        .get(hec::TIME)
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::ops::timeparse::parse_auto)
-    {
-        filed.push((hec::TIME.to_string(), micros.to_string().into_bytes()));
-    }
-    // A key with a dot is a field within one: `scope.name` is `name` in the `scope` object.
-    let at = |key: &str| match key.split_once('.') {
-        Some((outer, inner)) => fields.get(outer)?.get(inner),
-        None => fields.get(key),
-    };
-    for key in [otlp::SCOPE_NAME, otlp::SCOPE_VERSION] {
-        if let Some(serde_json::Value::String(text)) = at(key) {
-            filed.push((key.to_string(), text.clone().into_bytes()));
-        }
-    }
-    for key in [hec::FIELDS, otlp::RESOURCE, otlp::SCOPE_ATTRIBUTES] {
-        if let Some(object @ serde_json::Value::Object(_)) = at(key) {
-            let mut encoded = Vec::new();
-            put_variant(&mut encoded, object);
-            filed.push((key.to_string(), encoded));
-        }
-    }
-    (!filed.is_empty()).then_some(filed)
 }
 
 /// `v` in `core::variant`'s encoding.

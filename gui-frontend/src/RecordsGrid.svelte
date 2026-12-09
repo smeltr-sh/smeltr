@@ -729,8 +729,7 @@
           ? 'Search the output, or filter with an expression such as status >= 500'
           : 'Search the output'}
       >
-        {#snippet before()}<span aria-hidden="true">⌕</span
-          >{#each chips as c (chipKey(c))}<RemovableChip
+        {#snippet before()}{#each chips as c (chipKey(c))}<RemovableChip
               removeLabel={`remove ${chipKey(c)}`}
               onremove={() => toggleChip(c)}
               ><span class="find-chip"
@@ -942,10 +941,8 @@
                         {/each}
                         {#each row.exceptions as a}
                           <p class="exception">
-                            {#if a.by}<button
-                                type="button"
-                                class="link-button"
-                                onclick={a.by.onjump}>{a.by.label}</button
+                            {#if a.by}<button type="button" class="link" onclick={a.by.onjump}
+                                >{a.by.label}</button
                               >{': '}{/if}<Ticked text={a.message} />
                           </p>
                         {/each}
