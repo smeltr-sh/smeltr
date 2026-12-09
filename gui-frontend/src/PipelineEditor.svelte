@@ -1629,7 +1629,7 @@
       {#if id !== 'new'}
         <Button
           type="button"
-          disabled={isDirty ? SAVE_FIRST : ''}
+          disabled={NOT_IN_DEMO || (isDirty ? SAVE_FIRST : '')}
           onclick={() => (exporting = true)}>Export</Button
         >
       {/if}
