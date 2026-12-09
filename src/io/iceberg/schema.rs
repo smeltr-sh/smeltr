@@ -153,12 +153,22 @@ fn labelled(fields: &Fields, table: &[NestedField], path: &str) -> Result<(Field
 }
 
 /// Whether a data file holds `field`'s column: an `unknown` one, always null, it does not, nor a struct of nothing
-/// else, which Parquet has no empty group for.
+/// else, which Parquet has no empty group for, nor a list or map of such.
 fn stored(field: &NestedField) -> bool {
-    match &field.field_type {
+    holds(&field.field_type)
+}
+
+/// Whether a data file holds a column of `ty` (`stored`).
+fn holds(ty: &Type) -> bool {
+    match ty {
         Type::Primitive(Primitive::Other(name)) => name != "unknown",
+        Type::Primitive(_) => true,
         Type::Struct(s) => s.fields.iter().any(stored),
-        _ => true,
+        Type::List(l) => holds(&l.element),
+        // A map this writer cannot read is held, so `column` names it.
+        Type::Map(map) => ["key", "value"]
+            .iter()
+            .all(|part| (serde_json::from_value::<Type>(map[*part].clone()).ok()).is_none_or(|t| holds(&t))),
     }
 }
 
@@ -966,6 +976,34 @@ mod tests {
         assert_eq!(s.column_names(), ["a", "b"]);
         assert_eq!(s.column(0).as_primitive::<arrow_array::types::Int32Type>().value(0), 7);
         assert_eq!(s.column(1).as_string::<i32>().value(0), "x");
+    }
+
+    /// Parquet has no empty group, so a file holds no list or map whose elements hold only `unknown` fields.
+    #[test]
+    fn a_list_or_map_of_structs_of_only_unknown_fields_holds_no_column() {
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
+        let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
+        let (before, _) = with_field_ids(parquet.named(), &table).unwrap();
+        let unknown = strukt(vec![field(21, "u", prim(Primitive::Other("unknown".into())))]);
+        let mut l = field(20, "l", list(22, unknown));
+        l.other.insert("write-default".into(), serde_json::json!([{}]));
+        let mut m = field(
+            23,
+            "m",
+            Type::Map(serde_json::json!({"type": "map", "key-id": 24, "key": "string",
+            "value-id": 25, "value": {"type": "struct", "fields": [{"id": 26, "name": "u", "required": false,
+            "type": "unknown"}]}, "value-required": false})),
+        );
+        m.other.insert(
+            "write-default".into(),
+            serde_json::json!({"keys": ["k"], "values": [{}]}),
+        );
+        table.fields.extend([l, m]);
+        let (written, defaults) = with_field_ids(parquet.named(), &table).unwrap();
+        assert_eq!(written, before);
+        assert_eq!(defaults.len(), written.fields().len());
     }
 
     #[test]
