@@ -19,6 +19,7 @@ use super::hec::Filed;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
 use crate::core::variant;
+use crate::format::bytes_text::BytesForm;
 use crate::format::tag::Tag;
 use crate::format::typed::{self, TypedBuilder};
 use crate::plan::fields::{Entry, Signal};
@@ -27,7 +28,7 @@ pub mod export;
 mod json;
 mod logs;
 mod metrics;
-mod rows;
+pub(crate) mod rows;
 mod traces;
 
 /// The keys of [`Filed`] this module fills, each by the `__source` field it is read as, and each left out when empty.
@@ -227,10 +228,8 @@ pub(crate) fn decode_each<'r>(
         }
         payload.resize(rows.rows(), at as u32);
     }
-    let mut chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
-    if files {
-        chunk = chunk.filed_each(filed);
-    }
+    let chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
+    let chunk = crate::io::hec::with_filed(chunk, &filed);
     Decoded { chunk, payload, unread }
 }
 
@@ -810,13 +809,7 @@ fn put_pairs(out: &mut Vec<u8>, pairs: &[KeyValue]) {
 
 /// A trace or span ID as hex, where it is one: `len` bytes, not all zero. Any other value names no trace or span.
 fn id(bytes: &[u8], len: usize) -> Option<String> {
-    (bytes.len() == len && bytes.iter().any(|b| *b != 0)).then(|| hex(bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    crate::ops::hashops::to_hex(bytes, &mut out);
-    String::from_utf8(out).expect("hex digits are ASCII")
+    (bytes.len() == len && bytes.iter().any(|b| *b != 0)).then(|| BytesForm::Hex.text(bytes))
 }
 
 /// What the tests of each signal read records with.
@@ -843,7 +836,7 @@ mod testing {
                 None => format!("f64:{f}").into(),
             },
             V::Str(s) => s.into(),
-            V::Bytes(b) => format!("bytes:{}", hex(b)).into(),
+            V::Bytes(b) => format!("bytes:{}", BytesForm::Hex.text(b)).into(),
             V::DateTime(micros) => format!("datetime:{micros}").into(),
             V::Array(items) => Value::Array(items.map(shown_value).collect()),
             V::Object(entries) => Value::Object(entries.map(|(k, v)| (k.to_string(), shown_value(v))).collect()),

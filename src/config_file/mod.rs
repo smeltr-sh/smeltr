@@ -212,10 +212,9 @@ impl LoadedSystem {
             step: self.step_id_for(e.pipeline, e.function),
             function: e.function,
             assignment_index: e.assignment_index,
-            item: route.map(|r| load::ItemRef {
-                section: "routes",
-                id: r.id.clone(),
-            }),
+            item: (route.map(|r| ("routes", r.id.clone())))
+                .or_else(|| Some(("destinations", self.destination_name(e.destination?).to_string())))
+                .map(|(section, id)| load::ItemRef { section, id }),
             field: match route {
                 Some(_) if e.rule.is_some() => Some("deliver.when"),
                 Some(_) => Some("condition"),
@@ -426,10 +425,7 @@ impl LoadedSystem {
     /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
     /// writes each row against it (`io::avro`, `io::csv`).
     fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
-        let parquet: Vec<_> = self
-            .topology
-            .destinations
-            .iter()
+        let parquet: Vec<_> = (self.topology.destinations.iter())
             .filter(|d| d.kind.other_keys().is_some())
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
@@ -460,7 +456,7 @@ impl LoadedSystem {
                 &record,
             );
         }
-        let errors = parquet
+        let mut errors = parquet
             .iter()
             .flat_map(|d| {
                 records
@@ -484,12 +480,22 @@ impl LoadedSystem {
                     Ok(_) => return None,
                     Err(why) => why,
                 };
-                Some(CompileError::new(
-                    None,
-                    format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
-                ))
+                Some(
+                    CompileError::new(
+                        None,
+                        format!("destination `{}` cannot write its rows as {format}: {why}", d.name),
+                    )
+                    .on_destination(d.id, None),
+                )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        for d in &parquet {
+            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r)) {
+                errors.push(
+                    CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
+                );
+            }
+        }
         (records, errors)
     }
 
@@ -716,6 +722,86 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A table has one schema: a save is refused when the routes writing one write different records, and
+    /// accepted when they write the same one.
+    #[test]
+    fn routes_writing_one_table_write_one_record() {
+        let tables = [
+            r#"{ "id": "table", "type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs",
+                 "table": "access" }"#,
+            r#"{ "id": "table", "type": "delta", "location": "s3://bucket/access" }"#,
+        ];
+        for table in tables {
+            let system = |second: &str| {
+                load_str(&format!(
+                    r#"{{
+                      "version": 1,
+                      "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                      "destinations": [{table}],
+                      "pipelines": [{{ "id": "str", "name": "str",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }},
+                                    {{ "id": "i64", "name": "i64",
+                                       "steps": [{{ "id": "s", "type": "code", "body": "$.a = 1;" }}] }}],
+                      "routes": [{{ "id": "r1", "source": "k", "pipeline": "str", "deliver": [{{ "to": ["table"] }}] }},
+                                 {{ "id": "r2", "source": "k", "pipeline": "{second}", "deliver": [{{ "to": ["table"] }}] }}]
+                    }}"#
+                ))
+                .unwrap()
+            };
+            assert!(system("str").compile_topology().is_ok(), "{table}");
+            let errors = system("i64").compile_topology().expect_err(table);
+            assert!(
+                (errors.iter())
+                    .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
+                "{errors:?}"
+            );
+        }
+    }
+
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
+    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
+    #[test]
+    fn a_table_is_partitioned_by_what_its_record_holds() {
+        let iceberg =
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#;
+        let delta = r#""type": "delta", "location": "s3://bucket/t""#;
+        let cases = [
+            (iceberg, r#"["a"]"#, None),
+            (
+                iceberg,
+                r#"["missing"]"#,
+                Some("`partition by` names missing, which the record lacks"),
+            ),
+            (iceberg, r#"["day(a)"]"#, Some("`partition by` term \"day(a)\"")),
+            (delta, r#"["a"]"#, None),
+            (
+                delta,
+                r#"["missing"]"#,
+                Some("the table is partitioned by missing, which is no column of its schema"),
+            ),
+        ];
+        for (table, partition_by, refused) in cases {
+            let system = load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
+                  "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
+                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#
+            ))
+            .unwrap();
+            match (system.compile_topology(), refused) {
+                (Ok(_), None) => {}
+                (Err(errors), Some(why)) => assert!(
+                    (errors.iter()).any(|e| e.message.starts_with("destination `table`: ") && e.message.contains(why)),
+                    "{errors:?}"
+                ),
+                (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
+            }
+        }
     }
 
     #[test]

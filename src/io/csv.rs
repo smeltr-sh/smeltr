@@ -15,7 +15,7 @@
 //! line break (RFC 4180). Lines end in `\n`.
 
 use super::OwnedRecord;
-use super::files::{FileEncoder, FileFormat, FileRow, Partition};
+use super::files::{FileEncoder, FileFormat, FileRow, Partition, Refused};
 use super::lines;
 use super::other_keys::RowParts;
 use super::parquet::{at, written_type};
@@ -105,10 +105,10 @@ impl CsvFormat {
 }
 
 impl FileFormat for CsvFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         let build = |widened: &DataType| CsvSchema::of(widened, &OtherKeys::Each);
         let write = |schema: &CsvSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
-        self.parts.admit(row, partition, build, write)
+        Ok(self.parts.admit(row, partition, build, write)?)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
@@ -584,25 +584,16 @@ mod tests {
         };
         assert!(matches!(format.admit(&row(csv()), &mut partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
         assert!(
-            format
-                .admit(&row(Payload::Record), &mut partition(0))
-                .unwrap_err()
-                .contains("Record")
+            matches!(format.admit(&row(Payload::Record), &mut partition(0)), Err(Refused::Row(why)) if why.contains("Record"))
         );
         let dropped = Payload::Csv {
             other_keys: OtherKeys::Drop,
         };
         assert!(
-            format
-                .admit(&row(dropped), &mut partition(0))
-                .unwrap_err()
-                .contains("Drop")
+            matches!(format.admit(&row(dropped), &mut partition(0)), Err(Refused::Row(why)) if why.contains("Drop"))
         );
         assert!(
-            format
-                .admit(&row(csv()), &mut partition(1))
-                .unwrap_err()
-                .contains("part 1")
+            matches!(format.admit(&row(csv()), &mut partition(1)), Err(Refused::Row(why)) if why.contains("part 1"))
         );
     }
 }

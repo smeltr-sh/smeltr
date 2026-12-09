@@ -24,7 +24,7 @@
 //!   H --> P[answered with its cursor]
 //! ```
 
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,13 @@ use super::store::{HeldSource, Store, StoreError};
 
 /// Who each worker is and what it last said, and which holds it was last answered with.
 #[derive(Default)]
-pub struct Holds(Mutex<Workers>);
+pub struct Holds {
+    workers: Mutex<Workers>,
+    /// A lock held shared while a beat's progress is recorded and alone while [`Holds::forget_unread`] forgets: beats
+    /// record their progress side by side, outside the lock on `workers`, and none is recorded for a source while it
+    /// is being forgotten.
+    landing: RwLock<()>,
+}
 
 #[derive(Default)]
 struct Workers {
@@ -127,10 +133,15 @@ impl Holds {
     ///
     /// An error is a beat whose progress may not all be recorded: the worker sends it again on its next beat.
     ///
-    /// Serialised across workers, so two beats never both take one free source. Blocking: it reads and writes the
-    /// store under the lock every other call here takes.
+    /// Records the progress first, and beats record theirs side by side. The rest is serialised across workers, so two
+    /// beats never both take one free source. Blocking: it reads and writes the store, the rest under the lock every
+    /// other call here takes.
     pub(crate) fn beat(&self, store: &Store, mut beat: Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
-        let mut workers = self.0.lock();
+        {
+            let _landing = self.landing.read();
+            land(store, beat.worker, beat.group, std::mem::take(&mut beat.progress))?;
+        }
+        let mut workers = self.workers.lock();
         if !clock.young() {
             workers.gone.clear();
         }
@@ -170,7 +181,7 @@ impl Holds {
     /// The group `worker` holds `key` in, by its last answer. The store still has the last word: a hold can move
     /// while its former holder is silent. Blocking: it waits on any beat in progress.
     pub(crate) fn held_in(&self, worker: &str, key: &SourceKey) -> Option<String> {
-        let workers = self.0.lock();
+        let workers = self.workers.lock();
         let heard = workers.heard.get(worker)?;
         heard
             .answered
@@ -182,7 +193,7 @@ impl Holds {
     /// The worker of `group` whose last answer gave it the source named `source`. Blocking: it waits on any beat in
     /// progress.
     pub(crate) fn holder(&self, group: &str, source: &str) -> Option<String> {
-        let workers = self.0.lock();
+        let workers = self.workers.lock();
         workers
             .heard
             .iter()
@@ -195,7 +206,7 @@ impl Holds {
     /// yet and is young enough that it still counts as live. `None` otherwise: the hold is at a place its source no
     /// longer reads, or its holder is gone. Blocking: it waits on any beat in progress.
     pub fn seen(&self, worker: &str, group: &str, key: &SourceKey, clock: Clock) -> Option<Seen> {
-        let workers = self.0.lock();
+        let workers = self.workers.lock();
         match workers.heard.get(worker) {
             Some(heard) => (heard.group == group && heard.answered.iter().any(|h| &h.key == key))
                 .then(|| Seen::Answered(clock.now.saturating_duration_since(heard.at))),
@@ -206,7 +217,7 @@ impl Holds {
     /// Drops `worker`, forgotten or revoked, so the sources it held are free on the next beat that lists them
     /// rather than after the hold time. Blocking: it waits on any beat in progress.
     pub(crate) fn forget(&self, worker: &str) {
-        let mut workers = self.0.lock();
+        let mut workers = self.workers.lock();
         workers.heard.remove(worker);
         workers.gone.insert(worker.to_string());
     }
@@ -215,15 +226,15 @@ impl Holds {
     /// within its hold time listed: nothing reads it, so nothing would resume from it. Returns what was forgotten.
     ///
     /// Nothing until the leader has been up for [`FORGET_AFTER_UP`], since a worker it has not heard from yet may still
-    /// be reading. Under the lock beats take, so no beat records progress for a source while it is being forgotten.
-    /// Blocking.
+    /// be reading. No beat records progress while it runs, so none is recorded for a source being forgotten. Blocking.
     pub(crate) fn forget_unread(
         &self,
         store: &Store,
         read: &HashSet<(String, SourceKey)>,
         clock: Clock,
     ) -> Result<Vec<HeldSource>, StoreError> {
-        let workers = self.0.lock();
+        let _landing = self.landing.write();
+        let workers = self.workers.lock();
         if clock.up_for <= clock.hold_time.max(FORGET_AFTER_UP) {
             return Ok(Vec::new());
         }
@@ -245,20 +256,25 @@ impl Holds {
     }
 }
 
-/// [`Holds::beat`]'s work against the store. Takes the beat's progress; leaves the rest.
-fn settle(workers: &Workers, store: &Store, beat: &mut Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
-    let (worker, group) = (beat.worker, beat.group);
-    // Before anything is settled, and whether or not this beat lists the source: a worker between two runtimes
-    // lists nothing and still carries what the last one delivered, which it counts as recorded once answered.
-    for p in std::mem::take(&mut beat.progress) {
+/// Records `progress` from `worker` for every source the store names it the holder of in `group`. It runs before
+/// anything is settled, and whether or not the beat lists the source: a worker between two runtimes lists nothing and
+/// still carries what the last one delivered, which it counts as recorded once answered.
+fn land(store: &Store, worker: &str, group: &str, progress: Vec<SourceProgress>) -> Result<(), StoreError> {
+    for p in progress {
         if store
             .source_hold(group, &p.key)?
             .is_some_and(|hold| hold.holder == worker)
         {
             let admitted = admitted(worker, &p.key, p.progress);
-            store.apply_source_progress(group, &p.key, &admitted)?;
+            store.apply_source_progress(group, &p.key, worker, &admitted)?;
         }
     }
+    Ok(())
+}
+
+/// [`Holds::beat`]'s work against the store, after its progress has landed.
+fn settle(workers: &Workers, store: &Store, beat: &mut Beat<'_>, clock: Clock) -> Result<Vec<Hold>, StoreError> {
+    let (worker, group) = (beat.worker, beat.group);
     if beat.stopping {
         return Ok(Vec::new());
     }
@@ -434,6 +450,44 @@ mod tests {
             late.iter().map(|h| h.key.source.as_str()).collect::<Vec<_>>(),
             ["listed"]
         );
+    }
+
+    /// How long a test waits for progress to be recorded.
+    const LANDS_WITHIN: Duration = Duration::from_secs(10);
+
+    /// How long a test watches for progress that must not be recorded.
+    const STAYS_UNLANDED_FOR: Duration = Duration::from_millis(300);
+
+    /// A beat's progress is recorded while another beat settles, and none is recorded while the forget pass runs.
+    #[test]
+    fn progress_lands_beside_other_beats_and_never_during_a_forget() {
+        let (s, holds, t) = (store("landing"), Holds::default(), Instant::now());
+        beat(&holds, &s, "w1", "g", vec![key("a")], Vec::new(), at(t, 0));
+        let kept = || s.source_hold("g", &key("a")).unwrap().unwrap().cursor;
+        let lands = |c: &str| {
+            let deadline = Instant::now() + LANDS_WITHIN;
+            while kept().as_deref() != Some(c) {
+                assert!(Instant::now() < deadline, "progress {c} did not land");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|threads| {
+            let settling = holds.workers.lock();
+            let landing =
+                threads.spawn(|| beat(&holds, &s, "w1", "g", Vec::new(), reported("a", cursor("5")), at(t, 1)));
+            lands("5");
+            drop(settling);
+            landing.join().unwrap();
+
+            let forgetting = holds.landing.write();
+            let waiting =
+                threads.spawn(|| beat(&holds, &s, "w1", "g", Vec::new(), reported("a", cursor("6")), at(t, 2)));
+            std::thread::sleep(STAYS_UNLANDED_FOR);
+            assert_eq!(kept().as_deref(), Some("5"), "progress landed during a forget");
+            drop(forgetting);
+            waiting.join().unwrap();
+            lands("6");
+        });
     }
 
     fn held(holds: &[Hold]) -> Vec<String> {

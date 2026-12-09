@@ -264,6 +264,16 @@ impl StrBuilder {
         self.row = end;
     }
 
+    /// The rows pushed.
+    pub(crate) fn rows(&self) -> usize {
+        self.row
+    }
+
+    /// The bytes of the rows pushed.
+    pub(crate) fn bytes(&self) -> usize {
+        self.pos as usize
+    }
+
     /// The bytes of the row last pushed.
     pub(crate) fn last(&self) -> &[u8] {
         debug_assert!(self.row > 0, "nothing pushed");

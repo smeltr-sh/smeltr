@@ -734,15 +734,23 @@ mod tests {
 
     #[test]
     fn a_streams_condition_takes_the_records_filed_under_its_key() {
-        let record = |topic: &str, filed: Option<Vec<(String, Vec<u8>)>>| crate::io::SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"{}"),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: std::sync::Arc::from(topic),
-            headers: filed,
+        use crate::io::Meta;
+        // A record read from `topic`, which is split at `/` into an object's bucket and key, and filed under `filed`.
+        let record = |topic: &'static str, filed: Option<(&'static str, &'static str)>| {
+            let (bucket, key) = topic.split_once('/').unwrap_or((topic, ""));
+            let mut fields = vec![
+                ("__source.topic", Meta::Str(topic.as_bytes())),
+                ("__source.remote", Meta::Str(topic.as_bytes())),
+                ("__source.bucket", Meta::Str(bucket.as_bytes())),
+                ("__source.key", Meta::Str(key.as_bytes())),
+            ];
+            fields.extend(filed.map(|(name, value)| (name, Meta::Str(value.as_bytes()))));
+            crate::io::SourceRecord::with_fields(b"{}", &fields)
         };
-        let filed = |key: &str, value: &str| Some(vec![(key.to_string(), value.as_bytes().to_vec())]);
+        let filed = |key: &'static str, value: &'static str| match key {
+            "sourcetype" => Some(("__source.sourcetype", value)),
+            _ => Some(("__source.index", value)),
+        };
         let cases = [
             (
                 SourceMeta::HEC_RECEIVER,

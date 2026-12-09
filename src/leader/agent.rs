@@ -235,10 +235,7 @@ fn cut(text: String) -> String {
     if text.len() <= MAX_RESULT {
         return text;
     }
-    let mut end = MAX_RESULT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX_RESULT);
     format!(
         "{}\n[cut: the answer was {} bytes, and only the first {end} are shown]",
         &text[..end],

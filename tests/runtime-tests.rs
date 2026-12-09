@@ -138,25 +138,11 @@ fn record(raw: &str, offset: i64, partition: i32) -> SourceRecord {
 }
 
 fn record_bytes(raw: Vec<u8>, offset: i64) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: Arc::from(TEST_TOPIC),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw, TEST_TOPIC, 0, offset)
 }
 
 fn record_on(topic: &str, raw: &str, offset: i64, partition: i32) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-        row: 0,
-        offset,
-        partition,
-        topic: Arc::from(topic),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw.as_bytes(), topic, partition, offset)
 }
 
 fn tp(partition: i32) -> TopicPartition {
@@ -499,7 +485,7 @@ fn a_batch_run_in_slices_is_delivered_whole_and_in_order() {
     let pipelines = vec![pipeline(0, vec![code(0, r#"greeting = "hi";"#)])];
     let src = FakeSource::new((0..5).map(|i| record(&format!("r{i}"), 10 + i, 0)).collect::<Vec<_>>());
     let mut w = worker(plain_route(), pipelines, &src);
-    w.set_slice_bytes(4);
+    w.set_slice_bytes(2 * record("r0", 10, 0).size());
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), dest.clone()));
 
@@ -1107,13 +1093,7 @@ fn a_records_headers_are_an_object_of_text() {
                none = __source.headers.missing ?? "none"; kind = __source.type;"#,
         )],
     )];
-    let mut r = record("{}", 0, 0);
-    r.headers = Some(vec![
-        ("trace".to_string(), b"t1".to_vec()),
-        ("tenant".to_string(), b"a".to_vec()),
-        ("tenant".to_string(), b"b".to_vec()),
-        ("bad".to_string(), vec![b'x', 0xff]),
-    ]);
+    let r = record("{}", 0, 0).with_headers(&[("trace", b"t1"), ("tenant", b"a"), ("tenant", b"b"), ("bad", b"x\xff")]);
     let src = FakeSource::new([r]);
     let mut w = worker(plain_route(), pipelines, &src);
     let dest = FakeDestination::new();
@@ -1155,8 +1135,7 @@ fn a_header_repaired_for_a_route_condition_marks_the_row() {
         )],
     );
     let pipelines = vec![pipeline(0, vec![code(0, "a = 1;")])];
-    let mut r = record("{}", 0, 0);
-    r.headers = Some(vec![("bad".to_string(), vec![b'x', 0xff])]);
+    let r = record("{}", 0, 0).with_headers(&[("bad", b"x\xff")]);
     let src = FakeSource::new([r]);
     let mut w = worker(routes, pipelines, &src);
     let dest = FakeDestination::new();
@@ -4474,10 +4453,6 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     let records = (0..2).map(|row| SourceRecord {
         chunk: chunk.clone(),
         row,
-        offset: 10 + i64::from(row),
-        partition: 0,
-        topic: Arc::from(TEST_TOPIC),
-        headers: None,
     });
     let mut w = TickDriver::new(
         SourceId::new(0),

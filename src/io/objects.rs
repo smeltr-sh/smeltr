@@ -44,13 +44,15 @@ use tokio_util::sync::CancellationToken;
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
+    Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
 use super::parquet::Schema;
 use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
@@ -58,6 +60,16 @@ use crate::io::settings::{
     ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
 use crate::plan::config::OtherKeys;
+
+/// The bucket a table's files are in: each call is bounded by `stall_after`, and what each read holds is counted on
+/// `memory`, the account of the destination's egress queue.
+#[derive(Clone, Debug)]
+pub(crate) struct Objects {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) runtime: Arc<tokio::runtime::Runtime>,
+    pub(crate) stall_after: Duration,
+    pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
+}
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -241,11 +253,14 @@ pub fn destination(
 ) -> Result<FileDestination, String> {
     let (format, part_of) = format(config, records)?;
     let files = FileConfig {
-        format,
-        partitioner: Arc::new(ObjectsPartitioner {
-            prefix: config.prefix.clone(),
-            part_of,
-        }),
+        layout: Layout {
+            format,
+            partitioner: Arc::new(ObjectsPartitioner {
+                prefix: config.prefix.clone(),
+                part_of,
+            }),
+        },
+        reopen: None,
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
@@ -364,10 +379,7 @@ impl Committer for ObjectsCommitter {
 
 /// A new object's id: `ID_BYTES` random bytes as lowercase hex.
 pub(crate) fn object_id() -> String {
-    crate::crypto::random_bytes(ID_BYTES)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    BytesForm::Hex.text(&crate::crypto::random_bytes(ID_BYTES))
 }
 
 /// A runtime of its own for a destination's or a source's client I/O, which its threads wait on.
@@ -1300,8 +1312,10 @@ impl AssumeRole {
             Grant::RolesAnywhere { .. } => "Roles Anywhere",
         };
         if !status.is_success() {
-            let start: String = body.chars().take(400).collect();
-            return Err(format!("{service} answered {status}: {start}"));
+            return Err(format!(
+                "{service} answered {status}: {}",
+                crate::io::http::said(body.as_bytes())
+            ));
         }
         match self.grant {
             Grant::Sts { .. } => read_assumed(&body),

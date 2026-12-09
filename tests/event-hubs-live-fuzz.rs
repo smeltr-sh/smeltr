@@ -131,7 +131,7 @@ fn read_back(source: &mut KafkaSource, marker: &str, expected: usize) -> Result<
         for r in batch.iter() {
             let bytes = r.bytes().unwrap_or_default().to_vec();
             if bytes.starts_with(marker.as_bytes()) {
-                seen.push((r.topic.to_string(), bytes));
+                seen.push((r.text("__source.topic").unwrap().to_string(), bytes));
             }
         }
         read.extend(batch);

@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use prost::Message;
+use prost::encoding::WireType;
 
 use super::otlp::{Cell, Row, variant_of};
 use crate::core::variant;
@@ -267,10 +268,10 @@ pub(super) enum MetricType {
 }
 
 /// `WriteRequest.timeseries`.
-const TIMESERIES_FIELD: u64 = 1;
+const TIMESERIES_FIELD: u32 = 1;
 
 /// `WriteRequest.metadata`.
-const METADATA_FIELD: u64 = 3;
+const METADATA_FIELD: u32 = 3;
 
 // The messages of remote_write 2.0 that differ from 1.0's, by their field numbers in prompb's `write/v2`. A label, an
 // exemplar's label, a help and a unit are each an index into the request's `symbols`.
@@ -313,10 +314,10 @@ pub(super) struct MetadataV2 {
 }
 
 /// `Request.symbols`.
-const SYMBOLS_FIELD: u64 = 4;
+const SYMBOLS_FIELD: u32 = 4;
 
 /// `Request.timeseries`.
-const TIMESERIES_V2_FIELD: u64 = 5;
+const TIMESERIES_V2_FIELD: u32 = 5;
 
 /// Where each field of a Prometheus receiver's record sits in a [`Row`], in `SourceMeta::prometheus_receiver`'s order.
 mod field {
@@ -622,8 +623,11 @@ fn symbol_count(body: &[u8]) -> Result<usize, String> {
     let (mut count, mut at) = (0, 0);
     while let Some(field) = next_field(body, at)? {
         if field.number == SYMBOLS_FIELD {
-            if field.wire != 2 {
-                return Err(format!("a symbol as wire type {}, where it is a string", field.wire));
+            if field.wire != WireType::LengthDelimited {
+                return Err(format!(
+                    "a symbol as wire type {}, where it is a string",
+                    field.wire as u64
+                ));
             }
             std::str::from_utf8(field.value).map_err(|e| format!("symbol {count} is not UTF-8: {e}"))?;
             if count == 0 && !field.value.is_empty() {
@@ -1247,13 +1251,13 @@ fn decoded_size(series: &[u8], limit: usize) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
-            (1, 2) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
-            (2, 2) => samples += 1,
-            (3, 2) => {
+            (1, WireType::LengthDelimited) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
                 exemplars += 1;
                 exemplar_bytes = exemplar_bytes.saturating_add(exemplar_size(field.value).map_err(not)?);
             }
-            (4, 2) => {
+            (4, WireType::LengthDelimited) => {
                 let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
@@ -1282,7 +1286,7 @@ fn decoded_size(series: &[u8], limit: usize) -> Result<usize, String> {
 fn exemplar_size(exemplar: &[u8]) -> Result<usize, String> {
     let (mut labels, mut label_bytes, mut at) = (0usize, 0usize, 0);
     while let Some(field) = next_field(exemplar, at)? {
-        if (field.number, field.wire) == (1, 2) {
+        if (field.number, field.wire) == (1, WireType::LengthDelimited) {
             (labels, label_bytes) = (labels + 1, label_bytes + field.value.len());
         }
         at = field.next;
@@ -1304,9 +1308,9 @@ fn metadata_size(metadata: &[u8]) -> usize {
 fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     let named = |refs: &[u8]| -> Result<(usize, usize), String> {
-        let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
-        while at < refs.len() {
-            let s = varint(refs, &mut at)?;
+        let (mut n, mut bytes, mut rest) = (0usize, 0usize, refs);
+        while !rest.is_empty() {
+            let s = prost::encoding::decode_varint(&mut rest).map_err(|e| e.to_string())?;
             bytes = bytes.saturating_add(
                 usize::try_from(s)
                     .ok()
@@ -1323,19 +1327,19 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Res
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
             // Packed, or one at a time as a sender may send a repeated number.
-            (1, 2) | (1, 0) => {
+            (1, WireType::LengthDelimited | WireType::Varint) => {
                 let (n, bytes) = named(field.value).map_err(not)?;
                 (refs, label_bytes) = (refs + n, label_bytes.saturating_add(bytes));
             }
-            (2, 2) => samples += 1,
-            (3, 2) => {
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
                 let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
-            (4, 2) => {
+            (4, WireType::LengthDelimited) => {
                 let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
                 while let Some(field) = next_field(field.value, at).map_err(not)? {
-                    if field.number == 1 && (field.wire == 2 || field.wire == 0) {
+                    if field.number == 1 && matches!(field.wire, WireType::LengthDelimited | WireType::Varint) {
                         let (more, more_bytes) = named(field.value).map_err(not)?;
                         (n, bytes) = (n + more, bytes.saturating_add(more_bytes));
                     }
@@ -1346,7 +1350,7 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Res
                 exemplar_bytes =
                     (exemplar_bytes.saturating_add(size)).saturating_add((n / 2) * VARIANT_LABEL + VARIANT_EXEMPLAR);
             }
-            (5, 2) => {
+            (5, WireType::LengthDelimited) => {
                 let m = MetadataV2::decode(field.value).map_err(|e| not(e.to_string()))?;
                 let len = |s: u32| symbols.get(s as usize).map_or(0, Range::len);
                 metadata_bytes = size_of::<MetricMetadata>() + len(m.help_ref) + len(m.unit_ref);
@@ -1510,8 +1514,8 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
             }
         };
         return match field.wire {
-            2 => Ok(Some((entry, field.next))),
-            wire => Err(format!("a {what} as wire type {wire}, where it is a message")),
+            WireType::LengthDelimited => Ok(Some((entry, field.next))),
+            wire => Err(format!("a {what} as wire type {}, where it is a message", wire as u64)),
         };
     }
     Ok(None)
@@ -1519,8 +1523,8 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
 
 /// One protobuf field of a message.
 struct Field<'a> {
-    number: u64,
-    wire: u64,
+    number: u32,
+    wire: WireType,
     /// Its bytes: a length-delimited field's contents.
     value: &'a [u8],
     /// Where the field after it starts.
@@ -1528,51 +1532,35 @@ struct Field<'a> {
 }
 
 /// The protobuf field of `message` at `at`. `None` past the last.
-fn next_field(message: &[u8], mut at: usize) -> Result<Option<Field<'_>>, String> {
-    if at >= message.len() {
+fn next_field(message: &[u8], at: usize) -> Result<Option<Field<'_>>, String> {
+    use prost::encoding::{decode_key, decode_varint};
+    let Some(mut rest) = message.get(at..).filter(|rest| !rest.is_empty()) else {
         return Ok(None);
-    }
-    let key = varint(message, &mut at)?;
-    let (number, wire) = (key >> 3, key & 7);
-    let len = match wire {
-        0 => {
-            let start = at;
-            varint(message, &mut at)?;
-            return Ok(Some(Field {
-                number,
-                wire,
-                value: &message[start..at],
-                next: at,
-            }));
-        }
-        1 => 8,
-        2 => usize::try_from(varint(message, &mut at)?).map_err(|_| "a field longer than memory".to_string())?,
-        5 => 4,
-        other => return Err(format!("wire type {other}, which remote_write does not send")),
     };
-    let end = at
+    let (number, wire) = decode_key(&mut rest).map_err(|e| e.to_string())?;
+    let len = match wire {
+        WireType::Varint => {
+            let mut after = rest;
+            decode_varint(&mut after).map_err(|e| e.to_string())?;
+            rest.len() - after.len()
+        }
+        WireType::SixtyFourBit => 8,
+        WireType::LengthDelimited => usize::try_from(decode_varint(&mut rest).map_err(|e| e.to_string())?)
+            .map_err(|_| "a field longer than memory".to_string())?,
+        WireType::ThirtyTwoBit => 4,
+        other => return Err(format!("wire type {}, which remote_write does not send", other as u64)),
+    };
+    let start = message.len() - rest.len();
+    let end = start
         .checked_add(len)
         .filter(|end| *end <= message.len())
         .ok_or("a field past the body's end")?;
     Ok(Some(Field {
         number,
         wire,
-        value: &message[at..end],
+        value: &message[start..end],
         next: end,
     }))
-}
-
-fn varint(body: &[u8], at: &mut usize) -> Result<u64, String> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *body.get(*at).ok_or("a varint past the body's end")?;
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err("a varint longer than ten bytes".into())
 }
 
 /// Prometheus's staleness marker, written when a series goes stale: a NaN that only its bits tell from other NaNs, so
@@ -3025,5 +3013,26 @@ mod tests {
         assert!(readable(Some("application/json")).is_err());
         assert!(readable(None).is_err());
         assert!(is_snappy(Some("snappy")) && !is_snappy(Some("gzip")) && !is_snappy(None));
+    }
+
+    /// The decoder reads a length-delimited field's contents and a varint's bytes, and refuses field 0, a group, and a
+    /// field that runs past the body's end.
+    #[test]
+    fn a_field_is_read_by_protobufs_own_decoder() {
+        let message = [0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02];
+        let f = next_field(&message, 0).unwrap().unwrap();
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (1, WireType::LengthDelimited, &b"ab"[..], 4)
+        );
+        let f = next_field(&message, 4).unwrap().unwrap();
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (2, WireType::Varint, &[0xac, 0x02][..], 7)
+        );
+        assert!(next_field(&message, 7).unwrap().is_none());
+        assert!(next_field(&[0x00, 1], 0).is_err(), "field 0");
+        assert!(next_field(&[0x0b], 0).is_err(), "a group");
+        assert!(next_field(&[0x0a, 5, b'a'], 0).is_err(), "past the end");
     }
 }

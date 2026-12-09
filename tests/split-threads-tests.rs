@@ -19,14 +19,7 @@ use smeltr::runtime::{Lane, Polled, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn record(offset: i64) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(br#"{"a":1}"#),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: "t".into(),
-        headers: None,
-    }
+    SourceRecord::of_topic(br#"{"a":1}"#, "t", 0, offset)
 }
 
 fn deliver_to(destinations: &[DestId]) -> Vec<DeliverRule> {
@@ -138,14 +131,7 @@ fn push(lane: &Lane, batch: u64, value: &[u8]) {
         .push(
             Handed {
                 batch,
-                records: vec![SourceRecord {
-                    chunk: smeltr::io::RecordChunk::of_bytes(value),
-                    row: 0,
-                    offset: 0,
-                    partition: 0,
-                    topic: "t".into(),
-                    headers: None,
-                }],
+                records: vec![SourceRecord::of_topic(value, "t", 0, 0)],
             },
             Duration::from_secs(1),
         )
@@ -555,14 +541,7 @@ fn big_record(offset: i64) -> SourceRecord {
         smeltr::runtime::handoff::HANDOFF_BYTES * 3 / 4,
     ));
     raw.extend_from_slice(br#""}"#);
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: "t".into(),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw, "t", 0, offset)
 }
 
 /// A tracked batch the queue refuses stays with the reader and is
@@ -958,14 +937,7 @@ fn push_each(lane: &Lane, batch: u64, values: &[&[u8]]) {
     let records = values
         .iter()
         .enumerate()
-        .map(|(offset, value)| SourceRecord {
-            chunk: smeltr::io::RecordChunk::of_bytes(value),
-            row: 0,
-            offset: offset as i64,
-            partition: 0,
-            topic: "t".into(),
-            headers: None,
-        })
+        .map(|(offset, value)| SourceRecord::of_topic(value, "t", 0, offset as i64))
         .collect();
     lane.batches
         .push(Handed { batch, records }, Duration::from_secs(1))

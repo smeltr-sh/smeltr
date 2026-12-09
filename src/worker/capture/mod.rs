@@ -187,14 +187,7 @@ pub(crate) mod tests {
     pub(crate) fn records(base: i64, raws: &[&str]) -> Vec<SourceRecord> {
         raws.iter()
             .enumerate()
-            .map(|(i, r)| SourceRecord {
-                chunk: crate::io::RecordChunk::of_bytes(r.as_bytes()),
-                row: 0,
-                offset: base + i as i64,
-                partition: 0,
-                topic: std::sync::Arc::from("orders"),
-                headers: Some(Vec::new()),
-            })
+            .map(|(i, r)| SourceRecord::of_topic(r.as_bytes(), "orders", 0, base + i as i64).with_headers(&[]))
             .collect()
     }
 

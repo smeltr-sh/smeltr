@@ -440,14 +440,7 @@ mod tests {
     use std::sync::Arc;
 
     fn rec(offset: i64, bytes: usize) -> SourceRecord {
-        SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(vec![b'x'; bytes]),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: "t".into(),
-            headers: None,
-        }
+        SourceRecord::of_topic(vec![b'x'; bytes], "t", 0, offset)
     }
 
     fn handed(batch: BatchId, bytes: usize) -> Handed {
@@ -491,7 +484,8 @@ mod tests {
     fn a_records_headers_count_against_the_queue() {
         let h = Handoff::new();
         let mut heavy = handed(0, 1);
-        heavy.records[0].headers = Some(vec![("k".to_string(), vec![0; HANDOFF_BYTES])]);
+        let header = vec![0; HANDOFF_BYTES];
+        heavy.records[0] = crate::io::SourceRecord::of_topic(b"", "t", 0, 0).with_headers(&[("k", &header)]);
         h.push(heavy, Duration::from_secs(1)).unwrap();
         h.push(handed(1, 1), Duration::from_millis(20))
             .expect_err("the headers filled the queue");

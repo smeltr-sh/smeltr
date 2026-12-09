@@ -215,7 +215,7 @@ fn depth(answer: &Value) -> Result<i64, String> {
 /// The objects an S3 event notification announces as created, as S3 sends it, wrapped by SNS in a `Message`, or as
 /// EventBridge's `Object Created` event. Any other event, and S3's test event, announce none.
 pub fn notification(body: &str) -> Result<Vec<ObjectRef>, String> {
-    let start: String = body.chars().take(200).collect();
+    let start = crate::io::http::said(body.as_bytes());
     let event: Value =
         serde_json::from_str(body).map_err(|_| format!("the message is no S3 event notification: {start}"))?;
     if event["Type"] == "Notification"
@@ -288,25 +288,9 @@ pub(crate) fn region(queue_url: &str) -> Option<&str> {
 
 /// A key as S3's notification encodes it: `+` for a space and `%XX` for a byte.
 fn url_decode(key: &str) -> String {
-    let bytes = key.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'+', _) => out.push(b' '),
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 2;
-            }
-            (byte, _) => out.push(byte),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    // A bare `%` is kept, so the decoder never refuses.
+    let bytes = crate::ops::webops::percent_decode(key.as_bytes(), true, true).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]
@@ -321,12 +305,12 @@ mod tests {
 
     #[test]
     fn a_created_object_is_announced_with_its_key_decoded() {
-        let objects = notification(&created("a+b%2Fc%C3%A9%zz.log")).unwrap();
+        let objects = notification(&created("a+b%2Fc%C3%A9%zz%+5.log")).unwrap();
         assert_eq!(
             objects,
             vec![ObjectRef {
                 bucket: "logs".to_string(),
-                key: "a b/cé%zz.log".to_string(),
+                key: "a b/cé%zz% 5.log".to_string(),
                 version: None,
             }]
         );

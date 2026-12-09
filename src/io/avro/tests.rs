@@ -8,9 +8,9 @@ use arrow_schema::{DataType as Arrow, Field};
 use std::collections::HashMap;
 
 use super::*;
+use crate::io::RecordChunk;
 use crate::io::object_source::Stop;
 use crate::io::settings::{SchemaRegistry, SecretRef};
-use crate::io::{RecordChunk, SourceRecord};
 use crate::plan::config::OtherKeys;
 use crate::plan::fields::SourceMeta;
 
@@ -72,17 +72,8 @@ fn written(id: SchemaId, schema: &Schema, value: Avro) -> Vec<u8> {
 
 /// Each record `read` decoded, as the document a pipeline with no steps writes for it.
 fn rows(meta: &SourceMeta, read: Read) -> Vec<serde_json::Value> {
-    let chunk = Arc::new(RecordChunk::new(read.columns, read.failed));
-    (0..chunk.len() as u32)
-        .map(|row| SourceRecord {
-            chunk: chunk.clone(),
-            row,
-            offset: 0,
-            partition: 0,
-            topic: Arc::from("t"),
-            headers: None,
-        })
-        .map(|r| serde_json::from_slice(&meta.record_json(&r)).unwrap())
+    (RecordChunk::new(read.columns, read.failed).into_records().iter())
+        .map(|r| serde_json::from_slice(&meta.record_json(r)).unwrap())
         .collect()
 }
 

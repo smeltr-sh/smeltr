@@ -23,7 +23,6 @@
     putSources,
     type SourceDto,
     type SecretDto,
-    type NodeReadingDto,
     fieldCatalogs,
     NO_KAFKA_FACTS,
     type KafkaFacts,
@@ -111,12 +110,9 @@
   });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
    * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
-  let readings = $derived.by(() => {
-    const by = new Map<string, NodeReadingDto[]>();
-    for (const n of sourceReadings(measured.value?.nodes ?? [], currentScope()))
-      by.set(n.id, [...(by.get(n.id) ?? []), n]);
-    return by;
-  });
+  let readings = $derived(
+    Map.groupBy(sourceReadings(measured.value?.nodes ?? [], currentScope()), (n) => n.id),
+  );
 
   /** Every id a new one may not take: this scope's and `shared`'s. */
   const unavailable = () => [...sources, ...sharedSources].map((s) => s.id);

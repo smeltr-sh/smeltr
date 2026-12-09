@@ -1049,7 +1049,7 @@ fn temporality(r: &mut Reader) -> Result<i32, String> {
 }
 
 /// `aggregationTemporality`'s names, by number.
-const TEMPORALITIES: &[&str] = &[
+pub(super) const TEMPORALITIES: &[&str] = &[
     "AGGREGATION_TEMPORALITY_UNSPECIFIED",
     "AGGREGATION_TEMPORALITY_DELTA",
     "AGGREGATION_TEMPORALITY_CUMULATIVE",
