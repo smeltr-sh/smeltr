@@ -443,10 +443,18 @@ pub fn filed(record: &smeltr::io::SourceRecord) -> Vec<(String, Vec<u8>)> {
 
 /// A Kafka record's headers, each key and its value, in key order; `None` where its source kept none.
 pub fn headers(record: &smeltr::io::SourceRecord) -> Option<Vec<(String, Vec<u8>)>> {
-    let objects = SourceMeta::KAFKA.objects(std::slice::from_ref(record), None);
-    let headers = objects[0].get("headers")?.as_object()?;
-    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().as_bytes().to_vec();
-    Some(headers.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+    use smeltr::core::variant::{Value, read};
+    // Read from the record rather than its JSON, which leaves out an empty object: a record kept with no headers.
+    let Value::Object(entries) = read(record.variant("__source.headers")?) else {
+        return None;
+    };
+    let text = |v| match read(v) {
+        Value::Str(s) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    let mut headers: Vec<_> = entries.map(|(k, v)| (k.to_string(), text(v))).collect();
+    headers.sort();
+    Some(headers)
 }
 
 /// The object an object source's record was read from, as `bucket/key`.
