@@ -2511,8 +2511,8 @@ fn elastic_fluent_bit_ships_a_line_it_tails() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A request of many small actions is held to what answering them holds, not to its body: one too large to answer is
-/// refused `413` before it is read.
+/// A request of many small actions is limited by the room its answer takes, not by its body's size: one whose answer
+/// is too large is refused `413`, and none of it is taken.
 #[test]
 fn a_bulk_request_too_large_to_answer_is_refused() {
     let at = free_loopback();
@@ -2521,7 +2521,7 @@ fn a_bulk_request_too_large_to_answer_is_refused() {
     let (status, named, refused) = elastic(at, "POST", "/logs/_bulk", BEARER, deletes.as_bytes());
     assert_eq!((status, named), (413, true), "{refused}");
     assert!(
-        refused["error"]["reason"].as_str().unwrap().contains("fewer actions"),
+        refused["error"]["reason"].as_str().unwrap().contains("fewer records"),
         "{refused}"
     );
     assert!(
