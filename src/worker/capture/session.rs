@@ -1140,14 +1140,17 @@ pub(crate) mod tests {
     }
 
     /// Within its reserve a capture takes rows whatever else the bank is doing: it does not end while a source's
-    /// payload, growing past its own reserve, holds the bank's turn.
+    /// payload borrows past the source's own reserve.
     #[test]
     fn a_session_takes_its_reserve_while_a_source_grows_a_payload() {
         let one = captured(&["12345"]);
         let bank = MemoryBank::new(4 * one.size() + 100);
         let source = bank.open(0);
         let mut payload = source.grant();
-        assert!(payload.try_grow(100).unwrap(), "the payload holds the bank's turn");
+        assert!(
+            payload.try_grow(100).unwrap(),
+            "the payload did not borrow all there is"
+        );
         let captures = Arc::new(with_room());
         captures.charge_to(&bank, 4 * one.size());
         let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);

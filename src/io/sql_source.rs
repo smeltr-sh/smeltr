@@ -38,7 +38,7 @@ use crate::core::column::DataType;
 use crate::core::variant;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused, TooLarge};
 
 /// The most rows comparing values reads in one poll. Each is a ledger entry the leader keeps.
 const MAX_COMPARED_ROWS: u32 = 1_000_000;
@@ -64,13 +64,12 @@ pub(crate) fn cause(e: &(dyn std::error::Error + 'static)) -> String {
 pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String> {
     let mut attempt = held.attempt();
     let bytes = rows.rows.iter().map(|row| self::held(row)).sum();
-    match attempt.grant.try_grow(bytes) {
-        Ok(true) => {
+    match attempt.grant.try_grow_from(attempt.claim.as_mut(), bytes) {
+        Ok(()) => {
             attempt.answered();
             Ok(rows)
         }
-        Ok(false) => Err("no room for the result".to_string()),
-        Err(e) => Err(attempt.refuse(e)),
+        Err(refused) => Err(attempt.refuse(refused)),
     }
 }
 
@@ -79,25 +78,27 @@ pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String>
 pub struct DriverGrant(Rc<RefCell<Handed>>);
 
 /// What a [`DriverGrant`] carries between the source and the driver's attempts.
-#[derive(Debug)]
 struct Handed {
     /// `None` while an attempt holds it.
     grant: Option<MemoryGrant>,
-    /// Why the last attempt stopped reading, when the grant could never hold its rows.
-    refused: Option<TooLarge>,
+    /// The source's claim, whose room the rows take first. Held by the attempt while one runs.
+    claim: Option<Claim>,
+    /// Why the last attempt stopped reading, when the grant got no room for its rows.
+    refused: Option<Refused>,
 }
 
 impl DriverGrant {
-    fn new(grant: MemoryGrant) -> DriverGrant {
+    fn new(grant: MemoryGrant, claim: Option<Claim>) -> DriverGrant {
         DriverGrant(Rc::new(RefCell::new(Handed {
             grant: Some(grant),
+            claim,
             refused: None,
         })))
     }
 
     /// Hands out a new grant of `account`, holding nothing yet: for a driver run alone.
     pub fn of(account: &Arc<MemoryAccount>) -> DriverGrant {
-        DriverGrant::new(account.grant())
+        DriverGrant::new(account.grant(), None)
     }
 
     /// Another handle on the same grant, for a driver's attempts. A driver drops every handle before it returns, so the
@@ -115,17 +116,23 @@ impl DriverGrant {
             from: self.share(),
             base: grant.bytes(),
             grant,
+            claim: handed.claim.take(),
             answered: false,
         }
     }
 
-    /// Returns the grant, once the driver is done with it and no attempt holds it, and, if the grant could never hold
-    /// the rows, why the last attempt stopped reading.
-    fn give_back(self) -> (MemoryGrant, Option<TooLarge>) {
+    /// Returns the grant and the claim, once the driver is done with them and no attempt holds them, and, if the grant
+    /// got no room for the rows, why the last attempt stopped reading.
+    fn give_back(self) -> (MemoryGrant, Option<Claim>, Option<Refused>) {
         let handed = Rc::try_unwrap(self.0)
+            .map_err(|_| ())
             .expect("the driver keeps no attempt")
             .into_inner();
-        (handed.grant.expect("no attempt is running"), handed.refused)
+        (
+            handed.grant.expect("no attempt is running"),
+            handed.claim,
+            handed.refused,
+        )
     }
 }
 
@@ -137,23 +144,29 @@ pub(crate) struct Attempt {
     grant: MemoryGrant,
     /// What the grant held before the attempt.
     base: usize,
+    /// The source's claim, whose room the rows take first.
+    claim: Option<Claim>,
     answered: bool,
 }
 
 impl Attempt {
-    /// Takes what `row` holds, by [`held`], waiting while the sources' bank has no room. Err once the result is larger
-    /// than its source could ever hold. The refusal is also kept for the source ([`Attempt::refuse`]).
+    /// Takes what `row` holds, by [`held`], waiting while the source's reserve has no room. Err once past the reserve
+    /// there is no room, or once the result is larger than its source could ever hold. The refusal is also kept for the
+    /// source ([`Attempt::refuse`]).
     pub(crate) async fn hold(&mut self, row: &[Value]) -> Result<(), String> {
-        if let Err(refused) = self.grant.grow(held(row)).await {
+        if let Err(refused) = self.grant.grow_from(self.claim.as_mut(), held(row)).await {
             return Err(self.refuse(refused));
         }
         Ok(())
     }
 
     /// Stores `refused` in the grant, for the source to read back, and returns the message a driver gives for it.
-    fn refuse(&mut self, refused: TooLarge) -> String {
+    fn refuse(&mut self, refused: Refused) -> String {
         self.from.0.borrow_mut().refused = Some(refused);
-        too_large(&refused)
+        match refused {
+            Refused::TooLarge(e) => too_large(&e),
+            Refused::NoRoom { .. } => "the worker has no room for this poll's result now".to_string(),
+        }
     }
 
     /// Marks the attempt answered: it read the whole result, so its rows stay held.
@@ -165,10 +178,17 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         if !self.answered {
-            drop(self.grant.split(self.grant.bytes() - self.base));
+            let read = self.grant.split(self.grant.bytes() - self.base);
+            // What came of the claim's room stays the claim's, for the next attempt.
+            match self.claim.as_mut() {
+                Some(claim) => claim.keep(read),
+                None => drop(read),
+            }
         }
         let grant = std::mem::replace(&mut self.grant, MemoryGrant::nothing());
-        self.from.0.borrow_mut().grant = Some(grant);
+        let mut handed = self.from.0.borrow_mut();
+        handed.grant = Some(grant);
+        handed.claim = self.claim.take();
     }
 }
 
@@ -510,6 +530,23 @@ enum Failed {
     Said(String),
     /// The source's grant could never hold the rows read.
     TooLarge(TooLarge),
+    /// The source's grant got no room for the rows read past its reserve: it holds `need` once there is room.
+    NoRoom { need: usize },
+}
+
+impl From<String> for Failed {
+    fn from(said: String) -> Failed {
+        Failed::Said(said)
+    }
+}
+
+impl From<Refused> for Failed {
+    fn from(refused: Refused) -> Failed {
+        match refused {
+            Refused::TooLarge(e) => Failed::TooLarge(e),
+            Refused::NoRoom { need } => Failed::NoRoom { need },
+        }
+    }
 }
 
 impl Failed {
@@ -518,20 +555,32 @@ impl Failed {
         match self {
             Failed::Said(text) => text,
             Failed::TooLarge(refused) => too_large(&refused),
+            Failed::NoRoom { .. } => "the worker has no room for this poll's result now".to_string(),
         }
     }
+}
+
+/// What a statement's thread sends back: the driver, the source's grant and claim it was handed, and its answer.
+struct Ran<D> {
+    driver: D,
+    held: MemoryGrant,
+    claim: Option<Claim>,
+    answer: Answer,
 }
 
 pub struct SqlSource<D: Driver> {
     /// `None` while a statement runs; it comes back with the answer.
     driver: Option<D>,
-    /// The driver and the source's grant come back with the answer.
-    running: Option<Receiver<(D, MemoryGrant, Answer)>>,
+    /// The statement running, whose thread sends back what it was handed with its answer.
+    running: Option<Receiver<Ran<D>>>,
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
     /// The grant of `account` that holds the pending rows. `None` while a statement runs: it is handed
     /// to the driver and comes back with the answer.
     held: Option<MemoryGrant>,
+    /// The claim that holds the source's place in line for room past its reserve, from a poll that got none until that
+    /// poll's rows are read. Handed to the driver with `held`.
+    claim: Option<Claim>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
     columns: Option<Vec<usize>>,
@@ -583,6 +632,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             ledger: Ledger::new(ledgers, sources),
             generation: Generation::default(),
             held: Some(account.grant()),
+            claim: None,
             account,
             config,
             columns: None,
@@ -708,10 +758,11 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.finding_from = found.is_some();
         let (statement, values) = found.unwrap_or_else(|| self.next_statement());
         let mut driver = self.driver.take().expect(NOT_RUNNING);
-        let (answer, running) = mpsc::channel();
+        let (ran, running) = mpsc::channel();
         let held = self.held.take().expect(NOT_RUNNING);
+        let claim = self.claim.take();
         std::thread::spawn(move || {
-            let handed = DriverGrant::new(held);
+            let handed = DriverGrant::new(held, claim);
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
             // retried like any other. The driver is kept: a connection it left broken is opened again on its next run.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -721,10 +772,15 @@ impl<D: Driver + 'static> SqlSource<D> {
                 let said = crate::logs::panic_text(&*panic);
                 Err(format!("the driver panicked running the statement: {said}"))
             });
-            let (held, refused) = handed.give_back();
-            let result = result.map_err(|said| refused.map_or(Failed::Said(said), Failed::TooLarge));
+            let (held, claim, refused) = handed.give_back();
+            let answer = result.map_err(|said| refused.map_or(Failed::Said(said), Failed::from));
             // The source may be gone; the answer then has no one to go to.
-            let _ = answer.send((driver, held, result));
+            let _ = ran.send(Ran {
+                driver,
+                held,
+                claim,
+                answer,
+            });
         });
         self.running = Some(running);
     }
@@ -732,7 +788,12 @@ impl<D: Driver + 'static> SqlSource<D> {
     /// The running statement's answer, once it comes within `timeout`.
     fn answer(&mut self, timeout: Duration) -> Option<Answer> {
         let running = self.running.as_ref()?;
-        let (driver, held, result) = match running.recv_timeout(timeout) {
+        let Ran {
+            driver,
+            held,
+            claim,
+            answer,
+        } = match running.recv_timeout(timeout) {
             Ok(answered) => answered,
             Err(RecvTimeoutError::Timeout) => return None,
             Err(RecvTimeoutError::Disconnected) => panic!("a driver panicked running a statement"),
@@ -740,16 +801,17 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.running = None;
         self.driver = Some(driver);
         self.held = Some(held);
-        Some(result)
+        self.claim = claim;
+        Some(answer)
     }
 
-    fn poll(&mut self, result: Answer) -> Result<(), String> {
+    fn poll(&mut self, result: Answer) -> Result<(), Failed> {
         let result = match result {
             Ok(rows) => rows,
             Err(Failed::TooLarge(refused)) if matches!(self.config.mode, Mode::Comparing { .. }) => {
-                return Err(too_many(&refused));
+                return Err(too_many(&refused).into());
             }
-            Err(failed) => return Err(failed.said()),
+            Err(failed) => return Err(failed),
         };
         let index = |name: &str| result.columns.iter().position(|c| c == name);
         self.columns = Some(self.match_fields(&result.columns)?);
@@ -769,10 +831,10 @@ impl<D: Driver + 'static> SqlSource<D> {
                     .collect::<Result<_, _>>()
                     .map_err(|name| format!("the result has no column `{name}`, which this source remembers"))?;
                 if let Some((name, _)) = remembered.iter().find(|(name, _)| result.as_text.contains(name)) {
-                    return Err(format!(
+                    return Err(Failed::Said(format!(
                         "`{name}` is of a type smeltr reads only as text, so it cannot be compared again; \
                          cast it in the query to a type smeltr reads, or remember another column"
-                    ));
+                    )));
                 }
                 // A null position sorts outside every later `>` test, so the source would stop there without a word.
                 if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &self.config.mode {
@@ -783,9 +845,9 @@ impl<D: Driver + 'static> SqlSource<D> {
                             .expect("a position column is remembered")
                             .1;
                         if result.rows.iter().any(|row| matches!(row[i], Value::Null)) {
-                            return Err(format!(
+                            return Err(Failed::Said(format!(
                                 "a row's position `{name}` is null or infinite; a position must hold a value"
-                            ));
+                            )));
                         }
                     }
                 }
@@ -796,17 +858,17 @@ impl<D: Driver + 'static> SqlSource<D> {
                     let cursor: Cursor = remembered.iter().map(|(n, i)| (n.clone(), last[*i].clone())).collect();
                     let nested = |v: &Value| matches!(v, Value::Array(items) if items.iter().any(|i| matches!(i, Value::Array(_))));
                     if let Some(name) = cursor.iter().find(|(_, v)| nested(v)).map(|(name, _)| name) {
-                        return Err(format!(
+                        return Err(Failed::Said(format!(
                             "`{name}` holds an array of arrays, which cannot be bound to compare again; \
                              remember another column"
-                        ));
+                        )));
                     }
                     let text = stored_cursor(cursor.iter().map(|(name, value)| (name.as_str(), value)));
                     if text.len() > MAX_CURSOR {
-                        return Err(format!(
+                        return Err(Failed::Said(format!(
                             "the last row's remembered values take {} bytes, over the {MAX_CURSOR} a position may",
                             text.len()
-                        ));
+                        )));
                     }
                     self.cursor = Some(cursor);
                     pending.cursor = Some(text);
@@ -816,9 +878,9 @@ impl<D: Driver + 'static> SqlSource<D> {
             }
             Mode::Comparing { key } => {
                 if result.rows.len() > MAX_COMPARED_ROWS as usize {
-                    return Err(format!(
+                    return Err(Failed::Said(format!(
                         "comparing values reads at most {MAX_COMPARED_ROWS} rows a poll; this result has more"
-                    ));
+                    )));
                 }
                 let key: Vec<usize> = key
                     .iter()
@@ -832,17 +894,17 @@ impl<D: Driver + 'static> SqlSource<D> {
                     let item = stored_row(key.iter().map(|i| &row[*i]));
                     let item = String::from_utf8(item).expect("a stored value is UTF-8");
                     if item.len() > MAX_LEDGER_ITEM {
-                        return Err(format!(
+                        return Err(Failed::Said(format!(
                             "a key takes {} bytes, over the {MAX_LEDGER_ITEM} a key may",
                             item.len()
-                        ));
+                        )));
                     }
                     // Only what the record carries: a column no field reads cannot make a row new.
                     let entry = hash(&declared.iter().map(|i| &row[*i]).collect::<Vec<_>>());
                     debug_assert!(entry.len() <= MAX_LEDGER_ENTRY);
                     match self.ledger.stamp(&item, &entry, generation)? {
                         Seen::Same => {}
-                        Seen::Again => return Err(twice(&item)),
+                        Seen::Again => return Err(twice(&item).into()),
                         Seen::New | Seen::Changed => {
                             pending.entries.push_back(LedgerEntry { item, entry });
                             pending.rows.push_back(row);
@@ -852,15 +914,17 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
-                self.held
-                    .as_mut()
-                    .expect(NOT_RUNNING)
-                    .grow_blocking(sorting)
-                    .map_err(|e| too_many(&e))?;
+                let held = self.held.as_mut().expect(NOT_RUNNING);
+                if let Err(refused) = held.try_grow_from(self.claim.as_mut(), sorting) {
+                    return Err(match refused {
+                        Refused::TooLarge(e) => too_many(&e).into(),
+                        no_room => no_room.into(),
+                    });
+                }
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
                 new.sort_unstable();
                 if let Some(pair) = new.windows(2).find(|pair| pair[0] == pair[1]) {
-                    return Err(twice(pair[0]));
+                    return Err(twice(pair[0]).into());
                 }
                 drop(new);
                 drop(self.held.as_mut().expect(NOT_RUNNING).split(sorting));
@@ -870,10 +934,10 @@ impl<D: Driver + 'static> SqlSource<D> {
             }
             Mode::EveryPoll => {
                 if result.rows.len() > self.config.batch as usize {
-                    return Err(format!(
+                    return Err(Failed::Said(format!(
                         "every poll reads at most {} rows; this result has more",
                         self.config.batch
-                    ));
+                    )));
                 }
                 pending.rows = result.rows.into();
             }
@@ -1014,6 +1078,18 @@ impl<D: Driver + 'static> SqlSource<D> {
             .collect()
     }
 
+    /// Waits in line for `need` bytes in all, holding nothing else of the sources' bank, so the next poll runs at once
+    /// with room for what this one could not hold (`Claim`). Blocking: the source reads on a thread of its own.
+    fn wait_for_room(&mut self, need: usize) {
+        if let Err(e) = self.account.wait_blocking(&mut self.claim, need) {
+            let said = match self.config.mode {
+                Mode::Comparing { .. } => too_many(&e),
+                _ => too_large(&e),
+            };
+            self.pacer.failed(said, None);
+        }
+    }
+
     /// Gives back what its grant holds past its pending rows, such as rows a poll left out or read before it
     /// failed, and lets go of the grant's turns: the grant grows past its reserve only while a statement runs.
     fn trim(&mut self) {
@@ -1084,27 +1160,33 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             let Some(result) = self.answer(timeout) else {
                 return Ok(Vec::new());
             };
-            if std::mem::take(&mut self.finding_from) {
-                let found = self.found_from(result.map_err(Failed::said));
-                self.trim();
-                match found {
-                    Ok(()) => self.pacer.landed(),
-                    Err(why) => self.pacer.failed(why, None),
-                }
-                return Ok(Vec::new());
-            }
-            let polled = self.poll(result);
+            let finding = std::mem::take(&mut self.finding_from);
+            let polled = match result {
+                Err(Failed::NoRoom { need }) => Err(Failed::NoRoom { need }),
+                result if finding => self.found_from(result.map_err(Failed::said)).map_err(Failed::Said),
+                result => self.poll(result),
+            };
             self.trim();
             match polled {
                 Ok(()) => {
-                    // A poll that only asks for a wider read has read nothing yet.
-                    if !self.wide {
+                    // Its rows are held: what the claim was granted past them goes back.
+                    self.claim = None;
+                    // A poll that only asks for a wider read, or finds where the source begins, has read nothing yet.
+                    if !finding && !self.wide {
                         self.answered += 1;
                     }
                     self.pacer.landed();
+                    if finding {
+                        return Ok(Vec::new());
+                    }
                 }
-                Err(why) => {
-                    self.pacer.failed(why, None);
+                Err(Failed::NoRoom { need }) => {
+                    self.wait_for_room(need);
+                    return Ok(Vec::new());
+                }
+                Err(failed) => {
+                    self.claim = None;
+                    self.pacer.failed(failed.said(), None);
                     return Ok(Vec::new());
                 }
             }
@@ -1487,6 +1569,39 @@ mod tests {
         assert_eq!(s.held_bytes(), Some(0));
     }
 
+    /// A poll whose rows find no room past the source's reserve gives them back and waits in line holding nothing, and
+    /// the next poll reads them into the room its claim was granted.
+    #[test]
+    fn a_poll_refused_room_past_its_reserve_waits_in_line_and_polls_again() {
+        /// How long another source keeps the bank's room before it gives it back.
+        const KEPT_FOR: Duration = Duration::from_millis(200);
+        let driver = Scripted::default();
+        let mut s = source(&driver, by_id(), 100);
+        let rows = vec![row(1, "a"), row(2, "b")];
+        let need: usize = rows.iter().map(|r| held(r)).sum();
+        let bank = MemoryBank::new(need);
+        s.account = bank.open(0);
+        s.held = Some(s.account.grant());
+        let elsewhere = bank
+            .open(0)
+            .try_take(need)
+            .unwrap()
+            .expect("another source borrows all there is");
+        driver.answer(COLUMNS, rows.clone());
+        driver.answer(COLUMNS, rows);
+        let giving_back = std::thread::spawn(move || {
+            std::thread::sleep(KEPT_FOR);
+            drop(elsewhere);
+        });
+        assert!(poll(&mut s, 10).records.is_empty(), "no room: the poll waited in line");
+        giving_back.join().unwrap();
+        let polled = poll(&mut s, 10);
+        assert_eq!(polled.records.len(), 2, "the poll ran again with room for its rows");
+        assert_eq!(driver.asked.lock().len(), 2);
+        assert!(s.claim.is_none(), "its rows are held, and the claim is done");
+        assert!(!s.pacer.retrying(), "waiting for room is not a failure");
+    }
+
     /// A driver takes each row it reads of the source's account, and a result larger than the source could ever hold
     /// fails the poll, saying so.
     #[tokio::test]
@@ -1501,8 +1616,14 @@ mod tests {
         assert!(said.contains("too large"), "{said}");
         drop(result);
         assert_eq!(account.held(), 0);
-        let refused = handed.give_back().1.expect("the refusal is kept");
-        assert_eq!(refused.bytes, 2 * held(&a));
+        let refused = handed.give_back().2.expect("the refusal is kept");
+        assert_eq!(
+            refused,
+            Refused::TooLarge(TooLarge {
+                bytes: 2 * held(&a),
+                most: held(&a)
+            })
+        );
     }
 
     /// An attempt that does not answer, such as one retried on a new connection, gives back what its rows took; one
