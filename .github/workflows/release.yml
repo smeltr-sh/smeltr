@@ -115,7 +115,8 @@ jobs:
           # cargo-auditable: the same crate record the Dockerfile writes into the Linux binary.
           tool: just,cargo-auditable@0.7.8
       # AWS-LC's FIPS build wants NASM and Ninja on Windows; the runner has cmake, Go and perl.
-      - run: choco install nasm ninja --no-progress -y
+      - run: choco install nasm --version 3.2.0 --no-progress -y
+      - run: choco install ninja --version 1.13.2 --no-progress -y
       # ISA-L builds with nmake, which needs the compiler's environment a Developer PowerShell sets.
       - run: ./tools/msvc-env.ps1
       - name: just dist
