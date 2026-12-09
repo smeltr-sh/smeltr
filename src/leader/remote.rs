@@ -27,7 +27,7 @@ use super::envelope::{Envelope, Refusal};
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
 use super::store::{Actor, SecretSave, Store, StoreError};
-use super::{AppState, git, run_store, tree};
+use super::{AppState, blocking, git, run_store, tree};
 
 const URL_KEY: &str = "git.remote.url";
 const USER_KEY: &str = "git.remote.user";
@@ -1033,9 +1033,7 @@ pub async fn push_saves(state: AppState) {
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
         let now = now_millis();
-        let pushed = tokio::task::spawn_blocking(move || push_all(&repo, &remote, &failures, now, retry))
-            .await
-            .unwrap_or_else(|e| Err(format!("internal error: {e}")));
+        let pushed = blocking(move || push_all(&repo, &remote, &failures, now, retry)).await;
         match pushed {
             Ok(failures) => {
                 if failing.clear() {

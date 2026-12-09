@@ -349,13 +349,10 @@ pub(crate) async fn list_secrets(State(state): State<AppState>) -> Result<Envelo
     let running = running_deployments(&state).await;
     // What the catalog shows; a bundle it cannot read leaves the Running column empty rather than the page.
     let store = state.store.clone();
-    let mut deployed = tokio::task::spawn_blocking(move || {
-        deployed_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?)
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
+    let mut deployed =
+        blocking(move || deployed_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?))
+            .await
+            .unwrap_or_default();
     let rows = run_store(state.store, |s| s.list_secrets()).await?;
     Ok(Envelope::ok(SecretList {
         secrets: rows
@@ -895,7 +892,7 @@ pub(crate) async fn point_secret(
     }
 
     let data_dir = state.data_dir.clone();
-    let drafted = tokio::task::spawn_blocking(move || {
+    let drafted = blocking(move || {
         let done = point_secret_references(&data_dir, &req.branch, &name, req.version, &actor)?;
         // Nothing moved, so there is no change to open.
         if done.commit.is_none() {
@@ -915,8 +912,7 @@ pub(crate) async fn point_secret(
         }
         Ok::<_, Refusal>((done, !already_open))
     })
-    .await
-    .unwrap_or_else(|e| Err(Refusal::internal(format!("internal error: {e}"))));
+    .await;
 
     match drafted {
         Ok((done, opened_change)) => Envelope::ok(PointedSecret {
@@ -997,12 +993,11 @@ async fn users_of(state: &AppState, name: &str) -> Result<Vec<SecretAt>, String>
     let running = running_deployments(state).await;
     let store = state.store.clone();
     let name = name.to_string();
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let mut kept = kept_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?)?;
         Ok(kept.remove(&name).unwrap_or_default())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

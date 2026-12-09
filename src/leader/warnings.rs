@@ -17,7 +17,9 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::certificates::newest_chain;
-use super::{AppState, SOURCE_LAG_METRIC, acme, deployed_configs, enrollment_codes, git, marks, run_store, tls, tree};
+use super::{
+    AppState, SOURCE_LAG_METRIC, acme, blocking, deployed_configs, enrollment_codes, git, marks, run_store, tls, tree,
+};
 use crate::core::time::now_millis;
 use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
@@ -3096,12 +3098,11 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let snapshot = state.registry.snapshot();
     let data_dir = state.data_dir.clone();
     let checks = state.deploy_checks.clone();
-    let (held, findings) = tokio::task::spawn_blocking(move || {
+    let (held, findings) = blocking(move || {
         let hold = git::hold(&git::repo_path(&data_dir)).ok().flatten();
-        (hold, checks.findings(&data_dir))
+        Ok::<_, StoreError>((hold, checks.findings(&data_dir)))
     })
-    .await
-    .unwrap_or_default();
+    .await?;
     let mut active_facts: HashSet<FactKey> = not_deploying_facts(&snapshot).collect();
     active_facts.extend(deploy_facts(&findings, &state.registry));
     let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
@@ -3166,12 +3167,11 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let expiries = state.expiries.clone();
     let store = state.store.clone();
     let running = running_deployments(&snapshot, &credentials, heartbeat_interval);
-    let certificates = tokio::task::spawn_blocking(move || {
+    let certificates = blocking(move || {
         let chain = |name: &str| newest_chain(&store, name).ok().flatten().map(|(_, chain)| chain);
-        deployed_certificates(&data_dir, &expiries, running, &chain)
+        Ok::<_, StoreError>(deployed_certificates(&data_dir, &expiries, running, &chain))
     })
-    .await
-    .unwrap_or_default();
+    .await?;
     // Off the async runtime: `worker_logged_warnings` reads the logs table the same way `GET /api/logs` does, and
     // that handler already makes this same trip through `spawn_blocking` rather than block the runtime on it.
     let registry = state.registry.clone();
@@ -3180,8 +3180,8 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let deploy_warnings = deploy_checked(&findings, &starts);
     let data_dir = state.data_dir.clone();
     let (commit, groups) = (findings.commit.clone(), findings.groups.clone());
-    let mut out = tokio::task::spawn_blocking(move || {
-        derive(
+    let mut out = blocking(move || {
+        Ok::<_, StoreError>(derive(
             &snapshot,
             &credentials,
             &starts,
@@ -3189,10 +3189,9 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
             heartbeat_interval,
             registry.series(),
             &deployed_configs(&data_dir, &commit, &groups),
-        )
+        ))
     })
-    .await
-    .unwrap_or_default();
+    .await?;
     out.extend(authority_aging(signing.as_ref(), &rotating, now_ms));
     out.extend(enrollment_code_names_outgoing_authority(&codes, &presenting));
     out.extend(certificate_expiring(&certificates, now_ms));

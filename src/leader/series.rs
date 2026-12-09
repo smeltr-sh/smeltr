@@ -38,7 +38,7 @@ use axum::extract::{Query, State};
 use super::envelope::{Envelope, Refusal};
 use super::senders::{Buckets, Days, FieldDays, FieldKey, Pending, Rows, Sender, SenderKey};
 use super::store::StoreError;
-use super::{AppState, access};
+use super::{AppState, access, blocking};
 use crate::heartbeat::SenderCounts;
 
 /// One fixed retention window. Ordered finest first; [`Tier::next`] is where a bucket goes once it ages out of
@@ -3043,7 +3043,7 @@ pub(crate) async fn get_logs(
     let registry = state.registry.clone();
     // Off the runtime's threads: this is a blocking read behind the same lock every heartbeat's write takes, and
     // at the row cap an unindexed search reads the whole table.
-    let mut rows = tokio::task::spawn_blocking(move || {
+    let mut rows = blocking::<_, StoreError>(move || {
         let Some(store) = registry.series() else {
             return Ok(Vec::new());
         };
@@ -3071,9 +3071,7 @@ pub(crate) async fn get_logs(
             limit + 1,
         )
     })
-    .await
-    .map_err(|e| Refusal::internal(e.to_string()))?
-    .map_err(|e: StoreError| Refusal::from(e))?;
+    .await?;
 
     // One row past the page: whether it came back is what tells a page cut short by `limit` from one that
     // ended on the last row, since both are the same length. A cursor offered on length alone steps onto an
