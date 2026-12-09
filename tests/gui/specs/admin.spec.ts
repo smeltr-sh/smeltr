@@ -121,6 +121,13 @@ test('a revoked worker is shown revoked, and once removed it leaves the list', a
   // The enrollment code still says whom it brought in; the worker itself is in no list.
   await openWorkersTab(admin, 'Enrollment codes');
   await expect(admin.getByRole('cell', { name: /1 of 1.*w-revoke/ })).toBeVisible();
+
+  // On a phone a row wraps onto lines of its own, and each cell names its column.
+  await admin.setViewportSize({ width: 400, height: 800 });
+  const used = admin.getByRole('cell', { name: /1 of 1.*w-revoke/ });
+  await expect
+    .poll(() => used.evaluate((td) => getComputedStyle(td, '::before').content))
+    .toContain('Used');
 });
 
 test("the Cluster page shows each worker's deployed commit and what it does offline", async ({
@@ -638,6 +645,16 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await dialog.getByRole('button', { name: 'Add' }).click();
     await expect(dialog).toBeHidden();
 
+    // Only the column heads are uppercase; the issue names down the side are row heads and stay in body text.
+    const ticks = admin.getByRole('form', { name: 'What each channel gets' });
+    await expect(ticks.getByRole('columnheader', { name: 'Issue' })).toHaveCSS(
+      'text-transform',
+      'uppercase',
+    );
+    await expect(ticks.getByRole('rowheader', { name: 'Worker silent' })).toHaveCSS(
+      'text-transform',
+      'none',
+    );
     await admin.getByRole('checkbox', { name: 'Paging: Worker silent' }).check();
     await expect(admin.getByRole('checkbox', { name: 'Paging: Workers' })).toHaveJSProperty(
       'indeterminate',

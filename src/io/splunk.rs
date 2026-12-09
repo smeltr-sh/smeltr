@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::IoError;
 use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Transport, percent_encode, push_json_string};
+use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
 use crate::format::row_value::{Read, RowValue};
 use crate::io::settings::{Acknowledgement, Endpoint, SplunkHecDestinationConfig};
@@ -183,10 +184,7 @@ impl<T: Transport> Transport for Collector<T> {
 
 /// A fresh GUID.
 fn channel() -> String {
-    let hex: String = crate::crypto::random_bytes(16)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = BytesForm::Hex.text(&crate::crypto::random_bytes(16));
     format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],

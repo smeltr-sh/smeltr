@@ -18,7 +18,7 @@ use rustls::sign::Signer;
 use super::IoError;
 use super::secrets::HeldSecrets;
 use super::trust::Unsigned;
-use crate::ops::hashops::to_hex;
+use crate::format::bytes_text::BytesForm;
 
 /// How long a session is asked to last, as for a role assumed through STS.
 const SESSION: Duration = Duration::from_secs(3600);
@@ -148,12 +148,10 @@ impl Certificate {
             .signer
             .sign(to_sign.as_bytes())
             .map_err(|e| format!("signing: {e}"))?;
-        let mut hex = Vec::new();
-        to_hex(&signature, &mut hex);
         let authorization = format!(
             "{algorithm} Credential={}/{scope}, SignedHeaders={signed}, Signature={}",
             self.serial,
-            String::from_utf8(hex).expect("hex is ASCII")
+            BytesForm::Hex.text(&signature)
         );
         let mut request = http::Request::builder().method(http::Method::POST).uri(uri);
         // Every signed header goes out as signed, `host` included: left to the HTTP client, a `host` that names the
@@ -236,9 +234,7 @@ fn amz_date(now: SystemTime) -> (String, String) {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = Vec::new();
-    to_hex(digest(&SHA256, bytes).as_ref(), &mut hex);
-    String::from_utf8(hex).expect("hex is ASCII")
+    BytesForm::Hex.text(digest(&SHA256, bytes).as_ref())
 }
 
 #[cfg(test)]
@@ -304,10 +300,7 @@ mod tests {
             header("x-amz-date"),
             sha256_hex(canonical.as_bytes())
         );
-        let bytes = (0..signature.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).unwrap())
-            .collect();
+        let bytes = BytesForm::Hex.bytes(signature.as_bytes()).unwrap();
         (credential.to_string(), to_sign, bytes)
     }
 

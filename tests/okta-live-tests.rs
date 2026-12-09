@@ -57,6 +57,7 @@ fn okta(org: &str, sign_in: OktaSignIn, secrets: &HeldSecrets) -> Box<dyn Source
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -81,8 +82,8 @@ fn read_pages(org: &str, mut source: Box<dyn Source>) {
             let event: serde_json::Value = serde_json::from_slice(record.bytes().expect("raw")).expect("JSON");
             assert!(event["uuid"].is_string() && event["eventType"].is_string(), "{event}");
             match pages.last_mut() {
-                Some((page, events)) if **page == *record.topic => events.push(event),
-                _ => pages.push((record.topic.to_string(), vec![event])),
+                Some((page, events)) if **page == *record.text("__source.topic").unwrap() => events.push(event),
+                _ => pages.push((record.text("__source.topic").unwrap().to_string(), vec![event])),
             }
         }
     }

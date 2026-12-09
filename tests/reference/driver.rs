@@ -190,7 +190,8 @@ impl Source for Generator {
         _t: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
         let mut g = self.0.lock();
-        let mut out = smeltr::io::RecordChunkBuilder::new();
+        let topic = [("__source.topic", smeltr::core::column::DataType::Str)];
+        let mut out = smeltr::io::RecordChunkBuilder::new(&topic, 0);
         let mut bytes = 0usize;
         while out.len() < max_rows && g.next < g.limit {
             let at = (g.next % g.corpus.len() as u64) as usize;
@@ -199,8 +200,7 @@ impl Source for Generator {
                 break;
             }
             bytes += len;
-            let (offset, topic) = (g.next as i64, g.topic.clone());
-            out.push(&g.corpus[at], offset, 0, topic, None);
+            out.push(&[&g.corpus[at]], &[smeltr::io::Meta::Str(g.topic.as_bytes())]);
             g.next += 1;
         }
         g.bytes += bytes as u64;

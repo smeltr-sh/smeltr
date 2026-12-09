@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use prost::Message;
+use prost::encoding::WireType;
 
 use super::otlp::{Cell, Row, variant_of};
 use crate::core::variant;
@@ -267,10 +268,10 @@ pub(super) enum MetricType {
 }
 
 /// `WriteRequest.timeseries`.
-const TIMESERIES_FIELD: u64 = 1;
+const TIMESERIES_FIELD: u32 = 1;
 
 /// `WriteRequest.metadata`.
-const METADATA_FIELD: u64 = 3;
+const METADATA_FIELD: u32 = 3;
 
 // The messages of remote_write 2.0 that differ from 1.0's, by their field numbers in prompb's `write/v2`. A label, an
 // exemplar's label, a help and a unit are each an index into the request's `symbols`.
@@ -313,10 +314,10 @@ pub(super) struct MetadataV2 {
 }
 
 /// `Request.symbols`.
-const SYMBOLS_FIELD: u64 = 4;
+const SYMBOLS_FIELD: u32 = 4;
 
 /// `Request.timeseries`.
-const TIMESERIES_V2_FIELD: u64 = 5;
+const TIMESERIES_V2_FIELD: u32 = 5;
 
 /// Where each field of a Prometheus receiver's record sits in a [`Row`], in `SourceMeta::prometheus_receiver`'s order.
 mod field {
@@ -622,8 +623,11 @@ fn symbol_count(body: &[u8]) -> Result<usize, String> {
     let (mut count, mut at) = (0, 0);
     while let Some(field) = next_field(body, at)? {
         if field.number == SYMBOLS_FIELD {
-            if field.wire != 2 {
-                return Err(format!("a symbol as wire type {}, where it is a string", field.wire));
+            if field.wire != WireType::LengthDelimited {
+                return Err(format!(
+                    "a symbol as wire type {}, where it is a string",
+                    field.wire as u64
+                ));
             }
             std::str::from_utf8(field.value).map_err(|e| format!("symbol {count} is not UTF-8: {e}"))?;
             if count == 0 && !field.value.is_empty() {
@@ -1163,11 +1167,48 @@ fn histogram_size(h: &Histogram) -> Result<usize, String> {
         .ok_or_else(|| "a remote_write histogram holds more buckets than memory".to_string())
 }
 
-/// What `h`'s vectors hold decoded.
-fn histogram_held(h: &Histogram) -> usize {
-    (h.negative_spans.capacity() + h.positive_spans.capacity()) * size_of::<BucketSpan>()
-        + (h.negative_deltas.capacity() + h.positive_deltas.capacity()) * size_of::<i64>()
-        + (h.negative_counts.capacity() + h.positive_counts.capacity() + h.custom_values.capacity()) * size_of::<f64>()
+/// The bytes `histogram`, a `Histogram`'s wire bytes, holds once decoded, besides its struct, and what its row's
+/// buckets hold. It is counted from the wire first, since a packed delta of one byte decodes to eight; past `limit` it
+/// is not decoded, and the count from the wire is what it holds.
+fn histogram_held(histogram: &[u8], limit: usize) -> Result<usize, String> {
+    let not = |e: String| format!("not a remote_write request: {e}");
+    let held = super::otlp::held(histogram, Shape::Histogram).map_err(not)?;
+    if held > limit {
+        return Ok(held);
+    }
+    let h = Histogram::decode(histogram).map_err(|e| not(e.to_string()))?;
+    Ok(histogram_size(&h)?.saturating_add(held))
+}
+
+/// A histogram's messages, as `otlp::walk` reads them.
+#[derive(Clone, Copy)]
+enum Shape {
+    Histogram,
+    BucketSpan,
+}
+
+impl super::otlp::Shape for Shape {
+    const ALL: &'static [Shape] = &[Shape::Histogram, Shape::BucketSpan];
+
+    fn size(self) -> usize {
+        match self {
+            Shape::Histogram => size_of::<Histogram>(),
+            Shape::BucketSpan => size_of::<BucketSpan>(),
+        }
+    }
+
+    fn field(self, tag: u32) -> Option<(super::otlp::Kind<Shape>, bool)> {
+        let spans = matches!((self, tag), (Shape::Histogram, 8 | 11));
+        spans.then_some((super::otlp::Kind::Signal(Shape::BucketSpan), true))
+    }
+
+    fn numbers(self, tag: u32) -> Option<super::otlp::Number> {
+        match (self, tag) {
+            (Shape::Histogram, 9 | 12) => Some(super::otlp::Number::Varint),
+            (Shape::Histogram, 10 | 13 | 16) => Some(super::otlp::Number::Fixed64),
+            _ => None,
+        }
+    }
 }
 
 /// Why `labels` is not a series' labels as remote_write 1.0 has them, or `Ok`: each name and value non-empty, and no
@@ -1203,22 +1244,21 @@ fn exemplar_kept(labels: &[Label]) -> bool {
 /// histograms: each label, sample, exemplar and histogram, at the room their vectors grow to as they are pushed, the
 /// attributes its labels are written into as it is read, the variant its exemplars are written into, and what each
 /// histogram holds and its row's buckets hold. Refuses a histogram that is not one.
-fn decoded_size(series: &[u8]) -> Result<usize, String> {
+fn decoded_size(series: &[u8], limit: usize) -> Result<usize, String> {
     let (mut labels, mut label_bytes, mut samples, mut histograms, mut histogram_bytes) = (0usize, 0, 0, 0, 0usize);
     let (mut exemplars, mut exemplar_bytes) = (0usize, 0usize);
     let mut at = 0;
     let not = |e: String| format!("not a remote_write request: {e}");
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
-            (1, 2) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
-            (2, 2) => samples += 1,
-            (3, 2) => {
+            (1, WireType::LengthDelimited) => (labels, label_bytes) = (labels + 1, label_bytes + field.value.len()),
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
                 exemplars += 1;
                 exemplar_bytes = exemplar_bytes.saturating_add(exemplar_size(field.value).map_err(not)?);
             }
-            (4, 2) => {
-                let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
-                let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
+            (4, WireType::LengthDelimited) => {
+                let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
             _ => {}
@@ -1246,7 +1286,7 @@ fn decoded_size(series: &[u8]) -> Result<usize, String> {
 fn exemplar_size(exemplar: &[u8]) -> Result<usize, String> {
     let (mut labels, mut label_bytes, mut at) = (0usize, 0usize, 0);
     while let Some(field) = next_field(exemplar, at)? {
-        if (field.number, field.wire) == (1, 2) {
+        if (field.number, field.wire) == (1, WireType::LengthDelimited) {
             (labels, label_bytes) = (labels + 1, label_bytes + field.value.len());
         }
         at = field.next;
@@ -1265,12 +1305,12 @@ fn metadata_size(metadata: &[u8]) -> usize {
 /// [`decoded_size`] reads 1.0's: its references, its labels and exemplars at the strings they name, its samples and
 /// histograms, and its metadata's strings. A reference past the table counts as nothing here; checking the series
 /// refuses it.
-fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, String> {
+fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Result<usize, String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     let named = |refs: &[u8]| -> Result<(usize, usize), String> {
-        let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
-        while at < refs.len() {
-            let s = varint(refs, &mut at)?;
+        let (mut n, mut bytes, mut rest) = (0usize, 0usize, refs);
+        while !rest.is_empty() {
+            let s = prost::encoding::decode_varint(&mut rest).map_err(|e| e.to_string())?;
             bytes = bytes.saturating_add(
                 usize::try_from(s)
                     .ok()
@@ -1287,20 +1327,19 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, Str
     while let Some(field) = next_field(series, at).map_err(not)? {
         match (field.number, field.wire) {
             // Packed, or one at a time as a sender may send a repeated number.
-            (1, 2) | (1, 0) => {
+            (1, WireType::LengthDelimited | WireType::Varint) => {
                 let (n, bytes) = named(field.value).map_err(not)?;
                 (refs, label_bytes) = (refs + n, label_bytes.saturating_add(bytes));
             }
-            (2, 2) => samples += 1,
-            (3, 2) => {
-                let h = Histogram::decode(field.value).map_err(|e| not(e.to_string()))?;
-                let size = histogram_size(&h)?.saturating_add(histogram_held(&h));
+            (2, WireType::LengthDelimited) => samples += 1,
+            (3, WireType::LengthDelimited) => {
+                let size = histogram_held(field.value, limit)?;
                 (histograms, histogram_bytes) = (histograms + 1, histogram_bytes.saturating_add(size));
             }
-            (4, 2) => {
+            (4, WireType::LengthDelimited) => {
                 let (mut n, mut bytes, mut at) = (0usize, 0usize, 0);
                 while let Some(field) = next_field(field.value, at).map_err(not)? {
-                    if field.number == 1 && (field.wire == 2 || field.wire == 0) {
+                    if field.number == 1 && matches!(field.wire, WireType::LengthDelimited | WireType::Varint) {
                         let (more, more_bytes) = named(field.value).map_err(not)?;
                         (n, bytes) = (n + more, bytes.saturating_add(more_bytes));
                     }
@@ -1311,7 +1350,7 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>]) -> Result<usize, Str
                 exemplar_bytes =
                     (exemplar_bytes.saturating_add(size)).saturating_add((n / 2) * VARIANT_LABEL + VARIANT_EXEMPLAR);
             }
-            (5, 2) => {
+            (5, WireType::LengthDelimited) => {
                 let m = MetadataV2::decode(field.value).map_err(|e| not(e.to_string()))?;
                 let len = |s: u32| symbols.get(s as usize).map_or(0, Range::len);
                 metadata_bytes = size_of::<MetricMetadata>() + len(m.help_ref) + len(m.unit_ref);
@@ -1395,11 +1434,11 @@ impl Scan {
         let (mut at, mut widest, mut series_count, mut decoded) = (0, 0, 0, 0usize);
         while let Some((entry, next)) = next_entry(body, at, version).map_err(not)? {
             let size = match entry {
-                Entry::Series(series) => decoded_size(series).map_err(Unread::Malformed)?,
+                Entry::Series(series) => decoded_size(series, limit).map_err(Unread::Malformed)?,
                 Entry::Metadata(metadata) => metadata_size(metadata),
                 Entry::SeriesV2(series) => {
                     series_count += 1;
-                    let size = decoded_size_v2(series, &symbols).map_err(Unread::Malformed)?;
+                    let size = decoded_size_v2(series, &symbols, limit).map_err(Unread::Malformed)?;
                     // Many series naming one long string decode to far more than the request holds, one at a time.
                     decoded = decoded.saturating_add(size);
                     if decoded > limit {
@@ -1475,8 +1514,8 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
             }
         };
         return match field.wire {
-            2 => Ok(Some((entry, field.next))),
-            wire => Err(format!("a {what} as wire type {wire}, where it is a message")),
+            WireType::LengthDelimited => Ok(Some((entry, field.next))),
+            wire => Err(format!("a {what} as wire type {}, where it is a message", wire as u64)),
         };
     }
     Ok(None)
@@ -1484,8 +1523,8 @@ fn next_entry(body: &[u8], mut at: usize, version: Version) -> Result<Option<(En
 
 /// One protobuf field of a message.
 struct Field<'a> {
-    number: u64,
-    wire: u64,
+    number: u32,
+    wire: WireType,
     /// Its bytes: a length-delimited field's contents.
     value: &'a [u8],
     /// Where the field after it starts.
@@ -1493,51 +1532,35 @@ struct Field<'a> {
 }
 
 /// The protobuf field of `message` at `at`. `None` past the last.
-fn next_field(message: &[u8], mut at: usize) -> Result<Option<Field<'_>>, String> {
-    if at >= message.len() {
+fn next_field(message: &[u8], at: usize) -> Result<Option<Field<'_>>, String> {
+    use prost::encoding::{decode_key, decode_varint};
+    let Some(mut rest) = message.get(at..).filter(|rest| !rest.is_empty()) else {
         return Ok(None);
-    }
-    let key = varint(message, &mut at)?;
-    let (number, wire) = (key >> 3, key & 7);
-    let len = match wire {
-        0 => {
-            let start = at;
-            varint(message, &mut at)?;
-            return Ok(Some(Field {
-                number,
-                wire,
-                value: &message[start..at],
-                next: at,
-            }));
-        }
-        1 => 8,
-        2 => usize::try_from(varint(message, &mut at)?).map_err(|_| "a field longer than memory".to_string())?,
-        5 => 4,
-        other => return Err(format!("wire type {other}, which remote_write does not send")),
     };
-    let end = at
+    let (number, wire) = decode_key(&mut rest).map_err(|e| e.to_string())?;
+    let len = match wire {
+        WireType::Varint => {
+            let mut after = rest;
+            decode_varint(&mut after).map_err(|e| e.to_string())?;
+            rest.len() - after.len()
+        }
+        WireType::SixtyFourBit => 8,
+        WireType::LengthDelimited => usize::try_from(decode_varint(&mut rest).map_err(|e| e.to_string())?)
+            .map_err(|_| "a field longer than memory".to_string())?,
+        WireType::ThirtyTwoBit => 4,
+        other => return Err(format!("wire type {}, which remote_write does not send", other as u64)),
+    };
+    let start = message.len() - rest.len();
+    let end = start
         .checked_add(len)
         .filter(|end| *end <= message.len())
         .ok_or("a field past the body's end")?;
     Ok(Some(Field {
         number,
         wire,
-        value: &message[at..end],
+        value: &message[start..end],
         next: end,
     }))
-}
-
-fn varint(body: &[u8], at: &mut usize) -> Result<u64, String> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *body.get(*at).ok_or("a varint past the body's end")?;
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err("a varint longer than ten bytes".into())
 }
 
 /// Prometheus's staleness marker, written when a series goes stale: a NaN that only its bits tell from other NaNs, so
@@ -1833,6 +1856,31 @@ mod tests {
         assert!(why.starts_with("not a remote_write request"), "{why}");
     }
 
+    /// A histogram's packed deltas are counted from the wire, eight bytes decoded for each one sent, so a request whose
+    /// deltas decode past the limit is refused before the histogram is decoded. Its spans name one bucket, which
+    /// decoding would refuse, so the test shows the count came first.
+    #[test]
+    fn a_histogram_of_many_packed_deltas_is_counted_before_it_is_decoded() {
+        let mut h = histogram();
+        h.positive_spans = vec![span(0, 1)];
+        h.positive_deltas = vec![0; 100_000];
+        let mut series = series(&[("__name__", "latency")], &[]);
+        series.histograms = vec![h];
+        let why = decoded_size(&series.encode_to_vec(), usize::MAX).err().unwrap();
+        assert!(why.contains("bucket"), "decoded, it is no histogram: {why}");
+        let counted = decoded_size(&series.encode_to_vec(), 1_000_000).unwrap();
+        assert!(counted >= 100_000 * size_of::<i64>(), "{counted}");
+
+        let request = WriteRequest {
+            timeseries: vec![series],
+            metadata: Vec::new(),
+        }
+        .encode_to_vec();
+        assert!(request.len() < 110_000, "a byte a delta: {}", request.len());
+        let why = too_large(&request, Version::V1, 1_000_000).expect("it is counted, not decoded");
+        assert!(why.contains("bytes decoded"), "{why}");
+    }
+
     #[test]
     fn an_empty_or_repeated_label_refuses_the_request() {
         for labels in [
@@ -1870,9 +1918,9 @@ mod tests {
             metadata: Vec::new(),
         };
         let samples = Samples::snappy(&snappy(&request), Version::V1, usize::MAX).unwrap();
-        let widest = decoded_size(&wide.encode_to_vec()).unwrap();
+        let widest = decoded_size(&wide.encode_to_vec(), usize::MAX).unwrap();
         assert_eq!(samples.size(), request.encoded_len() + widest);
-        assert!(widest > decoded_size(&narrow.encode_to_vec()).unwrap());
+        assert!(widest > decoded_size(&narrow.encode_to_vec(), usize::MAX).unwrap());
     }
 
     #[test]
@@ -1894,7 +1942,10 @@ mod tests {
         let samples = Samples::snappy(&snappy(&request), Version::V1, usize::MAX).unwrap();
         assert!(samples.size() >= request.encoded_len() + 1000 * size_of::<Label>());
         let decoded = TimeSeries::decode(series.encode_to_vec().as_slice()).unwrap();
-        assert!(decoded_size(&series.encode_to_vec()).unwrap() >= decoded.labels.capacity() * size_of::<Label>());
+        assert!(
+            decoded_size(&series.encode_to_vec(), usize::MAX).unwrap()
+                >= decoded.labels.capacity() * size_of::<Label>()
+        );
         assert!(
             samples
                 .check()
@@ -2415,6 +2466,23 @@ mod tests {
         assert!(samples.size() > (1 << 31) * VARIANT_NUMBER, "{}", samples.size());
     }
 
+    /// A vector of one number takes room for four once decoded, and the count from the wire says so.
+    #[test]
+    fn a_bucket_of_its_own_is_held_at_the_room_its_vector_takes() {
+        let h = Histogram {
+            positive_spans: vec![span(0, 1)],
+            positive_deltas: vec![1],
+            negative_spans: vec![span(0, 1)],
+            negative_deltas: vec![1],
+            ..histogram()
+        };
+        let wire = prost::Message::encode_to_vec(&h);
+        let d = Histogram::decode(&*wire).unwrap();
+        let numbers = 8 * (d.positive_deltas.capacity() + d.negative_deltas.capacity());
+        let spans = size_of::<BucketSpan>() * (d.positive_spans.capacity() + d.negative_spans.capacity());
+        assert_eq!(histogram_held(&wire, 0).unwrap(), numbers + spans);
+    }
+
     fn exemplar(labels: &[(&str, &str)], value: f64, timestamp: i64) -> Exemplar {
         Exemplar {
             labels: labels.iter().map(|(n, v)| label(n, v)).collect(),
@@ -2576,7 +2644,8 @@ mod tests {
         let bare = series(&[("__name__", "x")], &[(1.0, 1)]);
         let mut with = bare.clone();
         with.exemplars = vec![exemplar(&[("trace_id", "abc"), ("path", "/x")], 1.0, 1); 3];
-        let more = decoded_size(&with.encode_to_vec()).unwrap() - decoded_size(&bare.encode_to_vec()).unwrap();
+        let more = decoded_size(&with.encode_to_vec(), usize::MAX).unwrap()
+            - decoded_size(&bare.encode_to_vec(), usize::MAX).unwrap();
         let written = exemplars(&with.exemplars).unwrap().len();
         let decoded = TimeSeries::decode(with.encode_to_vec().as_slice()).unwrap();
         let held = decoded.exemplars.capacity() * size_of::<Exemplar>()
@@ -2944,5 +3013,26 @@ mod tests {
         assert!(readable(Some("application/json")).is_err());
         assert!(readable(None).is_err());
         assert!(is_snappy(Some("snappy")) && !is_snappy(Some("gzip")) && !is_snappy(None));
+    }
+
+    /// The decoder reads a length-delimited field's contents and a varint's bytes, and refuses field 0, a group, and a
+    /// field that runs past the body's end.
+    #[test]
+    fn a_field_is_read_by_protobufs_own_decoder() {
+        let message = [0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02];
+        let f = next_field(&message, 0).unwrap().unwrap();
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (1, WireType::LengthDelimited, &b"ab"[..], 4)
+        );
+        let f = next_field(&message, 4).unwrap().unwrap();
+        assert_eq!(
+            (f.number, f.wire, f.value, f.next),
+            (2, WireType::Varint, &[0xac, 0x02][..], 7)
+        );
+        assert!(next_field(&message, 7).unwrap().is_none());
+        assert!(next_field(&[0x00, 1], 0).is_err(), "field 0");
+        assert!(next_field(&[0x0b], 0).is_err(), "a group");
+        assert!(next_field(&[0x0a, 5, b'a'], 0).is_err(), "past the end");
     }
 }

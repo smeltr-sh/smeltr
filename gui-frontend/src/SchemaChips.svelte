@@ -58,7 +58,7 @@
   </RemovableChip>
 {/each}
 {#if !readOnly && offered.length === 0}
-  <button type="button" class="add link-button" aria-label={adding} onclick={() => (making = true)}
+  <button type="button" class="add link" aria-label={adding} onclick={() => (making = true)}
     >+ New schema…</button
   >
 {:else if !readOnly}

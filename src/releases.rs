@@ -28,6 +28,7 @@ fn step_lines() -> Vec<String> {
     };
     let mut lines = sql("leader.db", crate::leader::sqlite_store::STEPS);
     lines.extend(sql("registry.db", crate::leader::series::STEPS));
+    lines.extend(sql("ledgers.db", crate::leader::ledgers::STEPS));
     lines.extend(crate::leader::steps::REPO_STEPS.iter().enumerate().map(|(i, step)| {
         let what = format!("{} additive={}", step.source, step.additive);
         format!("config.git {} {}", i + 1, crate::leader::auth::hash_secret(&what))
@@ -158,7 +159,7 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "enroll-request.json",
-            serde_json::to_value(crate::leader::EnrollRequest {
+            serde_json::to_value(crate::leader::enrollment_codes::EnrollRequest {
                 code: "smeltr-1-x-y".to_string(),
                 worker_id: "w1".to_string(),
             })
@@ -166,7 +167,7 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "enroll-result.json",
-            serde_json::to_value(crate::leader::EnrollResult {
+            serde_json::to_value(crate::leader::enrollment_codes::EnrollResult {
                 ok: true,
                 error: None,
                 retry: true,
@@ -195,7 +196,9 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
             };
         }
         "capture-report.json" => serde_json::from_slice::<crate::heartbeat::CaptureReport>(message).map(drop),
-        "enroll-request.json" => serde_json::from_slice::<crate::leader::EnrollRequest>(message).map(drop),
+        "enroll-request.json" => {
+            serde_json::from_slice::<crate::leader::enrollment_codes::EnrollRequest>(message).map(drop)
+        }
         "enroll-result.json" => serde_json::from_slice::<crate::worker::enroll::EnrollResponse>(message).map(drop),
         _ => panic!("no reader for {name}"),
     }
@@ -286,7 +289,8 @@ struct NewStep {
     additive: bool,
 }
 
-/// Every step since the last release. An SQLite store's first step is breaking, since no build without it can use the store.
+/// Every step since the last release. An SQLite store's first step is breaking, since no build without it can use the
+/// store. A store no release has shipped has no such build, so its first step is additive.
 fn new_steps() -> Vec<NewStep> {
     let ledger = std::fs::read_to_string(releases_dir().join("released-steps.txt")).unwrap_or_default();
     let shipped = |store: &str| {
@@ -296,6 +300,7 @@ fn new_steps() -> Vec<NewStep> {
             .count()
     };
     let sql = |store: &'static str, steps: &[&str]| -> Vec<NewStep> {
+        let new_store = shipped(store) == 0;
         steps
             .iter()
             .enumerate()
@@ -303,12 +308,13 @@ fn new_steps() -> Vec<NewStep> {
             .map(|(i, step)| NewStep {
                 store,
                 number: i + 1,
-                additive: i > 0 && crate::leader::steps::is_additive(step),
+                additive: new_store || (i > 0 && crate::leader::steps::is_additive(step)),
             })
             .collect()
     };
     let mut steps = sql("leader.db", crate::leader::sqlite_store::STEPS);
     steps.extend(sql("registry.db", crate::leader::series::STEPS));
+    steps.extend(sql("ledgers.db", crate::leader::ledgers::STEPS));
     steps.extend(
         crate::leader::steps::REPO_STEPS
             .iter()
@@ -401,6 +407,7 @@ fn describe(step: &NewStep) -> Option<String> {
     let path = match step.store {
         "leader.db" => "src/leader/sqlite_store.rs",
         "registry.db" => "src/leader/series.rs",
+        "ledgers.db" => "src/leader/ledgers.rs",
         _ => return None,
     };
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).ok()?;
@@ -425,6 +432,7 @@ fn a_step_is_described_by_its_own_comment() {
     let last = crate::leader::sqlite_store::STEPS.len();
     assert!(describe(&step("leader.db", last)).is_some());
     assert!(describe(&step("registry.db", crate::leader::series::STEPS.len())).is_some());
+    assert!(describe(&step("ledgers.db", crate::leader::ledgers::STEPS.len())).is_some());
     assert_eq!(describe(&step("leader.db", last + 1)), None);
 }
 

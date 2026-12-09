@@ -167,6 +167,8 @@ pub(crate) struct Runtime {
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
     pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
+    /// The folder its sources keep their ledgers in, under the worker's state folder.
+    pub(crate) ledgers: std::path::PathBuf,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
@@ -339,10 +341,6 @@ impl Gathered {
 /// worth, so an unlucky heartbeat costs nothing, and bounded because a runtime that cannot stop talking must not
 /// become a supervisor that cannot stop growing.
 const UNDELIVERED_LOGS: usize = 4 * crate::heartbeat::LOGS_PER_HEARTBEAT;
-
-/// How many ledger entries one report carries. A beat's worth at their longest is past what a frame may weigh, so
-/// a quarter of one: the rest ride the reports that follow, one interval apart.
-const LEDGER_PER_REPORT: usize = crate::heartbeat::LEDGER_PER_HEARTBEAT / 4;
 
 /// How much of a report's frame its progress may take, as JSON. Entries escape to several times their length, so
 /// a count alone does not bound it; half a frame leaves the rest to the threads, counts and logs beside it, and a
@@ -547,7 +545,15 @@ pub fn run_runtime_child() -> ! {
         }
     };
 
-    let mut runtime = Runtime::default();
+    let mut runtime = Runtime {
+        ledgers: spec.state_dir.join(crate::io::ledger::FOLDER),
+        ..Runtime::default()
+    };
+    // Held by the lock above, so no other runtime's ledgers are in it: what is left is an ended runtime's.
+    if let Err(e) = crate::io::ledger::clear(&runtime.ledgers) {
+        tracing::warn!(name: "ledgers_not_cleared", target: "worker", folder = %runtime.ledgers.display(), error = %e,
+            "the ledgers an ended runtime left could not be removed, so they stay on the disk");
+    }
     runtime.secrets.take(spec.secrets.clone());
     let Runtime {
         captures,
@@ -683,7 +689,7 @@ pub fn run_runtime_child() -> ! {
     let pending = collect_report(&facts, registry, held, spec.memory);
     let _ = send_report(&mut locked, incarnation, pending.report, held);
     loop {
-        let progress = held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT);
+        let progress = held.take_progress(PROGRESS_BYTES_PER_REPORT);
         if progress.is_empty() {
             break;
         }
@@ -714,6 +720,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
         registry,
         held,
         sender_fields,
+        ..
     } = runtime;
     match frame {
         ToRuntime::Stop => {
@@ -804,7 +811,7 @@ fn collect_report(
         gathered: Gathered {
             metrics,
             logs,
-            progress: held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT),
+            progress: held.take_progress(PROGRESS_BYTES_PER_REPORT),
             streams: facts.streams.drain(),
         },
     };
@@ -1227,6 +1234,7 @@ fn read_from_runtime_frames(from: impl std::io::Read, inbox: &Arc<RuntimeInbox>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::time::now_millis;
 
     #[test]
     fn a_frame_round_trips_through_the_wire() {
@@ -1773,10 +1781,7 @@ mod tests {
                 logs: vec![LogDto {
                     seq: 3,
                     // Said after the reader opened, which is all a reader is handed.
-                    timestamp_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| crate::core::time::millis(d) + 1_000)
-                        .unwrap_or_default(),
+                    timestamp_ms: now_millis() + 1_000,
                     level: "info".into(),
                     class: Some("logs".into()),
                     r#type: "mirror_obey_test".into(),

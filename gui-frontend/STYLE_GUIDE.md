@@ -277,6 +277,10 @@ definition, not a page's own rule.
     `aria-label`: bare and dim until hovered, on a 24px target, with an
     accent ring on keyboard focus.
   - `large` -- a call to action on a page of the website.
+  - `link` -- a button that reads as part of the text it sits in,
+    underlined with dots: it opens something or jumps to it rather than
+    acting. It takes its text's color and the ink color while hovered;
+    `accent` draws it in the accent, hovered or not.
   - disabled -- any variant drawn dashed in `--dim`, with no fill, so it
     never reads as one to press.
 - **Text field.** Every text `input`, `select` and `textarea`: `--field`

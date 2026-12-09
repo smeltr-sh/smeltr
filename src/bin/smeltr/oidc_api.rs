@@ -21,6 +21,7 @@
 //! two alike. Local sign-in never depends on anything here: an administrator holding a password can always get in
 //! to fix a provider that is down or misconfigured.
 
+use smeltr::core::time::now_millis;
 use smeltr::sync::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -552,7 +553,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::Is(&flow.nonce),
-        now_secs: smeltr::leader::warnings::now_millis() / 1000,
+        now_secs: now_millis() / 1000,
     };
     let claims = match auth
         .oidc
@@ -603,7 +604,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
                 groups: &groups,
                 login: login.as_deref(),
                 new_id: &new_id,
-                at: smeltr::leader::warnings::now_millis(),
+                at: now_millis(),
             },
             &created,
         )
@@ -746,7 +747,7 @@ async fn refreshed_one(
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::AbsentOr(&d.grant.nonce),
-        now_secs: smeltr::leader::warnings::now_millis() / 1000,
+        now_secs: now_millis() / 1000,
     };
     let claims = match auth
         .oidc

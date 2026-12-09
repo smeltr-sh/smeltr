@@ -84,6 +84,11 @@ pub fn queue_account() -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
     account(tick::QUEUE_BYTES)
 }
 
+/// The folder this test process's sources keep their ledgers in.
+pub fn ledgers() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("smeltr-ledgers-{}", std::process::id()))
+}
+
 /// Captures charged to a bank that always has room, for a test that is not about memory.
 pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
     let captures = smeltr::worker::capture::session::Captures::default();
@@ -419,6 +424,48 @@ pub fn check_decoded(
     }
     decoded.batch.reclaim(&mut pool);
     Ok(())
+}
+
+/// What a receiver's record is filed under, each key as its sender named it, in the order host, source, sourcetype,
+/// index, time, the time as microseconds.
+pub fn filed(record: &smeltr::io::SourceRecord) -> Vec<(String, Vec<u8>)> {
+    let mut filed = Vec::new();
+    for key in ["host", "source", "sourcetype", "index"] {
+        if let Some(text) = record.text(&format!("__source.{key}")) {
+            filed.push((key.to_string(), text.into_owned().into_bytes()));
+        }
+    }
+    if let Some(micros) = record.int("__source.time") {
+        filed.push(("time".to_string(), micros.to_string().into_bytes()));
+    }
+    filed
+}
+
+/// A Kafka record's headers, each key and its value, in key order; `None` where its source kept none.
+pub fn headers(record: &smeltr::io::SourceRecord) -> Option<Vec<(String, Vec<u8>)>> {
+    let objects = SourceMeta::KAFKA.objects(std::slice::from_ref(record), None);
+    let headers = objects[0].get("headers")?.as_object()?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().as_bytes().to_vec();
+    Some(headers.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+}
+
+/// The object an object source's record was read from, as `bucket/key`.
+pub fn object_of(record: &smeltr::io::SourceRecord) -> String {
+    let (bucket, key) = (record.text("__source.bucket"), record.text("__source.key"));
+    format!("{}/{}", bucket.unwrap_or_default(), key.unwrap_or_default())
+}
+
+/// The partition a Kafka source's record was read from.
+pub fn partition(record: &smeltr::io::SourceRecord) -> i32 {
+    let partition = record
+        .int("__source.partition")
+        .expect("a record read from a partition");
+    i32::try_from(partition).expect("a partition Kafka numbers")
+}
+
+/// The place of a source's record among the records of its partition or object.
+pub fn offset(record: &smeltr::io::SourceRecord) -> i64 {
+    record.int("__source.offset").expect("a record read at an offset")
 }
 
 /// How long a Kafka source may take to be assigned its partitions, or to report that the broker refused it.

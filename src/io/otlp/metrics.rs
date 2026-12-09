@@ -1049,7 +1049,7 @@ fn temporality(r: &mut Reader) -> Result<i32, String> {
 }
 
 /// `aggregationTemporality`'s names, by number.
-const TEMPORALITIES: &[&str] = &[
+pub(super) const TEMPORALITIES: &[&str] = &[
     "AGGREGATION_TEMPORALITY_UNSPECIFIED",
     "AGGREGATION_TEMPORALITY_DELTA",
     "AGGREGATION_TEMPORALITY_CUMULATIVE",
@@ -1745,9 +1745,9 @@ mod tests {
             // Seven lists of one: the resource's, the gauge's metadata, its point's and its exemplar's, the
             // exponential point's, and each of the two histogram exemplars'.
             + (4 * 7) * size_of::<KeyValue>();
-        // Seven numbers in all: three bucket counts, two bounds and two exponential bucket counts, each eight bytes
-        // and as much again of spare room.
-        let numbers = 7 * 16;
+        // Seven numbers in three vectors: three bucket counts, two bounds and two exponential bucket counts, each eight
+        // bytes and as much again of spare room, and sixteen more for each vector, as a vector takes room for four.
+        let numbers = 7 * 16 + 3 * 16;
         assert_eq!(size, body.len() + structs + numbers);
         assert_eq!(
             Export::protobuf(Signal::Metrics, &body).unwrap().decoded_size(),
@@ -1785,7 +1785,7 @@ mod tests {
             many.len() - none.len() < 1100,
             "a byte each, and the lengths around them"
         );
-        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16);
+        assert_eq!(size(&many) - size(&none), (many.len() - none.len()) + 1000 * 16 + 16);
     }
 
     /// A metric's points are rendered as they are taken, not all at once.

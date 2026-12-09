@@ -54,7 +54,7 @@ use super::prometheus;
 use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
-use super::{BatchId, ChunkRows, IoError, RecordChunk, Source, SourceRecord};
+use super::{BatchId, ChunkRows, IoError, Meta, Source, SourceRecord};
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -84,7 +84,15 @@ pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 /// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
 /// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes.min(INBOX_BYTES))
+    holds(config, config.max_request_bytes.min(INBOX_BYTES)) + acks_held(config)
+}
+
+/// Returns the bytes a receiver started from `config` keeps for its `ackId`s: none unless it acknowledges with them.
+fn acks_held(config: &ReceiverConfig) -> usize {
+    match &config.receiver {
+        Receiver::Hec(hec) if !hec.acknowledging.is_empty() => hec::ACKS_HELD,
+        _ => 0,
+    }
 }
 
 /// What one request of `request` bytes holds in a receiver started from `config`.
@@ -92,17 +100,17 @@ fn holds(config: &ReceiverConfig, request: usize) -> usize {
     let held = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
-        // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
-        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
+        // While a stream frames, it holds its unframed rest twice, as the rest and as its copy in the framer's buffer,
+        // and the read it frames.
+        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(READ_STEP),
         // Its records' column, whose allocation is the next power of two of their bytes.
         Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
     held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
 
-/// What a connection of a receiver that streams takes room for before it reads on, above what it holds: its read and
-/// what that read may add to its buffers.
-pub(super) const STREAM_STEP: usize = 256 * 1024;
+/// How many bytes one read takes on a connection of a streaming receiver.
+pub(super) const READ_STEP: usize = 64 * 1024;
 
 /// Opens a receiver: takes its socket, from this process's supervisor when it handed one over, and serves it. It holds
 /// one request of its own and borrows above that from `bank`, which the deployment's sources share.
@@ -138,7 +146,7 @@ pub(crate) fn open(
             }
         })
         .collect::<Result<Vec<_>, IoError>>()?;
-    let shared = Arc::new(Shared::new(bank.open(reserve(config))));
+    let shared = Shared::opened(config, bank);
     let server = |speaks, tokens| {
         Arc::new(Server {
             shared: shared.clone(),
@@ -184,7 +192,6 @@ pub(crate) fn open(
             }));
         }
         Receiver::S2s(s2s) => {
-            let tokens = tokens.into_iter().map(|admits| admits.token).collect();
             let handler = Arc::new(s2s_receiver::Handler::new(s2s, tokens, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
             return open_streams(config, tls, secrets, shared, Vec::new(), handle);
@@ -385,7 +392,7 @@ pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecret
 /// Reads `connection` to its end and keeps none of it: each read is offered to the receiver's tap as it is read.
 async fn read_to_end(mut connection: Connection) {
     use tokio::io::AsyncReadExt;
-    let mut scratch = vec![0; STREAM_STEP];
+    let mut scratch = vec![0; READ_STEP];
     while connection.stream.read(&mut scratch).await.is_ok_and(|read| read > 0) {}
 }
 
@@ -804,7 +811,7 @@ impl Source for ReceiverSource {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        Ok(records(self.shared.take(batch, max_rows, max_bytes, timeout)))
+        Ok(self.shared.take(batch, max_rows, max_bytes, timeout))
     }
 
     fn filler(&self) -> Option<Arc<dyn super::Fill>> {
@@ -870,7 +877,7 @@ struct Filler {
 impl super::Fill for Filler {
     fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> super::Filled {
         super::Filled {
-            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| records(s.take_now(batch, max_rows, max_bytes))),
+            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| s.take_now(batch, max_rows, max_bytes)),
             serve: false,
         }
     }
@@ -880,19 +887,6 @@ impl super::Fill for Filler {
             let _ = shared.fillers.set(Arc::from(wake));
         }
     }
-}
-
-/// What a receiver took from its inbox, as records.
-fn records(taken: Vec<Queued>) -> Vec<SourceRecord> {
-    let records = taken.into_iter().map(|q| SourceRecord {
-        chunk: q.chunk,
-        row: q.row,
-        offset: q.offset,
-        partition: 0,
-        topic: q.remote,
-        headers: q.filed.map(Arc::unwrap_or_clone),
-    });
-    records.collect()
 }
 
 /// What the server and the reader share.
@@ -912,6 +906,8 @@ struct Shared {
     refused: Mutex<Refused>,
     /// Where what arrives is copied before it is framed, once the deployment reading this receiver has attached it.
     raw: OnceLock<Arc<dyn RawTap>>,
+    /// The room the receiver's `ackId`s take, held for the receiver's life so that no request takes it.
+    acks: MemoryGrant,
 }
 
 impl Default for Shared {
@@ -950,8 +946,6 @@ struct Inbox {
     queued_bytes: usize,
     /// When the reader hands `queued` over.
     wait: BatchWait,
-    /// The offset the next record takes, one sequence per receiver.
-    next_offset: i64,
     /// The key the next request queued takes.
     next_request: u64,
     /// Each request a sender waits on, until it is answered, carrying its answer.
@@ -987,9 +981,8 @@ impl Inbox {
 }
 
 struct Request {
-    records: Rest,
+    records: ChunkRows,
     bytes: MemoryGrant,
-    remote: Arc<str>,
     /// Its key among the answers, set when it is queued.
     key: u64,
 }
@@ -1014,82 +1007,46 @@ pub(super) enum Cutter {
     Documents(elastic_receiver::Documents),
 }
 
-/// What of a request the reader has not taken: its records, cut into one chunk on its handler's thread when it
-/// arrived, so the reader only hands out rows. `filed` is what each row is filed under, where its protocol files
-/// records.
-struct Rest {
-    rows: ChunkRows,
-    filed: Vec<Arc<hec::Filed>>,
-}
-
-/// The bytes `filed` holds, as a record counts what it is filed under.
-fn filed_size(filed: &hec::Filed) -> usize {
-    filed.iter().map(|(k, v)| k.len() + v.len()).sum()
-}
-
-impl Rest {
-    /// The request as the reader takes it, with its size, which for byte records is what they hold once cut. `None`
-    /// when it holds no record.
-    fn of(records: Cutter) -> Option<(Rest, usize)> {
-        let mut filed = Vec::new();
-        let out = match records {
-            Cutter::Framed(framed) => framed,
-            Cutter::Filed(framed, under) => {
-                filed = vec![under; framed.len()];
-                framed
-            }
-            Cutter::Events(events) => {
-                let (framed, under) = events.into_parts();
-                filed.extend(under.into_iter().map(Arc::new));
-                framed
-            }
-            Cutter::Documents(mut documents) => Framed::of(|out| {
-                while let Some((record, under)) = documents.next_record() {
-                    out.push(record);
-                    filed.push(Arc::new(under));
-                }
-            }),
-            Cutter::Each(cuts) => Framed::of(|out| {
-                for i in 0..cuts.len() {
-                    out.push(cuts.record(i));
-                    filed.push(cuts.filed(i).cloned().unwrap_or_default());
-                }
-            }),
-        };
-        if out.is_empty() {
-            return None;
+/// A request's records, cut into one chunk on its handler's thread when it arrived, so the reader only hands out
+/// rows, each from `remote`, with what it is filed under as its `__source` fields. The request's size is what its chunk holds.
+/// `None` when it holds no record.
+fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
+    let mut filed = Vec::new();
+    let out = match records {
+        Cutter::Framed(framed) => framed,
+        Cutter::Filed(framed, under) => {
+            filed = vec![under; framed.len()];
+            framed
         }
-        // Their bytes, and what they are filed under, counted once for each run of records that shares it.
-        let shared = filed
-            .iter()
-            .enumerate()
-            .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
-        let size = out.held() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
-        let rows = ChunkRows::new(out.into_records().into_chunk());
-        Some((Rest { rows, filed }, size))
+        Cutter::Events(events) => {
+            let (framed, under) = events.into_parts();
+            filed.extend(under.into_iter().map(Arc::new));
+            framed
+        }
+        Cutter::Documents(mut documents) => Framed::of(|out| {
+            while let Some((record, under)) = documents.next_record() {
+                out.push(record);
+                // Documents filed alike, as under the index a path names, share what they are filed under.
+                let shared = filed.last().filter(|last| ***last == under).cloned();
+                filed.push(shared.unwrap_or_else(|| Arc::new(under)));
+            }
+        }),
+        Cutter::Each(cuts) => Framed::of(|out| {
+            for i in 0..cuts.len() {
+                out.push(cuts.record(i));
+                filed.push(cuts.filed(i).cloned().unwrap_or_default());
+            }
+        }),
+    };
+    if out.is_empty() {
+        return None;
     }
-
-    /// What the next record holds once taken, with what it is filed under. A row's chunk shares that, but a reader
-    /// that needs it as rows copies it to each, so a poll is bounded by what its rows hold so copied.
-    fn next_size(&self) -> usize {
-        self.rows.next_size() + self.filed.get(self.rows.at()).map_or(0, |under| filed_size(under))
-    }
-
-    /// Takes the next record: its chunk and row, what it is filed under, and whether it was the last.
-    fn take(&mut self) -> (Arc<RecordChunk>, u32, Option<Arc<hec::Filed>>, bool) {
-        let under = self.filed.get(self.rows.at()).cloned();
-        let (chunk, row) = self.rows.take();
-        (chunk, row, under, self.rows.is_done())
-    }
-}
-
-struct Queued {
-    chunk: Arc<RecordChunk>,
-    row: u32,
-    filed: Option<Arc<hec::Filed>>,
-    offset: i64,
-    /// The sender's address, which is the record's `__source.remote`.
-    remote: Arc<str>,
+    let chunk = out
+        .into_chunk()
+        .with_constant("__source.remote", Meta::Str(remote.as_bytes()));
+    let chunk = hec::with_filed(chunk, &filed);
+    let size = chunk.held();
+    Some((ChunkRows::new(chunk), size))
 }
 
 /// What became of a request offered to the inbox.
@@ -1153,7 +1110,7 @@ impl Shared {
         waits: bool,
         mut charge: MemoryGrant,
     ) -> Admitted {
-        let records = Rest::of(records);
+        let records = cut(records, &remote);
         let mut inbox = self.state.lock();
         let Some((records, cut)) = records else {
             // Nothing to deliver: an `ackId` asked after is already true.
@@ -1192,7 +1149,6 @@ impl Shared {
             Request {
                 records,
                 bytes: self.finished(charge),
-                remote,
                 key: 0,
             },
             answer,
@@ -1214,17 +1170,12 @@ impl Shared {
         remote: Arc<str>,
     ) -> Result<oneshot::Receiver<()>, Closed> {
         let (answer, delivered) = oneshot::channel();
-        let Some((records, _)) = Rest::of(records) else {
+        let Some((records, _)) = cut(records, &remote) else {
             drop(bytes);
             let _ = answer.send(());
             return Ok(delivered);
         };
-        let request = Request {
-            records,
-            bytes,
-            remote,
-            key: 0,
-        };
+        let request = Request { records, bytes, key: 0 };
         loop {
             // Enabled before the inbox is looked at, so room made between the look and the wait still wakes it.
             let mut room = std::pin::pin!(self.room.notified());
@@ -1267,7 +1218,7 @@ impl Shared {
 
     /// As [`take_now`](Self::take_now), waiting up to `timeout` for the first record to arrive, and then as
     /// [`BatchWait`] says for a batch's worth.
-    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
+    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<SourceRecord> {
         let deadline = Instant::now() + timeout;
         let mut inbox = self.state.lock();
         while inbox.queued.is_empty() || inbox.blocked {
@@ -1290,7 +1241,7 @@ impl Shared {
 
     /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, once [`BatchWait`] lets what the
     /// inbox holds go. Nothing while blocked: a blocked source stops supplying.
-    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<Queued> {
+    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
         let mut inbox = self.state.lock();
         if inbox.queued.is_empty() || inbox.blocked || !inbox.wait.left(inbox.queued_bytes).is_zero() {
             return Vec::new();
@@ -1306,18 +1257,9 @@ impl Shared {
                 break;
             }
             bytes += size;
-            let (chunk, row, filed, last) = front.records.take();
+            taken.push(front.records.take());
             inbox.answers.hold(batch, front.key);
-            let offset = inbox.next_offset;
-            inbox.next_offset += 1;
-            taken.push(Queued {
-                chunk,
-                row,
-                filed,
-                offset,
-                remote: front.remote.clone(),
-            });
-            if last {
+            if front.records.is_done() {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.end(done.key);
@@ -1376,9 +1318,20 @@ impl Shared {
         inbox.open() && (inbox.queued.is_empty() || self.account.held() < self.account.most())
     }
 
+    /// What a receiver started from `config` shares, with the room its `ackId`s take already held.
+    fn opened(config: &ReceiverConfig, bank: &Arc<MemoryBank>) -> Arc<Shared> {
+        let acks = acks_held(config);
+        let mut shared = Shared::new(bank.open(reserve(config) - acks));
+        // An account of its own, so requests are still measured against the reserve they had.
+        let taken = bank.open(acks).try_take(acks).ok().flatten();
+        shared.acks = taken.expect("the account's own reserve holds the room");
+        Arc::new(shared)
+    }
+
     fn new(account: Arc<MemoryAccount>) -> Shared {
         Shared {
             state: Mutex::default(),
+            acks: account.grant(),
             account,
             full: std::sync::atomic::AtomicU64::default(),
             arrived: Condvar::default(),
@@ -1432,10 +1385,25 @@ struct Server {
 }
 
 /// A token a receiver admits.
-struct Admits {
+pub(super) struct Admits {
     token: Vec<u8>,
     /// Whether its senders name a channel and are given an `ackId` there, rather than held.
     acknowledges: bool,
+}
+
+/// Returns `None` when no presented form is one of `tokens`, otherwise whether a token it matches acknowledges. Every
+/// token is compared with every presented form, so the time taken does not show which token matched, only whether a
+/// presented form is as long as a token.
+pub(super) fn admitted(tokens: &[Admits], presented: &[impl AsRef<[u8]>]) -> Option<bool> {
+    let (found, acknowledges) = (tokens.iter())
+        .flat_map(|admits| presented.iter().map(move |p| (admits, p)))
+        .fold((false, false), |(found, acknowledges), (admits, presented)| {
+            // An unequal length is refused at once, so timing tells whether the presented token is as long as a
+            // configured one, and nothing of the configured one's bytes.
+            let matches = verify_slices_are_equal(presented.as_ref(), &admits.token).is_ok();
+            (found | matches, acknowledges | (matches & admits.acknowledges))
+        });
+    found.then_some(acknowledges)
 }
 
 /// The protocol a receiver speaks: how a sender presents its token, how a body becomes records, and the words of
@@ -1501,19 +1469,9 @@ impl Server {
         else {
             return Token::Malformed;
         };
-        // Every token is compared with every way it is presented, so the time taken says nothing about which one
-        // nearly matched.
-        let (found, acknowledges) = (self.tokens.iter())
-            .flat_map(|admits| presented.iter().map(move |p| (admits, p)))
-            .fold((false, false), |(found, acknowledges), (admits, presented)| {
-                // An unequal length is refused at once, so timing tells whether the presented token is as long as a
-                // configured one, and nothing of the configured one's bytes.
-                let matches = verify_slices_are_equal(presented, &admits.token).is_ok();
-                (found | matches, acknowledges | (matches & admits.acknowledges))
-            });
-        match found {
-            true => Token::Admitted { acknowledges },
-            false => Token::Unknown,
+        match admitted(&self.tokens, &presented) {
+            Some(acknowledges) => Token::Admitted { acknowledges },
+            None => Token::Unknown,
         }
     }
 
@@ -1541,20 +1499,33 @@ impl Server {
 
     fn answer(&self, outcome: Outcome) -> Response {
         match self.speaks {
-            Speaks::Http(_) => match outcome {
-                // An HTTP receiver names no channel, so gives no `ackId`.
-                Outcome::Delivered | Outcome::Acked(_) => StatusCode::OK.into_response(),
-                Outcome::Refused(_) => {
-                    bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
+            Speaks::Http(_) | Speaks::Prometheus => {
+                let prometheus = matches!(self.speaks, Speaks::Prometheus);
+                match outcome {
+                    // Neither names a channel, so neither gives an `ackId`.
+                    Outcome::Delivered | Outcome::Acked(_) if prometheus => StatusCode::ACCEPTED.into_response(),
+                    Outcome::Delivered | Outcome::Acked(_) => StatusCode::OK.into_response(),
+                    Outcome::Refused(_) => {
+                        bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
+                    }
+                    Outcome::TooLarge => {
+                        (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response()
+                    }
+                    // A Prometheus sender sends again on 5xx and 429 and drops a request on any other 4xx, so a
+                    // request sent too slowly, which was never taken, is answered busy.
+                    Outcome::Late if prometheus => {
+                        retry_after((StatusCode::SERVICE_UNAVAILABLE, format!("{}\n", late())).into_response())
+                    }
+                    Outcome::Late => (StatusCode::REQUEST_TIMEOUT, format!("{}\n", late())).into_response(),
+                    Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
+                    Outcome::Unsupported(why) => {
+                        (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response()
+                    }
+                    Outcome::Busy => {
+                        retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
+                    }
                 }
-                Outcome::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response(),
-                Outcome::Late => (StatusCode::REQUEST_TIMEOUT, format!("{}\n", late())).into_response(),
-                Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
-                Outcome::Unsupported(why) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response(),
-                Outcome::Busy => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
-                }
-            },
+            }
             Speaks::Hec(_) => match outcome {
                 Outcome::Delivered => hec_answer(StatusCode::OK, Some(0), "Success"),
                 Outcome::Acked(id) => json(
@@ -1574,23 +1545,6 @@ impl Server {
             },
             // Protobuf is OTLP/HTTP's default encoding; an export's own handler answers in the encoding it was sent.
             Speaks::Otlp => otlp_answer(self, outcome, Wire::Http(otlp::Encoding::Protobuf)),
-            // A sender sends again on 5xx and 429 and drops a request on any other 4xx, so a request sent too slowly,
-            // which was never taken, is answered busy.
-            Speaks::Prometheus => match outcome {
-                Outcome::Delivered | Outcome::Acked(_) => StatusCode::ACCEPTED.into_response(),
-                Outcome::Refused(_) => {
-                    bearer((StatusCode::UNAUTHORIZED, "a receiver token is required\n").into_response())
-                }
-                Outcome::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, format!("{}\n", self.too_large())).into_response(),
-                Outcome::Unreadable(why) => (StatusCode::BAD_REQUEST, format!("{why}\n")).into_response(),
-                Outcome::Unsupported(why) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("{why}\n")).into_response(),
-                Outcome::Late => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, format!("{}\n", late())).into_response())
-                }
-                Outcome::Busy => {
-                    retry_after((StatusCode::SERVICE_UNAVAILABLE, "busy; send it again\n").into_response())
-                }
-            },
             Speaks::Elastic => match outcome {
                 // A bulk request's own handler answers each of its actions.
                 Outcome::Delivered | Outcome::Acked(_) => unreachable!("a bulk request is answered by its handler"),
@@ -1711,6 +1665,22 @@ fn elastic_error(status: StatusCode, kind: &str, reason: &str) -> Response {
     elastic_json(status, elastic_receiver::error(status.as_u16(), kind, reason))
 }
 
+/// An answer's bytes and what they hold, until the answer is sent.
+struct Answering(Vec<u8>, MemoryGrant);
+
+impl AsRef<[u8]> for Answering {
+    fn as_ref(&self) -> &[u8] {
+        debug_assert!(self.1.bytes() >= self.0.capacity(), "an answer holds its room");
+        &self.0
+    }
+}
+
+impl From<elastic_receiver::Invalid> for Box<Response> {
+    fn from(invalid: elastic_receiver::Invalid) -> Self {
+        Box::new(elastic_error(StatusCode::BAD_REQUEST, invalid.kind, &invalid.reason))
+    }
+}
+
 /// A sender refused for its credentials, told each scheme it may present them in.
 fn elastic_refused(reason: &str) -> Response {
     let mut refused = elastic_error(StatusCode::UNAUTHORIZED, "security_exception", reason);
@@ -1783,44 +1753,28 @@ async fn elastic_take(
     body: axum::body::Body,
 ) -> Response {
     let started = Instant::now();
-    // What `cut` reads of each action, for the answer once its documents are delivered.
-    let items = OnceLock::new();
+    // The answer `cut` writes as it reads each action, and what it holds, until it is sent once its documents are
+    // delivered.
+    let answered = Mutex::new(None);
     let defaults = elastic_receiver::Defaults {
-        index,
-        pipeline: query.get("pipeline").map(String::as_str),
+        index: index.map(str::to_string),
+        pipeline: query.get("pipeline").cloned(),
     };
-    // A request of many small actions holds far more answering them than its body: each is held for what answering
-    // it holds at most before it is read, and the inbox counts it so.
+    let filter = elastic_receiver::Filter::of(query.get("filter_path").map(String::as_str));
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
-        let holds = elastic_receiver::holds(&body);
-        if holds > server.decodes() {
-            let why = format!(
-                "a request's actions and their answers hold up to {holds} bytes, and this receiver holds at most \
-                 {}; send fewer actions to a request",
-                server.decodes()
-            );
-            let too_large = elastic_error(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long", &why);
-            return Err(Box::new(too_large));
-        }
-        holding
-            .hold(holds)
-            .map_err(|outcome| Box::new(server.answer(outcome)))?;
-        holding.counts(holds);
-        match elastic_receiver::read(body, defaults) {
-            Ok((documents, answers)) => {
-                let _ = items.set(answers);
-                Ok(Cutter::Documents(documents))
-            }
-            Err(invalid) => Err(Box::new(elastic_error(
-                StatusCode::BAD_REQUEST,
-                invalid.kind,
-                &invalid.reason,
-            ))),
-        }
+        let read = body.len();
+        let hold = |room: usize| match read + room {
+            all if all > server.decodes() => Err(Box::new(server.answer(Outcome::TooLarge))),
+            all => holding.hold(all).map_err(|outcome| Box::new(server.answer(outcome))),
+        };
+        let (documents, answer) = elastic_receiver::read(body, defaults, &filter, hold)?;
+        *answered.lock() = Some((holding.split(answer.items.capacity()), answer));
+        Ok(Cutter::Documents(documents))
     };
-    let answer = |outcome| match (outcome, items.get()) {
-        (Outcome::Delivered, Some(items)) => {
-            let mut answer = (StatusCode::OK, items.answer(started.elapsed())).into_response();
+    let answer = |outcome| match (outcome, answered.lock().take()) {
+        (Outcome::Delivered, Some((held, answer))) => {
+            let json = Answering(answer.json(started.elapsed()), held);
+            let mut answer = Response::new(axum::body::Body::from(Bytes::from_owner(json)));
             answer
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -2281,16 +2235,18 @@ async fn answer_ack(
         Ok(read) => read,
         Err(outcome) => return server.answer(outcome),
     };
-    let Some(asked) = asked(&body) else {
+    let Some(mut asked) = asked(&body) else {
         return hec_answer(StatusCode::BAD_REQUEST, Some(6), "Invalid data format");
     };
+    // Each id once and sorted, before the lock is taken: the reader and every request wait on it.
+    asked.sort_unstable();
+    asked.dedup();
     let answered = server.shared.state.lock().acks.ask(&channel, &asked, Instant::now());
-    // Each id once, in the order of its text, as HEC's answer has them.
+    // Sorted by the IDs' text, as HEC's answer lists them.
     let mut answered: Vec<(String, bool)> = (answered.into_iter())
         .map(|(id, done)| (id.to_string(), done))
         .collect();
-    answered.sort_by(|a, b| a.0.cmp(&b.0));
-    answered.dedup_by(|later, kept| later.0 == kept.0);
+    answered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut body = br#"{"acks":{"#.to_vec();
     for (n, (id, done)) in answered.iter().enumerate() {
         let comma = if n > 0 { "," } else { "" };
@@ -2467,6 +2423,12 @@ impl Holding<'_> {
         Ok(())
     }
 
+    /// Splits off `bytes` of what it has taken, held apart from what passes to the inbox.
+    fn split(&mut self, bytes: usize) -> MemoryGrant {
+        self.taken -= bytes;
+        self.reading.split(bytes)
+    }
+
     /// Has the inbox count it as `bytes`.
     fn counts(&mut self, bytes: usize) {
         self.bytes = bytes;
@@ -2480,22 +2442,26 @@ async fn read_body(
     encoding: Option<&str>,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
-    let gzip = match encoding.map(str::trim) {
-        None | Some("") => false,
-        Some(e) if e.eq_ignore_ascii_case("identity") => false,
-        Some(e) if e.eq_ignore_ascii_case("gzip") => true,
-        Some(other) => {
-            return Err(Outcome::Unsupported(format!(
-                "a request body is sent as it is or as gzip, not as {other}"
-            )));
-        }
-    };
+    let gzip = gzip_named(encoding, "a request body")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     let declared = http_body::Body::size_hint(&body)
         .exact()
         .and_then(|n| usize::try_from(n).ok());
     let chunks = body.into_data_stream();
     read_into(chunks, Bytes::new(), gzip, None, declared, deadline, server).await
+}
+
+/// Returns whether `encoding` names gzip. No encoding, an empty value and `identity` name the bytes as they are; `gzip`
+/// in any case names gzip; any other encoding is refused, saying that `what` is sent as it is or as gzip.
+fn gzip_named(encoding: Option<&str>, what: &str) -> Result<bool, Outcome> {
+    match encoding.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("identity") => Ok(false),
+        Some(e) if e.eq_ignore_ascii_case("gzip") => Ok(true),
+        Some(other) => Err(Outcome::Unsupported(format!(
+            "{what} is sent as it is or as gzip, not as {other}"
+        ))),
+    }
 }
 
 /// A gRPC request's one message, inflated where its prefix marks it compressed and its `grpc-encoding` is gzip, and
@@ -2505,20 +2471,8 @@ async fn read_grpc(
     headers: &HeaderMap,
     server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
-    let named = headers
-        .get("grpc-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    let gzip_named = match named {
-        None | Some("") => false,
-        Some(e) if e.eq_ignore_ascii_case("identity") => false,
-        Some(e) if e.eq_ignore_ascii_case("gzip") => true,
-        Some(other) => {
-            return Err(Outcome::Unsupported(format!(
-                "a gRPC message is sent as it is or as gzip, not as {other}"
-            )));
-        }
-    };
+    let named = headers.get("grpc-encoding").and_then(|v| v.to_str().ok());
+    let header_says_gzip = gzip_named(named, "a gRPC message")?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BODY_READ_SECS);
     let mut chunks = body.into_data_stream();
     let mut prefix = Vec::with_capacity(otlp::GRPC_PREFIX);
@@ -2535,7 +2489,7 @@ async fn read_grpc(
     }
     let gzip = match prefix[0] {
         0 => false,
-        1 if gzip_named => true,
+        1 if header_says_gzip => true,
         1 => {
             let why = "a gRPC message marked compressed names no grpc-encoding".to_string();
             return Err(Outcome::Unreadable(why));
@@ -2846,6 +2800,14 @@ impl Held {
                 () = room => {}
             }
         }
+    }
+
+    /// Holds only `bytes`, what the connection has allocated while it waits to read, and lets go of the reserve's turn
+    /// and the bank's turn it holds, so an idle connection does not keep another connection from growing.
+    pub(super) async fn waits(&mut self, bytes: usize) -> Result<(), Closed> {
+        self.hold(bytes).await?;
+        self.grant.done_growing();
+        Ok(())
     }
 
     /// `bytes` of what it holds, which pass to the records it admits.
@@ -3424,6 +3386,67 @@ mod tests {
     const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
 
+    /// A plain HTTP receiver and a Prometheus one answer alike, except to a delivery (200 and 202) and to a request
+    /// sent too slowly (408, and 503 with a `Retry-After`, which a Prometheus sender sends again on).
+    #[test]
+    fn http_and_prometheus_differ_only_in_delivered_and_late() {
+        let http = server(Speaks::Http(Framing::Object), &[], 1024);
+        let prometheus = server(Speaks::Prometheus, &[], 1024);
+        let answered = |s: &Server, outcome| {
+            let r = s.answer(outcome);
+            (r.status(), r.headers().contains_key(header::RETRY_AFTER))
+        };
+        assert_eq!(answered(&http, Outcome::Delivered), (StatusCode::OK, false));
+        assert_eq!(answered(&prometheus, Outcome::Delivered), (StatusCode::ACCEPTED, false));
+        assert_eq!(answered(&http, Outcome::Late), (StatusCode::REQUEST_TIMEOUT, false));
+        assert_eq!(
+            answered(&prometheus, Outcome::Late),
+            (StatusCode::SERVICE_UNAVAILABLE, true)
+        );
+        for s in [&http, &prometheus] {
+            assert_eq!(answered(s, Outcome::TooLarge), (StatusCode::PAYLOAD_TOO_LARGE, false));
+            assert_eq!(answered(s, Outcome::Busy), (StatusCode::SERVICE_UNAVAILABLE, true));
+            assert_eq!(
+                answered(s, Outcome::Refused(Token::Unknown)).0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    /// No encoding, an empty value and `identity`, in any case and with spaces around, are the bytes as they are;
+    /// `gzip` in any case is gzip; any other encoding is refused, naming `what` and the encoding.
+    #[test]
+    fn gzip_is_named_in_any_case_and_other_encodings_are_refused() {
+        for plain in [None, Some(""), Some(" identity "), Some("IDENTITY")] {
+            assert!(matches!(gzip_named(plain, "a body"), Ok(false)), "{plain:?}");
+        }
+        assert!(matches!(gzip_named(Some("GZip"), "a body"), Ok(true)));
+        let Err(Outcome::Unsupported(why)) = gzip_named(Some("br"), "a gRPC message") else {
+            panic!("br was taken");
+        };
+        assert_eq!(why, "a gRPC message is sent as it is or as gzip, not as br");
+    }
+
+    /// A presented form is admitted when it equals any configured token, and acknowledges when a token it equals does.
+    /// A form that only begins or contains a token is not admitted.
+    #[test]
+    fn a_token_is_admitted_by_any_match_and_acknowledges_by_its_own() {
+        let tokens = [
+            Admits {
+                token: b"a".to_vec(),
+                acknowledges: false,
+            },
+            Admits {
+                token: b"b".to_vec(),
+                acknowledges: true,
+            },
+        ];
+        assert_eq!(admitted(&tokens, &[b"a"]), Some(false));
+        assert_eq!(admitted(&tokens, &[b"x".as_slice(), b"b"]), Some(true));
+        assert_eq!(admitted(&tokens, &[b"x"]), None);
+        assert_eq!(admitted(&tokens, &[b"ab"]), None);
+    }
+
     #[test]
     fn allow_from_admits_only_its_networks() {
         let allow: Vec<ipnetwork::IpNetwork> = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
@@ -3432,13 +3455,6 @@ mod tests {
         assert!(!admits(&allow, "192.168.1.1".parse().unwrap()));
         assert!(!admits(&allow, "::1".parse().unwrap()));
         assert!(admits(&[], "192.168.1.1".parse().unwrap()));
-    }
-
-    impl Queued {
-        /// The bytes of a record sent as bytes.
-        fn bytes(&self) -> &[u8] {
-            self.chunk.bytes(self.row as usize).expect("a byte record")
-        }
     }
 
     /// `n` records of two bytes each, and the size of the body they are cut from.
@@ -3529,7 +3545,7 @@ mod tests {
             panic!()
         };
         let taken = shared.take(1, 1, 1 << 20, Duration::ZERO);
-        assert_eq!(taken.iter().map(|q| q.offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(taken.iter().map(|q| q.bytes().unwrap()).collect::<Vec<_>>(), [b"r0"]);
         assert_eq!(shared.take(2, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(shared.take(3, 10, 1 << 20, Duration::ZERO).len(), 1);
 
@@ -3672,7 +3688,7 @@ mod tests {
         shared.answer_done(&[1]);
         assert!(!answered(&mut held));
         let last = shared.take(2, 10, 1 << 20, Duration::ZERO);
-        assert_eq!(last.iter().map(|q| q.offset).collect::<Vec<_>>(), [2]);
+        assert_eq!(last.iter().map(|q| q.bytes().unwrap()).collect::<Vec<_>>(), [b"r2"]);
         assert_eq!(shared.state.lock().queued_bytes, 0);
         shared.answer_done(&[2]);
         assert!(answered(&mut held));
@@ -3784,6 +3800,29 @@ mod tests {
         assert_eq!(shared.account.held(), 0);
     }
 
+    /// A connection that goes back to waiting on its sender holds only what it has allocated, and lets go of the
+    /// reserve's turn, so the next connection grows into the reserve instead of borrowing.
+    #[tokio::test]
+    async fn an_idle_connection_lets_the_reserve_go() {
+        let bank = MemoryBank::new(150);
+        let shared = Arc::new(Shared::new(bank.open(50)));
+        let inlet = Inlet {
+            remote: remote(),
+            shared: shared.clone(),
+        };
+        let mut idle = inlet.held();
+        idle.hold(30).await.unwrap();
+        idle.waits(10).await.unwrap();
+        assert_eq!(shared.account.held(), 10);
+        let mut next = inlet.held();
+        next.hold(30).await.unwrap();
+        assert_eq!(
+            bank.borrowed(),
+            0,
+            "the reserve's turn was let go, and 40 of it is left"
+        );
+    }
+
     /// A connection whose next step is more than its receiver could ever hold ends, rather than wait.
     #[tokio::test]
     async fn a_connection_past_what_its_receiver_could_hold_ends() {
@@ -3832,8 +3871,15 @@ mod tests {
     fn small_datagrams_fill_the_inbox_by_what_each_holds() {
         let shared = Shared::default();
         let peer = "10.0.0.1".parse().unwrap();
-        let held = INBOX_BYTES / (1 + DATAGRAM_COST);
-        for _ in 0..held + 10 {
+        // The first datagram's batch sets the room the next builder reserves, so the second datagram shows what each
+        // datagram holds.
+        shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
+        let first = shared.state.lock().queued_bytes;
+        shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
+        let each = shared.state.lock().queued_bytes - first;
+        assert!(each > DATAGRAM_COST, "{each}");
+        let held = 1 + (INBOX_BYTES - first) / each;
+        for _ in 2..held + 10 {
             shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
         }
         assert_eq!(shared.state.lock().queued.len(), held);
@@ -3866,11 +3912,12 @@ mod tests {
     fn a_poll_stops_at_its_row_and_byte_bounds() {
         let shared = Shared::default();
         assert!(matches!(admit(&shared, records(5)), Admitted::Later(_)));
-        assert_eq!(shared.take(BATCH, 2, 1 << 20, Duration::ZERO).len(), 2);
+        let first = shared.take(BATCH, 2, 1 << 20, Duration::ZERO);
+        assert_eq!(first.len(), 2);
         assert_eq!(
-            shared.take(BATCH, 10, 4, Duration::ZERO).len(),
+            shared.take(BATCH, 10, 2 * first[0].size(), Duration::ZERO).len(),
             2,
-            "two records of two bytes each"
+            "two records' worth"
         );
         assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
         assert_eq!(shared.state.lock().queued_bytes, 0);
@@ -3879,15 +3926,7 @@ mod tests {
     #[test]
     fn a_body_splits_as_its_receiver_reads_it() {
         let split = |framing: Framing, body: &[u8]| {
-            frame_whole(framing, INBOX_BYTES, body.to_vec()).map(|framed| {
-                let mut records = framed.into_records();
-                let mut payloads = Vec::new();
-                while let Some((payload, _)) = records.pop() {
-                    payloads.push(payload);
-                }
-                payloads.reverse();
-                payloads
-            })
+            frame_whole(framing, INBOX_BYTES, body.to_vec()).map(|framed| framed.payloads())
         };
         let lines = split(Framing::Lines, b"a\r\nb\n\nc").unwrap();
         assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"".to_vec(), b"c".to_vec()]);
@@ -3966,6 +4005,23 @@ mod tests {
             "1000 bytes and their copy need 2000"
         );
         assert_eq!(posted(2000).await, StatusCode::OK);
+    }
+
+    /// Documents filed under the index a path names hold it once, as one value for the whole request.
+    #[test]
+    fn documents_under_a_path_index_hold_it_once() {
+        let defaults = elastic_receiver::Defaults {
+            index: Some("logs".to_string()),
+            pipeline: None,
+        };
+        let body = b"{\"index\":{}}\n{}\n".repeat(3);
+        let filter = elastic_receiver::Filter::of(None);
+        let (documents, _) = elastic_receiver::read(body, defaults, &filter, |_| Ok::<_, Box<Response>>(())).unwrap();
+        let (mut rows, _) = cut(Cutter::Documents(documents), "peer").unwrap();
+        let record = rows.take();
+        let index = &record.chunk.source_column("__source.index").unwrap().column;
+        assert_eq!(index.len(), 3);
+        assert!(index.constant_value().is_some(), "{index:?}");
     }
 
     /// A gzip body is inflated whole, and what it inflates to is held to the request's limit and takes its budget.
@@ -4112,7 +4168,7 @@ mod tests {
     }
 
     /// What `shared` holds once it holds `n` records, taken on a thread of its own since a take blocks.
-    async fn take_all(shared: &Arc<Shared>, n: usize) -> Vec<Queued> {
+    async fn take_all(shared: &Arc<Shared>, n: usize) -> Vec<SourceRecord> {
         let shared = shared.clone();
         tokio::task::spawn_blocking(move || {
             let mut taken = Vec::new();
@@ -4209,7 +4265,7 @@ mod tests {
         next.write_all(b"b\n").await.unwrap();
         let taken = take_all(&shared, 1).await;
         assert_eq!(
-            taken.iter().map(|q| q.bytes().to_vec()).collect::<Vec<_>>(),
+            taken.iter().map(|q| q.bytes().unwrap().to_vec()).collect::<Vec<_>>(),
             [b"b".to_vec()]
         );
     }
@@ -4271,10 +4327,10 @@ mod tests {
         sender.write_all(b"a\nb\n").await.unwrap();
         let taken = take_all(&shared, 2).await;
         assert_eq!(
-            taken.iter().map(|q| q.bytes().to_vec()).collect::<Vec<_>>(),
+            taken.iter().map(|q| q.bytes().unwrap().to_vec()).collect::<Vec<_>>(),
             [b"a".to_vec(), b"b".to_vec()]
         );
-        assert_eq!(&*taken[0].remote, "127.0.0.1");
+        assert_eq!(taken[0].text("__source.remote").as_deref(), Some("127.0.0.1"));
 
         let mut answer = [0; 2];
         let early = tokio::time::timeout(Duration::from_millis(100), sender.read_exact(&mut answer)).await;
@@ -4306,7 +4362,7 @@ mod tests {
         assert!(!waiting.is_finished(), "the source is blocked");
         source.release().unwrap();
         assert!(waiting.await.unwrap().is_ok());
-        assert_eq!(take_all(&shared, 1).await[0].bytes(), b"b");
+        assert_eq!(take_all(&shared, 1).await[0].bytes(), Some(&b"b"[..]));
         assert_eq!(shared.account.held(), 0);
     }
 
@@ -4401,7 +4457,7 @@ mod tests {
             answer
         });
         let taken = take_all(&shared, 1).await;
-        assert_eq!(taken[0].bytes(), b"over tls");
+        assert_eq!(taken[0].bytes(), Some(&b"over tls"[..]));
         shared.answer_done(&[BATCH]);
         assert_eq!(
             &tokio::task::spawn_blocking(move || sent.join().unwrap()).await.unwrap(),
@@ -4493,5 +4549,31 @@ mod tests {
         assert_eq!(reserve(&small), (1 << 20) + inflate);
         let large = http_config(4 * INBOX_BYTES);
         assert_eq!(reserve(&large), INBOX_BYTES + inflate);
+    }
+
+    /// A HEC receiver whose senders ask after their `ackId`s also keeps room for the most those IDs hold.
+    #[test]
+    fn a_hec_receiver_that_acknowledges_keeps_room_for_its_ids() {
+        let hec = |acknowledging: &[&str]| ReceiverConfig {
+            receiver: Receiver::Hec(crate::io::settings::HecReceiverConfig {
+                acknowledging: acknowledging.iter().map(|t| t.to_string()).collect(),
+                sourcetypes: BTreeMap::new(),
+            }),
+            ..http_config(1 << 20)
+        };
+        assert_eq!(reserve(&hec(&["acks"])), reserve(&hec(&[])) + hec::ACKS_HELD);
+        let opened = |config: &ReceiverConfig| Shared::opened(config, &MemoryBank::new(reserve(config)));
+        let acks = opened(&hec(&["acks"]));
+        assert_eq!(
+            acks.acks.bytes(),
+            hec::ACKS_HELD,
+            "the receiver does not hold its ackIds' room from the start"
+        );
+        assert_eq!(
+            acks.account.most(),
+            reserve(&hec(&[])),
+            "requests do not keep the reserve they had"
+        );
+        assert_eq!(opened(&hec(&[])).acks.bytes(), 0);
     }
 }

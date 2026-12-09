@@ -69,6 +69,7 @@ fn open_on(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets, capa
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(capacity),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -143,7 +144,11 @@ fn a_request_is_answered_once_its_records_are_committed() {
     let records = poll_until(&mut source, 2);
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(raw, [br#"{"n":1}"#.as_slice(), br#"{"n":2}"#]);
-    assert_eq!(&*records[0].topic, "127.0.0.1", "a record carries its sender's address");
+    assert_eq!(
+        &*records[0].text("__source.remote").unwrap(),
+        "127.0.0.1",
+        "a record carries its sender's address"
+    );
 
     std::thread::sleep(ANSWERED);
     assert!(!sent.is_finished(), "answered before its records were delivered");
@@ -180,7 +185,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
         let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"one\n"));
         let records = poll_until(&mut source, 1);
         assert_eq!(
-            &*records[0].topic,
+            &*records[0].text("__source.remote").unwrap(),
             at.ip().to_string(),
             "a record carries its sender's address"
         );
@@ -2506,8 +2511,8 @@ fn elastic_fluent_bit_ships_a_line_it_tails() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A request of many small actions is held to what answering them holds, not to its body: one too large to answer is
-/// refused `413` before it is read.
+/// A request of many small actions is limited by the room its answer takes, not by its body's size: one whose answer
+/// is too large is refused `413`, and none of it is taken.
 #[test]
 fn a_bulk_request_too_large_to_answer_is_refused() {
     let at = free_loopback();
@@ -2516,7 +2521,7 @@ fn a_bulk_request_too_large_to_answer_is_refused() {
     let (status, named, refused) = elastic(at, "POST", "/logs/_bulk", BEARER, deletes.as_bytes());
     assert_eq!((status, named), (413, true), "{refused}");
     assert!(
-        refused["error"]["reason"].as_str().unwrap().contains("fewer actions"),
+        refused["error"]["reason"].as_str().unwrap().contains("fewer records"),
         "{refused}"
     );
     assert!(

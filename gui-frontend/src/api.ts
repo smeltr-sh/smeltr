@@ -797,7 +797,8 @@ export type DestinationDto = {
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      } & OtherKeys)
+      } & OtherKeys &
+      TableChanges)
   | (TlsDto &
       S3Access & {
         id: string;
@@ -818,8 +819,16 @@ export type DestinationDto = {
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      } & OtherKeys)
+      } & OtherKeys &
+      TableChanges)
 );
+
+/** Whether a table destination creates its missing table, and adds the record's new fields to it as columns. Absent
+ * is on: the config names one only to turn it off. */
+export interface TableChanges {
+  autoCreate?: boolean;
+  evolveSchema?: boolean;
+}
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open
  * struct holds that none of its fields declares. Absent `otherKeys` is `column`: all of them in one column, named
@@ -1843,6 +1852,8 @@ export interface LookupColumnsResult {
   ok: boolean;
   errors: ApiError[];
   columns?: string[];
+  /** Each column with the type its values are guessed to have, as a table's `fields` types it. */
+  guessed?: { name: string; type: string }[];
   commit?: string;
 }
 

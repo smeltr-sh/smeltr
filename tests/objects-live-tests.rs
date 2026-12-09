@@ -342,6 +342,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -574,6 +575,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     let name = queue.rsplit('/').next().unwrap();
@@ -586,7 +588,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
+    assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
@@ -663,6 +665,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -670,7 +673,10 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     let records = read(source.as_mut(), 2);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/in/2024-01.log"));
+    assert_eq!(
+        crate::harness::object_of(&records[0]),
+        format!("{bucket}/in/2024-01.log")
+    );
 
     source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
@@ -768,6 +774,7 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built")
 }
@@ -816,7 +823,10 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
     let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{container}/in/a b.log"));
+    assert_eq!(
+        crate::harness::object_of(&records[0]),
+        format!("{container}/in/a b.log")
+    );
 
     source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
@@ -948,13 +958,14 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
 
     let records = read(source.as_mut(), 3);
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
-    assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
+    assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
     drop(source);
@@ -1013,6 +1024,7 @@ fn listing_source(
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
@@ -1024,7 +1036,10 @@ fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u
     let records = read(source, want.len());
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
-    assert!(records.iter().all(|r| &*r.topic == topic), "{records:?}");
+    assert!(
+        records.iter().all(|r| crate::harness::object_of(r) == topic),
+        "{records:?}"
+    );
 
     source.commit(&records.ids).expect("committed");
 }
@@ -1283,6 +1298,7 @@ fn sftp_source(
         &subjects,
         &sftp_secrets(),
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");

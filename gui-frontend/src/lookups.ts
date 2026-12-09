@@ -105,6 +105,12 @@ export function typeOf(fields: Typed | undefined, name: string): TypeKey {
   return field ? typeKey(dtoToDataType(field.type, name)) : 'variant';
 }
 
+/** `fields` with each of `guessed` added whose name `fields` does not type, so a type already chosen is kept. */
+export function withGuesses(fields: Typed | undefined, guessed: Typed): Typed {
+  const own = fields ?? [];
+  return [...own, ...guessed.filter((g) => !own.some((f) => f.name === g.name))];
+}
+
 /** `fields` with `name` typed `key`. A `variant` is the type of a name `fields` leaves out, so it is left out. */
 export function typed(fields: Typed | undefined, name: string, key: TypeKey): Typed {
   const rest = (fields ?? []).filter((f) => f.name !== name);

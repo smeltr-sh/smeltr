@@ -257,12 +257,11 @@ pub async fn list_branches(
             .into_iter()
             .filter(|b| b.name != git::MAIN_BRANCH)
         {
-            let changed = git::changed_files(&repo, &summary.name)?;
+            let (base, changed) = git::branch_changes(&repo, &summary.name)?;
             let touches: Vec<String> = changed.iter().map(|c| c.path.clone()).collect();
             if !sees_all(&access, touches.iter().map(String::as_str)) {
                 continue;
             }
-            let base = git::branch_base(&repo, &summary.name)?;
             let change = git::read_change(&repo, &summary.name)?.map(ChangeOut::from);
             let push = remote.as_ref().map(|_| {
                 match failures

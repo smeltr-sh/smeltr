@@ -4,7 +4,7 @@
 
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
+    FileRow, Layout, ParquetFormat, Partition, Partitioner, Refused, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
@@ -147,6 +147,7 @@ enum Answer {
     Conflict,
     Transient,
     Unknown,
+    Unfit,
 }
 
 #[derive(Default)]
@@ -197,6 +198,7 @@ impl Committer for Recording {
             Answer::Conflict => Err(CommitError::Conflict),
             Answer::Transient => Err(CommitError::Transient("the catalog is away".into())),
             Answer::Unknown => Err(CommitError::Unknown("the answer was lost".into())),
+            Answer::Unfit => Err(CommitError::Unfit("another writer changed the table".into())),
         }
     }
 }
@@ -290,8 +292,11 @@ struct Table {
 
 fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     FileConfig {
-        format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
-        partitioner,
+        layout: Layout {
+            format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
+            partitioner,
+        },
+        reopen: None,
         commit_interval: INTERVAL,
         max_file_bytes: 64 * 1024 * 1024,
         take_bytes: smeltr::io::files::TAKE_BYTES,
@@ -598,7 +603,7 @@ fn a_commit_forced_by_the_records_held_is_logged() {
 #[test]
 fn codecs_larger_than_the_share_leave_the_commit_at_the_share() {
     let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.format = Arc::new(HeavyCodecLines(10 * three_first_batches()));
+    c.layout.format = Arc::new(HeavyCodecLines(10 * three_first_batches()));
     the_second_batch_forces_the_commit(c);
 }
 
@@ -764,6 +769,231 @@ fn a_commit_transient_past_stall_after_fails_the_destination_and_leaves_no_finis
 }
 
 #[test]
+fn files_unfit_for_the_table_fail_the_destination_at_once_and_the_rows_again_are_written_as_reopening_gives() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    let format = c.layout.format.clone();
+    c.reopen = Some(Box::new(move || {
+        let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
+        Ok(Layout {
+            format: format.clone(),
+            partitioner,
+        })
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    assert!(t.deliver(1, &partitioned_rows(&schema, &["apple"])).is_empty());
+
+    let error = t.error_within(DEADLINE).expect("the destination fails");
+    assert!(
+        error.message.contains("another writer changed the table"),
+        "{}",
+        error.message
+    );
+    assert_eq!(t.commits().len(), 1, "an unfit commit is not tried again");
+    assert_eq!(t.objects(), Vec::<String>::new(), "the unfit file is deleted");
+
+    assert!(t.deliver(2, &partitioned_rows(&schema, &["apple"])).is_empty());
+    assert_eq!(t.completed(1), [2]);
+    assert!(
+        t.commits()[1][0].path.starts_with("data/k=a/"),
+        "{}",
+        t.commits()[1][0].path
+    );
+}
+
+#[test]
+fn a_batch_the_table_no_longer_fits_is_refused_nothing_and_sent_again_in_the_layout_reading_it_again_gives() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.layout.format = Arc::new(UnfitLines);
+    c.reopen = Some(Box::new(|| {
+        Ok(Layout {
+            format: Arc::new(Lines),
+            partitioner: Arc::new(Unpartitioned),
+        })
+    }));
+    let mut t = table(c, &[Answer::Ok]);
+    let rows = rows(&schema, &["a", "b"]);
+
+    assert!(t.deliver(1, &rows).is_empty(), "no row is refused");
+    let error = t.error_within(DEADLINE).expect("the destination fails");
+    assert!(
+        error.message.contains("another writer changed the table"),
+        "{}",
+        error.message
+    );
+    assert!(t.commits().is_empty());
+
+    assert!(t.deliver(2, &rows).is_empty());
+    assert_eq!(t.completed(1), [2]);
+    assert_eq!(t.commits().len(), 1);
+}
+
+#[test]
+fn after_a_failed_read_of_the_table_each_batch_fails_without_a_file_until_a_read_succeeds() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let format = c.layout.format.clone();
+    c.reopen = Some(Box::new(move || match counted.fetch_add(1, Ordering::Relaxed) {
+        0 | 1 => Err("the table cannot be read".to_string()),
+        _ => Ok(Layout {
+            format: format.clone(),
+            partitioner: Arc::new(Unpartitioned),
+        }),
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    let rows = rows(&schema, &["a"]);
+    assert!(t.deliver(1, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("the unfit commit fails the destination");
+
+    assert!(t.deliver(2, &rows).is_empty());
+    let error = t
+        .error_within(DEADLINE)
+        .expect("the second failed read fails the batch");
+    assert!(error.message.contains("could not be read again"), "{}", error.message);
+    assert_eq!(t.objects(), Vec::<String>::new(), "no file is written meanwhile");
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    assert!(t.deliver(3, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("a batch prepared before the read is sent again");
+    assert!(t.deliver(4, &rows).is_empty());
+    assert_eq!(t.completed(1), [4]);
+    assert_eq!(t.commits().len(), 2);
+}
+
+#[test]
+fn a_batch_handed_over_after_one_its_generation_failed_on_is_not_written() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.layout.format = Arc::new(Lines);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    // Read again, the table takes no row the first time, and every row the second.
+    c.reopen = Some(Box::new(move || {
+        let format: Arc<dyn FileFormat> = match counted.fetch_add(1, Ordering::Relaxed) {
+            0 => Arc::new(UnfitLines),
+            _ => Arc::new(Lines),
+        };
+        Ok(Layout {
+            format,
+            partitioner: Arc::new(Unpartitioned),
+        })
+    }));
+    let mut t = table(c, &[Answer::Unfit, Answer::Ok]);
+    let rows = rows(&schema, &["a"]);
+    assert!(t.deliver(1, &rows).is_empty());
+    t.error_within(DEADLINE)
+        .expect("the unfit commit fails the destination");
+
+    assert!(t.deliver(2, &rows).is_empty());
+    crate::harness::wait_for("the table to be read again", DEADLINE, || {
+        (reads.load(Ordering::Relaxed) == 2).then_some(())
+    })
+    .unwrap();
+    assert!(t.deliver(3, &rows).is_empty());
+    t.error_within(DEADLINE).expect("batch 2 fails the destination");
+
+    assert!(t.deliver(4, &rows).is_empty());
+    assert_eq!(t.completed(1), [4], "batch 3 was taken back with its generation");
+}
+
+#[test]
+fn rows_an_encoder_still_holds_when_the_table_is_read_again_open_no_file_in_its_new_layout() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.layout.format = Arc::new(SlowUnlessUnfit);
+    let opened = Arc::new(AtomicBool::new(false));
+    let watched = opened.clone();
+    c.reopen = Some(Box::new(move || {
+        Ok(Layout {
+            format: Arc::new(Watched(watched.clone())),
+            partitioner: Arc::new(ByFirstChar),
+        })
+    }));
+    let mut t = table(c, &[Answer::Ok]);
+    // The one encoder writes `apple` slowly, with `banana` waiting behind it, as `unfit` reaches the writer.
+    for (batch, text) in [(1, "apple"), (2, "banana"), (3, "unfit")] {
+        assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
+    }
+
+    t.error_within(DEADLINE).expect("the unfit batch fails the destination");
+    assert!(!opened.load(Ordering::Relaxed), "no file opened in the new layout");
+    assert!(t.deliver(4, &partitioned_rows(&schema, &["apple"])).is_empty());
+    assert_eq!(t.completed(1), [4]);
+    assert!(opened.load(Ordering::Relaxed));
+}
+
+/// Partitions as `Unpartitioned`, but once armed, holds each row until `open` says to go on.
+struct Gated {
+    armed: AtomicBool,
+    open: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Partitioner for Gated {
+    fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
+        if self.armed.load(Ordering::Relaxed) {
+            self.open.lock().recv().expect("the test lets the row go on");
+        }
+        Unpartitioned.partition(row)
+    }
+}
+
+#[test]
+fn rows_admitted_before_the_table_is_reopened_are_not_written_in_its_new_layout() {
+    let schema = raw_schema();
+    let (go, open) = std::sync::mpsc::channel();
+    let gated = Arc::new(Gated {
+        armed: AtomicBool::new(false),
+        open: Mutex::new(open),
+    });
+    let mut c = config(&schema, gated.clone());
+    let format = c.layout.format.clone();
+    c.reopen = Some(Box::new(move || {
+        let partitioner: Arc<dyn Partitioner> = Arc::new(ByFirstChar);
+        Ok(Layout {
+            format: format.clone(),
+            partitioner,
+        })
+    }));
+    let t = table(c, &[Answer::Unfit, Answer::Ok]);
+    assert!(t.d.send(1, &partitioned_rows(&schema, &["apple"])).unwrap().is_empty());
+    gated.armed.store(true, Ordering::Relaxed);
+
+    std::thread::scope(|scope| {
+        // Admitted in the old layout, and handed over only after the failure that reopened the table was polled.
+        let late = scope.spawn(|| t.d.send(2, &partitioned_rows(&schema, &["avocado"])));
+        crate::harness::wait_for("the unfit commit to fail the destination", DEADLINE, || {
+            t.d.poll_completions().err()
+        })
+        .unwrap();
+        gated.armed.store(false, Ordering::Relaxed);
+        go.send(()).unwrap();
+        assert!(late.join().unwrap().unwrap().is_empty());
+    });
+
+    let error = crate::harness::wait_for("the late batch to fail the destination", DEADLINE, || {
+        t.d.poll_completions().err()
+    })
+    .unwrap();
+    assert!(error.message.contains("read again"), "{}", error.message);
+    assert!(
+        t.d.send(3, &partitioned_rows(&schema, &["avocado"]))
+            .unwrap()
+            .is_empty()
+    );
+    crate::harness::wait_for("the batch sent again to commit", DEADLINE, || {
+        (t.commits().len() == 2).then_some(())
+    })
+    .unwrap();
+    let paths: Vec<String> = t.commits().concat().into_iter().map(|f| f.path).collect();
+    assert!(paths[1..].iter().all(|p| p.starts_with("data/k=a/")), "{paths:?}");
+}
+
+#[test]
 fn a_destination_that_fails_deletes_its_closed_files_side_by_side() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
@@ -900,7 +1130,7 @@ fn each_part_is_written_on_its_own_schema() {
     let raw = raw_schema();
     let text = text_schema();
     let mut c = config(&raw, Arc::new(ByPartDigit));
-    c.format = Arc::new(ParquetFormat::new(
+    c.layout.format = Arc::new(ParquetFormat::new(
         vec![raw.clone(), text.clone()],
         Compression::None.into(),
     ));
@@ -933,7 +1163,7 @@ fn a_row_not_of_its_parts_schema_or_of_a_part_with_no_schema_is_refused_at_deliv
     let raw = raw_schema();
     let text = text_schema();
     let mut c = config(&raw, Arc::new(ByPartDigit));
-    c.format = Arc::new(ParquetFormat::new(
+    c.layout.format = Arc::new(ParquetFormat::new(
         vec![raw.clone(), text.clone()],
         Compression::None.into(),
     ));
@@ -983,6 +1213,61 @@ fn the_configured_attributes_reach_every_uploaded_file() {
     assert_eq!(got, attributes);
 }
 
+/// Takes no row: another writer changed its table.
+struct UnfitLines;
+
+impl FileFormat for UnfitLines {
+    fn admit(&self, _row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, Refused> {
+        Err(Refused::Unfit("another writer changed the table".into()))
+    }
+
+    fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
+        Box::new(LineEncoder::default())
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
+/// As `SlowLines`, but takes no row whose value starts with `u`: another writer changed its table.
+struct SlowUnlessUnfit;
+
+impl FileFormat for SlowUnlessUnfit {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
+        match row.value.starts_with(b"u") {
+            true => Err(Refused::Unfit("another writer changed the table".into())),
+            false => SlowLines.admit(row, partition),
+        }
+    }
+
+    fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
+        SlowLines.open(partition)
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
+/// As `Lines`, noting when it opens a file.
+struct Watched(Arc<AtomicBool>);
+
+impl FileFormat for Watched {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
+        Lines.admit(row, partition)
+    }
+
+    fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
+        self.0.store(true, Ordering::Relaxed);
+        Lines.open(partition)
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
+    }
+}
+
 /// Each row's value as a line, buffered whole until taken.
 struct Lines;
 
@@ -1012,7 +1297,7 @@ struct LineEncoder {
 }
 
 impl FileFormat for HeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 
@@ -1032,7 +1317,7 @@ impl FileFormat for HeavyCodecLines {
 }
 
 impl FileFormat for SlowHeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 
@@ -1053,7 +1338,7 @@ impl FileFormat for SlowHeavyCodecLines {
 }
 
 impl FileFormat for Lines {
-    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, Refused> {
         Ok(FileRow::Line(row.value.clone()))
     }
 
@@ -1067,7 +1352,7 @@ impl FileFormat for Lines {
 }
 
 impl FileFormat for SlowLines {
-    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, Refused> {
         Lines.admit(row, partition)
     }
 
@@ -1126,7 +1411,7 @@ impl FileEncoder for LineEncoder {
 fn a_format_other_than_parquet_writes_its_own_bytes() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(Lines);
+    c.layout.format = Arc::new(Lines);
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &rows(&schema, &["one", "two"])).is_empty());
@@ -1156,7 +1441,7 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
 fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_written() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(SHARE / 2));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE / 2));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
@@ -1177,7 +1462,7 @@ fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_wr
 fn the_codec_of_the_file_being_written_counts_against_the_room() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(SHARE * 3 / 10));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE * 3 / 10));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     let texts = ["a-1", "b-1", "c-1", "d-1", "a-2", "b-2", "c-2", "d-2"];
@@ -1195,7 +1480,7 @@ fn the_codec_of_the_file_being_written_counts_against_the_room() {
 fn a_room_under_its_codecs_grows_to_hold_them() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(HeavyCodecLines(SHARE / 2 + 1));
+    c.layout.format = Arc::new(HeavyCodecLines(SHARE / 2 + 1));
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &partitioned_rows(&schema, &["a-1"])).is_empty());
     t.d.finish();
@@ -1210,7 +1495,7 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     let share = 1024 * 1024 * 1024;
-    c.format = Arc::new(SlowHeavyCodecLines(share * 2 / 5));
+    c.layout.format = Arc::new(SlowHeavyCodecLines(share * 2 / 5));
     c.commit_interval = LONG;
     // So one encoder's rows make one file.
     c.max_file_bytes = share;
@@ -1237,7 +1522,7 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
 fn a_file_larger_than_one_part_reads_back_whole() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(Lines);
+    c.layout.format = Arc::new(Lines);
     let mut t = table(c, &[]);
     // Forty mebibytes of lines: one take of the encoder's output fills several parts.
     let texts: Vec<String> = (0..40u8)
@@ -1275,7 +1560,7 @@ fn a_file_larger_than_one_part_reads_back_whole() {
 fn a_compressed_file_is_finished_by_its_written_size() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(smeltr::io::lines::LineFormat::new(
+    c.layout.format = Arc::new(smeltr::io::lines::LineFormat::new(
         smeltr::io::settings::ObjectFormat::Ndjson,
         smeltr::io::settings::Compression::Gzip(smeltr::io::settings::GzipLevel::Igzip(
             smeltr::io::settings::IgzipLevel::DEFAULT,
@@ -1300,7 +1585,7 @@ fn a_compressed_file_is_finished_by_its_written_size() {
 fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(SlowLines);
+    c.layout.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
     c.encoders = 3;
     let mut t = sharing(c, &[], 1024 * 1024 * 1024);
@@ -1347,7 +1632,7 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
 fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(SlowLines);
+    c.layout.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
     c.stall_after = Duration::from_secs(1);
     c.encoders = encoders;
