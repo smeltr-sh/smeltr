@@ -145,7 +145,7 @@ pub(crate) fn gather_source<'a>(
         let rows: Vec<u32> = records.iter().map(|r| r.row).collect();
         return from.gather(pool, &rows);
     }
-    let mut field = FieldBuilder::new(name, data_type.clone());
+    let mut field = FieldBuilder::new(name, data_type.clone(), 0);
     for (at, r) in records.into_iter().enumerate() {
         let Some(from) = r.chunk.source_column(name) else {
             field.push(pool, Meta::Null);
@@ -258,7 +258,7 @@ impl SourceColumn {
     ) -> SourceColumn {
         let home = HOME.with(Arc::clone);
         let mut home = home.lock();
-        let mut field = FieldBuilder::new(name, data_type);
+        let mut field = FieldBuilder::new(name, data_type, 0);
         values.for_each(|value| field.push(&mut home, value));
         field.finish(&mut home)
     }
@@ -295,6 +295,8 @@ struct FieldBuilder {
     name: &'static str,
     data_type: DataType,
     rows: usize,
+    /// The number of rows the field reserves room for once its rows hold more than one value.
+    room: usize,
     /// The value of every row so far, while they share one, and whether its text is held as its lossy text.
     same: Option<(Option<Scalar>, bool)>,
     each: Option<Each>,
@@ -308,11 +310,12 @@ enum Each {
 }
 
 impl FieldBuilder {
-    fn new(name: &'static str, data_type: DataType) -> FieldBuilder {
+    fn new(name: &'static str, data_type: DataType, room: usize) -> FieldBuilder {
         FieldBuilder {
             name,
             data_type,
             rows: 0,
+            room,
             same: None,
             each: None,
             repaired: Vec::new(),
@@ -360,8 +363,8 @@ impl FieldBuilder {
     fn spill(&mut self, pool: &mut BufferPool, row: usize) {
         let (same, repaired) = self.same.take().expect("a value to spill");
         self.each = Some(match self.data_type.var_type() {
-            Some(var) => Each::Var(StrBuilder::growing_with(pool, var, row, 0)),
-            None => Each::Fixed(Vec::with_capacity(row)),
+            Some(var) => Each::Var(StrBuilder::growing_with(pool, var, row.max(self.room), 0)),
+            None => Each::Fixed(Vec::with_capacity(row.max(self.room))),
         });
         for at in 0..row {
             self.put(pool, at, Meta::of(same.as_ref(), false));
@@ -444,7 +447,7 @@ impl RecordChunkBuilder {
             raw,
             fields: fields
                 .iter()
-                .map(|(name, ty)| FieldBuilder::new(name, ty.clone()))
+                .map(|(name, ty)| FieldBuilder::new(name, ty.clone(), rows))
                 .collect(),
         }
     }
@@ -914,8 +917,15 @@ mod tests {
     fn a_builder_reserves_what_the_last_chunk_took() {
         let rows: Vec<(&[u8], &[u8], i64)> = (0..100).map(|i| (&[b'x'; 100][..], &b"t"[..], i)).collect();
         drop(poll(&rows));
-        let next = RecordChunkBuilder::new(FIELDS, 0);
+        let mut next = RecordChunkBuilder::new(FIELDS, 0);
         assert!(next.held() >= 100 * 100, "{}", next.held());
+        next.push(&[b"x"], &[Meta::Str(b"t"), Meta::I64(0)]);
+        next.push(&[b"x"], &[Meta::Str(b"t"), Meta::I64(1)]);
+        let offsets = next.fields[1].charged();
+        assert!(
+            offsets >= 100 * size_of::<Option<i64>>(),
+            "the builder does not reserve room for its offsets: {offsets}"
+        );
     }
 
     /// A chunk's `held` is what its columns' allocations hold, its source fields' among them, and a builder's what
