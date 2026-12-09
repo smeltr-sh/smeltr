@@ -582,8 +582,8 @@ pub struct SqlSource<D: Driver> {
     /// The grant of `account` that holds the pending rows. `None` while a statement runs: it is handed
     /// to the driver and comes back with the answer.
     held: Option<MemoryGrant>,
-    /// Its place in line for room past its reserve, from a poll that got none until that poll's rows are read. Handed
-    /// to the driver with `held`.
+    /// The claim that holds the source's place in line for room past its reserve, from a poll that got none until that
+    /// poll's rows are read. Handed to the driver with `held`.
     claim: Option<Claim>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.

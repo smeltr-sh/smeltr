@@ -1234,8 +1234,8 @@ mod tests {
         assert_eq!(bank.borrowed(), 20, "the rest of the bank is the other's");
     }
 
-    /// A queue's share is its reserve and an equal part of what may be borrowed among the queues that borrow. It paces
-    /// the budget, and no take goes past it.
+    /// A queue's share is its reserve and an equal part of what may be borrowed among the queues that borrow. It bounds
+    /// what the queue holds, and no take goes past it.
     #[test]
     fn a_queues_share_is_an_equal_part_of_what_may_be_borrowed_and_bounds_its_takes() {
         let bank = MemoryBank::new(20);

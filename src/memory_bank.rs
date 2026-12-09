@@ -23,8 +23,9 @@
 //! 4. An account borrows at most its share: an equal part of what may be borrowed, split among the accounts that want
 //!    to borrow now, those that hold borrowed bytes or have a claim waiting. A grant past its share gets no room.
 //! 5. A grant refused room past its reserve never waits holding borrowed bytes. Its taker gives back what it holds and
-//!    takes a [`Claim`] for what it needs. Claims hold nothing while they wait, and are served oldest first, each whole.
-//!    While one waits, nothing is borrowed but by the oldest.
+//!    takes a [`Claim`] for what it needs. A claim holds nothing of the bank until it is the oldest and the room for all
+//!    it still lacks is free, then holds that room. Claims are served oldest first, each whole. While a claim waits,
+//!    only the oldest claim borrows.
 //! 6. A grant of more than its account's reserve and all it may borrow could never fit, and is [`TooLarge`].
 //!
 //! A grant taken whole holds no turn. It holds what it took until it is dropped.
@@ -87,8 +88,8 @@ impl BankState {
         self.borrowable(capacity) / borrowers.max(1)
     }
 
-    /// How much of `bytes` `grant` of `account` takes of the reserve now: all the reserve has left while its turn is
-    /// free or `grant`'s, else none.
+    /// How much of `bytes` `grant` of `account` takes of the reserve now: all the reserve has left while the reserve's
+    /// turn is free or `grant`'s, otherwise none.
     fn of_reserve(&self, account: u64, grant: u64, bytes: usize) -> usize {
         let account = self
             .accounts
@@ -100,7 +101,7 @@ impl BankState {
         }
     }
 
-    /// Whether `borrowed` more bytes are free to borrow, ignoring shares and claims.
+    /// Returns whether `borrowed` more bytes are free to borrow, ignoring shares and claims.
     fn free(&self, borrowed: usize, capacity: usize) -> bool {
         borrowed <= self.borrowable(capacity).saturating_sub(self.borrowed)
     }
@@ -196,10 +197,10 @@ impl std::error::Error for TooLarge {}
 /// Why a grant could not grow past its account's reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// It never could.
+    /// The grant could never fit.
     TooLarge(TooLarge),
-    /// Not now: its account is at its share, the bank has no room, or a claim waits. Its taker takes a [`Claim`] for
-    /// `need`, what the grant would have held in all.
+    /// The grant does not fit now: its account is at its share, the bank has no room, or a claim waits. Its taker
+    /// takes a [`Claim`] for `need`, what the grant would have held in all.
     NoRoom { need: usize },
 }
 
@@ -233,7 +234,7 @@ impl MemoryAccount {
         }
     }
 
-    /// A claim of nothing yet, in line behind every claim made before it (rule 5).
+    /// Returns a claim of nothing yet, in line behind every claim made before it (rule 5).
     pub(crate) fn claim(self: &Arc<Self>) -> Claim {
         let id = self.bank.state.lock().id();
         Claim {
@@ -255,7 +256,7 @@ impl MemoryAccount {
         self.reserve + self.bank.state.lock().borrowable(self.bank.capacity)
     }
 
-    /// What it keeps for itself.
+    /// Returns the account's reserve.
     pub(crate) fn reserve(&self) -> usize {
         self.reserve
     }
@@ -410,7 +411,7 @@ impl MemoryGrant {
         part
     }
 
-    /// Lets go of the reserve's turn, where it holds it.
+    /// Lets go of the reserve's turn, when it holds it.
     fn done_growing(&mut self) {
         let bank = &self.account.bank;
         let mut state = bank.state.lock();
@@ -437,7 +438,8 @@ pub(crate) struct Claim {
 
 impl Claim {
     /// Waits, holding nothing else of the bank, until the claim holds `need` bytes of room in all: once it is the
-    /// oldest claim waiting and the bank has room for the rest whole. Err when `need` could never fit.
+    /// oldest claim waiting and the bank has room for all the bytes it still lacks, whole. Err when `need` could never
+    /// fit.
     pub(crate) async fn wait(&mut self, need: usize) -> Result<(), TooLarge> {
         let bank = self.account.bank.clone();
         loop {
@@ -470,7 +472,7 @@ impl Claim {
         }
     }
 
-    /// Fills its room to `need` if it is the oldest claim waiting and there is room, whole; else waits in line.
+    /// Fills its room to `need` if it is the oldest claim waiting and there is room for it whole; otherwise it waits in line.
     fn try_fill(&mut self, need: usize) -> Result<bool, TooLarge> {
         let bank = &self.account.bank;
         let account = self.account.id;

@@ -232,8 +232,8 @@ impl UreqFetch {
             if read == 0 {
                 break;
             }
-            // Taken before the body grows by it. The source holds one grant, so its reserve is always free to it, and
-            // only room past the reserve can be refused.
+            // The grant grows before the body does. The source holds one grant, so its reserve is always free, and only
+            // room past the reserve can be refused.
             let more = HELD_PER_BYTE * read;
             if !held
                 .try_grow_from(claim.as_mut(), more)
@@ -407,7 +407,8 @@ struct Poller<A, F> {
     fetch: F,
     /// What its answers hold: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
-    /// Its place in line for room past its reserve, from an answer that got none until the request is answered again.
+    /// The claim that holds the source's place in line for room past its reserve, from a request that got none until it
+    /// is answered again.
     claim: Option<Claim>,
     interval: Duration,
     /// When the next poll may start.

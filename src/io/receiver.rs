@@ -2812,7 +2812,7 @@ impl Held {
                             target: "sources",
                             subject = %self.remote,
                             "a connection is closed: what it holds and its next read need {need} bytes, more than the \
-                             receiver keeps for itself, and the worker has no room for the rest now"
+                             receiver's reserve, and the worker has no room for the rest now"
                         );
                         return Err(Closed);
                     }

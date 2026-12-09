@@ -1148,7 +1148,10 @@ pub(crate) mod tests {
         let bank = MemoryBank::new(4 * one.size() + 100);
         let source = bank.open(0);
         let mut payload = source.grant();
-        assert!(payload.try_grow(100).unwrap(), "the payload borrows all there is");
+        assert!(
+            payload.try_grow(100).unwrap(),
+            "the payload did not borrow all there is"
+        );
         let captures = Arc::new(with_room());
         captures.charge_to(&bank, 4 * one.size());
         let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);

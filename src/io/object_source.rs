@@ -1108,7 +1108,7 @@ fn fetch(
             });
         shared.release();
         match cut {
-            // Read again from its start, once it has room, sending none of the records it sent already.
+            // Read again from its start, once it has room, sending none of the records it already sent.
             Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
                 Ok(()) => sent.restart(),
                 Err(stop) => break Err(stop),
@@ -1374,7 +1374,8 @@ struct Waiting {
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
     reading: MemoryGrant,
-    /// Its place in line for room past the reserve, from a read that got none until its object is read whole.
+    /// The claim that holds the source's place in line for room past its reserve, from a read that got none until its
+    /// object is read whole.
     claim: Option<Claim>,
 }
 
