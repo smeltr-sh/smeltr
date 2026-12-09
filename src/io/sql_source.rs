@@ -65,15 +65,11 @@ pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String>
     let mut attempt = held.attempt();
     let bytes = rows.rows.iter().map(|row| self::held(row)).sum();
     match attempt.grant.try_grow_from(attempt.claim.as_mut(), bytes) {
-        Ok(true) => {
+        Ok(()) => {
             attempt.answered();
             Ok(rows)
         }
-        Ok(false) => {
-            let need = attempt.grant.bytes() + bytes;
-            Err(attempt.refuse(Refused::NoRoom { need }))
-        }
-        Err(e) => Err(attempt.refuse(Refused::TooLarge(e))),
+        Err(refused) => Err(attempt.refuse(refused)),
     }
 }
 
@@ -919,12 +915,10 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
                 let held = self.held.as_mut().expect(NOT_RUNNING);
-                if !held
-                    .try_grow_from(self.claim.as_mut(), sorting)
-                    .map_err(|e| too_many(&e))?
-                {
-                    return Err(Failed::NoRoom {
-                        need: held.bytes() + sorting,
+                if let Err(refused) = held.try_grow_from(self.claim.as_mut(), sorting) {
+                    return Err(match refused {
+                        Refused::TooLarge(e) => too_many(&e).into(),
+                        no_room => no_room.into(),
                     });
                 }
                 let mut new: Vec<&str> = pending.entries.iter().map(|e| e.item.as_str()).collect();
@@ -1092,9 +1086,7 @@ impl<D: Driver + 'static> SqlSource<D> {
     /// Waits in line for `need` bytes in all, holding nothing else of the sources' bank, so the next poll runs at once
     /// with room for what this one could not hold (`Claim`). Blocking: the source reads on a thread of its own.
     fn wait_for_room(&mut self, need: usize) {
-        let claim = self.claim.get_or_insert_with(|| self.account.claim());
-        if let Err(e) = claim.wait_blocking(need) {
-            self.claim = None;
+        if let Err(e) = self.account.wait_blocking(&mut self.claim, need) {
             let said = match self.config.mode {
                 Mode::Comparing { .. } => too_many(&e),
                 _ => too_large(&e),

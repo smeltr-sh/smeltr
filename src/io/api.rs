@@ -24,7 +24,7 @@ use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceR
 use crate::io::http::said;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -134,6 +134,15 @@ impl From<IoError> for Unanswered {
     }
 }
 
+impl From<Refused> for Unanswered {
+    fn from(refused: Refused) -> Unanswered {
+        match refused {
+            Refused::TooLarge(e) => Unanswered::Failed(IoError::transient(format!("the answer is too large: {e}"))),
+            Refused::NoRoom { need } => Unanswered::NoRoom { need },
+        }
+    }
+}
+
 /// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
 /// large as the answer, copied as it is handed over to the reader.
 const HELD_PER_BYTE: usize = 2;
@@ -234,15 +243,7 @@ impl UreqFetch {
             }
             // The grant grows before the body does. The source holds one grant, so its reserve is always free, and only
             // room past the reserve can be refused.
-            let more = HELD_PER_BYTE * read;
-            if !held
-                .try_grow_from(claim.as_mut(), more)
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?
-            {
-                return Err(Unanswered::NoRoom {
-                    need: held.bytes() + more,
-                });
-            }
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * read)?;
             body.extend_from_slice(&piece[..read]);
         }
         Ok(Answer { status, headers, body })
@@ -496,9 +497,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             Err(Unanswered::NoRoom { need }) => {
                 drop(held);
                 // Waits in line holding nothing else of the sources' bank, so the next ask has room for the body.
-                let claim = self.claim.get_or_insert_with(|| self.account.claim());
-                if let Err(e) = claim.wait_blocking(need) {
-                    self.claim = None;
+                if let Err(e) = self.account.wait_blocking(&mut self.claim, need) {
                     return self.pacer.failed(format!("the answer is too large: {e}"), None);
                 }
                 return;
@@ -791,13 +790,7 @@ mod tests {
         fn ask(&mut self, url: &str, held: &mut MemoryGrant, claim: &mut Option<Claim>) -> Result<Answer, Unanswered> {
             self.asked.lock().push(url.to_string());
             let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
-            let more = HELD_PER_BYTE * answer.body.len();
-            if !held
-                .try_grow_from(claim.as_mut(), more)
-                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?
-            {
-                return Err(Unanswered::NoRoom { need: more });
-            }
+            held.try_grow_from(claim.as_mut(), HELD_PER_BYTE * answer.body.len())?;
             Ok(answer)
         }
     }

@@ -37,7 +37,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant, Refused};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1442,17 +1442,16 @@ impl Shared {
                         return Err(Stop::ReaderGone);
                     }
                     let Waiting { reading, claim, .. } = &mut *waiting;
-                    if reading
-                        .try_grow_from(claim.as_mut(), bytes)
-                        .map_err(|e| Stop::from(e.to_string()))?
-                    {
-                        return Ok(());
-                    }
-                    // Past its reserve it never waits holding what it took (`memory_bank`, rule 5): it gives back all
-                    // but the records it queued, which its reader takes meanwhile, and is read again.
-                    if reading.bytes() + bytes > self.reading.reserve() {
-                        let besides = usize::try_from(waiting.held() - waiting.bytes).unwrap_or(usize::MAX);
-                        return Err(Stop::NoRoom { need: besides + bytes });
+                    match reading.try_grow_from(claim.as_mut(), bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(Refused::TooLarge(e)) => return Err(Stop::from(e.to_string())),
+                        // Past its reserve it never waits holding what it took (`memory_bank`, rule 5): it gives back
+                        // all but the records it queued, which its reader takes meanwhile, and is read again.
+                        Err(Refused::NoRoom { need }) if need > self.reading.reserve() => {
+                            let besides = usize::try_from(waiting.held() - waiting.bytes).unwrap_or(usize::MAX);
+                            return Err(Stop::NoRoom { need: besides + bytes });
+                        }
+                        Err(Refused::NoRoom { .. }) => {}
                     }
                 }
                 runtime.block_on(async {

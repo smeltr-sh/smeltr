@@ -286,6 +286,16 @@ impl MemoryAccount {
         }
     }
 
+    /// Waits until `claim`, made now if it is `None`, holds `need` bytes of room. Err when `need` could never fit,
+    /// and `claim` is then `None`.
+    pub(crate) fn wait_blocking(self: &Arc<Self>, claim: &mut Option<Claim>, need: usize) -> Result<(), TooLarge> {
+        let waited = claim.get_or_insert_with(|| self.claim()).wait_blocking(need);
+        if waited.is_err() {
+            *claim = None;
+        }
+        waited
+    }
+
     /// Returns a claim of nothing yet, in line behind every claim made before it (rule 5).
     pub(crate) fn claim(self: &Arc<Self>) -> Claim {
         let id = self.bank.state.lock().id();
@@ -360,31 +370,29 @@ impl MemoryGrant {
         loop {
             let mut freed = std::pin::pin!(bank.freed.notified());
             freed.as_mut().enable();
-            if self.try_grow_from(claim.as_deref_mut(), bytes)? {
-                return Ok(());
+            match self.try_grow_from(claim.as_deref_mut(), bytes) {
+                Err(Refused::NoRoom { need }) if need <= self.account.reserve => freed.await,
+                grown => return grown,
             }
-            let need = self.bytes() + bytes;
-            if need > self.account.reserve {
-                return Err(Refused::NoRoom { need });
-            }
-            freed.await;
         }
     }
 
-    /// [`MemoryGrant::try_grow`], taking what `claim` was granted first.
+    /// [`MemoryGrant::try_grow`], taking what `claim` was granted first. Refused for no room now, it needs what it
+    /// holds and `bytes`.
     ///
     /// # Panics
     /// When `claim` is of another account.
-    pub(crate) fn try_grow_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<bool, TooLarge> {
-        let Some(claim) = claim else {
-            return self.try_grow(bytes);
-        };
-        let from_room = bytes.min(claim.room.bytes());
+    pub(crate) fn try_grow_from(&mut self, claim: Option<&mut Claim>, bytes: usize) -> Result<(), Refused> {
+        let from_room = claim.as_ref().map_or(0, |claim| bytes.min(claim.room.bytes()));
         if !self.try_grow(bytes - from_room)? {
-            return Ok(false);
+            return Err(Refused::NoRoom {
+                need: self.bytes() + bytes,
+            });
         }
-        self.join(claim.room.split(from_room));
-        Ok(true)
+        if let Some(claim) = claim {
+            self.join(claim.room.split(from_room));
+        }
+        Ok(())
     }
 
     /// Takes `bytes` more if there is room now: from its account's reserve while the reserve's turn is free or its own,
@@ -842,7 +850,7 @@ mod tests {
         assert!(first.try_fill(60).unwrap(), "70 are free: a's claim is granted whole");
         let mut payload = a.grant();
         assert!(
-            payload.try_grow_from(Some(&mut first), 60).unwrap(),
+            payload.try_grow_from(Some(&mut first), 60).is_ok(),
             "out of the claim's room"
         );
         assert_eq!(bank.borrowed(), 50, "the room moved, nothing more was borrowed");
