@@ -486,6 +486,23 @@ impl DestinationKind {
         }
     }
 
+    /// Why a table destination cannot write `records`, with the setting at fault when there is one: they are not one
+    /// record, which a table's one schema needs, or a table created of that record cannot take its `partitionBy`.
+    /// `None` when it can, and for any other destination.
+    pub(crate) fn table_refusal(&self, records: &Records) -> Option<(Option<&'static str>, String)> {
+        let mut all = records.values();
+        let record = all.next()?;
+        let partitions = match self {
+            DestinationKind::Iceberg(c) => crate::io::iceberg::table::partition_refusal(c, record),
+            DestinationKind::Delta(c) => crate::io::delta::table::partition_refusal(c, record),
+            _ => return None,
+        };
+        if all.any(|t| t != record) {
+            return Some((None, crate::io::table::MIXED_RECORDS.into()));
+        }
+        partitions.map(|why| (Some("partitionBy"), why))
+    }
+
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
         match self {
@@ -626,7 +643,7 @@ impl SplunkHecDestinationConfig {
     }
 }
 
-/// An Iceberg table in a REST catalog. The route's record is the table's schema; a missing table is created.
+/// An Iceberg table in a REST catalog. The route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct IcebergDestinationConfig {
     /// The catalog's base address, before `/v1`.
@@ -651,10 +668,29 @@ pub struct IcebergDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
+}
+
+/// What a table destination may change of its table. When the table needs a change the destination may not make, the
+/// destination refuses to start and says what the table lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableChanges {
+    /// Whether the destination creates the table from the route's record when the table is missing.
+    pub auto_create: bool,
+    /// Whether the destination adds a column for each field of the record that the table lacks.
+    pub evolve_schema: bool,
+}
+
+impl TableChanges {
+    /// Every change allowed: the destination's default.
+    pub const ALL: TableChanges = TableChanges {
+        auto_create: true,
+        evolve_schema: true,
+    };
 }
 
 /// A Delta table at a path in S3, committed by adding the next entry to its `_delta_log` only where none is. The
-/// route's record is the table's schema; a missing table is created.
+/// route's record is the table's schema.
 #[derive(Clone, Debug)]
 pub struct DeltaDestinationConfig {
     /// The table's root, `s3://bucket/path`. Empty when the table is reached through `unity_catalog`, which gives its
@@ -677,6 +713,7 @@ pub struct DeltaDestinationConfig {
     pub file_interval: std::time::Duration,
     /// What the table holds of an object's other keys.
     pub other_keys: OtherKeys,
+    pub changes: TableChanges,
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.

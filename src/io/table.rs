@@ -93,18 +93,28 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// The one record every route writing here writes. A table has one schema.
+/// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
+pub(crate) const NOT_CREATED: &str =
+    "the table does not exist, and `auto-create` is off. Create the table, or turn on `auto-create`";
+
+/// Why a table lacking the record's `columns` is not written: its destination may not change its schema
+/// (`TableChanges::evolve_schema`).
+pub(crate) fn not_evolved(columns: &[String]) -> String {
+    format!(
+        "the record has fields the table has no columns for: {}. `evolve schema` is off, so remove those fields from \
+         the pipeline, add the columns to the table, or turn on `evolve schema`",
+        columns.join(", ")
+    )
+}
+
+/// Why compile refuses a table destination whose routes write different records.
+pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
+
+/// The one record every route writing to this table writes, which compile guarantees by refusing a table whose routes
+/// write different records. Err when no route writes to it.
 pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
-    let mut found: Option<&DataType> = None;
-    for record in records.into_iter().flatten().map(|(_, record)| record) {
-        match found {
-            Some(first) if first != record => {
-                return Err("the routes writing here write different records, and a table has one schema".into());
-            }
-            _ => found = Some(record),
-        }
-    }
-    found.ok_or_else(|| "no route writes here, so there is no record to write".into())
+    (records.and_then(|r| r.values().next()))
+        .ok_or_else(|| "no route writes here, so there is no record to write".into())
 }
 
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open

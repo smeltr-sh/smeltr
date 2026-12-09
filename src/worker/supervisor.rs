@@ -868,7 +868,6 @@ impl Supervisor {
             if stopping && let Some(held) = runtime.as_mut() {
                 window.progress.extend(held::take_ledger(
                     &mut held.gathered.progress,
-                    heartbeat::LEDGER_PER_HEARTBEAT,
                     PROGRESS_BYTES_PER_HEARTBEAT,
                 ));
             }
@@ -2791,6 +2790,7 @@ mod tests {
     use crate::worker::tests::invited;
     use crate::worker::tests::ledger_entries;
     use crate::worker::tests::progress_of;
+    use crate::worker::tests::progress_weighing;
     use crate::worker::tests::receiver_into_elasticsearch;
     use crate::worker::tests::recording_runtime;
     use crate::worker::tests::repo;
@@ -4086,7 +4086,15 @@ mod tests {
     #[test]
     fn a_beat_carries_progress_up_to_its_cap_and_keeps_what_the_leader_has_not_taken() {
         let supervisor = supervisor_for(temp_dir("progress-cap"));
-        let cap = heartbeat::LEDGER_PER_HEARTBEAT;
+        // Entries with 1,000-byte items, more than the cap holds.
+        let wide = |entries: usize, cursor: &str| {
+            let mut p = progress_of("a", entries, cursor);
+            for e in &mut p.progress.added {
+                e.item = format!("{:x>1000}", e.item);
+            }
+            p
+        };
+        let many = PROGRESS_BYTES_PER_HEARTBEAT / 1000;
         let inbox = child::RuntimeInbox::default();
         *inbox.report.lock() = Some(child::RuntimeReport {
             state: child::RuntimeState {
@@ -4094,18 +4102,20 @@ mod tests {
                 ..Default::default()
             },
             gathered: child::Gathered {
-                progress: vec![progress_of("a", cap - 1, "a1"), progress_of("a", 3, "a2")],
+                progress: vec![wide(many, "a1"), wide(3, "a2")],
                 ..Default::default()
             },
         });
         supervisor.absorb(&inbox);
 
         let sent = supervisor.next_beat(false);
-        assert_eq!(
-            ledger_entries(&sent.progress),
-            cap,
-            "a beat did not carry up to its cap"
+        let carried = ledger_entries(&sent.progress);
+        assert!(
+            (PROGRESS_BYTES_PER_HEARTBEAT / 1100..many).contains(&carried),
+            "a beat carried {carried} of {many} entries of about a KiB, past or far short of its cap"
         );
+        let json = serde_json::to_vec(&sent.progress).unwrap().len();
+        assert!(json <= PROGRESS_BYTES_PER_HEARTBEAT, "{json} bytes");
         assert_eq!(sent.single_worker, vec![source_key("a"), source_key("b")]);
 
         // More arrives from the runtime, and the beat is not answered: the next carries the same again.
@@ -4122,7 +4132,7 @@ mod tests {
         // Answered, the next carries only what is left.
         supervisor.window_answered();
         let rest = supervisor.next_beat(false).progress;
-        assert_eq!(ledger_entries(&rest), 3);
+        assert_eq!(ledger_entries(&rest), many + 3 + 1 - carried);
         assert_eq!(rest.last().unwrap().progress.cursor.as_deref(), Some("a3"));
     }
 
@@ -4346,7 +4356,7 @@ mod tests {
 
         *supervisor.runtime.lock() = Some(child::RuntimeReport {
             gathered: child::Gathered {
-                progress: vec![progress_of("a", held::BACKLOG_FULL, "a1")],
+                progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
                 ..Default::default()
             },
             ..Default::default()
@@ -4356,8 +4366,8 @@ mod tests {
         assert_eq!(frames(2)[1], r#"{"kind":"backlogged","full":true}"#);
 
         // Drained to between the marks: still full.
-        let entries = held::BACKLOG_EASED + 1;
-        supervisor.runtime.lock().as_mut().unwrap().gathered.progress = vec![progress_of("a", entries, "a1")];
+        supervisor.runtime.lock().as_mut().unwrap().gathered.progress =
+            vec![progress_weighing("a", held::BACKLOG_EASED + 1)];
         assert!(!supervisor.route_backlog(Some(&mut handle)));
         supervisor.runtime.lock().as_mut().unwrap().gathered.progress.clear();
         assert!(!supervisor.route_backlog(Some(&mut handle)));
@@ -4369,7 +4379,7 @@ mod tests {
 
         // What the owed window took waits for the leader too.
         supervisor.owed.lock().window = Some(Window {
-            progress: vec![progress_of("a", held::BACKLOG_FULL, "a1")],
+            progress: vec![progress_weighing("a", held::BACKLOG_FULL)],
             ..Default::default()
         });
         assert!(!supervisor.route_backlog(Some(&mut handle)));

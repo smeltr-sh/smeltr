@@ -545,8 +545,8 @@ pub struct HeartbeatRequest {
     /// be given its hold. Empty from a worker running none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
-    /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first. The
-    /// ledger entries across every source are capped at [`LEDGER_PER_HEARTBEAT`]; the rest ride the next beat.
+    /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first, up to
+    /// `worker::report::PROGRESS_BYTES_PER_HEARTBEAT` bytes of JSON; the rest ride the next beat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<SourceProgress>,
     /// What this worker saw of its data since the leader last acknowledged any ([`StreamReport`]). Absent from a
@@ -561,10 +561,6 @@ pub struct HeartbeatRequest {
     pub streams_window: Option<u64>,
     pub threads: Vec<ThreadHeartbeat>,
 }
-
-/// How many ledger entries, added and removed, one heartbeat carries. At [`MAX_LEDGER_ITEM`] and
-/// [`MAX_LEDGER_ENTRY`] apiece that is about 11 MB, inside [`HEARTBEAT_BODY_LIMIT`] beside a full batch of logs.
-pub(crate) const LEDGER_PER_HEARTBEAT: usize = 8192;
 
 /// The longest name a ledger keeps for one item: S3's and Azure's longest key.
 pub(crate) const MAX_LEDGER_ITEM: usize = 1024;

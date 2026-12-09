@@ -135,6 +135,10 @@
             "prs": [1369]
           },
           {
+            "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
+            "prs": [1388]
+          },
+          {
             "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
             "prs": [1390]
           }
@@ -291,6 +295,18 @@
           {
             "text": "A Prometheus destination now takes a number written as text, such as `\"1.5\"` or `\"NaN\"`, as an OTLP destination does. It also takes `aggregationTemporality` by name, such as `AGGREGATION_TEMPORALITY_CUMULATIVE`. Before, it refused both. Where an OTLP destination expects a number, it now takes a `duration` and reads its microseconds, as a Prometheus destination does. Before, it refused the row.",
             "prs": [1392]
+          },
+          {
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "prs": [1385]
+          },
+          {
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "prs": [1388]
+          },
+          {
+            "text": "Iceberg and Delta destinations have two new switches under Table: auto-create, which creates a missing table, and evolve schema, which adds a column for each field the table lacks. Both are on, as before. With auto-create off, a destination refuses to start until its table exists. With evolve schema off, it never changes the table's columns, and refuses to start while the record has a field the table lacks, naming each missing column. Partition by and other keys have moved under Table too.",
+            "prs": [1425]
           }
         ]
       },
