@@ -303,7 +303,7 @@
           {@const d = dictionary}
           {@const dict = includeSampled && d.sampled ? d.sampled : d.compiled}
           <ChipPicker kind="columns" align="left" bind:open={exportOpen}>
-            {#snippet face()}Export mapping ▾{/snippet}
+            {#snippet face()}Export Elasticsearch mapping ▾{/snippet}
             {#snippet children()}
               <div class="export">
                 {#if d.sampled}<label class="inline-checkbox">

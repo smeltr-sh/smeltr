@@ -171,14 +171,19 @@ test('the guide folds on a click, but not on a click on its links', async ({ pag
 });
 
 test('a visitor cannot export a pipeline, which the demo has no file for', async ({ page }) => {
-  const refused = async () => {
-    const exportButton = page.getByRole('button', { name: 'Export', exact: true });
-    await expect(exportButton).toBeDisabled();
-    await expect(exportButton).toHaveAttribute('data-why', 'Not in the demo');
-  };
-  await open(page, '#/build/pipelines/panos-traffic');
-  await refused();
-  await page.goto(`${base}#/build/pipelines`);
+  await open(page, '#/build/pipelines');
   await page.getByRole('button', { name: 'More actions for panos-traffic' }).click();
-  await refused();
+  const exportButton = page.getByRole('button', { name: 'Export', exact: true });
+  await expect(exportButton).toBeDisabled();
+  await expect(exportButton).toHaveAttribute('data-why', 'Not in the demo');
+});
+
+test("a pipeline's Fields menu exports its Elasticsearch mapping", async ({ page }) => {
+  await open(page, '#/build/pipelines/panos-traffic');
+  await page
+    .locator('.output-bar')
+    .getByText(/^Fields/)
+    .click();
+  await page.getByRole('button', { name: 'Export Elasticsearch mapping ▾' }).click();
+  await expect(page.getByRole('button', { name: 'Copy as Elasticsearch mapping' })).toBeVisible();
 });
