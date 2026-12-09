@@ -228,10 +228,11 @@
               </td>
               <td class="row-actions">
                 <RowMenu label="More actions for {p.name || p.id}">
-                  <button
+                  <Button
                     type="button"
                     class="pick"
-                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</button
+                    disabled={NOT_IN_DEMO}
+                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
                   >
                   {#if !readOnly && areas.length > 1}
                     <button

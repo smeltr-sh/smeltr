@@ -530,7 +530,7 @@ struct KeyValue {
 
 /// The messages `walk` reads, by what each field holds: those every signal shares, and its own.
 #[derive(Clone, Copy)]
-enum Kind<S> {
+pub(crate) enum Kind<S> {
     Signal(S),
     Resource,
     Scope,
@@ -541,7 +541,7 @@ enum Kind<S> {
 }
 
 /// A signal's own messages, as `walk` reads them.
-trait Shape: Copy + Sized + 'static {
+pub(crate) trait Shape: Copy + Sized + 'static {
     /// Every message of the signal.
     const ALL: &'static [Self];
     fn size(self) -> usize;
@@ -557,7 +557,7 @@ trait Shape: Copy + Sized + 'static {
 
 /// How a repeated number is written on the wire.
 #[derive(Clone, Copy)]
-enum Number {
+pub(crate) enum Number {
     Varint,
     Fixed64,
 }
@@ -588,6 +588,14 @@ impl<S: Shape> Kind<S> {
     }
 }
 
+/// The bytes `message`, of shape `shape`, holds once decoded, besides its own struct, counted from its wire form
+/// without decoding it.
+pub(crate) fn held<S: Shape>(message: &[u8], shape: S) -> Result<usize, String> {
+    let mut size = 0;
+    walk(message, Kind::Signal(shape), 0, &mut size)?;
+    Ok(size)
+}
+
 /// Prost's own limit, past which it refuses a body.
 const MAX_DEPTH: usize = 100;
 
@@ -602,20 +610,29 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
     let mut met = 0u64;
     while !message.is_empty() {
         let (tag, wire) = decode_key(&mut message).map_err(|e| e.to_string())?;
-        // A repeated number's vector takes eight bytes for each, and as much again of spare room at most.
         let number = match kind {
             Kind::Signal(s) => s.numbers(tag),
             _ => None,
         };
-        let numbers = |n: usize| 16 * n * usize::from(number.is_some());
+        let bit = 1 << tag.min(63);
+        // A repeated number's vector takes eight bytes for each and as much again of spare room at most, and a vector of
+        // one number takes room for four: sixteen more, counted once for each vector.
+        let numbers = |n: usize, met: &mut u64| match number {
+            Some(_) if n > 0 => {
+                let first = *met & bit == 0;
+                *met |= bit;
+                16 * n + 16 * usize::from(first)
+            }
+            _ => 0,
+        };
         let skip = match wire {
             WireType::Varint => {
                 decode_varint(&mut message).map_err(|e| e.to_string())?;
-                *size = size.saturating_add(numbers(1));
+                *size = size.saturating_add(numbers(1, &mut met));
                 0
             }
             WireType::SixtyFourBit => {
-                *size = size.saturating_add(numbers(1));
+                *size = size.saturating_add(numbers(1, &mut met));
                 8
             }
             WireType::ThirtyTwoBit => 4,
@@ -628,8 +645,8 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
                 let (field, rest) = message.split_at(len);
                 if let Some((inner, repeated)) = kind.field(tag) {
                     if repeated {
-                        let first = met & (1 << tag.min(63)) == 0;
-                        met |= 1 << tag.min(63);
+                        let first = met & bit == 0;
+                        met |= bit;
                         let slots = if first { 4 } else { 2 };
                         *size = size.saturating_add(slots * inner.size());
                     }
@@ -641,7 +658,7 @@ fn walk<S: Shape>(mut message: &[u8], kind: Kind<S>, depth: usize, size: &mut us
                         Some(Number::Fixed64) => field.len() / 8,
                         None => 0,
                     };
-                    *size = size.saturating_add(numbers(count));
+                    *size = size.saturating_add(numbers(count, &mut met));
                 }
                 message = rest;
                 0

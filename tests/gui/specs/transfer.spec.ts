@@ -54,6 +54,11 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
     rows: [0],
   });
 
+  // A pipeline is exported from the Pipelines list, beside Import; its editor has no Export.
+  await goto(admin, leader, '#/build/pipelines/firewall');
+  await expect(admin.getByRole('button', { name: 'Raw JSON' })).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Export', exact: true })).toHaveCount(0);
+
   await goto(admin, leader, '#/build/pipelines');
   await admin
     .getByRole('row', { name: /Firewall/ })

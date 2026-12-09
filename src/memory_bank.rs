@@ -404,7 +404,7 @@ impl MemoryGrant {
     }
 
     /// Lets go of whichever turns it holds.
-    fn done_growing(&mut self) {
+    pub(crate) fn done_growing(&mut self) {
         self.let_go(true, true);
     }
 

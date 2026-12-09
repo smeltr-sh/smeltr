@@ -24,8 +24,8 @@
   <ol>
     <li>Open <strong>Build → Pipelines</strong>.</li>
     <li>
-      Select <strong>Export</strong> on the pipeline's row, or in the pipeline editor. The dialog lists
-      what the file will hold.
+      In the pipeline's row, open ⋯ and select <strong>Export</strong>. The dialog lists what the
+      file will hold.
     </li>
     <li>
       To include the routes that run the pipeline, with their sources and destinations, turn on
