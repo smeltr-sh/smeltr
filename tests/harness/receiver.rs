@@ -461,6 +461,7 @@ pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(smeltr::io::receiver::INBOX_BYTES),
+        &super::ledgers(),
     )
     .expect("opens")
 }

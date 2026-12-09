@@ -514,7 +514,12 @@ impl Run<'_> {
             db: self.db.clone(),
             dialect: self.case.dialect,
         };
-        self.source = SqlSource::new(driver, self.config.clone(), &MemoryBank::new(0));
+        self.source = SqlSource::new(
+            driver,
+            self.config.clone(),
+            &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql-fuzz"),
+        );
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -598,7 +603,12 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     let mut run = Run {
         rng,
         coverage,
-        source: SqlSource::new(driver, config.clone(), &MemoryBank::new(0)),
+        source: SqlSource::new(
+            driver,
+            config.clone(),
+            &MemoryBank::new(0),
+            &crate::io::ledger::tests::folder("sql-fuzz"),
+        ),
         config,
         db,
         next_id: 1,

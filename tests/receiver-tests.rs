@@ -69,6 +69,7 @@ fn open_on(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets, capa
         &subjects,
         secrets,
         &smeltr::memory_bank::MemoryBank::new(capacity),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }

@@ -80,6 +80,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -181,6 +182,7 @@ fn okta(org: String) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }
@@ -516,6 +518,7 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens");
 
@@ -582,6 +585,7 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens");
     fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
@@ -626,6 +630,7 @@ fn signed_in(
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }

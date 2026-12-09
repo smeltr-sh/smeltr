@@ -78,6 +78,7 @@ fn receiver(port: u16) -> Box<dyn Source> {
         &subjects,
         &secrets,
         &smeltr::memory_bank::MemoryBank::new(0),
+        &crate::harness::ledgers(),
     )
     .expect("opens")
 }

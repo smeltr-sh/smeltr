@@ -1,13 +1,15 @@
 //! The leader's own periodic work, due whether or not a worker heartbeats or a person reads anything.
 
 use super::{
-    AppState, PRUNE_PROGRESS_EVERY, capture, catalog, cut_over_if_due, forget, pack_repo, prune_source_progress,
+    AppState, PRUNE_PROGRESS_EVERY, capture, forget, pack_repo, prune_source_progress, registry::cut_over_if_due,
+    warnings::catalog,
 };
+use crate::core::time::now_millis;
 
 /// Runs [`tick`] once a heartbeat interval, for as long as the leader runs.
 pub async fn run(state: AppState) {
     loop {
-        tick(&state, super::warnings::now_millis()).await;
+        tick(&state, now_millis()).await;
         tokio::time::sleep(crate::startup_config::leader_heartbeat_interval()).await;
     }
 }

@@ -39,6 +39,8 @@ use super::tests::{Fault, Table, str_col};
 use super::*;
 use crate::core::buffer::BufferPool;
 use crate::core::column::Column;
+use crate::core::time::now_millis;
+use crate::format::bytes_text::BytesForm;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::log::{FileAction, Name, file_key};
@@ -65,6 +67,12 @@ const COVERED: &[&str] = &[
     "type open struct",
     "new table",
     "existing table",
+    "auto-create off",
+    "auto-create refused",
+    "evolve schema off",
+    "evolve schema refused",
+    "new key added",
+    "new key refused",
     "narrowed byte",
     "narrowed short",
     "narrowed integer",
@@ -949,7 +957,7 @@ impl Defaulting {
                 }
                 Kind::Binary => {
                     let v: &[u8] = rng.pick(&[&[][..], &[0, 255][..], &[0xab][..]]);
-                    let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
+                    let hex = BytesForm::Hex.text(v);
                     (format!("X'{hex}'"), Arc::new(BinaryArray::from(vec![v])))
                 }
             }
@@ -1407,36 +1415,10 @@ fn column(rng: &mut Rng, pool: &mut BufferPool, t: &DataType, rows: usize) -> Op
     Some(column)
 }
 
-/// `s` with `URLEncoder`'s escapes undone.
-fn url_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hex = [bytes.next()?, bytes.next()?];
-                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-            }
-            b => out.push(b),
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// A URI path's escapes undone.
-fn uri_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
+/// Returns `s` with its percent escapes undone, and each `+` read as a space when `plus` is true, as `URLEncoder`
+/// writes `+`. `None` when an escape is bad or the bytes are not UTF-8.
+fn decoded(s: &str, plus: bool) -> Option<String> {
+    String::from_utf8(crate::ops::webops::percent_decode(s.as_bytes(), plus, false)?).ok()
 }
 
 /// The table's state as its actions replay.
@@ -1486,6 +1468,8 @@ struct Run {
     record: DataType,
     other_keys: OtherKeys,
     partition_by: Vec<String>,
+    /// What the writer may change of the table.
+    changes: TableChanges,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
     history: BTreeMap<i64, Vec<u8>>,
@@ -1519,6 +1503,18 @@ fn run(seed: u64) -> Result<(), String> {
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let record = record(&mut rng, &other_keys);
     let partition_by = partition_by(&mut rng, &record, &other_keys);
+    // Drawn apart too.
+    let mut apart = Rng::seeded(seed.rotate_left(17));
+    let changes = TableChanges {
+        auto_create: !apart.chance(5),
+        evolve_schema: !apart.chance(5),
+    };
+    if !changes.auto_create {
+        reach("auto-create off");
+    }
+    if !changes.evolve_schema {
+        reach("evolve schema off");
+    }
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
@@ -1528,6 +1524,7 @@ fn run(seed: u64) -> Result<(), String> {
         record,
         other_keys,
         partition_by,
+        changes,
         committer: None,
         history: BTreeMap::new(),
         checked: BTreeSet::new(),
@@ -1564,10 +1561,41 @@ fn run(seed: u64) -> Result<(), String> {
         }
         run.harvest()?;
     }
+    run.key_arrives()?;
     run.finish()
 }
 
 impl Run {
+    /// Under `each`, a row brings a key no column holds: the writer adds its column, or with `evolve schema` off refuses
+    /// the row and commits nothing.
+    fn key_arrives(&mut self) -> Result<(), String> {
+        let DataType::Struct(fields, true) = &self.record else {
+            return Ok(());
+        };
+        let before = self.latest();
+        let Some(committer) = self.committer.as_mut().filter(|_| self.other_keys == OtherKeys::Each) else {
+            return Ok(());
+        };
+        let mut widened = fields.clone();
+        widened.push(("zz_new_key".into(), DataType::Variant));
+        match committer.widen(&DataType::Struct(widened, true)) {
+            Ok(_) if self.changes.evolve_schema && committer.schema.fields.iter().any(|f| f.name == "zz_new_key") => {
+                reach("new key added")
+            }
+            Err(why) if !self.changes.evolve_schema && why.contains("has no columns for: zz_new_key.") => {
+                if self.latest() != before {
+                    return Err(format!("refusing a new key ({why}) appended commits"));
+                }
+                reach("new key refused");
+            }
+            Ok(_) => return Err("a new key added its column with evolve schema off".into()),
+            // Another writer's change refuses any row first.
+            Err(why) if why.starts_with("another ") => {}
+            Err(why) => return Err(format!("a new key was refused: {why}")),
+        }
+        self.harvest()
+    }
+
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
         let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
@@ -1723,7 +1751,7 @@ impl Run {
                     m["configuration"]["delta.enableInCommitTimestamps"] = json!("true");
                 }
                 if let Some(info) = action.get_mut("commitInfo") {
-                    info["inCommitTimestamp"] = json!(now_ms() + ahead);
+                    info["inCommitTimestamp"] = json!(now_millis() + ahead);
                 }
             }
         }
@@ -1768,10 +1796,37 @@ impl Run {
             matches!(s.metadata.property("delta.columnMapping.mode"), Some("name" | "id"))
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
+        let missing = self.load().is_err();
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = self.table.open_with(&self.record, &by, &self.other_keys);
+        let opened = (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes);
         self.harvest()?;
         match opened {
+            // A table it may not change keeps its log, and one it may not create is refused for that.
+            _ if missing && !self.changes.auto_create => {
+                let Err(why) = opened else {
+                    return Err("the writer opened a missing table with auto-create off".into());
+                };
+                if self.latest() != before {
+                    return Err(format!("refusing a missing table ({why}) appended commits"));
+                }
+                // A record Parquet cannot hold is refused first.
+                if why.contains("`auto-create` is off") {
+                    reach("auto-create refused");
+                }
+                self.committer = None;
+                Ok(false)
+            }
+            Ok(_) if !missing && !self.changes.evolve_schema && self.latest() != before => {
+                Err("the writer changed the table's schema with evolve schema off".into())
+            }
+            Err(why) if why.contains("`evolve schema` is off") => {
+                if self.changes.evolve_schema {
+                    return Err(format!("refused for evolve schema, which is on: {why}"));
+                }
+                reach("evolve schema refused");
+                self.committer = None;
+                Ok(false)
+            }
             Ok(_) if no_max && self.latest() != before => {
                 Err("the writer gave a new column an id in a table without maxColumnId".to_string())
             }
@@ -1975,9 +2030,9 @@ impl Run {
                 let value = match value {
                     NULL_PARTITION if text == NULL_PARTITION => text.clone(),
                     NULL_PARTITION => String::new(),
-                    value => url_decode(value).unwrap_or_default(),
+                    value => decoded(value, true).unwrap_or_default(),
                 };
-                if url_decode(name).as_deref() != Some(column.name.as_str()) || value != *text {
+                if decoded(name, true).as_deref() != Some(column.name.as_str()) || value != *text {
                     return Err(format!("the directory {segment} is not {}={text:?}", column.name));
                 }
             }
@@ -2108,7 +2163,7 @@ impl Run {
         let rng = &mut self.rng;
         let mut lines = vec![json!({"commitInfo": {"operation": "WRITE", "engineInfo": OTHER}})];
         if snapshot.in_commit_timestamps() {
-            let now = now_ms();
+            let now = now_millis();
             lines[0]["commitInfo"]["inCommitTimestamp"] =
                 json!(snapshot.in_commit_timestamp.map_or(now, |t| now.max(t + 1)));
         }
@@ -2203,7 +2258,7 @@ impl Run {
             5 if !self.other_files.is_empty() => {
                 reach("other remove");
                 let path = self.other_files.remove(rng.below(self.other_files.len()));
-                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_ms(), "dataChange": true}}));
+                lines.push(json!({"remove": {"path": path, "deletionTimestamp": now_millis(), "dataChange": true}}));
             }
             6 => {
                 reach("other checkpointInterval");
@@ -2727,7 +2782,7 @@ impl Run {
                         *added.entry(key.clone()).or_default() += 1;
                         if let Some(expected) = self.ours.get(&key) {
                             let add: Value = serde_json::from_str(json.get()).unwrap();
-                            if uri_decode(&key).as_deref() != Some(expected.relative.as_str()) {
+                            if decoded(&key, false).as_deref() != Some(expected.relative.as_str()) {
                                 return Err(format!("commit {version} adds {key}, not {}", expected.relative));
                             }
                             if add["partitionValues"] != expected.partition_values {

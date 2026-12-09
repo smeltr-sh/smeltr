@@ -1,8 +1,10 @@
-# syntax=docker/dockerfile:1
+# No `# syntax=` line: it would fetch the Dockerfile frontend from Docker Hub when it builds, by a tag that moves,
+# which puts a frontend nobody chose into the build.
+# This file uses `ADD --checksum`, so the engine's built-in frontend must be Dockerfile 1.6 or later.
 # The stages split so that nothing which compiled the binary ships with it.
 
 # ---- frontends: what the binary embeds (tools/frontends.json), built as `just` builds them --------------------
-FROM node:26-bookworm-slim AS frontends
+FROM node:26.13.1-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS frontends
 WORKDIR /src
 COPY gui-frontend/package.json gui-frontend/package-lock.json gui-frontend/
 COPY website/package.json website/package-lock.json website/

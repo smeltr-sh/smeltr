@@ -1658,6 +1658,35 @@ pub(crate) enum OtherKeysDto {
     Each,
 }
 
+/// What a table destination may change of its table: `autoCreate`, create it when missing, and `evolveSchema`, add a
+/// column for each field of the record that the table lacks. Each is on unless the config sets it to `false`, and the
+/// config names it only then.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TableChangesDto {
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    auto_create: bool,
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    evolve_schema: bool,
+}
+
+fn on() -> bool {
+    true
+}
+
+fn is_on(b: &bool) -> bool {
+    *b
+}
+
+impl TableChangesDto {
+    pub(crate) fn to_plan(self) -> crate::io::settings::TableChanges {
+        crate::io::settings::TableChanges {
+            auto_create: self.auto_create,
+            evolve_schema: self.evolve_schema,
+        }
+    }
+}
+
 /// The largest file an object destination puts in its bucket, compressed.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -2517,6 +2546,21 @@ pub(super) fn is_logs(signal: &Signal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table destination's switches are on unless the file turns one off, and a file names one only when off.
+    #[test]
+    fn a_table_change_is_on_unless_turned_off_and_written_only_when_off() {
+        let read = |json: &str| serde_json::from_str::<TableChangesDto>(json).unwrap();
+        let on = read("{}");
+        assert_eq!(on.to_plan(), crate::io::settings::TableChanges::ALL);
+        assert_eq!(
+            serde_json::to_string(&read(r#"{"autoCreate":true,"evolveSchema":true}"#)).unwrap(),
+            "{}"
+        );
+        let off = read(r#"{"evolveSchema":false}"#);
+        assert!(off.to_plan().auto_create && !off.to_plan().evolve_schema);
+        assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"evolveSchema":false}"#);
+    }
 
     /// A postgres source as an earlier build stored it: every field it has, in the order it writes them.
     const STORED_POSTGRES: &str = r#"{"id":"pg","type":"postgres","host":"db.internal",PORT"database":"auth","user":"reader","password":{"secret":"pg","version":2},"tls":"disable","query":"SELECT id FROM events","mode":{"type":"everyPoll"},"fields":[{"name":"id","type":"i64"}],"pollIntervalSecs":120,"batch":100}"#;

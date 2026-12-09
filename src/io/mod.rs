@@ -46,7 +46,7 @@ mod http_api;
 pub mod http_post;
 pub mod iceberg;
 pub mod kafka;
-mod ledger;
+pub(crate) mod ledger;
 pub mod line_breaker;
 pub mod lines;
 pub mod listing;
@@ -84,7 +84,7 @@ pub mod sql_source;
 pub mod sqs;
 pub mod storage_queue;
 mod stored;
-mod table;
+pub(crate) mod table;
 pub mod trust;
 pub mod values;
 mod vended;
@@ -97,13 +97,15 @@ pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
 
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share. A
+/// source that keeps a ledger keeps it in `ledgers`, a folder on the worker's disk.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
     sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
+    ledgers: &std::path::Path,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     let tls = source.tls.as_ref();
@@ -113,7 +115,7 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources, ledgers),
         SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
@@ -121,11 +123,13 @@ pub fn build_source(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
                 sources,
+                ledgers,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
                 sources,
+                ledgers,
             ))),
         },
     }

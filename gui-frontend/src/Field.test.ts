@@ -35,7 +35,7 @@ async function signInAs(areas: Record<string, string>) {
 }
 
 function input(
-  marks: { required?: boolean; optional?: boolean; help?: string } = {},
+  marks: { required?: boolean; optional?: boolean; help?: string; overriddenBy?: string } = {},
 ): HTMLInputElement {
   field = mount(Field, {
     target,
@@ -122,5 +122,15 @@ describe('a required or optional field', () => {
   it('leaves a field that is neither as it was', () => {
     input({ help: 'The name a route uses.' });
     expect(target.querySelector('.pop')!.textContent).toBe('The name a route uses.');
+  });
+});
+
+describe('a field a pipeline can override', () => {
+  it('says in its help which field overrides it, for a row', () => {
+    input({ required: true, overriddenBy: '__destination.topic' });
+    // The markup wraps the sentence; a browser shows its line breaks as spaces.
+    expect(target.querySelector('.pop')!.textContent!.replace(/\s+/g, ' ')).toBe(
+      'Required. A pipeline that sets __destination.topic on a row overrides this setting for that row. ',
+    );
   });
 });

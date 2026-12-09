@@ -9,6 +9,7 @@
   `shared/`; and the built-ins every grok may name, which no one changes.
 -->
 <script lang="ts">
+  import SearchBox from './SearchBox.svelte';
   import RowMenu from './RowMenu.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
@@ -166,11 +167,10 @@
       <OnlyNotice {narrowing} ids={[...patterns, ...sharedPatterns].map((p) => p.id)} />
 
       <div class="toolbar">
-        <input
-          type="search"
+        <SearchBox
+          bind:query={q}
           placeholder="Search {count(total, 'pattern')}"
-          aria-label="Search patterns"
-          bind:value={q}
+          label="Search patterns"
         />
         <span class="grow"></span>
         {#if !readOnly}
@@ -181,7 +181,7 @@
         {/if}
       </div>
 
-      <table>
+      <table class="readings">
         <thead>
           <tr>
             <th class="name">Name</th>
@@ -192,13 +192,16 @@
         </thead>
         <tbody>
           {#if sharedPatterns.length > 0}
-            <tr class="band"
-              ><th colspan="3">from shared/ &mdash; every group may name these</th></tr
+            <tr class="bandrow"
+              ><td class="whole" colspan="3">from shared/ &mdash; every group may name these</td
+              ></tr
             >
             {#each sharedPatterns as p (p.id)}
               {#if shown(p.id, p.pattern)}
                 <tr class="fixed fromshared">
-                  <td class="name mono">{p.id}</td>
+                  <td class="name mono"
+                    ><span class="shared-dot" title="from shared/"></span>{p.id}</td
+                  >
                   <td class="mono">{p.pattern}</td>
                   <td class="act">
                     <EditInShared hash="#/build/grok" />
@@ -206,7 +209,7 @@
                 </tr>
               {/if}
             {/each}
-            <tr class="band"><th colspan="3">this group</th></tr>
+            <tr class="bandrow"><td class="whole" colspan="3">this group</td></tr>
           {/if}
 
           {#each patterns as p, n (n)}
@@ -278,7 +281,8 @@
             >
           {/if}
 
-          {#if !narrowing.ids}<tr class="band"><th colspan="3">built-in</th></tr>{/if}
+          {#if !narrowing.ids}<tr class="bandrow"><td class="whole" colspan="3">built-in</td></tr
+            >{/if}
           {#each builtins as b (b.id)}
             {#if shown(b.id, b.pattern)}
               <tr class="fixed" title={b.about}>
@@ -312,32 +316,6 @@
 {/if}
 
 <style>
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    padding: 0.25rem 0.5rem;
-    border-bottom: 1px solid var(--border);
-    text-align: left;
-    vertical-align: middle;
-  }
-
-  thead th,
-  .band th {
-    font-size: var(--text-micro);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--dim);
-  }
-
-  .band th {
-    padding-top: 1rem;
-  }
-
   .name {
     width: 14rem;
   }
@@ -360,10 +338,6 @@
   }
 
   /* `shared/`'s own: shown, because a group's grok may name them, and not editable here. */
-  .fromshared td:first-child {
-    border-left: 3px solid oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
-  }
-
   .fromshared td {
     color: var(--dim);
   }
@@ -377,10 +351,6 @@
     gap: 0.6rem;
     align-items: center;
     margin: 1.2rem 0;
-  }
-
-  .toolbar input {
-    width: 16rem;
   }
 
   .grow {

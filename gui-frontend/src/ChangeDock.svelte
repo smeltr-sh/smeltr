@@ -57,7 +57,7 @@
 </script>
 
 {#snippet opens(tab: 'tests' | 'schemas', text: string)}
-  <button type="button" class="link-button" onclick={() => onopen(tab)}>{text}</button>
+  <button type="button" class="link" onclick={() => onopen(tab)}>{text}</button>
 {/snippet}
 
 <div class="dock" bind:clientHeight={height}>

@@ -33,7 +33,7 @@
 {#if more !== undefined}
   <button
     type="button"
-    class="more"
+    class="link dim more"
     onclick={(e) => {
       // Showing the rest is all the click does, inside a row that a click would open or close.
       e.stopPropagation();
@@ -63,17 +63,5 @@
     /* Under a grid of fields, the whole width. */
     grid-column: 1 / -1;
     justify-self: start;
-    border: none;
-    background: none;
-    padding: 0;
-    font: inherit;
-    color: var(--dim);
-    cursor: pointer;
-    text-decoration: underline dotted;
-    text-underline-offset: 0.2em;
-  }
-
-  .more:hover {
-    color: var(--ink);
   }
 </style>
