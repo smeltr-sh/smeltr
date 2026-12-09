@@ -143,48 +143,25 @@ pub(crate) struct SyncState {
     pub(crate) failure: Option<Failure>,
 }
 
-/// Why a sync failed, and the remote's head when the fetch had reached it.
-#[derive(Debug, PartialEq)]
-pub struct SyncFailed {
-    /// The remote's head, when the fetch reached it: a fetch that failed says nothing about the remote's `main`.
-    reached: Option<String>,
-    message: String,
-}
-
-impl SyncFailed {
-    fn unreached(message: impl Into<String>) -> SyncFailed {
-        SyncFailed {
-            reached: None,
-            message: message.into(),
-        }
-    }
-}
-
-impl From<super::Panicked> for SyncFailed {
-    fn from(panicked: super::Panicked) -> SyncFailed {
-        SyncFailed::unreached(String::from(panicked))
-    }
-}
-
 /// One sync: fetch the remote's `main`, trusting the PEM file at `roots`, then follow it. Answers the remote's head,
 /// `None` when it has no `main`.
-pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>, SyncFailed> {
-    let head = fetch(repo, roots, remote).map_err(SyncFailed::unreached)?;
+///
+/// `Err` carries the head when the fetch reached it: a fetch that failed says nothing about the remote's `main`.
+pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>, (Option<String>, String)> {
+    let head = fetch(repo, roots, remote).map_err(|e| (None, e))?;
     let Some(head) = head else {
         // An empty host is given the leader's `main`, and owns it from then on.
-        let main = git::main_head(repo).ok_or(SyncFailed::unreached("this leader has no main to give the remote"))?;
+        let main = git::main_head(repo).ok_or((None, "this leader has no main to give the remote".to_string()))?;
         return match push_branch(repo, remote, git::MAIN_BRANCH, Some(&main), None) {
             Ok(git::Pushed::Done) => Ok(Some(main)),
-            Ok(git::Pushed::Refused) => Err(SyncFailed::unreached(
-                "the remote's main appeared while it was being given ours",
+            Ok(git::Pushed::Refused) => Err((
+                None,
+                "the remote's main appeared while it was being given ours".to_string(),
             )),
-            Err(e) => Err(SyncFailed::unreached(e)),
+            Err(e) => Err((None, e)),
         };
     };
-    let refused = |message: String| SyncFailed {
-        reached: Some(head.clone()),
-        message,
-    };
+    let refused = |e: String| (Some(head.clone()), e);
     // On every sync, not only the one that moves `main`, and for what runs as well as for `main`: a file the start
     // found damaged and removed comes back here, and the fleet may be held on a commit `main` has left.
     fetch_lookup_files(repo, &head, remote).map_err(refused)?;
@@ -940,7 +917,9 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
     };
     let repo = git::repo_path(&state.data_dir);
     let roots = roots_path(&state.data_dir);
-    let synced = blocking(move || sync(&repo, &roots, &remote)).await;
+    let synced = tokio::task::spawn_blocking(move || sync(&repo, &roots, &remote))
+        .await
+        .unwrap_or_else(|e| Err((None, format!("internal error: {e}"))));
     if synced.is_ok() {
         // Retention runs where files arrive, as it does after an upload.
         super::prune_lookups(state).await;
@@ -958,10 +937,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
                 failure: None,
             }
         }
-        Err(SyncFailed {
-            reached: commit,
-            message,
-        }) => {
+        Err((commit, message)) => {
             // A sync that reached the remote's head has heard from the remote, even if it could not follow it.
             if commit.is_some() {
                 held.synced_at = Some(now);
@@ -1813,10 +1789,7 @@ mod tests {
         sync(&repo, roots(), &host.remote()).unwrap();
         let bad = host.commit(&[("groups/standalone/sources.json", b"[{")], "break it");
         for _ in 0..2 {
-            let SyncFailed {
-                reached: commit,
-                message: why,
-            } = sync(&repo, roots(), &host.remote()).unwrap_err();
+            let (commit, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
             assert_eq!(commit.as_deref(), Some(bad.as_str()));
             assert!(why.contains("\"standalone\""), "{why}");
             assert_eq!(git::main_head(&repo).as_deref(), Some(bad.as_str()));
@@ -1825,12 +1798,6 @@ mod tests {
         let mended = host.commit(&LOADS, "mend it");
         assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(mended.clone())));
         assert_eq!(git::deployed(&repo).as_deref(), Some(mended.as_str()));
-    }
-
-    #[test]
-    fn a_panic_during_a_sync_reached_no_head() {
-        let failed = SyncFailed::from(crate::leader::Panicked("internal error: the sync broke".to_string()));
-        assert_eq!(failed, SyncFailed::unreached("internal error: the sync broke"));
     }
 
     /// A group already broken where the fleet runs does not stop the host's fix to another from being followed.
@@ -1945,13 +1912,13 @@ mod tests {
         let repo = leader("lfs");
 
         // Not on the host's LFS server: refused, and the next sync tries again.
-        let why = sync(&repo, roots(), &host.remote()).unwrap_err().message;
+        let (_, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
         assert!(why.contains(&oid) && why.contains("not found"), "{why}");
         assert_ne!(git::main_head(&repo).as_deref(), Some(commit.as_str()));
 
         // Bytes that are not the pointer's: refused, and not kept.
         host.lfs.lock().insert(oid.clone(), b"ip,city\n".to_vec());
-        let why = sync(&repo, roots(), &host.remote()).unwrap_err().message;
+        let (_, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
         assert!(why.contains(&oid), "{why}");
         assert!(!store::path_of(&repo, &oid).exists());
 
@@ -2885,7 +2852,7 @@ mod tests {
         host.commit(&files, "plain");
         let repo = leader("plain");
         let before = git::main_head(&repo);
-        let why = sync(&repo, roots(), &host.remote()).unwrap_err().message;
+        let (_, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
         assert!(why.contains("git-lfs"), "{why}");
         assert_eq!(git::main_head(&repo), before);
     }
@@ -2897,10 +2864,7 @@ mod tests {
         let repo = leader("token");
         let mut remote = host.remote();
         remote.token = Some(Secret::from("wrong".to_string()));
-        let SyncFailed {
-            reached: commit,
-            message: why,
-        } = sync(&repo, roots(), &remote).unwrap_err();
+        let (commit, why) = sync(&repo, roots(), &remote).unwrap_err();
         assert_eq!(commit, None);
         assert!(
             why.contains(&host.url)
@@ -2908,7 +2872,7 @@ mod tests {
             "{why}"
         );
         remote.token = None;
-        let why = sync(&repo, roots(), &remote).unwrap_err().message;
+        let (_, why) = sync(&repo, roots(), &remote).unwrap_err();
         assert!(
             why.ends_with("401 Unauthorized. Set a token that can read this repository, and check the URL"),
             "{why}"
@@ -2943,7 +2907,7 @@ mod tests {
             url,
             ..Host::start("forbidden-host").remote()
         };
-        let why = sync(&leader("forbidden"), roots(), &remote).unwrap_err().message;
+        let (_, why) = sync(&leader("forbidden"), roots(), &remote).unwrap_err();
         assert!(why.ends_with("403"), "{why}");
     }
 
@@ -2976,7 +2940,7 @@ mod tests {
             url: format!("https://localhost:{port}/host.git"),
             ..Host::start("https-host").remote()
         };
-        let why = sync(&repo, roots(), &remote).unwrap_err().message;
+        let (_, why) = sync(&repo, roots(), &remote).unwrap_err();
         assert!(why.contains("certificate") && !why.contains("verifier"), "{why}");
     }
 
