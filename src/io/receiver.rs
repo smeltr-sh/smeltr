@@ -2806,13 +2806,12 @@ impl Held {
                 grown = self.grant.grow(more) => match grown {
                     Ok(()) => return Ok(()),
                     // Past the reserve it never waits holding borrowed bytes (`memory_bank`, rule 5).
-                    Err(crate::memory_bank::Refused::NoRoom { need }) => {
+                    Err(crate::memory_bank::Refused::NoRoom { .. }) => {
                         tracing::warn!(
                             name: "connection_no_room",
                             target: "sources",
                             subject = %self.remote,
-                            "a connection is closed: what it holds and its next read need {need} bytes, more than the \
-                             receiver's reserve, and the worker has no room for the rest now"
+                            "a connection is closed: not enough memory for its next read"
                         );
                         return Err(Closed);
                     }

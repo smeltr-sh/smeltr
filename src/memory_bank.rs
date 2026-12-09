@@ -492,6 +492,9 @@ impl Claim {
         let borrowed = more - of_reserve;
         if !first || !state.free(borrowed, bank.capacity) {
             state.claims.insert(self.id, (account, need));
+            drop(state);
+            // It waits holding nothing (rule 5). Given back once the lock is let go, as a grant's drop takes it.
+            drop(std::mem::replace(&mut self.room, self.account.grant()));
             return Ok(false);
         }
         state.claims.remove(&self.id);
@@ -752,6 +755,22 @@ mod tests {
         );
         assert_eq!(bank.borrowed(), 50, "the room moved, nothing more was borrowed");
         assert!(second.try_fill(10).unwrap(), "then b's");
+    }
+
+    /// Rule 5: a claim that waits again holds nothing, so two claims granted and refused again never wait on each other.
+    #[test]
+    fn claims_that_wait_again_hold_nothing() {
+        let bank = MemoryBank::new(100);
+        let (a, b) = (bank.open(0), bank.open(0));
+        let (mut first, mut second) = (a.claim(), b.claim());
+        assert!(first.try_fill(40).unwrap());
+        assert!(second.try_fill(40).unwrap());
+        assert!(!first.try_fill(70).unwrap(), "a needs 30 more, and 20 are free");
+        assert!(!second.try_fill(70).unwrap(), "a is older");
+        assert!(
+            first.try_fill(70).unwrap(),
+            "neither holds room while it waits, so the oldest is granted"
+        );
     }
 
     /// Rule 5: a claim that needs more keeps its place, and a claim dropped lets the next one go.
