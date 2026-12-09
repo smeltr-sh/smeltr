@@ -171,13 +171,14 @@ test('the guide folds on a click, but not on a click on its links', async ({ pag
 });
 
 test('a visitor cannot export a pipeline, which the demo has no file for', async ({ page }) => {
+  const refused = async () => {
+    const exportButton = page.getByRole('button', { name: 'Export', exact: true });
+    await expect(exportButton).toBeDisabled();
+    await expect(exportButton).toHaveAttribute('data-why', 'Not in the demo');
+  };
   await open(page, '#/build/pipelines/panos-traffic');
-  await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Export', exact: true })).toHaveAttribute(
-    'data-why',
-    'Not in the demo',
-  );
+  await refused();
   await page.goto(`${base}#/build/pipelines`);
   await page.getByRole('button', { name: 'More actions for panos-traffic' }).click();
-  await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeDisabled();
+  await refused();
 });
