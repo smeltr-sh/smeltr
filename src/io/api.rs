@@ -879,6 +879,34 @@ mod tests {
         assert_eq!(p.account.held(), 0);
     }
 
+    /// An answer that finds no room past the source's reserve is given back, and the source waits in line holding
+    /// nothing; asked again, it reads into the room its claim was granted.
+    #[test]
+    fn an_answer_refused_room_past_its_reserve_waits_in_line_and_is_asked_again() {
+        /// How long another source keeps the bank's room before it gives it back.
+        const KEPT_FOR: Duration = Duration::from_millis(200);
+        let body = "a\nb\n";
+        let need = HELD_PER_BYTE * body.len();
+        let (mut p, asked) = poller(vec![Ok(ok(body)), Ok(ok(body))]);
+        let bank = MemoryBank::new(need);
+        p.account = bank.open(0);
+        let elsewhere = bank
+            .open(0)
+            .try_take(need)
+            .unwrap()
+            .expect("another source borrows all there is");
+        let giving_back = std::thread::spawn(move || {
+            std::thread::sleep(KEPT_FOR);
+            drop(elsewhere);
+        });
+        p.step(Instant::now());
+        giving_back.join().unwrap();
+        assert!(p.connection_error().is_none(), "waiting for room is not a failure");
+        assert_eq!(poll(&mut p).len(), 2, "asked again, with room for its answer");
+        assert_eq!(asked.lock().len(), 2);
+        assert!(p.claim.is_none(), "its answer is held, and the claim is done");
+    }
+
     /// An answer larger than its source could ever hold fails the poll rather than wait for room.
     #[test]
     fn an_answer_past_what_its_source_could_hold_fails_the_poll() {

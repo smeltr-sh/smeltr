@@ -1998,6 +1998,27 @@ mod tests {
         assert_eq!(bank.borrowed(), 0);
     }
 
+    /// An object read again from its start sends none of the records it sent before.
+    #[test]
+    fn a_read_again_sends_none_of_the_records_sent_before() {
+        let framed = |lines: &[&str]| Framed::of(|f| lines.iter().for_each(|l| f.push(l.as_bytes())));
+        let sent = Sent::default();
+        assert_eq!(sent.unsent(framed(&["a", "b"])).strings(), ["a", "b"]);
+        sent.restart();
+        assert!(sent.unsent(framed(&["a"])).is_empty(), "sent before");
+        assert_eq!(
+            sent.unsent(framed(&["b", "c"])).strings(),
+            ["c"],
+            "b was sent before, c was not"
+        );
+        sent.restart();
+        assert!(
+            sent.unsent(framed(&["a", "b", "c"])).is_empty(),
+            "all three were sent before"
+        );
+        assert_eq!(sent.unsent(framed(&["d"])).strings(), ["d"]);
+    }
+
     #[test]
     fn a_fetch_that_could_never_hold_what_it_needs_ends() {
         let (accounts, first, _, runtime) = fetches();

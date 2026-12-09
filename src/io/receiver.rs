@@ -3820,6 +3820,27 @@ mod tests {
         assert_eq!(shared.account.held(), 0);
     }
 
+    /// A connection that needs more than the receiver's reserve and finds no room past it is closed rather than wait
+    /// holding what it borrowed (`memory_bank`, rule 5).
+    #[tokio::test]
+    async fn a_connection_past_its_receivers_reserve_with_no_room_closes() {
+        let bank = MemoryBank::new(150);
+        let shared = Arc::new(Shared::new(bank.open(50)));
+        let inlet = Inlet {
+            remote: remote(),
+            shared: shared.clone(),
+        };
+        let _elsewhere = bank
+            .open(0)
+            .try_take(100)
+            .unwrap()
+            .expect("another source borrows all there is");
+        let mut connection = inlet.held();
+        connection.hold(50).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), connection.hold(51)).await;
+        assert!(matches!(closed, Ok(Err(Closed))), "it is closed at once");
+    }
+
     /// A connection whose next step is more than its receiver could ever hold ends, rather than wait.
     #[tokio::test]
     async fn a_connection_past_what_its_receiver_could_hold_ends() {

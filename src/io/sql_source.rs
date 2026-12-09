@@ -64,12 +64,15 @@ pub(crate) fn cause(e: &(dyn std::error::Error + 'static)) -> String {
 pub(crate) fn held_whole(held: &DriverGrant, rows: Rows) -> Result<Rows, String> {
     let mut attempt = held.attempt();
     let bytes = rows.rows.iter().map(|row| self::held(row)).sum();
-    match attempt.grant.try_grow(bytes) {
+    match attempt.grant.try_grow_from(attempt.claim.as_mut(), bytes) {
         Ok(true) => {
             attempt.answered();
             Ok(rows)
         }
-        Ok(false) => Err("no room for the result".to_string()),
+        Ok(false) => {
+            let need = attempt.grant.bytes() + bytes;
+            Err(attempt.refuse(Refused::NoRoom { need }))
+        }
         Err(e) => Err(attempt.refuse(Refused::TooLarge(e))),
     }
 }
@@ -561,11 +564,19 @@ impl Failed {
     }
 }
 
+/// What a statement's thread sends back: the driver, the source's grant and claim it was handed, and its answer.
+struct Ran<D> {
+    driver: D,
+    held: MemoryGrant,
+    claim: Option<Claim>,
+    answer: Answer,
+}
+
 pub struct SqlSource<D: Driver> {
     /// `None` while a statement runs; it comes back with the answer.
     driver: Option<D>,
-    /// The driver, the source's grant and its claim come back with the answer.
-    running: Option<Receiver<(D, MemoryGrant, Option<Claim>, Answer)>>,
+    /// The statement running, whose thread sends back what it was handed with its answer.
+    running: Option<Receiver<Ran<D>>>,
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
     /// The grant of `account` that holds the pending rows. `None` while a statement runs: it is handed
@@ -751,7 +762,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.finding_from = found.is_some();
         let (statement, values) = found.unwrap_or_else(|| self.next_statement());
         let mut driver = self.driver.take().expect(NOT_RUNNING);
-        let (answer, running) = mpsc::channel();
+        let (ran, running) = mpsc::channel();
         let held = self.held.take().expect(NOT_RUNNING);
         let claim = self.claim.take();
         std::thread::spawn(move || {
@@ -766,9 +777,14 @@ impl<D: Driver + 'static> SqlSource<D> {
                 Err(format!("the driver panicked running the statement: {said}"))
             });
             let (held, claim, refused) = handed.give_back();
-            let result = result.map_err(|said| refused.map_or(Failed::Said(said), Failed::from));
+            let answer = result.map_err(|said| refused.map_or(Failed::Said(said), Failed::from));
             // The source may be gone; the answer then has no one to go to.
-            let _ = answer.send((driver, held, claim, result));
+            let _ = ran.send(Ran {
+                driver,
+                held,
+                claim,
+                answer,
+            });
         });
         self.running = Some(running);
     }
@@ -776,7 +792,12 @@ impl<D: Driver + 'static> SqlSource<D> {
     /// The running statement's answer, once it comes within `timeout`.
     fn answer(&mut self, timeout: Duration) -> Option<Answer> {
         let running = self.running.as_ref()?;
-        let (driver, held, claim, result) = match running.recv_timeout(timeout) {
+        let Ran {
+            driver,
+            held,
+            claim,
+            answer,
+        } = match running.recv_timeout(timeout) {
             Ok(answered) => answered,
             Err(RecvTimeoutError::Timeout) => return None,
             Err(RecvTimeoutError::Disconnected) => panic!("a driver panicked running a statement"),
@@ -785,7 +806,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         self.driver = Some(driver);
         self.held = Some(held);
         self.claim = claim;
-        Some(result)
+        Some(answer)
     }
 
     fn poll(&mut self, result: Answer) -> Result<(), Failed> {
@@ -1559,6 +1580,39 @@ mod tests {
         assert_eq!(s.held_bytes(), Some(held(&row(3, "c")) as u64));
         poll(&mut s, 2);
         assert_eq!(s.held_bytes(), Some(0));
+    }
+
+    /// A poll whose rows find no room past the source's reserve gives them back and waits in line holding nothing, and
+    /// the next poll reads them into the room its claim was granted.
+    #[test]
+    fn a_poll_refused_room_past_its_reserve_waits_in_line_and_polls_again() {
+        /// How long another source keeps the bank's room before it gives it back.
+        const KEPT_FOR: Duration = Duration::from_millis(200);
+        let driver = Scripted::default();
+        let mut s = source(&driver, by_id(), 100);
+        let rows = vec![row(1, "a"), row(2, "b")];
+        let need: usize = rows.iter().map(|r| held(r)).sum();
+        let bank = MemoryBank::new(need);
+        s.account = bank.open(0);
+        s.held = Some(s.account.grant());
+        let elsewhere = bank
+            .open(0)
+            .try_take(need)
+            .unwrap()
+            .expect("another source borrows all there is");
+        driver.answer(COLUMNS, rows.clone());
+        driver.answer(COLUMNS, rows);
+        let giving_back = std::thread::spawn(move || {
+            std::thread::sleep(KEPT_FOR);
+            drop(elsewhere);
+        });
+        assert!(poll(&mut s, 10).records.is_empty(), "no room: the poll waited in line");
+        giving_back.join().unwrap();
+        let polled = poll(&mut s, 10);
+        assert_eq!(polled.records.len(), 2, "the poll ran again with room for its rows");
+        assert_eq!(driver.asked.lock().len(), 2);
+        assert!(s.claim.is_none(), "its rows are held, and the claim is done");
+        assert!(!s.pacer.retrying(), "waiting for room is not a failure");
     }
 
     /// A driver takes each row it reads of the source's account, and a result larger than the source could ever hold
