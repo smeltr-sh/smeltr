@@ -1387,11 +1387,17 @@ impl Waiting {
     }
 
     /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
+    /// While it holds a claim, what it read goes back to the claim, so a read again reaches the record it had no room
+    /// for with all the room it was granted.
     fn give(&mut self, bytes: u64) {
         let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
         let ahead = bytes.min(self.ahead.bytes());
         drop(self.ahead.split(ahead));
-        drop(self.reading.split(bytes - ahead));
+        let read = self.reading.split(bytes - ahead);
+        match self.claim.as_mut() {
+            Some(claim) => claim.keep(read),
+            None => drop(read),
+        }
     }
 }
 
@@ -1997,6 +2003,34 @@ mod tests {
         assert_eq!(bank.borrowed(), 51, "it read into the room its claim was granted");
         second.end_claim();
         second.release();
+        assert_eq!(bank.borrowed(), 0);
+    }
+
+    /// What a read again takes and gives back while it skips the records it sent goes back to its claim, so the read
+    /// gets past the record it had no room for even while another source borrows.
+    #[test]
+    fn a_read_again_keeps_its_claims_room_while_it_skips() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        second.wait_for_room(RESERVE + 51, &runtime).unwrap();
+        second.hold(30, &runtime).unwrap();
+        second.free(30);
+        first.hold(RESERVE as u64 + 40, &runtime).unwrap();
+        assert_eq!(
+            second.hold(RESERVE as u64 + 51, &runtime),
+            Ok(()),
+            "the claim still holds all it was granted"
+        );
+        second.end_claim();
+        second.release();
+        first.release();
         assert_eq!(bank.borrowed(), 0);
     }
 
