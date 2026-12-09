@@ -329,8 +329,6 @@ pub(crate) fn preview_routes_at(
 mod tests {
     use super::*;
 
-    use std::sync::Arc;
-
     use crate::core::column::DataType;
 
     use crate::core::id::DestId;
@@ -373,14 +371,7 @@ mod tests {
         }"#;
         let system = config_file::load_str(json).unwrap_or_else(|e| panic!("load: {e}"));
         let compiled = system.compile_topology().unwrap_or_else(|e| panic!("compile: {e:?}"));
-        let records = [SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"{}"),
-            row: 0,
-            offset: 0,
-            partition: 0,
-            topic: Arc::from("orders"),
-            headers: None,
-        }];
+        let records = [SourceRecord::of_topic(b"{}", "orders", 0, 0)];
 
         let texts = ["{}".to_string()];
         let sample = Sample {
@@ -438,14 +429,7 @@ mod tests {
         let system = config_file::load_str(json).unwrap_or_else(|e| panic!("load: {e}"));
         let compiled = system.compile_topology().unwrap_or_else(|e| panic!("compile: {e:?}"));
         let source = &system.topology.sources[0];
-        let record = |raw: &[u8], offset: i64| SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(raw),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: Arc::from("orders"),
-            headers: None,
-        };
+        let record = |raw: &[u8], offset: i64| SourceRecord::of_topic(raw, "orders", 0, offset);
         let records = [record(br#"{"status":0}"#, 0), record(br#"{"status":2}"#, 1)];
 
         let rows = preview_routes(&compiled, source, &records, preview_memory_budget());
@@ -497,14 +481,7 @@ mod tests {
             let system = config_file::load_str(&json).unwrap_or_else(|e| panic!("load: {e}"));
             let compiled = system.compile_topology().unwrap_or_else(|e| panic!("compile: {e:?}"));
             let source = &system.topology.sources[0];
-            let records = [SourceRecord {
-                chunk: crate::io::RecordChunk::of_bytes(b"y"),
-                row: 0,
-                offset: 0,
-                partition: 0,
-                topic: Arc::from("orders"),
-                headers: None,
-            }];
+            let records = [SourceRecord::of_topic(b"y", "orders", 0, 0)];
             let rows = preview_routes(&compiled, source, &records, preview_memory_budget());
             let route = &rows[0].through[0];
             assert_eq!(route.answer, answer, "{unmatched}");
@@ -613,8 +590,7 @@ mod tests {
         assert_eq!(form(Payload::text("name")).as_deref(), Some("a"));
         assert_eq!(form(Payload::text("_raw")), None, "a typed record has no `_raw`");
 
-        let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
-        let bytes = [bytes];
+        let bytes = [crate::io::SourceRecord::of_topic(b"line", "t", 0, 0)];
         let line = SourceMeta::KAFKA.decode(&bytes, None::<&[&str]>, None, None, &mut pool);
         let arrived = Arrived {
             meta: &SourceMeta::KAFKA,
@@ -656,14 +632,7 @@ mod tests {
         let system = config_file::load_str(json).unwrap_or_else(|e| panic!("load: {e}"));
         let compiled = system.compile_topology().unwrap_or_else(|e| panic!("compile: {e:?}"));
         let source = &system.topology.sources[0];
-        let record = |offset: i64| SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(b"{}"),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: Arc::from("orders"),
-            headers: None,
-        };
+        let record = |offset: i64| SourceRecord::of_topic(b"{}", "orders", 0, offset);
 
         let rows = preview_routes(&compiled, source, &[record(0), record(1)], preview_memory_budget());
 

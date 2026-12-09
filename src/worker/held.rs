@@ -656,14 +656,7 @@ mod tests {
     }
 
     fn record(offset: i64) -> SourceRecord {
-        SourceRecord {
-            chunk: crate::io::RecordChunk::of_bytes(format!("r{offset}").into_bytes()),
-            row: 0,
-            offset,
-            partition: 0,
-            topic: Arc::from("listing"),
-            headers: None,
-        }
+        SourceRecord::of_topic(format!("r{offset}").into_bytes(), "listing", 0, offset)
     }
 
     fn key() -> SourceKey {
@@ -716,7 +709,7 @@ mod tests {
             .poll_batch(batch, 10, 1 << 20, Duration::from_millis(5))
             .expect("a poll")
             .iter()
-            .map(|r| r.offset)
+            .map(|r| r.int("__source.offset").unwrap())
             .collect()
     }
 

@@ -29,14 +29,7 @@ const BUNDLE: &str = r#"{"version":1,
     "routes":[{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["parquet","csv","avro"]}]}]}"#;
 
 fn record(raw: &str, offset: i64) -> SourceRecord {
-    SourceRecord {
-        chunk: smeltr::io::RecordChunk::of_bytes(raw.as_bytes()),
-        row: 0,
-        offset,
-        partition: 0,
-        topic: Arc::from("t"),
-        headers: None,
-    }
+    SourceRecord::of_topic(raw.as_bytes(), "t", 0, offset)
 }
 
 /// Runs `BUNDLE` over `raws`, each destination finishing its files at once, and returns every object written, by key.

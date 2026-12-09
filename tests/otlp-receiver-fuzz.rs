@@ -239,26 +239,17 @@ fn read_back(signal: Signal, payloads: &[SourceRecord]) -> Vec<Got> {
             let fields = (meta.record().iter().enumerate())
                 .map(|(i, (name, _))| (name.to_string(), column_t(record.chunk.column(i), record.row as usize)))
                 .collect();
-            let mut filed = Filed::default();
-            for (key, value) in record
-                .chunk
-                .filed(record.row as usize)
-                .into_iter()
-                .flat_map(|f| f.iter())
-            {
-                let text = || String::from_utf8(value.clone()).unwrap();
-                match key.as_str() {
-                    "resource" => filed.resource = Some(variant_t(variant::Encoded::check(value))),
-                    "scope.name" => filed.scope_name = Some(text()),
-                    "scope.version" => filed.scope_version = Some(text()),
-                    "scope.attributes" => filed.scope_attributes = Some(variant_t(variant::Encoded::check(value))),
-                    other => panic!("a record filed under {other}"),
-                }
-            }
+            let text = |name| record.text(name).map(|t| t.into_owned());
+            let filed = Filed {
+                resource: record.variant("__source.resource").map(variant_t),
+                scope_name: text("__source.scope.name"),
+                scope_version: text("__source.scope.version"),
+                scope_attributes: record.variant("__source.scope.attributes").map(variant_t),
+            };
             Got {
                 fields,
                 filed,
-                remote: record.topic.to_string(),
+                remote: record.text("__source.remote").unwrap().to_string(),
             }
         })
         .collect()

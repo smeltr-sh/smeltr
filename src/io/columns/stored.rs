@@ -35,12 +35,9 @@ impl SourceMeta {
         let sources: Vec<crate::io::SourceFields> = rows.clone().map(|cells| cells.under("__source")).collect();
         if self.stored_as_fields() {
             let chunk = crate::io::RecordChunk::from_cells(&self.record, &table.columns, &table.rows)?;
-            let chunk = std::sync::Arc::new(chunk);
-            return Ok((sources.iter().enumerate())
-                .map(|(row, fields)| crate::io::SourceRecord::read(chunk.clone(), row as u32, fields))
-                .collect());
+            return Ok(chunk.with_stored_source(self.source, &sources).into_records());
         }
-        let mut chunk = crate::io::RecordChunkBuilder::new();
+        let mut chunk = crate::io::RecordChunkBuilder::new(&[], 0);
         let mut payload = Vec::new();
         for (i, (cells, fields)) in rows.zip(&sources).enumerate() {
             let bytes = SOURCE_BYTES
@@ -70,22 +67,12 @@ impl SourceMeta {
                     ));
                 }
             }
-            let time = (fields.get(crate::io::hec::TIME))
-                .and_then(serde_json::Value::as_str)
-                .and_then(crate::ops::timeparse::parse_auto);
-            chunk.push_stamped(&payload, 0, 0, std::sync::Arc::from(""), None, time);
+            chunk.push(&[&payload], &[]);
         }
-        Ok((chunk.finish().into_iter().zip(&sources))
-            .map(|(record, fields)| {
-                let mut record = crate::io::SourceRecord::read(record.chunk, record.row, fields);
-                // A Kafka record's headers come from the record. A pasted record has none, and takes none from a
-                // receiver.
-                if self.field_type("__source.headers").is_some() && !fields.contains_key("headers") {
-                    record.headers = Some(Vec::new());
-                }
-                record
-            })
-            .collect())
+        Ok(chunk
+            .into_chunk()
+            .with_stored_source(self.source, &sources)
+            .into_records())
     }
 
     /// Each record's `__source` object, as JSON: every field this kind declares, whether anything reads it or not,

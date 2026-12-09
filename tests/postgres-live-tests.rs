@@ -751,7 +751,11 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     let got = records(first.as_mut());
     let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
-    assert_eq!(&*got[0].topic, format!("{host}:{port}/{DATABASE}"), "__source.database");
+    assert_eq!(
+        &*got[0].text("__source.topic").unwrap(),
+        format!("{host}:{port}/{DATABASE}"),
+        "__source.database"
+    );
 
     first.commit(&got.ids).expect("committed");
     let progress = first.take_progress().expect("progress");

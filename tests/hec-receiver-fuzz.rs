@@ -904,9 +904,8 @@ fn read_back(records: &[SourceRecord]) -> Vec<Taken> {
     (records.iter().zip(objects))
         .map(|(r, object)| Taken {
             raw: String::from_utf8_lossy(r.bytes().unwrap()).to_string(),
-            filed: (r.headers.iter().flatten())
-                .filter(|(key, _)| key != "fields")
-                .map(|(key, value)| (key.clone(), String::from_utf8_lossy(value).to_string()))
+            filed: (crate::harness::filed(r).into_iter())
+                .map(|(key, value)| (key, String::from_utf8_lossy(&value).to_string()))
                 .collect(),
             fields: object.get("fields").filter(|f| !f.is_null()).cloned(),
         })

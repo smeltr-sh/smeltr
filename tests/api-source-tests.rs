@@ -107,8 +107,11 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
         raw,
         [br#"{"data":[{"n":1},{"n":2}]}"#.as_slice(), br#"{"data":[{"n":3}]}"#]
     );
-    assert_eq!(&*records[0].topic, format!("{url}/v1/events"));
-    assert_eq!(&*records[1].topic, format!("{url}/v1/events?page=2"));
+    assert_eq!(&*records[0].text("__source.url").unwrap(), format!("{url}/v1/events"));
+    assert_eq!(
+        &*records[1].text("__source.url").unwrap(),
+        format!("{url}/v1/events?page=2")
+    );
 
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with("get /v1/events http/1.1"), "{}", heads[0]);

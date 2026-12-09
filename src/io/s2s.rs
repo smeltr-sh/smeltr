@@ -263,6 +263,11 @@ impl Decoder {
         crate::io::framing::grown(capacity, capacity + 1, self.max_frame)
     }
 
+    /// The memory it holds now for frames not yet whole.
+    pub(crate) fn memory(&self) -> usize {
+        self.pending.capacity()
+    }
+
     /// A decoder that refuses a frame longer than `max_frame`, so a stream cannot make it hold more than that while
     /// it waits for the rest of a frame.
     pub fn new(max_frame: usize) -> Decoder {

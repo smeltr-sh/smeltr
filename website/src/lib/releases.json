@@ -135,6 +135,10 @@
             "prs": [1369]
           },
           {
+            "text": "Elasticsearch receivers: a bulk request that names an index longer than 255 bytes, in its path or in an action, is now refused whole with a 400. Before, its documents were received. Shorten the index names the sender writes to.",
+            "prs": [1417]
+          },
+          {
             "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
             "prs": [1388]
           },
@@ -190,6 +194,10 @@
           {
             "text": "Uploading a lookup table's file gives each of its columns, or each field an MMDB file holds, the type of the values in it, unless the table already gives it one. A column with an empty cell gets `str`. You can change any of these types. Before, each was a `variant` until you chose a type.",
             "prs": [1387]
+          },
+          {
+            "text": "Export a pipeline from ⋯ on its row on the Pipelines page. The pipeline editor no longer has an Export button. In the pipeline editor's Fields menu, Export mapping is now Export Elasticsearch mapping, as on the Schemas page.",
+            "prs": [1441]
           }
         ]
       },
@@ -287,6 +295,10 @@
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing take `readWhen`, which sets when they read what they list. `immediately` reads it at once. `unchanged` waits until two listings in a row find it the same. `settled` waits until a poll interval has passed since its last-modified time. Azure Blob Storage and SFTP sources default to `unchanged`, and remember the names of at most 10,000 new blobs or files while they wait.",
             "prs": [1350]
+          },
+          {
+            "text": "An Elasticsearch receiver answers a bulk request with only the fields the request's `filter_path` asks for. Before, it answered every field of every item.",
+            "prs": [1417]
           },
           {
             "text": "Amazon S3, Google Cloud Storage, Azure Blob Storage and SFTP sources that read by listing with `afterCommit` set to `keep`, and SQL sources with mode “By comparing values”, keep their ledger of what they have read in a file on the worker's disk. The ledger uses 10 MiB of the worker's memory, however large it grows. Before, they kept it in memory, outside the worker's memory limit.",

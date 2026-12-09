@@ -1430,6 +1430,7 @@ export class DemoLeader {
       filter: string | null;
       attribution?: boolean;
       as_sample?: { fields: string[]; rows: number[] } | null;
+      dictionary?: boolean;
       after_dot: unknown;
       capture_filter: unknown;
     },
@@ -1451,6 +1452,7 @@ export class DemoLeader {
       filter: req.filter,
       attribution: req.attribution ?? false,
       asSample: req.as_sample ?? null,
+      dictionary: req.dictionary ?? false,
       afterDot: req.after_dot ?? undefined,
       captureFilter: req.capture_filter ?? undefined,
     });

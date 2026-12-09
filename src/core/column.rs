@@ -95,6 +95,16 @@ pub enum Scalar {
     Variant(EncodedBuf),
 }
 
+/// A variable-length value's bytes, or `None` for a fixed-width one.
+fn scalar_bytes(value: &Scalar) -> Option<&[u8]> {
+    match value {
+        Scalar::Str(s) => Some(s.as_bytes()),
+        Scalar::Bytes(b) => Some(b),
+        Scalar::Variant(v) => Some(v.get().bytes()),
+        _ => None,
+    }
+}
+
 impl Scalar {
     fn data_type(&self) -> DataType {
         match self {
@@ -636,8 +646,8 @@ impl Column {
         }
     }
 
-    /// Adds what each row holds to its entry of `sizes`, one per row: a variable-length value its bytes, an array its
-    /// items', an object its fields' and its unclaimed fields', any other value eight.
+    /// Adds the bytes each row holds to its entry of `sizes`, one per row: a variable-length value's bytes, a
+    /// constant's value, an array's items, an object's fields and unclaimed fields, and eight for any other value.
     pub(crate) fn add_row_sizes(&self, sizes: &mut [u32]) {
         fn spans(offsets: &Buffer, len: usize) -> std::slice::Windows<'_, u32> {
             offsets.as_slice::<u32>()[..len + 1].windows(2)
@@ -661,7 +671,13 @@ impl Column {
                     column.add_row_sizes(sizes);
                 }
             }
-            Storage::Empty(_) | Storage::Constant(_) | Storage::Fixed { .. } | Storage::Bits { .. } => {
+            // A constant counts as its value in each row, since gathering it with other columns' rows copies the value
+            // into each.
+            Storage::Constant(value) => {
+                let held = u32::try_from(scalar_bytes(value).map_or(8, <[u8]>::len)).unwrap_or(u32::MAX);
+                sizes.iter_mut().for_each(|size| *size = size.saturating_add(held));
+            }
+            Storage::Empty(_) | Storage::Fixed { .. } | Storage::Bits { .. } => {
                 sizes.iter_mut().for_each(|size| *size = size.saturating_add(8));
             }
         }
@@ -897,6 +913,57 @@ impl Column {
                     unclaimed_fields.as_ref().map(|u| Box::new(u.deep_copy(pool))),
                 ),
             },
+        }
+    }
+
+    /// What its buffers' allocations hold, which is what a memory account is charged for it. A constant holds its one
+    /// value.
+    pub(crate) fn charged(&self) -> usize {
+        match &self.storage {
+            Storage::Empty(_) => 0,
+            Storage::Constant(value) => std::mem::size_of::<Scalar>() + scalar_bytes(value).map_or(0, <[u8]>::len),
+            Storage::Fixed { buffer, validity, .. } => buffer.charged() + validity.charged(),
+            Storage::Bits { values, validity } => values.charged() + validity.charged(),
+            Storage::VarLen {
+                offsets,
+                data,
+                validity,
+                ..
+            } => offsets.charged() + data.charged() + validity.charged(),
+            Storage::List {
+                offsets,
+                child,
+                validity,
+            } => offsets.charged() + child.charged() + validity.charged(),
+            Storage::Struct(fields, unclaimed) => {
+                let fields = fields
+                    .iter()
+                    .map(|(name, c)| name.capacity() + c.charged())
+                    .sum::<usize>();
+                fields + unclaimed.as_deref().map_or(0, Column::charged)
+            }
+        }
+    }
+
+    /// Row `row` of an integer or time column, or `None` when it is null or the column holds neither.
+    pub(crate) fn int_at(&self, row: usize) -> Option<i64> {
+        match &self.storage {
+            Storage::Constant(Scalar::I64(n) | Scalar::DateTime(n)) => Some(*n),
+            Storage::Fixed {
+                fixed_type: FixedType::I64 | FixedType::DateTime,
+                buffer,
+                validity,
+            } if validity.is_valid(row) => Some(buffer.as_slice::<i64>()[row]),
+            _ => None,
+        }
+    }
+
+    /// Row `row` of a variable-length column, or `None` when it is null or the column holds no such values.
+    pub(crate) fn bytes_at(&self, row: usize) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Constant(value) => scalar_bytes(value),
+            _ if !self.is_valid(row) => None,
+            _ => self.varlen().ok().map(|v| v.get(row)),
         }
     }
 

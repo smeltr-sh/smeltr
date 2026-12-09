@@ -238,9 +238,7 @@ pub(crate) fn community_id(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     }
     let mut b = StrBuilder::new(ctx.pool, VarType::Str, len);
     for i in 0..len {
-        let text = |c| Column::is_valid(c, i).then(|| text_at(c, i)).flatten();
-        let int = |c| Column::is_valid(c, i).then(|| int_at(c, i)).flatten();
-        let (Some(src), Some(dst)) = (text(ins[0]), text(ins[2])) else {
+        let (Some(src), Some(dst)) = (ins[0].bytes_at(i), ins[2].bytes_at(i)) else {
             b.push_null();
             continue;
         };
@@ -249,11 +247,11 @@ pub(crate) fn community_id(ctx: &mut Ctx, ins: &[&Column]) -> Column {
             continue;
         }
         let transport = match ins[4].data_type() {
-            DataType::I64 => int(ins[4]).and_then(Transport::from_number),
-            _ => text(ins[4]).and_then(Transport::from_text),
+            DataType::I64 => ins[4].int_at(i).and_then(Transport::from_number),
+            _ => ins[4].bytes_at(i).and_then(Transport::from_text),
         };
         let seed = match ins.get(5) {
-            Some(c) => int(c).and_then(|s| u16::try_from(s).ok()),
+            Some(c) => c.int_at(i).and_then(|s| u16::try_from(s).ok()),
             None => Some(0),
         };
         let flow = (|| {
@@ -263,7 +261,7 @@ pub(crate) fn community_id(ctx: &mut Ctx, ins: &[&Column]) -> Column {
                 return None;
             }
             let transport = transport?;
-            let (sp, dp) = (int(ins[1]), int(ins[3]));
+            let (sp, dp) = (ins[1].int_at(i), ins[3].int_at(i));
             let ports = match transport {
                 Transport::Tcp | Transport::Udp | Transport::Sctp => {
                     let port = |p: Option<i64>| p.filter(|p| (1..=65535).contains(p)).map(|p| p as u16);
@@ -283,20 +281,6 @@ pub(crate) fn community_id(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         }
     }
     b.finish()
-}
-
-fn text_at(c: &Column, i: usize) -> Option<&[u8]> {
-    match c.constant_value() {
-        Some(crate::core::column::Scalar::Str(s)) => Some(s.as_bytes()),
-        _ => c.var().ok().map(|v| v.get(i)),
-    }
-}
-
-fn int_at(c: &Column, i: usize) -> Option<i64> {
-    match c.constant_value() {
-        Some(crate::core::column::Scalar::I64(x)) => Some(*x),
-        _ => c.i64().ok().map(|v| v.values[i]),
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Debug)]
