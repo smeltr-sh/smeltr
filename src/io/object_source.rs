@@ -37,7 +37,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{Claim, MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -690,10 +690,7 @@ impl ObjectSource {
                 *next = next.wrapping_add(1);
                 Cutting::Avro(id, longest)
             }
-            None => Cutting::Frames(Framer::refusing(
-                self.framing.clone(),
-                usize::try_from(longest).unwrap_or(usize::MAX),
-            )),
+            None => Cutting::Frames(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
@@ -1011,8 +1008,10 @@ enum Fetch {
 }
 
 /// How a fetch cuts an object into records.
+#[derive(Clone)]
 enum Cutting {
-    Frames(Framer),
+    /// As this framing cuts it, no record longer than this many bytes.
+    Frames(Framing, usize),
     /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
     Avro(SchemaId, u64),
 }
@@ -1025,6 +1024,9 @@ pub(crate) enum Stop {
     ReaderGone,
     /// Why its object is unreadable.
     Unreadable(String),
+    /// The object being read got no room past its reserve: it gives back what it holds and is read again once it has
+    /// `need` bytes ([`Shared::wait_for_room`]).
+    NoRoom { need: usize },
 }
 
 impl Stop {
@@ -1060,6 +1062,7 @@ impl std::fmt::Display for Stop {
         match self {
             Stop::ReaderGone => f.write_str("its reader is gone"),
             Stop::Unreadable(why) => f.write_str(why),
+            Stop::NoRoom { need } => write!(f, "no room for {need} bytes now"),
         }
     }
 }
@@ -1089,17 +1092,60 @@ fn fetch(
         let (shared, runtime) = (shared.clone(), runtime.clone());
         move |bytes: u64| shared.hold(bytes, &runtime)
     };
-    let cut = hold(CHUNK)
-        .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
-        .and_then(|mut lines| match cutting {
-            Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
-            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
-        });
-    shared.release();
+    let (sent, mut e_tag) = (Sent::default(), None);
+    let cut = loop {
+        let cut = hold(CHUNK)
+            .and_then(|()| {
+                let (store, path, version) = (store.clone(), path.clone(), version.clone());
+                open_object(store, runtime.clone(), path, version, &mut e_tag, hold.clone())
+            })
+            .and_then(|mut lines| match &cutting {
+                Cutting::Frames(framing, longest) => {
+                    let framer = Framer::refusing(framing.clone(), *longest);
+                    frames(&mut *lines, framer, &send, &sent, &shared, &runtime)
+                }
+                Cutting::Avro(id, max_record) => values(&mut *lines, *id, *max_record, &send, &sent, &shared, &runtime),
+            });
+        shared.release();
+        match cut {
+            // Read again from its start, once it has room, sending none of the records it sent already.
+            Err(Stop::NoRoom { need }) => match shared.wait_for_room(need, &runtime) {
+                Ok(()) => sent.restart(),
+                Err(stop) => break Err(stop),
+            },
+            cut => break cut,
+        }
+    };
+    shared.end_claim();
     match cut {
         Ok(()) => drop(send(Fetch::End)),
         Err(Stop::ReaderGone) => {}
-        Err(Stop::Unreadable(why)) => drop(tx.send(Err(why))),
+        Err(stop @ (Stop::Unreadable(_) | Stop::NoRoom { .. })) => drop(tx.send(Err(stop.to_string()))),
+    }
+}
+
+/// The records a fetch has sent of its object, and how many a fetch read again from the start sends none of.
+#[derive(Default)]
+struct Sent {
+    sent: std::cell::Cell<usize>,
+    skip: std::cell::Cell<usize>,
+}
+
+impl Sent {
+    /// `records`, less those a read from the start already sent before, and counts the rest as sent.
+    fn unsent(&self, records: Framed) -> Framed {
+        let skip = self.skip.get().min(records.len());
+        self.skip.set(self.skip.get() - skip);
+        self.sent.set(self.sent.get() + records.len() - skip);
+        match skip {
+            0 => records,
+            _ => records.without_first(skip),
+        }
+    }
+
+    /// The object is read again from its start: every record sent so far is sent no more.
+    fn restart(&self) {
+        self.skip.set(self.sent.get());
     }
 }
 
@@ -1110,6 +1156,7 @@ fn frames(
     lines: &mut dyn BufRead,
     mut framer: Framer,
     send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(), Stop> {
@@ -1130,6 +1177,7 @@ fn frames(
             0 => framer.finish(&mut records),
             _ => framer.cut(&mut records).map(|()| 0),
         };
+        let records = sent.unsent(records);
         shared.free(copy - records.size() as u64);
         send_rows(records.into_records(), send)?;
         unreadable(cut)?;
@@ -1148,6 +1196,7 @@ fn values(
     id: SchemaId,
     max_record: u64,
     send: &impl Fn(Fetch) -> Result<(), Stop>,
+    sent: &Sent,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<(), Stop> {
@@ -1156,7 +1205,11 @@ fn values(
     }
     let container = Container::open(lines)?;
     // Each chunk carries the file's schema, so the schema is held only while the file's records are.
-    let rows = |out: RecordChunkBuilder| {
+    let rows = |records: Framed| {
+        let framed = records.size();
+        let records = sent.unsent(records);
+        shared.free((framed - records.size()) as u64);
+        let out = records.into_records();
         if out.is_empty() {
             return Ok(());
         }
@@ -1193,11 +1246,11 @@ fn values(
             ahead -= size;
             records.push_parts(&[&prefix, value]);
             match records.size() >= READ_AHEAD {
-                true => rows(std::mem::take(&mut records).into_records()),
+                true => rows(std::mem::take(&mut records)),
                 false => Ok(()),
             }
         })?;
-        rows(records.into_records())?;
+        rows(records)?;
         shared.free(ahead + block.held);
     }
     Ok(())
@@ -1213,17 +1266,20 @@ fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>)
 }
 
 /// The object at `path`, read at the version named and the ETag its head returned, decompressed as its first bytes
-/// say, once `hold` has room for its decoder.
+/// say, once `hold` has room for its decoder. `e_tag` is the ETag a read of it before returned, which a read again
+/// must match, so a read again sees the same bytes; else it is set to the one this read returned.
 fn open_object(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
     version: Option<String>,
+    e_tag: &mut Option<String>,
     hold: impl Fn(u64) -> Result<(), Stop> + Send + 'static,
 ) -> Result<Box<dyn BufRead + Send>, Stop> {
     // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
     // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
     let get = GetOptions {
+        if_match: e_tag.clone(),
         version: version.clone(),
         ..GetOptions::default()
     };
@@ -1243,6 +1299,7 @@ fn open_object(
     let (meta, chunk) = runtime
         .block_on(within(GET_TIMEOUT, first))?
         .map_err(|e| e.to_string())?;
+    e_tag.clone_from(&meta.e_tag);
     let mut raw = Ranges {
         store,
         runtime,
@@ -1317,6 +1374,8 @@ struct Waiting {
     ahead: MemoryGrant,
     /// What it took once its object was the one read.
     reading: MemoryGrant,
+    /// Its place in line for room past the reserve, from a read that got none until its object is read whole.
+    claim: Option<Claim>,
 }
 
 impl Waiting {
@@ -1341,6 +1400,7 @@ impl Shared {
                 gone: false,
                 ahead: ahead.grant(),
                 reading: reading.grant(),
+                claim: None,
             }),
             taken: Condvar::default(),
             changed: tokio::sync::Notify::new(),
@@ -1373,16 +1433,25 @@ impl Shared {
             freed.as_mut().enable();
             let current = self.current.load(Ordering::Relaxed);
             if current {
-                // The object's one grant grows in place, under the lock its reader gives back through, so it keeps
-                // the bank's turn while it grows past its reserve: two objects read at once never split the bank
-                // between them and both wait.
+                // The object's one grant grows in place, under the lock its reader gives back through, taking what its
+                // claim was granted first.
                 {
                     let mut waiting = self.waiting();
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
                     }
-                    if waiting.reading.try_grow(bytes).map_err(|e| Stop::from(e.to_string()))? {
+                    let Waiting { reading, claim, .. } = &mut *waiting;
+                    if reading
+                        .try_grow_from(claim.as_mut(), bytes)
+                        .map_err(|e| Stop::from(e.to_string()))?
+                    {
                         return Ok(());
+                    }
+                    // Past its reserve it never waits holding what it took (`memory_bank`, rule 5): it gives back all
+                    // but the records it queued, which its reader takes meanwhile, and is read again.
+                    if reading.bytes() + bytes > self.reading.reserve() {
+                        let besides = usize::try_from(waiting.held() - waiting.bytes).unwrap_or(usize::MAX);
+                        return Err(Stop::NoRoom { need: besides + bytes });
                     }
                 }
                 runtime.block_on(async {
@@ -1396,14 +1465,12 @@ impl Shared {
             if self.waiting().gone {
                 return Err(Stop::ReaderGone);
             }
-            let took = runtime.block_on(async {
-                tokio::select! {
-                    took = self.ahead.take(bytes) => Some(took),
-                    () = changed.as_mut() => None,
-                }
-            });
-            match took {
-                Some(Ok(grant)) => {
+            // The room ahead is a bank of its own, which only fetches ahead take of, and the object being read gives
+            // its room back as it reads: a fetch ahead waits for it holding what it took.
+            let mut ahead_freed = std::pin::pin!(self.ahead.freed());
+            ahead_freed.as_mut().enable();
+            match self.ahead.try_take(bytes) {
+                Ok(Some(grant)) => {
                     let mut waiting = self.waiting();
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
@@ -1411,9 +1478,14 @@ impl Shared {
                     waiting.ahead.join(grant);
                     return Ok(());
                 }
+                Ok(None) => runtime.block_on(async {
+                    tokio::select! {
+                        () = ahead_freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                }),
                 // More than the room ahead: it waits to be the one read.
-                Some(Err(_)) => runtime.block_on(changed),
-                None => {}
+                Err(_) => runtime.block_on(changed),
             }
         }
     }
@@ -1477,6 +1549,42 @@ impl Shared {
         waiting.give(held);
     }
 
+    /// Waits in line for `need` bytes of room, holding only the records it queued, which its reader takes and gives
+    /// back meanwhile. Err once the reader is gone, or when `need` could never fit.
+    fn wait_for_room(&self, need: usize, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
+        let mut claim = self.waiting().claim.take().unwrap_or_else(|| self.reading.claim());
+        loop {
+            // Enabled before it looks, so a reader gone between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let mut waiting = self.waiting();
+            if waiting.gone {
+                return Err(Stop::ReaderGone);
+            }
+            drop(waiting);
+            let waited = runtime.block_on(async {
+                tokio::select! {
+                    waited = claim.wait(need) => Some(waited),
+                    () = changed.as_mut() => None,
+                }
+            });
+            match waited {
+                Some(Ok(())) => {
+                    waiting = self.waiting();
+                    waiting.claim = Some(claim);
+                    return Ok(());
+                }
+                Some(Err(e)) => return Err(Stop::from(e.to_string())),
+                None => {}
+            }
+        }
+    }
+
+    /// Its object is read whole, or no more: what its claim was granted and it did not take goes back.
+    fn end_claim(&self) {
+        self.waiting().claim = None;
+    }
+
     /// Its reader is gone: everything it took is given back, what it queued dropped, and its fetch, should it wait for
     /// room or the reader, ends.
     fn forget(&self) {
@@ -1485,6 +1593,7 @@ impl Shared {
         waiting.bytes = 0;
         waiting.ahead = self.ahead.grant();
         waiting.reading = self.reading.grant();
+        waiting.claim = None;
         drop(waiting);
         self.changed.notify_waiters();
         self.taken.notify_one();
@@ -1850,11 +1959,10 @@ mod tests {
         assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
     }
 
-    /// Two sources each reading an object past its reserve: the first holds the bank's turn while it grows, so the
-    /// second waits holding only its reserve, and the first can finish. Taking each read as a grant of its own would
-    /// let the turn go between reads, and each could take half the bank and wait on the other.
+    /// Two sources each reading an object past its reserve: the one refused room waits for none holding what it took.
+    /// It stops, gives back all but the records it queued, and waits in line for what it needs to read again.
     #[test]
-    fn an_object_read_past_its_reserve_keeps_the_banks_turn_until_it_is_done() {
+    fn an_object_read_refused_room_past_its_reserve_waits_in_line_holding_nothing() {
         const RESERVE: usize = 10;
         let bank = MemoryBank::new(2 * RESERVE + 100);
         let room = MemoryBank::new(0).open(0);
@@ -1865,17 +1973,27 @@ mod tests {
         first.make_current();
         second.make_current();
         first.hold(RESERVE as u64 + 50, &runtime).unwrap();
-        second.hold(RESERVE as u64, &runtime).unwrap();
+        second.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        assert_eq!(
+            second.hold(1, &runtime),
+            Err(Stop::NoRoom { need: RESERVE + 51 }),
+            "past its half of the bank"
+        );
+        second.release();
+        first.hold(40, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 90, "the second gave back all it took");
         let waiter = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || second.hold(1, &runtime))
+            std::thread::spawn(move || second.wait_for_room(RESERVE + 51, &runtime))
         };
         std::thread::sleep(SETTLE);
-        assert!(!waiter.is_finished(), "the first object's read has the bank's turn");
-        first.hold(50, &runtime).unwrap();
-        assert_eq!(bank.borrowed(), 100, "the first object grew into the whole bank");
+        assert!(!waiter.is_finished(), "the first holds all but 10 of the bank");
+        assert_eq!(bank.borrowed(), 90, "the second waits holding nothing");
         first.release();
         waiter.join().unwrap().unwrap();
+        second.hold(RESERVE as u64 + 51, &runtime).unwrap();
+        assert_eq!(bank.borrowed(), 51, "it read into the room its claim was granted");
+        second.end_claim();
         second.release();
         assert_eq!(bank.borrowed(), 0);
     }
@@ -2146,6 +2264,7 @@ mod tests {
             SchemaId::new(1),
             PAYLOAD_RESERVE,
             &send,
+            &Sent::default(),
             &shared,
             &runtime,
         );
@@ -2232,8 +2351,7 @@ mod tests {
     #[test]
     fn a_zstd_object_whose_reader_goes_while_it_waits_for_its_window_ends_without_an_error() {
         let file = zstd_with_a_large_window(b"a\nb\n");
-        let framer = Framer::refusing(Framing::Lines, 1024);
-        let sent = sent_once_the_reader_goes(file, Cutting::Frames(framer), CHUNK);
+        let sent = sent_once_the_reader_goes(file, Cutting::Frames(Framing::Lines, 1024), CHUNK);
         assert!(
             sent.is_empty(),
             "a fetch whose reader had gone sent {:?}",

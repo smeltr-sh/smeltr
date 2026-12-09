@@ -90,7 +90,10 @@ impl BankState {
     /// How much of `bytes` `grant` of `account` takes of the reserve now: all the reserve has left while its turn is
     /// free or `grant`'s, else none.
     fn of_reserve(&self, account: u64, grant: u64, bytes: usize) -> usize {
-        let account = self.accounts.get(&account).expect("an account is open while it has grants");
+        let account = self
+            .accounts
+            .get(&account)
+            .expect("an account is open while it has grants");
         match account.turn.is_none_or(|t| t == grant) {
             true => bytes.min(account.reserve.saturating_sub(account.of_reserve)),
             false => 0,
@@ -106,7 +109,10 @@ impl BankState {
     /// when it takes any of the reserve.
     fn hold(&mut self, account: u64, grant: u64, of_reserve: usize, borrowed: usize) {
         self.borrowed += borrowed;
-        let account = self.accounts.get_mut(&account).expect("an account is open while it has grants");
+        let account = self
+            .accounts
+            .get_mut(&account)
+            .expect("an account is open while it has grants");
         account.of_reserve += of_reserve;
         account.borrowed += borrowed;
         if of_reserve > 0 {
@@ -204,14 +210,6 @@ impl From<TooLarge> for Refused {
 }
 
 impl MemoryAccount {
-    /// A grant of `bytes`, taken whole, waiting until there is room while `bytes` fits its reserve.
-    pub(crate) async fn take(self: &Arc<Self>, bytes: usize) -> Result<MemoryGrant, Refused> {
-        let mut grant = self.grant();
-        grant.grow(bytes).await?;
-        grant.done_growing();
-        Ok(grant)
-    }
-
     /// A grant of `bytes`, taken whole, or `None` while there is no room.
     pub fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let mut grant = self.grant();
@@ -255,6 +253,17 @@ impl MemoryAccount {
     /// [`TooLarge`].
     pub(crate) fn largest(&self) -> usize {
         self.reserve + self.bank.state.lock().borrowable(self.bank.capacity)
+    }
+
+    /// What it keeps for itself.
+    pub(crate) fn reserve(&self) -> usize {
+        self.reserve
+    }
+
+    /// Completes when room is given back to its bank, for a taker that cannot hold its grant across the wait. Enable
+    /// it before trying, so room given back between the try and the wait still wakes it.
+    pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.bank.freed.notified()
     }
 
     /// What its grants hold now.
@@ -642,7 +651,7 @@ mod tests {
         let mut beside = a.grant();
         assert!(!beside.try_grow(1).unwrap(), "a's share is a's, whichever grant asks");
         drop(second);
-        assert!(beside.try_grow(40).unwrap(), "alone again, a grows past its half");
+        assert!(beside.try_grow(50).unwrap(), "alone again, a borrows all there is");
         assert_eq!(first.bytes() + beside.bytes(), a.largest());
     }
 
@@ -651,7 +660,11 @@ mod tests {
     async fn a_grant_waits_only_within_its_reserve() {
         let bank = MemoryBank::new(20);
         let account = bank.open(10);
-        let other = bank.open(0).try_take(10).unwrap().expect("another account empties the bank");
+        let other = bank
+            .open(0)
+            .try_take(10)
+            .unwrap()
+            .expect("another account empties the bank");
         let mut grant = account.grant();
         assert_eq!(grant.grow(11).await, Err(Refused::NoRoom { need: 11 }));
         assert_eq!(grant.bytes(), 0, "a refused grant takes nothing");
@@ -719,13 +732,22 @@ mod tests {
         let held = c.try_take(60).unwrap().expect("c borrows 50");
         let (mut first, mut second) = (a.claim(), b.claim());
         assert!(!first.try_fill(60).unwrap(), "a needs 50 borrowed, and 20 are free");
-        assert!(!second.try_fill(10).unwrap(), "b fits its reserve, and still waits behind a");
-        assert!(c.try_take(1).unwrap().is_none(), "c borrows nothing while a claim waits");
+        assert!(
+            !second.try_fill(10).unwrap(),
+            "b fits its reserve, and still waits behind a"
+        );
+        assert!(
+            c.try_take(1).unwrap().is_none(),
+            "c borrows nothing while a claim waits"
+        );
         assert!(b.try_take(10).unwrap().is_some(), "a reserve is still its account's");
         drop(held);
         assert!(first.try_fill(60).unwrap(), "70 are free: a's claim is granted whole");
         let mut payload = a.grant();
-        assert!(payload.try_grow_from(Some(&mut first), 60).unwrap(), "out of the claim's room");
+        assert!(
+            payload.try_grow_from(Some(&mut first), 60).unwrap(),
+            "out of the claim's room"
+        );
         assert_eq!(bank.borrowed(), 50, "the room moved, nothing more was borrowed");
         assert!(second.try_fill(10).unwrap(), "then b's");
     }
@@ -817,14 +839,18 @@ mod tests {
         drop(request);
     }
 
+    /// Within its reserve a grant waits for the reserve's turn, and takes once the grant holding it is done.
     #[tokio::test]
     async fn a_waiting_grant_takes_once_room_is_given_back() {
         let bank = MemoryBank::new(10);
-        let account = bank.open(0);
-        let held = account.try_take(10).unwrap().expect("room");
+        let account = bank.open(10);
+        let held = account.try_take(10).unwrap().expect("its reserve");
         let waiting = tokio::spawn({
             let account = account.clone();
-            async move { account.take(5).await.map(|g| g.bytes()) }
+            async move {
+                let mut grant = account.grant();
+                grant.grow(5).await.map(|()| grant.bytes())
+            }
         });
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished(), "no room yet");

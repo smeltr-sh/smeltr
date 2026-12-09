@@ -123,7 +123,9 @@ trait Fetch: Send {
 enum Unanswered {
     Failed(IoError),
     /// Past the source's reserve there was no room for the body: it needs `need` bytes in all, once there is room.
-    NoRoom { need: usize },
+    NoRoom {
+        need: usize,
+    },
 }
 
 impl From<IoError> for Unanswered {

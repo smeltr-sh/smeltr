@@ -129,7 +129,11 @@ impl DriverGrant {
             .map_err(|_| ())
             .expect("the driver keeps no attempt")
             .into_inner();
-        (handed.grant.expect("no attempt is running"), handed.claim, handed.refused)
+        (
+            handed.grant.expect("no attempt is running"),
+            handed.claim,
+            handed.refused,
+        )
     }
 }
 
@@ -894,7 +898,10 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
                 let held = self.held.as_mut().expect(NOT_RUNNING);
-                if !held.try_grow_from(self.claim.as_mut(), sorting).map_err(|e| too_many(&e))? {
+                if !held
+                    .try_grow_from(self.claim.as_mut(), sorting)
+                    .map_err(|e| too_many(&e))?
+                {
                     return Err(Failed::NoRoom {
                         need: held.bytes() + sorting,
                     });
@@ -1568,8 +1575,14 @@ mod tests {
         assert!(said.contains("too large"), "{said}");
         drop(result);
         assert_eq!(account.held(), 0);
-        let refused = handed.give_back().1.expect("the refusal is kept");
-        assert_eq!(refused.bytes, 2 * held(&a));
+        let refused = handed.give_back().2.expect("the refusal is kept");
+        assert_eq!(
+            refused,
+            Refused::TooLarge(TooLarge {
+                bytes: 2 * held(&a),
+                most: held(&a)
+            })
+        );
     }
 
     /// An attempt that does not answer, such as one retried on a new connection, gives back what its rows took; one

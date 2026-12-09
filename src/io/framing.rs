@@ -156,6 +156,18 @@ impl Framed {
     pub(super) fn into_records(self) -> RecordChunkBuilder {
         self.records
     }
+
+    /// Its payloads after the first `n`, in order.
+    pub(super) fn without_first(self, n: usize) -> Framed {
+        let mut records = self.records;
+        let mut kept = Vec::with_capacity(records.len().saturating_sub(n));
+        while records.len() > n
+            && let Some((raw, _)) = records.pop()
+        {
+            kept.push(raw);
+        }
+        Framed::of(|framed| kept.iter().rev().for_each(|raw| framed.push(raw)))
+    }
 }
 
 #[cfg(test)]

@@ -1235,9 +1235,9 @@ mod tests {
     }
 
     /// A queue's share is its reserve and an equal part of what may be borrowed among the queues that borrow. It paces
-    /// the budget; a take is decided by room alone.
+    /// the budget, and no take goes past it.
     #[test]
-    fn a_queues_share_is_an_equal_part_of_what_may_be_borrowed_among_those_that_borrow() {
+    fn a_queues_share_is_an_equal_part_of_what_may_be_borrowed_and_bounds_its_takes() {
         let bank = MemoryBank::new(20);
         let greedy = queue(100, &bank, 0);
         let other = queue(100, &bank, 0);
@@ -1247,10 +1247,7 @@ mod tests {
         queued(&other, 1);
         assert_eq!(greedy.share(), 10);
         assert!(!room(&other, 6), "the bank has 3 left");
-        assert!(
-            room(&greedy, 1),
-            "above its share, it still takes what there is room for"
-        );
+        assert!(!room(&greedy, 1), "above its share, it takes nothing");
         acknowledge(&greedy);
         assert!(room(&other, 6), "the other takes what was given back");
     }
