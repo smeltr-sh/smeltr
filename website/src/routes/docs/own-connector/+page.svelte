@@ -17,7 +17,7 @@
 
 <GuideLayout
   title="Connect a system with no connector"
-  description="For a system smeltr has no connector for, run a small program that talks to the system and to smeltr over HTTP, and lose no record."
+  description="For a system without a smeltr connector, run a small program that talks to the system and to smeltr over HTTP, and lose no record."
   {sections}
 >
   <h1>Connect a system with no connector</h1>
