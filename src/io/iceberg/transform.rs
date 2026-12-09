@@ -1052,6 +1052,47 @@ mod tests {
         );
     }
 
+    /// A field that never holds a value is not a column of the route's rows, so the table's column of that name
+    /// takes the column's write default, in the file and the partition.
+    #[test]
+    fn a_field_that_never_holds_a_value_takes_its_columns_write_default() {
+        let p = Type::Primitive;
+        let table = Schema {
+            fields: vec![
+                field(1, "a", p(Primitive::String)),
+                NestedField {
+                    other: [("write-default".into(), serde_json::json!("eu"))].into(),
+                    ..field(2, "region", p(Primitive::String))
+                },
+            ],
+            ..table_schema()
+        };
+        let record = DataType::Struct(
+            vec![("a".into(), DataType::Str), ("region".into(), DataType::Null)],
+            false,
+        );
+        let route = parquet::Schema::route(&record).unwrap();
+        let (written, defaults) = crate::io::iceberg::schema::with_field_ids(route.named(), &table).unwrap();
+        let file = route.clone().with_written(written).with_defaults(defaults);
+        let mut pool = BufferPool::new();
+        let a = str_col(&mut pool, &[Some("x")]);
+        let view = RecordView::from_named([("a", &a)]);
+        let chunk = Arc::new(Chunk::cut(&route, &[(&view, &[0])], 0, &mut pool));
+        a.reclaim(&mut pool);
+        let row = OwnedRecord {
+            columns: Some(Columns { chunk, row: 0 }),
+            ..Default::default()
+        };
+
+        assert!(
+            file.matches(row.columns.as_ref().unwrap()),
+            "the table's file takes the route's rows"
+        );
+        let by_region = (TablePartitioner::new(&spec(&[("region", Transform::Identity, 2)]), &table).unwrap())
+            .reading(&record, &OtherKeys::default());
+        assert_eq!(by_region.partition(&row).unwrap().path, ["region=eu"]);
+    }
+
     #[test]
     fn a_column_the_record_does_not_write_partitions_by_its_write_default() {
         let default = |mut f: NestedField, value: serde_json::Value| {

@@ -26,7 +26,9 @@ runs:
     - if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        choco install nasm ninja --no-progress -y
+        choco install nasm --version 3.2.0 --no-progress -y
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        choco install ninja --version 1.13.2 --no-progress -y
         "C:\Program Files\NASM" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
     # ISA-L builds with nmake, which needs the compiler's environment a Developer PowerShell sets.
     - if: runner.os == 'Windows'

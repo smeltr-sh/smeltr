@@ -137,6 +137,10 @@
           {
             "text": "Iceberg and Delta destinations whose table already exists, with a `partitionBy` their records do not fit: 1.4.0 refuses the configuration. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A table that exists keeps its own partitioning. Before you upgrade, make `partitionBy` name fields the records hold, or clear it.",
             "prs": [1388]
+          },
+          {
+            "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
+            "prs": [1390]
           }
         ]
       },
@@ -303,6 +307,10 @@
           {
             "text": "Iceberg and Delta destinations have two new switches under Table: auto-create, which creates a missing table, and evolve schema, which adds a column for each field the table lacks. Both are on, as before. With auto-create off, a destination refuses to start until its table exists. With evolve schema off, it never changes the table's columns, and refuses to start while the record has a field the table lacks, naming each missing column. Partition by and other keys have moved under Table too.",
             "prs": [1425]
+          },
+          {
+            "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. As on a restart, the destination adds back any column of its records that the other writer dropped. If another table is now at its location, it writes to that table. Before, it retried the same files until it stalled.",
+            "prs": [1367]
           }
         ]
       },
@@ -561,6 +569,10 @@
           {
             "text": "An Amazon S3, Google Cloud Storage, Azure Blob Storage or SFTP source whose `afterCommit` is changed from `keep` to `delete` or `move` reads the objects it had already read again, sending their records a second time. Then it deletes or moves them. Before, it skipped them and left them in place.",
             "prs": [1424]
+          },
+          {
+            "text": "Iceberg and Delta tables: when a pipeline removes a key from an incoming object by setting it to `null`, the table's column of that name takes the column's default. A column without a default gets null, and a required column without one is refused when the destination starts. Before, the destination wrote null in that column, even when the column was required and had a default. An Iceberg `int`, `float`, `date`, `timestamp`, `variant` or geometry column, or a Delta `byte`, `short`, `integer`, `float`, `date` or `timestamp_ntz` column made the worker log a `panicked` error.",
+            "prs": [1390]
           }
         ]
       },
