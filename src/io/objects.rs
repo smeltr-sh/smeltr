@@ -263,16 +263,13 @@ pub fn destination(
         extension: extension(&config.format, config.compression),
     });
     let bucket = Target::new(layout, None, store, committer, config.max_object_bytes, TAKE_BYTES);
+    let attributes = attributes(
+        content_type(&config.format, config.compression),
+        config.storage_class.as_deref(),
+    );
     let files = FileConfig {
-        tables: None,
-        commit_interval: config.file_interval,
-        stall_after: d.stall_after,
-        attributes: attributes(
-            content_type(&config.format, config.compression),
-            config.storage_class.as_deref(),
-        ),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
+        attributes,
+        ..FileConfig::new(d, config.file_interval, config.in_flight, None)
     };
     Ok(FileDestination::new(
         cloud_name(&config.cloud),

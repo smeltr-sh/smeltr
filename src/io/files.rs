@@ -30,7 +30,7 @@
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
 //! reach [`commit_at`] of the egress budget, or once the destination is told to finish.
 
-use crate::io::settings::{Compression, GzipLevel};
+use crate::io::settings::{Compression, DestinationConfig, GzipLevel};
 use crate::memory_bank::MemoryAccount;
 use crate::sync::{Mutex, RwLock};
 use std::collections::hash_map::Entry;
@@ -560,6 +560,26 @@ pub struct FileConfig {
     /// Parts of one file uploading at once. A take waits for room, so a slow store holds the writer back rather than
     /// growing a queue of parts.
     pub parts_in_flight: usize,
+}
+
+impl FileConfig {
+    /// The files of destination `d`: committed every `commit_interval`, `parts_in_flight` parts of one uploading at
+    /// once, encoded on up to the worker's thread limit, with no attributes.
+    pub(crate) fn new(
+        d: &DestinationConfig,
+        commit_interval: Duration,
+        parts_in_flight: usize,
+        tables: Option<Tables>,
+    ) -> FileConfig {
+        FileConfig {
+            tables,
+            commit_interval,
+            stall_after: d.stall_after,
+            attributes: Attributes::new(),
+            encoders: crate::startup_config::worker_thread_limit(),
+            parts_in_flight,
+        }
+    }
 }
 
 /// Reads the table again and returns how rows become files of it now.
@@ -1126,7 +1146,11 @@ impl Writer {
             return Ok(());
         }
         self.seen = self.seen.max(job.generation);
-        if (job.groups.iter()).any(|g| !Arc::ptr_eq(&g.layout, &g.target.layout.read())) {
+        if job
+            .groups
+            .iter()
+            .any(|g| !Arc::ptr_eq(&g.layout, &g.target.layout.read()))
+        {
             return Err(
                 "the table was read again after this batch's rows were prepared, so the batch is sent again".into(),
             );
@@ -1242,7 +1266,7 @@ impl Writer {
     /// not be opened is opened again when a row names it.
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
-        (self.shared.targets.write()).retain(|table, target| {
+        self.shared.targets.write().retain(|table, target| {
             // A job still queued holds the target too, so its table stays open for the files it is yet to write.
             table.is_none()
                 || target
@@ -1271,7 +1295,8 @@ impl Writer {
         let config = &self.shared.config;
         let subject = self.shared.subject.clone();
         let mut retry = Retry::new(Instant::now(), config.stall_after);
-        let mut maybe_landed = false;
+        // The tables whose commit answer was lost: a snapshot that landed may name their files.
+        let mut unsure = HashSet::new();
         // Whether a failure other than a conflict was logged: the table stays unwritten while it is tried again.
         let mut warned = false;
         // Each table's files commit through its own committer, and a table whose files landed drops out of the tries.
@@ -1288,8 +1313,9 @@ impl Writer {
                 match target.committer.lock().commit(files) {
                     Ok(()) => landed.push(table.clone()),
                     Err(e) => {
-                        // Any table's lost answer may have landed its files, though only the first error is kept.
-                        maybe_landed |= matches!(e, CommitError::Unknown(_));
+                        if matches!(e, CommitError::Unknown(_)) {
+                            unsure.insert(table.clone());
+                        }
                         failed = failed.or(Some((target.clone(), e)))
                     }
                 }
@@ -1346,16 +1372,14 @@ impl Writer {
                         subject = %subject,
                         files = self.closed.len(),
                         rows = self.closed.iter().map(|f| f.record_count).sum::<u64>(),
-                        maybe_landed,
+                        maybe_landed = !unsure.is_empty(),
                         error = %why,
                         "a commit was given up on, so its rows are sent again; a commit whose answer was lost may \
                          have landed, and then the rows are in the table twice"
                     );
-                    if maybe_landed {
-                        // A snapshot that landed names these files: deleting them would leave the table naming
-                        // files that are gone. Their rows are sent again, and may be in the table twice.
-                        self.closed.clear();
-                    }
+                    // A snapshot that landed names these files: deleting them would leave the table naming files that
+                    // are gone. Their rows are sent again, and may be in the table twice.
+                    self.closed.retain(|f| !unsure.contains(&f.partition.table));
                     return Err(why);
                 }
             }

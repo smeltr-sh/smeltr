@@ -24,7 +24,6 @@ use std::sync::Arc;
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
-use object_store::Attributes;
 use serde_json::{Map, Value, json};
 
 use super::checkpoint;
@@ -142,14 +141,7 @@ pub(crate) fn destination(
                 }
             }),
         });
-    let files = FileConfig {
-        tables,
-        commit_interval: config.file_interval,
-        stall_after: d.stall_after,
-        attributes: Attributes::new(),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    };
+    let files = FileConfig::new(d, config.file_interval, config.in_flight, tables);
     Ok(FileDestination::new(
         "delta",
         &d.name,

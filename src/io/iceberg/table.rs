@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::client::HttpRequestBody;
 use object_store::path::Path;
-use object_store::{Attributes, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::manifest::{self, DataFileEntry, ManifestFile};
@@ -112,7 +112,7 @@ pub(crate) fn destination(
         default: config.table.clone(),
         open: Box::new(open),
     };
-    let files = files(config, d, Some(tables));
+    let files = FileConfig::new(d, config.file_interval, config.in_flight, Some(tables));
     Ok(FileDestination::new(
         "iceberg",
         &d.name,
@@ -175,18 +175,6 @@ fn target(
     )
     .map_err(refused)?;
     assemble(config, record, committer, store)
-}
-
-/// How the destination `config` writes its files, opening the tables rows name with `tables`.
-fn files(config: &IcebergDestinationConfig, d: &DestinationConfig, tables: Option<Tables>) -> FileConfig {
-    FileConfig {
-        tables,
-        commit_interval: config.file_interval,
-        stall_after: d.stall_after,
-        attributes: Attributes::new(),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    }
 }
 
 /// The table `committer` commits to, `record`'s rows written into `store`.

@@ -863,7 +863,7 @@ fn writer(
     Ok(FileDestination::new(
         "iceberg",
         "d",
-        files(config, d, None),
+        FileConfig::new(d, config.file_interval, config.in_flight, None),
         table,
         runtime.clone(),
         account,
@@ -978,7 +978,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     let dest = FileDestination::new(
         "iceberg",
         "d",
-        files(&config, d, Some(tables)),
+        FileConfig::new(d, config.file_interval, config.in_flight, Some(tables)),
         default,
         runtime.clone(),
         account,

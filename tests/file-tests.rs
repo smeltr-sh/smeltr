@@ -1853,7 +1853,7 @@ fn a_table_whose_files_landed_is_not_committed_again_while_another_retries() {
 }
 
 #[test]
-fn a_named_table_whose_commit_answer_was_lost_keeps_its_files_when_another_table_gives_up() {
+fn a_table_whose_commit_answer_was_lost_keeps_its_files_while_one_that_failed_outright_deletes_its_own() {
     let (mut t, opened) = many(&[Answer::Unfit], |_| Ok(vec![Answer::Unknown]));
     let rows = naming(&["a", "other:b"]);
     t.d.prepare(&rows).unwrap();
@@ -1871,6 +1871,7 @@ fn a_named_table_whose_commit_answer_was_lost_keeps_its_files_when_another_table
         vec![committed[0][0].path.clone()],
         "a snapshot that landed may name the file"
     );
+    assert_eq!(t.objects(), Vec::<String>::new(), "no snapshot names the unfit file");
 }
 
 #[test]
