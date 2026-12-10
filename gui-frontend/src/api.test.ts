@@ -406,19 +406,29 @@ describe('what a call that succeeded answers beside it', () => {
   const answering = (errorsSent: string[]) =>
     vi.stubGlobal('fetch', () =>
       Promise.resolve(
-        new Response(JSON.stringify({ ok: true, errors: errorsSent.map((message) => ({ message })), commit: 'c1' })),
+        new Response(
+          JSON.stringify({
+            ok: true,
+            errors: errorsSent.map((message) => ({ message })),
+            commit: 'c1',
+          }),
+        ),
       ),
     );
 
   it('is shown after a save', async () => {
     answering(['unknown source "gone"']);
     await putSources([]);
-    expect(errors.entries.some((e) => e.errors.some((x) => x.message === 'unknown source "gone"'))).toBe(true);
+    expect(
+      errors.entries.some((e) => e.errors.some((x) => x.message === 'unknown source "gone"')),
+    ).toBe(true);
   });
 
   it('is not shown after a read', async () => {
     answering(['a warning about the bundle']);
     await listTests();
-    expect(errors.entries.some((e) => e.errors.some((x) => x.message === 'a warning about the bundle'))).toBe(false);
+    expect(
+      errors.entries.some((e) => e.errors.some((x) => x.message === 'a warning about the bundle')),
+    ).toBe(false);
   });
 });
