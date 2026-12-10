@@ -25,6 +25,8 @@ COPY gui-frontend/not-built/ gui-frontend/not-built/
 COPY .git/ .git/
 # The service serves no GUI; the page that asks it is the website's.
 ENV SMELTR_NO_GUI=1
+# Cargo's own git client fails on a 103 Early Hints answer from GitHub; the git CLI handles it.
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # The flags are the root Dockerfile's, for the reasons it gives.
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
