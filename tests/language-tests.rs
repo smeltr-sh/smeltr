@@ -711,6 +711,9 @@ cases! {
     a_format_not_shaped_as_its_field_is_refused:
         r#"x: {r: array<{at: datetime}>, ...} = json(_raw, {formats: {r: {at: "%Y"}}});"#,
         ["{}"], Error(&["`r` is", "do not have its shape"]);
+    an_empty_format_object_names_a_field_the_call_writes:
+        r#"x: {r: str, ...} = json(_raw, {formats: {nosuch: {}}});"#,
+        ["{}"], Error(&["`formats` names `nosuch`"]);
     a_format_array_holds_one_element: r#"x: {r: array<datetime>, ...} = json(_raw, {formats: {r: ["%Y", "%d"]}});"#,
         ["{}"], Error(&["an array of one value"]);
     only_a_datetime_takes_a_format: r#"n: i64; Object.assign($, grok(_raw, ["%{INT:n}"], {formats: {n: "%Y"}}))"#,

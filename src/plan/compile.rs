@@ -930,7 +930,7 @@ fn read_formats<'f>(
                 **source = Some(time);
             }
             // A dynamic parse declares an object as its leaves, so the object's formats go to them, by their names.
-            (None, TimeSource::Fields(inner)) => {
+            (None, TimeSource::Fields(inner)) if !inner.is_empty() => {
                 formats.extend(inner.into_iter().map(|(k, t)| (tree::child(&key, &k), t)));
             }
             (None, _) => {

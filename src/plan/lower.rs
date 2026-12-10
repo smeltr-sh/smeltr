@@ -442,14 +442,17 @@ fn string(s: &str) -> Expr {
     Expr::new(Span::default(), ExprKind::Literal(Value::Str(s.to_string())))
 }
 
-/// Returns `time` as a `formats` value shaped as its field; `None` when it is read automatically.
+/// Returns `time` as a `formats` value shaped as its field; `None` when everything in it is read automatically.
 fn time_expr(time: &TimeSource) -> Option<Expr> {
     match time {
         TimeSource::Auto => None,
         TimeSource::Format(f) => Some(string(f)),
         TimeSource::Fields(fields) => {
-            let formats = fields.iter().filter_map(|(k, t)| Some((k.as_str(), time_expr(t)?)));
-            Some(object(formats.collect()))
+            let formats: Vec<_> = fields
+                .iter()
+                .filter_map(|(k, t)| Some((k.as_str(), time_expr(t)?)))
+                .collect();
+            (!formats.is_empty()).then(|| object(formats))
         }
         TimeSource::Each(t) => time_expr(t).map(|e| array(vec![e])),
     }

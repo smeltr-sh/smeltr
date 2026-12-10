@@ -5678,6 +5678,12 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
             ty: DataType::Array(Box::new(DataType::Struct(vec![at("at"), at("on")], false))),
             time_source: Some(TimeSource::Each(Box::new(fields(vec![("at", format())])))),
         },
+        // As the loader gives an object whose datetime is read automatically.
+        DeclaredField {
+            name: "a".to_string(),
+            ty: DataType::Struct(vec![at("at")], true),
+            time_source: Some(fields(vec![("at", TimeSource::Auto)])),
+        },
         DeclaredField {
             name: "o".to_string(),
             ty: DataType::Struct(vec![at("at")], true),
@@ -5695,9 +5701,9 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
             },
         )
     };
-    let inner = r#"{"r":[{"at":"15/03/2024 07:30","on":"2024-03-15T07:30:00Z"}],"o":{"at":"15/03/2024 07:30","n":1}}"#;
+    let inner = r#"{"r":[{"at":"15/03/2024 07:30","on":"2024-03-15T07:30:00Z"}],"a":{"at":1710487800},"o":{"at":"15/03/2024 07:30","n":1}}"#;
     let t = "2024-03-15T07:30:00.000000Z";
-    let want = json!({"r": [{"at": t, "on": t}], "o": {"at": t, "n": 1}});
+    let want = json!({"r": [{"at": t, "on": t}], "a": {"at": t}, "o": {"at": t, "n": 1}});
 
     let plan = ok(vec![into(0, "_raw")]);
     assert_eq!(run(&plan, &[inner])[0]["app"], want);
