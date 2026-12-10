@@ -999,7 +999,8 @@ export class DemoLeader {
       .map((l) => l.trim())
       .filter(Boolean);
     const is = (key: string, value?: string | null) => !q.has(key) || q.get(key) === value;
-    const has = (key: string, text: string) => !q.has(key) || text.includes(q.get(key)!);
+    const has = (key: string, text: string) =>
+      !q.has(key) || text.toLowerCase().includes(q.get(key)!.toLowerCase());
     const rows = body.rows.filter(
       (r) =>
         (levels.length === 0 || levels.includes(r.level)) &&

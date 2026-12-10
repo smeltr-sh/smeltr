@@ -343,6 +343,7 @@ describe('DemoLeader', () => {
     expect(await ids('&type=ear')).toEqual([2]);
     expect(await ids('&type=ear&typeExact=true')).toEqual([]);
     expect(await ids('&q=broker')).toEqual([3, 2]);
+    expect(await ids('&q=BROKER')).toEqual([3, 2]);
     expect(await ids(`&sinceMillis=${RECORDED - 2}`)).toEqual([2, 1]);
     expect(await ids(`&untilMillis=${RECORDED - 3}`)).toEqual([3]);
   });
