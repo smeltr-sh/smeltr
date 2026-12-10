@@ -601,6 +601,10 @@
           {
             "text": "An Iceberg destination now writes to a table with a list or map column whose items hold only `unknown` fields, and leaves that column out of its files. Before, the worker logged a `panicked` error.",
             "prs": [1443]
+          },
+          {
+            "text": "Iceberg tables: a column of type `unknown` that the records write now takes the records' type when evolve schema is on. Before, the destination was refused when it started.",
+            "prs": [1451]
           }
         ]
       },

@@ -68,6 +68,15 @@ const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
 /// shortest life is 15 minutes.
 const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 
+/// Returns why the table is refused: the record writes its `unknown` columns at `paths`, and `evolve schema` is off.
+fn not_typed(paths: &[String]) -> String {
+    format!(
+        "the table's `unknown` columns the record writes: {}. `evolve schema` is off, so remove those fields from the \
+         pipeline, give the columns a type in the table, or turn on `evolve schema`",
+        paths.join(", ")
+    )
+}
+
 /// The destination `config` names, writing its default table and any other a row names. Err is the default table
 /// could not be opened, which a restart asks again.
 pub(crate) fn destination(
@@ -490,7 +499,8 @@ fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> {
     }
 }
 
-/// Adds the record's new columns to the table, so every file is written with ids the table holds. Gives the table and
+/// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
+/// written with ids the table holds. Gives the table and
 /// its schema for the record. Err when the table holds a column as another type than the record, or keeps changing.
 fn evolve(
     catalog: &mut Catalog,
@@ -512,11 +522,14 @@ fn evolve(
             table.format_version,
         )
         .map_err(refused)?;
-        if evolution.changed.is_empty() {
+        if evolution.changed.is_empty() && evolution.typed.is_empty() {
             return Ok((loaded, evolution.schema));
         }
-        if !config.changes.evolve_schema {
+        if !config.changes.evolve_schema && !evolution.changed.is_empty() {
             return Err(refused(not_evolved(&evolution.changed)));
+        }
+        if !config.changes.evolve_schema {
+            return Err(refused(not_typed(&evolution.typed)));
         }
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
@@ -536,20 +549,22 @@ fn evolve(
         ];
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema gained the pipeline's new columns");
+                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
                     .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| failed("the table was dropped while its columns were added".into()))?;
+                    .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
             }
-            Err(CommitFailure::Failed(why)) => return Err(failed(format!("adding the record's columns: {why}"))),
+            Err(CommitFailure::Failed(why)) => {
+                return Err(failed(format!("changing the schema for the record: {why}")));
+            }
         }
     }
     Err(failed(format!(
-        "its schema changed under {} attempts to add the record's columns",
+        "its schema kept changing under {} attempts to change it for the record",
         MAX_CONFLICT_RETRIES + 1
     )))
 }
@@ -1787,6 +1802,54 @@ mod tests {
         );
         // A record the table holds every column of is written as before.
         committer(&url, &fixed(false, false), &record, &store);
+    }
+
+    #[test]
+    fn an_unknown_column_the_record_writes_takes_its_type_where_the_schema_may_change() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        committer(&url, &config, &st(&[("a", DataType::Str)]), &Arc::new(InMemory::new()));
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            table.format_version = 3;
+            table.last_column_id = 2;
+            table.schemas[0].fields.push(NestedField {
+                id: 2,
+                name: "u".into(),
+                required: false,
+                field_type: Type::Primitive(Primitive::Other("unknown".into())),
+                doc: None,
+                other: Default::default(),
+            });
+        }
+        let record = st(&[("a", DataType::Str), ("u", DataType::I64)]);
+        let fixed = IcebergDestinationConfig {
+            changes: TableChanges {
+                auto_create: true,
+                evolve_schema: false,
+            },
+            ..config.clone()
+        };
+        let Err(e) = open(&mut client(&url), "d", &fixed, &record) else {
+            panic!("an unknown column the record writes must be refused with evolve schema off");
+        };
+        assert!(
+            e.message
+                .contains("the table's `unknown` columns the record writes: u."),
+            "{e}"
+        );
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
+
+        open(&mut client(&url), "d", &config, &record).unwrap();
+        let table = fake.lock().table.clone().unwrap();
+        let u = table.schema().unwrap().fields.iter().find(|f| f.name == "u").cloned();
+        assert_eq!(
+            u.map(|f| (f.id, f.field_type)),
+            Some((2, Type::Primitive(Primitive::Long)))
+        );
+        assert_eq!(table.last_column_id, 2);
     }
 
     #[test]
