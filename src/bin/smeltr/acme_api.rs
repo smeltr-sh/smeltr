@@ -168,7 +168,7 @@ async fn put_settings(
 
 async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
     let invalid = |why: &str| Err(Refusal::invalid(why));
-    let new = acme::Settings {
+    let mut new = acme::Settings {
         enabled: request.enabled,
         directory: request.directory.trim().to_string(),
         contact: request.contact.trim().to_string(),
@@ -222,7 +222,7 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
     let _ordered = state.auth.settings_writes.lock().await;
     let was = settings(&state.auth).await.map_err(Refusal::unavailable)?;
     let dns_provider = request.dns_provider.unwrap_or(was.dns_provider);
-    let new = acme::Settings { dns_provider, ..new };
+    new.dns_provider = dns_provider;
     // The external account key is the directory's, under its key id; the token is the DNS provider's.
     let hmac = SecretSave::sent(
         request.eab_hmac,

@@ -53,8 +53,9 @@ pub struct Remote {
     pub user: String,
     #[serde(skip)]
     pub token: Option<Secret>,
-    /// 0 is off: the remote is fetched on Sync now only.
-    pub poll_seconds: u64,
+    /// Zero is off: the remote is fetched on Sync now only.
+    #[serde(rename = "pollSeconds", with = "crate::core::time::seconds")]
+    pub poll: Duration,
     /// Approve squashes a change here and pushes it to the host's `main`. Off, changes are merged on the host.
     pub approve_pushes: bool,
 }
@@ -65,7 +66,7 @@ impl Default for Remote {
             url: String::new(),
             user: String::new(),
             token: None,
-            poll_seconds: DEFAULT_POLL.as_secs(),
+            poll: DEFAULT_POLL,
             approve_pushes: false,
         }
     }
@@ -76,9 +77,9 @@ impl Section for Remote {
 }
 
 impl Remote {
-    /// How often the remote is fetched; `None` is off.
-    pub fn poll(&self) -> Option<Duration> {
-        (self.poll_seconds > 0).then(|| Duration::from_secs(self.poll_seconds))
+    /// Returns how often the remote is fetched, or `None` when it is off.
+    pub fn fetch_every(&self) -> Option<Duration> {
+        (!self.poll.is_zero()).then_some(self.poll)
     }
 
     /// The `Authorization` header every request to the host carries, when there is a token. Basic, since that is
@@ -979,7 +980,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
 pub async fn poll(state: AppState) {
     loop {
         let every = match run_store(state.store.clone(), configured).await {
-            Ok(remote) => remote.and_then(|remote| remote.poll()),
+            Ok(remote) => remote.and_then(|remote| remote.fetch_every()),
             // Tried again on the default interval: a store that could not say is not one that said "no remote".
             Err(e) => {
                 tracing::warn!(name: "settings_unreadable", target: "git", error = %e, "the git remote settings could not be read, so the sync is tried again later");
@@ -1040,7 +1041,7 @@ pub async fn push_saves(state: AppState) {
                 continue;
             }
         };
-        let retry = millis(remote.poll().unwrap_or(DEFAULT_POLL));
+        let retry = millis(remote.fetch_every().unwrap_or(DEFAULT_POLL));
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
         let now = now_millis();
@@ -1314,7 +1315,7 @@ pub(crate) struct RemoteSettingsDto {
 
 pub(crate) type RemoteSettings = super::envelope::Settings<RemoteSettingsDto>;
 
-/// The remote as set, or the default form when none is.
+/// Returns the remote as set, or the Git remote form's defaults when none is set.
 fn answer(state: &AppState, remote: Result<Option<Remote>, Refusal>) -> Envelope<RemoteSettings> {
     let shown = remote.map(|remote| RemoteSettingsDto {
         token_set: remote.as_ref().is_some_and(|r| r.token.is_some()),
@@ -1359,7 +1360,10 @@ pub(crate) async fn put_settings(
     {
         return answer(&state, Err(Refusal::invalid(e)));
     }
-    if remote.poll().is_some_and(|poll| !(MIN_POLL..=MAX_POLL).contains(&poll)) {
+    if remote
+        .fetch_every()
+        .is_some_and(|poll| !(MIN_POLL..=MAX_POLL).contains(&poll))
+    {
         return answer(
             &state,
             Err(Refusal::invalid(format!(
@@ -1629,7 +1633,7 @@ mod tests {
                 url: self.url.clone(),
                 user: "smeltr".to_string(),
                 token: Some(Secret::from(TOKEN.to_string())),
-                poll_seconds: 0,
+                poll: Duration::ZERO,
                 approve_pushes: false,
             }
         }
@@ -1745,7 +1749,7 @@ mod tests {
             url: "https://git.example.com/smeltr.git".to_string(),
             user: "smeltr".to_string(),
             token: Some(Secret::from("ghp_s3cret".to_string())),
-            poll_seconds: 0,
+            poll: Duration::ZERO,
             approve_pushes: false,
         };
         let printed = format!("{remote:?}");
@@ -2962,7 +2966,7 @@ mod tests {
                 url: url.to_string(),
                 user: "smeltr".to_string(),
                 token: None,
-                poll_seconds,
+                poll: Duration::from_secs(poll_seconds),
                 approve_pushes: false,
             },
             token: token.map(str::to_string),
@@ -3068,7 +3072,7 @@ mod tests {
 
         let saved = put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0)).await;
         let settings = saved.settings.as_ref().unwrap();
-        assert!(settings.token_set && settings.remote.poll_seconds == 0);
+        assert!(settings.token_set && settings.remote.poll.is_zero());
         assert!(!saved.to_json().to_string().contains(TOKEN));
 
         // The timer is off, so the host's commit is followed on Sync now, and only then.
@@ -3185,7 +3189,7 @@ mod tests {
             url: "https://203.0.113.7/team/config.git".to_string(),
             user: String::new(),
             token: None,
-            poll_seconds: 0,
+            poll: Duration::ZERO,
             approve_pushes: false,
         };
         let refused = agent(&public, "http://127.0.0.1:9/x", FETCH_BUDGET, true)

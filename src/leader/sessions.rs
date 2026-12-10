@@ -47,7 +47,7 @@ pub const MAX_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A pair rather than two settings, because they constrain each other: an idle timeout longer than the absolute
 /// one can never be reached, so it is not a configuration with a surprising result but a nonsensical one.
 ///
-/// Stored and sent in seconds, because a unit in the value would be a second thing to parse and a second thing to get
+/// Stored and sent in seconds, because a unit written in the value would be a second thing to parse and a second thing to get
 /// wrong; the form converts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -104,7 +104,8 @@ impl Lifetimes {
         Ok(Lifetimes { idle, absolute })
     }
 
-    /// What the store holds, or the defaults when it holds nothing.
+    /// Returns what the store holds, or the defaults when it holds nothing; `Err` when the stored text is not a
+    /// `Lifetimes`, or when the pair it holds is one [`Lifetimes::new`] refuses.
     ///
     /// A stored pair that no longer validates -- written by an older build, or edited by hand -- is reported
     /// rather than silently replaced: a leader running deadlines nobody configured is worse than one that says

@@ -90,7 +90,8 @@ impl<T> Default for Settings<T> {
 }
 
 impl<T> Envelope<Settings<T>> {
-    /// The settings `read`, with `refused` beside them when a write was: the form shows what to correct.
+    /// Answers with the settings `read`. When `refused` is given, the write was refused, and it stands beside the
+    /// settings so the form shows them and what to correct. A `read` that failed answers its refusal, with no settings.
     pub fn settings(read: Result<T, impl Into<Refusal>>, refused: Option<Refusal>) -> Self {
         let body = match read {
             Ok(settings) => Settings {
@@ -466,8 +467,8 @@ impl From<super::git::GitError> for Refusal {
 mod tests {
     use super::*;
 
-    /// A write refused stands beside the settings as stored, so the form shows them and what to correct; settings that
-    /// could not be read answer none.
+    /// A write refused stands beside the settings as stored, so the form shows them and what to correct; a failed read
+    /// answers its refusal with no settings.
     #[test]
     fn settings_stand_beside_a_refusal_and_are_none_when_unread() {
         let refused = Envelope::settings(Ok::<_, Refusal>(7), Some(Refusal::invalid("no")));

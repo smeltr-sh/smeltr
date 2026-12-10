@@ -474,9 +474,10 @@ pub(crate) const STEPS: &[&str] = &[
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
-    // 21 -- each section of the settings is one JSON value under its own key (`store::Section`), where it was a key
-    // for each of its fields. Breaking: an older build reads the keys this step removes. A credential keeps its own
-    // key, since it is sealed bound to it. Empty text was the default, and is left out so the default applies.
+    // 21 -- each section of the settings is one JSON value under its own key (`store::Section`), instead of a key for
+    // each of its fields. Breaking: an older build still reads the keys this step removes, and finds none. A
+    // credential keeps its own key, since it is sealed bound to it. Empty text, and a number that is not one, are left
+    // out, so the default applies.
     "-- Each key that moves: the section it moves into, its name there, and how its text reads.
      CREATE TEMP TABLE moved (key TEXT PRIMARY KEY, section TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
      INSERT INTO moved VALUES
@@ -498,14 +499,14 @@ pub(crate) const STEPS: &[&str] = &[
          ('updates.check', 'updates', 'check', 'bool'),
          ('workers.ephemeral_forget_after_seconds', 'workers', 'ephemeralForgetAfterSeconds', 'number');
      -- Each value as JSON text, put into its section by json(): only a JSON function's own result is kept as JSON.
-     -- The names were comma-separated: each, trimmed, into an array.
+     -- The names were comma-separated: each, trimmed, into an array. Split inside the value quoted as JSON, where a
+     -- comma is never part of an escape, so any character in a name stays valid.
      INSERT INTO settings (key, value)
      SELECT m.section, json_group_object(m.name, json(CASE m.kind
                 WHEN 'bool' THEN CASE s.value WHEN 'true' THEN 'true' ELSE 'false' END
                 WHEN 'number' THEN CAST(s.value AS INTEGER)
-                WHEN 'names' THEN (SELECT json_group_array(trim(n.value)) FROM json_each(
-                    '[\"' || replace(replace(replace(s.value, '\\', '\\\\'), '\"', '\\\"'), ',', '\",\"') || '\"]'
-                ) AS n WHERE trim(n.value) <> '')
+                WHEN 'names' THEN (SELECT json_group_array(trim(n.value))
+                    FROM json_each('[' || replace(json_quote(s.value), ',', '\",\"') || ']') AS n WHERE trim(n.value) <> '')
                 ELSE json_quote(s.value) END))
        FROM settings AS s JOIN moved AS m ON m.key = s.key
       WHERE s.value <> '' AND (m.kind <> 'number' OR s.value NOT GLOB '*[^0-9]*')
@@ -5496,7 +5497,7 @@ mod tests {
             ("agents.context_tokens", "lots"),
             ("agents.api_key", "sealed"),
             ("acme.enabled", "false"),
-            ("acme.names", " a.test, ,b\"c.test,"),
+            ("acme.names", " a.test, ,b\"c\u{1}.test,"),
             ("acme.challenge", "dns-01"),
             ("acme.eab_key_id", "kid"),
             ("acme.dns.provider", "cloudflare"),
@@ -5546,7 +5547,7 @@ mod tests {
         );
         assert_eq!(
             section("acme"),
-            serde_json::json!({"enabled": false, "names": ["a.test", "b\"c.test"], "challenge": "dns-01",
+            serde_json::json!({"enabled": false, "names": ["a.test", "b\"c\u{1}.test"], "challenge": "dns-01",
                 "eabKeyId": "kid", "dnsProvider": "cloudflare"})
         );
         assert_eq!(
@@ -5570,7 +5571,7 @@ mod tests {
         let acme: crate::leader::acme::Settings = serde_json::from_value(section("acme")).unwrap();
         assert_eq!(acme.challenge, crate::leader::acme::Challenge::Dns01);
         let remote: crate::leader::remote::Remote = serde_json::from_value(section("git.remote")).unwrap();
-        assert_eq!(remote.poll(), None);
+        assert_eq!(remote.fetch_every(), None);
         let lifetimes: Lifetimes = serde_json::from_value(section("session")).unwrap();
         assert_eq!(lifetimes.absolute, Lifetimes::default().absolute);
         serde_json::from_value::<crate::leader::updates::Checking>(section("updates")).unwrap();

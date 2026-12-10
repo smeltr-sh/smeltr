@@ -632,12 +632,13 @@ impl SecretSave {
     }
 }
 
-/// A section of the leader's settings: one value, stored whole as JSON under `KEY`. Absent, it reads as its
+/// A section of the leader's settings: one value, stored whole as JSON under `KEY`. When absent, it reads as its
 /// `Default`. A credential it names is sealed under a key of its own ([`SecretSave`]), never in the value.
 pub trait Section: serde::Serialize + serde::de::DeserializeOwned + Default {
     const KEY: &'static str;
 
-    /// The section as stored, or its default when nothing is.
+    /// Returns the section as stored, or its `Default` when none is stored; `Err` when the stored text is not the
+    /// section's JSON.
     fn read(store: &Store) -> Result<Self, StoreError> {
         store.setting(Self::KEY)?.map_or_else(
             || Ok(Self::default()),
@@ -645,7 +646,7 @@ pub trait Section: serde::Serialize + serde::de::DeserializeOwned + Default {
         )
     }
 
-    /// The entry for [`Store::put_settings`] that stores the section.
+    /// Returns the entry for [`Store::put_settings`] that stores the section.
     fn entry(&self) -> (&'static str, String) {
         (Self::KEY, serde_json::to_string(self).expect("a section is plain data"))
     }

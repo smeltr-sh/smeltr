@@ -37,7 +37,7 @@ pub fn millis(span: std::time::Duration) -> i64 {
     i64::try_from(span.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// A `Duration` as whole seconds, for `#[serde(with)]`: how a setting stores and sends one.
+/// Stores and sends a `Duration` as whole seconds, for `#[serde(with = ...)]`.
 pub mod seconds {
     use std::time::Duration;
 

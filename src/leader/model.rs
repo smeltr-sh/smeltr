@@ -131,7 +131,8 @@ impl Section for Settings {
 }
 
 impl Settings {
-    /// The settings as stored, with the API key opened.
+    /// Returns the settings as stored, with the API key opened; `Err` when the store cannot be read, or holds a
+    /// provider this build does not know.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             api_key: store.opened_setting(API_KEY_KEY)?,

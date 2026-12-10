@@ -41,7 +41,7 @@ use super::store::{Kept, Section, Store, StoreError};
 use super::tls::{self, Described};
 use crate::disk::{self, Readers};
 
-/// Cloudflare's API token and the external account binding's HMAC key, sealed.
+/// Each sealed under its own key: Cloudflare's API token, and the external account binding's HMAC key.
 pub const CLOUDFLARE_TOKEN_KEY: &str = "acme.dns.cloudflare.token";
 pub const EAB_HMAC_KEY: &str = "acme.eab_hmac";
 
@@ -104,9 +104,9 @@ pub struct Settings {
     pub contact: String,
     pub names: Vec<String>,
     pub challenge: Challenge,
-    /// Roots this leader trusts beyond the platform's, PEM: the authority's own, where it is not publicly trusted.
+    /// Roots this leader trusts beyond the platform's, PEM: the authority's own, when it is not publicly trusted.
     pub authority: String,
-    /// External account binding, for an authority that asks for one.
+    /// External account binding, which an authority may ask for.
     pub eab_key_id: String,
     #[serde(skip)]
     pub eab_hmac: Option<Secret>,
@@ -121,7 +121,7 @@ impl Section for Settings {
 }
 
 impl Settings {
-    /// The settings as stored, with their credentials opened.
+    /// Returns the settings as stored, with their credentials opened; `Err` when the store cannot be read.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             eab_hmac: store.opened_setting(EAB_HMAC_KEY)?,

@@ -98,7 +98,7 @@ impl Section for Settings {
 }
 
 impl Settings {
-    /// The settings as stored, with the client secret opened.
+    /// Returns the settings as stored, with the client secret opened; `Err` when the store cannot be read.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             client_secret: store.opened_setting(SECRET_KEY)?,
