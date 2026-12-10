@@ -95,14 +95,15 @@
 
 <style>
   .field-row {
+    --columns: minmax(4rem, 1fr) minmax(0, var(--width-type)) minmax(1.6rem, auto);
     display: grid;
-    grid-template-columns: minmax(4rem, 1fr) minmax(0, 11.5rem) minmax(1.6rem, auto);
+    grid-template-columns: var(--columns);
     align-items: center;
     gap: 0.4rem;
   }
 
   .field-row.numbered {
-    grid-template-columns: 1.3rem minmax(4rem, 1fr) minmax(0, 11.5rem) minmax(1.6rem, auto);
+    grid-template-columns: 1.3rem var(--columns);
   }
 
   .number {
