@@ -164,6 +164,10 @@
             "prs": [1466]
           },
           {
+            "text": "A parser step can now declare a `datetime` inside an object or an array, in the pipeline editor or in the configuration. A nested `datetime` is read in the format you give it, or automatically when you give none. Before, a `datetime` could only be one of the parser's own fields.",
+            "prs": [1468]
+          },
+          {
             "text": "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
             "prs": [937]
           },
