@@ -9,9 +9,9 @@
 //! Reads are lenient (`read_raw_from`): one broken file must not blank every other page. `errors` on a read is
 //! advisory.
 //!
-//! Writes re-read the bundle, apply one change, and save only if the whole result validates
-//! (`config_file::validation_errors`). A top-level file that failed to parse is overwritten only by the mutation that
-//! replaces that section; a pipeline file that failed to parse is touched only by the PUT or DELETE naming its id.
+//! Writes re-read the bundle, apply one change, and save it, answering the errors it adds (`added_errors`). A
+//! top-level file that failed to parse is overwritten only by the mutation that replaces that section; a pipeline
+//! file that failed to parse is touched only by the PUT or DELETE naming its id.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -909,6 +909,7 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         }
     }
     let (mut befores, mut afters) = (Vec::new(), Vec::new());
+    let in_shared = added.len();
     for group in groups {
         let Ok(prefix) = config_file::group_subtree(&group) else {
             continue;
@@ -923,8 +924,13 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         let (before, topology_before) = judged(false);
         let reached = writing_shared || edits_of(&prefix).is_some();
         let (after, topology_after) = if reached { judged(true) } else { (before.clone(), topology_before.clone()) };
-        // Named, because on a `shared/` write the group that breaks is not the one being edited.
-        added.extend(new_in(after, before).into_iter().map(|mut e| {
+        // Named, because on a `shared/` write the group that breaks is not the one being edited. What `shared/`
+        // alone already answered is answered once.
+        let fresh: Vec<_> = new_in(after, before)
+            .into_iter()
+            .filter(|e| !added[..in_shared].iter().any(|a| a.message == e.message))
+            .collect();
+        added.extend(fresh.into_iter().map(|mut e| {
             e.message = format!("worker group {group:?}: {}", e.message);
             e
         }));
@@ -933,7 +939,7 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
     }
     let starts = |groups: &[(String, TopologyConfig)]| {
         let groups: Vec<_> = groups.iter().map(|(group, topology)| (group.clone(), topology)).collect();
-        config_file::check_shared_group_starts(&groups)
+        config_file::check_shared_group_starts(&groups).into_iter().map(|(_, e)| e).collect()
     };
     added.extend(new_in(starts(&afters), starts(&befores)));
     added
@@ -2634,6 +2640,33 @@ mod tests {
         worse.push(r#"route "r2" references unknown pipeline "gone""#.to_string().into());
         let said: Vec<String> = new_in(worse, inherited).into_iter().map(|e| e.message).collect();
         assert_eq!(said, vec![r#"route "r2" references unknown pipeline "gone""#], "only the new one");
+    }
+
+    /// A `shared/` write that breaks `shared/` alone is answered once, not again for each group it merges into.
+    #[test]
+    fn what_breaks_shared_alone_is_answered_once() {
+        let data = a_repo("shared-once");
+        Writing::open_in(&data, "work", None, "west")
+            .unwrap()
+            .commit(
+                vec![git::FileEdit {
+                    path: "system.json".to_string(),
+                    content: Some(br#"{"version":1}"#.to_vec()),
+                }],
+                "a group",
+                &Actor::system(),
+            )
+            .unwrap();
+        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let said = added(
+            &writing,
+            &[git::FileEdit {
+                path: "routes.json".to_string(),
+                content: Some(br#"[{"id":"r1","source":"m","pipeline":"gone"}]"#.to_vec()),
+            }],
+        )
+        .expect_err("the route names what is not there");
+        assert!(said.iter().all(|m| !m.starts_with("worker group")), "{said:?}");
     }
 
     /// A pipeline's file is named by slugifying its id, so two ids that slugify the same name one file. Writing

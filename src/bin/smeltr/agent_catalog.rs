@@ -306,7 +306,7 @@ pub const CATALOG: &[Route] = &[
         method: "POST",
         path: "/api/branches/:name/deploy",
         what: "Approve and deploy: squash the branch onto main (or push to the remote), point the fleet at it, drop the branch. No query.",
-        body: "",
+        body: "{ confirm?: boolean (deploy even if a group does not load) }",
     },
     Route {
         method: "POST",

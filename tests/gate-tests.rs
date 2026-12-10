@@ -1910,6 +1910,39 @@ fn deploy_something(leader: &Leader, op: &Operator) {
     assert_eq!(deployed["ok"], serde_json::Value::Bool(true), "{deployed}");
 }
 
+/// A save that breaks a group lands and says so; Approve then answers which groups would not load, and deploys once
+/// confirmed, as deploying from History does.
+#[test]
+fn approving_what_does_not_load_asks_first_and_deploys_on_confirm() {
+    let leader = start("approve-broken");
+    let op = operator(&leader);
+    let (status, created) = leader.post_as(
+        &op,
+        "/api/worker-groups?branch=work",
+        serde_json::json!({ "id": "west", "name": "West" }),
+    );
+    assert_eq!(status, 200, "{created}");
+    let (status, saved) = leader.put_as(
+        &op,
+        "/api/areas/west/routes?branch=work",
+        serde_json::json!([{ "id": "r1", "source": "nothing", "pipeline": "gone" }]),
+    );
+    assert_eq!(status, 200, "{saved}");
+    assert!(!saved["errors"].as_array().unwrap().is_empty(), "it says what it broke: {saved}");
+    leader.post_as(
+        &op,
+        "/api/branches/work/open",
+        serde_json::json!({ "title": "Route to gone", "description": "" }),
+    );
+
+    let (status, asked) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({}));
+    assert_eq!(status, 409, "{asked}");
+    assert_eq!(asked["doesNotLoad"][0]["group"], "west", "{asked}");
+    let (status, deployed) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({ "confirm": true }));
+    assert_eq!(status, 200, "{deployed}");
+    assert_eq!(deployed["ok"], serde_json::Value::Bool(true), "{deployed}");
+}
+
 /// The account id is what "mine" would be answered by, and it survives a rename -- which a display name does not.
 #[test]
 fn a_renamed_person_keeps_the_commits_they_wrote() {

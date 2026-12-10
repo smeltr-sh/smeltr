@@ -5378,9 +5378,10 @@ export function reviewChange(
 }
 
 /** Approve: squash-merges onto `main` and deletes the branch. Merging is
- * deploying -- there is no separate deploy step (W5). */
-export function deployChange(branch: string): Promise<BranchMutationResult> {
-  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, undefined, 'severe');
+ * deploying -- there is no separate deploy step (W5). One where a group does
+ * not load is refused with `doesNotLoad` unless `confirm`. */
+export function deployChange(branch: string, confirm = false): Promise<BranchMutationResult> {
+  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, { confirm }, 'severe');
 }
 
 /** Bring a change current with `main`, which a change behind it must be

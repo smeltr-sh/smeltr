@@ -879,6 +879,9 @@ pub async fn review_change(
 /// not refused for it, live workers or not: one still heartbeating there loads an empty group, so it stops every
 /// pipeline and idles until someone moves it to another group or shuts it down.
 ///
+/// A change a group does not load at is answered with [`would_not_load`] unless `confirm`, as deploying from History
+/// is.
+///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
 /// it, and is refused otherwise, the change being merged on the host.
 pub async fn deploy_change(
@@ -886,6 +889,7 @@ pub async fn deploy_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
+    Json(req): Json<DeployChangeRequest>,
 ) -> Response {
     // Held until the deploy is done, so a remote saved meanwhile waits for it rather than following over it.
     let syncing = state.remote.clone();
@@ -895,6 +899,11 @@ pub async fn deploy_change(
             let data_dir = leader_data_dir();
             // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
             let tip = judged_tip(&access, &data_dir, &branch)?;
+            if !req.confirm
+                && let Some(refused) = would_not_load(&tip, git::groups_that_do_not_load(&repo_at(&data_dir)?, &tip)?)
+            {
+                return Ok(refused);
+            }
             let deployed = match smeltr::leader::remote::configured(state.store.as_ref())? {
                 None => git::deploy_change_at(&data_dir, &branch, &tip, &actor)?,
                 Some(remote) => {
@@ -1079,6 +1088,13 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
 }
 
 #[derive(serde::Deserialize)]
+pub struct DeployChangeRequest {
+    /// Approve it even if a group does not load there. The workers in that group refuse it and keep what they run.
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(serde::Deserialize)]
 pub struct DeployCommitRequest {
     commit: String,
     /// Deploy it even if a group does not load there. The workers in that group refuse it and keep what they run.
@@ -1102,11 +1118,10 @@ pub async fn deploy_commit(
             if let Some(why) = lacking_for_fleet(&access, &data_dir, &req.commit)? {
                 return Err(forbidden(&why));
             }
-            if !req.confirm {
-                let broken = git::deploying_would_not_load(&data_dir, &req.commit)?;
-                if !broken.is_empty() {
-                    return Ok(would_not_load(&req.commit, broken));
-                }
+            if !req.confirm
+                && let Some(refused) = would_not_load(&req.commit, git::deploying_would_not_load(&data_dir, &req.commit)?)
+            {
+                return Ok(refused);
             }
             let deployed = git::deploy_commit(&data_dir, &req.commit, &actor)?;
             Ok(BranchMutation::done(Some(deployed)))
@@ -1138,8 +1153,15 @@ fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<O
     ))
 }
 
-fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Envelope<BranchMutation> {
-    let groups: Vec<String> = broken.iter().map(|(group, _)| format!("{group:?}")).collect();
+/// The answer that stops a deploy of `commit` while `broken` names a group that does not load there, `None` when it
+/// names none.
+fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Option<Envelope<BranchMutation>> {
+    if broken.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<String> = broken.iter().map(|(group, _)| format!("{group:?}")).collect();
+    // A group named for more than one source sharing starts is named once.
+    groups.dedup();
     let message = format!(
         "{} {} {} not load at {}, so {} workers would not start it. Nothing was deployed",
         if groups.len() == 1 { "group" } else { "groups" },
@@ -1148,7 +1170,7 @@ fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Envelope<Branc
         git::short(commit),
         if groups.len() == 1 { "its" } else { "their" },
     );
-    Envelope::with(
+    Some(Envelope::with(
         BranchMutation {
             does_not_load: broken
                 .into_iter()
@@ -1158,7 +1180,7 @@ fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Envelope<Branc
         },
         StatusCode::CONFLICT,
         vec![message.into()],
-    )
+    ))
 }
 
 // -- GET /api/main/diff ---------------------------------------------------

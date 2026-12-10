@@ -226,6 +226,37 @@ test('approving deploys the change as one commit on main and deletes its branch'
   ).toBeVisible();
 });
 
+test('approving a change where a group does not load asks twice, then deploys it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  // The save lands, though the route names a pipeline nothing holds, so the default group does not load.
+  await api.put('/api/areas/shared/routes?branch=broken', [
+    { id: 'r1', source: 'nothing', pipeline: 'gone' },
+  ]);
+  await api.openChange('broken', 'Route to gone');
+
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await goto(admin, leader, '#/changes/review/broken');
+  await admin.getByRole('button', { name: 'Approve & deploy' }).click();
+  await admin
+    .getByRole('dialog', { name: 'approve & deploy' })
+    .getByRole('button', { name: 'Approve & deploy', exact: true })
+    .click();
+  const first = admin.getByRole('dialog', { name: 'does not load' });
+  await expect(first).toContainText('At "Route to gone", this group does not load: default:');
+  await admin.screenshot({ path: test.info().outputPath('approve-does-not-load.png') });
+  await first.getByRole('button', { name: 'Continue' }).click();
+  const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
+  await expect(anyway).toContainText('The workers in default will refuse "Route to gone"');
+  await admin.screenshot({ path: test.info().outputPath('approve-deploy-anyway.png') });
+  await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
+
+  await expect(admin).not.toHaveURL(/#\/changes\/review/);
+  expect(await branchNames(api)).toEqual([]);
+});
+
 test('closing a change with a reason keeps its branch', async ({ admin, api, leader }) => {
   // W6
   await arrangeChange(api, 'not-yet', 'Add the colors table', [table('colors')]);

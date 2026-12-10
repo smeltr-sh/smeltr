@@ -15,6 +15,7 @@
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import { ask } from './Confirm.svelte';
+  import { deployAsking } from './deployAnyway';
   import Help from './Help.svelte';
   import { holdsSomewhere } from './access';
 
@@ -84,13 +85,11 @@
     if (!ok) return;
     rollingBack = commit;
     try {
-      let res = await deployCommit(commit);
-      if (!res.ok && res.doesNotLoad?.length) {
-        // Declining is the answer to the refusal, so it is not shown again as an error.
-        if (!(await deployAnyway(commit, res.doesNotLoad))) return;
-        res = await deployCommit(commit, true);
-      }
-      if (res.ok) {
+      // A commit where a group does not load is still a way back, so it is offered.
+      const res = await deployAsking(shortCommit(commit), (confirm) =>
+        deployCommit(commit, confirm),
+      );
+      if (res?.ok) {
         location.hash = `#/status?deploying=${encodeURIComponent(commit)}`;
       }
     } catch (e) {
@@ -98,25 +97,6 @@
     } finally {
       rollingBack = null;
     }
-  }
-
-  // A commit where a group does not load is still a way back, so it is offered,
-  // but only past two questions: which groups, and what their workers will do.
-  async function deployAnyway(commit: string, broken: { group: string; why: string }[]) {
-    const groups = broken.map((b) => b.group).join(', ');
-    const first = await ask({
-      title: 'does not load',
-      body: `At ${shortCommit(commit)}, ${broken.length === 1 ? 'this group does' : 'these groups do'} not load: ${broken.map((b) => `${b.group}: ${b.why}`).join('; ')}.`,
-      action: 'Continue',
-      danger: true,
-    });
-    if (!first) return false;
-    return !!(await ask({
-      title: 'deploy anyway',
-      body: `The workers in ${groups} will refuse ${shortCommit(commit)} and keep running what they run now. Fix it on a branch and deploy that to move them.`,
-      action: 'Deploy anyway',
-      danger: true,
-    }));
   }
 </script>
 
