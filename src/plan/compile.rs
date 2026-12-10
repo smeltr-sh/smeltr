@@ -2081,12 +2081,7 @@ impl Compiler<'_> {
         if let Some(i) = self.untyped_found(target) {
             // Typed before the construct it is in, the name keeps that type there: the write's own type must meet it,
             // not its blend with the rows it skips. A write of a path under it blends as any write does.
-            let entered = self
-                .untyped
-                .as_ref()
-                .and_then(|u| u.entered.last())
-                .and_then(|e| e.get(i))
-                == Some(&true);
+            let entered = self.untyped.as_ref().and_then(|u| u.entered.last()?.get(i).copied()) == Some(true);
             let own = match writes.as_slice() {
                 [(Place::Leaf(n), r)] if n == target && entered => Some(self.resolved_ty(r)),
                 _ => None,
