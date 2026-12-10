@@ -3,6 +3,7 @@
 //! git-fetched bundle, real Kafka records. Needs `KAFKA_TEST_BROKERS`.
 
 use smeltr::core::id::DestId;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Once};
@@ -1146,11 +1147,16 @@ impl Standalone {
 
     /// Starts one where `reach` says, and signs in to it as its administrator.
     fn start_reaching(name: &str, reach: &Reach) -> Standalone {
+        Standalone::start_from(name, reach, Path::new(env!("CARGO_BIN_EXE_smeltr")))
+    }
+
+    /// Starts `binary` where `reach` says: its worker starts its runtimes from that file.
+    fn start_from(name: &str, reach: &Reach, binary: &Path) -> Standalone {
         install_crypto_provider();
         let data_dir = temp_dir(name);
         let port = free_port(reach.bind.parse().unwrap());
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
+        let mut command = Command::new(binary);
         if let Some(host) = reach.worker {
             command.env("SMELTR_LEADER_URL", format!("https://{host}:{port}"));
         }
@@ -1459,6 +1465,38 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
             ));
         }
         Ok(())
+    })();
+    standalone.finish(outcome);
+}
+
+/// A worker that cannot start a runtime runs nothing, and says so at error: nothing it is set up to do is done until
+/// someone acts.
+#[test]
+#[cfg(unix)]
+fn a_worker_that_cannot_start_a_runtime_says_so_at_error() {
+    // A copy, so that removing it leaves the worker no file to start a runtime from.
+    let binary = temp_dir("runtime-gone-binary");
+    std::fs::create_dir_all(&binary).unwrap();
+    let binary = binary.join("smeltr");
+    std::fs::copy(env!("CARGO_BIN_EXE_smeltr"), &binary).unwrap();
+    let standalone = Standalone::start_from("runtime-gone", &Reach::LOOPBACK, &binary);
+    let outcome = (|| {
+        standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        std::fs::remove_file(&binary).map_err(|e| e.to_string())?;
+        standalone.deploy(
+            &[r#"{"id":"m","type":"metrics","bucketSeconds":1}"#.to_string()],
+            "http://127.0.0.1:1",
+        )?;
+        wait_for("the worker to say it runs nothing", Duration::from_secs(60), || {
+            standalone
+                .console
+                .lock()
+                .contains(" ERROR processes not_started")
+                .then_some(())
+        })
+        .map_err(|late| format!("{late}:\n{}", standalone.console.lock()))
     })();
     standalone.finish(outcome);
 }
