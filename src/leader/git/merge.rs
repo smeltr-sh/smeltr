@@ -265,10 +265,10 @@ pub fn bring_current(
     // did to their change -- refusing would leave them unable to look at the thing they have to fix, and unable to
     // fix it beforehand, since the fix names what only `main` holds. Deploy is where it asks.
     let broken = problems_at(&path, &tree.to_string())?
-        .not_loading
+        .does_not_load
         .into_iter()
         .next()
-        .map(|(group, why)| {
+        .map(|GroupProblem { group, why }| {
             format!("worker group {group:?} does not load on this branch now: {why}. Fix it here before deploying")
         });
 

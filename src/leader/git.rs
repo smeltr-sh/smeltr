@@ -2011,29 +2011,42 @@ pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick
 
 /// What deploying a tree would put in question, group by group, each with why. It covers every group, not only the
 /// one being edited, since a deploy carries whatever else moved on `main`.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeployProblems {
     /// Each group whose bundle does not load, in the tree's order. No worker in it can run the tree.
-    pub not_loading: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub does_not_load: Vec<GroupProblem>,
     /// Each group with a source that reads a consumer group another group reads from a different start
     /// (`config_file::check_shared_group_starts`). Its workers run the tree, and each deploy of one group moves the
     /// shared partitions to its own start, away from the other's.
-    pub start_clashes: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_clashes: Vec<GroupProblem>,
+}
+
+/// A group a deploy has a problem with, and why.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GroupProblem {
+    pub group: String,
+    pub why: String,
 }
 
 impl DeployProblems {
     pub fn is_empty(&self) -> bool {
-        self.not_loading.is_empty() && self.start_clashes.is_empty()
+        self.does_not_load.is_empty() && self.start_clashes.is_empty()
     }
 }
 
 /// Returns what deploying `tree` would put in question, or `Err` when its groups cannot be read.
 pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitError> {
-    let (mut not_loading, mut loaded) = (Vec::new(), Vec::new());
+    let (mut does_not_load, mut loaded) = (Vec::new(), Vec::new());
     for group in super::tree::groups_at(repo_path, tree)? {
         match super::tree::load_group_at(repo_path, tree, &group) {
             Ok(system) => loaded.push((group, system.topology)),
-            Err(e) => not_loading.push((group, e.to_string())),
+            Err(e) => does_not_load.push(GroupProblem {
+                group,
+                why: e.to_string(),
+            }),
         }
     }
     let loaded: Vec<_> = loaded
@@ -2042,10 +2055,13 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitEr
         .collect();
     let start_clashes = crate::config_file::check_shared_group_starts(&loaded)
         .into_iter()
-        .map(|(group, e)| (group, e.to_string()))
+        .map(|(group, e)| GroupProblem {
+            group,
+            why: e.to_string(),
+        })
         .collect();
     Ok(DeployProblems {
-        not_loading,
+        does_not_load,
         start_clashes,
     })
 }
@@ -5068,8 +5084,8 @@ mod tests {
         );
         open_change(&repo, "work", "Route to gone", "", &Actor::system()).unwrap();
 
-        let broken = problems_at(&repo, &tip).unwrap().not_loading;
-        assert_eq!(broken.iter().map(|(g, _)| g.as_str()).collect::<Vec<_>>(), ["west"]);
+        let broken = problems_at(&repo, &tip).unwrap().does_not_load;
+        assert_eq!(broken.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["west"]);
         let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
         assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();
@@ -5095,13 +5111,13 @@ mod tests {
         let files = [reader("east", "earliest"), reader("west", "latest")].concat();
         let tip = put(&data, MAIN_BRANCH, &files, "two readers");
         let DeployProblems {
-            not_loading,
+            does_not_load,
             start_clashes,
         } = problems_at(&repo, &tip).unwrap();
-        assert!(not_loading.is_empty(), "{not_loading:?}");
+        assert!(does_not_load.is_empty(), "{does_not_load:?}");
         assert_eq!(start_clashes.len(), 1, "{start_clashes:?}");
-        assert_eq!(start_clashes[0].0, "west");
-        assert!(start_clashes[0].1.contains("different starts"), "{start_clashes:?}");
+        assert_eq!(start_clashes[0].group, "west");
+        assert!(start_clashes[0].why.contains("different starts"), "{start_clashes:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -5216,9 +5232,9 @@ mod tests {
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
         deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
 
-        let named = deploying_problems(&data, &broken).unwrap().not_loading;
+        let named = deploying_problems(&data, &broken).unwrap().does_not_load;
         assert_eq!(named.len(), 1, "{named:?}");
-        assert_eq!(named[0].0, "east");
+        assert_eq!(named[0].group, "east");
         assert!(
             deploying_problems(&data, "nonsense").is_err(),
             "refused as deploy_commit refuses it"
