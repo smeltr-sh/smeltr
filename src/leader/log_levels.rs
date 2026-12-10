@@ -10,7 +10,7 @@ use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::{AppState, run_store};
 
-/// Nothing stored is every line at each process's startup level.
+/// With nothing stored, each process keeps its startup level for every line.
 impl StoredSettings for LogLevels {
     const KEY: &'static str = "log_levels";
 }
@@ -161,7 +161,8 @@ pub(crate) async fn put_settings(
 mod tests {
     use super::*;
 
-    /// Levels this build cannot read are an error naming their key, not the startup levels taken in their place.
+    /// Levels this build cannot read make `LogLevels::read` fail with an error naming their key; the startup levels are
+    /// not used in their place.
     #[test]
     fn stored_levels_this_build_cannot_read_are_an_error() {
         let key = std::env::temp_dir().join(format!("smeltr-log-levels-{}", std::process::id()));

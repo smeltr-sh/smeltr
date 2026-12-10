@@ -77,7 +77,7 @@ enum Encryption {
     Tls,
 }
 
-/// The mail server, `None` until one is saved.
+/// The mail settings: `None` until a mail server is saved.
 impl StoredSettings for Option<Mail> {
     const KEY: &'static str = "alerts.mail";
 }
@@ -209,7 +209,7 @@ impl Alerts {
     }
 }
 
-/// The channels. None stored is none at all.
+/// The alert channels: none are configured until some are saved.
 impl StoredSettings for Vec<Channel> {
     const KEY: &'static str = "alerts.channels";
 }
@@ -854,7 +854,7 @@ pub(crate) async fn put_mail(
     let event = super::accounts::event_for(&actor, "alerts-mail-change", &mail.host, "ok");
     let alerts = state.alerts.clone();
     let written = run_store(state.store.clone(), move |s| {
-        // What cannot be read is replaced, so a save can mend it.
+        // A save replaces mail settings that cannot be read, so a save repairs them.
         let was = Option::<Mail>::read(s).ok().flatten();
         let moved = was.is_none_or(|w| w.host != mail.host);
         let mut entries = vec![Some(mail).entry()];
