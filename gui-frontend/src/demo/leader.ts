@@ -47,7 +47,11 @@ export type Parts = (key: string) => Promise<unknown>;
 export interface Pool {
   batches: CaptureBatchDto[];
 }
-type Bundle = Record<string, unknown> & { pipelines?: { id: string; steps?: unknown[] }[] };
+type Bundle = Record<string, unknown> & {
+  pipelines?: { id: string; steps?: unknown[]; produces?: string[] }[];
+  destinations?: { accepts?: string[] }[];
+  schemas?: { id: string }[];
+};
 
 const SHARED = 'shared';
 /** How often the recording read the live answers. */
@@ -1442,8 +1446,18 @@ export class DemoLeader {
         bareError(`there is no sample ${JSON.stringify(req.sample)} on this branch`),
       ]);
     }
+    // The leader adds the schemas the branch holds that the config names, in `produces` or `accepts`, and does not
+    // declare, as `with_branch_schemas` does. The editor declares none.
+    const config: Bundle = JSON.parse(req.config);
+    const named = new Set([
+      ...(config.pipelines ?? []).flatMap((p) => p.produces ?? []),
+      ...(config.destinations ?? []).flatMap((d) => d.accepts ?? []),
+    ]);
+    for (const s of config.schemas ?? []) named.delete(s.id);
+    const branchHolds = branch.bundles[scope]?.schemas ?? [];
+    config.schemas = [...(config.schemas ?? []), ...branchHolds.filter((s) => named.has(s.id))];
     return this.ask('/preview', {
-      ...this.bundleOf(branch, scope, JSON.parse(req.config)),
+      ...this.bundleOf(branch, scope, config),
       pipeline: req.pipeline,
       // What follows a dot reads the sample's columns, never its records: only the one a sample must hold crosses
       // the network.
