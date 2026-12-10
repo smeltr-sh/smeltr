@@ -37,8 +37,8 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 const REDEPLOY_RETRY_MIN: Duration = Duration::from_secs(1);
 const REDEPLOY_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// How long a target may go on being refused before the refusal is an error. Long enough for a secret version a commit
-/// names to reach this worker, which a rotation races.
+/// How long a target may go on being refused before the refusal is logged at error. Long enough for a secret version
+/// a commit names to reach this worker, which a rotation races.
 const REFUSAL_ERROR_AFTER: Duration = Duration::from_secs(30);
 
 /// What a worker is, apart from whatever it happens to be running.
@@ -417,7 +417,7 @@ struct Schedule {
     retry_at: Option<Instant>,
     failures: u32,
     /// When this target was first refused. A commit can name a secret version a moment before the version reaches
-    /// this worker, so a refusal is only worth an error once it has lasted.
+    /// this worker, so a refusal is only worth logging at error once it has lasted.
     refused_since: Option<Instant>,
     incarnation: u64,
     /// The commit the last runtime that started was built from, and what it was built of. A commit that will
@@ -3127,8 +3127,8 @@ mod tests {
         assert!(refused.contains("Extended Key Usage"), "{refused}");
     }
 
-    /// A commit that will not run is an error once its refusal has lasted, and only debug before then: a secret
-    /// version it names may still be on its way.
+    /// A commit that will not run is logged at error once its refusal has lasted, and at debug before then: a
+    /// secret version it names may still be on its way.
     #[test]
     fn a_commit_that_will_not_run_says_so_at_error_once_its_refusal_has_lasted() {
         let mut supervisor = supervisor_for(temp_dir("refused-commit"));
