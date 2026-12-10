@@ -422,6 +422,18 @@ impl Schema {
     }
 }
 
+/// How `schemas` map each field in Elasticsearch. A field has a mapping only when every schema that names it maps it
+/// alike, as `read_as` does for types.
+pub(crate) fn mapped<'s>(schemas: impl IntoIterator<Item = &'s Schema>) -> crate::io::elastic_mapping::Mapped<'s> {
+    let mut said: HashMap<_, Option<_>> = HashMap::new();
+    for f in schemas.into_iter().flat_map(|s| &s.fields) {
+        let m = f.elasticsearch.as_ref();
+        let was = said.entry(f.keys()).or_insert(m);
+        *was = was.filter(|w| Some(*w) == m);
+    }
+    said.into_iter().filter_map(|(keys, m)| Some((keys, m?))).collect()
+}
+
 /// The type every one of `schemas` that names `path` gives it, where they agree and it is one a parse reads text as.
 /// `None` where none names it, or they disagree.
 pub(crate) fn read_as(schemas: &[Arc<Schema>], path: &str) -> Option<DataType> {
@@ -690,6 +702,29 @@ mod tests {
             fields: rows,
         };
         Arc::new(read(&dto).unwrap())
+    }
+
+    /// A field has a mapping only when every schema that names it maps it alike.
+    #[test]
+    fn the_schemas_map_a_field_only_where_they_agree() {
+        let field = |path: &str, mapping: Option<serde_json::Value>| SchemaFieldDto {
+            elasticsearch: mapping.map(|m| m.as_object().unwrap().clone()),
+            ..row(path, "str", false)
+        };
+        let text = || Some(serde_json::json!({ "type": "match_only_text" }));
+        let a = declared(
+            "a",
+            "A",
+            vec![field("message", text()), field("host", text()), field("ip", None)],
+        );
+        let b = declared(
+            "b",
+            "B",
+            vec![field("message", text()), field("host", None), field("other", text())],
+        );
+        let mut got: Vec<String> = mapped([&*a, &*b]).into_keys().map(|k| k.join(".")).collect();
+        got.sort();
+        assert_eq!(got, ["message", "other"]);
     }
 
     #[test]

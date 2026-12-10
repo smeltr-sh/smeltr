@@ -198,6 +198,10 @@
           {
             "text": "Export a pipeline from ⋯ on its row on the Pipelines page. The pipeline editor no longer has an Export button. In the pipeline editor's Fields menu, Export mapping is now Export Elasticsearch mapping, as on the Schemas page.",
             "prs": [1441]
+          },
+          {
+            "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping maps each field as the schemas the pipeline produces map it, when they agree, so ECS's `message` exports as `match_only_text` rather than `keyword`. A field the pipeline writes as a type that mapping cannot hold keeps its type's mapping.",
+            "prs": [1464]
           }
         ]
       },

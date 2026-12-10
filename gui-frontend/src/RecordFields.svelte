@@ -273,7 +273,7 @@
             {@attach float(() => byAnchor?.getBoundingClientRect())}
           >
             {#each by as t (t.step.id)}
-              <button type="button" onclick={() => onjump?.(t.step)}
+              <button type="button" class="ellipsis" onclick={() => onjump?.(t.step)}
                 ><StepGlyph type={t.step.type} /> {t.name}</button
               >
             {/each}
@@ -585,7 +585,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
-    white-space: nowrap;
+    max-width: 60ch;
   }
 
   .by-list button {
