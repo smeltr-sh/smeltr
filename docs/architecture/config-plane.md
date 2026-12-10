@@ -91,8 +91,11 @@ over the one its type has; its `type` is checked at save to be one a value of
 the field's type can be indexed as, and its other parameters are
 Elasticsearch's to check. A pipeline
 names the schemas it produces, and a destination may name the schemas it
-accepts. Both are checked at save to name a schema the group can see. A
-schema is also imported: a pipeline of the bundle run over an uploaded
+accepts. Both are checked at save to name a schema the group can see. The
+pipeline editor exports a pipeline's Elasticsearch mapping with each field's
+mapping taken from the schemas the pipeline produces, when every one that names
+the field agrees and the type the pipeline writes can be indexed as it.
+Otherwise the field keeps its type's own. A schema is also imported: a pipeline of the bundle run over an uploaded
 file's records writes one row per field, `field`, `type`, `requirement`,
 `description` and `elasticsearch`, and the rows are the schema. A file no
 reader takes comes in that way.

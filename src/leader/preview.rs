@@ -211,10 +211,11 @@ pub struct Dictionary {
 }
 
 impl Dictionary {
-    fn of(record: &crate::core::column::DataType) -> Self {
+    /// `mapped` holds the mappings the schemas the pipeline produces give its fields (`schema::mapped`).
+    fn of(record: &crate::core::column::DataType, mapped: &crate::io::elastic_mapping::Mapped) -> Self {
         Dictionary {
             fields: plan::dictionary::fields(record),
-            elasticsearch: crate::io::elastic_mapping::mapping(record, &Default::default()),
+            elasticsearch: crate::io::elastic_mapping::mapping(record, mapped),
         }
     }
 }
@@ -817,6 +818,8 @@ pub fn run_preview(
     // A pipeline has no answers of its own: it is previewed under the group's.
     let on_exception = &system.topology.on_exception;
     let record = plan::dictionary::record_type(&plan, &on_exception.tag_field);
+    let produces = system.produced_by(pipeline_cfg.id);
+    let mapped = crate::schema::mapped(produces.iter().map(Arc::as_ref));
     let filter = match &req.filter {
         None => None,
         Some(src) => {
@@ -835,7 +838,7 @@ pub fn run_preview(
         }
     };
     if table.rows.is_empty() {
-        let (found, fixes, missing) = schema_warnings(system.produced_by(pipeline_cfg.id), &plan, &record, first);
+        let (found, fixes, missing) = schema_warnings(produces, &plan, &record, first);
         warnings.extend(found.iter().map(warn));
         return Envelope::ok(Preview {
             stage: None,
@@ -849,7 +852,7 @@ pub fn run_preview(
             parsers: vec![],
             parsed_fields: parsed_fields(&plan),
             dictionary: req.dictionary.then(|| DictionaryOut {
-                compiled: Dictionary::of(&record),
+                compiled: Dictionary::of(&record, &mapped),
                 sampled: None,
             }),
             warnings,
@@ -990,13 +993,12 @@ pub fn run_preview(
             object.retain(|key, _| !crate::plan::tree::is_internal(key));
         }
     }
-    let (found, fixes, missing) = schema_warnings(system.produced_by(pipeline_cfg.id), &plan, &sampled, first);
+    let (found, fixes, missing) = schema_warnings(produces, &plan, &sampled, first);
     warnings.extend(found.iter().map(warn));
     let unfiltered = filter.as_ref().map(|_| rows.len() as u32);
     let rows = rows
         .into_iter()
-        .filter(|(_, matched)| *matched)
-        .map(|(r, _)| r)
+        .filter_map(|(r, matched)| matched.then_some(r))
         .collect();
     Envelope::ok(Preview {
         stage: None,
@@ -1004,8 +1006,8 @@ pub fn run_preview(
         after_dot: None,
         capture_filter: None,
         dictionary: req.dictionary.then(|| DictionaryOut {
-            compiled: Dictionary::of(&record),
-            sampled: Some(Dictionary::of(&sampled)),
+            compiled: Dictionary::of(&record, &mapped),
+            sampled: Some(Dictionary::of(&sampled, &mapped)),
         }),
         rows,
         unfiltered,
@@ -1095,12 +1097,7 @@ fn as_sample(
     table.keep_columns(&keep);
     // A `__` column can hold an object, as `__source.headers` does, whose leaves show as fields of their own.
     if let Some(fields) = &cut.fields {
-        for (i, column) in table
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| tree::is_internal(&c.name))
-        {
+        for (i, column) in (table.columns.iter().enumerate()).filter(|(_, c)| tree::is_internal(&c.name)) {
             for row in &mut table.rows {
                 row.values[i] = config_file::kept_under(&row.values[i], &column.name, fields).unwrap_or_default();
             }
@@ -1538,9 +1535,7 @@ pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
         for through in &row.through {
             let name = |names: &[String]| names.get(through.route).cloned().unwrap_or_default();
             for doc in &through.documents {
-                let destinations: Vec<String> = doc
-                    .destinations
-                    .iter()
+                let destinations: Vec<String> = (doc.destinations.iter())
                     .map(|d| resp.destination_names.get(d).cloned().unwrap_or_else(|| d.to_string()))
                     .collect();
                 made.push(config_file::Made {
@@ -1641,7 +1636,7 @@ mod tests {
                 filter: None,
                 attribution: false,
                 as_sample: None,
-                dictionary: false,
+                dictionary: true,
                 after_dot: None,
                 capture_filter: None,
                 test: None,
@@ -1675,6 +1670,25 @@ mod tests {
         assert_eq!(preview.schema_findings, 1, "{:?}", preview.warnings);
         let message = preview.missing.iter().find(|m| m.path == "message").unwrap();
         assert_eq!(message.requirement, crate::config_file::Requirement::Recommended);
+    }
+
+    /// Exports each field's mapping from the schemas the pipeline produces, over its type's own, when the type the
+    /// pipeline writes can be indexed as it.
+    #[test]
+    fn the_exported_mapping_is_the_produced_schemas_where_the_written_type_fits() {
+        let config = producing(r#"["stamped"]"#)
+            .replace(
+                r#"{"field":"@timestamp","type":"datetime"}"#,
+                r#"{"field":"message","type":"str","elasticsearch":{"type":"match_only_text"}},
+                   {"field":"n","type":"str","elasticsearch":{"type":"ip"}}"#,
+            )
+            .replace(r#""body":"x = 1;""#, r#""body":"message = \"hi\"; n = 1;""#);
+        let preview = previewed(config, &[]);
+        let properties = &preview.dictionary.unwrap().compiled.elasticsearch["mappings"]["properties"];
+        assert_eq!(properties["message"], serde_json::json!({ "type": "match_only_text" }));
+        // An i64 cannot be indexed as an ip, so `n` maps as its type does, and the schema check warns of it.
+        assert_eq!(properties["n"], serde_json::json!({ "type": "long" }));
+        assert_eq!(preview.schema_findings, 1, "{:?}", preview.warnings);
     }
 
     #[test]
