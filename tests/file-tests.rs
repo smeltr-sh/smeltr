@@ -1710,6 +1710,7 @@ fn a_put_that_never_answers_beside_two_of_one_encoder_that_landed_leaves_no_file
 #[derive(Default)]
 struct Opened {
     records: Mutex<HashMap<String, Record>>,
+    stores: Mutex<HashMap<String, Arc<InMemory>>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -1729,8 +1730,16 @@ fn many(
     answers: &[Answer],
     open: impl Fn(&str) -> Result<Vec<Answer>, IoError> + Send + Sync + 'static,
 ) -> (Table, Arc<Opened>) {
+    many_of(config(&raw_schema(), Arc::new(Unpartitioned)), answers, open)
+}
+
+/// As [`many`], the destination of `c`.
+fn many_of(
+    mut c: Config,
+    answers: &[Answer],
+    open: impl Fn(&str) -> Result<Vec<Answer>, IoError> + Send + Sync + 'static,
+) -> (Table, Arc<Opened>) {
     let opened = Arc::new(Opened::default());
-    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
     let asked = opened.clone();
     c.tables = Some(Tables {
         default: "main".into(),
@@ -1748,6 +1757,7 @@ fn many(
                 record,
             });
             let store = Arc::new(InMemory::new());
+            asked.stores.lock().insert(name.to_string(), store.clone());
             Ok(Target::new(
                 layout,
                 None,
@@ -1840,4 +1850,42 @@ fn a_table_whose_files_landed_is_not_committed_again_while_another_retries() {
     assert_eq!(t.completed(1), vec![1]);
     assert_eq!(opened.commits("main").len(), 2, "tried again");
     assert_eq!(opened.commits("other").len(), 1, "landed at once");
+}
+
+#[test]
+fn a_named_table_whose_commit_answer_was_lost_keeps_its_files_when_another_table_gives_up() {
+    let (mut t, opened) = many(&[Answer::Unfit], |_| Ok(vec![Answer::Unknown]));
+    let rows = naming(&["a", "other:b"]);
+    t.d.prepare(&rows).unwrap();
+    assert!(t.deliver(1, &rows).is_empty());
+
+    t.error_within(DEADLINE).expect("the destination fails");
+    let store = opened.stores.lock()["other"].clone();
+    let kept: Vec<object_store::ObjectMeta> = t
+        .runtime
+        .block_on(async move { store.list(None).try_collect().await })
+        .unwrap();
+    let committed = opened.commits("other");
+    assert_eq!(
+        kept.iter().map(|m| m.location.to_string()).collect::<Vec<_>>(),
+        vec![committed[0][0].path.clone()],
+        "a snapshot that landed may name the file"
+    );
+}
+
+#[test]
+fn a_table_a_queued_batch_names_stays_open_through_the_commits_before_it() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.commit_interval = Duration::ZERO;
+    // The default table's first commit is tried again after a backoff, while the batches below queue behind it.
+    let (mut t, opened) = many_of(c, &[Answer::Transient, Answer::Ok], |_| Ok(Vec::new()));
+    assert!(t.deliver(1, &naming(&["a"])).is_empty());
+    let named = naming(&["other:b"]);
+    t.d.prepare(&named).unwrap();
+    assert!(t.deliver(2, &named).is_empty());
+    assert!(t.deliver(3, &naming(&["c"])).is_empty());
+    assert!(t.deliver(4, &naming(&["d"])).is_empty());
+    assert!(t.deliver(5, &naming(&["other:e"])).is_empty());
+    assert_eq!(t.completed(5), vec![1, 2, 3, 4, 5]);
+    assert_eq!(rows_in(&opened.commits("other")), 2);
 }

@@ -1243,7 +1243,11 @@ impl Writer {
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
         (self.shared.targets.write()).retain(|table, target| {
-            table.is_none() || target.as_ref().is_ok_and(|t| t.used.swap(false, Ordering::Relaxed))
+            // A job still queued holds the target too, so its table stays open for the files it is yet to write.
+            table.is_none()
+                || target
+                    .as_ref()
+                    .is_ok_and(|t| t.used.swap(false, Ordering::Relaxed) || Arc::strong_count(t) > 1)
         });
     }
 
@@ -1283,7 +1287,11 @@ impl Writer {
                 let target = self.shared.target(table).expect(STAY_OPEN);
                 match target.committer.lock().commit(files) {
                     Ok(()) => landed.push(table.clone()),
-                    Err(e) => failed = failed.or(Some((target.clone(), e))),
+                    Err(e) => {
+                        // Any table's lost answer may have landed its files, though only the first error is kept.
+                        maybe_landed |= matches!(e, CommitError::Unknown(_));
+                        failed = failed.or(Some((target.clone(), e)))
+                    }
                 }
             }
             self.closed.retain(|f| !landed.contains(&f.partition.table));
@@ -1299,7 +1307,6 @@ impl Writer {
                 self.reset_said.clear();
                 return Ok(());
             };
-            maybe_landed |= matches!(error, CommitError::Unknown(_));
             match retry.next(&error, Instant::now()) {
                 Some(wait) => {
                     match &error {
