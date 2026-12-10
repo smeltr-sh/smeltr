@@ -508,8 +508,8 @@ pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
 
 /// A declared type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format for
 /// a `datetime` object, and for an object or array the time sources of the datetimes inside it (`TimeSource::Fields`,
-/// `TimeSource::Each`), or none when it holds none. Declaring `duration` or `bytes` gives a column of nulls, since no
-/// parser reads them from text, so they are refused.
+/// `TimeSource::Each`), or none when it holds none. The loader refuses `duration` and `bytes`, since no parser
+/// reads them from text.
 fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
     let scalar = |ty| Ok((ty, None));
     match dto {
