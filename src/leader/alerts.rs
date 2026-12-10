@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 
-use super::envelope::{Envelope, Refusal};
+use super::envelope::{Envelope, Refusal, Settings};
 use super::secrets::Secret;
 use super::store::{Actor, AlertTold, SecretSave, Store, StoreError};
 use super::warnings::{Condition, Section, Warning};
@@ -746,14 +746,9 @@ struct ChannelDto {
     failing: Option<Failing>,
 }
 
-#[derive(Debug, Default, Serialize)]
-pub(crate) struct AlertSettings {
-    settings: Option<AlertSettingsDto>,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AlertSettingsDto {
+pub(crate) struct AlertSettingsDto {
     /// `None` until a mail server is saved.
     mail: Option<MailDto>,
     channels: Vec<ChannelDto>,
@@ -810,17 +805,12 @@ fn read_settings(store: &Store, alerts: &Alerts) -> Result<AlertSettingsDto, Sto
     })
 }
 
-fn answer(read: Result<AlertSettingsDto, Refusal>) -> Envelope<AlertSettings> {
-    match read {
-        Ok(settings) => Envelope::ok(AlertSettings {
-            settings: Some(settings),
-        }),
-        Err(refusal) => Envelope::refused(refusal),
-    }
+fn answer(read: Result<AlertSettingsDto, Refusal>) -> Envelope<Settings<AlertSettingsDto>> {
+    Envelope::settings(read, None)
 }
 
 /// `GET /api/settings/alerts`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<AlertSettings> {
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<AlertSettingsDto>> {
     let alerts = state.alerts.clone();
     answer(
         run_store(state.store.clone(), move |s| read_settings(s, &alerts))
@@ -863,7 +853,7 @@ pub(crate) async fn put_mail(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutMail>,
-) -> Envelope<AlertSettings> {
+) -> Envelope<Settings<AlertSettingsDto>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut mail = request.mail;
     mail.host = mail.host.trim().to_string();
@@ -978,7 +968,7 @@ pub(crate) async fn put_channels(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
     Json(request): Json<PutChannels>,
-) -> Envelope<AlertSettings> {
+) -> Envelope<Settings<AlertSettingsDto>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let mut sent: Vec<PutChannel> = request.channels;
     for put in &mut sent {

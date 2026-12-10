@@ -474,6 +474,44 @@ pub(crate) const STEPS: &[&str] = &[
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
+    // 21 -- each section of the settings is one JSON value under its own key (`store::Section`), where it was a key
+    // for each of its fields. Breaking: an older build reads the keys this step removes. A credential keeps its own
+    // key, since it is sealed bound to it. Empty text was the default, and is left out so the default applies.
+    "-- Each key that moves: the section it moves into, its name there, and how its text reads.
+     CREATE TEMP TABLE moved (key TEXT PRIMARY KEY, section TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
+     INSERT INTO moved VALUES
+         ('agents.enabled', 'agents', 'enabled', 'bool'), ('agents.provider', 'agents', 'provider', 'text'),
+         ('agents.endpoint', 'agents', 'endpoint', 'text'), ('agents.model', 'agents', 'model', 'text'),
+         ('agents.keep_days', 'agents', 'keepDays', 'number'),
+         ('agents.context_tokens', 'agents', 'contextTokens', 'number'),
+         ('acme.enabled', 'acme', 'enabled', 'bool'), ('acme.directory', 'acme', 'directory', 'text'),
+         ('acme.contact', 'acme', 'contact', 'text'), ('acme.names', 'acme', 'names', 'names'),
+         ('acme.challenge', 'acme', 'challenge', 'text'), ('acme.authority', 'acme', 'authority', 'text'),
+         ('acme.eab_key_id', 'acme', 'eabKeyId', 'text'), ('acme.dns.provider', 'acme', 'dnsProvider', 'text'),
+         ('oidc.enabled', 'oidc', 'enabled', 'bool'), ('oidc.issuer', 'oidc', 'issuer', 'text'),
+         ('oidc.client_id', 'oidc', 'clientId', 'text'), ('oidc.groups_claim', 'oidc', 'groupsClaim', 'text'),
+         ('git.remote.url', 'git.remote', 'url', 'text'), ('git.remote.user', 'git.remote', 'user', 'text'),
+         ('git.remote.poll_seconds', 'git.remote', 'pollSeconds', 'number'),
+         ('git.remote.approve_pushes', 'git.remote', 'approvePushes', 'bool'),
+         ('session.idle_seconds', 'session', 'idleSeconds', 'number'),
+         ('session.absolute_seconds', 'session', 'absoluteSeconds', 'number'),
+         ('updates.check', 'updates', 'check', 'bool'),
+         ('workers.ephemeral_forget_after_seconds', 'workers', 'ephemeralForgetAfterSeconds', 'number');
+     -- Each value as JSON text, put into its section by json(): only a JSON function's own result is kept as JSON.
+     -- The names were comma-separated: each, trimmed, into an array.
+     INSERT INTO settings (key, value)
+     SELECT m.section, json_group_object(m.name, json(CASE m.kind
+                WHEN 'bool' THEN CASE s.value WHEN 'true' THEN 'true' ELSE 'false' END
+                WHEN 'number' THEN CAST(s.value AS INTEGER)
+                WHEN 'names' THEN (SELECT json_group_array(trim(n.value)) FROM json_each(
+                    '[\"' || replace(replace(replace(s.value, '\\', '\\\\'), '\"', '\\\"'), ',', '\",\"') || '\"]'
+                ) AS n WHERE trim(n.value) <> '')
+                ELSE json_quote(s.value) END))
+       FROM settings AS s JOIN moved AS m ON m.key = s.key
+      WHERE s.value <> '' AND (m.kind <> 'number' OR s.value NOT GLOB '*[^0-9]*')
+      GROUP BY m.section;
+     DELETE FROM settings WHERE key IN (SELECT key FROM moved);
+     DROP TABLE moved;",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -3085,6 +3123,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
+    use crate::leader::store::Section;
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
@@ -4544,7 +4583,7 @@ mod tests {
     #[test]
     fn an_unset_setting_reads_as_the_default() {
         let store = store();
-        assert_eq!(store.setting(Lifetimes::IDLE_KEY).unwrap(), None);
+        assert_eq!(store.setting(<Lifetimes as Section>::KEY).unwrap(), None);
         assert_eq!(Lifetimes::read(&store).unwrap(), Lifetimes::default());
     }
 
@@ -4552,12 +4591,12 @@ mod tests {
     fn session_timeouts_survive_a_write_and_a_read() {
         let store = store();
         let chosen = Lifetimes::new(Duration::from_secs(15 * 60), Duration::from_secs(8 * 60 * 60)).unwrap();
-        chosen.write(&store, None).unwrap();
+        store.put_settings(&[chosen.entry()], None).unwrap();
         assert_eq!(Lifetimes::read(&store).unwrap(), chosen);
 
         // Writing again replaces rather than duplicating: the key is the primary key.
         let again = Lifetimes::new(Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)).unwrap();
-        again.write(&store, None).unwrap();
+        store.put_settings(&[again.entry()], None).unwrap();
         assert_eq!(Lifetimes::read(&store).unwrap(), again);
     }
 
@@ -4572,7 +4611,7 @@ mod tests {
             "idle=900s absolute=28800s",
         );
         let chosen = Lifetimes::new(Duration::from_secs(900), Duration::from_secs(28800)).unwrap();
-        let ((), recorded) = recording(|| chosen.write(&store, Some(&event)).unwrap());
+        let ((), recorded) = recording(|| store.put_settings(&[chosen.entry()], Some(&event)).unwrap());
 
         assert_eq!(Lifetimes::read(&store).unwrap(), chosen);
         assert!(
@@ -4615,23 +4654,14 @@ mod tests {
     #[test]
     fn a_stored_pair_that_no_longer_validates_is_reported() {
         let store = store();
-        store
-            .put_settings(
-                &[
-                    (Lifetimes::IDLE_KEY, "86400".to_string()),
-                    (Lifetimes::ABSOLUTE_KEY, "3600".to_string()),
-                ],
-                None,
-            )
-            .unwrap();
+        let stored = |text: &str| store.put_settings(&[("session", text.to_string())], None).unwrap();
+        stored(r#"{"idleSeconds": 86400, "absoluteSeconds": 3600}"#);
         let e = Lifetimes::read(&store).unwrap_err();
         assert!(e.contains("could never be reached"), "{e}");
 
-        store
-            .put_settings(&[(Lifetimes::IDLE_KEY, "half an hour".to_string())], None)
-            .unwrap();
+        stored(r#"{"idleSeconds": "half an hour"}"#);
         let e = Lifetimes::read(&store).unwrap_err();
-        assert!(e.contains("not a number of seconds"), "{e}");
+        assert!(e.starts_with("session: invalid type"), "{e}");
     }
 
     /// Two accounts, both disabled in turn: the second refusal is what proves the count is taken inside the
@@ -5451,6 +5481,102 @@ mod tests {
         assert_eq!(roles, r#"["kept","administrator"]"#);
     }
 
+    /// Step 21 moves each section's keys into one value its type reads, leaves out what was empty or not a number so
+    /// the default applies, and leaves a credential under its own key.
+    #[test]
+    fn the_sections_step_moves_each_setting_into_its_section() {
+        assert!(!super::super::steps::is_additive(STEPS[20]));
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..20]).unwrap();
+        for (key, value) in [
+            ("agents.enabled", "true"),
+            ("agents.provider", "openai"),
+            ("agents.model", "gpt"),
+            ("agents.keep_days", "30"),
+            ("agents.context_tokens", "lots"),
+            ("agents.api_key", "sealed"),
+            ("acme.enabled", "false"),
+            ("acme.names", " a.test, ,b\"c.test,"),
+            ("acme.challenge", "dns-01"),
+            ("acme.eab_key_id", "kid"),
+            ("acme.dns.provider", "cloudflare"),
+            ("oidc.enabled", "true"),
+            ("oidc.client_id", "smeltr"),
+            ("oidc.groups_claim", ""),
+            ("git.remote.url", "https://git.test/x.git"),
+            ("git.remote.poll_seconds", "0"),
+            ("git.remote.approve_pushes", "true"),
+            ("session.idle_seconds", "900"),
+            ("updates.check", "false"),
+            ("workers.ephemeral_forget_after_seconds", "120"),
+            ("log_levels", "{}"),
+        ] {
+            conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", [key, value])
+                .unwrap();
+        }
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key").unwrap();
+        let stored: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let section = |key: &str| -> serde_json::Value {
+            let (_, value) = stored.iter().find(|(k, _)| k == key).unwrap();
+            serde_json::from_str(value).unwrap()
+        };
+        let keys: Vec<&str> = stored.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "acme",
+                "agents",
+                "agents.api_key",
+                "git.remote",
+                "log_levels",
+                "oidc",
+                "session",
+                "updates",
+                "workers"
+            ]
+        );
+        assert_eq!(
+            section("agents"),
+            serde_json::json!({"enabled": true, "provider": "openai", "model": "gpt", "keepDays": 30})
+        );
+        assert_eq!(
+            section("acme"),
+            serde_json::json!({"enabled": false, "names": ["a.test", "b\"c.test"], "challenge": "dns-01",
+                "eabKeyId": "kid", "dnsProvider": "cloudflare"})
+        );
+        assert_eq!(
+            section("oidc"),
+            serde_json::json!({"enabled": true, "clientId": "smeltr"})
+        );
+        assert_eq!(
+            section("git.remote"),
+            serde_json::json!({"url": "https://git.test/x.git", "pollSeconds": 0, "approvePushes": true})
+        );
+        assert_eq!(section("session"), serde_json::json!({"idleSeconds": 900}));
+        assert_eq!(section("updates"), serde_json::json!({"check": false}));
+        assert_eq!(
+            section("workers"),
+            serde_json::json!({"ephemeralForgetAfterSeconds": 120})
+        );
+
+        // Each reads as its own type, the default standing in for what was left out.
+        let agents: crate::leader::model::Settings = serde_json::from_value(section("agents")).unwrap();
+        assert_eq!(agents.context, crate::leader::model::Settings::default().context);
+        let acme: crate::leader::acme::Settings = serde_json::from_value(section("acme")).unwrap();
+        assert_eq!(acme.challenge, crate::leader::acme::Challenge::Dns01);
+        let remote: crate::leader::remote::Remote = serde_json::from_value(section("git.remote")).unwrap();
+        assert_eq!(remote.poll(), None);
+        let lifetimes: Lifetimes = serde_json::from_value(section("session")).unwrap();
+        assert_eq!(lifetimes.absolute, Lifetimes::default().absolute);
+        serde_json::from_value::<crate::leader::updates::Checking>(section("updates")).unwrap();
+        serde_json::from_value::<crate::leader::forget::Forgetting>(section("workers")).unwrap();
+    }
+
     /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the
     /// store.
     #[test]
@@ -5462,7 +5588,7 @@ mod tests {
             "INSERT INTO security_events (at, actor, action, target, outcome) VALUES (0, 'u_1', 'login', 'ada', 'ok');",
         )
         .unwrap();
-        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..20]).unwrap();
         let tables: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name IN ('security_events', 'security_events_at')",

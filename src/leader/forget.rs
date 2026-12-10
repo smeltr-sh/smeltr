@@ -26,13 +26,10 @@ use axum::Json;
 use axum::extract::{Path, State};
 
 use crate::core::time::now_millis;
-use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::registry::ThreadHealth;
-use crate::leader::store::{Actor, Store, WorkerCredentialRecord, WorkerKind};
+use crate::leader::store::{Actor, Section, Store, WorkerCredentialRecord, WorkerKind};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
-
-/// Where the setting is kept. Seconds, as the session deadlines are.
-const FORGET_AFTER_KEY: &str = "workers.ephemeral_forget_after_seconds";
 
 /// How long an ephemeral worker may be silent before it is forgotten, where nobody has said. Past a container
 /// restarting in the same pod, so a crash is not a new worker; short enough that a lost node's workers are gone
@@ -52,15 +49,26 @@ const LOOK_EVERY: Duration = Duration::from_secs(10);
 /// A stored value that is no longer allowed -- written by hand, or by an older build with other bounds -- is
 /// reported rather than replaced.
 fn forget_after(store: &Store) -> Result<Duration, String> {
-    match store.setting(FORGET_AFTER_KEY).map_err(|e| e.to_string())? {
-        None => Ok(DEFAULT_FORGET_AFTER),
-        Some(text) => {
-            let seconds: u64 = text
-                .parse()
-                .map_err(|_| format!("{FORGET_AFTER_KEY} holds {text:?}, which is not a number of seconds"))?;
-            checked(Duration::from_secs(seconds))
+    checked(Forgetting::read(store)?.forget_after)
+}
+
+/// What Admin -> Workers sets. Seconds, as the session deadlines are.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Forgetting {
+    #[serde(rename = "ephemeralForgetAfterSeconds", with = "crate::core::time::seconds")]
+    forget_after: Duration,
+}
+
+impl Default for Forgetting {
+    fn default() -> Self {
+        Forgetting {
+            forget_after: DEFAULT_FORGET_AFTER,
         }
     }
+}
+
+impl Section for Forgetting {
+    const KEY: &'static str = "workers";
 }
 
 fn checked(forget_after: Duration) -> Result<Duration, String> {
@@ -231,45 +239,29 @@ fn gone(
 /// bounds the form may offer, and the default it marks a change from. Seconds on the wire.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WorkerSettingsDto {
-    ephemeral_forget_after_seconds: u64,
+pub(crate) struct WorkerSettingsDto {
+    #[serde(flatten)]
+    forgetting: Forgetting,
     default_seconds: u64,
     min_seconds: u64,
     max_seconds: u64,
 }
 
-#[derive(Default, serde::Serialize)]
-pub(crate) struct WorkerSettings {
-    settings: Option<WorkerSettingsDto>,
-}
-
-impl WorkerSettings {
-    fn answer(forget_after: Result<Duration, Refusal>) -> Envelope<WorkerSettings> {
-        match forget_after {
-            Ok(forget_after) => Envelope::ok(WorkerSettings {
-                settings: Some(WorkerSettingsDto {
-                    ephemeral_forget_after_seconds: forget_after.as_secs(),
-                    default_seconds: DEFAULT_FORGET_AFTER.as_secs(),
-                    min_seconds: MIN_FORGET_AFTER.as_secs(),
-                    max_seconds: MAX_FORGET_AFTER.as_secs(),
-                }),
-            }),
-            Err(refusal) => Envelope::refused(refusal),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PutWorkerSettings {
-    ephemeral_forget_after_seconds: u64,
+fn answer(forget_after: Result<Duration, Refusal>) -> Envelope<Settings<WorkerSettingsDto>> {
+    let shown = forget_after.map(|forget_after| WorkerSettingsDto {
+        forgetting: Forgetting { forget_after },
+        default_seconds: DEFAULT_FORGET_AFTER.as_secs(),
+        min_seconds: MIN_FORGET_AFTER.as_secs(),
+        max_seconds: MAX_FORGET_AFTER.as_secs(),
+    });
+    Envelope::settings(shown, None)
 }
 
 /// `GET /api/settings/workers`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<WorkerSettings> {
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<WorkerSettingsDto>> {
     // A stored setting the bounds no longer allow is the form's to correct.
     let read = run_store(state.store, |s| Ok(forget_after(s).map_err(Refusal::invalid))).await;
-    WorkerSettings::answer(read.unwrap_or_else(|e| Err(e.into())))
+    answer(read.unwrap_or_else(|e| Err(e.into())))
 }
 
 /// `PUT /api/settings/workers`. Recorded with who set it, in the transaction that sets it.
@@ -278,12 +270,12 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Work
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
-    Json(request): Json<PutWorkerSettings>,
-) -> Envelope<WorkerSettings> {
+    Json(request): Json<Forgetting>,
+) -> Envelope<Settings<WorkerSettingsDto>> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let forget_after = match checked(Duration::from_secs(request.ephemeral_forget_after_seconds)) {
+    let forget_after = match checked(request.forget_after) {
         Ok(forget_after) => forget_after,
-        Err(e) => return WorkerSettings::answer(Err(Refusal::invalid(e))),
+        Err(e) => return answer(Err(Refusal::invalid(e))),
     };
     let event = super::accounts::event_for(
         &actor,
@@ -291,11 +283,8 @@ pub(crate) async fn put_settings(
         &format!("{}s", forget_after.as_secs()),
         "ok",
     );
-    let written = run_store(state.store, move |s| {
-        s.put_settings(&[(FORGET_AFTER_KEY, forget_after.as_secs().to_string())], Some(&event))
-    })
-    .await;
-    WorkerSettings::answer(written.map(|()| forget_after).map_err(Refusal::from))
+    let written = run_store(state.store, move |s| s.put_settings(&[request.entry()], Some(&event))).await;
+    answer(written.map(|()| forget_after).map_err(Refusal::from))
 }
 
 /// Removes a worker that is not heartbeating, or is revoked, for good: revoked, and gone from every list. Its id

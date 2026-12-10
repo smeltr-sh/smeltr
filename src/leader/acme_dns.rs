@@ -27,25 +27,11 @@ use super::acme::{Progress, Prover, Settings, Step};
 use super::secrets::Secret;
 
 /// Which provider publishes the records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[default]
     Cloudflare,
-}
-
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Cloudflare => "cloudflare",
-        }
-    }
-
-    pub(crate) fn parse(text: &str) -> Option<Kind> {
-        match text {
-            "cloudflare" => Some(Kind::Cloudflare),
-            _ => None,
-        }
-    }
 }
 
 /// A TXT record a provider published, with what it takes to remove it.

@@ -46,10 +46,20 @@ pub const MAX_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 ///
 /// A pair rather than two settings, because they constrain each other: an idle timeout longer than the absolute
 /// one can never be reached, so it is not a configuration with a surprising result but a nonsensical one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Stored and sent in seconds, because a unit in the value would be a second thing to parse and a second thing to get
+/// wrong; the form converts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Lifetimes {
+    #[serde(rename = "idleSeconds", with = "crate::core::time::seconds")]
     pub idle: Duration,
+    #[serde(rename = "absoluteSeconds", with = "crate::core::time::seconds")]
     pub absolute: Duration,
+}
+
+impl super::store::Section for Lifetimes {
+    const KEY: &'static str = "session";
 }
 
 impl Default for Lifetimes {
@@ -94,48 +104,14 @@ impl Lifetimes {
         Ok(Lifetimes { idle, absolute })
     }
 
-    /// The key each deadline is stored under. Seconds, because a unit in the value would be a second thing to
-    /// parse and a second thing to get wrong; the form converts.
-    pub(crate) const IDLE_KEY: &'static str = "session.idle_seconds";
-    pub(crate) const ABSOLUTE_KEY: &'static str = "session.absolute_seconds";
-
-    /// What the store holds, falling back to the defaults for whatever it does not.
+    /// What the store holds, or the defaults when it holds nothing.
     ///
     /// A stored pair that no longer validates -- written by an older build, or edited by hand -- is reported
     /// rather than silently replaced: a leader running deadlines nobody configured is worse than one that says
     /// what it found.
     pub fn read(store: &super::store::Store) -> Result<Lifetimes, String> {
-        let seconds = |key: &str| -> Result<Option<Duration>, String> {
-            match store.setting(key).map_err(|e| e.to_string())? {
-                None => Ok(None),
-                Some(raw) => raw
-                    .parse::<u64>()
-                    .map(|s| Some(Duration::from_secs(s)))
-                    .map_err(|_| format!("{key} holds {raw:?}, which is not a number of seconds")),
-            }
-        };
-        let default = Lifetimes::default();
-        Lifetimes::new(
-            seconds(Lifetimes::IDLE_KEY)?.unwrap_or(default.idle),
-            seconds(Lifetimes::ABSOLUTE_KEY)?.unwrap_or(default.absolute),
-        )
-    }
-
-    /// Both deadlines, as one transaction, and the security event saying who set them once it commits.
-    pub fn write(
-        &self,
-        store: &super::store::Store,
-        event: Option<&super::store::SecurityEvent>,
-    ) -> Result<(), String> {
-        store
-            .put_settings(
-                &[
-                    (Lifetimes::IDLE_KEY, self.idle.as_secs().to_string()),
-                    (Lifetimes::ABSOLUTE_KEY, self.absolute.as_secs().to_string()),
-                ],
-                event,
-            )
-            .map_err(|e| e.to_string())
+        let stored: Lifetimes = super::store::Section::read(store)?;
+        Lifetimes::new(stored.idle, stored.absolute)
     }
 }
 

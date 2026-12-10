@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use smeltr::core::time::now_millis;
-use smeltr::leader::envelope::Envelope;
-use smeltr::leader::store::{Actor, SecretSave};
+use smeltr::leader::envelope::{Envelope, Refusal};
+use smeltr::leader::store::{Actor, SecretSave, Section};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
 
 use crate::certificates_api::{self, Tls};
@@ -54,16 +54,10 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AcmeDto {
-    enabled: bool,
-    directory: String,
-    contact: String,
-    names: Vec<String>,
-    challenge: acme::Challenge,
-    authority: String,
-    eab_key_id: String,
+    #[serde(flatten)]
+    settings: acme::Settings,
     /// Whether an external account HMAC key is stored. The key itself is never sent back.
     eab_hmac_set: bool,
-    dns_provider: acme_dns::Kind,
     /// Whether a Cloudflare API token is stored. The token itself is never sent back.
     cloudflare_token_set: bool,
     /// Where an authority's HTTP-01 challenge is answered, for a page saying what has to reach this leader.
@@ -100,16 +94,9 @@ async fn read(state: &Acme) -> Result<AcmeDto, String> {
         None => acme::State::default(),
     };
     Ok(AcmeDto {
-        enabled: settings.enabled,
-        directory: settings.directory,
-        contact: settings.contact,
-        names: settings.names,
-        challenge: settings.challenge,
-        authority: settings.authority,
-        eab_key_id: settings.eab_key_id,
         eab_hmac_set: settings.eab_hmac.is_some(),
-        dns_provider: settings.dns_provider,
         cloudflare_token_set: settings.cloudflare_token.is_some(),
+        settings,
         http_port: smeltr::startup_config::acme_http_port(),
         not_after_millis: issued.not_after_millis,
         renew_after_millis: issued.renew_after_millis,
@@ -173,132 +160,105 @@ async fn put_settings(
     actor: axum::Extension<Actor>,
     Json(request): Json<PutSettings>,
 ) -> Response {
-    let directory = request.directory.trim().to_string();
-    let contact = request.contact.trim().to_string();
-    let names: Vec<String> = request
-        .names
-        .iter()
-        .map(|n| n.trim().to_ascii_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    let authority = request.authority.trim().to_string();
-    let eab_key_id = request.eab_key_id.trim().to_string();
-
-    if [&directory, &contact, &eab_key_id]
-        .iter()
-        .chain(names.iter().collect::<Vec<_>>().iter())
-        .any(|text| text.len() > MOST_TEXT)
-    {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("a directory URL, contact, name or key id is at most {MOST_TEXT} bytes"),
-        );
+    match write(&state, &actor, request).await {
+        Ok(()) => answer(&state).await,
+        Err(refused) => refused.into_response(),
     }
-    if authority.len() > MOST_AUTHORITY {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("the authority is at most {} KiB", MOST_AUTHORITY / 1024),
-        );
+}
+
+async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
+    let invalid = |why: &str| Err(Refusal::invalid(why));
+    let new = acme::Settings {
+        enabled: request.enabled,
+        directory: request.directory.trim().to_string(),
+        contact: request.contact.trim().to_string(),
+        names: (request.names.iter().map(|n| n.trim().to_ascii_lowercase()))
+            .filter(|n| !n.is_empty())
+            .collect(),
+        challenge: request.challenge,
+        authority: request.authority.trim().to_string(),
+        eab_key_id: request.eab_key_id.trim().to_string(),
+        eab_hmac: None,
+        dns_provider: request.dns_provider.unwrap_or_default(),
+        cloudflare_token: None,
+    };
+    let acme::Settings { directory, names, .. } = &new;
+    let texts = [directory, &new.contact, &new.eab_key_id];
+    if texts.into_iter().chain(names).any(|text| text.len() > MOST_TEXT) {
+        return invalid(&format!(
+            "a directory URL, contact, name or key id is at most {MOST_TEXT} bytes"
+        ));
+    }
+    if new.authority.len() > MOST_AUTHORITY {
+        return invalid(&format!("the authority is at most {} KiB", MOST_AUTHORITY / 1024));
     }
     if request.eab_hmac.as_ref().is_some_and(|k| k.len() > MOST_TEXT) {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "an external account key is at most 1024 bytes",
-        );
+        return invalid("an external account key is at most 1024 bytes");
     }
     if request.cloudflare_token.as_ref().is_some_and(|k| k.len() > MOST_TEXT) {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "an API token is at most 1024 bytes");
+        return invalid("an API token is at most 1024 bytes");
     }
-    if request.challenge == acme::Challenge::Dns01
+    if new.challenge == acme::Challenge::Dns01
         && let Some(ip) = names.iter().find(|name| name.parse::<std::net::IpAddr>().is_ok())
     {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("DNS-01 cannot prove an IP address: {ip}"),
-        );
+        return invalid(&format!("DNS-01 cannot prove an IP address: {ip}"));
     }
     if !directory.is_empty() && !directory.starts_with("https://") {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "the directory is an https:// URL");
+        return invalid("the directory is an https:// URL");
     }
     if names
         .iter()
         .any(|name| name.contains(',') || name.contains(char::is_whitespace))
     {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "a name carries no comma or space");
+        return invalid("a name carries no comma or space");
     }
-    if request.enabled
-        && let Err(e) = acme::orderable(&directory, &names)
-    {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e);
+    if new.enabled {
+        acme::orderable(directory, names).map_err(Refusal::invalid)?;
     }
-    if !authority.is_empty()
-        && let Err(e) = tls::describe_each(authority.as_bytes(), "the authority")
-    {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e);
+    if !new.authority.is_empty() {
+        tls::describe_each(new.authority.as_bytes(), "the authority").map_err(Refusal::invalid)?;
     }
 
     let _ordered = state.auth.settings_writes.lock().await;
-    let was = match settings(&state.auth).await {
-        Ok(was) => was,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
+    let was = settings(&state.auth).await.map_err(Refusal::unavailable)?;
     let dns_provider = request.dns_provider.unwrap_or(was.dns_provider);
+    let new = acme::Settings { dns_provider, ..new };
     // The external account key is the directory's, under its key id; the token is the DNS provider's.
     let hmac = SecretSave::sent(
         request.eab_hmac,
-        directory != was.directory || eab_key_id != was.eab_key_id,
+        new.directory != was.directory || new.eab_key_id != was.eab_key_id,
     );
     let token = SecretSave::sent(request.cloudflare_token, dns_provider != was.dns_provider);
-    let key_moved = hmac.changes(was.eab_hmac.as_ref());
-    let token_moved = token.changes(was.cloudflare_token.as_ref());
-    let token_held = token.held(was.cloudflare_token.as_ref()).is_some();
-    if request.enabled
-        && request.challenge == acme::Challenge::Dns01
+    if new.enabled
+        && new.challenge == acme::Challenge::Dns01
         && dns_provider == acme_dns::Kind::Cloudflare
-        && !token_held
+        && token.held(was.cloudflare_token.as_ref()).is_none()
     {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "DNS-01 through Cloudflare needs an API token",
-        );
+        return invalid("DNS-01 through Cloudflare needs an API token");
     }
     let what = accounts::changed(&[
-        (request.enabled && !was.enabled, "turned on"),
-        (!request.enabled && was.enabled, "turned off"),
-        (directory != was.directory, "directory"),
-        (contact != was.contact, "contact"),
-        (names != was.names, "names"),
-        (request.challenge != was.challenge, "challenge"),
-        (authority != was.authority, "authority"),
-        (eab_key_id != was.eab_key_id, "external account key id"),
-        (key_moved, "external account key"),
+        (new.enabled && !was.enabled, "turned on"),
+        (!new.enabled && was.enabled, "turned off"),
+        (new.directory != was.directory, "directory"),
+        (new.contact != was.contact, "contact"),
+        (new.names != was.names, "names"),
+        (new.challenge != was.challenge, "challenge"),
+        (new.authority != was.authority, "authority"),
+        (new.eab_key_id != was.eab_key_id, "external account key id"),
+        (hmac.changes(was.eab_hmac.as_ref()), "external account key"),
         (dns_provider != was.dns_provider, "DNS provider"),
-        (token_moved, "Cloudflare API token"),
+        (token.changes(was.cloudflare_token.as_ref()), "Cloudflare API token"),
     ]);
-    let event = accounts::event_for(&actor, "acme-change", &what, "ok");
+    let event = accounts::event_for(actor, "acme-change", &what, "ok");
     let store = state.auth.store.clone();
-    let challenge = request.challenge;
-    let names_joined = names.join(",");
     let written = blocking(move || {
-        let mut entries = vec![
-            (acme::ENABLED_KEY, request.enabled.to_string()),
-            (acme::DIRECTORY_KEY, directory),
-            (acme::CONTACT_KEY, contact),
-            (acme::NAMES_KEY, names_joined),
-            (acme::CHALLENGE_KEY, challenge.as_str().to_string()),
-            (acme::AUTHORITY_KEY, authority),
-            (acme::EAB_KEY_ID_KEY, eab_key_id),
-            (acme::DNS_PROVIDER_KEY, dns_provider.as_str().to_string()),
-        ];
+        let mut entries = vec![new.entry()];
         entries.extend(hmac.entry(store.as_ref(), acme::EAB_HMAC_KEY)?);
         entries.extend(token.entry(store.as_ref(), acme::CLOUDFLARE_TOKEN_KEY)?);
         store.put_settings(&entries, Some(&event))
     })
     .await;
-    if let Err(e) = written {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
-    }
-    answer(&state).await
+    written.map_err(|e| Refusal::unavailable(e.to_string()))
 }
 
 /// `POST /api/settings/tls/acme/order`: begin ordering a certificate, served once issued, and answer the settings

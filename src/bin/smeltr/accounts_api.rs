@@ -14,11 +14,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use std::time::Duration;
-
 use smeltr::leader::access::{Access, Role, given_by};
 use smeltr::leader::envelope::Envelope;
-use smeltr::leader::store::{AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, UserRecord};
+use smeltr::leader::store::{AccountError, Actor, AuthSource, NewLocalUser, Section, Store, StoreError, UserRecord};
 use smeltr::leader::{accounts, blocking, sessions};
 
 use crate::gate::{AccessDto, Auth, refuse, store_unavailable_because};
@@ -706,8 +704,8 @@ mod tests {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSettingsDto {
-    pub idle_seconds: u64,
-    pub absolute_seconds: u64,
+    #[serde(flatten)]
+    pub lifetimes: sessions::Lifetimes,
     /// What the form may offer, so the bounds live in one place rather than being restated in the GUI and drifting.
     pub min_seconds: u64,
     pub max_seconds: u64,
@@ -716,8 +714,7 @@ pub struct SessionSettingsDto {
 impl From<sessions::Lifetimes> for SessionSettingsDto {
     fn from(l: sessions::Lifetimes) -> SessionSettingsDto {
         SessionSettingsDto {
-            idle_seconds: l.idle.as_secs(),
-            absolute_seconds: l.absolute.as_secs(),
+            lifetimes: l,
             min_seconds: sessions::MIN_LIFETIME.as_secs(),
             max_seconds: sessions::MAX_LIFETIME.as_secs(),
         }
@@ -729,23 +726,13 @@ pub async fn get_session_settings(State(auth): State<Auth>) -> Response {
     Envelope::ok(SessionSettingsDto::from(auth.sessions.lifetimes())).into_response()
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PutSessionSettings {
-    pub idle_seconds: u64,
-    pub absolute_seconds: u64,
-}
-
 /// `PUT /api/settings/sessions`.
 pub async fn put_session_settings(
     State(auth): State<Auth>,
     actor: axum::Extension<Actor>,
-    Json(request): Json<PutSessionSettings>,
+    Json(request): Json<sessions::Lifetimes>,
 ) -> Response {
-    let lifetimes = match sessions::Lifetimes::new(
-        Duration::from_secs(request.idle_seconds),
-        Duration::from_secs(request.absolute_seconds),
-    ) {
+    let lifetimes = match sessions::Lifetimes::new(request.idle, request.absolute) {
         Ok(lifetimes) => lifetimes,
         Err(e) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &e),
     };
@@ -769,8 +756,8 @@ pub async fn put_session_settings(
         ),
     );
     let store = auth.store.clone();
-    if let Err(e) = blocking(move || lifetimes.write(store.as_ref(), Some(&event))).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
+    if let Err(e) = blocking(move || store.put_settings(&[lifetimes.entry()], Some(&event))).await {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
     }
     auth.sessions.set_lifetimes(lifetimes);
     Envelope::ok(SessionSettingsDto::from(lifetimes)).into_response()

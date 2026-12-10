@@ -32,22 +32,18 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use smeltr::leader::access::{Role, given_by};
-use smeltr::leader::envelope::{Envelope, Refusal};
+use smeltr::leader::envelope::{self, Envelope, Refusal};
 use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
 use smeltr::leader::secrets::Secret;
 use smeltr::leader::sessions::{Due, Grant};
-use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
+use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Section, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::unprintable;
 use crate::auth_api::bounded;
 use crate::gate::{Auth, store_unavailable_because};
 
-pub const ENABLED_KEY: &str = "oidc.enabled";
-pub const ISSUER_KEY: &str = "oidc.issuer";
-pub const CLIENT_ID_KEY: &str = "oidc.client_id";
 pub const SECRET_KEY: &str = smeltr::leader::oidc::CLIENT_SECRET_KEY;
-pub const GROUPS_CLAIM_KEY: &str = "oidc.groups_claim";
 
 /// The claim groups are read from where nobody has said. What Okta, Keycloak and Entra ID send by that name.
 pub const DEFAULT_GROUPS_CLAIM: &str = "groups";
@@ -74,26 +70,39 @@ const PROVIDER_LIFE: Duration = Duration::from_secs(60 * 60);
 const FAILURE_LIFE: Duration = Duration::from_secs(10);
 
 /// The provider this leader is configured for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
     pub issuer: String,
     pub client_id: String,
+    #[serde(skip)]
     pub client_secret: Option<Secret>,
     pub groups_claim: String,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            enabled: false,
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            groups_claim: DEFAULT_GROUPS_CLAIM.to_string(),
+        }
+    }
+}
+
+impl Section for Settings {
+    const KEY: &'static str = "oidc";
+}
+
 impl Settings {
+    /// The settings as stored, with the client secret opened.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
-            enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
-            issuer: store.setting(ISSUER_KEY)?.unwrap_or_default(),
-            client_id: store.setting(CLIENT_ID_KEY)?.unwrap_or_default(),
             client_secret: store.opened_setting(SECRET_KEY)?,
-            groups_claim: store
-                .setting(GROUPS_CLAIM_KEY)?
-                .filter(|claim| !claim.is_empty())
-                .unwrap_or_else(|| DEFAULT_GROUPS_CLAIM.to_string()),
+            ..Section::read(store)?
         })
     }
 }
@@ -860,20 +869,15 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
-    enabled: bool,
-    issuer: String,
-    client_id: String,
+    #[serde(flatten)]
+    settings: Settings,
     /// Whether a client secret is stored. The secret itself is never sent back.
     client_secret_set: bool,
-    groups_claim: String,
     /// What to register with the provider as the sign-in redirect.
     redirect_uri: String,
 }
 
-#[derive(Default, serde::Serialize)]
-pub struct OidcSettings {
-    settings: Option<SettingsDto>,
-}
+pub type OidcSettings = envelope::Settings<SettingsDto>;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -891,23 +895,12 @@ pub struct PutSettings {
 async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<OidcSettings> {
     let store = auth.store.clone();
     let read = blocking(move || Settings::read(store.as_ref())).await;
-    match read {
-        Ok(settings) => Envelope::with(
-            OidcSettings {
-                settings: Some(SettingsDto {
-                    enabled: settings.enabled,
-                    issuer: settings.issuer,
-                    client_id: settings.client_id,
-                    client_secret_set: settings.client_secret.is_some(),
-                    groups_claim: settings.groups_claim,
-                    redirect_uri: redirect_uri(auth),
-                }),
-            },
-            refused.as_ref().map_or(StatusCode::OK, |r| r.status),
-            refused.map(|r| r.errors).unwrap_or_default(),
-        ),
-        Err(e) => Envelope::refused(e),
-    }
+    let shown = read.map(|settings| SettingsDto {
+        client_secret_set: settings.client_secret.is_some(),
+        redirect_uri: redirect_uri(auth),
+        settings,
+    });
+    Envelope::settings(shown, refused)
 }
 
 /// `GET /api/settings/oidc`.
@@ -932,93 +925,70 @@ pub async fn put_settings(
 }
 
 async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Envelope<OidcSettings> {
-    let issuer = request.issuer.trim().to_string();
-    let client_id = request.client_id.trim().to_string();
-    let groups_claim = request.groups_claim.trim().to_string();
-    if !issuer.is_empty()
-        && let Err(e) = oidc::check_issuer(&issuer)
-    {
-        return answer(auth, Some(Refusal::invalid(e))).await;
+    let refused = write(auth, actor, request).await.err();
+    answer(auth, refused).await
+}
+
+async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Refusal> {
+    let invalid = |why: &str| Err(Refusal::invalid(why));
+    let settings = Settings {
+        enabled: request.enabled,
+        issuer: request.issuer.trim().to_string(),
+        client_id: request.client_id.trim().to_string(),
+        client_secret: None,
+        groups_claim: match request.groups_claim.trim() {
+            "" => DEFAULT_GROUPS_CLAIM.to_string(),
+            claim => claim.to_string(),
+        },
+    };
+    let (issuer, client_id) = (&settings.issuer, &settings.client_id);
+    if !issuer.is_empty() {
+        oidc::check_issuer(issuer).map_err(Refusal::invalid)?;
     }
-    if [&client_id, &groups_claim].iter().any(|text| text.len() > MOST_TEXT) {
-        return answer(
-            auth,
-            Some(Refusal::invalid(format!(
-                "a client id or claim is at most {MOST_TEXT} bytes"
-            ))),
-        )
-        .await;
+    if [client_id, &settings.groups_claim]
+        .iter()
+        .any(|text| text.len() > MOST_TEXT)
+    {
+        return invalid(&format!("a client id or claim is at most {MOST_TEXT} bytes"));
     }
     if request.client_secret.as_ref().is_some_and(|s| s.len() > 4096) {
-        return answer(
-            auth,
-            Some(Refusal::invalid("a client secret is at most 4096 bytes".to_string())),
-        )
-        .await;
+        return invalid("a client secret is at most 4096 bytes");
     }
 
-    let one_at_a_time = auth.settings_writes.lock().await;
+    let _one_at_a_time = auth.settings_writes.lock().await;
     let store = auth.store.clone();
-    let was = match blocking(move || Settings::read(store.as_ref())).await {
-        Ok(was) => was,
-        Err(e) => return answer(auth, Some(e.into())).await,
-    };
+    let was = blocking(move || Settings::read(store.as_ref())).await?;
     let secret = SecretSave::sent(
         request.client_secret,
-        issuer != was.issuer || client_id != was.client_id,
+        *issuer != was.issuer || *client_id != was.client_id,
     );
-    let will_hold_secret = secret.held(was.client_secret.as_ref()).is_some();
-    if request.enabled {
-        if issuer.is_empty() || client_id.is_empty() || !will_hold_secret {
-            return answer(
-                auth,
-                Some(Refusal::invalid(
-                    "OIDC needs an issuer, a client id and a client secret".to_string(),
-                )),
-            )
-            .await;
+    if settings.enabled {
+        if issuer.is_empty() || client_id.is_empty() || secret.held(was.client_secret.as_ref()).is_none() {
+            return invalid("OIDC needs an issuer, a client id and a client secret");
         }
-        if let Err(e) = read_provider(&issuer).await {
-            return answer(
-                auth,
-                Some(Refusal::invalid(format!(
-                    "the provider at {issuer} could not be read: {e}"
-                ))),
-            )
-            .await;
+        if let Err(e) = read_provider(issuer).await {
+            return invalid(&format!("the provider at {issuer} could not be read: {e}"));
         }
     }
 
-    let claim_now = match groups_claim.as_str() {
-        "" => DEFAULT_GROUPS_CLAIM,
-        claim => claim,
-    };
-    let secret_moved = secret.changes(was.client_secret.as_ref());
     let what = accounts::changed(&[
-        (request.enabled && !was.enabled, "turned on"),
-        (!request.enabled && was.enabled, "turned off"),
-        (issuer != was.issuer, "issuer"),
-        (client_id != was.client_id, "client id"),
-        (secret_moved, "client secret"),
-        (claim_now != was.groups_claim, "groups claim"),
+        (settings.enabled && !was.enabled, "turned on"),
+        (!settings.enabled && was.enabled, "turned off"),
+        (*issuer != was.issuer, "issuer"),
+        (*client_id != was.client_id, "client id"),
+        (secret.changes(was.client_secret.as_ref()), "client secret"),
+        (settings.groups_claim != was.groups_claim, "groups claim"),
     ]);
     let event = accounts::event_for(&actor, "oidc-change", &what, "ok");
     let store = auth.store.clone();
     let written = blocking(move || {
-        let mut entries = vec![
-            (ENABLED_KEY, request.enabled.to_string()),
-            (ISSUER_KEY, issuer),
-            (CLIENT_ID_KEY, client_id),
-            (GROUPS_CLAIM_KEY, groups_claim),
-        ];
+        let mut entries = vec![settings.entry()];
         entries.extend(secret.entry(store.as_ref(), SECRET_KEY)?);
         store.put_settings(&entries, Some(&event))
     })
     .await;
-    drop(one_at_a_time);
-    let error = written.err().map(Refusal::from);
     auth.oidc.forget();
-    answer(auth, error).await
+    written.map_err(Refusal::from)
 }
 
 #[cfg(test)]
