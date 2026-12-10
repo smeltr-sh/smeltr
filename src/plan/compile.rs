@@ -3876,7 +3876,7 @@ impl Compiler<'_> {
                         || names
                             .iter()
                             .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
-                    // Each notes which names `settle` typed before it: each keeps that type in it.
+                    // Each `if`, loop and `try` notes which names `settle` typed before it; they keep that type inside it.
                     if let Some(u) = &mut self.untyped {
                         u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
