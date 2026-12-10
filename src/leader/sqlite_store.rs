@@ -474,8 +474,8 @@ pub(crate) const STEPS: &[&str] = &[
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
-    // 21 -- each section of the settings is one JSON value under its own key (`store::StoredSettings`), instead of a key for
-    // each of its fields. Breaking: an older build still reads the keys this step removes, and finds none. A
+    // 21 -- each section of the settings is one JSON value under its own key (`store::StoredSettings`), instead of a
+    // key for each of its fields. Breaking: an older build still reads the keys this step removes, and finds none. A
     // credential keeps its own key, since it is sealed bound to it. Empty text, and a number that is not one, are left
     // out, so the default applies.
     "-- Each key that moves: the section it moves into, its name there, and how its text reads.

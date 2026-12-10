@@ -855,7 +855,9 @@ pub(crate) async fn put_mail(
     let alerts = state.alerts.clone();
     let written = run_store(state.store.clone(), move |s| {
         // A save replaces mail settings that cannot be read, so a save repairs them.
-        let was = Option::<Mail>::read(s).ok().flatten();
+        let was = s
+            .setting(Option::<Mail>::KEY)?
+            .and_then(|t| serde_json::from_str::<Mail>(&t).ok());
         let moved = was.is_none_or(|w| w.host != mail.host);
         let mut entries = vec![Some(mail).entry()];
         entries.extend(SecretSave::sent(request.password, moved).entry(s, MAIL_PASSWORD_KEY)?);
