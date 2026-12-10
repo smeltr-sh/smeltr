@@ -85,7 +85,10 @@
       Give whatever signs for storage permission to write and delete objects under the table's data
       location, and to read and write objects under its metadata location: the credentials the
       catalog vends, the access key or role the destination names, or the worker host's own. The
-      destination deletes no metadata.
+      destination deletes no metadata. On S3 Tables, grant only write. It has
+      <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-setting-up.html"
+        >no permission to delete objects</a
+      >.
     </li>
     <li>
       Keep the table's location, its <code>write.data.path</code> and its
