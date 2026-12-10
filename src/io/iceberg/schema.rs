@@ -114,7 +114,7 @@ pub(crate) fn table_schema(
 /// With it, what each of those columns takes in every row: its write default.
 ///
 /// Err names a column the record lacks of a type this writer has no Parquet type for, or whose write default is not
-/// of its type.
+/// of its type, or a required field no data file holds in a struct written as its default.
 pub(crate) fn with_field_ids(
     arrow: &ArrowSchema,
     schema: &Schema,
@@ -198,7 +198,8 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
 /// The value `field` takes where a row does not write it, as one row of `arrow`, its Parquet type: its
 /// `write-default`, or null without one. A struct's default is null or `{}`, whose fields each take their own.
 ///
-/// Err names the field when the default is not a value of its type, or a struct's required field has none.
+/// Err names the field when the default is not a value of its type, or a struct's required field has none or is one
+/// no data file holds.
 pub(crate) fn write_default(field: &NestedField, arrow: &Arrow, path: &str) -> Result<ArrayRef, String> {
     single_value(field.other.get("write-default"), &field.field_type, arrow, path)
 }
@@ -1093,16 +1094,31 @@ mod tests {
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
-        let mut l = field(20, "l", list(22, unknown()));
-        l.required = true;
+        let mut l = NestedField {
+            required: true,
+            ..field(20, "l", list(22, unknown()))
+        };
         l.other.insert("write-default".into(), serde_json::json!([{}]));
         table.fields.push(l);
         assert_eq!(
             table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
             "the table's column l is required, and no data file holds a column of only `unknown` fields"
         );
+        // The same holds in a struct the record writes.
+        table.fields.pop();
+        let Type::Struct(http) = &mut table.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        http.fields.push(NestedField {
+            required: true,
+            ..field(26, "q", unknown())
+        });
+        assert_eq!(
+            table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
+            "the table's column http.q is required, and no data file holds a column of only `unknown` fields"
+        );
 
-        // The same holds below a struct the record lacks, though every row writes that struct as its default.
+        // The same holds below a struct the record lacks, since every row writes that struct as its default.
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
@@ -1124,6 +1140,9 @@ mod tests {
             with_field_ids(parquet.named(), &table).unwrap_err(),
             "the table's column s.o is required, and no data file holds a column of only `unknown` fields"
         );
+        // A struct whose default is null is null in every row, so its required field is never missing.
+        table.fields.last_mut().unwrap().other.clear();
+        with_field_ids(parquet.named(), &table).unwrap();
     }
 
     #[test]
