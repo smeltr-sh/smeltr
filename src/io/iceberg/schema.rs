@@ -7,7 +7,7 @@
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
 //! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`, as `parquet::narrows` says) is written as
-//! that type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
+//! that type; an `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
 //! column in the table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
@@ -827,6 +827,39 @@ mod tests {
         assert_eq!(o.id, 21);
         assert_eq!(o.field_type, strukt(vec![field(22, "x", prim(Primitive::Long))]));
         assert_eq!(e.last_column_id, 22);
+
+        // In a struct and as a list's element too; a field that never holds a value leaves the column `unknown`.
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
+            .unwrap()
+            .schema;
+        let Type::Struct(http) = &mut table.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        http.fields
+            .push(field(20, "u", prim(Primitive::Other("unknown".into()))));
+        http.fields
+            .push(field(21, "n", prim(Primitive::Other("unknown".into()))));
+        table
+            .fields
+            .push(field(22, "l", list(23, prim(Primitive::Other("unknown".into())))));
+        let wider = st(
+            &[
+                ("http", st(&[("u", DataType::Bool), ("n", DataType::Null)], false)),
+                ("l", arr(DataType::F64)),
+            ],
+            false,
+        );
+        let e = table_schema(&wider, &OtherKeys::default(), Some(&table), 23, 3).unwrap();
+        assert_eq!(e.typed, ["http.u", "l[]"]);
+        let Type::Struct(http) = &e.schema.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        assert_eq!(http.fields[2].field_type, prim(Primitive::Boolean));
+        assert_eq!(http.fields[3].field_type, prim(Primitive::Other("unknown".into())));
+        assert_eq!(
+            e.schema.fields.last().unwrap().field_type,
+            list(23, prim(Primitive::Double))
+        );
     }
 
     #[test]

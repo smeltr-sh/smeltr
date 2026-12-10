@@ -454,7 +454,8 @@ fn column_id(fields: &[NestedField], path: &[String]) -> Option<i32> {
     }
 }
 
-/// Adds the record's new columns to the table, so every file is written with ids the table holds. Gives the table and
+/// Adds the record's new columns to the table, and gives its `unknown` columns the record's types, so every file is
+/// written with ids the table holds. Gives the table and
 /// its schema for the record. Err when the table holds a column as another type than the record, or keeps changing.
 fn evolve(
     catalog: &mut Catalog,
@@ -502,20 +503,22 @@ fn evolve(
         ];
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema gained the pipeline's new columns");
+                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the pipeline's record");
                 loaded.metadata = committed.metadata
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
                     .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| refused("the table was dropped while its columns were added".into()))?;
+                    .ok_or_else(|| refused("the table was dropped while its schema was changed".into()))?;
             }
-            Err(CommitFailure::Failed(why)) => return Err(refused(format!("adding the record's columns: {why}"))),
+            Err(CommitFailure::Failed(why)) => {
+                return Err(refused(format!("changing the schema for the record: {why}")));
+            }
         }
     }
     Err(refused(format!(
-        "its schema changed under {} attempts to add the record's columns",
+        "its schema changed under {} attempts to change it for the record",
         MAX_CONFLICT_RETRIES + 1
     )))
 }
