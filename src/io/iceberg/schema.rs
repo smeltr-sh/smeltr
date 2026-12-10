@@ -167,12 +167,16 @@ fn holds(ty: &Type) -> bool {
         Type::Struct(s) => s.fields.iter().any(stored),
         Type::List(l) => holds(&l.element),
         // A map this writer cannot read counts as held, so `column` reports it in its error.
-        Type::Map(map) => ["key", "value"].into_iter().all(|part| {
-            serde_json::from_value::<Type>(map[part].clone())
-                .ok()
-                .is_none_or(|t| holds(&t))
-        }),
+        Type::Map(map) => ["key", "value"]
+            .into_iter()
+            .all(|part| map_part(map, part).is_none_or(|t| holds(&t))),
     }
+}
+
+/// Returns the type of a map's `part`, `key` or `value`, as the map's JSON gives it; `None` when the JSON gives no type
+/// this writer can read.
+fn map_part(map: &serde_json::Value, part: &str) -> Option<Type> {
+    serde_json::from_value(map[part].clone()).ok()
 }
 
 fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, WriteDefault), String> {
@@ -239,7 +243,7 @@ fn single_value(value: Option<&serde_json::Value>, ty: &Type, arrow: &Arrow, pat
                 unreachable!("a map's entries are a struct")
             };
             let part = |name: &str, at: usize| -> Result<ArrayRef, String> {
-                let ty: Type = serde_json::from_value(map[name].clone()).map_err(|_| bad())?;
+                let ty = map_part(map, name).ok_or_else(bad)?;
                 let items = value[format!("{name}s")].as_array().ok_or_else(bad)?;
                 single_values(items, &ty, parts[at].data_type(), path)
             };
@@ -365,7 +369,7 @@ fn column(name: &str, ty: &Type, nullable: bool, id: i32, path: &str) -> Result<
         Type::Map(map) => {
             let refused = || format!("the table's column {path} is a map this writer cannot read");
             let part = |part: &str, nullable: bool| {
-                let ty: Type = serde_json::from_value(map[part].clone()).map_err(|_| refused())?;
+                let ty = map_part(map, part).ok_or_else(refused)?;
                 let id = map[format!("{part}-id")].as_i64().ok_or_else(refused)?;
                 column(part, &ty, nullable, id as i32, &format!("{path}.{part}"))
             };
@@ -405,8 +409,7 @@ fn annotate(id: i32, ty: &Type, out: &mut Vec<(i32, LogicalType)>) {
         Type::List(l) => annotate(l.element_id, &l.element, out),
         Type::Map(map) => {
             for part in ["key", "value"] {
-                let ty = serde_json::from_value::<Type>(map[part].clone());
-                if let (Ok(ty), Some(id)) = (ty, map[format!("{part}-id")].as_i64()) {
+                if let (Some(ty), Some(id)) = (map_part(map, part), map[format!("{part}-id")].as_i64()) {
                     annotate(id as i32, &ty, out);
                 }
             }
