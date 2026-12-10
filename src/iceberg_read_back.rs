@@ -245,8 +245,18 @@ fn drop_unparsed(fields: &mut Vec<serde_json::Value>) -> bool {
     fields.retain(|f| !holds_unparsed(&f["type"]));
     let mut dropped = fields.len() < before;
     for field in fields {
-        if let Some(nested) = field["type"].get_mut("fields").and_then(|f| f.as_array_mut()) {
-            dropped |= drop_unparsed(nested);
+        dropped |= drop_nested(&mut field["type"]);
+    }
+    dropped
+}
+
+/// Applies [`drop_unparsed`] to the fields of every struct `t` is, or holds as a list's element or a map's key or value.
+/// Returns whether it dropped one.
+fn drop_nested(t: &mut serde_json::Value) -> bool {
+    let mut dropped = (t.get_mut("fields").and_then(|f| f.as_array_mut())).is_some_and(drop_unparsed);
+    for part in ["element", "key", "value"] {
+        if let Some(nested) = t.get_mut(part) {
+            dropped |= drop_nested(nested);
         }
     }
     dropped
@@ -383,6 +393,19 @@ mod tests {
             let read = read(&metadata(column), []).unwrap();
             assert_eq!(read.gaps, [Gap::V3Type]);
             assert!(read.metadata.current_schema().field_by_name("c").is_none());
+        }
+        // The same holds below a list's element and a map's value.
+        let unknown = serde_json::json!({"type": "struct", "fields": [{"id": 4, "name": "u", "required": false,
+            "type": "unknown"}]});
+        for column in [
+            serde_json::json!({"type": "list", "element-id": 2, "element": unknown, "element-required": false}),
+            serde_json::json!({"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": unknown,
+                "value-required": false}),
+        ] {
+            let mut metadata = metadata("string");
+            metadata["schemas"][0]["fields"][0]["type"] = column;
+            assert!(serde_json::from_value::<TableMetadata>(metadata.clone()).is_err());
+            assert_eq!(read(&metadata, []).unwrap().gaps, [Gap::V3Type]);
         }
     }
 
