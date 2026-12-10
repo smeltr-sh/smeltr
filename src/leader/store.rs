@@ -634,7 +634,7 @@ impl SecretSave {
 
 /// A section of the leader's settings: one value, stored whole as JSON under `KEY`. When absent, it reads as its
 /// `Default`. A credential it names is sealed under a key of its own ([`SecretSave`]), never in the value.
-pub trait Section: serde::Serialize + serde::de::DeserializeOwned + Default {
+pub trait StoredSettings: serde::Serialize + serde::de::DeserializeOwned + Default {
     const KEY: &'static str;
 
     /// Returns the section as stored, or its `Default` when none is stored; `Err` when the stored text is not the

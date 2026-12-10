@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::envelope::{Envelope, Refusal, Settings};
 use super::secrets::Secret;
-use super::store::{Actor, AlertTold, SecretSave, Store, StoreError};
+use super::store::{Actor, AlertTold, SecretSave, Store, StoreError, StoredSettings};
 use super::warnings::{Condition, Section, Warning};
 use super::{AppState, run_store};
 
@@ -27,9 +27,6 @@ const EVERY: Duration = Duration::from_secs(60);
 
 /// How long one send may take, its answer included.
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The setting the channels are kept in, as JSON.
-const CHANNELS_KEY: &str = "alerts.channels";
 
 /// The setting a webhook's secret header value is sealed under.
 pub(crate) fn secret_key(channel: &str) -> String {
@@ -51,9 +48,6 @@ pub(crate) fn secret_label(channel: &Channel) -> Option<String> {
         Kind::Email { .. } => None,
     }
 }
-
-/// The setting the mail server is kept in, as JSON.
-const MAIL_KEY: &str = "alerts.mail";
 
 /// The setting the mail server's password is sealed under.
 pub(crate) const MAIL_PASSWORD_KEY: &str = "alerts.mail.password";
@@ -83,13 +77,14 @@ enum Encryption {
     Tls,
 }
 
+/// The mail server, `None` until one is saved.
+impl StoredSettings for Option<Mail> {
+    const KEY: &'static str = "alerts.mail";
+}
+
 /// The mail server as stored, when one is and it is on.
 fn mail(store: &Store) -> Result<Option<Mail>, StoreError> {
-    let Some(text) = store.setting(MAIL_KEY)? else {
-        return Ok(None);
-    };
-    let mail: Mail = serde_json::from_str(&text).map_err(|e| StoreError::failed(format!("{MAIL_KEY}: {e}")))?;
-    Ok(mail.enabled.then_some(mail))
+    Ok(Option::<Mail>::read(store)?.filter(|mail| mail.enabled))
 }
 
 /// One place warnings are sent.
@@ -214,12 +209,9 @@ impl Alerts {
     }
 }
 
-/// The channels as stored. None stored is none at all.
-pub(crate) fn channels(store: &Store) -> Result<Vec<Channel>, StoreError> {
-    match store.setting(CHANNELS_KEY)? {
-        None => Ok(Vec::new()),
-        Some(text) => serde_json::from_str(&text).map_err(|e| StoreError::failed(format!("{CHANNELS_KEY}: {e}"))),
-    }
+/// The channels. None stored is none at all.
+impl StoredSettings for Vec<Channel> {
+    const KEY: &'static str = "alerts.channels";
 }
 
 /// Names one warning across looks: the catalog entry and what it is about. Its start and message are left out, so a
@@ -629,8 +621,10 @@ async fn record(state: &AppState, told: Vec<AlertTold>, cleared: Vec<(String, St
 async fn look(state: &AppState) -> Result<(), StoreError> {
     let _pass = tracing::trace_span!(target: "alerts", "a background pass", task = "check alerts");
     let now = now_millis();
-    let (channels, mail, told) =
-        run_store(state.store.clone(), |s| Ok((channels(s)?, mail(s)?, s.alerts_told()?))).await?;
+    let (channels, mail, told) = run_store(state.store.clone(), |s| {
+        Ok((Vec::<Channel>::read(s)?, mail(s)?, s.alerts_told()?))
+    })
+    .await?;
     let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
     state.alerts.keep(&ids);
     if told.iter().any(|t| !ids.contains(&t.channel)) {
@@ -780,15 +774,10 @@ fn sections() -> Vec<SectionDto> {
 
 /// What `GET /api/settings/alerts` answers, read from the store and the failures held.
 fn read_settings(store: &Store, alerts: &Alerts) -> Result<AlertSettingsDto, StoreError> {
-    let mail = match store.setting(MAIL_KEY)? {
-        None => None,
-        Some(text) => Some(MailDto {
-            mail: serde_json::from_str(&text).map_err(|e| StoreError::failed(format!("{MAIL_KEY}: {e}")))?,
-            password_set: store.setting(MAIL_PASSWORD_KEY)?.is_some_and(|p| !p.is_empty()),
-        }),
-    };
+    let password_set = store.setting(MAIL_PASSWORD_KEY)?.is_some_and(|p| !p.is_empty());
+    let mail = Option::<Mail>::read(store)?.map(|mail| MailDto { mail, password_set });
     let failing = alerts.failing();
-    let channels = channels(store)?
+    let channels = Vec::<Channel>::read(store)?
         .into_iter()
         .map(|channel| {
             Ok(ChannelDto {
@@ -865,10 +854,10 @@ pub(crate) async fn put_mail(
     let event = super::accounts::event_for(&actor, "alerts-mail-change", &mail.host, "ok");
     let alerts = state.alerts.clone();
     let written = run_store(state.store.clone(), move |s| {
-        let was = s.setting(MAIL_KEY)?.and_then(|t| serde_json::from_str::<Mail>(&t).ok());
-        let text = serde_json::to_string(&mail).map_err(|e| StoreError::failed(e.to_string()))?;
-        let mut entries = vec![(MAIL_KEY, text)];
+        // What cannot be read is replaced, so a save can mend it.
+        let was = Option::<Mail>::read(s).ok().flatten();
         let moved = was.is_none_or(|w| w.host != mail.host);
+        let mut entries = vec![Some(mail).entry()];
         entries.extend(SecretSave::sent(request.password, moved).entry(s, MAIL_PASSWORD_KEY)?);
         s.put_settings(&entries, Some(&event))?;
         read_settings(s, &alerts)
@@ -988,7 +977,10 @@ pub(crate) async fn put_channels(
     let event = super::accounts::event_for(&actor, "alerts-channels-change", &names.join(", "), "ok");
     let alerts = state.alerts.clone();
     let written = run_store(state.store.clone(), move |s| {
-        let was: HashMap<String, Channel> = channels(s)?.into_iter().map(|c| (c.id.clone(), c)).collect();
+        let was: HashMap<String, Channel> = Vec::<Channel>::read(s)?
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
         let url = |c: &Channel| match &c.kind {
             Kind::Webhook { url, .. } => Some(url.clone()),
             Kind::Email { .. } => None,
@@ -1015,8 +1007,7 @@ pub(crate) async fn put_channels(
             secrets.push((secret_key(id), String::new()));
         }
         let kept: Vec<Channel> = sent.iter().map(|p| p.channel.clone()).collect();
-        let text = serde_json::to_string(&kept).map_err(|e| StoreError::failed(e.to_string()))?;
-        let mut entries: Vec<(&str, String)> = vec![(CHANNELS_KEY, text)];
+        let mut entries = vec![kept.entry()];
         entries.extend(secrets.iter().map(|(k, v)| (k.as_str(), v.clone())));
         s.put_settings(&entries, Some(&event))?;
         s.forget_alert_channels(&kept.iter().map(|c| c.id.clone()).collect::<Vec<_>>())?;
@@ -1083,7 +1074,10 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
             let id = channel.id.clone();
             let key = secret_key(&id);
             let (saved, stored) = run_store(state.store.clone(), move |s| {
-                Ok((channels(s)?.into_iter().find(|c| c.id == id), s.opened_setting(&key)?))
+                Ok((
+                    Vec::<Channel>::read(s)?.into_iter().find(|c| c.id == id),
+                    s.opened_setting(&key)?,
+                ))
             })
             .await
             .map_err(|e| e.message)?;

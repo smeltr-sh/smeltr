@@ -15,7 +15,7 @@ use smeltr::leader::access::{AgentPermissions, ByAgent};
 use smeltr::leader::envelope::{self, Envelope, Refusal};
 use smeltr::leader::model::{self, Provider, Settings};
 use smeltr::leader::secrets::Secret;
-use smeltr::leader::store::{Actor, SecretSave, Section};
+use smeltr::leader::store::{Actor, SecretSave, StoredSettings};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::store_call;

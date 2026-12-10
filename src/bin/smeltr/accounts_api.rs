@@ -16,7 +16,9 @@ use axum::response::{IntoResponse, Response};
 
 use smeltr::leader::access::{Access, Role, given_by};
 use smeltr::leader::envelope::Envelope;
-use smeltr::leader::store::{AccountError, Actor, AuthSource, NewLocalUser, Section, Store, StoreError, UserRecord};
+use smeltr::leader::store::{
+    AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
+};
 use smeltr::leader::{accounts, blocking, sessions};
 
 use crate::gate::{AccessDto, Auth, refuse, store_unavailable_because};

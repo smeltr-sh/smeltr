@@ -57,7 +57,7 @@ pub struct Lifetimes {
     pub absolute: Duration,
 }
 
-impl super::store::Section for Lifetimes {
+impl super::store::StoredSettings for Lifetimes {
     const KEY: &'static str = "session";
 }
 
@@ -110,7 +110,7 @@ impl Lifetimes {
     /// rather than silently replaced: a leader running deadlines nobody configured is worse than one that says
     /// what it found.
     pub fn read(store: &super::store::Store) -> Result<Lifetimes, String> {
-        let stored: Lifetimes = super::store::Section::read(store)?;
+        let stored: Lifetimes = super::store::StoredSettings::read(store)?;
         Lifetimes::new(stored.idle, stored.absolute)
     }
 }

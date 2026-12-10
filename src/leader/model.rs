@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 
 use super::outbound;
 use super::secrets::Secret;
-use super::store::{Section, Store, StoreError};
+use super::store::{Store, StoreError, StoredSettings};
 use crate::io::discovery::check_url;
 use crate::io::http::said;
 
@@ -126,7 +126,7 @@ impl Default for Settings {
     }
 }
 
-impl Section for Settings {
+impl StoredSettings for Settings {
     const KEY: &'static str = "agents";
 }
 
@@ -136,7 +136,7 @@ impl Settings {
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             api_key: store.opened_setting(API_KEY_KEY)?,
-            ..Section::read(store)?
+            ..StoredSettings::read(store)?
         })
     }
 

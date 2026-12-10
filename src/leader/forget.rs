@@ -28,7 +28,7 @@ use axum::extract::{Path, State};
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::registry::ThreadHealth;
-use crate::leader::store::{Actor, Section, Store, WorkerCredentialRecord, WorkerKind};
+use crate::leader::store::{Actor, Store, StoredSettings, WorkerCredentialRecord, WorkerKind};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
 
 /// How long an ephemeral worker may be silent before it is forgotten, where nobody has said. Past a container
@@ -67,7 +67,7 @@ impl Default for Forgetting {
     }
 }
 
-impl Section for Forgetting {
+impl StoredSettings for Forgetting {
     const KEY: &'static str = "workers";
 }
 

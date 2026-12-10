@@ -474,7 +474,7 @@ pub(crate) const STEPS: &[&str] = &[
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
-    // 21 -- each section of the settings is one JSON value under its own key (`store::Section`), instead of a key for
+    // 21 -- each section of the settings is one JSON value under its own key (`store::StoredSettings`), instead of a key for
     // each of its fields. Breaking: an older build still reads the keys this step removes, and finds none. A
     // credential keeps its own key, since it is sealed bound to it. Empty text, and a number that is not one, are left
     // out, so the default applies.
@@ -3125,7 +3125,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
-    use crate::leader::store::Section;
+    use crate::leader::store::StoredSettings;
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
@@ -4585,7 +4585,7 @@ mod tests {
     #[test]
     fn an_unset_setting_reads_as_the_default() {
         let store = store();
-        assert_eq!(store.setting(<Lifetimes as Section>::KEY).unwrap(), None);
+        assert_eq!(store.setting(<Lifetimes as StoredSettings>::KEY).unwrap(), None);
         assert_eq!(Lifetimes::read(&store).unwrap(), Lifetimes::default());
     }
 

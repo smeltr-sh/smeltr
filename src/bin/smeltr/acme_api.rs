@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 
 use smeltr::core::time::now_millis;
 use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::store::{Actor, SecretSave, Section};
+use smeltr::leader::store::{Actor, SecretSave, StoredSettings};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
 
 use crate::certificates_api::{self, Tls};

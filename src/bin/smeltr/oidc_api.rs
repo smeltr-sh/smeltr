@@ -36,7 +36,7 @@ use smeltr::leader::envelope::{self, Envelope, Refusal};
 use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
 use smeltr::leader::secrets::Secret;
 use smeltr::leader::sessions::{Due, Grant};
-use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Section, Store, StoreError};
+use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, StoredSettings};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::unprintable;
@@ -93,7 +93,7 @@ impl Default for Settings {
     }
 }
 
-impl Section for Settings {
+impl StoredSettings for Settings {
     const KEY: &'static str = "oidc";
 }
 
@@ -102,7 +102,7 @@ impl Settings {
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             client_secret: store.opened_setting(SECRET_KEY)?,
-            ..Section::read(store)?
+            ..StoredSettings::read(store)?
         })
     }
 }

@@ -26,7 +26,7 @@ use crate::lookup::store::{self, Pointer};
 use super::envelope::{Envelope, Refusal};
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
-use super::store::{Actor, SecretSave, Section, Store, StoreError};
+use super::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
 use super::{AppState, blocking, git, run_store, tree};
 
 pub(crate) const TOKEN_KEY: &str = "git.remote.token";
@@ -72,7 +72,7 @@ impl Default for Remote {
     }
 }
 
-impl Section for Remote {
+impl StoredSettings for Remote {
     const KEY: &'static str = "git.remote";
 }
 
@@ -92,7 +92,7 @@ impl Remote {
 
 /// The remote this leader follows, or `None` when there is none.
 pub fn configured(store: &Store) -> Result<Option<Remote>, StoreError> {
-    let remote: Remote = Section::read(store)?;
+    let remote: Remote = StoredSettings::read(store)?;
     if remote.url.is_empty() {
         return Ok(None);
     }
@@ -1385,7 +1385,7 @@ pub(crate) async fn put_settings(
     let _turn = state.remote.turn.lock().await;
     let _pushing = state.remote.pushing.lock().await;
     let written = run_store(state.store.clone(), move |s| {
-        let moved = remote.url != <Remote as Section>::read(s)?.url;
+        let moved = remote.url != <Remote as StoredSettings>::read(s)?.url;
         let mut entries = vec![remote.entry()];
         entries.extend(SecretSave::sent(request.token, moved).entry(s, TOKEN_KEY)?);
         s.put_settings(&entries, Some(&event))?;

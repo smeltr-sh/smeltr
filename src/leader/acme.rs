@@ -37,7 +37,7 @@ use rustls::pki_types::pem::PemObject;
 use super::acme_dns;
 use super::resolver::Resolver;
 use super::secrets::Secret;
-use super::store::{Kept, Section, Store, StoreError};
+use super::store::{Kept, Store, StoreError, StoredSettings};
 use super::tls::{self, Described};
 use crate::disk::{self, Readers};
 
@@ -116,7 +116,7 @@ pub struct Settings {
     pub cloudflare_token: Option<Secret>,
 }
 
-impl Section for Settings {
+impl StoredSettings for Settings {
     const KEY: &'static str = "acme";
 }
 
@@ -126,7 +126,7 @@ impl Settings {
         Ok(Settings {
             eab_hmac: store.opened_setting(EAB_HMAC_KEY)?,
             cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?,
-            ..Section::read(store)?
+            ..StoredSettings::read(store)?
         })
     }
 }

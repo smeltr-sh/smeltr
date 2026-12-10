@@ -11,7 +11,7 @@ use axum::Json;
 use axum::extract::State;
 
 use super::envelope::{Envelope, Refusal, Settings};
-use super::store::{Actor, Section};
+use super::store::{Actor, StoredSettings};
 use super::{AppState, run_store};
 use crate::core::time::now_millis;
 
@@ -252,7 +252,7 @@ impl Default for Checking {
     }
 }
 
-impl Section for Checking {
+impl StoredSettings for Checking {
     const KEY: &'static str = "updates";
 }
 

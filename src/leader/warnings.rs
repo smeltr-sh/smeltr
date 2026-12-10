@@ -30,6 +30,7 @@ use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
 use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
 use crate::leader::store::StoreError;
+use crate::leader::store::StoredSettings;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
 use crate::leader::throughput;
 
@@ -3111,7 +3112,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
         Ok((
             s.key_standing()?,
             s.kept_certificates()?,
-            alerts::channels(s),
+            Vec::<Channel>::read(s),
             marks::Marks::read(s),
         ))
     })

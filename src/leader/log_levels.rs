@@ -7,18 +7,12 @@ use axum::extract::State;
 
 use crate::heartbeat::{LevelOverride, LogLevels, Named};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::store::{Actor, Store, StoreError};
+use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::{AppState, run_store};
 
-const KEY: &str = "log_levels";
-
-/// What is stored, or nothing when nothing is: every line then at each process's startup level. A stored value this
-/// build cannot read is nothing too.
-fn stored(store: &Store) -> Result<LogLevels, StoreError> {
-    Ok(store
-        .setting(KEY)?
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default())
+/// Nothing stored is every line at each process's startup level.
+impl StoredSettings for LogLevels {
+    const KEY: &'static str = "log_levels";
 }
 
 /// The levels as stored, held so a heartbeat answer need not read the store for them.
@@ -39,7 +33,7 @@ impl Held {
 
 /// Hold what is stored, and keep the leader's own lines at it. Called as the leader starts.
 pub async fn keep_stored(state: &AppState) {
-    match run_store(state.store.clone(), stored).await {
+    match run_store(state.store.clone(), LogLevels::read).await {
         Ok(levels) => state.log_levels.keep(levels),
         Err(e) => {
             tracing::warn!(name: "levels_unreadable", target: "logs", error = %e, "the saved log levels could not be read, so the leader keeps the levels it has")
@@ -138,7 +132,7 @@ fn refused(levels: &LogLevels) -> Option<String> {
 
 /// `GET /api/settings/log-levels`.
 pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<LogLevelsAnswer> {
-    answer(run_store(state.store, stored).await.map_err(Refusal::from))
+    answer(run_store(state.store, LogLevels::read).await.map_err(Refusal::from))
 }
 
 /// `PUT /api/settings/log-levels`: whole and replacing. Recorded with who set it, in the transaction that sets it,
@@ -154,9 +148,9 @@ pub(crate) async fn put_settings(
         return answer(Err(Refusal::invalid(why)));
     }
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let text = serde_json::to_string(&levels).expect("levels are plain strings");
-    let event = super::accounts::event_for(&actor, "log-levels-change", &text, "ok");
-    let written = run_store(state.store, move |s| s.put_settings(&[(KEY, text)], Some(&event))).await;
+    let entry = levels.entry();
+    let event = super::accounts::event_for(&actor, "log-levels-change", &entry.1, "ok");
+    let written = run_store(state.store, move |s| s.put_settings(&[entry], Some(&event))).await;
     if written.is_ok() {
         state.log_levels.keep(levels.clone());
     }
@@ -166,6 +160,17 @@ pub(crate) async fn put_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Levels this build cannot read are an error naming their key, not the startup levels taken in their place.
+    #[test]
+    fn stored_levels_this_build_cannot_read_are_an_error() {
+        let key = std::env::temp_dir().join(format!("smeltr-log-levels-{}", std::process::id()));
+        let store = crate::leader::store::Store::open(std::path::Path::new(":memory:"), &key.join("k")).unwrap();
+        assert_eq!(LogLevels::read(&store).unwrap(), LogLevels::default());
+        store.put_settings(&[("log_levels", "7".to_string())], None).unwrap();
+        let e = LogLevels::read(&store).unwrap_err();
+        assert!(e.message.starts_with("log_levels: "), "{}", e.message);
+    }
 
     /// An override for each of `named`: `class`, `class type`, or `@service`, at its level.
     fn levels(default: Option<&str>, named: &[(&str, &str)]) -> LogLevels {
