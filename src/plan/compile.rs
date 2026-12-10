@@ -517,8 +517,9 @@ struct Untyped {
     seen: usize,
     /// The last round: a name with no type here is an error.
     last: bool,
-    /// Inside an `if`, a loop or a `try`: whether each of `found` had a type where the outermost began, by its place.
-    entered: Option<Vec<bool>>,
+    /// For each `if`, loop or `try` being compiled, outermost first: whether each of `found` had a type where it
+    /// began, by its place.
+    entered: Vec<Vec<bool>>,
 }
 
 /// What a lookup reads, and how: a lookup step's settings, or a `lookup` call's.
@@ -1993,7 +1994,7 @@ impl Compiler<'_> {
                         self.bind_writes(target, writes, true, Here { guard: None, ..here });
                     }
                 }
-                return self.note_write(target, stated, self.type_at(target));
+                return self.note_write(target, stated, self.bound_type(target));
             }
         }
         // A declaration types every row (Language): inside an `if` or a loop it declares a name of the
@@ -2079,15 +2080,19 @@ impl Compiler<'_> {
         // name, opened inside or after, is another binding and types itself.
         if let Some(i) = self.untyped_found(target) {
             // Typed before the construct it is in, the name keeps that type there: the write's own type must meet it,
-            // not its blend with the rows it skips.
-            let entered =
-                (self.untyped.as_ref()).is_some_and(|u| u.entered.as_ref().and_then(|e| e.get(i)) == Some(&true));
+            // not its blend with the rows it skips. A write of a path under it blends as any write does.
+            let entered = self
+                .untyped
+                .as_ref()
+                .and_then(|u| u.entered.last())
+                .and_then(|e| e.get(i))
+                == Some(&true);
             let own = match writes.as_slice() {
                 [(Place::Leaf(n), r)] if n == target && entered => Some(self.resolved_ty(r)),
                 _ => None,
             };
             self.bind_writes(target, writes, declares, here);
-            let now = own.unwrap_or_else(|| self.type_at(target));
+            let now = own.unwrap_or_else(|| self.bound_type(target));
             let found = &mut self.untyped.as_mut().expect("checked above").found[i].3;
             // A write whose type cannot blend with the writes before it leaves the type as they made it, and is
             // refused when the step compiles again with that type.
@@ -2968,7 +2973,7 @@ impl Compiler<'_> {
     /// In a construct's typing pass, note each of `names` a parse or a lookup into the record writes first inside the
     /// construct, at its type, so the construct declares it ahead of itself from the record's key (Language).
     fn note_first_writes(&mut self, names: impl Iterator<Item = (String, DataType)>, guard: Option<SlotId>) {
-        if guard.is_none() && !self.in_loop() || !matches!(self.pass, Pass::Typing(_)) {
+        if (guard.is_none() && !self.in_loop()) || !matches!(self.pass, Pass::Typing(_)) {
             return;
         }
         let unbound: Vec<(String, DataType)> = names.filter(|(n, _)| self.syms.node(n).is_none()).collect();
@@ -3876,17 +3881,16 @@ impl Compiler<'_> {
                         || names
                             .iter()
                             .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
-                    // The outermost notes which names `settle` typed before it: each keeps that type in it.
-                    let outermost = self.untyped.as_ref().is_some_and(|u| u.entered.is_none());
-                    if let Some(u) = self.untyped.as_mut().filter(|_| outermost) {
-                        u.entered = Some(u.found.iter().map(|f| !holds_null(&f.3)).collect());
+                    // Each notes which names `settle` typed before it: each keeps that type in it.
+                    if let Some(u) = &mut self.untyped {
+                        u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
                     }
                     match first_writes {
                         true => self.construct(here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
                     }
-                    if let Some(u) = self.untyped.as_mut().filter(|_| outermost) {
-                        u.entered = None;
+                    if let Some(u) = &mut self.untyped {
+                        u.entered.pop();
                     }
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
@@ -4693,8 +4697,10 @@ impl Compiler<'_> {
     }
 
     /// The type the tree holds at `name`; null where it holds nothing.
-    fn type_at(&self, name: &str) -> DataType {
-        (self.syms.node(name)).map_or(DataType::Null, |n| node_type(&self.syms, n))
+    fn bound_type(&self, name: &str) -> DataType {
+        self.syms
+            .node(name)
+            .map_or(DataType::Null, |n| node_type(&self.syms, n))
     }
 
     /// What the tree holds at `name`, for a step's declarations.
