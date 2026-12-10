@@ -1320,10 +1320,12 @@ const rowsArrive: Move = {
   },
 };
 
-/** The metrics sources the fleet runs on a route, which the map draws. */
+/** The metrics sources the fleet runs on a route that the branch still routes: the map draws the branch's. */
 const routed = (w: World) => [
   ...new Set(
-    w.deploys[w.running].config.routes.map((r) => r.source).filter((s) => s.startsWith('src-')),
+    w.deploys[w.running].config.routes
+      .map((r) => r.source)
+      .filter((s) => s.startsWith('src-') && w.editing.routes.some((r) => r.source === s)),
   ),
 ];
 
