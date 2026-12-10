@@ -113,8 +113,9 @@ pub(crate) fn table_schema(
 ///
 /// With it, what each of those columns takes in every row: its write default.
 ///
-/// Err names a column the record lacks of a type this writer has no Parquet type for, or whose write default is not
-/// of its type, or a required field no data file holds in a struct written as its default.
+/// Err names the column when the record lacks it and either this writer has no Parquet type for its type or its write
+/// default is not of its type, and names the field when a struct written as its default has a required field that no
+/// data file holds.
 pub(crate) fn with_field_ids(
     arrow: &ArrowSchema,
     schema: &Schema,
@@ -198,8 +199,8 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
 /// The value `field` takes where a row does not write it, as one row of `arrow`, its Parquet type: its
 /// `write-default`, or null without one. A struct's default is null or `{}`, whose fields each take their own.
 ///
-/// Err names the field when the default is not a value of its type, or a struct's required field has none or is one
-/// no data file holds.
+/// Err names the field when the default is not a value of the field's type, when a struct's required field has no
+/// default, or when that field is one no data file holds.
 pub(crate) fn write_default(field: &NestedField, arrow: &Arrow, path: &str) -> Result<ArrayRef, String> {
     single_value(field.other.get("write-default"), &field.field_type, arrow, path)
 }
