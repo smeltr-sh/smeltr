@@ -1540,7 +1540,9 @@ pub fn route_run(resp: &RoutePreview) -> Result<config_file::Run, String> {
         for through in &row.through {
             let name = |names: &[String]| names.get(through.route).cloned().unwrap_or_default();
             for doc in &through.documents {
-                let destinations: Vec<String> = (doc.destinations.iter())
+                let destinations: Vec<String> = doc
+                    .destinations
+                    .iter()
                     .map(|d| resp.destination_names.get(d).cloned().unwrap_or_else(|| d.to_string()))
                     .collect();
                 made.push(config_file::Made {
