@@ -23,6 +23,10 @@
             "prs": [1352]
           },
           {
+            "text": "Log filters and alerts on level: a worker that cannot run a new configuration now logs the failure at error, not warn. When the new configuration will not run, it logs `commit_refused`. It may first wait up to 30 seconds, in case a secret the configuration names is still arriving. It logs `not_ready` when its runtime process is not ready within 3 minutes, and `not_started` when it cannot start that process. It logs `restore_refused` when the configuration it ran before will not run either. Update filters and alerts that match these types at warn.",
+            "prs": [1467]
+          },
+          {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [1279]
           },
