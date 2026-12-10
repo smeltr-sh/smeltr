@@ -163,12 +163,14 @@ async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), R
     if request.keep_days.is_some_and(|d| d == 0 || d > MOST_KEEP_DAYS) {
         return invalid(&format!("conversations are kept from 1 to {MOST_KEEP_DAYS} days"));
     }
-    let tokens = &model::CONTEXT_RANGE;
-    if request.context_tokens.is_some_and(|t| !tokens.contains(&t)) {
+    if request
+        .context_tokens
+        .is_some_and(|t| !model::CONTEXT_RANGE.contains(&t))
+    {
         return invalid(&format!(
             "a context window is from {} to {} tokens",
-            tokens.start(),
-            tokens.end()
+            model::CONTEXT_RANGE.start(),
+            model::CONTEXT_RANGE.end()
         ));
     }
 

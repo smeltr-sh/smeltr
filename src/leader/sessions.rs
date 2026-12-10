@@ -47,10 +47,9 @@ pub const MAX_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A pair rather than two settings, because they constrain each other: an idle timeout longer than the absolute
 /// one can never be reached, so it is not a configuration with a surprising result but a nonsensical one.
 ///
-/// Stored and sent in seconds, because a unit written in the value would be a second thing to parse and a second thing to get
-/// wrong; the form converts.
+/// Stored and sent in seconds, because a unit written in the value would be a second thing to parse and a second
+/// thing to get wrong; the form converts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct Lifetimes {
     #[serde(rename = "idleSeconds", with = "crate::core::time::seconds")]
     pub idle: Duration,
@@ -432,6 +431,14 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pair sent with one deadline missing is refused, rather than the other reset to its default.
+    #[test]
+    fn lifetimes_need_both_deadlines() {
+        let both: Lifetimes = serde_json::from_str(r#"{"idleSeconds": 900, "absoluteSeconds": 7200}"#).unwrap();
+        assert_eq!(both.idle, Duration::from_secs(900));
+        assert!(serde_json::from_str::<Lifetimes>(r#"{"idleSeconds": 900}"#).is_err());
+    }
 
     fn issued(sessions: &Sessions, user: &str, now: Instant) -> String {
         sessions.issue(user, 1, false, now).expect("room for a session").token

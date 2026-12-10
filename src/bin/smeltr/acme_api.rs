@@ -172,7 +172,10 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
         enabled: request.enabled,
         directory: request.directory.trim().to_string(),
         contact: request.contact.trim().to_string(),
-        names: (request.names.iter().map(|n| n.trim().to_ascii_lowercase()))
+        names: request
+            .names
+            .iter()
+            .map(|n| n.trim().to_ascii_lowercase())
             .filter(|n| !n.is_empty())
             .collect(),
         challenge: request.challenge,

@@ -1328,12 +1328,17 @@ fn answer(state: &AppState, remote: Result<Option<Remote>, Refusal>) -> Envelope
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PutRemoteSettings {
     /// An empty URL disconnects the remote.
-    #[serde(flatten)]
-    remote: Remote,
+    url: String,
+    #[serde(default)]
+    user: String,
     /// `None` keeps the stored token while the URL stays the same; empty removes it.
     token: Option<String>,
+    poll_seconds: u64,
+    #[serde(default)]
+    approve_pushes: bool,
 }
 
 /// `GET /api/settings/git-remote`.
@@ -1351,9 +1356,11 @@ pub(crate) async fn put_settings(
 ) -> Envelope<RemoteSettings> {
     let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
     let remote = Remote {
-        url: request.remote.url.trim().to_string(),
-        user: request.remote.user.trim().to_string(),
-        ..request.remote
+        url: request.url.trim().to_string(),
+        user: request.user.trim().to_string(),
+        token: None,
+        poll: Duration::from_secs(request.poll_seconds),
+        approve_pushes: request.approve_pushes,
     };
     if !remote.url.is_empty()
         && let Err(e) = check_url(&remote.url, true)
@@ -2960,16 +2967,22 @@ mod tests {
         }
     }
 
+    /// A save that leaves out how often to fetch is refused, rather than given the default.
+    #[test]
+    fn a_save_needs_its_url_and_fetch_interval() {
+        let sent = |body: &str| serde_json::from_str::<PutRemoteSettings>(body).map(|_| ());
+        assert!(sent(r#"{"url": "", "pollSeconds": 0}"#).is_ok());
+        assert!(sent(r#"{"url": ""}"#).is_err());
+        assert!(sent(r#"{"pollSeconds": 0}"#).is_err());
+    }
+
     fn put(url: &str, token: Option<&str>, poll_seconds: u64) -> Json<PutRemoteSettings> {
         Json(PutRemoteSettings {
-            remote: Remote {
-                url: url.to_string(),
-                user: "smeltr".to_string(),
-                token: None,
-                poll: Duration::from_secs(poll_seconds),
-                approve_pushes: false,
-            },
+            url: url.to_string(),
+            user: "smeltr".to_string(),
             token: token.map(str::to_string),
+            poll_seconds,
+            approve_pushes: false,
         })
     }
 
@@ -3129,7 +3142,7 @@ mod tests {
                 .approve_pushes
         );
         let mut approving = put(&host.url, None, 0).0;
-        approving.remote.approve_pushes = true;
+        approving.approve_pushes = true;
         assert!(
             put_settings(State(state.clone()), None, Json(approving))
                 .await

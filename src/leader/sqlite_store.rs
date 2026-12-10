@@ -499,8 +499,9 @@ pub(crate) const STEPS: &[&str] = &[
          ('updates.check', 'updates', 'check', 'bool'),
          ('workers.ephemeral_forget_after_seconds', 'workers', 'ephemeralForgetAfterSeconds', 'number');
      -- Each value as JSON text, put into its section by json(): only a JSON function's own result is kept as JSON.
-     -- The names were comma-separated: each, trimmed, into an array. Split inside the value quoted as JSON, where a
-     -- comma is never part of an escape, so any character in a name stays valid.
+     -- The names were comma-separated: each becomes an element of an array, trimmed, and empty ones are dropped. The
+     -- split is made in the value quoted as JSON, in which a comma is never part of an escape, so a name may hold any
+     -- character.
      INSERT INTO settings (key, value)
      SELECT m.section, json_group_object(m.name, json(CASE m.kind
                 WHEN 'bool' THEN CASE s.value WHEN 'true' THEN 'true' ELSE 'false' END
@@ -5508,6 +5509,7 @@ mod tests {
             ("git.remote.poll_seconds", "0"),
             ("git.remote.approve_pushes", "true"),
             ("session.idle_seconds", "900"),
+            ("session.absolute_seconds", "7200"),
             ("updates.check", "false"),
             ("workers.ephemeral_forget_after_seconds", "120"),
             ("log_levels", "{}"),
@@ -5558,7 +5560,10 @@ mod tests {
             section("git.remote"),
             serde_json::json!({"url": "https://git.test/x.git", "pollSeconds": 0, "approvePushes": true})
         );
-        assert_eq!(section("session"), serde_json::json!({"idleSeconds": 900}));
+        assert_eq!(
+            section("session"),
+            serde_json::json!({"idleSeconds": 900, "absoluteSeconds": 7200})
+        );
         assert_eq!(section("updates"), serde_json::json!({"check": false}));
         assert_eq!(
             section("workers"),
@@ -5573,7 +5578,7 @@ mod tests {
         let remote: crate::leader::remote::Remote = serde_json::from_value(section("git.remote")).unwrap();
         assert_eq!(remote.fetch_every(), None);
         let lifetimes: Lifetimes = serde_json::from_value(section("session")).unwrap();
-        assert_eq!(lifetimes.absolute, Lifetimes::default().absolute);
+        assert_eq!(lifetimes.absolute, Duration::from_secs(7200));
         serde_json::from_value::<crate::leader::updates::Checking>(section("updates")).unwrap();
         serde_json::from_value::<crate::leader::forget::Forgetting>(section("workers")).unwrap();
     }
