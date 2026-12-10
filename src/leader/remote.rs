@@ -2967,7 +2967,7 @@ mod tests {
         }
     }
 
-    /// A save that leaves out how often to fetch is refused, rather than given the default.
+    /// A save that leaves out its URL or how often to fetch is refused, and the interval is not set to its default.
     #[test]
     fn a_save_needs_its_url_and_fetch_interval() {
         let sent = |body: &str| serde_json::from_str::<PutRemoteSettings>(body).map(|_| ());

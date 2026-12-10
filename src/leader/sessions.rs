@@ -432,7 +432,7 @@ impl Sessions {
 mod tests {
     use super::*;
 
-    /// A pair sent with one deadline missing is refused, rather than the other reset to its default.
+    /// A save that leaves out either deadline is refused, and the deadline left out is not set to its default.
     #[test]
     fn lifetimes_need_both_deadlines() {
         let both: Lifetimes = serde_json::from_str(r#"{"idleSeconds": 900, "absoluteSeconds": 7200}"#).unwrap();
