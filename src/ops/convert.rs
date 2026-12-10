@@ -14,6 +14,7 @@ use crate::core::error::ExceptionKind;
 use crate::format::bytes_text::BytesForm;
 use crate::format::encoding::{Charset, Encoding};
 use crate::ops::OpKernel;
+use crate::plan::config::TimeSource;
 
 /// Whether `col` is already the text a `Str` blend wants. An unbound column counts: it has no values to render, and
 /// nothing reads one.
@@ -303,8 +304,8 @@ pub(crate) fn coerce_is_identity(from: &DataType, to: &DataType) -> bool {
 /// The coercion table (design doc, Language) applied at run time: every row of `col` becomes `to`, or
 /// null with a `CoercionRefused` exception. A blank text under a number, bool or time is null and clean. A refused
 /// element refuses the row's whole array; a refused leaf of a struct is null on its own.
-pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType) -> Column {
-    let (out, refused) = coerce_with_refusals(ctx, col, to);
+pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType, time: Option<&TimeSource>) -> Column {
+    let (out, refused) = coerce_with_refusals(ctx, col, to, time);
     if let Some(refused) = refused {
         for row in (0..col.len()).filter(|&r| bits::get_row(&refused, r)) {
             ctx.raise(row, ExceptionKind::CoercionRefused { to: to.clone() });
@@ -314,8 +315,14 @@ pub(crate) fn coerce(ctx: &mut Ctx, col: &Column, to: &DataType) -> Column {
 }
 
 /// `coerce`, with the refused rows as a bitmap for the caller to raise: an array's element refusals are its
-/// rows', not the child's, and a parser owes its own field exception rather than a coercion's.
-pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -> (Column, Option<Vec<u64>>) {
+/// rows', not the child's, and a parser owes its own field exception rather than a coercion's. A variant's datetimes
+/// read as `time` says.
+pub(crate) fn coerce_with_refusals(
+    ctx: &mut Ctx,
+    col: &Column,
+    to: &DataType,
+    time: Option<&TimeSource>,
+) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
     let from = col.data_type();
     if col.is_unbound() {
@@ -328,7 +335,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
         return (crate::format::tag::to_variant(col, ctx.pool), None);
     }
     if from == DataType::Variant {
-        return from_variant(ctx, col, to);
+        return from_variant(ctx, col, to, time);
     }
     // The table's rows, by type: `coercible` is the same table asked of types. Text arms read `var()`, which
     // answers for bytes too, so only a `Str` column reaches one.
@@ -382,7 +389,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
         }),
         (T::Array(elem), T::Array(_)) => {
             let list = col.list().unwrap();
-            let (child, child_refused) = coerce_with_refusals(ctx, list.child, elem);
+            let (child, child_refused) = coerce_with_refusals(ctx, list.child, elem, None);
             let mut refused: Option<Vec<u64>> = None;
             let mut validity = list.validity.deep_copy(ctx.pool);
             if let Some(child_refused) = child_refused {
@@ -411,7 +418,7 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
                 };
                 let leaf = match col.field(name).or(member.as_ref()) {
                     Some(f) => {
-                        let (c, r) = coerce_with_refusals(ctx, f, ty);
+                        let (c, r) = coerce_with_refusals(ctx, f, ty, None);
                         if let Some(r) = r {
                             let acc = refused.get_or_insert_with(|| vec![0u64; bits::words_for(len)]);
                             for (a, b) in acc.iter_mut().zip(&r) {
@@ -455,12 +462,12 @@ pub(crate) fn coerce_with_refusals(ctx: &mut Ctx, col: &Column, to: &DataType) -
 /// A variant column as `to`, decoded by the table a parser's declared field is (`format::tag::decode_column`), so
 /// a type declared downstream of a parser means what it means at the parser. A closed object keeps its fields and
 /// drops each other key.
-fn from_variant(ctx: &mut Ctx, col: &Column, to: &DataType) -> (Column, Option<Vec<u64>>) {
+fn from_variant(ctx: &mut Ctx, col: &Column, to: &DataType, time: Option<&TimeSource>) -> (Column, Option<Vec<u64>>) {
     let len = col.len();
     if *to == DataType::Null {
         return refuse_all(col, to);
     }
-    let (out, failed) = crate::format::tag::decode_column(col, to, ctx.now.as_micros(), ctx.pool);
+    let (out, failed) = crate::format::tag::decode_column(col, to, time, ctx.now.as_micros(), ctx.pool);
     let refused = (!failed.is_empty()).then(|| {
         let mut r = vec![0u64; bits::words_for(len)];
         for (row, _) in failed {
@@ -817,7 +824,7 @@ mod tests {
         col.f64_mut().unwrap().values.copy_from_slice(&input);
         let out = {
             let mut ctx = Ctx::new(&mut pool, &mut errors);
-            coerce(&mut ctx, &col, &DataType::I64)
+            coerce(&mut ctx, &col, &DataType::I64, None)
         };
         let o = out.i64().unwrap();
         let got: Vec<Option<i64>> = (0..input.len())

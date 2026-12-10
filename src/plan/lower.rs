@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use crate::core::column::DataType;
 use crate::expr::ast::{Expr, ExprKind, Span, Stmt, Value};
-use crate::expr::parse::{declared, move_stmts};
+use crate::expr::parse::{declared, move_stmts, read_as};
 use crate::plan::config::{
     DeclaredField, FunctionKind, LookupOutput, LookupStep, MatchKind, Multiplicity, ParserKind, TimeSource,
 };
@@ -329,10 +329,6 @@ fn declare_around<'f>(
         .collect();
     for (key, name, ty, time) in &names {
         let (name, ty) = (name.as_str(), ty.clone());
-        let format = match time {
-            Some(TimeSource::Format(f)) => Some(f),
-            _ => None,
-        };
         match held(name) {
             // Converted already, by the step that bound it.
             Held::Bound(t) if t == ty => {}
@@ -356,32 +352,22 @@ fn declare_around<'f>(
             }
             // `name: T = name`: the record's key, converted.
             Held::Key => {
-                let staged = format.map_or_else(|| ty.clone(), |_| DataType::Str);
                 let convert = Stmt::Assign {
                     target: name.to_string(),
                     target_span: Span::default(),
-                    value: declared(name, Some(staged), field(name)),
+                    value: read_as(name, ty, time.cloned(), field(name)),
                     typed: true,
                 };
                 match dynamic {
                     true => lowered.after.push(convert),
                     false => lowered.body.push(convert),
                 }
-                if let Some(format) = format {
-                    let read = call("parseTime", vec![field(name), string(format)]);
-                    lowered.after.push(Stmt::Assign {
-                        target: name.to_string(),
-                        target_span: Span::default(),
-                        value: declared(name, Some(ty), read),
-                        typed: true,
-                    });
-                }
                 continue;
             }
         }
         // The parse's own key, not the name it lands at.
-        if let Some(format) = format {
-            formats.push((*key, string(format)));
+        if let Some(format) = time.and_then(time_expr) {
+            formats.push((*key, format));
         }
     }
     let parse = with_option(parse, "formats", formats);
@@ -454,6 +440,19 @@ fn field(name: &str) -> Expr {
 
 fn string(s: &str) -> Expr {
     Expr::new(Span::default(), ExprKind::Literal(Value::Str(s.to_string())))
+}
+
+/// `time` as a `formats` value, shaped as its field is; `None` where it is read automatically.
+fn time_expr(time: &TimeSource) -> Option<Expr> {
+    match time {
+        TimeSource::Auto => None,
+        TimeSource::Format(f) => Some(string(f)),
+        TimeSource::Fields(fields) => {
+            let formats = fields.iter().filter_map(|(k, t)| Some((k.as_str(), time_expr(t)?)));
+            Some(object(formats.collect()))
+        }
+        TimeSource::Each(t) => time_expr(t).map(|e| array(vec![e])),
+    }
 }
 
 fn byte(b: u8) -> Expr {

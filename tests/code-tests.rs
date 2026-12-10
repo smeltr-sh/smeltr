@@ -5665,6 +5665,49 @@ fn a_parser_writes_into_the_object_it_names() {
     assert_eq!(e, "function 0: a name is needed");
 }
 
+/// A `datetime` inside a declared object or array reads as its declaration says, in its format or automatically, both
+/// in a field the parse writes and in one the record held before it, which the declaration converts.
+#[test]
+fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
+    let at = |name: &str| (name.to_string(), DataType::DateTime);
+    let format = || TimeSource::Format("%d/%m/%Y %H:%M".into());
+    let fields = |f: Vec<(&str, TimeSource)>| TimeSource::Fields(f.into_iter().map(|(k, t)| (k.into(), t)).collect());
+    let declared = vec![
+        DeclaredField {
+            name: "r".to_string(),
+            ty: DataType::Array(Box::new(DataType::Struct(vec![at("at"), at("on")], false))),
+            time_source: Some(TimeSource::Each(Box::new(fields(vec![("at", format())])))),
+        },
+        DeclaredField {
+            name: "o".to_string(),
+            ty: DataType::Struct(vec![at("at")], true),
+            time_source: Some(fields(vec![("at", format())])),
+        },
+    ];
+    let into = |id, input: &str| {
+        func(
+            id,
+            FunctionKind::Parser {
+                input: input.to_string(),
+                into: "app".to_string(),
+                kind: ParserKind::Json { split_dots: false },
+                declared: declared.clone(),
+            },
+        )
+    };
+    let inner = r#"{"r":[{"at":"15/03/2024 07:30","on":"2024-03-15T07:30:00Z"}],"o":{"at":"15/03/2024 07:30","n":1}}"#;
+    let t = "2024-03-15T07:30:00.000000Z";
+    let want = json!({"r": [{"at": t, "on": t}], "o": {"at": t, "n": 1}});
+
+    let plan = ok(vec![into(0, "_raw")]);
+    assert_eq!(run(&plan, &[inner])[0]["app"], want);
+
+    // `app` is a key the record holds, so each declared field converts what the parse laid there.
+    let doc = json!({"app": {}, "inner": inner}).to_string();
+    let plan = ok(vec![code(0, &json("inner: str;")), into(1, "inner")]);
+    assert_eq!(run(&plan, &[&doc])[0]["app"], want);
+}
+
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.
 /// Under a guard, the earlier parser's declared value stands where the guard does not hold.
 #[test]

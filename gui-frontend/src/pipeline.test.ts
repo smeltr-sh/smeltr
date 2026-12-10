@@ -576,17 +576,10 @@ describe('declared types inside objects and arrays', () => {
   it('refuses what the loader refuses inside an array or object, rather than reading it as something else', () => {
     for (const [dto, error] of [
       [
-        { type: 'array', of: 'datetime' },
-        /sites\[\]: "datetime" can be declared only on a parser's own field, not inside an array or object/,
-      ],
-      [
-        { type: 'struct', fields: [{ name: 'at', type: { type: 'datetime', format: '%Y' } }] },
-        /sites\.at: "datetime" can be declared only/,
-      ],
-      [
         { type: 'struct', fields: [{ name: 'gap', type: 'skip' }] },
-        /sites\.gap: "skip" can be declared only/,
+        /sites\.gap: "skip" can be declared only on a parser's own field, not inside an array or object/,
       ],
+      [{ type: 'array', of: 'skip' }, /sites\[\]: "skip" can be declared only/],
       [{ type: 'struct', fields: [], open: 'yes' }, /expected "open" to be true or false/],
       [{ type: 'tuple', of: 'str' }, /unknown type "tuple"/],
     ] as const) {
@@ -612,16 +605,52 @@ describe('declared types inside objects and arrays', () => {
     });
   });
 
-  it('offers inside an object every declared type but datetime and skip', () => {
+  it('offers inside an object every declared type but skip', () => {
     const nested = NESTED_TYPE_GROUPS.flat();
-    expect(nested).not.toContain('datetime');
+    expect(nested).toContain('datetime');
+    expect(nested).toContain('array of datetime');
     expect(nested).not.toContain('skip');
-    expect(
-      declaredTypeGroups(false)
-        .flat()
-        .filter((k) => k !== 'datetime'),
-    ).toEqual(nested);
+    expect(declaredTypeGroups(false).flat()).toEqual(nested);
     expect(ARRAY_TYPE_GROUPS.flat().every((k) => k.startsWith('array of '))).toBe(true);
+  });
+
+  it('reads and writes a datetime at any depth, with its format', () => {
+    const at = (format: string): DataTypeSpec => ({ kind: 'datetime', format });
+    const ty: DataTypeSpec = {
+      kind: 'array',
+      of: {
+        kind: 'object',
+        open: false,
+        fields: [
+          { name: 'eventTime', ty: at('%d/%m/%Y %H:%M') },
+          { name: 'seen', ty: { kind: 'array', of: at('') } },
+        ],
+      },
+    };
+    const wire = {
+      type: 'array',
+      of: {
+        type: 'struct',
+        fields: [
+          { name: 'eventTime', type: { type: 'datetime', format: '%d/%m/%Y %H:%M' } },
+          { name: 'seen', type: { type: 'array', of: 'datetime' } },
+        ],
+      },
+    };
+    const out = stepToDto(parser({ declared: [{ name: 'Records', ty }] }));
+    expect((out as { declared: { type: unknown }[] }).declared[0].type).toEqual(wire);
+    const back = parsePipelineDtoJson(pipelineDeclaring(wire)).steps[0];
+    expect(back.type === 'parser' && back.declared[0].ty).toEqual(ty);
+  });
+
+  it('names an array of datetimes by its own key, and keeps the format it becomes one with', () => {
+    const at: DataTypeSpec = { kind: 'datetime', format: '%Y' };
+    expect(typeKey({ kind: 'array', of: at })).toBe('array of datetime');
+    expect(withTypeKey(at, 'array of datetime')).toEqual({ kind: 'array', of: at });
+    expect(withTypeKey(named('str'), 'array of datetime')).toEqual({
+      kind: 'array',
+      of: { kind: 'datetime', format: '' },
+    });
   });
 });
 

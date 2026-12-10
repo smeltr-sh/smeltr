@@ -506,20 +506,20 @@ pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     }
 }
 
-/// A plain `DataType`: every scalar but the three no parser can ever produce (`format::typed::TypedBuilder` has no
-/// case for `DateTime`, `Duration` or `Bytes` -- declaring one bare is
-/// always a column of nulls), plus `Array`/`Struct` recursion. A `datetime` in either spelling is refused here: it is
-/// legal only as a parser's own top-level declared field (`to_declared_fields`), because the conversion it names
-/// replaces one batch slot in place -- nested one level down, there is no slot of its own to convert.
-fn to_data_type(dto: &DataTypeDto) -> Result<DataType, String> {
+/// A declared type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format for
+/// a `datetime` object, and for an object or array the time sources of the datetimes inside it (`TimeSource::Fields`,
+/// `TimeSource::Each`), none where it holds none. Every scalar but `duration` and `bytes`, which no parser
+/// reads from text, so declaring one is always a column of nulls.
+fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
+    let scalar = |ty| Ok((ty, None));
     match dto {
         DataTypeDto::Scalar(s) => match s.as_str() {
-            "bool" => Ok(DataType::Bool),
-            "i64" => Ok(DataType::I64),
-            "f64" => Ok(DataType::F64),
-            "str" => Ok(DataType::Str),
-            "variant" => Ok(DataType::Variant),
-            "datetime" => Err(NESTED_DATETIME.to_string()),
+            "bool" => scalar(DataType::Bool),
+            "i64" => scalar(DataType::I64),
+            "f64" => scalar(DataType::F64),
+            "str" => scalar(DataType::Str),
+            "variant" => scalar(DataType::Variant),
+            "datetime" => Ok((DataType::DateTime, Some(TimeSource::Auto))),
             "duration" | "bytes" => Err(format!(
                 "\"{s}\" is not a type a parser can produce -- declaring it is always a column of nulls"
             )),
@@ -532,44 +532,32 @@ fn to_data_type(dto: &DataTypeDto) -> Result<DataType, String> {
                 "unknown type {other:?} (expected bool, i64, f64, str, variant, datetime, or an array/struct object)"
             )),
         },
-        DataTypeDto::Compound(CompoundTypeDto::Array { of }) => Ok(DataType::Array(Box::new(to_data_type(of)?))),
-        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, open }) => {
-            Ok(DataType::Struct(to_fields(fields)?, *open))
+        DataTypeDto::Compound(CompoundTypeDto::DateTime { format }) => {
+            timeparse::check_format(format).map_err(|e| format!("datetime format {format:?}: {e}"))?;
+            Ok((DataType::DateTime, Some(TimeSource::Format(format.clone()))))
         }
-        DataTypeDto::Compound(CompoundTypeDto::DateTime { .. }) => Err(NESTED_DATETIME.to_string()),
+        DataTypeDto::Compound(CompoundTypeDto::Array { of }) => {
+            let (ty, time) = to_timed_type(of)?;
+            let time = time.map(|t| TimeSource::Each(Box::new(t)));
+            Ok((DataType::Array(Box::new(ty)), time))
+        }
+        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, open }) => {
+            let mut times = Vec::new();
+            let fields = fields
+                .iter()
+                .map(|f| {
+                    let (ty, time) = to_timed_type(&f.ty)?;
+                    times.extend(time.map(|t| (f.name.clone(), t)));
+                    Ok((f.name.clone(), ty))
+                })
+                .collect::<Result<_, String>>()?;
+            let time = (!times.is_empty()).then_some(TimeSource::Fields(times));
+            Ok((DataType::Struct(fields, *open), time))
+        }
     }
 }
 
-/// Why a `datetime` nested inside an array or struct is refused.
-const NESTED_DATETIME: &str = "a datetime can't be declared nested inside an array or struct -- only as a parser's \
-                               own top-level field. Declare the text as str here and convert it afterward with \
-                               parseTime";
-
-/// Plain type pairs for a nested position (a declared `Struct`'s fields, recursed into through `to_data_type`) --
-/// never a parser's own top-level `declared` list, which is `to_declared_fields` and carries a time source.
-fn to_fields(fields: &[FieldDto]) -> Result<Vec<(String, DataType)>, String> {
-    fields
-        .iter()
-        .map(|f| Ok((f.name.clone(), to_data_type(&f.ty)?)))
-        .collect()
-}
-
-/// Reads a top-level type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format
-/// for a `datetime` object, and none for any other type, which `to_data_type` reads and refuses as usual.
-fn to_timed_type(ty: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
-    let time = match ty {
-        DataTypeDto::Scalar(s) if s == "datetime" => TimeSource::Auto,
-        DataTypeDto::Compound(CompoundTypeDto::DateTime { format }) => {
-            timeparse::check_format(format).map_err(|e| format!("datetime format {format:?}: {e}"))?;
-            TimeSource::Format(format.clone())
-        }
-        other => return Ok((to_data_type(other)?, None)),
-    };
-    Ok((DataType::DateTime, Some(time)))
-}
-
-/// A parser step's own `declared` list: like `to_fields`, but a top-level `datetime` is legal here (`to_timed_type`):
-/// the parser pins the field to `Str` and the convert pass after the parse runs `parseTime` over it.
+/// A parser step's own `declared` list, each field with the time source of the datetimes in it (`to_timed_type`).
 fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String> {
     fields
         .iter()
@@ -2073,23 +2061,53 @@ mod tests {
         assert!(err.to_string().contains("column of nulls"), "{err}");
     }
 
-    #[test]
-    fn a_datetime_nested_in_an_array_is_refused() {
-        for ty in [r#""datetime""#, r#"{ "type": "datetime", "format": "%Y" }"#] {
-            let err = load_str(&declaring(&format!(r#"{{ "type": "array", "of": {ty} }}"#))).unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("nested"), "{msg}");
-        }
+    /// The time source `ty`'s declaration carries, where `ty` loads.
+    fn time_of(ty: &str) -> Option<TimeSource> {
+        let system = load_str(&declaring(ty)).unwrap();
+        let Step::Function(f) = &system.pipelines[0].body[0] else {
+            unreachable!()
+        };
+        let FunctionKind::Parser { declared, .. } = &f.kind else {
+            unreachable!()
+        };
+        declared[0].time_source.clone()
     }
 
     #[test]
-    fn a_datetime_nested_in_a_struct_is_refused() {
+    fn a_datetime_nested_in_an_array_carries_its_format() {
+        let each = |t| TimeSource::Each(Box::new(t));
+        assert_eq!(
+            time_of(r#"{ "type": "array", "of": "datetime" }"#),
+            Some(each(TimeSource::Auto))
+        );
+        let nested = r#"{ "type": "array", "of": { "type": "array", "of": { "type": "datetime", "format": "%Y" } } }"#;
+        assert_eq!(time_of(nested), Some(each(each(TimeSource::Format("%Y".into())))));
+    }
+
+    #[test]
+    fn a_datetime_nested_in_a_struct_carries_its_format() {
+        let ty = r#"{ "type": "struct", "fields": [
+            { "name": "at", "type": "datetime" },
+            { "name": "in", "type": { "type": "struct", "fields": [{ "name": "on", "type": { "type": "datetime", "format": "%d" } }] } }
+        ] }"#;
+        let on = TimeSource::Fields(vec![("on".into(), TimeSource::Format("%d".into()))]);
+        let want = TimeSource::Fields(vec![("at".into(), TimeSource::Auto), ("in".into(), on)]);
+        assert_eq!(time_of(ty), Some(want));
+    }
+
+    #[test]
+    fn a_nested_datetime_format_is_checked() {
         let err = load_str(&declaring(
-            r#"{ "type": "struct", "fields": [{ "name": "at", "type": "datetime" }] }"#,
+            r#"{ "type": "array", "of": { "type": "datetime", "format": "%J" } }"#,
         ))
         .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("nested"), "{msg}");
+        assert!(err.to_string().contains("%J"), "{err}");
+    }
+
+    #[test]
+    fn a_skip_nested_in_an_object_is_refused() {
+        let ty = r#"{ "type": "struct", "fields": [{ "name": "a", "type": "skip" }] }"#;
+        assert!(load_str(&declaring(ty)).is_err());
     }
 
     #[test]

@@ -22,7 +22,9 @@ use std::sync::Arc;
 use crate::expr::ast::{Expr, ExprKind, Value};
 use crate::format::grok_pattern::Holds;
 use crate::format::grok_scan::Matcher;
-use crate::plan::config::{CsvConfig, GrokConfig, GrokPatterns, KvConfig, MatchKind, Multiplicity, ParserKind};
+use crate::plan::config::{
+    CsvConfig, GrokConfig, GrokPatterns, KvConfig, MatchKind, Multiplicity, ParserKind, TimeSource,
+};
 use crate::plan::tree;
 
 /// The parse functions, each a call `ParseCall::of` reads.
@@ -80,6 +82,8 @@ pub(crate) struct ParseCall<'e> {
     table: Option<&'e Expr>,
     /// What follows the text.
     args: &'e [Expr],
+    /// A spread's formats, from the declaration it converts.
+    time: Option<&'e TimeSource>,
 }
 
 /// What a `lookup` call reads, and how.
@@ -109,16 +113,18 @@ impl<'e> ParseCall<'e> {
             input,
             table,
             args,
+            time: None,
         })
     }
 
     /// A spread of `input`, a variant: its keys on each row are the object it gives.
-    pub(crate) fn variant(input: &'e Expr) -> ParseCall<'e> {
+    pub(crate) fn variant(input: &'e Expr, time: Option<&'e TimeSource>) -> ParseCall<'e> {
         ParseCall {
             name: "spread",
             input,
             table: None,
             args: &[],
+            time,
         }
     }
 
@@ -328,10 +334,13 @@ impl<'e> ParseCall<'e> {
         })
     }
 
-    /// The `formats` option: each key, under what the call writes, with the format its text is read in. Read after
-    /// `kind` or `lookup`, which check the options around it.
-    pub(crate) fn formats(&self) -> Result<Vec<(String, String)>, String> {
-        const FORMATS: &str = "`formats` maps each `datetime` field to its format, written as a string";
+    /// The `formats` option: each key, under what the call writes, with how its text is read: a format, or for an
+    /// object or array the formats inside it, shaped as it is. Read after `kind` or `lookup`, which check the options
+    /// around it.
+    pub(crate) fn formats(&self) -> Result<Vec<(String, TimeSource)>, String> {
+        if let Some(TimeSource::Fields(fields)) = self.time {
+            return Ok(fields.clone());
+        }
         let literal = match self.name {
             "lookup" | "json" | "kv" | "cef" => self.args.first(),
             _ => self.args.get(1),
@@ -343,16 +352,27 @@ impl<'e> ParseCall<'e> {
         let Some((_, formats)) = entry else {
             return Ok(Vec::new());
         };
-        let ExprKind::Object(entries) = &formats.kind else {
-            return Err(FORMATS.to_string());
-        };
-        entries
+        match time_source(formats)? {
+            TimeSource::Fields(fields) => Ok(fields),
+            _ => Err(FORMATS.to_string()),
+        }
+    }
+}
+
+const FORMATS: &str = "`formats` maps each `datetime` field to its format, written as a string; an object or array \
+                       field takes an object or a one-element array of them, shaped as the field is";
+
+/// A `formats` value: a format, an object of them by key, or a one-element array of what each element takes.
+fn time_source(e: &Expr) -> Result<TimeSource, String> {
+    match &e.kind {
+        ExprKind::Literal(Value::Str(f)) => Ok(TimeSource::Format(f.clone())),
+        ExprKind::Object(entries) => entries
             .iter()
-            .map(|(k, v)| match (k, &v.kind) {
-                (Some(k), ExprKind::Literal(Value::Str(f))) => Ok((k.clone(), f.clone())),
-                _ => Err(FORMATS.to_string()),
-            })
-            .collect()
+            .map(|(k, v)| Ok((k.clone().ok_or_else(|| FORMATS.to_string())?, time_source(v)?)))
+            .collect::<Result<_, String>>()
+            .map(TimeSource::Fields),
+        ExprKind::Array(elements) if elements.len() == 1 => Ok(TimeSource::Each(Box::new(time_source(&elements[0])?))),
+        _ => Err(FORMATS.to_string()),
     }
 }
 

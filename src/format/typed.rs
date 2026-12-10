@@ -106,7 +106,8 @@ enum Store {
 
 impl TypedBuilder {
     /// A builder for `ty`, with room for `rows` rows. A `datetime` reads text as `time` says, by the automatic
-    /// reading when it says nothing, and a reading with no year takes its year from `now`.
+    /// reading when it says nothing, and a reading with no year takes its year from `now`. Each field and element of
+    /// `ty` takes its own branch of `time`.
     pub(crate) fn new(
         ty: &DataType,
         time: Option<&TimeSource>,
@@ -114,6 +115,11 @@ impl TypedBuilder {
         rows: usize,
         pool: &mut BufferPool,
     ) -> TypedBuilder {
+        let (each, times) = match time {
+            Some(TimeSource::Each(t)) => (Some(&**t), &[][..]),
+            Some(TimeSource::Fields(f)) => (None, f.as_slice()),
+            _ => (None, &[][..]),
+        };
         let store = match ty {
             DataType::Bool => Store::Bool(Vec::with_capacity(rows)),
             DataType::I64 => Store::I64(Vec::with_capacity(rows)),
@@ -134,12 +140,15 @@ impl TypedBuilder {
                 offsets: vec![0],
                 valid: Vec::new(),
                 // How many elements the rows hold is not known until they are read.
-                child: Box::new(TypedBuilder::new(elem, None, now, 0, pool)),
+                child: Box::new(TypedBuilder::new(elem, each, now, 0, pool)),
             },
             DataType::Struct(fields, open) => Store::Struct {
                 fields: fields
                     .iter()
-                    .map(|(name, ty)| (name.clone(), TypedBuilder::new(ty, None, now, rows, pool)))
+                    .map(|(name, ty)| {
+                        let time = times.iter().find(|(k, _)| k == name).map(|(_, t)| t);
+                        (name.clone(), TypedBuilder::new(ty, time, now, rows, pool))
+                    })
                     .collect(),
                 unclaimed: StrBuilder::growing_with(pool, VarType::Variant, rows, 0),
                 open: *open,
@@ -824,10 +833,11 @@ pub(crate) fn build<'a, 'd: 'a>(
     values: impl Iterator<Item = Option<Cell<'a, 'd>>>,
     rows: usize,
     ty: &DataType,
+    time: Option<&TimeSource>,
     now: i64,
     pool: &mut BufferPool,
 ) -> (Column, Vec<Failed>) {
-    let mut b = TypedBuilder::new(ty, None, now, rows, pool);
+    let mut b = TypedBuilder::new(ty, time, now, rows, pool);
     for (row, v) in values.enumerate() {
         if let Some(v) = v {
             b.set(row, v, pool);
@@ -857,7 +867,14 @@ mod tests {
     fn built(rows: Rows<'_>, ty: &DataType) -> (Column, Vec<usize>, BufferPool) {
         let mut pool = BufferPool::new();
         let n = rows.0.len();
-        let (c, failed) = build(rows.0.iter().map(|t| t.as_ref().map(Cell::Tag)), n, ty, 0, &mut pool);
+        let (c, failed) = build(
+            rows.0.iter().map(|t| t.as_ref().map(Cell::Tag)),
+            n,
+            ty,
+            None,
+            0,
+            &mut pool,
+        );
         (c, failed.into_iter().map(|(row, _)| row).collect(), pool)
     }
 

@@ -9,6 +9,7 @@ use crate::expr::ast::{Span, Value};
 use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::StdFunc;
 use crate::ops::{BinOp, UnOp};
+use crate::plan::config::TimeSource;
 
 #[derive(Clone, Debug)]
 pub struct Ir {
@@ -72,10 +73,11 @@ pub enum IrKind {
         args: Vec<Ir>,
     },
     /// `value` coerced to `to` by the coercion table: the node a declaration puts where a value meets its type. A
-    /// column already of the type passes through untouched.
+    /// column already of the type passes through untouched. Its datetimes read as `time` says.
     Coerce {
         to: DataType,
         value: Box<Ir>,
+        time: Option<TimeSource>,
     },
     /// `array` with position `index` set to `value` (`ops::arrayops::array_set`).
     SetElement {
@@ -162,7 +164,11 @@ fn map_children(kind: IrKind, f: &mut impl FnMut(Ir) -> Ir) -> IrKind {
             base: b(base),
             index: b(index),
         },
-        IrKind::Coerce { to, value } => IrKind::Coerce { to, value: b(value) },
+        IrKind::Coerce { to, value, time } => IrKind::Coerce {
+            to,
+            value: b(value),
+            time,
+        },
         IrKind::Unclaimed(value) => IrKind::Unclaimed(b(value)),
         IrKind::SetElement { array, index, value } => IrKind::SetElement {
             array: b(array),
@@ -256,9 +262,10 @@ pub fn flatten(ir: Ir) -> Ir {
             base: Box::new(flatten(*base)),
             index: Box::new(flatten(*index)),
         },
-        IrKind::Coerce { to, value } => IrKind::Coerce {
+        IrKind::Coerce { to, value, time } => IrKind::Coerce {
             to,
             value: Box::new(flatten(*value)),
+            time,
         },
         IrKind::Array(items) => IrKind::Array(items.into_iter().map(flatten).collect()),
         IrKind::Merge(layers) => IrKind::Merge(layers.into_iter().map(|l| l.map(&mut flatten)).collect()),
