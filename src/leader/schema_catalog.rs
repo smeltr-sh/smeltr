@@ -208,10 +208,7 @@ pub fn export(req: &ExportRequest) -> Result<ExportedSchema, String> {
     let document = match req.format {
         ExportFormat::JsonSchema => json_schema::write(&schema),
         ExportFormat::Elasticsearch => {
-            let mapped = (schema.fields.iter())
-                .filter_map(|f| Some((f.keys(), f.elasticsearch.as_ref()?)))
-                .collect();
-            crate::io::elastic_mapping::mapping(&schema.record_type(), &mapped)
+            crate::io::elastic_mapping::mapping(&schema.record_type(), &crate::schema::mapped([&schema]))
         }
     };
     Ok(ExportedSchema { document })
