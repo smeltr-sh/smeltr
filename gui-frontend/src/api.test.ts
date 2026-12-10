@@ -15,6 +15,7 @@ import {
   setBranch,
   captureStatus,
 } from './api';
+import { errors } from './errors.svelte';
 
 // A fresh browser opens on main, where a write first asks for a branch; the writes here are an analyst's on one.
 beforeEach(() => setBranch('work'));
@@ -395,5 +396,29 @@ describe('bringCurrent', () => {
         ],
       },
     });
+  });
+});
+
+// A save lands whatever it breaks: what it broke reaches the error bar as a refusal would. A read's warnings do not.
+describe('what a call that succeeded answers beside it', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const answering = (errorsSent: string[]) =>
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true, errors: errorsSent.map((message) => ({ message })), commit: 'c1' })),
+      ),
+    );
+
+  it('is shown after a save', async () => {
+    answering(['unknown source "gone"']);
+    await putSources([]);
+    expect(errors.entries.some((e) => e.errors.some((x) => x.message === 'unknown source "gone"'))).toBe(true);
+  });
+
+  it('is not shown after a read', async () => {
+    answering(['a warning about the bundle']);
+    await listTests();
+    expect(errors.entries.some((e) => e.errors.some((x) => x.message === 'a warning about the bundle'))).toBe(false);
   });
 });

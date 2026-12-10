@@ -59,10 +59,15 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
+    validated_at(file, declared_at).map_or_else(|errs| errs, |_| Vec::new())
+}
+
+/// The topology `file` resolves to, or every problem that stops it.
+pub fn validated_at(file: FileConfig, declared_at: &DeclaredAt) -> Result<TopologyConfig, Vec<ValidationError>> {
     match super::validate(file, declared_at) {
-        Ok(_) => Vec::new(),
-        Err(LoadError::Validation(errs)) => errs,
-        Err(e) => vec![e.to_string().into()],
+        Ok(system) => Ok(system.topology),
+        Err(LoadError::Validation(errs)) => Err(errs),
+        Err(e) => Err(vec![e.to_string().into()]),
     }
 }
 

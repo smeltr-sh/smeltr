@@ -1279,14 +1279,17 @@ function failed(call: Call, e: unknown): unknown {
   return new Reported(errorMessage(e), { cause: e });
 }
 
-/** Reports what `answer` refused, or clears what `call` reported last. */
+/** Reports what `answer` refused, or what a change it made broke, or clears what `call` reported last. */
 function answered(call: Call, answer: unknown): void {
   const body = answer as Record<string, unknown> | null;
   const handled = HANDLED.some((field) => {
     const v = body?.[field];
     return Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null;
   });
-  if (body?.ok === false && Array.isArray(body.errors) && body.errors.length > 0 && !handled) {
+  // A save lands whatever it breaks, and answers what it broke beside the commit.
+  const changed = !SAFE.has(call.key.split(' ')[0]);
+  const shown = body?.ok === false || changed;
+  if (shown && Array.isArray(body?.errors) && body.errors.length > 0 && !handled) {
     errors.report(call, body.errors as ApiError[], body.errors as ApiError[]);
   } else {
     errors.cleared(call);

@@ -296,13 +296,9 @@ fn imported(
         None => "import an export".to_string(),
     };
     let saved = writing.save(Touches::Every, &message, author, |file| upsert(file, written.file));
-    match saved.body.commit() {
-        Some(commit) => Envelope::ok(Import {
-            commit: Some(commit.to_string()),
-            ..listing
-        }),
-        None => Envelope::with(listing, saved.status, saved.errors),
-    }
+    let commit = saved.body.commit().map(str::to_string);
+    let imported = Import { commit, ..listing };
+    Envelope::with(imported, saved.status, saved.errors)
 }
 
 /// The reference a match to `record` writes: its latest version when the leader holds it, its name otherwise.
@@ -713,7 +709,7 @@ mod tests {
     /// Through the import API, a grok pattern renamed to a name no pattern can have is refused with the bundle check's
     /// message, and nothing is saved: no commit, and the work branch is unchanged.
     #[test]
-    fn a_pattern_renamed_to_a_name_no_pattern_can_have_is_refused() {
+    fn a_pattern_renamed_to_a_name_no_pattern_can_have_lands_and_says_so() {
         let data = leader("pattern-name");
         let repo = git::repo_path(&data);
         let edit = git::FileEdit {
@@ -734,19 +730,14 @@ mod tests {
             "taken": [{"part": "grokPattern", "id": "IP4", "keep": "renamed", "as": "IP\"4"}]}))
         .unwrap();
         let answer = import_into(&data, &zip, Some(answers));
-        assert!(
-            answer.status.is_client_error(),
-            "{:?} {:?}",
-            answer.status,
-            answer.errors
-        );
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         let messages: Vec<&str> = answer.errors.iter().map(|e| e.message.as_str()).collect();
         assert!(
             messages.iter().any(|m| m.contains("`IP\"4` is not a pattern name")),
             "{messages:?}"
         );
-        assert!(answer.body.commit.is_none());
-        assert_eq!(git::branch_tip(&repo, "work").unwrap(), head);
+        assert!(answer.body.commit.is_some());
+        assert_ne!(git::branch_tip(&repo, "work").unwrap(), head);
     }
 
     #[test]
@@ -836,13 +827,13 @@ mod tests {
     }
 
     #[test]
-    fn leaving_out_what_the_rest_names_is_refused() {
+    fn leaving_out_what_the_rest_names_lands_and_says_so() {
         let data = leader("broken");
         let answers: Answers =
             serde_json::from_value(json!({"leftOut": [{"part": "pipeline", "id": "common"}]})).unwrap();
         let answer = import_to(&data, "shared", &export_zip(&[]), Some(answers));
-        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", answer.errors);
-        assert!(answer.body.commit.is_none());
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
+        assert!(answer.body.commit.is_some());
         assert!(
             answer.errors.iter().any(|e| e.message.contains("common")),
             "{:?}",

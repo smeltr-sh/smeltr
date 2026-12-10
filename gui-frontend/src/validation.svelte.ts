@@ -42,8 +42,8 @@ export class Validation {
 
   constructor(readonly section: string) {}
 
-  /** Runs `request`, a save of this page's section, and puts what it refuses
-   * on the fields it names, focusing the first. */
+  /** Runs `request`, a save of this page's section, and puts what it refuses,
+   * or what it broke where it landed, on the fields it names, focusing the first. */
   async save<T extends MutationResult>(request: () => Promise<T>): Promise<T> {
     this.placed = [];
     const pending: (() => void)[] = [];
@@ -54,7 +54,7 @@ export class Validation {
     } finally {
       if (this.#pending === pending) this.#pending = null;
     }
-    if (res.ok) return res;
+    if (res.ok && res.errors.length === 0) return res;
     const ours = (e: ApiError): e is Placed => e.item?.section === this.section && e.field !== null;
     this.placed = res.errors.filter(ours);
     this.answered++;
