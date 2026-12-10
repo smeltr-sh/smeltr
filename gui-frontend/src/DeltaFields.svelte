@@ -76,11 +76,12 @@
     <Field
       required
       field="unityCatalog.table"
-      label="table"
+      label="default table"
+      overriddenBy="__destination.table"
       error={catalogTableRefusal(d.unityCatalog.table) ?? null}
     >
       {#snippet help()}
-        The external table it writes, by its three parts.
+        Name the external table as catalog.schema.table, for example main.web.access_log.
       {/snippet}
       <input type="text" bind:value={d.unityCatalog.table} placeholder="main.web.access_log" />
     </Field>

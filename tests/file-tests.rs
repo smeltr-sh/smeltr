@@ -22,11 +22,11 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, Layout, ParquetFormat, Partition, Partitioner, Refused, TAKE_BYTES, Unpartitioned,
+    FileRow, Layout, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
-use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, held_bytes};
+use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, Unsent, held_bytes};
 use smeltr::memory_bank::MemoryBank;
 use smeltr::plan::config::Payload;
 
@@ -102,6 +102,7 @@ impl Partitioner for ByFirstChar {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         let Some(columns) = row.columns.as_ref() else {
             return Ok(Partition {
+                table: None,
                 part: 0,
                 path: vec!["k=?".into()],
                 values: vec![("k".into(), "?".into())],
@@ -117,6 +118,7 @@ impl Partitioner for ByFirstChar {
             return Err(format!("{text:?} starts with `!`, which the partitioner refuses"));
         }
         Ok(Partition {
+            table: None,
             part: 0,
             path: vec![format!("k={first}")],
             values: vec![("k".into(), first.to_string())],
@@ -132,6 +134,7 @@ impl Partitioner for ByPartDigit {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         let part = (row.value[0] - b'0') as usize;
         Ok(Partition {
+            table: None,
             part,
             path: vec![format!("p={part}")],
             values: Vec::new(),
@@ -290,20 +293,46 @@ struct Table {
     record: Record,
 }
 
-fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
-    FileConfig {
+/// A test destination's settings: the file writer's, and its default table's.
+struct Config {
+    files: FileConfig,
+    layout: Layout,
+    reopen: Option<Reopen>,
+    max_file_bytes: usize,
+    take_bytes: usize,
+}
+
+impl std::ops::Deref for Config {
+    type Target = FileConfig;
+
+    fn deref(&self) -> &FileConfig {
+        &self.files
+    }
+}
+
+impl std::ops::DerefMut for Config {
+    fn deref_mut(&mut self) -> &mut FileConfig {
+        &mut self.files
+    }
+}
+
+fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
+    Config {
+        files: FileConfig {
+            tables: None,
+            commit_interval: INTERVAL,
+            stall_after: Duration::from_secs(30),
+            attributes: Attributes::new(),
+            parts_in_flight: 4,
+            encoders: 1,
+        },
         layout: Layout {
             format: Arc::new(ParquetFormat::new(vec![schema.clone()], Compression::None.into())),
             partitioner,
         },
         reopen: None,
-        commit_interval: INTERVAL,
         max_file_bytes: 64 * 1024 * 1024,
         take_bytes: smeltr::io::files::TAKE_BYTES,
-        stall_after: Duration::from_secs(30),
-        attributes: Attributes::new(),
-        parts_in_flight: 4,
-        encoders: 1,
     }
 }
 
@@ -311,25 +340,33 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
 const SHARE: usize = 64 * 1024 * 1024;
 
 /// A destination of `config` whose committer gives `answers`, given a share of [`SHARE`].
-fn table(config: FileConfig, answers: &[Answer]) -> Table {
+fn table(config: Config, answers: &[Answer]) -> Table {
     sharing(config, answers, SHARE)
 }
 
 /// A destination of `config` whose committer gives `answers`, its account on a bank of its own of `share` bytes.
-fn sharing(config: FileConfig, answers: &[Answer], share: usize) -> Table {
+fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
     let store = Arc::new(Unsteady::default());
     let runtime = smeltr::io::objects::runtime().unwrap();
     let record: Record = Arc::default();
+    let committer = Box::new(Recording {
+        answers: answers.iter().copied().collect(),
+        record: record.clone(),
+    });
+    let Config {
+        files,
+        layout,
+        reopen,
+        max_file_bytes,
+        take_bytes,
+    } = config;
+    let default = Target::new(layout, reopen, store.clone(), committer, max_file_bytes, take_bytes);
     let d = FileDestination::new(
         "table",
         "d",
-        config,
-        store.clone(),
+        files,
+        default,
         runtime.clone(),
-        Box::new(Recording {
-            answers: answers.iter().copied().collect(),
-            record: record.clone(),
-        }),
         MemoryBank::new(share).open(share),
     );
     Table {
@@ -538,7 +575,7 @@ fn the_interval_fires_with_no_new_batch() {
 /// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, given a share of
 /// three times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
 /// files. A share that small is committed at half of it, so the first waits and the second forces the one commit.
-fn the_second_batch_forces_the_commit(mut c: FileConfig) {
+fn the_second_batch_forces_the_commit(mut c: Config) {
     let schema = raw_schema();
     let small = rows(&schema, &["a"]);
     c.commit_interval = LONG;
@@ -1665,4 +1702,191 @@ fn a_put_that_never_answers_fails_the_commit_and_leaves_no_file_on_any_encoder()
 #[test]
 fn a_put_that_never_answers_beside_two_of_one_encoder_that_landed_leaves_no_file() {
     one_put_of_three_goes_wrong(Put::Hang, 1);
+}
+
+// --- many tables --------------------------------------------------------------
+
+/// What a destination's opener did: each table's committer record, by name, and every name it was asked to open.
+#[derive(Default)]
+struct Opened {
+    records: Mutex<HashMap<String, Record>>,
+    stores: Mutex<HashMap<String, Arc<InMemory>>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Opened {
+    fn commits(&self, table: &str) -> Vec<Vec<DataFile>> {
+        self.records.lock()[table].lock().commits.clone()
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().clone()
+    }
+}
+
+/// A destination whose default table is `main`, its committer answering `answers`, and which opens each other table a
+/// row names as `open` answers for it: its committer's answers, or why it cannot be opened.
+fn many(
+    answers: &[Answer],
+    open: impl Fn(&str) -> Result<Vec<Answer>, IoError> + Send + Sync + 'static,
+) -> (Table, Arc<Opened>) {
+    many_of(config(&raw_schema(), Arc::new(Unpartitioned)), answers, open)
+}
+
+/// As [`many`], the destination of `c`.
+fn many_of(
+    mut c: Config,
+    answers: &[Answer],
+    open: impl Fn(&str) -> Result<Vec<Answer>, IoError> + Send + Sync + 'static,
+) -> (Table, Arc<Opened>) {
+    let opened = Arc::new(Opened::default());
+    let asked = opened.clone();
+    c.tables = Some(Tables {
+        default: "main".into(),
+        open: Box::new(move |name| {
+            asked.asked.lock().push(name.to_string());
+            let answers = open(name)?;
+            let record = Record::default();
+            asked.records.lock().insert(name.to_string(), record.clone());
+            let layout = Layout {
+                format: Arc::new(ParquetFormat::new(vec![raw_schema()], Compression::None.into())),
+                partitioner: Arc::new(Unpartitioned),
+            };
+            let committer = Box::new(Recording {
+                answers: answers.into(),
+                record,
+            });
+            let store = Arc::new(InMemory::new());
+            asked.stores.lock().insert(name.to_string(), store.clone());
+            Ok(Target::new(
+                layout,
+                None,
+                store,
+                committer,
+                64 * 1024 * 1024,
+                TAKE_BYTES,
+            ))
+        }),
+    });
+    let t = table(c, answers);
+    opened.records.lock().insert("main".into(), t.record.clone());
+    (t, opened)
+}
+
+/// `texts` as rows, each naming the table its text starts with, before a `:`: `"other:a"` names `other`.
+fn naming(texts: &[&str]) -> Vec<OwnedRecord> {
+    let mut rows = rows(&raw_schema(), texts);
+    for (row, text) in rows.iter_mut().zip(texts) {
+        row.placement = text.split_once(':').map(|(table, _)| table.to_string());
+    }
+    rows
+}
+
+/// The rows `commits` hold, in all.
+fn rows_in(commits: &[Vec<DataFile>]) -> u64 {
+    commits.iter().flatten().map(|f| f.record_count).sum()
+}
+
+#[test]
+fn a_batch_naming_a_table_not_open_waits_until_prepare_opens_it_and_each_table_commits_its_own_rows() {
+    let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
+    let rows = naming(&["a", "other:b", "main:c", "other:d"]);
+    assert!(matches!(t.d.send(1, &rows), Err(Unsent::Waits)));
+    t.d.prepare(&rows).unwrap();
+    assert_eq!(opened.asked(), ["other"], "a row naming the default table goes to it");
+    assert!(t.deliver(1, &rows).is_empty());
+    assert_eq!(t.completed(1), vec![1]);
+    assert_eq!(rows_in(&opened.commits("main")), 2);
+    assert_eq!(rows_in(&opened.commits("other")), 2);
+}
+
+#[test]
+fn a_table_that_refuses_to_open_refuses_its_rows_until_the_next_commit() {
+    let (mut t, opened) = many(&[], |_| Err(IoError::rejected("auto create is off")));
+    let rows = naming(&["a", "gone:b"]);
+    t.d.prepare(&rows).unwrap();
+    let refused = t.deliver(1, &rows);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].reason, "auto create is off");
+    assert_eq!(t.completed(1), vec![1]);
+    // The commit forgets the refusal: the table is opened again for the next row that names it.
+    assert!(matches!(t.d.send(2, &rows), Err(Unsent::Waits)));
+    t.d.prepare(&rows).unwrap();
+    assert_eq!(opened.asked(), ["gone", "gone"]);
+}
+
+#[test]
+fn a_table_that_cannot_be_reached_holds_its_batch() {
+    let (t, opened) = many(&[], |_| Err(IoError::transient("the catalog is away")));
+    let rows = naming(&["a", "away:b"]);
+    let held = t.d.prepare(&rows).unwrap_err();
+    assert!(!held.is_rejection(), "{held}");
+    assert!(matches!(t.d.send(1, &rows), Err(Unsent::Waits)));
+    assert_eq!(opened.asked(), ["away"]);
+}
+
+#[test]
+fn a_table_without_rows_since_the_last_commit_is_closed() {
+    let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
+    let rows = naming(&["other:a"]);
+    t.d.prepare(&rows).unwrap();
+    assert!(t.deliver(1, &rows).is_empty());
+    assert_eq!(t.completed(1), vec![1]);
+    // It had rows since the commit before, so it stays open.
+    assert!(t.deliver(2, &naming(&["other:b", "c"])).is_empty());
+    assert_eq!(t.completed(1), vec![2]);
+    assert!(t.deliver(3, &naming(&["d"])).is_empty());
+    assert_eq!(t.completed(1), vec![3]);
+    assert!(matches!(t.d.send(4, &rows), Err(Unsent::Waits)));
+    assert_eq!(opened.asked(), ["other"]);
+}
+
+#[test]
+fn a_table_whose_files_landed_is_not_committed_again_while_another_retries() {
+    let (mut t, opened) = many(&[Answer::Transient, Answer::Ok], |_| Ok(Vec::new()));
+    let rows = naming(&["a", "other:b"]);
+    t.d.prepare(&rows).unwrap();
+    assert!(t.deliver(1, &rows).is_empty());
+    assert_eq!(t.completed(1), vec![1]);
+    assert_eq!(opened.commits("main").len(), 2, "tried again");
+    assert_eq!(opened.commits("other").len(), 1, "landed at once");
+}
+
+#[test]
+fn a_table_whose_commit_answer_was_lost_keeps_its_files_while_one_that_failed_outright_deletes_its_own() {
+    let (mut t, opened) = many(&[Answer::Unfit], |_| Ok(vec![Answer::Unknown]));
+    let rows = naming(&["a", "other:b"]);
+    t.d.prepare(&rows).unwrap();
+    assert!(t.deliver(1, &rows).is_empty());
+
+    t.error_within(DEADLINE).expect("the destination fails");
+    let store = opened.stores.lock()["other"].clone();
+    let kept: Vec<object_store::ObjectMeta> = t
+        .runtime
+        .block_on(async move { store.list(None).try_collect().await })
+        .unwrap();
+    let committed = opened.commits("other");
+    assert_eq!(
+        kept.iter().map(|m| m.location.to_string()).collect::<Vec<_>>(),
+        vec![committed[0][0].path.clone()],
+        "a snapshot that landed may name the file"
+    );
+    assert_eq!(t.objects(), Vec::<String>::new(), "no snapshot names the unfit file");
+}
+
+#[test]
+fn a_table_a_queued_batch_names_stays_open_through_the_commits_before_it() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.commit_interval = Duration::ZERO;
+    // The default table's first commit is tried again after a backoff, while the batches below queue behind it.
+    let (mut t, opened) = many_of(c, &[Answer::Transient, Answer::Ok], |_| Ok(Vec::new()));
+    assert!(t.deliver(1, &naming(&["a"])).is_empty());
+    let named = naming(&["other:b"]);
+    t.d.prepare(&named).unwrap();
+    assert!(t.deliver(2, &named).is_empty());
+    assert!(t.deliver(3, &naming(&["c"])).is_empty());
+    assert!(t.deliver(4, &naming(&["d"])).is_empty());
+    assert!(t.deliver(5, &naming(&["other:e"])).is_empty());
+    assert_eq!(t.completed(5), vec![1, 2, 3, 4, 5]);
+    assert_eq!(rows_in(&opened.commits("other")), 2);
 }

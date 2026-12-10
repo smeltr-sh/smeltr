@@ -3,12 +3,14 @@
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   import KindSettings from '#lib/components/KindSettings.svelte';
-  import { DESTINATIONS } from '#lib/connector-reference.ts';
+  import FieldsTable from '#lib/components/FieldsTable.svelte';
+  import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
     { id: 'example', title: 'Example' },
     { id: 'before-you-start', title: 'Before you start' },
     { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Fields it reads' },
     { id: 'sign-in', title: 'Signing in' },
     { id: 'columns', title: 'Columns' },
     { id: 'how-it-works', title: 'How it works' },
@@ -41,8 +43,8 @@
   <ProductScreenshot
     source="iceberg-destination-form"
     width={832}
-    height={808}
-    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, table access_log, partition by day(ts) and bucket(16, user.id), catalog sign-in OAuth client credentials, client id smeltr."
+    height={1100}
+    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, default table access_log, partition by day(ts) and bucket(16, user.id), catalog sign-in OAuth client credentials, client id smeltr."
     caption="An Iceberg destination on the Destinations page. Choose the catalog sign-in, and its fields follow. Warehouse and scope sit under Catalog and storage."
   />
   <p>
@@ -101,6 +103,9 @@
     It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
   </p>
   <KindSettings group={DESTINATIONS} type="iceberg" />
+
+  <h2 id="fields-it-reads">Fields it reads</h2>
+  <FieldsTable names={kind(DESTINATIONS, 'iceberg').reads ?? []} />
 
   <h2 id="sign-in">Signing in</h2>
   <p>

@@ -68,10 +68,7 @@
     {/snippet}
     <input type="text" bind:value={d.namespace} placeholder="analytics.web" />
   </Field>
-  <Field required field="table" label="table">
-    {#snippet help()}
-      The table it writes.
-    {/snippet}
+  <Field required field="table" label="default table" overriddenBy="__destination.table">
     <input type="text" bind:value={d.table} placeholder="access_log" />
   </Field>
 </div>

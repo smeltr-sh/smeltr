@@ -2635,6 +2635,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
         compiled.records.contains_key(&dest.id),
         "its records are compiled for Parquet"
     );
+    assert_eq!(dest.kind.placement(), Some(smeltr::plan::fields::Placement::Table));
     assert!(system.topology.named_secrets.is_empty());
 }
 

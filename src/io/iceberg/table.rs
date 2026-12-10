@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::client::HttpRequestBody;
 use object_store::path::Path;
-use object_store::{Attributes, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::manifest::{self, DataFileEntry, ManifestFile};
@@ -42,7 +42,7 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
-    Partition, wait,
+    Partition, Tables, Target, wait,
 };
 use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
@@ -77,9 +77,8 @@ fn not_typed(paths: &[String]) -> String {
     )
 }
 
-/// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
-/// new columns are added to it before any file is written. Err is transient: the catalog cannot be reached, or the
-/// table cannot take the record, which a restart asks again.
+/// The destination `config` names, writing its default table and any other a row names. Err is the default table
+/// could not be opened, which a restart asks again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
@@ -88,9 +87,56 @@ pub(crate) fn destination(
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let record = one_record(records).map_err(refused)?;
+    let record = one_record(records).map_err(refused)?.clone();
     let runtime = objects::runtime()?;
-    let mut catalog = catalog(config, d, secrets, &runtime)?;
+    // One sign-in for every table the destination opens.
+    let signed_in = catalog(config, d, secrets, &runtime)?;
+    let default = target(config, d, account, &record, secrets, &runtime, &signed_in)?;
+    let open = {
+        let (config, d, account, secrets, runtime) = (
+            config.clone(),
+            d.clone(),
+            account.clone(),
+            secrets.clone(),
+            runtime.clone(),
+        );
+        move |table: &str| {
+            let config = IcebergDestinationConfig {
+                table: table.to_string(),
+                ..config.clone()
+            };
+            target(&config, &d, &account, &record, &secrets, &runtime, &signed_in)
+        }
+    };
+    let tables = Tables {
+        default: config.table.clone(),
+        open: Box::new(open),
+    };
+    let files = FileConfig::new(d, config.file_interval, config.in_flight, Some(tables));
+    Ok(FileDestination::new(
+        "iceberg",
+        &d.name,
+        files,
+        default,
+        runtime,
+        account.clone(),
+    ))
+}
+
+/// The table `config` names, through clients signed in as `signed_in` is. It is loaded, or created from `record` when
+/// missing, and the record's new columns are added to it before any file is written. A rejection is a table the
+/// destination cannot write as it is set up; any other error is transient.
+fn target(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
+    record: &DataType,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    signed_in: &Catalog,
+) -> Result<Target, IoError> {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let mut catalog = signed_in.another();
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
     let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
     let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
@@ -100,7 +146,7 @@ pub(crate) fn destination(
         &loaded.storage_credentials,
         &data,
         &meta,
-        || self::catalog(config, d, secrets, &runtime),
+        || Ok(signed_in.another()),
     )?;
     let store = objects::s3_bucket(
         &access,
@@ -112,7 +158,7 @@ pub(crate) fn destination(
         d.tls.as_ref(),
         d.stall_after,
         secrets,
-        &runtime,
+        runtime,
     )?;
     let committer = IcebergCommitter::new(
         catalog,
@@ -128,20 +174,17 @@ pub(crate) fn destination(
         },
     )
     .map_err(refused)?;
-    assemble(config, d, account, record, committer, store, runtime)
+    assemble(config, record, committer, store)
 }
 
-/// The destination writing `record` into the table `committer` commits to, its files into `store`.
+/// The table `committer` commits to, `record`'s rows written into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
-    d: &DestinationConfig,
-    account: &Arc<crate::memory_bank::MemoryAccount>,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<FileDestination, IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+) -> Result<Target, IoError> {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
         .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
@@ -158,28 +201,18 @@ fn assemble(
             ParquetFormat::new(vec![file_schema], settings.options)
         }
     };
-    let files = FileConfig {
-        layout: Layout {
-            format: Arc::new(format),
-            partitioner: Arc::new(partitioner),
-        },
-        reopen: None,
-        commit_interval: config.file_interval,
-        max_file_bytes: settings.file_bytes,
-        take_bytes: settings.row_group_bytes,
-        stall_after: d.stall_after,
-        attributes: Attributes::new(),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
+    let layout = Layout {
+        format: Arc::new(format),
+        partitioner: Arc::new(partitioner),
     };
-    Ok(FileDestination::new(
-        "iceberg",
-        &d.name,
-        files,
+    let (file_bytes, take_bytes) = (settings.file_bytes, settings.row_group_bytes);
+    Ok(Target::new(
+        layout,
+        None,
         store,
-        runtime,
         Box::new(committer),
-        account.clone(),
+        file_bytes,
+        take_bytes,
     ))
 }
 
@@ -277,7 +310,7 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let loaded = match catalog.load_table(&config.namespace, &config.table)? {
         Some(loaded) => loaded,
         None if config.changes.auto_create => create(catalog, subject, config, record)?,
@@ -392,7 +425,7 @@ fn create(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<Loaded, IoError> {
-    let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table));
     let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
@@ -464,7 +497,8 @@ fn evolve(
     record: &DataType,
     mut loaded: Loaded,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
@@ -510,14 +544,14 @@ fn evolve(
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
                     .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| refused("the table was dropped while its schema was changed".into()))?;
+                    .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
             }
             Err(CommitFailure::Failed(why)) => {
-                return Err(refused(format!("changing the schema for the record: {why}")));
+                return Err(failed(format!("changing the schema for the record: {why}")));
             }
         }
     }
-    Err(refused(format!(
+    Err(failed(format!(
         "its schema kept changing under {} attempts to change it for the record",
         MAX_CONFLICT_RETRIES + 1
     )))
@@ -1567,6 +1601,7 @@ mod tests {
 
     fn file(committer: &IcebergCommitter, values: &[(&str, &str)], rows: u64) -> DataFile {
         let partition = Partition {
+            table: None,
             part: 0,
             path: values.iter().map(|(n, v)| format!("{n}={v}")).collect(),
             values: values.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
@@ -1736,7 +1771,7 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
             panic!("a missing table must be refused with auto-create off");
         };
-        assert!(e.message.contains("`auto-create` is off"), "{e}");
+        assert!(e.is_rejection() && e.message.contains("`auto-create` is off"), "{e}");
         assert!(fake.lock().table.is_none(), "no table is created");
 
         committer(&url, &config, &record, &store);
@@ -1744,7 +1779,10 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
             panic!("a record the table lacks columns of must be refused with evolve schema off");
         };
-        assert!(e.message.contains("has no columns for: b, c."), "{e}");
+        assert!(
+            e.is_rejection() && e.message.contains("has no columns for: b, c."),
+            "{e}"
+        );
         assert_eq!(
             fake.lock().table.as_ref().unwrap().schemas.len(),
             1,

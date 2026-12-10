@@ -3405,6 +3405,23 @@ mod tests {
         );
     }
 
+    /// A row names a table, `__destination.table`, only through Unity Catalog: a table at a location has no name.
+    #[test]
+    fn a_delta_destination_reads_the_destination_table_only_through_unity_catalog() {
+        let placement = |fields: serde_json::Value| {
+            let json = serde_json::to_string(&with_delta(fields)).unwrap();
+            let system = load_str(&json).unwrap_or_else(|e| panic!("{e}"));
+            let lake = system.topology.destinations.iter().find(|d| d.name == "lake");
+            lake.expect("the destination loads").kind.placement()
+        };
+        assert_eq!(
+            placement(serde_json::json!({ "location": "s3://lake/tables/web" })),
+            None
+        );
+        let unity = serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({})), "region": "us-east-1" });
+        assert_eq!(placement(unity), Some(crate::plan::fields::Placement::Table));
+    }
+
     #[test]
     fn a_delta_location_outside_s3_is_refused_at_location() {
         for bad in [

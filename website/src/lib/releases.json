@@ -331,6 +331,10 @@
           {
             "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. As on a restart, the destination adds back any column of its records that the other writer dropped. If another table is now at its location, it writes to that table. Before, it retried the same files until it stalled.",
             "prs": [1367]
+          },
+          {
+            "text": "Iceberg destinations, and Delta destinations through Unity Catalog, write each record to the table a pipeline names in `__destination.table`. A record that names none goes to the table the form now labels \"default table\". Auto-create, evolve schema and partition by apply to each such table as to the default table. The destination refuses a record for a table it cannot write, such as a missing one with auto-create off.",
+            "prs": [1448]
           }
         ]
       },

@@ -512,7 +512,12 @@ impl Partitioner for TablePartitioner {
             path.push(format!("{}={text}", url_encode(&field.name)));
             values.push((field.name.clone(), text));
         }
-        Ok(Partition { part: 0, path, values })
+        Ok(Partition {
+            table: None,
+            part: 0,
+            path,
+            values,
+        })
     }
 }
 

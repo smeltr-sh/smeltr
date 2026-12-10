@@ -52,7 +52,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, SecretRef, TableChanges};
-use crate::io::{Destination, OwnedRecord};
+use crate::io::{Destination, OwnedRecord, Unsent};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -63,6 +63,10 @@ const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
+    "tables named",
+    "table named as the default",
+    "named table refused",
+    "named table closed and opened again",
     "open record, other keys Column(\"rest\")",
     "open record, other keys Column(\"extra\")",
     "open record, other keys Drop",
@@ -890,7 +894,15 @@ fn writer(
 ) -> Result<FileDestination, IoError> {
     let committer = committer(config, d, secrets, record, store, runtime)?;
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
-    assemble(config, d, &account, record, committer, store.clone(), runtime.clone())
+    let table = assemble(config, record, committer, store.clone())?;
+    Ok(FileDestination::new(
+        "iceberg",
+        "d",
+        FileConfig::new(d, config.file_interval, config.in_flight, None),
+        table,
+        runtime.clone(),
+        account,
+    ))
 }
 
 /// Under `each`, a row of `record` brings a key no column holds: a committer of the table adds its
@@ -929,6 +941,170 @@ fn key_arrives(
         Ok(_) => Err("a new key added no column, or one with evolve schema off".into()),
         Err(why) => Err(format!("a new key was refused: {why}")),
     }
+}
+
+/// Each table a destination opened, by name: its catalog and its store.
+type Opened = BTreeMap<String, (Arc<Mutex<Fake>>, Arc<InMemory>)>;
+
+/// What a run writes: the destination, the secrets it signs in with, and the record and its leaves.
+struct Writing<'a> {
+    config: &'a IcebergDestinationConfig,
+    d: &'a DestinationConfig,
+    secrets: &'a HeldSecrets,
+    record: &'a DataType,
+    leaves: &'a [(String, &'a str)],
+    runtime: &'a Arc<tokio::runtime::Runtime>,
+}
+
+/// Rows naming tables (`__destination.table`), the default among them: each table is opened as its first row comes,
+/// through a catalog of its own, and holds exactly its rows; `gone`, which may not be created, refuses its rows; and a
+/// table with no rows since a commit is closed, and opened again for the next.
+fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let Writing {
+        config,
+        d,
+        secrets,
+        record,
+        leaves,
+        runtime,
+    } = *w;
+    // New tables, unpartitioned: the run's own partitioning may be one only its earlier table could take.
+    let config = IcebergDestinationConfig {
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..config.clone()
+    };
+    let opened: Arc<Mutex<Opened>> = Arc::default();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let open = {
+        let (config, d, secrets, record, runtime) = (
+            config.clone(),
+            d.clone(),
+            secrets.clone(),
+            record.clone(),
+            runtime.clone(),
+        );
+        let (opened, asked) = (opened.clone(), asked.clone());
+        move |table: &str| {
+            asked.lock().push(table.to_string());
+            let (fake, store) = (opened.lock().entry(table.to_string()))
+                .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
+                .clone();
+            let config = IcebergDestinationConfig {
+                table: table.to_string(),
+                catalog: serve(fake),
+                changes: TableChanges {
+                    auto_create: table != "gone",
+                    ..config.changes
+                },
+                ..config.clone()
+            };
+            let committer = committer(&config, &d, &secrets, &record, &store, &runtime)?;
+            assemble(&config, &record, committer, store)
+        }
+    };
+    let default = open(&config.table).map_err(|e| format!("the default table: {e:?}"))?;
+    let tables = Tables {
+        default: config.table.clone(),
+        open: Box::new(open),
+    };
+    let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
+    let dest = FileDestination::new(
+        "iceberg",
+        "d",
+        FileConfig::new(d, config.file_interval, config.in_flight, Some(tables)),
+        default,
+        runtime.clone(),
+        account,
+    );
+    // The rows each table must hold, by id.
+    let mut taken: BTreeMap<String, BTreeMap<i64, BTreeMap<String, Val>>> = BTreeMap::new();
+    let mut next_id = 1i64;
+    // The third batch names `two` again after a batch that did not, which closed it. The first names each table.
+    let plans: [&[Option<&str>]; 3] = [
+        &[None, Some(&config.table), Some("two"), Some("three"), Some("gone")],
+        &[None, Some("three")],
+        &[Some("two")],
+    ];
+    for (batch, names) in (1u64..).zip(plans) {
+        let mut rows = Vec::new();
+        let mut named = Vec::new();
+        let mut refused = Vec::new();
+        for i in 0..names.len() + rng.below(12) {
+            let name = names.get(i).copied().unwrap_or_else(|| *rng.pick(names));
+            let mut row = BTreeMap::from([("id".to_string(), Val::Long(next_id))]);
+            for (leaf, kind) in leaves.iter().skip(1) {
+                row.insert(leaf.clone(), value(rng, kind));
+            }
+            if name == Some("gone") {
+                refused.push(i);
+            } else {
+                let table = taken.entry(name.unwrap_or(&config.table).to_string()).or_default();
+                table.insert(next_id, row.clone());
+            }
+            next_id += 1;
+            named.push(name.map(str::to_string));
+            rows.push(Some(row));
+        }
+        let mut rows = delivered(record, leaves, &rows);
+        for (row, name) in rows.iter_mut().zip(named) {
+            row.placement = name;
+        }
+        let now = loop {
+            match dest.send(batch, &rows) {
+                Ok(now) => break now,
+                Err(Unsent::Waits) => dest
+                    .prepare(&rows)
+                    .map_err(|e| format!("batch {batch}: not opened: {e:?}"))?,
+                Err(e) => return Err(format!("batch {batch} not delivered: {e:?}")),
+            }
+        };
+        let got: Vec<usize> = now.iter().map(|r| r.doc).collect();
+        if got != refused {
+            return Err(format!("batch {batch}: refused rows {got:?}, not {refused:?}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !dest
+            .poll_completions()
+            .map_err(|e| format!("not landed: {e:?}"))?
+            .iter()
+            .any(|c| c.batch == batch)
+        {
+            if Instant::now() > deadline {
+                return Err(format!("batch {batch} never landed"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    drop(dest);
+    let asked = asked.lock().clone();
+    if asked.iter().filter(|t| *t == "two").count() < 2 {
+        return Err(format!(
+            "`two`, closed after a batch without it, was not opened again: {asked:?}"
+        ));
+    }
+    if asked.iter().filter(|t| **t == config.table).count() != 1 {
+        return Err(format!("a row naming the default table opened it again: {asked:?}"));
+    }
+    for (table, rows) in &taken {
+        let (fake, store) = opened
+            .lock()
+            .get(table)
+            .cloned()
+            .ok_or(format!("{table} was not opened"))?;
+        check_table(&fake, &store, runtime, leaves, &[], rows, reached).map_err(|e| format!("table {table}: {e}"))?;
+    }
+    reached.extend(
+        [
+            "tables named",
+            "table named as the default",
+            "named table refused",
+            "named table closed and opened again",
+        ]
+        .map(String::from),
+    );
+    Ok(())
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -1946,6 +2122,17 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         let faults = std::mem::take(&mut fake.lock().faults);
         reached.push(key_arrives(&config, &d, &secrets, &record, &store, &runtime, &fake)?.into());
         fake.lock().faults = faults;
+    }
+    if rng.chance(4) {
+        let w = Writing {
+            config: &config,
+            d: &d,
+            secrets: &secrets,
+            record: &record,
+            leaves: &leaves,
+            runtime: &runtime,
+        };
+        tables_named(&mut rng, &w, reached)?;
     }
     let fake = fake.lock();
     if let Some(wrong) = fake.signed.iter().find(|s| *s != signed_as) {

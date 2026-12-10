@@ -456,12 +456,12 @@ impl DestinationKind {
             DestinationKind::Kafka(_) => Some(Placement::Topic),
             DestinationKind::Elasticsearch(_) | DestinationKind::SplunkHec(_) => Some(Placement::Index),
             DestinationKind::Objects(_) => Some(Placement::Prefix),
+            DestinationKind::Iceberg(_) => Some(Placement::Table),
+            DestinationKind::Delta(c) => c.unity_catalog.as_ref().map(|_| Placement::Table),
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)
             | DestinationKind::LogAnalytics(_)
-            | DestinationKind::Otlp(_)
-            | DestinationKind::Iceberg(_)
-            | DestinationKind::Delta(_) => None,
+            | DestinationKind::Otlp(_) => None,
         }
     }
 

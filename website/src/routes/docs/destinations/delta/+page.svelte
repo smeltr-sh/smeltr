@@ -3,12 +3,14 @@
   import GuideLayout from '#lib/components/GuideLayout.svelte';
   import ProductScreenshot from '#lib/components/ProductScreenshot.svelte';
   import KindSettings from '#lib/components/KindSettings.svelte';
-  import { DESTINATIONS } from '#lib/connector-reference.ts';
+  import FieldsTable from '#lib/components/FieldsTable.svelte';
+  import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
     { id: 'example', title: 'Example' },
     { id: 'before-you-start', title: 'Before you start' },
     { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Fields it reads' },
     { id: 'permissions', title: 'Storage permissions' },
     { id: 'unity-catalog', title: 'Unity Catalog' },
     { id: 'columns', title: 'Columns' },
@@ -153,6 +155,9 @@
     It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
   </p>
   <KindSettings group={DESTINATIONS} type="delta" />
+
+  <h2 id="fields-it-reads">Fields it reads</h2>
+  <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
 
   <h2 id="permissions">Storage permissions</h2>
   <p>Whatever signs for storage needs, under the table's location:</p>
