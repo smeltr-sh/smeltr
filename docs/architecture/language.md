@@ -192,7 +192,8 @@ target to the value's type, so `y = 1` declares `y` as `i64`. `null` and
 it in the block blend to, so `let out = []; for (let x of xs) { out =
 push(out, x * 2); }` makes `out` an `array<i64>`. A write whose type cannot blend
 with the writes before it is a compile error: `[]` is an array, so `let l =
-[]; l = "s";` is refused. With no write after it to give one, the first write names the
+[]; l = "s";` is refused. A name so typed before an `if`, a loop or a `try`
+keeps that type inside it, as `let l = [1]` would. With no write after it to give one, the first write names the
 type: `x: i64 = null`, `xs: array<str> = []`. A
 declaration after it of the type it holds restates it and does nothing, so a
 pipeline another calls may declare the fields its caller writes. One of
