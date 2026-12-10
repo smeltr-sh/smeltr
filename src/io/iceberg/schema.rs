@@ -173,7 +173,8 @@ fn holds(ty: &Type) -> bool {
     }
 }
 
-/// The type of a map's `part`, `key` or `value`, as the map's JSON gives it; None when it gives none this writer reads.
+/// Returns the type of a map's `part`, `key` or `value`, as the map's JSON gives it; `None` when the JSON gives no type
+/// this writer can read.
 fn map_part(map: &serde_json::Value, part: &str) -> Option<Type> {
     serde_json::from_value(map[part].clone()).ok()
 }
