@@ -201,7 +201,7 @@
           },
           {
             "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping maps each field as the schemas the pipeline produces map it, when they agree, so ECS's `message` exports as `match_only_text` rather than `keyword`. A field the pipeline writes as a type that mapping cannot hold keeps its type's mapping.",
-            "prs": []
+            "prs": [1464]
           }
         ]
       },
