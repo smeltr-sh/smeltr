@@ -2009,27 +2009,42 @@ fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
 mod merge;
 pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick, bring_current};
 
-/// Every group in `tree` that does not load, and why: first each group whose bundle fails, in the tree's order, then
-/// each group with a source that reads a consumer group another group reads from a different start
-/// (`config_file::check_shared_group_starts`). Empty when every group it holds runs.
-///
-/// Every group, not only the one being edited: a deploy carries whatever else moved on `main`, and a bundle that will
-/// not load is one no worker in that group can run.
-pub fn groups_that_do_not_load(repo_path: &Path, tree: &str) -> Result<Vec<(String, String)>, GitError> {
-    let (mut broken, mut loaded) = (Vec::new(), Vec::new());
+/// What deploying a tree breaks, group by group, each with why. Every group, not only the one being edited: a deploy
+/// carries whatever else moved on `main`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Breaks {
+    /// Each group whose bundle does not load, in the tree's order. No worker in it can run the tree.
+    pub not_loading: Vec<(String, String)>,
+    /// Each group with a source that reads a consumer group another group reads from a different start
+    /// (`config_file::check_shared_group_starts`). Its workers run the tree, and each deploy of one group moves the
+    /// shared partitions to its own start, away from the other's.
+    pub start_clashes: Vec<(String, String)>,
+}
+
+impl Breaks {
+    pub fn is_empty(&self) -> bool {
+        self.not_loading.is_empty() && self.start_clashes.is_empty()
+    }
+}
+
+/// What deploying `tree` breaks.
+pub fn breaks_at(repo_path: &Path, tree: &str) -> Result<Breaks, GitError> {
+    let (mut not_loading, mut loaded) = (Vec::new(), Vec::new());
     for group in super::tree::groups_at(repo_path, tree)? {
         match super::tree::load_group_at(repo_path, tree, &group) {
             Ok(system) => loaded.push((group, system.topology)),
-            Err(e) => broken.push((group, e.to_string())),
+            Err(e) => not_loading.push((group, e.to_string())),
         }
     }
     let loaded: Vec<_> = loaded.iter().map(|(group, topology)| (group.clone(), topology)).collect();
-    broken.extend(
-        crate::config_file::check_shared_group_starts(&loaded)
-            .into_iter()
-            .map(|(group, e)| (group, e.to_string())),
-    );
-    Ok(broken)
+    let start_clashes = crate::config_file::check_shared_group_starts(&loaded)
+        .into_iter()
+        .map(|(group, e)| (group, e.to_string()))
+        .collect();
+    Ok(Breaks {
+        not_loading,
+        start_clashes,
+    })
 }
 
 /// A commit id cut to the length a person reads it at.
@@ -2219,7 +2234,7 @@ pub fn check_commit_id(commit: &str) -> Result<(), GitError> {
 /// history of what was written (W7).
 ///
 /// Nothing is checked about what `commit` holds: a way back has to stay open when the way back is broken too.
-/// [`deploying_would_not_load`] is the check a caller asks first.
+/// [`deploying_breaks`] is the check a caller asks first.
 pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<String, GitError> {
     let repo = repo_path(data_dir);
     check_deployable(&repo, commit)?;
@@ -2242,12 +2257,12 @@ pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<St
     Ok(target.to_string())
 }
 
-/// Every group that would not load if `commit` were deployed with [`deploy_commit`], and why. A commit
-/// [`deploy_commit`] would refuse anyway is refused here the same way.
-pub fn deploying_would_not_load(data_dir: &Path, commit: &str) -> Result<Vec<(String, String)>, GitError> {
+/// What deploying `commit` with [`deploy_commit`] breaks. A commit [`deploy_commit`] would refuse anyway is refused
+/// here the same way.
+pub fn deploying_breaks(data_dir: &Path, commit: &str) -> Result<Breaks, GitError> {
     let repo = repo_path(data_dir);
     check_deployable(&repo, commit)?;
-    groups_that_do_not_load(&repo, commit)
+    breaks_at(&repo, commit)
 }
 
 fn check_deployable(repo: &Path, commit: &str) -> Result<(), GitError> {
@@ -5050,16 +5065,17 @@ mod tests {
         );
         open_change(&repo, "work", "Route to gone", "", &Actor::system()).unwrap();
 
-        let broken = groups_that_do_not_load(&repo, &tip).unwrap();
+        let broken = breaks_at(&repo, &tip).unwrap().not_loading;
         assert_eq!(broken.iter().map(|(g, _)| g.as_str()).collect::<Vec<_>>(), ["west"]);
         let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
         assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();
     }
 
-    /// Two groups that read one consumer group from different starts each load alone, and only the later is named.
+    /// Two groups that read one consumer group from different starts each load alone, so they are a start clash and
+    /// not a group that does not load, and only the later is named.
     #[test]
-    fn a_group_reading_a_shared_consumer_group_from_another_start_does_not_load() {
+    fn a_group_reading_a_shared_consumer_group_from_another_start_is_a_start_clash() {
         let data = temp_dir("deploy-starts");
         let repo = repo_path(&data);
         let reader = |group: &str, start: &str| {
@@ -5075,10 +5091,14 @@ mod tests {
         };
         let files = [reader("east", "earliest"), reader("west", "latest")].concat();
         let tip = put(&data, MAIN_BRANCH, &files, "two readers");
-        let broken = groups_that_do_not_load(&repo, &tip).unwrap();
-        assert_eq!(broken.len(), 1, "{broken:?}");
-        assert_eq!(broken[0].0, "west");
-        assert!(broken[0].1.contains("different starts"), "{broken:?}");
+        let Breaks {
+            not_loading,
+            start_clashes,
+        } = breaks_at(&repo, &tip).unwrap();
+        assert!(not_loading.is_empty(), "{not_loading:?}");
+        assert_eq!(start_clashes.len(), 1, "{start_clashes:?}");
+        assert_eq!(start_clashes[0].0, "west");
+        assert!(start_clashes[0].1.contains("different starts"), "{start_clashes:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -5193,11 +5213,11 @@ mod tests {
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
         deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
 
-        let named = deploying_would_not_load(&data, &broken).unwrap();
+        let named = deploying_breaks(&data, &broken).unwrap().not_loading;
         assert_eq!(named.len(), 1, "{named:?}");
         assert_eq!(named[0].0, "east");
         assert!(
-            deploying_would_not_load(&data, "nonsense").is_err(),
+            deploying_breaks(&data, "nonsense").is_err(),
             "refused as deploy_commit refuses it"
         );
         assert_eq!(deploy_commit(&data, &broken, &Actor::system()).unwrap(), broken);

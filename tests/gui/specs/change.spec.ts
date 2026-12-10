@@ -257,6 +257,49 @@ test('approving a change where a group does not load asks twice, then deploys it
   expect(await branchNames(api)).toEqual([]);
 });
 
+test('approving a change where two groups read one consumer group from different starts asks in its own words', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const [group, start] of [
+    ['east', 'earliest'],
+    ['west', 'latest'],
+  ]) {
+    await api.post('/api/worker-groups?branch=starts', { id: group, name: group });
+    await api.put(`/api/areas/${group}/sources?branch=starts`, [
+      {
+        id: 'k',
+        type: 'kafka',
+        brokers: '127.0.0.1:9',
+        topics: ['t'],
+        groupId: 'g',
+        start: { type: start },
+      },
+    ]);
+  }
+  await api.openChange('starts', 'Two starts');
+
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await goto(admin, leader, '#/changes/review/starts');
+  await admin.getByRole('button', { name: 'Approve & deploy' }).click();
+  await admin
+    .getByRole('dialog', { name: 'approve & deploy' })
+    .getByRole('button', { name: 'Approve & deploy', exact: true })
+    .click();
+  const first = admin.getByRole('dialog', { name: 'different starts' });
+  await expect(first).toContainText('different starts');
+  await admin.screenshot({ path: test.info().outputPath('approve-different-starts.png') });
+  await first.getByRole('button', { name: 'Continue' }).click();
+  const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
+  await expect(anyway).toContainText('Their workers will run "Two starts"');
+  await admin.screenshot({ path: test.info().outputPath('approve-starts-deploy-anyway.png') });
+  await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
+
+  await expect(admin).not.toHaveURL(/#\/changes\/review/);
+  expect(await branchNames(api)).toEqual([]);
+});
+
 test('closing a change with a reason keeps its branch', async ({ admin, api, leader }) => {
   // W6
   await arrangeChange(api, 'not-yet', 'Add the colors table', [table('colors')]);

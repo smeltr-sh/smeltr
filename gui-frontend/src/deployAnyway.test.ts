@@ -33,6 +33,22 @@ describe('deployAsking', () => {
     expect(deploy.mock.calls.map((c) => c[0])).toEqual([false, true]);
   });
 
+  it('asks about a start clash in its own words, then deploys with confirm', async () => {
+    ask.mockReset().mockResolvedValue(true);
+    const clash = {
+      ok: false,
+      errors: [],
+      startClashes: [
+        { group: 'west', why: 'Sources share consumer group "g" but have different starts.' },
+      ],
+    } as unknown as BranchMutationResult;
+    const deploy = vi.fn(async (confirm: boolean) => (confirm ? done : clash));
+    expect(await deployAsking('abc', deploy)).toBe(done);
+    expect(ask.mock.calls[0][0].title).toBe('different starts');
+    expect(ask.mock.calls[1][0].body).toContain('Their workers will run abc');
+    expect(ask.mock.calls[1][0].body).not.toContain('refuse');
+  });
+
   it('deploys nothing when the person declines', async () => {
     ask.mockReset().mockResolvedValue(false);
     const deploy = vi.fn(async () => refused);

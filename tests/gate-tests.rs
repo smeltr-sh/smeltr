@@ -1943,6 +1943,41 @@ fn approving_what_does_not_load_asks_first_and_deploys_on_confirm() {
     assert_eq!(deployed["ok"], serde_json::Value::Bool(true), "{deployed}");
 }
 
+/// Two groups reading one consumer group from different starts both load, so Approve answers them as a start clash
+/// and not as groups that do not load, and deploys once confirmed.
+#[test]
+fn approving_a_start_clash_asks_first_and_deploys_on_confirm() {
+    let leader = start("approve-starts");
+    let op = operator(&leader);
+    for (group, start) in [("east", "earliest"), ("west", "latest")] {
+        let (status, created) = leader.post_as(
+            &op,
+            "/api/worker-groups?branch=work",
+            serde_json::json!({ "id": group, "name": group }),
+        );
+        assert_eq!(status, 200, "{created}");
+        let (status, saved) = leader.put_as(
+            &op,
+            &format!("/api/areas/{group}/sources?branch=work"),
+            serde_json::json!([{ "id": "k", "type": "kafka", "brokers": "127.0.0.1:9", "topics": ["t"],
+                                 "groupId": "g", "start": { "type": start } }]),
+        );
+        assert_eq!(status, 200, "{saved}");
+    }
+    leader.post_as(
+        &op,
+        "/api/branches/work/open",
+        serde_json::json!({ "title": "Two starts", "description": "" }),
+    );
+
+    let (status, asked) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({}));
+    assert_eq!(status, 409, "{asked}");
+    assert_eq!(asked["startClashes"][0]["group"], "west", "{asked}");
+    assert!(asked.get("doesNotLoad").is_none(), "each group loads: {asked}");
+    let (status, deployed) = leader.post_as(&op, "/api/branches/work/deploy", serde_json::json!({ "confirm": true }));
+    assert_eq!(status, 200, "{deployed}");
+}
+
 /// The account id is what "mine" would be answered by, and it survives a rename -- which a display name does not.
 #[test]
 fn a_renamed_person_keeps_the_commits_they_wrote() {
