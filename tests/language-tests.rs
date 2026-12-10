@@ -710,9 +710,9 @@ cases! {
         ["15/03/2024 07:30"], Rows(&[(r#"{"o": {"at": "2024-03-15T07:30:00.000000Z"}}"#, None)]);
     a_format_not_shaped_as_its_field_is_refused:
         r#"x: {r: array<{at: datetime}>, ...} = json(_raw, {formats: {r: {at: "%Y"}}});"#,
-        ["{}"], Error(&["`r` is", "not shaped as it is"]);
+        ["{}"], Error(&["`r` is", "do not have its shape"]);
     a_format_array_holds_one_element: r#"x: {r: array<datetime>, ...} = json(_raw, {formats: {r: ["%Y", "%d"]}});"#,
-        ["{}"], Error(&["one-element array"]);
+        ["{}"], Error(&["an array of one value"]);
     only_a_datetime_takes_a_format: r#"n: i64; Object.assign($, grok(_raw, ["%{INT:n}"], {formats: {n: "%Y"}}))"#,
         ["5"], Error(&["`n` is", "only a `datetime`"]);
     a_format_names_a_field_the_call_writes: r#"Object.assign($, grok(_raw, ["%{INT:n}"], {formats: {m: "%Y"}}))"#,

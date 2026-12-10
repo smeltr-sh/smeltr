@@ -1,7 +1,7 @@
 <!--
   One declared field: its name, its type, and its own actions. A parser's fields, an object's own fields and a
   parser's suggested fields are each a list of these, so a field looks and is typed the same in all three. A datetime,
-  or an array of them, carries its format folded under the row, and an object its own fields, indented under it.
+  or an array of them, carries its format folded under the row, and an object its fields, indented under the row.
 
   Every row has the same tracks, so the rows of one list line up without sharing a grid.
 -->
@@ -50,7 +50,7 @@
   } = $props();
 
   let menuOpen = $state(false);
-  /** The row's own type, or its array's element: what a datetime's format belongs to. */
+  /** The type a datetime's format belongs to: the row's own, or its array's element. */
   const dt = $derived(ty.kind === 'array' ? ty.of : ty);
 </script>
 

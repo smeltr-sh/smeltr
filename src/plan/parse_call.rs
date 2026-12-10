@@ -359,8 +359,8 @@ impl<'e> ParseCall<'e> {
     }
 }
 
-const FORMATS: &str = "`formats` maps each `datetime` field to its format, written as a string; an object or array \
-                       field takes an object or a one-element array of them, shaped as the field is";
+const FORMATS: &str = "`formats` maps each `datetime` field to its format, a string. An object field takes an object \
+                       of formats by key, and an array field takes an array of one value, the formats of its element";
 
 /// A `formats` value: a format, an object of them by key, or a one-element array of what each element takes.
 fn time_source(e: &Expr) -> Result<TimeSource, String> {

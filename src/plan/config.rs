@@ -362,8 +362,8 @@ pub struct DeclaredField {
     pub time_source: Option<TimeSource>,
 }
 
-/// How the text of a declared `datetime` is read, and of each `datetime` inside a declared object or array: the
-/// tree has the type's shape, so each field and element takes its own branch (`format::typed::TypedBuilder`). A
+/// How the text of a declared `datetime` is read, and of each `datetime` inside a declared object or array: a
+/// tree of the type's shape, so each field and element takes its own branch (`format::typed::TypedBuilder`). A
 /// datetime with no branch is read automatically.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TimeSource {
@@ -372,7 +372,7 @@ pub enum TimeSource {
     Auto,
     /// `parseTime` with this format. Checked against `timeparse::FORMAT_SPECIFIERS` when the bundle loads.
     Format(String),
-    /// An object's fields that hold a datetime, each with its own.
+    /// An object's fields that hold a datetime, each with its own time source.
     Fields(Vec<(String, TimeSource)>),
     /// Each element of an array.
     Each(Box<TimeSource>),

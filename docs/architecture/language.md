@@ -327,12 +327,13 @@ read.
 
 Each function takes `formats`, which maps a `datetime` field it writes to the
 format its text is read in; without one the field is read in any format the
-parser knows. A field that holds an object or an array takes a value shaped as
-it is: an object of formats by key, and for an array, a one-element array of
+parser knows. A field that holds an object or an array takes a value with its
+own shape: an object of formats by key, and for an array, a one-element array of
 what each element takes, as in `formats: {Records: [{eventTime: "%d/%m/%Y
 %H:%M"}]}`. Text the format does not read fails that field on its record, as a
-number that does not parse does. `formats` naming a field that is not a
-`datetime` the call writes, or not shaped as its field is, is a compile error.
+number that does not parse does. `formats` is a compile error when it names a
+field that is not a `datetime` the call writes, or gives a field a value not
+shaped as the field is.
 
 A parser or lookup step is this code. It declares each of its fields where
 the name does not hold that type yet, so two filtered parsers may name one

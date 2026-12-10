@@ -442,7 +442,7 @@ fn string(s: &str) -> Expr {
     Expr::new(Span::default(), ExprKind::Literal(Value::Str(s.to_string())))
 }
 
-/// `time` as a `formats` value, shaped as its field is; `None` where it is read automatically.
+/// Returns `time` as a `formats` value shaped as its field; `None` when it is read automatically.
 fn time_expr(time: &TimeSource) -> Option<Expr> {
     match time {
         TimeSource::Auto => None,

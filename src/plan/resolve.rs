@@ -1116,7 +1116,7 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
     coerce_read(ir, to, None, span)
 }
 
-/// `coerce_ir`, a variant's datetimes read as `time` says.
+/// Like `coerce_ir`, but a variant's datetimes are read as `time` says.
 fn coerce_read(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Result<Ir, CompileError> {
     let ty = match &ir.ty {
         from if from == to => return Ok(ir),

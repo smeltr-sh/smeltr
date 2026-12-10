@@ -264,7 +264,7 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
 }
 
 /// A variant column decoded to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is
-/// null and returned. Its datetimes read as `time` says, and one read with no year takes it from `now`.
+/// null and returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
 pub(crate) fn decode_column(
     col: &Column,
     ty: &DataType,

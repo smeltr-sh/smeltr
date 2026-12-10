@@ -908,7 +908,7 @@ fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)
 }
 
-/// Read each of `fields` (name, type, time source) whose key under `target` `formats` names as it says. `Err` says which
+/// Reads each of `fields` (name, type, time source) under `target` in the format `formats` gives it. `Err` says which
 /// format names no `datetime` field, or is not shaped as its field is.
 fn read_formats<'f>(
     target: &str,
@@ -922,10 +922,10 @@ fn read_formats<'f>(
             (Some((_, ty, source)), time) => {
                 if !reads_time(ty, &time) {
                     let shape = match time {
-                        TimeSource::Format(_) => "only a `datetime` is read in a format",
-                        _ => "its formats are not shaped as it is",
+                        TimeSource::Format(_) => "; only a `datetime` is read in a format",
+                        _ => ", and the formats given for it do not have its shape",
                     };
-                    return Err(format!("`{key}` is {}; {shape}", ty.spell()));
+                    return Err(format!("`{key}` is {}{shape}", ty.spell()));
                 }
                 **source = Some(time);
             }
@@ -943,8 +943,8 @@ fn read_formats<'f>(
     Ok(())
 }
 
-/// Whether a field of `ty` is read as `time` says: a format names a `datetime`, an object's formats its fields, and an
-/// array's what each element takes.
+/// Returns whether `time` fits a field of `ty`: a format fits a `datetime`, an object's formats fit its fields, and an
+/// array's one value fits its element.
 fn reads_time(ty: &DataType, time: &TimeSource) -> bool {
     match (ty, time) {
         (DataType::DateTime, TimeSource::Auto | TimeSource::Format(_)) => true,

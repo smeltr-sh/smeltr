@@ -73,7 +73,7 @@ pub enum IrKind {
         args: Vec<Ir>,
     },
     /// `value` coerced to `to` by the coercion table: the node a declaration puts where a value meets its type. A
-    /// column already of the type passes through untouched. Its datetimes read as `time` says.
+    /// column already of the type passes through untouched. The datetimes in the value are read as `time` says.
     Coerce {
         to: DataType,
         value: Box<Ir>,

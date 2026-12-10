@@ -508,8 +508,8 @@ pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
 
 /// A declared type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format for
 /// a `datetime` object, and for an object or array the time sources of the datetimes inside it (`TimeSource::Fields`,
-/// `TimeSource::Each`), none where it holds none. Every scalar but `duration` and `bytes`, which no parser
-/// reads from text, so declaring one is always a column of nulls.
+/// `TimeSource::Each`), or none when it holds none. Declaring `duration` or `bytes` gives a column of nulls, since no
+/// parser reads them from text, so they are refused.
 fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
     let scalar = |ty| Ok((ty, None));
     match dto {
@@ -557,7 +557,7 @@ fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), St
     }
 }
 
-/// A parser step's own `declared` list, each field with the time source of the datetimes in it (`to_timed_type`).
+/// Returns a parser step's own `declared` list, each field with the time source of the datetimes in it (`to_timed_type`).
 fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String> {
     fields
         .iter()
@@ -2061,7 +2061,7 @@ mod tests {
         assert!(err.to_string().contains("column of nulls"), "{err}");
     }
 
-    /// The time source `ty`'s declaration carries, where `ty` loads.
+    /// Loads a bundle whose parser declares one field of `ty`, and returns that field's time source.
     fn time_of(ty: &str) -> Option<TimeSource> {
         let system = load_str(&declaring(ty)).unwrap();
         let Step::Function(f) = &system.pipelines[0].body[0] else {

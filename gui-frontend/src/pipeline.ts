@@ -26,7 +26,7 @@ export type DataTypeSpec =
 export const NAMED_TYPES = ['bool', 'i64', 'f64', 'str', 'variant'] as const;
 export type NamedType = (typeof NAMED_TYPES)[number];
 
-/** A type the picker names by itself, and an array of it as `array of` it. */
+/** A type the picker lists by its own name; an array of it is listed as `array of <name>`. */
 type Plain = NamedType | 'datetime';
 
 /** One choice in a field's type picker: a declared type as the picker names it, with an array's element type and

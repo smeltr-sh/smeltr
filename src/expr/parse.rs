@@ -324,7 +324,7 @@ pub(crate) fn declared(name: &str, ty: Option<DataType>, value: Expr) -> Expr {
     }
 }
 
-/// `declared`, a variant's datetimes read as `time` says.
+/// Like `declared`, but a variant's datetimes are read as `time` says.
 pub(crate) fn read_as(name: &str, ty: DataType, time: Option<TimeSource>, value: Expr) -> Expr {
     Expr {
         span: value.span,
