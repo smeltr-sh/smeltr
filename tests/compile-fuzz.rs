@@ -1702,7 +1702,7 @@ impl Gen {
             return None;
         }
         // A new field of the record's, so that `plan::lower` converts the key the open record may hold.
-        let timed = (kind == Parser::Json && top && into.is_none() && self.rng.chance(2)).then(|| {
+        let timed = (kind == Parser::Json && top && into.is_none()).then(|| {
             let (shape, formatted) = (self.rng.below(SHAPES.len()), self.rng.chance(2));
             let (ty, time, json) = timed_shape(shape, formatted);
             let how = if formatted { "in a format" } else { "automatically" };
@@ -1717,7 +1717,10 @@ impl Gen {
         let skip = matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2);
         let input = match top {
             true => {
+                // The text is written before the parse, so it cannot read what the parse first writes.
+                self.hidden = timed.as_ref().map(|t| self.bindings[t.field].name.clone());
                 let text = self.text(kind, into.as_deref(), &declared, skip, timed.as_ref());
+                self.hidden = None;
                 let id = self.field(format!("f{}", self.bindings.len()), DataType::Str);
                 out.push((Form::Eval, vec![S::Assign(id, text)]));
                 id
