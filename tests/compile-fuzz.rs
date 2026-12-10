@@ -32,7 +32,7 @@ use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{
     CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupSource, LookupStep,
-    LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
+    LookupTable, MatchKind, Multiplicity, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -346,6 +346,64 @@ struct Parse {
     skip: bool,
     /// Whether the parse rebuilds its input without what it skips.
     rebuild: bool,
+    /// A JSON parse's new field holding datetimes, read in a format or automatically.
+    timed: Option<Timed>,
+}
+
+/// A field a JSON parse declares with a `datetime` in it, alone or inside an object or array.
+#[derive(Clone)]
+struct Timed {
+    field: usize,
+    /// As a parser step's declaration carries it.
+    time: Option<TimeSource>,
+    /// Its value, written as JSON.
+    json: String,
+    /// What it covers.
+    covers: String,
+}
+
+/// The ways a `Timed` field holds its datetime.
+const SHAPES: [&str; 4] = ["", " in an object", " in an array", " in an array of objects"];
+
+/// A `Timed` field's type, time source and JSON, by its shape (`SHAPES`), its datetime read in a format or
+/// automatically.
+fn timed_shape(shape: usize, formatted: bool) -> (DataType, Option<TimeSource>, String) {
+    let (time, text) = match formatted {
+        true => (
+            Some(TimeSource::Format("%d/%m/%Y %H:%M".into())),
+            "\"15/03/2024 07:30\"",
+        ),
+        false => (None, "\"2024-03-15T07:30:00Z\""),
+    };
+    let at = |open| DataType::Struct(vec![("at".into(), DataType::DateTime)], open);
+    let fields = |t: Option<TimeSource>| t.map(|t| TimeSource::Fields(vec![("at".into(), t)]));
+    let each = |t: Option<TimeSource>| t.map(|t| TimeSource::Each(Box::new(t)));
+    match shape {
+        0 => (DataType::DateTime, time.or(Some(TimeSource::Auto)), text.to_string()),
+        1 => (at(false), fields(time), format!("{{\"at\": {text}}}")),
+        2 => (arr(DataType::DateTime), each(time), format!("[{text}, {text}]")),
+        _ => (
+            arr(at(true)),
+            each(fields(time)),
+            format!("[{{\"at\": {text}, \"n\": 1}}]"),
+        ),
+    }
+}
+
+/// `time` as a `formats` value; `None` where it is read automatically.
+fn formats_of(time: &TimeSource) -> Option<String> {
+    match time {
+        TimeSource::Auto => None,
+        TimeSource::Format(f) => Some(format!("\"{f}\"")),
+        TimeSource::Fields(fields) => {
+            let entries: Vec<String> = fields
+                .iter()
+                .filter_map(|(k, t)| Some(format!("{k}: {}", formats_of(t)?)))
+                .collect();
+            Some(format!("{{{}}}", entries.join(", ")))
+        }
+        TimeSource::Each(t) => formats_of(t).map(|f| format!("[{f}]")),
+    }
 }
 
 impl Parse {
@@ -1643,11 +1701,26 @@ impl Gen {
         if declared.is_empty() {
             return None;
         }
+        // A new field of the record's, so that `plan::lower` converts the key the open record may hold.
+        let timed = (kind == Parser::Json && top && into.is_none()).then(|| {
+            let (shape, formatted) = (self.rng.below(SHAPES.len()), self.rng.chance(2));
+            let (ty, time, json) = timed_shape(shape, formatted);
+            let how = if formatted { "in a format" } else { "automatically" };
+            Timed {
+                field: self.field(format!("t{}", self.bindings.len()), ty),
+                time,
+                json,
+                covers: format!("datetime{} {how}", SHAPES[shape]),
+            }
+        });
         let mut out = Vec::new();
         let skip = matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2);
         let input = match top {
             true => {
-                let text = self.text(kind, into.as_deref(), &declared, skip);
+                // The text is written before the parse, so it cannot read what the parse first writes.
+                self.hidden = timed.as_ref().map(|t| self.bindings[t.field].name.clone());
+                let text = self.text(kind, into.as_deref(), &declared, skip, timed.as_ref());
+                self.hidden = None;
                 let id = self.field(format!("f{}", self.bindings.len()), DataType::Str);
                 out.push((Form::Eval, vec![S::Assign(id, text)]));
                 id
@@ -1663,14 +1736,22 @@ impl Gen {
             declared,
             skip,
             rebuild: matches!(kind, Parser::Csv | Parser::Kv) && self.rng.chance(2),
+            timed,
         };
         out.push((Form::Parser, vec![S::Parse(parse)]));
         Some(out)
     }
 
-    /// A line of `kind` holding a value of each of `declared`, the keys their names, and after them the column or pair
-    /// a parse skips where `skip` says.
-    fn text(&mut self, kind: Parser, into: Option<&str>, declared: &[(usize, bool)], skip: bool) -> E {
+    /// A line of `kind` holding a value of each of `declared`, the keys their names, then `timed`'s, and after them the
+    /// column or pair a parse skips where `skip` says.
+    fn text(
+        &mut self,
+        kind: Parser,
+        into: Option<&str>,
+        declared: &[(usize, bool)],
+        skip: bool,
+        timed: Option<&Timed>,
+    ) -> E {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let mut parts = Vec::new();
         let mut before = match kind {
@@ -1701,6 +1782,9 @@ impl Gen {
             if quote {
                 before.push('"');
             }
+        }
+        if let Some(t) = timed {
+            before.push_str(&format!(", \"{}\": {}", self.bindings[t.field].name, t.json));
         }
         if kind == Parser::Json {
             before.push('}');
@@ -1949,12 +2033,21 @@ impl Writer<'_> {
                 if !p.kind.dynamic() {
                     self.declare(p.declared.iter().copied(), out);
                 }
+                // What a parse reads in a format is declared before it, so that the parse writes it typed. The
+                // record may hold it as a key, so the declaration converts that.
+                let mut dots = format!("splitDots: {}", p.split_dots);
+                if let Some(t) = &p.timed {
+                    let name = self.name(t.field);
+                    out.push_str(&format!("{name}: {} = {name}; ", self.p.bindings[t.field].ty.spell()));
+                    if let Some(f) = t.time.as_ref().and_then(formats_of) {
+                        dots.push_str(&format!(", formats: {{{name}: {f}}}"));
+                    }
+                }
                 let names: Vec<String> = p
                     .declared
                     .iter()
                     .map(|&(id, _)| p.key(&self.name(id)).to_string())
                     .collect();
-                let dots = format!("splitDots: {}", p.split_dots);
                 let input = self.name(p.input);
                 let mut headers: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
                 if p.skip {
@@ -2125,6 +2218,11 @@ impl Writer<'_> {
                             ty: self.p.bindings[id].ty.clone(),
                             time_source: None,
                         })
+                        .chain(p.timed.iter().map(|t| DeclaredField {
+                            name: self.name(t.field),
+                            ty: self.p.bindings[t.field].ty.clone(),
+                            time_source: t.time.clone(),
+                        }))
                         .collect(),
                 })
             }
@@ -2382,6 +2480,9 @@ fn covers(p: &Program) -> BTreeSet<String> {
     for step in &p.steps {
         each(step, &mut |n| {
             if let Node::S(S::Parse(p)) = n {
+                if let Some(t) = &p.timed {
+                    out.insert(t.covers.clone());
+                }
                 if p.skip {
                     out.insert("parse skip".into());
                 }
@@ -2545,6 +2646,9 @@ fn expected() -> BTreeSet<String> {
     );
     out.extend(UnOp::ALL.iter().map(|op| format!("unary {}", op.symbol())));
     out.extend(BREAKS.iter().map(|what| format!("break {what}")));
+    for how in ["in a format", "automatically"] {
+        out.extend(SHAPES.iter().map(|shape| format!("datetime{shape} {how}")));
+    }
     out
 }
 

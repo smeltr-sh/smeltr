@@ -1436,6 +1436,58 @@ test('A2: a parser declares objects and arrays inside each other, to any depth',
   });
 });
 
+// A2, with times: a datetime inside an object or array reads in its format, or automatically.
+test('A2: a parser declares a datetime inside an object or array, in its format or automatically', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const records = {
+    type: 'array',
+    of: {
+      type: 'struct',
+      fields: [
+        { name: 'eventName', type: 'str' },
+        { name: 'eventTime', type: 'str' },
+        { name: 'seen', type: { type: 'array', of: 'str' } },
+      ],
+    },
+  };
+  await jsonPipeline(api, 'trail', [{ name: 'Records', type: records }], {
+    id: 'trail-sample',
+    name: 'trail',
+    records: [
+      '{"Records":[{"eventName":"ConsoleLogin","eventTime":"15/03/2024 07:30","seen":["2024-03-15T07:30:00Z",1710487800]}]}',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/trail/for/trail-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'eventTime type' }).selectOption('datetime');
+  await admin.getByRole('button', { name: /^auto/ }).click();
+  await admin.getByRole('textbox', { name: 'format' }).fill('%d/%m/%Y %H:%M');
+  await admin.getByRole('combobox', { name: 'seen type' }).selectOption('array of datetime');
+  await expect(admin.getByRole('button', { name: /^auto/ })).toHaveCount(1);
+  // The preview runs the draft: each time reads, the formatted one included.
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toContainText(
+    '2024-03-15T07:30:00.000000Z',
+  );
+  await expect(admin.getByText(/failing/)).toHaveCount(0);
+  await admin.screenshot({ path: 'results/nested-datetimes.png', fullPage: true });
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const saved = (await api.get(`/api/areas/shared/pipelines/trail${ON}`)).pipeline.steps[0];
+  expect(saved.declared[0].type.of.fields.slice(1)).toEqual([
+    { name: 'eventTime', type: { type: 'datetime', format: '%d/%m/%Y %H:%M' } },
+    { name: 'seen', type: { type: 'array', of: 'datetime' } },
+  ]);
+  const t = '2024-03-15T07:30:00.000000Z';
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toContainText(t);
+  await admin.screenshot({ path: 'results/nested-datetimes-saved.png', fullPage: true });
+});
+
 // A3, where the sample is thin.
 test('A3: the proposal says which fields some rows lack and where rows disagree about a type', async ({
   admin,

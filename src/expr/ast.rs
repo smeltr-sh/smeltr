@@ -2,6 +2,7 @@
 //! `plan::resolve` lowers it to `Ir`.
 
 use crate::core::column::DataType;
+use crate::plan::config::TimeSource;
 
 use crate::ops::{BinOp, UnOp};
 
@@ -174,11 +175,13 @@ pub(crate) enum ExprKind {
         value: Box<Expr>,
     },
     /// `value`, which must already have type `ty`: an argument meeting its parameter, a `return` meeting its
-    /// function's return type. `site` is the place, for an error. Built by the inliner, never spelled.
+    /// function's return type. `site` is the place, for an error. A declaration converts a variant, reading the
+    /// datetimes in it as `time` says; `time` is set only by a parser step's lowering. Built by the inliner, never spelled.
     Check {
         ty: DataType,
         value: Box<Expr>,
         site: Site,
+        time: Option<TimeSource>,
     },
     /// `array` with position `index` set to `value`: what `a[i] = x` desugars to where `a` holds an array. Built by
     /// the compiler, never spelled.

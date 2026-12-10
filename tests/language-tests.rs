@@ -701,6 +701,21 @@ cases! {
         r#"x: {ts: datetime, ...} = json(_raw, {formats: {ts: "%d/%m/%Y %H:%M"}});"#,
         [r#"{"ts": "15/03/2024 07:30", "a": 1}"#],
         Rows(&[(r#"{"x": {"ts": "2024-03-15T07:30:00.000000Z", "a": 1}}"#, None)]);
+    formats_are_shaped_as_their_fields:
+        r#"x: {r: array<{at: datetime, on: datetime}>, o: {at: datetime}, ...} = json(_raw, {formats: {r: [{at: "%d/%m/%Y %H:%M"}], o: {at: "%d/%m/%Y %H:%M"}}});"#,
+        [r#"{"r": [{"at": "15/03/2024 07:30", "on": 1710487800}], "o": {"at": "15/03/2024 07:30"}}"#],
+        Rows(&[(r#"{"x": {"r": [{"at": "2024-03-15T07:30:00.000000Z", "on": "2024-03-15T07:30:00.000000Z"}], "o": {"at": "2024-03-15T07:30:00.000000Z"}}}"#, None)]);
+    a_format_reaches_a_field_a_pattern_writes_inside_an_object:
+        r#"o: {at: datetime, ...}; Object.assign($, grok(_raw, ["%{GREEDYDATA:o.at}"], {formats: {o: {at: "%d/%m/%Y %H:%M"}}}))"#,
+        ["15/03/2024 07:30"], Rows(&[(r#"{"o": {"at": "2024-03-15T07:30:00.000000Z"}}"#, None)]);
+    a_format_not_shaped_as_its_field_is_refused:
+        r#"x: {r: array<{at: datetime}>, ...} = json(_raw, {formats: {r: {at: "%Y"}}});"#,
+        ["{}"], Error(&["`r` is", "do not have its shape"]);
+    an_empty_format_object_names_a_field_the_call_writes:
+        r#"x: {r: str, ...} = json(_raw, {formats: {nosuch: {}}});"#,
+        ["{}"], Error(&["`formats` names `nosuch`"]);
+    a_format_array_holds_one_element: r#"x: {r: array<datetime>, ...} = json(_raw, {formats: {r: ["%Y", "%d"]}});"#,
+        ["{}"], Error(&["an array of one value"]);
     only_a_datetime_takes_a_format: r#"n: i64; Object.assign($, grok(_raw, ["%{INT:n}"], {formats: {n: "%Y"}}))"#,
         ["5"], Error(&["`n` is", "only a `datetime`"]);
     a_format_names_a_field_the_call_writes: r#"Object.assign($, grok(_raw, ["%{INT:n}"], {formats: {m: "%Y"}}))"#,

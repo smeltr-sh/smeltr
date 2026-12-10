@@ -353,19 +353,18 @@ pub enum FunctionKind {
     },
 }
 
-/// One field of a `Parser`'s `declared` list. `ty` is always the type an expression reading the field sees --
-/// `DataType::DateTime` for a `time_source` field, never the primitive it is staged through.
+/// One field of a `Parser`'s `declared` list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeclaredField {
     pub name: String,
     pub ty: DataType,
-    /// `Some` only for a declared `datetime` field: how its text reads.
+    /// `Some` for a declared `datetime`, or an object or array with one inside: how their text reads.
     pub time_source: Option<TimeSource>,
 }
 
-/// How a declared `datetime` field's text is read. A parser never produces `DateTime` itself
-/// (`format::variant`/`format::spread` narrow to a primitive only): the field is pinned to `Str`, which a
-/// number arrives as too, and the convert pass after the parse runs `ops::convert::parse_time` over it.
+/// How the text of a declared `datetime` is read, and of each `datetime` inside a declared object or array: a
+/// tree of the type's shape, so each field and element takes its own branch (`format::typed::TypedBuilder`). A
+/// datetime with no branch is read automatically.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TimeSource {
     /// `parseTime` with no format: a run of digits is an epoch, its unit by magnitude; anything else is tried
@@ -373,6 +372,10 @@ pub enum TimeSource {
     Auto,
     /// `parseTime` with this format. Checked against `timeparse::FORMAT_SPECIFIERS` when the bundle loads.
     Format(String),
+    /// An object's fields that hold a datetime, each with its own time source.
+    Fields(Vec<(String, TimeSource)>),
+    /// Each element of an array.
+    Each(Box<TimeSource>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

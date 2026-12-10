@@ -206,7 +206,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
             Val::Owned(out)
         }
 
-        IrKind::Coerce { to, value } => {
+        IrKind::Coerce { to, value, time } => {
             let v = eval_val(value, batch, ctx);
             if v.as_col().is_unbound() {
                 v.release(ctx);
@@ -216,7 +216,7 @@ fn eval_node<'a>(ir: &Ir, batch: &'a Batch, ctx: &mut Ctx) -> Val<'a> {
                 return v;
             }
             let start = ctx.errors.len();
-            let out = convert::coerce(ctx, v.as_col(), to);
+            let out = convert::coerce(ctx, v.as_col(), to, time.as_ref());
             name_reads(ctx, start, "", &[&**value], &[v.as_col()]);
             v.release(ctx);
             Val::Owned(out)

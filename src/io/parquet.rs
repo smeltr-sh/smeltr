@@ -1734,7 +1734,7 @@ impl Cut<'_> {
 
     /// `variant`'s `rows` read into `node`'s type, each one that does not fit refused.
     fn decoded(&mut self, variant: &Column, node: &Node, path: &str, rows: &[u32], pool: &mut BufferPool) -> ArrayRef {
-        let (typed, failed) = tag::decode_column(variant, &node.ty, self.now, pool);
+        let (typed, failed) = tag::decode_column(variant, &node.ty, None, self.now, pool);
         for (row, value) in failed {
             if let Ok(i) = rows.binary_search(&(row as u32)) {
                 let said = match value {
@@ -3133,7 +3133,7 @@ mod tests {
         // `o` is an object of the view's, under which the unclaimed fields hold more, or a value that is no object.
         fn decoded(values: &[Option<Tag<'_>>], ty: &DataType, pool: &mut BufferPool) -> Column {
             let variant = tag::encode_column(values, pool);
-            let column = tag::decode_column(&variant, ty, 0, pool).0;
+            let column = tag::decode_column(&variant, ty, None, 0, pool).0;
             variant.reclaim(pool);
             column
         }

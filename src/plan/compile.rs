@@ -911,31 +911,51 @@ fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)
 }
 
-/// Read each of `fields` (name, type, time source) whose key under `target` `formats` names in that format. `Err` says
-/// which format names no `datetime` field.
+/// Reads each of `fields` (name, type, time source) under `target` in the format `formats` gives it. `Err` says which
+/// format names no `datetime` field, or is not shaped as its field is.
 fn read_formats<'f>(
     target: &str,
-    mut formats: Vec<(String, String)>,
+    mut formats: Vec<(String, TimeSource)>,
     fields: impl Iterator<Item = (&'f str, &'f DataType, &'f mut Option<TimeSource>)>,
 ) -> Result<(), String> {
-    for (name, ty, time_source) in fields {
-        let Some(at) = formats.iter().position(|(key, _)| tree::join(target, key) == name) else {
-            continue;
-        };
-        let (key, format) = formats.swap_remove(at);
-        if *ty != DataType::DateTime {
-            return Err(format!(
-                "`{key}` is {}; only a `datetime` is read in a format",
-                ty.spell()
-            ));
+    let mut fields: Vec<_> = fields.collect();
+    while let Some((key, time)) = formats.pop() {
+        let name = tree::join(target, &key);
+        match (fields.iter_mut().find(|(n, ..)| *n == name), time) {
+            (Some((_, ty, source)), time) => {
+                if !reads_time(ty, &time) {
+                    let shape = match time {
+                        TimeSource::Format(_) => "; only a `datetime` is read in a format",
+                        _ => ", and the formats given for it do not have its shape",
+                    };
+                    return Err(format!("`{key}` is {}{shape}", ty.spell()));
+                }
+                **source = Some(time);
+            }
+            // A dynamic parse declares an object as its leaves, so the object's formats go to them, by their names.
+            (None, TimeSource::Fields(inner)) if !inner.is_empty() => {
+                formats.extend(inner.into_iter().map(|(k, t)| (tree::child(&key, &k), t)));
+            }
+            (None, _) => {
+                return Err(format!(
+                    "`formats` names `{key}`, which is no field this call writes; declare `{key}: datetime` before it"
+                ));
+            }
         }
-        *time_source = Some(TimeSource::Format(format));
     }
-    match formats.first() {
-        Some((key, _)) => Err(format!(
-            "`formats` names `{key}`, which is no field this call writes; declare `{key}: datetime` before it"
-        )),
-        None => Ok(()),
+    Ok(())
+}
+
+/// Returns whether `time` fits a field of `ty`: a format fits a `datetime`, an object's formats fit its fields, and an
+/// array's one value fits its element.
+fn reads_time(ty: &DataType, time: &TimeSource) -> bool {
+    match (ty, time) {
+        (DataType::DateTime, TimeSource::Auto | TimeSource::Format(_)) => true,
+        (DataType::Array(element), TimeSource::Each(time)) => reads_time(element, time),
+        (DataType::Struct(fields, _), TimeSource::Fields(times)) => times
+            .iter()
+            .all(|(key, time)| fields.iter().any(|(k, ty)| k == key && reads_time(ty, time))),
+        _ => false,
     }
 }
 
@@ -1966,13 +1986,13 @@ impl Compiler<'_> {
         }
         // A `let` and `name: type = e` are the writes that give a name a type of their own.
         let typed = declares || typed;
-        let (stated, written) = match &value.kind {
-            ExprKind::Check { ty, value: v, .. } if typed => (Some(ty.clone()), &**v),
-            _ => (None, value),
+        let (stated, written, time) = match &value.kind {
+            ExprKind::Check { ty, value: v, time, .. } if typed => (Some(ty.clone()), &**v, time.as_ref()),
+            _ => (None, value, None),
         };
         // A declaration of an object type converts a variant by spreading its keys into the object's fields.
         let parse = ParseCall::of(written).or_else(|| match (&stated, declares) {
-            (Some(DataType::Struct(..)), false) => self.spread_of(written),
+            (Some(DataType::Struct(..)), false) => self.spread_of(written, time),
             _ => None,
         });
         // In a construct's typing pass, a first write of a name inside it, and every write to that name after, bind
@@ -2041,6 +2061,7 @@ impl Compiler<'_> {
                                 ty: ty.clone(),
                                 value: Box::new(value.clone()),
                                 site: Site::Declaration(target.to_string()),
+                                time: None,
                             },
                         );
                         return self.assign(target, &decl, declares, true, here);
@@ -2164,13 +2185,13 @@ impl Compiler<'_> {
     }
 
     /// `e` as a spread of a variant, where it names one outside a loop: its keys on each row lay into an object's
-    /// fields as a parse lays them.
-    fn spread_of<'e>(&mut self, e: &'e Expr) -> Option<ParseCall<'e>> {
+    /// fields as a parse lays them, its datetimes read as `time` says.
+    fn spread_of<'e>(&mut self, e: &'e Expr, time: Option<&'e TimeSource>) -> Option<ParseCall<'e>> {
         if self.in_loop() || !matches!(e.kind, ExprKind::Field(_)) {
             return None;
         }
         let ir = resolve(e, &mut self.syms, &mut self.res).ok()?;
-        (ir.ty == DataType::Variant).then(|| ParseCall::variant(e))
+        (ir.ty == DataType::Variant).then(|| ParseCall::variant(e, time))
     }
 
     /// `Object.assign(p, a, …)`, `p` a name or `$`: each source writes `p` in turn. A parse or a variant lays its keys
@@ -2180,7 +2201,7 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         let root = target == tree::ROOT;
         for source in sources {
-            let call = ParseCall::of(source).or_else(|| self.spread_of(source));
+            let call = ParseCall::of(source).or_else(|| self.spread_of(source, None));
             match (call, self.syms.node(target)) {
                 (Some(call), _) if root => self.parse_call(
                     &call,
@@ -3993,6 +4014,7 @@ impl Compiler<'_> {
                     ty,
                     value: Box::new(Expr::new(span, prior)),
                     site: Site::Declaration(name.clone()),
+                    time: None,
                 },
             );
             self.assign(&name, &decl, false, true, here);

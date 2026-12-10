@@ -22,7 +22,7 @@ use crate::ops::objectops::ObjectOp;
 use crate::ops::stdfuncs::{Arg, Param, Ret, StdFunc};
 use crate::ops::{BinOp, UnOp, table};
 use crate::plan::binding::{self, Part, Source};
-use crate::plan::config::CompileError;
+use crate::plan::config::{CompileError, TimeSource};
 use crate::plan::parse_call::PARSE_FNS;
 use crate::plan::tree::{self, Node, Object, Place};
 
@@ -559,7 +559,9 @@ fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> 
 
         ExprKind::Coerce { ty, value } => coerce_ir(resolve(value, syms, res)?, ty, e.span)?,
 
-        ExprKind::Check { ty, value, site } => check_ir(resolve(value, syms, res)?, value, ty, site, e.span, syms)?,
+        ExprKind::Check { ty, value, site, time } => {
+            check_ir(resolve(value, syms, res)?, value, ty, site, time.as_ref(), e.span, syms)?
+        }
 
         ExprKind::SetElement { array, index, value } => resolve_set_element(array, index, value, e.span, syms, res)?,
 
@@ -1111,6 +1113,11 @@ pub(crate) fn describe_expr(e: &Expr) -> String {
 /// `ir` coerced to `to` by the coercion table, or `ir` itself where it is that type already. A pair the table has
 /// no row for is a compile error.
 pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, CompileError> {
+    coerce_read(ir, to, None, span)
+}
+
+/// Like `coerce_ir`, but a variant's datetimes are read as `time` says.
+fn coerce_read(ir: Ir, to: &DataType, time: Option<&TimeSource>, span: Span) -> Result<Ir, CompileError> {
     let ty = match &ir.ty {
         from if from == to => return Ok(ir),
         DataType::Null => return Ok(Ir::new(to.clone(), span, IrKind::Literal(Value::Null))),
@@ -1129,6 +1136,7 @@ pub(crate) fn coerce_ir(ir: Ir, to: &DataType, span: Span) -> Result<Ir, Compile
         IrKind::Coerce {
             to: to.clone(),
             value: Box::new(ir),
+            time: time.cloned(),
         },
     ))
 }
@@ -1146,10 +1154,19 @@ pub(crate) fn widen_to(ir: Ir, ty: &DataType, span: Span) -> Result<Ir, CompileE
 /// `ir` where it already has `to`, the type declared at `site`: `null` takes the type at any depth, an `i64` widens to
 /// `f64`, a variant holds any value, and an object fits an object type that names each
 /// of its fields and takes each field's type, a field it lacks being null, where the type is open or the object
-/// closed. Any other type is a compile error naming `site`, or the argument's name where it is one.
-fn check_ir(ir: Ir, e: &Expr, to: &DataType, site: &Site, span: Span, syms: &SymbolTable) -> Result<Ir, CompileError> {
+/// closed. Any other type is a compile error naming `site`, or the argument's name where it is one. A variant's
+/// datetimes are read as `time` says.
+fn check_ir(
+    ir: Ir,
+    e: &Expr,
+    to: &DataType,
+    site: &Site,
+    time: Option<&TimeSource>,
+    span: Span,
+    syms: &SymbolTable,
+) -> Result<Ir, CompileError> {
     let from = match &ir.ty {
-        DataType::Variant if matches!(site, Site::Declaration(_)) => return coerce_ir(ir, to, span),
+        DataType::Variant if matches!(site, Site::Declaration(_)) => return coerce_read(ir, to, time, span),
         DataType::Variant => match refuse_variant(&ir, e, syms) {
             Err(err) => return Err(CompileError::new(None, format!("{site}: {}", err.message))),
             Ok(()) => unreachable!("a variant is refused"),
@@ -2887,7 +2904,7 @@ mod tests {
             ("n", DataType::I64),
             ("f", DataType::F64),
         ]);
-        let is_widened = |ir: &Ir| matches!(&ir.kind, IrKind::Coerce { to, value } if *to == DataType::F64 && value.ty == DataType::I64);
+        let is_widened = |ir: &Ir| matches!(&ir.kind, IrKind::Coerce { to, value, .. } if *to == DataType::F64 && value.ty == DataType::I64);
         let ir = lower("n ?? f", &mut t).unwrap();
         assert_eq!(ir.ty, DataType::F64);
         let IrKind::Binary { lhs, rhs, .. } = &ir.kind else {

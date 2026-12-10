@@ -25,6 +25,7 @@ body {
   /* The color of what `shared/` declares: the groups' lightness and chroma, at the shared hue. */
   --shared: oklch(var(--scope-l) var(--scope-c) var(--shared-h, 260));
   --width-page: 100rem;
+  --width-type: 11.5rem;
   --width-prose: clamp(20rem, 58vw, 42rem);
 }
 

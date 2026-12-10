@@ -328,17 +328,21 @@ read.
 
 Each function takes `formats`, which maps a `datetime` field it writes to the
 format its text is read in; without one the field is read in any format the
-parser knows. Text the format does not read fails that field on its record, as a
-number that does not parse does. `formats` naming a field that is not a
-`datetime` the call writes is a compile error.
+parser knows. A field that holds an object or an array takes a value with its
+own shape: an object of formats by key, and for an array, a one-element array of
+what each element takes, as in `formats: {Records: [{eventTime: "%d/%m/%Y
+%H:%M"}]}`. Text the format does not read fails that field on its record, as a
+number that does not parse does. `formats` is a compile error when it names a
+field that is not a `datetime` the call writes, or gives a field a value not
+shaped as the field is.
 
 A parser or lookup step is this code. It declares each of its fields where
 the name does not hold that type yet, so two filtered parsers may name one
 field, and a field the name holds at another type is a compile error on the
 step. A `datetime` field with a format is read in it through `formats`, so two
 filtered parsers may read one field in two formats. A key the record may hold
-that no step has typed yet is read as `str` and converted after the step,
-`t: datetime = parseTime(t, format)`.
+that no step has typed yet is converted to the field's declared type, its
+datetimes read in their formats, at any depth.
 
 A lookup's `fields` maps each output to its column, or to its column and its
 default, and an object there holds outputs under its key: `fields: {geo:

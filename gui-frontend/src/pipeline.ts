@@ -19,52 +19,43 @@ export type DataTypeSpec =
   /** An open object's unclaimed fields are each a variant a step can read; a closed object's pass through, and no step reads them. */
   | { kind: 'object'; fields: FieldSpec[]; open: boolean };
 
-/** What a parser can pin a field to. `datetime` is not here: it is its own
- * shape, read by `parseTime` after the parse. `duration` and `bytes` are not
+/** What a parser can pin a field to. `datetime` is not here: it carries the
+ * format its text is read in. `duration` and `bytes` are not
  * here either -- no parser can produce them, so offering one only ever
  * produced a column of nulls. */
 export const NAMED_TYPES = ['bool', 'i64', 'f64', 'str', 'variant'] as const;
 export type NamedType = (typeof NAMED_TYPES)[number];
 
+/** A type the picker lists by its own name; an array of it is listed as `array of <name>`. */
+type Plain = NamedType | 'datetime';
+
 /** One choice in a field's type picker: a declared type as the picker names it, with an array's element type and
  * nothing else of an object. */
 export type TypeKey =
-  | NamedType
-  | 'datetime'
-  | `array of ${NamedType}`
-  | 'object'
-  | 'array of objects'
-  | 'array of arrays'
-  | 'skip';
+  Plain | `array of ${Plain}` | 'object' | 'array of objects' | 'array of arrays' | 'skip';
 
-/** The named types in the order a picker lists them, the common ones first. */
-const PICKED_NAMED: NamedType[] = ['str', 'i64', 'f64', 'bool', 'variant'];
+/** The plain types in the order a picker lists them, the common ones first. */
+const PICKED_PLAIN: Plain[] = ['str', 'i64', 'f64', 'bool', 'variant', 'datetime'];
 
-const ARRAYS_OF_NAMED = PICKED_NAMED.map((t) => `array of ${t}` as const);
+const ARRAYS_OF_PLAIN = PICKED_PLAIN.map((t) => `array of ${t}` as const);
 
 /** The types offered for the element of an array of arrays: array types only. */
 export const ARRAY_TYPE_GROUPS: TypeKey[][] = [
-  ARRAYS_OF_NAMED,
+  ARRAYS_OF_PLAIN,
   ['array of objects', 'array of arrays'],
 ];
 
-/** The types offered for a field inside an object or array: every declared type but `datetime` and `skip`, which the
- * loader takes only on a parser's own field. */
+/** The types offered for a field inside an object or array: every declared type but `skip`. */
 export const NESTED_TYPE_GROUPS: TypeKey[][] = [
-  PICKED_NAMED,
-  ARRAYS_OF_NAMED,
+  PICKED_PLAIN,
+  ARRAYS_OF_PLAIN,
   ['object', 'array of objects', 'array of arrays'],
 ];
 
 /** A declared field's picker, one group per run between separators. `skip` is a CSV column's or a key-value key's
  * alone: a parser that skips. */
 export function declaredTypeGroups(skips: boolean): TypeKey[][] {
-  const groups: TypeKey[][] = [
-    [...PICKED_NAMED, 'datetime'],
-    ARRAYS_OF_NAMED,
-    ['object', 'array of objects', 'array of arrays'],
-  ];
-  return skips ? [...groups, ['skip']] : groups;
+  return skips ? [...NESTED_TYPE_GROUPS, ['skip']] : NESTED_TYPE_GROUPS;
 }
 
 /** A CSV or inline table's column holds one value, of a scalar type or `variant`, the type of a column given none. */
@@ -76,6 +67,7 @@ export function typeKey(ty: DataTypeSpec): TypeKey {
   if (ty.kind === 'named') return ty.name;
   if (ty.kind !== 'array') return ty.kind;
   if (ty.of.kind === 'named') return `array of ${ty.of.name}`;
+  if (ty.of.kind === 'datetime') return 'array of datetime';
   return ty.of.kind === 'object' ? 'array of objects' : 'array of arrays';
 }
 
@@ -91,11 +83,14 @@ export function withTypeKey(ty: DataTypeSpec, key: TypeKey): DataTypeSpec {
   if (key === 'array of objects') return { kind: 'array', of: object };
   if (key === 'array of arrays')
     return { kind: 'array', of: ty.kind === 'array' ? ty : withTypeKey(ty, 'array of str') };
-  if (key.startsWith('array of '))
-    return {
-      kind: 'array',
-      of: { kind: 'named', name: key.slice('array of '.length) as NamedType },
-    };
+  // A datetime keeps its format as it becomes an array's element.
+  if (key.startsWith('array of ')) {
+    const of = withTypeKey(
+      ty.kind === 'array' ? ty.of : ty,
+      key.slice('array of '.length) as Plain,
+    );
+    return { kind: 'array', of };
+  }
   return { kind: 'named', name: key as NamedType };
 }
 
@@ -899,12 +894,12 @@ export function dtoToDataType(dto: unknown, where: string): DataTypeSpec {
   throw new PipelineJsonError(`${where}: unknown type ${JSON.stringify(o.type)}`);
 }
 
-/** A type allowed inside an array or object: any but `datetime` and `skip`, which the loader does not take there. */
+/** A type allowed inside an array or object: any but `skip`, which the loader does not take there. */
 function nestedType(dto: unknown, where: string): DataTypeSpec {
   const ty = dtoToDataType(dto, where);
-  if (ty.kind === 'datetime' || ty.kind === 'skip')
+  if (ty.kind === 'skip')
     throw new PipelineJsonError(
-      `${where}: "${ty.kind}" can be declared only on a parser's own field, not inside an array or object`,
+      `${where}: "skip" can be declared only on a parser's own field, not inside an array or object`,
     );
   return ty;
 }
