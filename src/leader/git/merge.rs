@@ -263,8 +263,8 @@ pub fn bring_current(
     // before anything points at the tree, so a merge that would not run leaves the branch as it was.
     // Reported, not refused. A branch is work in progress, and a merge is how its author first sees what `main`
     // did to their change -- refusing would leave them unable to look at the thing they have to fix, and unable to
-    // fix it beforehand, since the fix names what only `main` holds. Deploy is where this is a refusal.
-    let broken = breaks_at(&path, &tree.to_string())?
+    // fix it beforehand, since the fix names what only `main` holds. Deploy is where it asks.
+    let broken = problems_at(&path, &tree.to_string())?
         .not_loading
         .into_iter()
         .next()

@@ -3065,7 +3065,11 @@ mod tests {
 
         // A remote that cannot be reached is a warning until a sync succeeds.
         let unreachable = "http://127.0.0.1:9/nothing.git";
-        assert!(put_settings(State(state.clone()), None, put(unreachable, Some(TOKEN), 0)).await.succeeded());
+        assert!(
+            put_settings(State(state.clone()), None, put(unreachable, Some(TOKEN), 0))
+                .await
+                .succeeded()
+        );
         post_sync(State(state.clone()), None).await;
         let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
@@ -3076,7 +3080,11 @@ mod tests {
         );
 
         // Reached again: the warning clears on the next sync.
-        assert!(put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0)).await.succeeded());
+        assert!(
+            put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
+                .await
+                .succeeded()
+        );
         let synced = post_sync(State(state.clone()), None).await.body.settings.unwrap().sync;
         assert_eq!((synced.remote_head, synced.failure), (Some(commit), None));
 

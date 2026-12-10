@@ -451,16 +451,16 @@ pub struct BranchMutation {
     /// Each group that would not load at the commit a deploy was asked for. Nothing was deployed; the same request
     /// with `confirm` deploys it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    does_not_load: Vec<Broken>,
-    /// Each group that reads a consumer group another group reads from a different start at that commit. Its workers
-    /// would run it; nothing was deployed, and the same request with `confirm` deploys it.
+    does_not_load: Vec<GroupProblem>,
+    /// Each group that reads a consumer group another group reads from a different start at the commit a deploy was
+    /// asked for. Its workers would run it; nothing was deployed, and the same request with `confirm` deploys it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    start_clashes: Vec<Broken>,
+    start_clashes: Vec<GroupProblem>,
 }
 
-/// A group a deploy would break, and why.
+/// A group a deploy has a problem with, and why.
 #[derive(serde::Serialize)]
-pub struct Broken {
+pub struct GroupProblem {
     group: String,
     why: String,
 }
@@ -884,7 +884,7 @@ pub async fn review_change(
 /// not refused for it, live workers or not: one still heartbeating there loads an empty group, so it stops every
 /// pipeline and idles until someone moves it to another group or shuts it down.
 ///
-/// A change that a group does not load is answered with [`would_not_load`] unless `confirm`, as when deploying from
+/// A change that a group does not load is answered with [`deploy_question`] unless `confirm`, as when deploying from
 /// History.
 ///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
@@ -905,7 +905,7 @@ pub async fn deploy_change(
             // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
             let tip = judged_tip(&access, &data_dir, &branch)?;
             if !req.confirm
-                && let Some(refused) = would_not_load(&tip, git::breaks_at(&repo_at(&data_dir)?, &tip)?)
+                && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?)
             {
                 return Ok(refused);
             }
@@ -1124,7 +1124,7 @@ pub async fn deploy_commit(
                 return Err(forbidden(&why));
             }
             if !req.confirm
-                && let Some(refused) = would_not_load(&req.commit, git::deploying_breaks(&data_dir, &req.commit)?)
+                && let Some(refused) = deploy_question(&req.commit, git::deploying_problems(&data_dir, &req.commit)?)
             {
                 return Ok(refused);
             }
@@ -1158,9 +1158,9 @@ fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<O
     ))
 }
 
-/// Returns the answer that stops a deploy of `commit` when `breaks` names any group, or `None` when it names none.
-fn would_not_load(commit: &str, breaks: git::Breaks) -> Option<Envelope<BranchMutation>> {
-    if breaks.is_empty() {
+/// Returns the answer that stops a deploy of `commit` when `problems` names any group, or `None` when it names none.
+fn deploy_question(commit: &str, problems: git::DeployProblems) -> Option<Envelope<BranchMutation>> {
+    if problems.is_empty() {
         return None;
     }
     let short = git::short(commit);
@@ -1172,25 +1172,30 @@ fn would_not_load(commit: &str, breaks: git::Breaks) -> Option<Envelope<BranchMu
         (if one { "group" } else { "groups" }, groups.join(", "), one)
     };
     let mut said = Vec::new();
-    if !breaks.not_loading.is_empty() {
-        let (noun, groups, one) = named(&breaks.not_loading);
+    if !problems.not_loading.is_empty() {
+        let (noun, groups, one) = named(&problems.not_loading);
         said.push(format!(
             "{noun} {groups} {} not load at {short}, so {} workers would not start it.",
             if one { "does" } else { "do" },
             if one { "its" } else { "their" },
         ));
     }
-    if !breaks.start_clashes.is_empty() {
-        let (noun, groups, _) = named(&breaks.start_clashes);
+    if !problems.start_clashes.is_empty() {
+        let (noun, groups, _) = named(&problems.start_clashes);
         said.push(format!(
             "At {short}, {noun} {groups} read a consumer group another group reads from a different start."
         ));
     }
-    let answered = |broken: Vec<(String, String)>| broken.into_iter().map(|(group, why)| Broken { group, why }).collect();
+    let answered = |broken: Vec<(String, String)>| {
+        broken
+            .into_iter()
+            .map(|(group, why)| GroupProblem { group, why })
+            .collect()
+    };
     Some(Envelope::with(
         BranchMutation {
-            does_not_load: answered(breaks.not_loading),
-            start_clashes: answered(breaks.start_clashes),
+            does_not_load: answered(problems.not_loading),
+            start_clashes: answered(problems.start_clashes),
             ..Default::default()
         },
         StatusCode::CONFLICT,

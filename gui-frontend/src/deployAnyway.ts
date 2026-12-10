@@ -2,7 +2,7 @@ import { ask } from './Confirm.svelte';
 import type { BranchMutationResult } from './api';
 
 /** Runs `deploy`. When it answers that a group does not load what it deploys,
- * or that groups read a consumer group from different starts there, asks
+ * or that groups read one consumer group from different starts at what it deploys, asks
  * twice -- which groups, and what their workers will do -- then runs it again
  * with `confirm`. Returns `null` when the person declines; that answers the
  * question, so it is not shown as an error. `what` names what deploys. */
@@ -28,13 +28,13 @@ export async function deployAsking(
   if (clashes.length) {
     found.push(`At ${what}: ${clashes.map((c) => c.why).join(' ')}`);
     then.push(
-      `Their workers will run ${what}, and each deploy of one of those groups moves the partitions they share to its own start, away from the others'.`,
+      `The workers of the groups that share the consumer group will run ${what}. Each deploy of either group moves the partitions they share to its own start, away from the other's.`,
     );
   }
   then.push(
     broken.length
       ? 'Fix it on a branch and deploy that to move them.'
-      : 'Fix it on a branch and deploy that.',
+      : 'Give the sources the same start, or separate consumer groups, on a branch, and deploy that.',
   );
   const first = await ask({
     title: broken.length ? 'does not load' : 'different starts',

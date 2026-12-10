@@ -292,7 +292,9 @@ test('approving a change where two groups read one consumer group from different
   await admin.screenshot({ path: test.info().outputPath('approve-different-starts.png') });
   await first.getByRole('button', { name: 'Continue' }).click();
   const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
-  await expect(anyway).toContainText('Their workers will run "Two starts"');
+  await expect(anyway).toContainText(
+    'The workers of the groups that share the consumer group will run "Two starts"',
+  );
   await admin.screenshot({ path: test.info().outputPath('approve-starts-deploy-anyway.png') });
   await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
 

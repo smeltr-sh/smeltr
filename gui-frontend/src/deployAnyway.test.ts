@@ -45,7 +45,9 @@ describe('deployAsking', () => {
     const deploy = vi.fn(async (confirm: boolean) => (confirm ? done : clash));
     expect(await deployAsking('abc', deploy)).toBe(done);
     expect(ask.mock.calls[0][0].title).toBe('different starts');
-    expect(ask.mock.calls[1][0].body).toContain('Their workers will run abc');
+    expect(ask.mock.calls[1][0].body).toContain(
+      'The workers of the groups that share the consumer group will run abc',
+    );
     expect(ask.mock.calls[1][0].body).not.toContain('refuse');
   });
 

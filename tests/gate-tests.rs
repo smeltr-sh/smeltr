@@ -1928,7 +1928,10 @@ fn approving_what_does_not_load_asks_first_and_deploys_on_confirm() {
         serde_json::json!([{ "id": "r1", "source": "nothing", "pipeline": "gone" }]),
     );
     assert_eq!(status, 200, "{saved}");
-    assert!(!saved["errors"].as_array().unwrap().is_empty(), "it says what it broke: {saved}");
+    assert!(
+        !saved["errors"].as_array().unwrap().is_empty(),
+        "it says what it broke: {saved}"
+    );
     leader.post_as(
         &op,
         "/api/branches/work/open",

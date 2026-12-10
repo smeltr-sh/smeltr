@@ -33,11 +33,11 @@ use smeltr::config_file::{
 use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::store::Actor;
 use smeltr::leader::tree::TreeFiles;
-use smeltr::topology::TopologyConfig;
 use smeltr::leader::{blocking, blocking_answer, git, streamed};
 use smeltr::lookup::mmdb::{MmdbTable, Survey};
 use smeltr::plan::config::LookupFile;
 use smeltr::startup_config::leader_data_dir;
+use smeltr::topology::TopologyConfig;
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
 /// [`Writing::open`] the same as one aimed at `main` by name.
@@ -672,7 +672,11 @@ impl Save {
             commit: Some(commit),
             conflict: None,
         };
-        Envelope::with(save, StatusCode::OK, added.iter().map(ApiError::from_validation).collect())
+        Envelope::with(
+            save,
+            StatusCode::OK,
+            added.iter().map(ApiError::from_validation).collect(),
+        )
     }
 
     /// A save that was not written, with the two commits when the branch moving is why.
@@ -875,7 +879,11 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
     // Before the write, lookup files are read where the parent holds them; after it, where this save staged them.
     let at = |prefix: &str, after: bool| config_file::BundleAt::Commit {
         repo: repo.clone(),
-        commit: if after { writing.seen.clone() } else { parent.to_string() },
+        commit: if after {
+            writing.seen.clone()
+        } else {
+            parent.to_string()
+        },
         prefix: prefix.to_string(),
     };
     let read = |prefix: &str, after: bool| {
@@ -917,14 +925,23 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         };
         let judged = |after: bool| {
             let raw = read(&prefix, after);
-            let (mut errors, topology) =
-                errors_of_merge(&read(shared, after), at(shared, after), &raw, at(&prefix, after), &group);
+            let (mut errors, topology) = errors_of_merge(
+                &read(shared, after),
+                at(shared, after),
+                &raw,
+                at(&prefix, after),
+                &group,
+            );
             errors.splice(0..0, named(&prefix, &raw));
             (errors, topology)
         };
         let (before, topology_before) = judged(false);
         let reached = writing_shared || edits_of(&prefix).is_some();
-        let (after, topology_after) = if reached { judged(true) } else { (before.clone(), topology_before.clone()) };
+        let (after, topology_after) = if reached {
+            judged(true)
+        } else {
+            (before.clone(), topology_before.clone())
+        };
         // Named, because on a `shared/` write the group that breaks is not the one being edited. What `shared/`
         // alone already answered is answered once.
         let fresh: Vec<_> = new_in(after, before)
@@ -939,8 +956,14 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         afters.extend(topology_after.map(|t| (group, t)));
     }
     let starts = |groups: &[(String, TopologyConfig)]| {
-        let groups: Vec<_> = groups.iter().map(|(group, topology)| (group.clone(), topology)).collect();
-        config_file::check_shared_group_starts(&groups).into_iter().map(|(_, e)| e).collect()
+        let groups: Vec<_> = groups
+            .iter()
+            .map(|(group, topology)| (group.clone(), topology))
+            .collect();
+        config_file::check_shared_group_starts(&groups)
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect()
     };
     added.extend(new_in(starts(&afters), starts(&befores)));
     added
@@ -2634,13 +2657,23 @@ mod tests {
         let inherited: Vec<config_file::ValidationError> =
             vec![r#"route "r1" references unknown pipeline "orders""#.to_string().into()];
 
-        assert!(new_in(inherited.clone(), inherited.clone()).is_empty(), "an unrelated fix adds nothing");
-        assert!(new_in(vec![], inherited.clone()).is_empty(), "and nor does the one that repairs it");
+        assert!(
+            new_in(inherited.clone(), inherited.clone()).is_empty(),
+            "an unrelated fix adds nothing"
+        );
+        assert!(
+            new_in(vec![], inherited.clone()).is_empty(),
+            "and nor does the one that repairs it"
+        );
 
         let mut worse = inherited.clone();
         worse.push(r#"route "r2" references unknown pipeline "gone""#.to_string().into());
         let said: Vec<String> = new_in(worse, inherited).into_iter().map(|e| e.message).collect();
-        assert_eq!(said, vec![r#"route "r2" references unknown pipeline "gone""#], "only the new one");
+        assert_eq!(
+            said,
+            vec![r#"route "r2" references unknown pipeline "gone""#],
+            "only the new one"
+        );
     }
 
     /// A `shared/` write that breaks `shared/` alone is answered once, not again for each group it merges into.
@@ -3772,8 +3805,8 @@ mod tests {
                 path: "sources.json".to_string(),
                 content: Some(source("source-1")),
             }];
-            let refused = added(&writing, &edits)
-                .expect_err(&format!("source-1 in {first} then {second} must be refused"));
+            let refused =
+                added(&writing, &edits).expect_err(&format!("source-1 in {first} then {second} must be refused"));
             let said = &refused[0];
             assert!(said.contains("source-1"), "it names the id: {said}");
             assert!(said.contains("west"), "and the group it breaks: {said}");
@@ -3850,11 +3883,7 @@ mod tests {
             ],
         )
         .expect_err("a new group's earliest against west's latest must be refused");
-        assert!(
-            refused[0].contains("north"),
-            "{}",
-            refused[0]
-        );
+        assert!(refused[0].contains("north"), "{}", refused[0]);
     }
 
     /// A sample is written and read back through the same commit machinery as any other bundle file, and the
@@ -4469,7 +4498,10 @@ mod tests {
 
         let saved = save_hosts(&data, "ip;owner\n10.0.0.1;web\n");
         assert!(saved.succeeded(), "{saved:?}");
-        assert!(!saved.errors.is_empty(), "the lookup reads a column the new rows dropped");
+        assert!(
+            !saved.errors.is_empty(),
+            "the lookup reads a column the new rows dropped"
+        );
         std::fs::remove_dir_all(&data).ok();
     }
 
