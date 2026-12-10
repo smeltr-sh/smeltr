@@ -1754,7 +1754,7 @@ impl Supervisor {
                             begun
                         }
                         Err(e) => {
-                            tracing::warn!(
+                            tracing::error!(
                                 name: "restore_refused", target: "deploy",
                                 subject = %was,
                                 error = %e,
@@ -1877,7 +1877,7 @@ impl Supervisor {
         let handle = match started {
             Ok(h) => h,
             Err((vacant, e)) => {
-                tracing::warn!(
+                tracing::error!(
                     name: "not_started", target: "processes",
                     subject = %target.commit,
                     error = %e,
