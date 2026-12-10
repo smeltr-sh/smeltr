@@ -1242,7 +1242,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut apart = Rng::seeded(seed.rotate_left(23));
     // The stream that draws an `unknown` column the record writes, apart from the seed's other draws.
     let mut typing = Rng::seeded(seed.rotate_left(31));
-    // The earlier table's column of a field the record writes that it holds as `unknown`.
+    // The earlier table's column that the record writes and the table holds as `unknown`.
     let mut typed: Option<&str> = None;
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
@@ -1518,8 +1518,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push(format!("partition narrowed {to}"));
             }
         }
-        // As another engine made it: a column the record writes that it holds as `unknown`, which takes the record's
-        // type.
+        // As another engine made it: a column the record writes that the table holds as `unknown`, which takes the
+        // record's type.
         let held = |name: &str| !narrow.keys().any(|k| k == name || k.starts_with(&format!("{name}.")));
         let candidates: Vec<&str> = (earlier.iter())
             .filter(|(name, kind)| *kind != "null" && held(name))

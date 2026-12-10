@@ -828,7 +828,8 @@ mod tests {
         assert_eq!(o.field_type, strukt(vec![field(22, "x", prim(Primitive::Long))]));
         assert_eq!(e.last_column_id, 22);
 
-        // In a struct and as a list's element too; a field that never holds a value leaves the column `unknown`.
+        // The same holds in a struct and as a list's element; a field that never holds a value leaves the column
+        // `unknown`.
         let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
             .unwrap()
             .schema;

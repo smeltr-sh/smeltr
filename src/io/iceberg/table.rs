@@ -503,7 +503,7 @@ fn evolve(
         ];
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the pipeline's record");
+                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
@@ -518,7 +518,7 @@ fn evolve(
         }
     }
     Err(refused(format!(
-        "its schema changed under {} attempts to change it for the record",
+        "its schema kept changing under {} attempts to change it for the record",
         MAX_CONFLICT_RETRIES + 1
     )))
 }
