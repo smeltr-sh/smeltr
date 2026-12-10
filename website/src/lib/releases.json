@@ -119,7 +119,7 @@
             "prs": [1216]
           },
           {
-            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, does not load. Saving it marks the step, and deploying it asks first. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, does not load. Saving it shows an error on the step, and deploying it asks first. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
             "prs": [1234, 1235]
           },
           {
@@ -329,7 +329,7 @@
             "prs": [1385]
           },
           {
-            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. The save shows an error on `partitionBy` when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, it also does when a transform does not fit the field's type. For Delta, it also does when the field is `bytes`. Before, this was refused only when the destination created its table.",
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. The save shows an error on `partitionBy` when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, it also shows an error when a transform does not fit the field's type. For Delta, it also shows an error when the field is `bytes`. Before, this was refused only when the destination created its table.",
             "prs": [1388]
           },
           {
@@ -350,11 +350,11 @@
         "title": "Run a fleet",
         "items": [
           {
-            "text": "A save that breaks the configuration now goes through, and shows what it broke on the fields it is about. Before, it was refused.",
+            "text": "A save that breaks the configuration is now saved, and shows what it broke on the fields it is about. Before, it was refused.",
             "prs": []
           },
           {
-            "text": "Approve & deploy now asks first when a worker group would not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run.",
+            "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run.",
             "prs": []
           },
           {

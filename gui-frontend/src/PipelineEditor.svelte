@@ -616,7 +616,7 @@
         steps: submittedSteps.map(stepToDto),
         ...(submittedProduces.length > 0 ? { produces: submittedProduces } : {}),
       });
-      // What a save refused, or broke though it landed, is placed on its steps.
+      // What a save refused, or broke although it was saved, is placed on the steps it concerns.
       if (!res.conflict && res.errors.length > 0) {
         saveErrors = res.errors;
         const broken = id === savingId ? orderedStepErrors(steps, saveErrorsByStep) : [];

@@ -62,7 +62,7 @@ pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<V
     validated_at(file, declared_at).map_or_else(|errs| errs, |_| Vec::new())
 }
 
-/// The topology `file` resolves to, or every problem that stops it.
+/// Returns the topology `file` resolves to, or every problem that stops it.
 pub fn validated_at(file: FileConfig, declared_at: &DeclaredAt) -> Result<TopologyConfig, Vec<ValidationError>> {
     match super::validate(file, declared_at) {
         Ok(system) => Ok(system.topology),

@@ -5378,8 +5378,8 @@ export function reviewChange(
 }
 
 /** Approve: squash-merges onto `main` and deletes the branch. Merging is
- * deploying -- there is no separate deploy step (W5). One where a group does
- * not load is refused with `doesNotLoad` unless `confirm`. */
+ * deploying -- there is no separate deploy step (W5). A deploy that a
+ * group does not load is answered with `doesNotLoad` unless `confirm`. */
 export function deployChange(branch: string, confirm = false): Promise<BranchMutationResult> {
   return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, { confirm }, 'severe');
 }
@@ -5452,8 +5452,8 @@ export function history(limit?: number): Promise<HistoryResult> {
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and
- * nothing else (W7); deploying `main`'s head releases a hold. One where a
- * group does not load is refused with `doesNotLoad` unless `confirm`. */
+ * nothing else (W7); deploying `main`'s head releases a hold. A deploy
+ * that a group does not load is answered with `doesNotLoad` unless `confirm`. */
 export function deployCommit(commit: string, confirm = false): Promise<BranchMutationResult> {
   return post('/api/main/deploy', { commit, confirm }, 'severe');
 }

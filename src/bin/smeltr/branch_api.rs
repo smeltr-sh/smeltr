@@ -879,8 +879,8 @@ pub async fn review_change(
 /// not refused for it, live workers or not: one still heartbeating there loads an empty group, so it stops every
 /// pipeline and idles until someone moves it to another group or shuts it down.
 ///
-/// A change a group does not load at is answered with [`would_not_load`] unless `confirm`, as deploying from History
-/// is.
+/// A change that a group does not load is answered with [`would_not_load`] unless `confirm`, as when deploying from
+/// History.
 ///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
 /// it, and is refused otherwise, the change being merged on the host.
@@ -1153,8 +1153,8 @@ fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<O
     ))
 }
 
-/// The answer that stops a deploy of `commit` while `broken` names a group that does not load there, `None` when it
-/// names none.
+/// Returns the answer that stops a deploy of `commit` when `broken` names a group that does not load there, or `None`
+/// when it names none.
 fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Option<Envelope<BranchMutation>> {
     if broken.is_empty() {
         return None;

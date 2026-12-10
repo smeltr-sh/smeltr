@@ -1,10 +1,10 @@
 import { ask } from './Confirm.svelte';
 import type { BranchMutationResult } from './api';
 
-/** Run `deploy`. Where a group does not load at what it deploys, ask twice --
- * which groups, and what their workers will do -- then run it again with
- * `confirm`. `null` when the person declines, which is the answer to the
- * refusal, so it is not shown again as an error. `what` names what deploys. */
+/** Runs `deploy`. When it answers that a group does not load what it deploys,
+ * asks twice -- which groups, and what their workers will do -- then runs it
+ * again with `confirm`. Returns `null` when the person declines; that answers
+ * the question, so it is not shown as an error. `what` names what deploys. */
 export async function deployAsking(
   what: string,
   deploy: (confirm: boolean) => Promise<BranchMutationResult>,

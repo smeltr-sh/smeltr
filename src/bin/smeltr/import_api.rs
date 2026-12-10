@@ -706,8 +706,8 @@ mod tests {
         );
     }
 
-    /// Through the import API, a grok pattern renamed to a name no pattern can have is refused with the bundle check's
-    /// message, and nothing is saved: no commit, and the work branch is unchanged.
+    /// Through the import API, a grok pattern renamed to a name no pattern can have is saved, and the import answers
+    /// with the bundle check's message.
     #[test]
     fn a_pattern_renamed_to_a_name_no_pattern_can_have_lands_and_says_so() {
         let data = leader("pattern-name");

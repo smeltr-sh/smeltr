@@ -1282,15 +1282,19 @@ const deploy: Move = {
   },
 };
 
-/** The routes the fleet runs that carry rows to the sink: from a metrics source, which makes rows of its own,
- * unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the moves add writes. The
- * moves' routes match every row, so only a source's first route takes its rows. */
+/** Whether the map, which draws the branch's routes, draws `source`. */
+const mapped = (w: World, source: string) => w.editing.routes.some((r) => r.source === source);
+
+/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
+ * makes rows of its own, unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the
+ * moves add writes. The moves' routes match every row, so only a source's first route takes its rows. */
 const flowing = (w: World) => {
   const routes = w.deploys[w.running].config.routes;
   return routes.filter(
     (r) =>
       r.source.startsWith('src-') &&
       r.to?.startsWith('dst-') &&
+      mapped(w, r.source) &&
       routes.find((first) => first.source === r.source) === r,
   );
 };
@@ -1320,12 +1324,12 @@ const rowsArrive: Move = {
   },
 };
 
-/** The metrics sources the fleet runs on a route that the branch still routes: the map draws the branch's. */
+/** The metrics sources the fleet runs on a route, which the map draws. */
 const routed = (w: World) => [
   ...new Set(
     w.deploys[w.running].config.routes
       .map((r) => r.source)
-      .filter((s) => s.startsWith('src-') && w.editing.routes.some((r) => r.source === s)),
+      .filter((s) => s.startsWith('src-') && mapped(w, s)),
   ),
 ];
 

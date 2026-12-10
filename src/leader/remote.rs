@@ -1769,8 +1769,8 @@ mod tests {
         assert_eq!(followed.author_id, None);
     }
 
-    /// `main` and the fleet follow the host whatever it holds: a group that does not load there is its workers' to
-    /// refuse and warn of, and a fix is approved on top of it.
+    /// `main` and the fleet follow the remote whatever it holds: where a group does not load, its workers refuse it
+    /// and warn, and a fix is approved on top of it.
     #[test]
     fn a_commit_that_breaks_a_group_is_followed_and_deployed() {
         let host = Host::start("refused-host");

@@ -85,7 +85,7 @@
     if (!ok) return;
     rollingBack = commit;
     try {
-      // A commit where a group does not load is still a way back, so it is offered.
+      // A commit that a group does not load is still a way back, so it is offered.
       const res = await deployAsking(shortCommit(commit), (confirm) =>
         deployCommit(commit, confirm),
       );

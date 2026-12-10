@@ -665,7 +665,8 @@ impl Save {
         Save::done_with(commit, Vec::new())
     }
 
-    /// A save that was written, with the problems it added to the bundles it reaches as warnings.
+    /// A save that was written, with the problems it added to the bundles it reaches, which the author sees as
+    /// warnings.
     pub(crate) fn done_with(commit: String, added: Vec<config_file::ValidationError>) -> Envelope<Save> {
         let save = Save {
             commit: Some(commit),
@@ -858,13 +859,13 @@ impl config_file::FileSet for Pending<'_> {
     }
 }
 
-/// The problems `parts`, the areas one commit writes with their edits, add to the bundles they reach (design doc,
+/// Returns the problems `parts`, the areas one commit writes with their edits, add to the bundles they reach (design doc,
 /// Config plane): `shared/` alone and every group on a `shared/` write, and each group written otherwise, then every
 /// group against every other, for one consumer group read from two starts (`config_file::check_shared_group_starts`).
 /// A save lands whatever this says, and answers it, so the author sees what the save broke without being stopped
 /// by a fix that needs two saves.
 ///
-/// Over lenient reads, as a page reads: a strict load stops at the first file it cannot parse, so mending that file
+/// Judged over lenient reads, as a page reads: a strict load stops at the first file it cannot parse, so mending that file
 /// would bring the next file's problem into view as if this write made it.
 fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::ValidationError> {
     let (repo, parent) = (&writing.repo, writing.parent.as_str());
@@ -901,7 +902,7 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         added.extend(new_in(alone(true), alone(false)));
     }
     // A group this write creates is not on the branch yet, and is judged like the rest. A group list that cannot be
-    // read leaves the groups written.
+    // read leaves only the groups written to be judged.
     let mut groups = smeltr::leader::tree::groups_at(repo, parent).unwrap_or_default();
     for written in parts.iter().filter_map(|p| group_of(p.prefix)) {
         if !groups.iter().any(|g| g == written) {
@@ -1113,7 +1114,7 @@ fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
     }
 }
 
-/// The problems in `now` that `before` did not have, by their message: what a write added.
+/// Returns the problems in `now` that `before` did not have, compared by message: what a write added.
 fn new_in(
     now: Vec<config_file::ValidationError>,
     before: Vec<config_file::ValidationError>,
@@ -2616,7 +2617,7 @@ mod tests {
         dir
     }
 
-    /// What a save of `edits` to `writing`'s area would add, by message: `Err` when it adds anything.
+    /// Returns what a save of `edits` to `writing`'s area would add, compared by message; `Err` when it adds anything.
     fn added(writing: &Writing, edits: &[git::FileEdit]) -> Result<(), Vec<String>> {
         let part = AreaEdits {
             prefix: &writing.prefix,
@@ -3697,7 +3698,7 @@ mod tests {
         }];
         added(&writing, &edits).expect("the merged bundle resolves the source, so the route lands");
 
-        // And a route onto a source neither subtree has is still refused, so this is the merge and not a hole.
+        // And a route onto a source neither subtree has is still reported as added, so this is the merge and not a hole.
         let dangling = serde_json::to_vec(&vec![config_file::RouteDto {
             id: "r2".to_string(),
             source: "nowhere".to_string(),
@@ -4454,7 +4455,7 @@ mod tests {
     }
 
     /// The rows a save replaces in place are judged against the commit before it, so a pipeline the new rows break
-    /// is answered rather than read as broken already.
+    /// is reported as added rather than read as broken already.
     #[test]
     fn rows_that_break_a_lookup_are_answered_though_saved_in_place() {
         let pipeline = br#"{"id": "p", "name": "p", "steps": [

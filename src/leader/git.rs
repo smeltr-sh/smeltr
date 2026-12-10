@@ -2010,7 +2010,7 @@ mod merge;
 pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick, bring_current};
 
 /// Every group in `tree` that does not load, and why: first each group whose bundle fails, in the tree's order, then
-/// each group a source of which reads a consumer group another group reads from a different start
+/// each group with a source that reads a consumer group another group reads from a different start
 /// (`config_file::check_shared_group_starts`). Empty when every group it holds runs.
 ///
 /// Every group, not only the one being edited: a deploy carries whatever else moved on `main`, and a bundle that will
@@ -2475,8 +2475,8 @@ fn swap_edit(
 
 /// Move `main` to `commit`, the remote's `main` as just fetched. Any commit is followed, not only one that descends
 /// from `main`: the remote owns `main`, and a force-push there is followed too, so that a fix can always be approved
-/// on top of it. The fleet moves with `main` unless a rollback holds it; then it stays where it was. A group that does
-/// not load at `commit` is moved too: its workers refuse it, keep what they run and warn.
+/// on top of it. The fleet moves with `main` unless a rollback holds it; then it stays where it was. The fleet moves to
+/// `commit` even for a group that does not load there: its workers refuse it, keep what they run, and warn.
 ///
 /// Every lookup file `commit` names must already be in the store; the caller fetches them first.
 pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
@@ -2548,8 +2548,7 @@ pub struct Hold {
     /// Who moved the fleet there, and when, unix seconds.
     pub by: Actor,
     pub since: i64,
-    /// A rollback put it there, so only a release ends it. Otherwise an earlier build held it off a `main` that broke
-    /// what ran, and it moves on with the next `main` followed.
+    /// A rollback put it there, so only a release ends it. Otherwise the next `main` followed moves it.
     pub rolled_back: bool,
 }
 
@@ -5031,7 +5030,7 @@ mod tests {
     }
 
     /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so a deploy's caller
-    /// asks what does not load at what it deploys, and the deploy itself goes ahead once asked.
+    /// asks what does not load at what it deploys, and the deploy goes ahead once its caller has asked.
     #[test]
     fn a_branch_that_does_not_load_is_named_and_still_deploys() {
         let data = temp_dir("deploy-broken");
