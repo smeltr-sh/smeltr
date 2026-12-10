@@ -148,7 +148,7 @@
           },
           {
             "text": "With a git remote, the fleet now follows the remote's `main` even when a worker group does not load there. That group's workers keep running what they ran, and the leader raises the \"Deployed config does not load\" warning. Before, the whole fleet stayed where it was, and the leader raised \"Remote not followed\".",
-            "prs": []
+            "prs": [1469]
           }
         ]
       },
@@ -351,11 +351,11 @@
         "items": [
           {
             "text": "A save that breaks the configuration is now saved, and shows what it broke on the fields it is about. Before, it was refused.",
-            "prs": []
+            "prs": [1469]
           },
           {
             "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run.",
-            "prs": []
+            "prs": [1469]
           },
           {
             "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
