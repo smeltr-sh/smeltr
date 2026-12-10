@@ -62,7 +62,9 @@
     declaredTypeGroups,
     isDeclared,
     typeKey,
-    OBJECT_FIELD_TYPE_GROUPS,
+    NESTED_TYPE_GROUPS,
+    objectOf,
+    ARRAY_TYPE_GROUPS,
     dtoToDataType,
     declaredPath,
     type DataTypeSpec,
@@ -397,6 +399,72 @@
     ];
   }
 </script>
+
+<!-- What sits under a declared field's row, at any depth: the fields of an object or array of objects, or the element
+     of an array of arrays. -->
+{#snippet typeRows(ty: DataTypeSpec)}
+  {@const obj = objectOf(ty)}
+  {#if ty.kind === 'array' && ty.of.kind === 'array'}
+    {@const outer = ty}
+    {#snippet elementRows()}{@render typeRows(outer.of)}{/snippet}
+    <FieldRow
+      bind:ty={() => outer.of, (t) => (outer.of = t)}
+      groups={ARRAY_TYPE_GROUPS}
+      disabled={readOnly}
+      label="element"
+      nested={elementRows}
+    >
+      {#snippet name()}<span class="derived-name">element</span>{/snippet}
+    </FieldRow>
+  {:else if obj}
+    {#each obj.fields as sub, j (sub)}
+      {#snippet subActions()}
+        <button type="button" class="pick remove" onclick={() => obj.fields.splice(j, 1)}
+          >Delete</button
+        >
+      {/snippet}
+      {#snippet subRows()}{@render typeRows(sub.ty)}{/snippet}
+      <FieldRow
+        bind:ty={sub.ty}
+        groups={NESTED_TYPE_GROUPS}
+        disabled={readOnly}
+        label={sub.name || 'object field'}
+        actions={subActions}
+        nested={subRows}
+      >
+        {#snippet name()}
+          <input
+            disabled={readOnly}
+            type="text"
+            placeholder="name"
+            aria-label="object field name"
+            bind:value={sub.name}
+          />
+        {/snippet}
+      </FieldRow>
+    {/each}
+    <div class="adds">
+      {#if !readOnly}
+        <button
+          type="button"
+          class="add-small"
+          onclick={() => obj.fields.push({ name: '', ty: { kind: 'named', name: 'str' } })}
+          >+ field</button
+        >
+      {/if}
+      <label class="inline rows-label">
+        <Toggle disabled={readOnly} bind:checked={obj.open} ariaLabel="open" />
+        <span class="field-name">
+          open
+          <Help label="open">
+            Closed, an object holds only the fields above and the parse drops every other key. Open,
+            the other keys stay in the output.
+          </Help>
+        </span>
+      </label>
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet stepErrorList()}
   {#if listedErrors.length > 0 || stepWarningMessages.length > 0}
@@ -958,8 +1026,10 @@
               </div>
               {#if isGrok}
                 {#each ps.declared as field (field.name)}
+                  {#snippet fieldRows()}{@render typeRows(field.ty)}{/snippet}
                   <FieldRow
                     bind:ty={() => field.ty, (ty) => setType(ps, field.name, ty)}
+                    nested={fieldRows}
                     groups={declaredTypeGroups(false)}
                     disabled={readOnly}
                     label={field.name}
@@ -1002,61 +1072,7 @@
                       onclick={() => ps.declared.splice(i, 1)}>Delete</button
                     >
                   {/snippet}
-                  {#snippet objectFields()}
-                    {@const objTy = field.ty}
-                    {#if objTy.kind === 'object' || objTy.kind === 'arrayOfObjects'}
-                      {#each objTy.fields as sub, j (sub)}
-                        {#snippet subActions()}
-                          <button
-                            type="button"
-                            class="pick remove"
-                            onclick={() => objTy.fields.splice(j, 1)}>Delete</button
-                          >
-                        {/snippet}
-                        <FieldRow
-                          bind:ty={
-                            () => ({ kind: 'named', name: sub.ty }),
-                            (t) => {
-                              if (t.kind === 'named') sub.ty = t.name;
-                            }
-                          }
-                          groups={OBJECT_FIELD_TYPE_GROUPS}
-                          disabled={readOnly}
-                          label={sub.name || 'object field'}
-                          actions={subActions}
-                        >
-                          {#snippet name()}
-                            <input
-                              disabled={readOnly}
-                              type="text"
-                              placeholder="name"
-                              aria-label="object field name"
-                              bind:value={sub.name}
-                            />
-                          {/snippet}
-                        </FieldRow>
-                      {/each}
-                      {#if !readOnly}
-                        <button
-                          type="button"
-                          class="add-small"
-                          onclick={() => objTy.fields.push({ name: '', ty: 'str' })}>+ field</button
-                        >
-                      {/if}
-                      {#if objTy.kind === 'object'}
-                        <label class="inline rows-label">
-                          <Toggle disabled={readOnly} bind:checked={objTy.open} ariaLabel="open" />
-                          <span class="field-name">
-                            open
-                            <Help label="open">
-                              Closed, the object holds only the fields above and the parse drops
-                              every other key. Open, the other keys stay in the output.
-                            </Help>
-                          </span>
-                        </label>
-                      {/if}
-                    {/if}
-                  {/snippet}
+                  {#snippet fieldRows()}{@render typeRows(ps.declared[i].ty)}{/snippet}
                   <FieldRow
                     bind:ty={ps.declared[i].ty}
                     groups={declaredTypeGroups(isCsv || parserKind.type === 'keyValue')}
@@ -1065,9 +1081,7 @@
                     disabled={readOnly}
                     label={field.name || (isCsv ? 'column' : 'field')}
                     actions={fieldActions}
-                    nested={field.ty.kind === 'object' || field.ty.kind === 'arrayOfObjects'
-                      ? objectFields
-                      : undefined}
+                    nested={fieldRows}
                   >
                     {#snippet name()}
                       <Locked>
@@ -1816,7 +1830,7 @@
 
   /* A type picker takes the type column a declared field's row gives it (FieldRow), not the whole row. */
   .row-pair > :global(.type-picker) {
-    flex: 0 1 8.2rem;
+    flex: 0 1 10.75rem;
   }
 
   /* An assignment's target is almost always shorter than its expression, so
@@ -1943,6 +1957,7 @@
 
   .add-small {
     align-self: flex-start;
+    justify-self: start;
     background: transparent;
     color: var(--ink);
     border: 1px dashed var(--dim);

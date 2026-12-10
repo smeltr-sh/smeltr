@@ -187,14 +187,41 @@ describe('a parser step’s fields', () => {
     expect(set).toContain('aria-label="format"');
   });
 
-  it('lists an object’s fields under it', () => {
+  it('lists an object’s fields under it, at every depth', () => {
+    const id = { name: 'id', ty: { kind: 'named', name: 'i64' } } as const;
     const body = render_(
       parser({ type: 'json' }, [
-        { name: 'user', ty: { kind: 'object', fields: [{ name: 'id', ty: 'i64' }], open: false } },
+        {
+          name: 'user',
+          ty: {
+            kind: 'array',
+            of: {
+              kind: 'object',
+              open: false,
+              fields: [id, { name: 'team', ty: { kind: 'object', fields: [id], open: true } }],
+            },
+          },
+        },
       ]),
     );
-    expect(body).toContain('class="nested');
-    expect(body).toContain('aria-label="object field name"');
+    expect(body.match(/class="nested/g)).toHaveLength(2);
+    expect(body.match(/aria-label="object field name"/g)).toHaveLength(3);
+    expect(body).toContain('aria-label="team type"');
+    expect(body.match(/aria-label="open"/g)).toHaveLength(2);
+  });
+
+  it('shows an array of arrays’ element under it, with only array types to pick', () => {
+    const body = render_(
+      parser({ type: 'json' }, [
+        {
+          name: 'grid',
+          ty: { kind: 'array', of: { kind: 'array', of: { kind: 'named', name: 'i64' } } },
+        },
+      ]),
+    );
+    const element = body.slice(body.indexOf('aria-label="element type"'));
+    expect(element.slice(0, element.indexOf('</select>'))).not.toMatch(/value="(str|object)"/);
+    expect(element).toContain('value="array of i64"');
   });
 });
 

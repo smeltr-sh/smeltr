@@ -160,6 +160,10 @@
             "prs": [961, 977]
           },
           {
+            "text": "The pipeline editor now opens and edits a parser step whose declared objects and arrays nest to any depth, such as an array of objects whose fields are objects, or an array of arrays. Before, it refused to open such a step.",
+            "prs": [1466]
+          },
+          {
             "text": "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
             "prs": [937]
           },

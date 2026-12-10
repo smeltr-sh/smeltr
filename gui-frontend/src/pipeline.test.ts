@@ -19,6 +19,12 @@ import {
   truncateSteps,
   type Step,
   type FieldSpec,
+  typeKey,
+  withTypeKey,
+  declaredTypeGroups,
+  NESTED_TYPE_GROUPS,
+  ARRAY_TYPE_GROUPS,
+  type DataTypeSpec,
 } from './pipeline';
 
 /** The simplest leaf step, used wherever a test only cares about tree
@@ -206,7 +212,10 @@ describe('proposedTypeSpec', () => {
   it('proposes the suggested type where any value did not', () => {
     expect(proposedTypeSpec(field('i64', 3, 2))).toEqual({ kind: 'named', name: 'i64' });
     expect(proposedTypeSpec(field('str', 3))).toEqual({ kind: 'named', name: 'str' });
-    expect(proposedTypeSpec(field('array(i64)', 3))).toEqual({ kind: 'array', of: 'i64' });
+    expect(proposedTypeSpec(field('array(i64)', 3))).toEqual({
+      kind: 'array',
+      of: { kind: 'named', name: 'i64' },
+    });
     expect(proposedTypeSpec(field('struct', 3))).toBeNull();
   });
 });
@@ -489,84 +498,130 @@ describe('parser', () => {
   });
 });
 
-describe('array-of-objects declared types', () => {
-  const dto = {
+describe('declared types inside objects and arrays', () => {
+  const named = (name: 'str' | 'i64' | 'bool'): DataTypeSpec => ({ kind: 'named', name });
+  const fields: FieldSpec[] = [
+    { name: 'name', ty: named('str') },
+    { name: 'n', ty: named('i64') },
+  ];
+  const wireFields = [
+    { name: 'name', type: 'str' },
+    { name: 'n', type: 'i64' },
+  ];
+  // The aws-cloudtrail demo's shape: an array of objects whose fields hold objects, an array of arrays and an array
+  // of open objects.
+  const deep: DataTypeSpec = {
+    kind: 'array',
+    of: {
+      kind: 'object',
+      open: false,
+      fields: [
+        { name: 'eventName', ty: named('str') },
+        {
+          name: 'userIdentity',
+          ty: { kind: 'object', open: true, fields: [{ name: 'arn', ty: named('str') }] },
+        },
+        { name: 'grid', ty: { kind: 'array', of: { kind: 'array', of: named('i64') } } },
+        {
+          name: 'resources',
+          ty: { kind: 'array', of: { kind: 'object', open: true, fields } },
+        },
+      ],
+    },
+  };
+  const deepWire = {
     type: 'array',
     of: {
       type: 'struct',
       fields: [
-        { name: 'name', type: 'str' },
-        { name: 'n', type: 'i64' },
+        { name: 'eventName', type: 'str' },
+        {
+          name: 'userIdentity',
+          type: { type: 'struct', fields: [{ name: 'arn', type: 'str' }], open: true },
+        },
+        { name: 'grid', type: { type: 'array', of: { type: 'array', of: 'i64' } } },
+        {
+          name: 'resources',
+          type: { type: 'array', of: { type: 'struct', fields: wireFields, open: true } },
+        },
       ],
     },
   };
 
-  it('round-trips through the pipeline JSON', () => {
-    const step = parser({
-      declared: [
-        {
-          name: 'tags',
-          ty: {
-            kind: 'arrayOfObjects',
-            fields: [
-              { name: 'name', ty: 'str' },
-              { name: 'n', ty: 'i64' },
-            ],
-          },
-        },
-      ],
-    });
-    const out = stepToDto(step) as Record<string, unknown>;
-    expect((out.declared as Record<string, unknown>[])[0].type).toEqual(dto);
-
-    const back = roundTrip(step);
-    expect(back.type === 'parser' && back.declared[0].ty).toEqual({
-      kind: 'arrayOfObjects',
-      fields: [
-        { name: 'name', ty: 'str' },
-        { name: 'n', ty: 'i64' },
-      ],
-    });
+  it('writes each level as the loader reads it, a closed object without open', () => {
+    const out = stepToDto(parser({ declared: [{ name: 'Records', ty: deep }] }));
+    expect((out as { declared: { type: unknown }[] }).declared[0].type).toEqual(deepWire);
   });
 
-  it('refuses a shape it cannot represent rather than flattening it', () => {
-    const nested = {
-      type: 'array',
-      of: { type: 'struct', fields: [{ name: 'geo', type: { type: 'struct', fields: [] } }] },
-    };
-    const json = JSON.stringify({
-      name: 'p',
-      steps: [
-        {
-          type: 'parser',
-          id: 'p1',
-          input: '_raw',
-          into: '$',
-          kind: { type: 'json' },
-          declared: [{ name: 'sites', type: nested }],
-        },
+  it('round-trips every level through the pipeline JSON', () => {
+    const back = parsePipelineDtoJson(pipelineDeclaring(deepWire)).steps[0];
+    expect(back.type === 'parser' && back.declared[0].ty).toEqual(deep);
+  });
+
+  it('reads an object with no fields, open or closed', () => {
+    for (const [dto, open] of [
+      [{ type: 'struct', fields: [] }, false],
+      [{ type: 'struct', fields: [], open: false }, false],
+      [{ type: 'struct', fields: [], open: true }, true],
+    ] as const) {
+      const back = parsePipelineDtoJson(pipelineDeclaring(dto)).steps[0];
+      expect(back.type === 'parser' && back.declared[0].ty).toEqual({
+        kind: 'object',
+        fields: [],
+        open,
+      });
+    }
+  });
+
+  it('refuses what the loader refuses inside an array or object, rather than reading it as something else', () => {
+    for (const [dto, error] of [
+      [
+        { type: 'array', of: 'datetime' },
+        /sites\[\]: "datetime" can be declared only on a parser's own field, not inside an array or object/,
       ],
-    });
-    expect(() => parsePipelineDtoJson(json)).toThrow(
-      /array of closed objects whose fields all have named types/,
+      [
+        { type: 'struct', fields: [{ name: 'at', type: { type: 'datetime', format: '%Y' } }] },
+        /sites\.at: "datetime" can be declared only/,
+      ],
+      [
+        { type: 'struct', fields: [{ name: 'gap', type: 'skip' }] },
+        /sites\.gap: "skip" can be declared only/,
+      ],
+      [{ type: 'struct', fields: [], open: 'yes' }, /expected "open" to be true or false/],
+      [{ type: 'tuple', of: 'str' }, /unknown type "tuple"/],
+    ] as const) {
+      expect(() => parsePipelineDtoJson(pipelineDeclaring(dto))).toThrow(error);
+    }
+  });
+
+  it('names each nesting by one picker key, and keeps what a switch can keep', () => {
+    expect(typeKey(deep)).toBe('array of objects');
+    expect(typeKey({ kind: 'array', of: { kind: 'array', of: named('str') } })).toBe(
+      'array of arrays',
     );
-  });
-
-  it('reads an element with open false as closed', () => {
-    const closed = { ...dto, of: { ...dto.of, open: false } };
-    const back = parsePipelineDtoJson(pipelineDeclaring(closed)).steps[0];
-    expect(back.type === 'parser' && back.declared[0].ty).toEqual({
-      kind: 'arrayOfObjects',
-      fields: [
-        { name: 'name', ty: 'str' },
-        { name: 'n', ty: 'i64' },
-      ],
+    const object: DataTypeSpec = { kind: 'object', fields, open: true };
+    expect(withTypeKey(object, 'array of objects')).toEqual({ kind: 'array', of: object });
+    expect(withTypeKey({ kind: 'array', of: object }, 'object')).toEqual(object);
+    expect(withTypeKey({ kind: 'array', of: named('bool') }, 'array of arrays')).toEqual({
+      kind: 'array',
+      of: { kind: 'array', of: named('bool') },
+    });
+    expect(withTypeKey(named('str'), 'array of arrays')).toEqual({
+      kind: 'array',
+      of: { kind: 'array', of: named('str') },
     });
   });
 
-  it('refuses an array of open objects rather than closing them', () => {
-    const open = { ...dto, of: { ...dto.of, open: true } };
-    expect(() => parsePipelineDtoJson(pipelineDeclaring(open))).toThrow(/array of closed objects/);
+  it('offers inside an object every declared type but datetime and skip', () => {
+    const nested = NESTED_TYPE_GROUPS.flat();
+    expect(nested).not.toContain('datetime');
+    expect(nested).not.toContain('skip');
+    expect(
+      declaredTypeGroups(false)
+        .flat()
+        .filter((k) => k !== 'datetime'),
+    ).toEqual(nested);
+    expect(ARRAY_TYPE_GROUPS.flat().every((k) => k.startsWith('array of '))).toBe(true);
   });
 });
 
@@ -586,65 +641,6 @@ function pipelineDeclaring(type: unknown): string {
     ],
   });
 }
-
-describe('object declared types', () => {
-  const fields = [
-    { name: 'name', ty: 'str' as const },
-    { name: 'n', ty: 'i64' as const },
-  ];
-  const wireFields = [
-    { name: 'name', type: 'str' },
-    { name: 'n', type: 'i64' },
-  ];
-
-  it('writes a closed object without open, and an open one with it', () => {
-    for (const [open, dto] of [
-      [false, { type: 'struct', fields: wireFields }],
-      [true, { type: 'struct', fields: wireFields, open: true }],
-    ] as const) {
-      const step = parser({
-        declared: [{ name: 'geo', ty: { kind: 'object', fields, open } }],
-      });
-      const out = stepToDto(step) as Record<string, unknown>;
-      expect((out.declared as Record<string, unknown>[])[0].type).toEqual(dto);
-    }
-  });
-
-  it('round-trips through the pipeline JSON', () => {
-    for (const open of [false, true]) {
-      const ty = { kind: 'object' as const, fields, open };
-      const back = roundTrip(parser({ declared: [{ name: 'geo', ty }] }));
-      expect(back.type === 'parser' && back.declared[0].ty).toEqual(ty);
-    }
-  });
-
-  it('reads an object with no fields, open or closed', () => {
-    for (const [dto, open] of [
-      [{ type: 'struct', fields: [] }, false],
-      [{ type: 'struct', fields: [], open: false }, false],
-      [{ type: 'struct', fields: [], open: true }, true],
-    ] as const) {
-      const back = parsePipelineDtoJson(pipelineDeclaring(dto)).steps[0];
-      expect(back.type === 'parser' && back.declared[0].ty).toEqual({
-        kind: 'object',
-        fields: [],
-        open,
-      });
-    }
-  });
-
-  it('refuses a shape it cannot represent rather than flattening it', () => {
-    for (const dto of [
-      { type: 'struct', fields: [{ name: 'geo', type: { type: 'struct', fields: [] } }] },
-      { type: 'struct', fields: [{ name: 'tags', type: { type: 'array', of: 'str' } }] },
-      { type: 'struct', fields: [], open: 'yes' },
-    ]) {
-      expect(() => parsePipelineDtoJson(pipelineDeclaring(dto))).toThrow(
-        /an object whose fields all have named types, open or closed/,
-      );
-    }
-  });
-});
 
 describe('a lookup step', () => {
   const lookup: Step = {

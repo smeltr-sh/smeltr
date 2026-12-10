@@ -1,33 +1,23 @@
 // The pipeline builder's in-memory model and its codec against
 // `config_file::dto`'s `StepDto` JSON (src/config_file/dto.rs). A subset of
-// what that shape can express (no Struct-typed declared fields beyond one
-// level, no nested arrays); everything it produces is the wire format the
+// what that shape can express; everything it produces is the wire format the
 // loader accepts, tag for tag.
 
 import type { OnboardProposal } from './api';
 import type { ByteSpan } from './errorMarks';
 import type { PipelineNames } from './pipelineNames';
 
-/** A field's declared type. `object` is a `Struct` and `arrayOfObjects` is
- * `Array(Struct)`, each with fields of named types: the one level of nesting
- * the builder models; anything deeper is refused on load rather than
- * flattened. */
+/** A field's declared type. `object` is a `Struct` and `array` an `Array`, each holding any type the loader takes
+ * inside an object or array. */
 export type DataTypeSpec =
   | { kind: 'named'; name: NamedType }
   /** A CSV column left out of the record: it holds its position and produces no field, so it has no type. */
   | { kind: 'skip' }
   /** A declared datetime: `format` is the `parseTime` format its text arrives in, or empty for auto-detect. */
   | { kind: 'datetime'; format: string }
-  | { kind: 'array'; of: NamedType }
+  | { kind: 'array'; of: DataTypeSpec }
   /** An open object's unclaimed fields are each a variant a step can read; a closed object's pass through, and no step reads them. */
-  | { kind: 'object'; fields: ObjectField[]; open: boolean }
-  /** Each element is a closed object. */
-  | { kind: 'arrayOfObjects'; fields: ObjectField[] };
-
-export interface ObjectField {
-  name: string;
-  ty: NamedType;
-}
+  | { kind: 'object'; fields: FieldSpec[]; open: boolean };
 
 /** What a parser can pin a field to. `datetime` is not here: it is its own
  * shape, read by `parseTime` after the parse. `duration` and `bytes` are not
@@ -39,24 +29,43 @@ export type NamedType = (typeof NAMED_TYPES)[number];
 /** One choice in a field's type picker: a declared type as the picker names it, with an array's element type and
  * nothing else of an object. */
 export type TypeKey =
-  NamedType | 'datetime' | `array of ${NamedType}` | 'object' | 'array of objects' | 'skip';
+  | NamedType
+  | 'datetime'
+  | `array of ${NamedType}`
+  | 'object'
+  | 'array of objects'
+  | 'array of arrays'
+  | 'skip';
 
 /** The named types in the order a picker lists them, the common ones first. */
 const PICKED_NAMED: NamedType[] = ['str', 'i64', 'f64', 'bool', 'variant'];
+
+const ARRAYS_OF_NAMED = PICKED_NAMED.map((t) => `array of ${t}` as const);
+
+/** The types offered for the element of an array of arrays: array types only. */
+export const ARRAY_TYPE_GROUPS: TypeKey[][] = [
+  ARRAYS_OF_NAMED,
+  ['array of objects', 'array of arrays'],
+];
+
+/** The types offered for a field inside an object or array: every declared type but `datetime` and `skip`, which the
+ * loader takes only on a parser's own field. */
+export const NESTED_TYPE_GROUPS: TypeKey[][] = [
+  PICKED_NAMED,
+  ARRAYS_OF_NAMED,
+  ['object', 'array of objects', 'array of arrays'],
+];
 
 /** A declared field's picker, one group per run between separators. `skip` is a CSV column's or a key-value key's
  * alone: a parser that skips. */
 export function declaredTypeGroups(skips: boolean): TypeKey[][] {
   const groups: TypeKey[][] = [
     [...PICKED_NAMED, 'datetime'],
-    PICKED_NAMED.map((t) => `array of ${t}` as const),
-    ['object', 'array of objects'],
+    ARRAYS_OF_NAMED,
+    ['object', 'array of objects', 'array of arrays'],
   ];
   return skips ? [...groups, ['skip']] : groups;
 }
-
-/** An object's own field takes a named type only. */
-export const OBJECT_FIELD_TYPE_GROUPS: TypeKey[][] = [PICKED_NAMED];
 
 /** A CSV or inline table's column holds one value, of a scalar type or `variant`, the type of a column given none. */
 export const LOOKUP_COLUMN_TYPE_GROUPS: TypeKey[][] = [
@@ -64,30 +73,37 @@ export const LOOKUP_COLUMN_TYPE_GROUPS: TypeKey[][] = [
 ];
 
 export function typeKey(ty: DataTypeSpec): TypeKey {
-  switch (ty.kind) {
-    case 'named':
-      return ty.name;
-    case 'array':
-      return `array of ${ty.of}`;
-    case 'arrayOfObjects':
-      return 'array of objects';
-    default:
-      return ty.kind;
-  }
+  if (ty.kind === 'named') return ty.name;
+  if (ty.kind !== 'array') return ty.kind;
+  if (ty.of.kind === 'named') return `array of ${ty.of.name}`;
+  return ty.of.kind === 'object' ? 'array of objects' : 'array of arrays';
 }
 
-/** `ty` as `key` names it. An object keeps the fields it already has when switched to an array of them and back. */
+/** Returns `ty` changed to the type `key` names. An object keeps its fields when switched to an array of objects and
+ * back, and an array keeps its element when switched to an array of arrays. */
 export function withTypeKey(ty: DataTypeSpec, key: TypeKey): DataTypeSpec {
   if (key === typeKey(ty)) return ty;
-  const fields = ty.kind === 'object' || ty.kind === 'arrayOfObjects' ? ty.fields : [];
+  const object = objectOf(ty) ?? { kind: 'object', fields: [], open: false };
   if (key === 'skip') return { kind: 'skip' };
   // Auto-detect is where the author lands.
   if (key === 'datetime') return { kind: 'datetime', format: '' };
-  if (key === 'object') return { kind: 'object', fields, open: false };
-  if (key === 'array of objects') return { kind: 'arrayOfObjects', fields };
+  if (key === 'object') return object;
+  if (key === 'array of objects') return { kind: 'array', of: object };
+  if (key === 'array of arrays')
+    return { kind: 'array', of: ty.kind === 'array' ? ty : withTypeKey(ty, 'array of str') };
   if (key.startsWith('array of '))
-    return { kind: 'array', of: key.slice('array of '.length) as NamedType };
+    return {
+      kind: 'array',
+      of: { kind: 'named', name: key.slice('array of '.length) as NamedType },
+    };
   return { kind: 'named', name: key as NamedType };
+}
+
+/** Returns the object type of `ty`: `ty` when it is an object, its element when it is an array of objects, else
+ * `null`. */
+export function objectOf(ty: DataTypeSpec): Extract<DataTypeSpec, { kind: 'object' }> | null {
+  const one = ty.kind === 'array' ? ty.of : ty;
+  return one.kind === 'object' ? one : null;
 }
 
 /** What the parser counted of a field it proposes: the type its values suggest, how many rows held it, and how many
@@ -112,7 +128,7 @@ export function proposedTypeSpec(f: ProposedField): DataTypeSpec | null {
   }
   const arrayOf = /^array\(([a-z0-9_]+)\)$/.exec(suggested)?.[1];
   return arrayOf && (NAMED_TYPES as readonly string[]).includes(arrayOf)
-    ? { kind: 'array', of: arrayOf as NamedType }
+    ? { kind: 'array', of: { kind: 'named', name: arrayOf as NamedType } }
     : null;
 }
 
@@ -348,9 +364,11 @@ export function dataTypeDto(ty: DataTypeSpec): unknown {
   if (ty.kind === 'skip') return 'skip';
   if (ty.kind === 'datetime')
     return ty.format ? { type: 'datetime', format: ty.format } : 'datetime';
-  if (ty.kind === 'array') return { type: 'array', of: ty.of };
-  const struct = { type: 'struct', fields: ty.fields.map((f) => ({ name: f.name, type: f.ty })) };
-  if (ty.kind === 'arrayOfObjects') return { type: 'array', of: struct };
+  if (ty.kind === 'array') return { type: 'array', of: dataTypeDto(ty.of) };
+  const struct = {
+    type: 'struct',
+    fields: ty.fields.map((f) => ({ name: f.name, type: dataTypeDto(f.ty) })),
+  };
   // A closed object is written without the key, as the loader reads its absence.
   return ty.open ? { ...struct, open: true } : struct;
 }
@@ -867,48 +885,28 @@ export function dtoToDataType(dto: unknown, where: string): DataTypeSpec {
     }
     return { kind: 'datetime', format: o.format };
   }
-  if (
-    o.type === 'array' &&
-    typeof o.of === 'string' &&
-    (NAMED_TYPES as readonly string[]).includes(o.of)
-  ) {
-    return { kind: 'array', of: o.of as NamedType };
-  }
-  if (o.type === 'array' && o.of && typeof o.of === 'object') {
-    const inner = o.of as Record<string, unknown>;
-    const fields =
-      inner.type === 'struct' && structOpen(inner) === false ? namedFields(inner.fields) : null;
-    if (fields) return { kind: 'arrayOfObjects', fields };
-  }
+  if (o.type === 'array') return { kind: 'array', of: nestedType(o.of, `${where}[]`) };
   if (o.type === 'struct') {
-    const fields = namedFields(o.fields);
-    const open = structOpen(o);
-    if (fields && open !== null) return { kind: 'object', fields, open };
+    if (o.open !== undefined && typeof o.open !== 'boolean')
+      throw new PipelineJsonError(`${where}: expected "open" to be true or false`);
+    const fields = arr(o, 'fields', where).map((raw) => {
+      const f = rec(raw, where);
+      const name = str(f, 'name', where);
+      return { name, ty: nestedType(f.type, `${where}.${name}`) };
+    });
+    return { kind: 'object', fields, open: o.open === true };
   }
-  throw new PipelineJsonError(
-    `${where}: the visual builder can represent a named type, an array of one named type, an object whose fields all have named types, open or closed, or an array of closed objects whose fields all have named types — not an array of arrays, or an array or object inside an object`,
-  );
+  throw new PipelineJsonError(`${where}: unknown type ${JSON.stringify(o.type)}`);
 }
 
-/** Whether a struct is open, reading an absent `open` as closed as the loader
- * does; `null` when `open` is not a boolean. */
-function structOpen(o: Record<string, unknown>): boolean | null {
-  if (o.open === undefined) return false;
-  return typeof o.open === 'boolean' ? o.open : null;
-}
-
-/** A struct's field list, or `null` when a field's type is not named and the
- * builder cannot show it. */
-function namedFields(raw: unknown): ObjectField[] | null {
-  if (!Array.isArray(raw)) return null;
-  const fields: ObjectField[] = [];
-  for (const r of raw) {
-    const f = r as Record<string, unknown>;
-    if (typeof f.name !== 'string' || typeof f.type !== 'string') return null;
-    if (!(NAMED_TYPES as readonly string[]).includes(f.type)) return null;
-    fields.push({ name: f.name, ty: f.type as NamedType });
-  }
-  return fields;
+/** A type allowed inside an array or object: any but `datetime` and `skip`, which the loader does not take there. */
+function nestedType(dto: unknown, where: string): DataTypeSpec {
+  const ty = dtoToDataType(dto, where);
+  if (ty.kind === 'datetime' || ty.kind === 'skip')
+    throw new PipelineJsonError(
+      `${where}: "${ty.kind}" can be declared only on a parser's own field, not inside an array or object`,
+    );
+  return ty;
 }
 
 function dtoToParserKind(dto: unknown, where: string): ParserKind {
