@@ -551,7 +551,7 @@ pub fn run_runtime_child() -> ! {
     };
     // Held by the lock above, so no other runtime's ledgers are in it: what is left is an ended runtime's.
     if let Err(e) = crate::io::ledger::clear(&runtime.ledgers) {
-        tracing::warn!(name: "ledgers_not_cleared", target: "worker", folder = %runtime.ledgers.display(), error = %e,
+        tracing::warn!(name: "ledgers_not_cleared", target: "sources", folder = %runtime.ledgers.display(), error = %e,
             "the ledgers an ended runtime left could not be removed, so they stay on the disk");
     }
     runtime.secrets.take(spec.secrets.clone());

@@ -218,6 +218,7 @@ mod tests {
             "arn",
             "avro",
             "batch_wait",
+            "chunk",
             "columns",
             "csv",
             "forms",
