@@ -2032,6 +2032,11 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
       },
       { type: 'drop', id: 'health', condition: 'path == "/health"' },
       { type: 'code', id: 'calc', body: 'path = "web" + path;' },
+      {
+        type: 'eval',
+        id: 'note',
+        assignments: [{ target: 'note', expr: `"${'long '.repeat(80)}"` }],
+      },
     ],
   });
   await api.put(`/api/areas/shared/samples/web${ON}`, {
@@ -2066,6 +2071,13 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
     'true',
   );
   await expect(admin.locator('#step-calc')).toBeInViewport();
+
+  // A step whose name is longer than the window is cut short in the list, which stays inside the window.
+  const noteSign = record.getByRole('button', { name: /^Step 4 · Eval/ });
+  await noteSign.hover();
+  const name = noteSign.locator('xpath=following-sibling::span[1]').getByRole('button');
+  await expect(name).toBeInViewport({ ratio: 1 });
+  expect(await name.evaluate((b) => b.scrollWidth > b.clientWidth)).toBe(true);
 
   await admin.locator('#step-health').getByRole('button', { name: '−1 dropped' }).click();
   await expect(admin.getByRole('button', { name: 'remove dropped by health' })).toBeVisible();
