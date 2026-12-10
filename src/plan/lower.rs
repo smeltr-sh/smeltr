@@ -350,7 +350,9 @@ fn declare_around<'f>(
                     None => lowered.body.push(declare(name, ty.clone())),
                 }
             }
-            // `name: T = name`: the record's key, converted.
+            // `name: T = name`: the record's key, converted. A dynamic parse writes the key itself, so the
+            // conversion runs after it. Any other parse reads its own text in the declared format, through
+            // `formats`, so the key is converted before it.
             Held::Key => {
                 let convert = Stmt::Assign {
                     target: name.to_string(),
@@ -359,10 +361,12 @@ fn declare_around<'f>(
                     typed: true,
                 };
                 match dynamic {
-                    true => lowered.after.push(convert),
+                    true => {
+                        lowered.after.push(convert);
+                        continue;
+                    }
                     false => lowered.body.push(convert),
                 }
-                continue;
             }
         }
         // The parse's own key, not the name it lands at.

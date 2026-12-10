@@ -5712,6 +5712,27 @@ fn a_parser_reads_the_datetimes_inside_its_declared_objects_and_arrays() {
     let doc = json!({"app": {}, "inner": inner}).to_string();
     let plan = ok(vec![code(0, &json("inner: str;")), into(1, "inner")]);
     assert_eq!(run(&plan, &[&doc])[0]["app"], want);
+
+    // A parser that declares what it writes reads a key the record holds in its format too.
+    let grok = func(
+        1,
+        FunctionKind::Parser {
+            input: "inner".to_string(),
+            into: "$".into(),
+            kind: ParserKind::Grok(smeltr::plan::config::GrokConfig {
+                split_dots: false,
+                patterns: vec!["%{GREEDYDATA:ts}".to_string()],
+                custom_patterns: vec![],
+            }),
+            declared: vec![DeclaredField {
+                name: "ts".to_string(),
+                ty: DataType::DateTime,
+                time_source: Some(format()),
+            }],
+        },
+    );
+    let plan = ok(vec![code(0, &json("inner: str;")), grok]);
+    assert_eq!(run(&plan, &[r#"{"inner":"15/03/2024 07:30"}"#])[0]["ts"], json!(t));
 }
 
 /// A later parser's declared name replaces what an earlier parser passed through under it, as an assignment does.
