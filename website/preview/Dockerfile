@@ -2,14 +2,16 @@
 # The demo's preview service, `smeltr-demo`, with the demo's lookup tables. Built from the repository root
 # (`image_build_context` in wrangler.jsonc), so the root's .dockerignore decides what it sees.
 
-# The root Dockerfile's builder, for the same reasons: its base sets the glibc floor, and smeltr's vendored native
-# dependencies need these tools.
-FROM registry.access.redhat.com/ubi9/ubi:9.8 AS builder
-RUN dnf install -y \
-    gcc gcc-c++ make cmake pkgconf-pkg-config clang-devel golang \
-    perl perl-FindBin perl-IPC-Cmd perl-Data-Dumper \
-    libcurl-devel git diffutils \
-    && dnf clean all && rm -rf /var/cache/dnf
+# The root Dockerfile's builder and image roots, from the same script, so the service builds with the tools and
+# flags the released binary builds with.
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS wolfi
+ADD --checksum=sha256:f0031424cf46f7db780ce63a45f0fd6aa6f85f601e6bb3b7a91fe3d4d5b7d2cc \
+    https://packages.wolfi.dev/os/wolfi-signing.rsa.pub /etc/apk/keys/wolfi-signing.rsa.pub
+COPY tools/release/wolfi-root.sh /wolfi-root.sh
+RUN sh /wolfi-root.sh builder /builder && sh /wolfi-root.sh image /rootfs
+
+FROM scratch AS builder
+COPY --from=wolfi /builder /
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain stable
 ENV PATH="/root/.cargo/bin:${PATH}"
@@ -23,15 +25,16 @@ COPY gui-frontend/not-built/ gui-frontend/not-built/
 COPY .git/ .git/
 # The service serves no GUI; the page that asks it is the website's.
 ENV SMELTR_NO_GUI=1
+# The flags are the root Dockerfile's, for the reasons it gives.
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
-    --mount=type=cache,target=/src/target \
-    cargo build --locked --profile optimized --bin smeltr-demo \
+    --mount=type=cache,id=wolfi-target,target=/src/target \
+    CFLAGS=-std=gnu17 WARN_CFLAGS=-Wall cargo build --locked --profile optimized --bin smeltr-demo \
     && strip target/optimized/smeltr-demo \
     && cp target/optimized/smeltr-demo /smeltr-demo
 
-# It links nothing past glibc and libgcc, which ubi-micro carries.
-FROM registry.access.redhat.com/ubi9/ubi-micro:9.8
+FROM scratch
+COPY --from=wolfi /rootfs /
 COPY --from=builder /smeltr-demo /usr/local/bin/smeltr-demo
 # The tables the recorded fleet's pipelines look up; the service reads them from `$SMELTR_DEMO_BUNDLE/lookups`.
 COPY gui-frontend/src/demo/lookups/ /demo/lookups/
