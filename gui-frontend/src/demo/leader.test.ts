@@ -306,6 +306,47 @@ describe('DemoLeader', () => {
     expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0], schemas[1]]);
   });
 
+  it('narrows the recorded logs by every filter the leader takes', async () => {
+    const r = recording();
+    const row = (id: number, level: string, workerId: string, type: string, message: string) => ({
+      id,
+      atMillis: RECORDED - id,
+      workerId,
+      group: workerId === 'w1' ? 'network' : 'apps',
+      level,
+      class: 'sources',
+      type,
+      service: 'kafka',
+      message,
+      fields: [],
+    });
+    r.answers['/api/logs?limit=200'] = config({
+      rows: [
+        row(3, 'error', 'w1', 'failed', 'broker down'),
+        row(2, 'warn', 'w2', 'cleared', 'broker back'),
+        row(1, 'info', 'w1', 'subscribed', 'joined'),
+      ],
+      nextBefore: 0,
+    });
+    const leader = demoLeader(r, () => RECORDED);
+    const ids = async (query: string) => {
+      const read = await leader.answer('GET', at(`/api/logs?limit=200${query}`), null);
+      const body = read.body as { rows: { id: number }[]; nextBefore: number | null };
+      expect(body.nextBefore).toBeNull();
+      return body.rows.map((row) => row.id);
+    };
+    expect(await ids('')).toEqual([3, 2, 1]);
+    expect(await ids('&level=error,warn')).toEqual([3, 2]);
+    expect(await ids('&worker=w1')).toEqual([3, 1]);
+    expect(await ids('&group=apps')).toEqual([2]);
+    expect(await ids('&service=files')).toEqual([]);
+    expect(await ids('&type=ear')).toEqual([2]);
+    expect(await ids('&type=ear&typeExact=true')).toEqual([]);
+    expect(await ids('&q=broker')).toEqual([3, 2]);
+    expect(await ids(`&sinceMillis=${RECORDED - 2}`)).toEqual([2, 1]);
+    expect(await ids(`&untilMillis=${RECORDED - 3}`)).toEqual([3]);
+  });
+
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {
     const asked: { url: string; body: Record<string, unknown> }[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {

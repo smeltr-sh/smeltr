@@ -15,6 +15,7 @@ import type {
   CaptureStatusDto,
   Lock,
   LockedResult,
+  LogRowDto,
   SampleDto,
   SampleRecordDto,
 } from '../api';
@@ -841,6 +842,7 @@ export class DemoLeader {
       const records = path.match(/^\/api\/captures\/([^/]+)\/records$/);
       if (records) return this.captureRecords(decodeURIComponent(records[1]));
       if (path === '/api/series' || path === '/api/series/metrics') return this.series(url);
+      if (path === '/api/logs') return this.logs(q);
       const live = this.live(url, branch);
       if (live) return live;
       return this.nearest(url);
@@ -983,6 +985,34 @@ export class DemoLeader {
     if (method === 'GET') return this.nearest(url);
     // `results` too: a test run's caller reads it whether or not the run was refused.
     return { status: 403, body: { ok: false, errors: [bareError(DEMO_REFUSAL)], results: [] } };
+  }
+
+  /** Answers a logs query from the logs the recording read, narrowed by `q` as the leader's `GET /api/logs` narrows
+   * what it stores (`series::logs`). The recording holds one page and every caller asks for at least that many rows,
+   * so the answer is never cut short and offers no cursor. */
+  private async logs(q: URLSearchParams): Promise<Answer> {
+    const page = await this.recorded('/api/logs?limit=200');
+    if (!page) return NOT_RECORDED;
+    const body = page.body as { rows: LogRowDto[] };
+    const levels = (q.get('level') ?? '')
+      .split(',')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const is = (key: string, value?: string | null) => !q.has(key) || q.get(key) === value;
+    const has = (key: string, text: string) => !q.has(key) || text.includes(q.get(key)!);
+    const rows = body.rows.filter(
+      (r) =>
+        (levels.length === 0 || levels.includes(r.level)) &&
+        is('worker', r.workerId) &&
+        is('group', r.group) &&
+        is('class', r.class) &&
+        is('service', r.service) &&
+        (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
+        has('q', r.message) &&
+        r.atMillis >= Number(q.get('sinceMillis') ?? -Infinity) &&
+        r.atMillis <= Number(q.get('untilMillis') ?? Infinity),
+    );
+    return ok({ ...body, rows, nextBefore: null, nextAfter: null });
   }
 
   private seriesStore: Promise<SeriesStore | undefined> | undefined;
