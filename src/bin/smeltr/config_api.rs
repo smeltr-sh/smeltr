@@ -801,6 +801,193 @@ fn per_file_edits<T: serde::Serialize>(
     edits
 }
 
+/// [`refuse_broken_merge_of`] for a save to `writing`'s area alone.
+fn refuse_broken_merge(writing: &Writing, edits: &[git::FileEdit]) -> Result<(), Envelope<Save>> {
+    let part = AreaEdits {
+        prefix: &writing.prefix,
+        edits,
+    };
+    refuse_broken_merge_of(writing, &[part])
+}
+
+/// One area a commit writes: its bundle's prefix, and the edits under it, each named relative to the bundle.
+struct AreaEdits<'a> {
+    prefix: &'a str,
+    edits: &'a [git::FileEdit],
+}
+
+/// The tree a save would leave behind, without building one: `edits` laid over what the parent commit holds. A
+/// pending delete reads as absent, so a removed pipeline is gone from the listing as well as from the read.
+struct Pending<'a> {
+    under: TreeFiles<'a>,
+    edits: &'a [git::FileEdit],
+}
+
+impl<'a> Pending<'a> {
+    fn pending(&self, path: &str) -> Option<&'a git::FileEdit> {
+        self.edits.iter().rev().find(|e| e.path == path)
+    }
+}
+
+impl config_file::FileSet for Pending<'_> {
+    fn read(&mut self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+        match self.pending(path) {
+            Some(edit) => Ok(edit.content.clone()),
+            None => self.under.read(path),
+        }
+    }
+
+    fn json_paths_under(&mut self, dir: &str) -> std::io::Result<Vec<String>> {
+        let mut paths = self.under.json_paths_under(dir)?;
+        let under = format!("{}/", dir.trim_end_matches('/'));
+        for edit in self.edits {
+            if !edit.path.starts_with(&under) || !edit.path.ends_with(".json") {
+                continue;
+            }
+            match edit.content {
+                Some(_) if !paths.contains(&edit.path) => paths.push(edit.path.clone()),
+                None => paths.retain(|p| p != &edit.path),
+                Some(_) => {}
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// A merged load's problems as a list `refuse_worse` can compare. A failure that is not validation -- an
+/// unreadable file, an id declared in both subtrees -- stops the load before validation runs, so it is the one
+/// thing there is to say about that bundle.
+fn errors_of(loaded: Result<config_file::LoadedSystem, config_file::BundleError>) -> Vec<config_file::ValidationError> {
+    match loaded {
+        Ok(_) => Vec::new(),
+        Err(config_file::BundleError::Load(config_file::LoadError::Validation(errs))) => errs,
+        Err(e) => vec![e.to_string().into()],
+    }
+}
+
+/// What every group would run once this save lands: `shared/` merged with the group's own subtree (design doc,
+/// Config plane -- "a group is checked merged with `shared/` before it is committed").
+///
+/// A scope validated on its own cannot see this. An id is unique within a bundle, but a group runs two of them at
+/// once, so `source-1` in `shared/` and `source-1` in a group are each valid alone and collide in the only bundle
+/// that is ever executed. Writing `shared/` is checked against every group, since every group merges it; writing a
+/// group is checked against that group alone. Then every group is checked against every other, for one consumer
+/// group read from two starts (`config_file::check_shared_group_starts`).
+///
+/// Held to the same bar as the rest of a save: a group already broken still takes an unrelated fix, and only a
+/// failure this save introduces is refused.
+///
+/// `parts` are the areas one commit writes, each with its edits: one for a section's save, two for a move.
+fn refuse_broken_merge_of(writing: &Writing, parts: &[AreaEdits]) -> Result<(), Envelope<Save>> {
+    let repo = writing.repo.clone();
+    let parent = writing.parent.clone();
+    let shared = config_file::SHARED_DIR;
+
+    let edits_of = |prefix: &str| parts.iter().find(|p| p.prefix == prefix).map(|p| p.edits);
+    let shared_edits = edits_of(shared);
+    let writing_shared = shared_edits.is_some();
+    let written: Vec<&str> = (parts.iter())
+        .filter_map(|p| p.prefix.strip_prefix(&format!("{}/", config_file::GROUPS_DIR)))
+        .collect();
+    let mut groups = match smeltr::leader::tree::groups_at(&repo, &parent) {
+        Ok(groups) => groups,
+        // The group list is unreadable, so there is nothing to check against. The scope's own validation still
+        // ran; refusing here would block every save on a repository this cannot enumerate.
+        Err(e) if writing_shared => {
+            tracing::debug!(name: "merge_unchecked", target: "deploy", error = %e, "the worker group list could not be read, so a save to shared was not checked against the worker groups");
+            return Ok(());
+        }
+        Err(e) => {
+            tracing::debug!(name: "merge_unchecked", target: "deploy", error = %e, "the worker group list could not be read, so a save was checked against its own worker group only");
+            written.iter().map(|id| id.to_string()).collect()
+        }
+    };
+    if !writing_shared && written.is_empty() {
+        return Ok(());
+    }
+    // A group this save creates is not on the branch yet, and is checked like the rest.
+    for id in &written {
+        if !groups.iter().any(|g| g == id) {
+            groups.push(id.to_string());
+        }
+    }
+
+    // Every group as it loads before and after this save, for the check across groups below.
+    let mut befores = Vec::new();
+    let mut afters = Vec::new();
+    for group in groups {
+        let loaded_before = smeltr::leader::tree::load_group_at(&repo, &parent, &group);
+        if !writing_shared && !written.contains(&group.as_str()) {
+            // This save does not reach the group: it loads the same after.
+            if let Ok(loaded) = loaded_before {
+                befores.push((group.clone(), loaded.topology.clone()));
+                afters.push((group, loaded.topology));
+            }
+            continue;
+        }
+
+        let group_prefix = match config_file::group_subtree(&group) {
+            Ok(prefix) => prefix,
+            Err(_) => continue,
+        };
+        let at = |prefix: &str| config_file::BundleAt::Commit {
+            repo: repo.clone(),
+            commit: writing.seen.clone(),
+            prefix: prefix.to_string(),
+        };
+        let overlay = |prefix: &str, edits| Pending {
+            under: TreeFiles::new(&repo, &parent, prefix.to_string()),
+            edits,
+        };
+        let group_edits = edits_of(&group_prefix);
+        let mut plain_shared = TreeFiles::new(&repo, &parent, shared.to_string());
+        let mut plain_group = TreeFiles::new(&repo, &parent, group_prefix.clone());
+        let mut pending_shared = overlay(shared, shared_edits.unwrap_or_default());
+        let mut pending_group = overlay(&group_prefix, group_edits.unwrap_or_default());
+
+        let loaded_after = config_file::load_group_from(
+            if writing_shared {
+                &mut pending_shared
+            } else {
+                &mut plain_shared
+            },
+            &at(shared),
+            if group_edits.is_some() {
+                &mut pending_group
+            } else {
+                &mut plain_group
+            },
+            &at(&group_prefix),
+            &group,
+        );
+        if let Ok(before) = &loaded_before {
+            befores.push((group.clone(), before.topology.clone()));
+        }
+        if let Ok(after) = &loaded_after {
+            afters.push((group.clone(), after.topology.clone()));
+        }
+        let before = errors_of(loaded_before);
+        let after = errors_of(loaded_after);
+
+        // Named, because on a `shared/` write the group that breaks is not the one being edited.
+        refuse_worse(after, before).map_err(|mut response| {
+            for e in &mut response.errors {
+                e.message = format!("worker group {group:?}: {}", e.message);
+            }
+            response
+        })?;
+    }
+
+    let starts = |groups: &[(String, smeltr::topology::TopologyConfig)]| {
+        let groups: Vec<_> = groups
+            .iter()
+            .map(|(group, topology)| (group.clone(), topology))
+            .collect();
+        config_file::check_shared_group_starts(&groups)
+    };
+    refuse_worse(starts(&afters), starts(&befores))
+}
+
 impl Writing {
     /// One save: read the branch's commit, apply `mutate`, validate, and swap the branch onto the result with the
     /// files staged. The swap is a compare-and-swap on the commit that was read, so a writer who lost a race is
@@ -818,15 +1005,41 @@ impl Writing {
         let mut file = old.file.clone();
         mutate(&mut file);
 
+        if let Err(response) = self.refuse_worse_alone(&old.file, &file) {
+            return response;
+        }
+
         let mut edits = match edits_for(&file, &old, touches) {
             Ok(edits) => edits,
             Err(e) => return Envelope::refused(e),
         };
         edits.extend(self.staged.iter().cloned());
+        if let Err(response) = refuse_broken_merge(self, &edits) {
+            return response;
+        }
         match self.commit(edits, message, author) {
             Ok(commit) => Save::done(commit),
             Err(e) => Save::refused(e),
         }
+    }
+
+    /// `shared/` has to stand on its own: every group draws on it, so it can reference nothing that only one of them
+    /// holds. A group is the other way round -- it runs `shared/` merged with its own subtree, and a route of its own
+    /// may name a source `shared/` declares, which the subtree read alone calls unknown. Judging a group by its
+    /// subtree refused every legitimate use of the thing `shared/` exists for; `refuse_broken_merge` is what holds a
+    /// group to the bundle it actually runs. So this judges `shared/` alone, and passes a group.
+    fn refuse_worse_alone(&self, old: &FileConfig, new: &FileConfig) -> Result<(), Envelope<Save>> {
+        if self.prefix != config_file::SHARED_DIR {
+            return Ok(());
+        }
+        // The old config is judged where it was saved: a save that rewrites a lookup file in place has already
+        // staged the new bytes at the path the old config names.
+        let before = config_file::BundleAt::Commit {
+            repo: self.repo.clone(),
+            commit: self.parent.clone(),
+            prefix: self.prefix.clone(),
+        };
+        refuse_worse(errors_in(new.clone(), &self.at()), errors_in(old.clone(), &before))
     }
 
     /// Refused when objects in this area cannot move to another area `to`: a branch that moved between the two reads,
@@ -883,6 +1096,8 @@ impl Writing {
         to.stage(lookups.clone()).map_err(refused)?;
         self.seen = to.seen.clone();
 
+        self.refuse_worse_alone(&old_from.file, &from)?;
+        to.refuse_worse_alone(&old_to.file, &into)?;
         let mut from_edits = edits_for(&from, &old_from, Touches::Every).map_err(refused)?;
         let mut to_edits = edits_for(&into, &old_to, Touches::Every).map_err(refused)?;
         to_edits.extend(lookups);
@@ -913,6 +1128,17 @@ impl Writing {
             });
         }
 
+        let parts = [
+            AreaEdits {
+                prefix: &self.prefix,
+                edits: &from_edits,
+            },
+            AreaEdits {
+                prefix: &to.prefix,
+                edits: &to_edits,
+            },
+        ];
+        refuse_broken_merge_of(self, &parts)?;
         let mut edits = self.in_repo(from_edits);
         edits.extend(to.in_repo(to_edits));
         Ok(edits)
@@ -948,6 +1174,29 @@ fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
     }
 }
 
+/// A save lands unless it makes the error list *worse* (design doc, Config plane). A new mistake never lands; a
+/// branch that is
+/// already broken still takes fixes, one section at a time.
+///
+/// A branch is allowed to be broken, and has to be: bringing `main` in can leave a reference dangling, and the edit
+/// that repairs it names what only `main` held, so a rule of "no errors at all" leaves the author unable to merge
+/// and unable to fix. A deploy keeps the same rule for what runs: it refuses a commit that breaks a group the fleet
+/// runs now (`leader::git::worse_than_running`).
+fn refuse_worse(
+    new_errors: Vec<config_file::ValidationError>,
+    old_errors: Vec<config_file::ValidationError>,
+) -> Result<(), Envelope<Save>> {
+    let old_set: HashSet<&String> = old_errors.iter().map(|e| &e.message).collect();
+    let introduced: Vec<&config_file::ValidationError> =
+        new_errors.iter().filter(|e| !old_set.contains(&e.message)).collect();
+    if introduced.is_empty() {
+        return Ok(());
+    }
+    Err(Envelope::refused(Refusal::all(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        introduced.into_iter().map(ApiError::from_validation).collect(),
+    )))
+}
 
 // -- GET /api/areas/:area -------------------------------------------------
 
@@ -2391,10 +2640,83 @@ fn write_listed_file(writing: Writing, within: &str, content: Option<Vec<u8>>, a
         path: within.to_string(),
         content,
     }];
+    if let Err(response) = refuse_worse_read(&writing, &edits) {
+        return response;
+    }
     match writing.commit(edits, &message, author) {
         Ok(commit) => Save::done(commit),
         Err(e) => Save::refused(e),
     }
+}
+
+/// `refuse_worse` over what a read reports, before and after `edits`, for every bundle they reach: `shared/` and
+/// every group on a `shared/` write, the one group otherwise.
+///
+/// Not over a strict load, as `refuse_broken_merge` judges a section's save: a load stops at the first file it
+/// cannot parse, so mending that file would bring the next file's problem into view as if this write made it. A read
+/// reports every file at once, so only what the write itself introduces is new.
+fn refuse_worse_read(writing: &Writing, edits: &[git::FileEdit]) -> Result<(), Envelope<Save>> {
+    let (repo, parent) = (&writing.repo, writing.parent.as_str());
+    let shared = config_file::SHARED_DIR;
+    let at = |prefix: &str| config_file::BundleAt::Commit {
+        repo: repo.clone(),
+        commit: writing.seen.clone(),
+        prefix: prefix.to_string(),
+    };
+    // A bundle as this write leaves it, or as it was when this write does not reach it.
+    let read = |prefix: &str, after: bool| {
+        let under = TreeFiles::new(repo, parent, prefix.to_string());
+        if after && prefix == writing.prefix {
+            config_file::read_raw_from(&mut Pending { under, edits })
+        } else {
+            config_file::read_raw_from(&mut { under })
+        }
+    };
+    let named = |prefix: &str, raw: &RawBundle| -> Vec<config_file::ValidationError> {
+        raw.unreadable
+            .iter()
+            .map(|(path, message)| format!("{prefix}/{path}: {message}").into())
+            .collect()
+    };
+    let shared_alone = |after: bool| {
+        let raw = read(shared, after);
+        let mut errors = named(shared, &raw);
+        errors.extend(errors_in(raw.file, &at(shared)));
+        errors
+    };
+    let group = |prefix: &str, after: bool| {
+        let raw = read(prefix, after);
+        let mut errors = named(prefix, &raw);
+        let group_id = group_of(prefix).unwrap_or_default();
+        errors.extend(errors_of_merge(
+            &read(shared, after),
+            at(shared),
+            &raw,
+            at(prefix),
+            group_id,
+        ));
+        errors
+    };
+
+    if writing.prefix != shared {
+        return refuse_worse(group(&writing.prefix, true), group(&writing.prefix, false));
+    }
+    refuse_worse(shared_alone(true), shared_alone(false))?;
+    // The group list is unreadable, so there is nothing more to check against, as for `refuse_broken_merge`.
+    let groups = smeltr::leader::tree::groups_at(repo, parent).unwrap_or_default();
+    for id in groups {
+        let Ok(prefix) = config_file::group_subtree(&id) else {
+            continue;
+        };
+        // Named, because on a `shared/` write the group that breaks is not the one being edited.
+        refuse_worse(group(&prefix, true), group(&prefix, false)).map_err(|mut response| {
+            for e in &mut response.errors {
+                e.message = format!("worker group {id:?}: {}", e.message);
+            }
+            response
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
