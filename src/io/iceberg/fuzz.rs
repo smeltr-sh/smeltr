@@ -144,6 +144,8 @@ const COVERED: &[&str] = &[
     "lacked nested",
     "lacked default",
     "lacked required default",
+    "unknown typed",
+    "unknown typed refused",
     "lacked default on a valueless field",
     "partition on a valueless field",
     "default partition on a valueless field",
@@ -1274,7 +1276,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut unknowns = Rng::seeded(seed.rotate_left(29));
     // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     // reached before the move existed.
-    let mut apart = Rng::seeded(seed.rotate_left(29));
+    let mut apart = Rng::seeded(seed.rotate_left(23));
+    // The stream that draws an `unknown` column the record writes, apart from the seed's other draws.
+    let mut typing = Rng::seeded(seed.rotate_left(31));
+    // The earlier table's column that the record writes and the table holds as `unknown`.
+    let mut typed: Option<&str> = None;
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
     for _ in 0..1 + rng.below(5) {
@@ -1549,6 +1555,28 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push(format!("partition narrowed {to}"));
             }
         }
+        // As another engine made it: a column the record writes that the table holds as `unknown`, which takes the
+        // record's type.
+        let held = |name: &str| !narrow.keys().any(|k| k == name || k.starts_with(&format!("{name}.")));
+        let candidates: Vec<&str> = (earlier.iter())
+            .filter(|(name, kind)| *kind != "null" && held(name))
+            .map(|(name, _)| *name)
+            .collect();
+        if version_3 && evolution_refused.is_none() && !candidates.is_empty() && typing.chance(2) {
+            let name = *typing.pick(&candidates);
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let current = table.current_schema_id;
+            let schema = (table.schemas.iter_mut())
+                .find(|s| s.schema_id == current)
+                .ok_or("the earlier table has no current schema")?;
+            let field = (schema.fields.iter_mut())
+                .find(|f| f.name == name)
+                .ok_or(format!("the earlier table has no {name}"))?;
+            field.field_type = Type::Primitive(Primitive::Other("unknown".into()));
+            typed = Some(name);
+            evolve_needed = true;
+        }
         // As another engine evolved it: a column the record does not write, and one in a struct it does. Always at
         // version 3, which so few seeds reach that a draw can miss one of its types.
         if version_3 || rng.chance(2) {
@@ -1789,6 +1817,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));
                 }
                 reached.push(why.into());
+                if typed.is_some() && why == "evolve schema refused" {
+                    reached.push("unknown typed refused".into());
+                }
                 let fake = fake.lock();
                 if fake.table.as_ref().is_some_and(|t| t.current_snapshot().is_some()) {
                     return Err(format!("a refused writer committed: {e:?}"));
@@ -1803,6 +1834,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type, or \
              a table it may not change: {refused_change:?}"
         ));
+    }
+    if typed.is_some() {
+        reached.push("unknown typed".into());
     }
     if writers == 2 {
         reached.push("writers 2".into());
