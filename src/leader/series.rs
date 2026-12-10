@@ -25,7 +25,7 @@
 //! expires. A bucket nothing landed in is a bucket with no row: there is nothing to promote and nothing to delete, so
 //! an outage reads as absent rather than as a zero.
 
-use crate::core::time::millis;
+use crate::core::time::{DateTime, millis};
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -975,14 +975,14 @@ impl RegistryStore {
     // -- fact clock -----------------------------------------------------------
 
     /// Mirrors one call to `registry::Registry::observe_facts`: `removed` facts are no longer active, so they move
-    /// to `fact_history` as having ended at `now_ms`; `inserted` are newly active and are stamped `now_ms` -- but
+    /// to `fact_history` as having ended at `now`; `inserted` are newly active and are stamped `now` -- but
     /// only if nothing is there yet, so a fact this call already knows the true start of (loaded at open, or
     /// inserted on an earlier call) keeps it.
     pub(crate) fn sync_fact_clock(
         &self,
         removed: &[(String, String)],
         inserted: &[(String, String)],
-        now_ms: i64,
+        now: DateTime,
     ) -> Result<(), StoreError> {
         if removed.is_empty() && inserted.is_empty() {
             return Ok(());
@@ -992,7 +992,7 @@ impl RegistryStore {
             conn.execute(
                 "INSERT OR IGNORE INTO fact_history (entry, subject, started_ms, ended_ms, reason) \
                  SELECT entry, subject, started_ms, ?3, reason FROM fact_clock WHERE entry = ?1 AND subject = ?2",
-                params![entry, subject, now_ms],
+                params![entry, subject, now.as_millis()],
             )?;
             conn.execute(
                 "DELETE FROM fact_clock WHERE entry = ?1 AND subject = ?2",
@@ -1002,7 +1002,7 @@ impl RegistryStore {
         for (entry, subject) in inserted {
             conn.execute(
                 "INSERT OR IGNORE INTO fact_clock (entry, subject, started_ms) VALUES (?1, ?2, ?3)",
-                params![entry, subject, now_ms],
+                params![entry, subject, now.as_millis()],
             )?;
         }
         Ok(())
@@ -1886,14 +1886,14 @@ impl RegistryStore {
     /// `maintain`, throttled to once per fine bucket -- the cadence data actually arrives at, so rollup never falls
     /// behind ingestion but also never runs more than data justifies. Failure is reported and dropped: a heartbeat
     /// must not fail because housekeeping did.
-    pub(crate) fn maybe_maintain(&self, now_ms: i64) {
+    pub(crate) fn maybe_maintain(&self, now: DateTime) {
         let due = self.next_maintenance_due_ms.load(Ordering::Relaxed);
-        if now_ms < due {
+        if now.as_millis() < due {
             return;
         }
         self.next_maintenance_due_ms
-            .store(now_ms + Tier::TenSeconds.bucket_ms(), Ordering::Relaxed);
-        if let Err(e) = self.maintain(now_ms) {
+            .store(now.as_millis() + Tier::TenSeconds.bucket_ms(), Ordering::Relaxed);
+        if let Err(e) = self.maintain(now.as_millis()) {
             tracing::warn!(
                 name: "maintenance_failed", target: "status",
                 error = %e,
@@ -4800,7 +4800,11 @@ mod tests {
     fn fact_clock_sync_inserts_new_and_removes_gone_facts() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(
+                &[],
+                &[("sourceBlocked".to_string(), "7".to_string())],
+                DateTime::from_millis(1_000),
+            )
             .unwrap();
         assert_eq!(
             store.load_fact_clock().unwrap(),
@@ -4808,7 +4812,11 @@ mod tests {
         );
 
         store
-            .sync_fact_clock(&[("sourceBlocked".to_string(), "7".to_string())], &[], 2_000)
+            .sync_fact_clock(
+                &[("sourceBlocked".to_string(), "7".to_string())],
+                &[],
+                DateTime::from_millis(2_000),
+            )
             .unwrap();
         assert!(store.load_fact_clock().unwrap().is_empty());
     }
@@ -4817,9 +4825,15 @@ mod tests {
     fn a_fact_that_ends_is_kept_with_its_span_until_the_last_tier_forgets_it() {
         let store = memory_store();
         let fact = || vec![("destinationRefusing".to_string(), "7".to_string())];
-        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
-        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
-        store.sync_fact_clock(&[], &fact(), 3_000).unwrap();
+        store
+            .sync_fact_clock(&[], &fact(), DateTime::from_millis(1_000))
+            .unwrap();
+        store
+            .sync_fact_clock(&fact(), &[], DateTime::from_millis(2_000))
+            .unwrap();
+        store
+            .sync_fact_clock(&[], &fact(), DateTime::from_millis(3_000))
+            .unwrap();
 
         let span = |started_ms, ended_ms| FactSpan {
             entry: "destinationRefusing".to_string(),
@@ -4859,7 +4873,9 @@ mod tests {
         let fact = || vec![("sourceRowsBelow".to_string(), "7".to_string())];
         let reason = |r: &str| [("sourceRowsBelow".to_string(), "7".to_string(), r.to_string())];
         store.keep_reasons(&reason("before")).unwrap();
-        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
+        store
+            .sync_fact_clock(&[], &fact(), DateTime::from_millis(1_000))
+            .unwrap();
         store.keep_reasons(&reason("first")).unwrap();
         store.keep_reasons(&reason("second")).unwrap();
         let reasons = |store: &RegistryStore| -> Vec<Option<String>> {
@@ -4871,7 +4887,9 @@ mod tests {
             [Some("first".to_string())],
             "kept once, while it holds"
         );
-        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        store
+            .sync_fact_clock(&fact(), &[], DateTime::from_millis(2_000))
+            .unwrap();
         assert_eq!(reasons(&store), [Some("first".to_string())], "and when it ended");
     }
 
@@ -4879,8 +4897,12 @@ mod tests {
     fn a_warning_about_a_source_is_kept_a_year() {
         let store = memory_store();
         let fact = || vec![("sourceBlocked".to_string(), "7".to_string())];
-        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
-        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        store
+            .sync_fact_clock(&[], &fact(), DateTime::from_millis(1_000))
+            .unwrap();
+        store
+            .sync_fact_clock(&fact(), &[], DateTime::from_millis(2_000))
+            .unwrap();
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
         assert_eq!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().len(), 1);
         store.maintain(2_000 + YEAR_MS + 1).unwrap();
@@ -4896,8 +4918,12 @@ mod tests {
                 "7".to_string(),
             )]
         };
-        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
-        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        store
+            .sync_fact_clock(&[], &fact(), DateTime::from_millis(1_000))
+            .unwrap();
+        store
+            .sync_fact_clock(&fact(), &[], DateTime::from_millis(2_000))
+            .unwrap();
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
         assert_eq!(store.facts_started(&fact()[0].0, 1_000).unwrap(), ["7"]);
         store.maintain(2_000 + YEAR_MS + 1).unwrap();
@@ -4948,11 +4974,19 @@ mod tests {
     fn fact_clock_sync_does_not_overwrite_an_existing_start() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(
+                &[],
+                &[("sourceBlocked".to_string(), "7".to_string())],
+                DateTime::from_millis(1_000),
+            )
             .unwrap();
         // Inserted again, as `Registry::observe_facts` would while the fact is still active.
         store
-            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 9_000)
+            .sync_fact_clock(
+                &[],
+                &[("sourceBlocked".to_string(), "7".to_string())],
+                DateTime::from_millis(9_000),
+            )
             .unwrap();
         assert_eq!(store.load_fact_clock().unwrap()[0].2, 1_000);
     }
@@ -4964,7 +4998,11 @@ mod tests {
             let store = RegistryStore::open(&path).unwrap();
             store.record_delta("smeltr_rows_polled_total", "k", 0, 5.0).unwrap();
             store
-                .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
+                .sync_fact_clock(
+                    &[],
+                    &[("sourceBlocked".to_string(), "7".to_string())],
+                    DateTime::from_millis(1_000),
+                )
                 .unwrap();
         }
         let store = RegistryStore::open(&path).unwrap();

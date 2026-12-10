@@ -256,7 +256,7 @@ pub async fn start(
         Ok(message) => message,
         Err(refused) => return *refused,
     };
-    let at = now_millis();
+    let at = now_millis().as_millis();
     let conversation = ConversationRecord {
         id: format!("c_{}", smeltr::leader::auth::generate_secret().split_at(24).0),
         user_id: actor.id.clone(),
@@ -543,7 +543,7 @@ impl Host for Turned {
         let (slot, store, id) = (self.slot.clone(), self.auth.store.clone(), self.conversation.clone());
         let kept = blocking(move || {
             let mut run = hold(&slot);
-            let kept = store.append_turn(&id, &text, now_millis())?;
+            let kept = store.append_turn(&id, &text, now_millis().as_millis())?;
             // What was being written is now among the turns.
             if let Some(run) = run.as_mut() {
                 run.writing.clear();
@@ -937,7 +937,7 @@ pub async fn sweep(auth: Auth) {
         let store = auth.store.clone();
         let swept = blocking(move || {
             let days = Settings::read(store.as_ref())?.keep_days;
-            store.delete_conversations_untouched_since(now_millis() - i64::from(days) * 24 * 60 * 60 * 1000)
+            store.delete_conversations_untouched_since(now_millis().as_millis() - i64::from(days) * 24 * 60 * 60 * 1000)
         })
         .await;
         match swept {

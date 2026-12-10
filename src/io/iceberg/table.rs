@@ -971,7 +971,7 @@ impl IcebergCommitter {
             snapshot_id,
             parent_snapshot_id: parent.map(|p| p.snapshot_id),
             sequence_number,
-            timestamp_ms: now_millis(),
+            timestamp_ms: now_millis().as_millis(),
             manifest_list: self.meta.uri(&list_name),
             summary: summary(files, &entries, parent),
             schema_id: Some(self.schema.schema_id),

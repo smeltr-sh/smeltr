@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 
-use smeltr::core::time::now_millis;
+use smeltr::core::time::{DateTime, now_millis};
 use smeltr::leader::certificates::{CertificateRequest, NewCertificate};
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::resolver::Resolver;
@@ -161,13 +161,15 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
     let rotation = tls::rotation(&serving.dir)?;
     let unserved = tls::unserved(&serving.dir);
     let workers = match &rotation {
-        Some(state) => {
-            smeltr::leader::registry::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
-                .await?
-                .into_iter()
-                .map(|(id, holds_incoming)| RotationWorkerDto { id, holds_incoming })
-                .collect()
-        }
+        Some(state) => smeltr::leader::registry::rotation_workers(
+            &serving.leader,
+            &state.incoming,
+            DateTime::from_millis(state.started_millis),
+        )
+        .await?
+        .into_iter()
+        .map(|(id, holds_incoming)| RotationWorkerDto { id, holds_incoming })
+        .collect(),
         None => Vec::new(),
     };
     Ok(CertificatesDto {
@@ -190,7 +192,7 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
                     incoming: tls::describe(state.incoming_pem.as_bytes(), "the incoming authority")?,
                     started_millis: state.started_millis,
                     deadline_millis: state.deadline_millis,
-                    latest_deadline_millis: tls::latest_deadline(&serving.dir, &state)?,
+                    latest_deadline_millis: tls::latest_deadline(&serving.dir, &state)?.as_millis(),
                     installs: state.installs,
                     source: acme::incoming(&state),
                     not_following: serving.leader.registry.not_taking_authority(),
@@ -380,10 +382,10 @@ async fn serve_newest(
     record(&state.auth, actor, subject.0, &subject.1).await;
 
     if rotates {
-        let now_ms = now_millis();
+        let now = now_millis();
         // The socket is untouched: what is served has not moved, and the intent that did is what `/api/worker/authority`
         // and the heartbeat read afresh. A fleet with nobody in it to wait for cuts over on the next read.
-        tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, &required, now_ms)
+        tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, &required, now)
             .map_err(Refusal::conflict)?;
         return Ok(());
     }
@@ -415,8 +417,8 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
 /// One pass of [`keep_renewed`] over the certificates this leader issued.
 async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
     let _ordered = state.auth.settings_writes.lock().await;
-    let now_ms = now_millis();
-    let tried = match smeltr::leader::certificates::renew_issued(&state.leader, now_ms).await {
+    let now = now_millis();
+    let tried = match smeltr::leader::certificates::renew_issued(&state.leader, now).await {
         Ok(tried) => tried,
         Err(e) => {
             tracing::warn!(name: "renewal_failed", target: "certificates", error = %e, "could not read the certificates to renew");
@@ -584,15 +586,15 @@ async fn begin_rotation(
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
     record(&state.auth, &actor, "authority-rotation-begun", &current).await;
-    let now_ms = now_millis();
-    let deadline = now_ms + req.wait_hours * 60 * 60 * 1000;
+    let now = now_millis();
+    let deadline = now + Duration::from_secs(req.wait_hours.unsigned_abs() * 60 * 60);
     // Older GUI builds did not send this field. Keep their established
     // configured lifetime rather than turning a UI addition into an API break.
     let authority_validity = req
         .authority_validity_days
         .map(|days| std::time::Duration::from_secs(days as u64 * 24 * 60 * 60))
         .unwrap_or(serving.validity);
-    match tls::begin_rotation(&serving.dir, authority_validity, deadline, now_ms) {
+    match tls::begin_rotation(&serving.dir, authority_validity, deadline, now) {
         // The socket is untouched: what is served has not moved, and the file that did is the one `/api/worker/authority`
         // and the heartbeat read afresh.
         Ok(_) => answer(&state).await,
@@ -657,12 +659,12 @@ async fn move_deadline(
         Err(response) => return *response,
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    let now_ms = now_millis();
-    if let Err(e) = tls::deadline_may_move(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
+    let (now, deadline) = (now_millis(), DateTime::from_millis(req.deadline_millis));
+    if let Err(e) = tls::deadline_may_move(&serving.dir, &req.incoming, deadline, now) {
         return refused(e);
     }
     record(&state.auth, &actor, "authority-cutover-moved", &req.incoming).await;
-    if let Err(e) = tls::set_deadline(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
+    if let Err(e) = tls::set_deadline(&serving.dir, &req.incoming, deadline, now) {
         return refused(e);
     }
     answer(&state).await

@@ -258,7 +258,7 @@ pub(crate) async fn get_series(
         return Err(Refusal::unavailable("this leader keeps no series"));
     };
     let sees = |group: &str| access.allows(group, access::Level::Viewer);
-    match answer(store, &query, sees, now_millis()) {
+    match answer(store, &query, sees, now_millis().as_millis()) {
         Ok(Ok(answer)) => Ok(Envelope::ok(answer)),
         Ok(Err(why)) => Err(Refusal::bad_request(why)),
         Err(e) => Err(Refusal::internal(e.to_string())),

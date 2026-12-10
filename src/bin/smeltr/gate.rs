@@ -374,7 +374,7 @@ async fn admit(
 /// them.
 async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Actor, Access), Box<Response>> {
     let store = auth.store.clone();
-    let now = now_millis();
+    let now = now_millis().as_millis();
     let looked_up = blocking(move || {
         let Some(presented) = store.api_key_by_hash(&hash_secret(&key))? else {
             return Ok(None);
@@ -1210,7 +1210,12 @@ mod tests {
                 .create_key_account(account, &[ADMINISTRATOR.to_string()], &created)
                 .unwrap();
             let expired = key_of(store.as_ref(), "u_int", "key_1", Some(1));
-            let current = key_of(store.as_ref(), "u_int", "key_2", Some(now_millis() + 60_000));
+            let current = key_of(
+                store.as_ref(),
+                "u_int",
+                "key_2",
+                Some(now_millis().as_millis() + 60_000),
+            );
             let direct = serve(auth(store.clone())).await;
 
             assert_eq!(ask_with_key(direct, &expired, "GET", "/api/accounts").await, 403);

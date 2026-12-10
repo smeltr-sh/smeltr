@@ -118,7 +118,7 @@ pub async fn create_key(
     }
     let key = tokens::generate_secret();
     let key_id = format!("key_{}", &tokens::generate_secret()[..24]);
-    let created_at = now_millis();
+    let created_at = now_millis().as_millis();
     let expires_at = request
         .expires_in_days
         .map(|days| created_at + i64::from(days) * DAY_MILLIS);
@@ -170,7 +170,7 @@ pub async fn revoke_key(
     let event = accounts::event_for(&actor, "key-revoke", &key_id, "ok");
     let store = auth.store.clone();
     let (target, revoked) = (id.clone(), key_id.clone());
-    match store_call(move || store.revoke_api_key(&target, &revoked, now_millis(), &event)).await {
+    match store_call(move || store.revoke_api_key(&target, &revoked, now_millis().as_millis(), &event)).await {
         Ok(true) => Envelope::done().into_response(),
         Ok(false) => {
             accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;

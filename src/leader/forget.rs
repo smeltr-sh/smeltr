@@ -18,14 +18,13 @@
 //! A revoked worker is never forgotten: revoking it is an operator saying it stays out, and a forgotten worker's
 //! credential is one it could enroll past with the enrollment code it still holds.
 
-use crate::core::time::millis;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
 
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::{Actor, Store, WorkerCredentialRecord, WorkerKind};
@@ -120,8 +119,8 @@ pub(crate) async fn free_holds(state: &AppState, worker_id: &str) {
 /// A worker the registry holds rows for and the roster does not know is forgotten on the same terms. The one way
 /// there is a heartbeat already past the gate when its worker was forgotten, and nothing else would ever remove
 /// what it wrote.
-pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
-    if !state.registry.sweep_due(now_ms, LOOK_EVERY) {
+pub(crate) async fn sweep(state: &AppState, now: DateTime) {
+    if !state.registry.sweep_due(now, LOOK_EVERY) {
         return;
     }
     let _pass = tracing::trace_span!(target: "heartbeats", "a background pass", task = "forget departed workers");
@@ -144,7 +143,7 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
     let (rostered, unrostered) = gone(
         &credentials,
         &state.registry.snapshot(),
-        now_ms,
+        now,
         forget_after,
         state.registry.up_for(),
     );
@@ -184,7 +183,7 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
     }
 }
 
-/// Which workers are gone, as of `now_ms`: the ephemeral, unrevoked workers of `credentials` silent longer than
+/// Which workers are gone, as of `now`: the ephemeral, unrevoked workers of `credentials` silent longer than
 /// `forget_after`, and the workers `snapshot` holds rows for that `credentials` does not name, silent as long.
 ///
 /// A worker's silence is its freshest row's age. One never heard from has been silent since it enrolled. Neither
@@ -192,16 +191,14 @@ pub(crate) async fn sweep(state: &AppState, now_ms: i64) {
 fn gone(
     credentials: &[WorkerCredentialRecord],
     snapshot: &[ThreadHealth],
-    now_ms: i64,
+    now: DateTime,
     forget_after: Duration,
     up_for: Duration,
 ) -> (Vec<String>, Vec<String>) {
-    let forget_after_ms = millis(forget_after);
-    let up_ms = i64::try_from(up_for.as_millis()).unwrap_or(i64::MAX);
-    let silent_too_long = |silent_ms: i64| silent_ms.min(up_ms) > forget_after_ms;
-    let mut silent_for: HashMap<&str, i64> = HashMap::new();
+    let silent_too_long = |silent: Duration| silent.min(up_for) > forget_after;
+    let mut silent_for: HashMap<&str, Duration> = HashMap::new();
     for thread in snapshot {
-        let ago = thread.last_seen_millis_ago as i64;
+        let ago = Duration::from_millis(thread.last_seen_millis_ago);
         silent_for
             .entry(thread.worker_id.as_str())
             .and_modify(|held| *held = (*held).min(ago))
@@ -213,7 +210,9 @@ fn gone(
         .filter(|c| c.kind == WorkerKind::Ephemeral && !c.revoked)
         .filter(|c| match silent_for.get(c.worker_id.as_str()) {
             Some(ago) => silent_too_long(*ago),
-            None => c.enrolled_at.is_some_and(|at| silent_too_long(now_ms - at)),
+            None => c
+                .enrolled_at
+                .is_some_and(|at| silent_too_long(now.since(DateTime::from_millis(at)))),
         })
         .map(|c| c.worker_id.clone())
         .collect();
@@ -325,8 +324,8 @@ pub(crate) async fn remove_worker(
         Err(e) => return Envelope::refused(e),
     }
     let id = worker_id.clone();
-    let now_ms = now_millis();
-    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
+    let now = now_millis();
+    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now, Some(&event))).await {
         Ok(true) => {
             tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
             state.registry.forget_worker(&worker_id);
@@ -428,7 +427,13 @@ mod tests {
             row("vm-gone", "t0", ELEVEN_MINUTES),
             row("pod-revoked", "t0", ELEVEN_MINUTES),
         ];
-        let (rostered, unrostered) = gone(&credentials, &snapshot, NOW, TEN_MINUTES, UP_A_DAY);
+        let (rostered, unrostered) = gone(
+            &credentials,
+            &snapshot,
+            DateTime::from_millis(NOW),
+            TEN_MINUTES,
+            UP_A_DAY,
+        );
         assert_eq!(rostered, ["pod-gone"]);
         assert!(unrostered.is_empty());
     }
@@ -445,7 +450,7 @@ mod tests {
                 ..worker("pod-unknown", WorkerKind::Ephemeral, false, 0)
             },
         ];
-        let (rostered, _) = gone(&credentials, &[], NOW, TEN_MINUTES, UP_A_DAY);
+        let (rostered, _) = gone(&credentials, &[], DateTime::from_millis(NOW), TEN_MINUTES, UP_A_DAY);
         assert_eq!(rostered, ["pod-long-ago"], "one with no enrollment date is left alone");
     }
 
@@ -454,7 +459,7 @@ mod tests {
     #[test]
     fn rows_the_roster_does_not_name_go_on_the_same_terms() {
         let snapshot = [row("forgotten-mid-beat", "t0", ELEVEN_MINUTES), row("new", "t0", 1_000)];
-        let (rostered, unrostered) = gone(&[], &snapshot, NOW, TEN_MINUTES, UP_A_DAY);
+        let (rostered, unrostered) = gone(&[], &snapshot, DateTime::from_millis(NOW), TEN_MINUTES, UP_A_DAY);
         assert!(rostered.is_empty());
         assert_eq!(unrostered, ["forgotten-mid-beat"]);
     }
@@ -472,10 +477,22 @@ mod tests {
             row("unnamed", "t0", ELEVEN_MINUTES),
         ];
 
-        let just_back = gone(&credentials, &snapshot, NOW, TEN_MINUTES, Duration::from_secs(30));
+        let just_back = gone(
+            &credentials,
+            &snapshot,
+            DateTime::from_millis(NOW),
+            TEN_MINUTES,
+            Duration::from_secs(30),
+        );
         assert_eq!(just_back, (Vec::<String>::new(), Vec::<String>::new()));
 
-        let back_long_enough = gone(&credentials, &snapshot, NOW, TEN_MINUTES, ELEVEN_MINUTES_UP);
+        let back_long_enough = gone(
+            &credentials,
+            &snapshot,
+            DateTime::from_millis(NOW),
+            TEN_MINUTES,
+            ELEVEN_MINUTES_UP,
+        );
         assert_eq!(
             back_long_enough,
             (

@@ -553,7 +553,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::Is(&flow.nonce),
-        now_secs: now_millis() / 1000,
+        now_secs: now_millis().as_millis() / 1000,
     };
     let claims = match auth
         .oidc
@@ -604,7 +604,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
                 groups: &groups,
                 login: login.as_deref(),
                 new_id: &new_id,
-                at: now_millis(),
+                at: now_millis().as_millis(),
             },
             &created,
         )
@@ -747,7 +747,7 @@ async fn refreshed_one(
         issuer: &settings.issuer,
         client_id: &settings.client_id,
         nonce: oidc::Nonce::AbsentOr(&d.grant.nonce),
-        now_secs: now_millis() / 1000,
+        now_secs: now_millis().as_millis() / 1000,
     };
     let claims = match auth
         .oidc

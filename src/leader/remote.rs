@@ -12,8 +12,7 @@
 //!
 //! The remote's credential is a leader setting sealed under the secrets key, and never in a bundle.
 
-use crate::core::time::millis;
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -898,7 +897,7 @@ impl Syncing {
     /// The remote took `head` on its `main` and the leader runs it, as a successful sync would leave things.
     pub fn heard(&self, head: &str) {
         *self.state.lock() = SyncState {
-            synced_at: Some(now_millis()),
+            synced_at: Some(now_millis().as_millis()),
             remote_head: Some(head.to_string()),
             failure: None,
         };
@@ -924,7 +923,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
         // Retention runs where files arrive, as it does after an upload.
         super::prune_lookups(state).await;
     }
-    let now = now_millis();
+    let now = now_millis().as_millis();
     let mut held = state.remote.state.lock();
     match synced {
         Ok(head) => {
@@ -1029,7 +1028,7 @@ pub async fn push_saves(state: AppState) {
                 continue;
             }
         };
-        let retry = millis(remote.poll.unwrap_or(DEFAULT_POLL));
+        let retry = remote.poll.unwrap_or(DEFAULT_POLL);
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
         let now = now_millis();
@@ -1056,14 +1055,14 @@ fn scan_failed(failing: &mut crate::logs::Relog, why: String) {
 }
 
 /// Push every branch whose tip is not what the leader last pushed, and delete on the host each one deleted here.
-/// A branch that failed at the same tip waits `retry` millis, or, refused, until it is overwritten or saved again.
+/// A branch that failed at the same tip waits `retry`, or, refused, until it is overwritten or saved again.
 /// Answers what is still not on the host.
 pub fn push_all(
     repo: &Path,
     remote: &Remote,
     failures: &std::collections::HashMap<String, PushFailure>,
-    now: i64,
-    retry: i64,
+    now: DateTime,
+    retry: Duration,
 ) -> Result<std::collections::HashMap<String, PushFailure>, String> {
     let local = git::branch_tips(repo).map_err(|e| e.message)?;
     let pushed = git::host_branches(repo).map_err(|e| e.message)?;
@@ -1078,7 +1077,7 @@ pub fn push_all(
             continue;
         }
         if let Some(failed) = failures.get(branch).filter(|f| f.tip.as_ref() == tip)
-            && (failed.refused || now - failed.at < retry)
+            && (failed.refused || now.since(DateTime::from_millis(failed.at)) < retry)
         {
             still.insert(branch.clone(), failed.clone());
             continue;
@@ -1089,7 +1088,7 @@ pub fn push_all(
             message,
             refused,
             host_tip,
-            at: now,
+            at: now.as_millis(),
         };
         // A push failing the way the last try did is the same failure, logged once, not once per retry.
         let not_pushed = |message: String| match failures.get(branch) {
@@ -1219,7 +1218,7 @@ pub(crate) async fn overwrite(
                 message: refused_push(&branch),
                 refused: true,
                 host_tip,
-                at: now_millis(),
+                at: now_millis().as_millis(),
             };
             state.remote.pushes.lock().insert(branch.clone(), failed);
             Envelope::refused(Refusal::conflict(format!(
@@ -2034,7 +2033,13 @@ mod tests {
             &[("groups/standalone/system.json", br#"{"version":1,"x":1}"#)],
         );
         assert_eq!(
-            push_all(&repo, &host.remote(), &HashMap::new(), 0, 0),
+            push_all(
+                &repo,
+                &host.remote(),
+                &HashMap::new(),
+                DateTime::from_millis(0),
+                Duration::from_millis(0)
+            ),
             Ok(HashMap::new())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(first));
@@ -2045,7 +2050,13 @@ mod tests {
             &[("groups/standalone/system.json", br#"{"version":1,"x":2}"#)],
         );
         assert_eq!(
-            push_all(&repo, &host.remote(), &HashMap::new(), 0, 0),
+            push_all(
+                &repo,
+                &host.remote(),
+                &HashMap::new(),
+                DateTime::from_millis(0),
+                Duration::from_millis(0)
+            ),
             Ok(HashMap::new())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(second));
@@ -2053,7 +2064,13 @@ mod tests {
         // Deleted here, deleted there.
         git::delete_branch(repo.parent().unwrap().parent().unwrap(), "al/fix", None).unwrap();
         assert_eq!(
-            push_all(&repo, &host.remote(), &HashMap::new(), 0, 0),
+            push_all(
+                &repo,
+                &host.remote(),
+                &HashMap::new(),
+                DateTime::from_millis(0),
+                Duration::from_millis(0)
+            ),
             Ok(HashMap::new())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), None);
@@ -2708,7 +2725,14 @@ mod tests {
             "al/fix",
             &[("groups/standalone/system.json", br#"{"version":1,"x":1}"#)],
         );
-        push_all(&repo, &host.remote(), &HashMap::new(), 0, 0).unwrap();
+        push_all(
+            &repo,
+            &host.remote(),
+            &HashMap::new(),
+            DateTime::from_millis(0),
+            Duration::from_millis(0),
+        )
+        .unwrap();
         // Someone pushes to the host's branch; then the GUI saves on it.
         let theirs = git::commit_edits(
             &host.repo,
@@ -2730,7 +2754,14 @@ mod tests {
             &[("groups/standalone/system.json", br#"{"version":1,"x":2}"#)],
         );
 
-        let failed = push_all(&repo, &host.remote(), &HashMap::new(), 7, 0).unwrap();
+        let failed = push_all(
+            &repo,
+            &host.remote(),
+            &HashMap::new(),
+            DateTime::from_millis(7),
+            Duration::from_millis(0),
+        )
+        .unwrap();
         let failed = &failed["al/fix"];
         assert!(failed.refused, "{failed:?}");
         assert_eq!(
@@ -2748,8 +2779,8 @@ mod tests {
             &repo,
             &host.remote(),
             &HashMap::from([("al/fix".to_string(), failed.clone())]),
-            i64::MAX,
-            0,
+            DateTime::from_millis(i64::MAX),
+            Duration::from_millis(0),
         );
         assert_eq!(again.unwrap()["al/fix"], *failed);
 
@@ -2783,13 +2814,27 @@ mod tests {
         );
         let mut down = host.remote();
         down.url = "http://127.0.0.1:9/host.git".to_string();
-        let failed = push_all(&repo, &down, &HashMap::new(), 1_000, 60_000).unwrap();
+        let failed = push_all(
+            &repo,
+            &down,
+            &HashMap::new(),
+            DateTime::from_millis(1_000),
+            Duration::from_millis(60_000),
+        )
+        .unwrap();
         assert!(!failed["al/fix"].refused);
         assert_eq!(failed["al/fix"].tip.as_deref(), Some(tip.as_str()));
 
         // Tried again once the retry is due and failing the same way: the same failure, not logged again.
         let said = crate::logs::said(|| {
-            let again = push_all(&repo, &down, &failed, 61_000, 60_000).unwrap();
+            let again = push_all(
+                &repo,
+                &down,
+                &failed,
+                DateTime::from_millis(61_000),
+                Duration::from_millis(60_000),
+            )
+            .unwrap();
             assert_eq!(again["al/fix"].message, failed["al/fix"].message);
             assert_eq!(again["al/fix"].at, 61_000);
         });
@@ -2801,9 +2846,25 @@ mod tests {
         );
 
         // Not tried again before the retry is due, then pushed once it is.
-        assert_eq!(push_all(&repo, &host.remote(), &failed, 2_000, 60_000).unwrap(), failed);
         assert_eq!(
-            push_all(&repo, &host.remote(), &failed, 61_000, 60_000),
+            push_all(
+                &repo,
+                &host.remote(),
+                &failed,
+                DateTime::from_millis(2_000),
+                Duration::from_millis(60_000)
+            )
+            .unwrap(),
+            failed
+        );
+        assert_eq!(
+            push_all(
+                &repo,
+                &host.remote(),
+                &failed,
+                DateTime::from_millis(61_000),
+                Duration::from_millis(60_000)
+            ),
             Ok(HashMap::new())
         );
         assert_eq!(git::branch_tip(&host.repo, "al/fix"), Some(tip));
@@ -2836,7 +2897,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            push_all(&repo, &host.remote(), &HashMap::new(), 0, 0),
+            push_all(
+                &repo,
+                &host.remote(),
+                &HashMap::new(),
+                DateTime::from_millis(0),
+                Duration::from_millis(0)
+            ),
             Ok(HashMap::new())
         );
         assert_eq!(host.lfs.lock().get(&oid).map(Vec::as_slice), Some(CITIES));

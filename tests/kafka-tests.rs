@@ -2093,7 +2093,7 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         ],
     );
     std::thread::sleep(CLOCK_MOVES);
-    let at = now_millis();
+    let at = now_millis().as_millis();
     std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
 
@@ -2222,7 +2222,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
     std::thread::sleep(CLOCK_MOVES);
-    let now = now_millis();
+    let now = now_millis().as_millis();
     config.start = StartPosition::Timestamp(now);
     config.deployed_at = now / 1000;
 

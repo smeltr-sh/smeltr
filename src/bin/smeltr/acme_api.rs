@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
-use smeltr::core::time::now_millis;
+use smeltr::core::time::{DateTime, now_millis};
 use smeltr::leader::envelope::Envelope;
 use smeltr::leader::store::{Actor, SecretSave};
 use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
@@ -123,7 +123,10 @@ async fn read(state: &Acme) -> Result<AcmeDto, String> {
             .tls
             .as_ref()
             .and_then(|serving| serving.ordering.progress.now())
-            .map(|(step, since_millis)| OrderingDto { step, since_millis }),
+            .map(|(step, since)| OrderingDto {
+                step,
+                since_millis: since.as_millis(),
+            }),
     })
 }
 
@@ -374,18 +377,18 @@ async fn run(
     required: &[String],
     serve: bool,
 ) -> Result<(), String> {
-    let now_ms = now_millis();
+    let now = now_millis();
     tracing::info!(name: "order_started", target: "certificates", names = %settings.names.join(","), challenge = settings.challenge.as_str(), "ordering a certificate");
     let progress = &serving.ordering.progress;
     let _cleared = Cleared(progress);
     progress.set(acme::Step::Account);
-    let mut outcome = order_once(auth, serving, settings, actor, required, serve, now_ms).await;
+    let mut outcome = order_once(auth, serving, settings, actor, required, serve, now).await;
     if outcome.is_ok() {
         tracing::info!(name: "order_issued", target: "certificates", names = %settings.names.join(","), "the certificate authority issued a certificate");
     }
     if let Err(e) = &outcome {
         let _writes = settings_writes(auth, progress).await;
-        if let Err(e) = acme::failed(&serving.dir, now_ms, &settings.directory, e) {
+        if let Err(e) = acme::failed(&serving.dir, now, &settings.directory, e) {
             outcome = Err(e);
         }
     }
@@ -399,7 +402,7 @@ async fn order_once(
     actor: &Actor,
     required: &[String],
     serve: bool,
-    now_ms: i64,
+    now: DateTime,
 ) -> Result<(), String> {
     let progress = &serving.ordering.progress;
     let issuer = acme::Directory::new(settings.clone(), &serving.dir).reporting(progress.clone());
@@ -415,11 +418,11 @@ async fn order_once(
     // What is served may have moved while the authority took its time; asked again where nothing else moves it.
     let _writes = settings_writes(auth, progress).await;
     progress.set(acme::Step::Installing);
-    let now = self::settings(auth).await?;
-    if !now.enabled {
+    let live = self::settings(auth).await?;
+    if !live.enabled {
         return Err(TURNED_OFF.to_string());
     }
-    if (&now.names, &now.directory, now.challenge) != (&settings.names, &settings.directory, settings.challenge) {
+    if (&live.names, &live.directory, live.challenge) != (&settings.names, &settings.directory, settings.challenge) {
         return Err(SETTINGS_MOVED.to_string());
     }
     acme::against_served(&serving.dir, &mut issued)?;
@@ -442,11 +445,11 @@ async fn order_once(
         .map_err(|e| e.to_string())??;
     // At once under the root in force, else as the rotation a certificate under another root begins.
     if issued.rotates {
-        tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, required, now_ms)?;
+        tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, required, now)?;
     } else if serve {
         tls::serve(&serving.dir, &entry, &serving.names, required)?;
     }
-    acme::succeeded(&serving.dir, settings, &issued, now_ms)?;
+    acme::succeeded(&serving.dir, settings, &issued, now)?;
     if serve && !issued.rotates {
         certificates_api::reload_socket(serving)?;
     }
@@ -474,9 +477,9 @@ pub(crate) async fn renew_if_due(auth: &Auth, serving: &Arc<Tls>) {
     let Ok(_one) = serving.ordering.one.clone().try_lock_owned() else {
         return;
     };
-    let now_ms = now_millis();
+    let now = now_millis();
     let (due, served) = match (acme::state(&serving.dir), acme::source(&serving.dir)) {
-        (Ok(state), Ok(source)) => (acme::renews(&state, now_ms), source == acme::Source::Acme),
+        (Ok(state), Ok(source)) => (acme::renews(&state, now), source == acme::Source::Acme),
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(name: "state_unreadable", target: "certificates", error = %e, "could not read what the last order left");
             return;

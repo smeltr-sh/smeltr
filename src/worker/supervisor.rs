@@ -564,7 +564,7 @@ impl Supervisor {
         let mut supervising = self.supervising.lock();
         if supervising.phase.as_deref() != Some(phase) {
             supervising.phase = Some(phase.to_string());
-            supervising.phase_since_ms = Some(now_millis());
+            supervising.phase_since_ms = Some(now_millis().as_millis());
         }
     }
 
@@ -1313,10 +1313,10 @@ impl Supervisor {
             // a heartbeat that fails cancels no discovery.
             if self.contacted() && self.cue_confirms_fetched() {
                 let mut supervising = self.supervising.lock();
-                supervising.attempted_ms = Some(now_millis());
+                supervising.attempted_ms = Some(now_millis().as_millis());
                 supervising.discovered_ms = supervising.attempted_ms;
             } else if self.contacted() {
-                self.supervising.lock().attempted_ms = Some(now_millis());
+                self.supervising.lock().attempted_ms = Some(now_millis().as_millis());
                 let began = std::time::Instant::now();
                 match fetch_deployed(&self.repo_dir, &self.config.leader_url, &self.token, &self.git_roots) {
                     Ok(head) => {
@@ -1335,7 +1335,7 @@ impl Supervisor {
                         // Distinct from having looked: a worker whose fetches all fail keeps trying and learns
                         // nothing, and only one of these two moves while that is true.
                         let mut supervising = self.supervising.lock();
-                        supervising.discovered_ms = Some(now_millis());
+                        supervising.discovered_ms = Some(now_millis().as_millis());
                         supervising.desired_commit = Some(head.clone());
                         drop(supervising);
                         if let Err(e) = merge_packs(&self.repo_dir) {

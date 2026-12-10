@@ -146,7 +146,7 @@ struct Key {
 
 impl Key {
     fn expired(&self) -> bool {
-        self.expires_at.is_some_and(|at| at <= now_millis())
+        self.expires_at.is_some_and(|at| at <= now_millis().as_millis())
     }
 }
 
@@ -631,7 +631,7 @@ fn oidc_sign_in(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
                 groups: &groups,
                 login: Some(&login),
                 new_id: &new_id,
-                at: now_millis(),
+                at: now_millis().as_millis(),
             },
             &created,
         )
@@ -868,7 +868,7 @@ async fn key(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Covera
         let secret = tokens::generate_secret();
         let key_id = format!("key_expired_{}", model.made);
         model.made += 1;
-        let created_at = now_millis() - 2 * DAY_MILLIS;
+        let created_at = now_millis().as_millis() - 2 * DAY_MILLIS;
         let event = accounts::event_for(&Actor::system(), "key-create", &key_id, "ok");
         leader
             .store

@@ -279,7 +279,7 @@ impl Marking {
         let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
         let written = super::blocking(move || -> Result<(), Refusal> {
             let _changing = CHANGING.lock();
-            let now_ms = now_millis();
+            let now_ms = now_millis().as_millis();
             let mut marks = Marks::stored(&state.store).map_err(|cause| {
                 let why = "the stored marks on rows warnings cannot be read, so the change was not made";
                 Refusal::new(cause.status, format!("{why}: {}", cause.message()))
@@ -595,7 +595,7 @@ async fn chart_of(
             return Envelope::ok(throughput::Chart::default());
         };
         let learning = Marks::read(&state.store);
-        let now_ms = now_millis();
+        let now_ms = now_millis().as_millis();
         throughput::chart(
             store,
             throughput::Subject::new(&group, &source, sender.as_ref()),
@@ -619,7 +619,7 @@ async fn past_of(state: AppState, group: String, source: String, sender: Option<
             });
         };
         let answer = || -> Result<throughput::Past, Refusal> {
-            let now_ms = now_millis();
+            let now_ms = now_millis().as_millis();
             let mut past = throughput::past(store, Subject::new(&group, &source, sender.as_ref()), now_ms, &learning)?;
             // At Off the gap never warns, so there is no limit to show.
             if sender.is_none() && learning.presets_of(&group, &source).rows.warns() {

@@ -13,7 +13,7 @@ use axum::extract::State;
 use super::envelope::{Envelope, Refusal};
 use super::store::Actor;
 use super::{AppState, run_store};
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 
 /// Where releases are published: GitHub's list as smeltr.sh serves it, not its "latest". That marker follows the order
 /// releases were published in, so a patch to an older line published after a newer major would take it.
@@ -42,9 +42,9 @@ pub(crate) struct Newer {
     pub(crate) release: String,
     /// Its page on smeltr.sh, which says what it changed.
     pub(crate) url: String,
-    /// When this leader first saw it, unix millis.
+    /// When this leader first saw it.
     #[serde(skip)]
-    pub(crate) since: i64,
+    pub(crate) since: DateTime,
 }
 
 /// What the last check found.
@@ -84,7 +84,7 @@ impl Updates {
     }
 
     /// A check that read the list. A newer release seen before keeps the time it was first seen.
-    fn found(&self, newest: Option<(String, String)>, now: i64) {
+    fn found(&self, newest: Option<(String, String)>, now: DateTime) {
         let mut held = self.held();
         let since = |release: &str| {
             held.0
@@ -103,16 +103,16 @@ impl Updates {
             url,
         });
         held.1 = Some(Checked {
-            checked_at: now,
+            checked_at: now.as_millis(),
             failure: None,
         });
     }
 
     /// A check that did not read the list. What an earlier check found stands: the release is out whether or not
     /// GitHub answered this time.
-    fn failed(&self, why: String, now: i64) {
+    fn failed(&self, why: String, now: DateTime) {
         self.held().1 = Some(Checked {
-            checked_at: now,
+            checked_at: now.as_millis(),
             // At info, not warn: a line at warn raises an issue in Status, and a check that fails is no issue.
             failure: Some(crate::noted!(
                 level: INFO, name: "check_failed", target: "updates",
@@ -339,7 +339,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 updates.wake.notified().await;
-                updates.found(None, 1);
+                updates.found(None, DateTime::from_millis(1));
                 updates.checked.notify_waiters();
             }
         });
@@ -424,10 +424,10 @@ mod tests {
     fn a_newer_release_keeps_when_it_was_first_seen_and_a_failure_keeps_it() {
         let updates = Updates::default();
         let v = |r: &str| Some((r.to_string(), format!("u/{r}")));
-        updates.found(v("1.3.0"), 10);
-        updates.found(v("1.3.0"), 20);
-        assert_eq!(updates.newer().unwrap().since, 10);
-        let seen = crate::logs::said(|| updates.failed("down".into(), 30));
+        updates.found(v("1.3.0"), DateTime::from_millis(10));
+        updates.found(v("1.3.0"), DateTime::from_millis(20));
+        assert_eq!(updates.newer().unwrap().since, DateTime::from_millis(10));
+        let seen = crate::logs::said(|| updates.failed("down".into(), DateTime::from_millis(30)));
         let levels: Vec<_> = seen
             .iter()
             .map(|(level, class, kind, _)| (*level, class.as_str(), kind.as_str()))
@@ -440,9 +440,13 @@ mod tests {
         assert_eq!(updates.newer().unwrap().release, "1.3.0", "the release is still out");
         let checked = updates.last_check().unwrap();
         assert_eq!((checked.checked_at, checked.failure.as_deref()), (30, Some("down")));
-        updates.found(v("1.4.0"), 40);
-        assert_eq!(updates.newer().unwrap().since, 40, "another release is news again");
-        updates.found(None, 50);
+        updates.found(v("1.4.0"), DateTime::from_millis(40));
+        assert_eq!(
+            updates.newer().unwrap().since,
+            DateTime::from_millis(40),
+            "another release is news again"
+        );
+        updates.found(None, DateTime::from_millis(50));
         assert_eq!(updates.newer(), None, "a release GitHub no longer lists");
     }
 }

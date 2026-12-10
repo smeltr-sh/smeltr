@@ -149,7 +149,7 @@ pub(crate) async fn mint(
     // Named independently of what it holds. An id derived from the secret's hash would be a public prefix of it,
     // and an id is shown, logged and put in a URL.
     let id = format!("ec_{}", &auth::generate_secret()[..24]);
-    let now_ms = now_millis();
+    let now_ms = now_millis().as_millis();
     // Never past the authority it pins to, whatever kind it is. A worker taking this enrollment code keeps that one
     // certificate and accepts no other, so beyond that date the enrollment code buys a credential for a leader the
     // worker can no longer verify.
@@ -446,9 +446,9 @@ pub(crate) struct EnrollmentCodes {
 /// `GET /api/enrollment-codes`: what is outstanding, and what brought a worker in.
 pub(crate) async fn list(State(state): State<AppState>) -> Envelope<EnrollmentCodes> {
     let presenting = Presenting::read(&tls::dir_of(&state.data_dir));
-    let now_ms = now_millis();
+    let now = now_millis();
     let listed = match run_store(state.store, move |s| {
-        let codes = s.list_enrollment_codes(now_ms)?;
+        let codes = s.list_enrollment_codes(now)?;
         // Resolved here rather than on the page: the page has no roster, and an account id names nobody.
         let mut named = Vec::with_capacity(codes.len());
         for code in codes {
@@ -549,11 +549,11 @@ pub async fn withdraw_off_authority(state: &AppState, actor: &Actor) {
         return;
     };
     let may_have_named: Vec<String> = may_have_named.into_iter().map(str::to_string).collect();
-    let now_ms = now_millis();
+    let now = now_millis();
     let actor = actor.clone();
     let withdrawn = run_store(state.store.clone(), move |s| {
         let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();
-        s.withdraw_enrollment_codes_not_naming(&may, now_ms, &|id| {
+        s.withdraw_enrollment_codes_not_naming(&may, now, &|id| {
             super::accounts::event_for(&actor, "enrollment-code-withdrawn", id, "ok")
         })
     })
@@ -657,7 +657,7 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
     // Kept for the rollback below, which may only take back the row this call created.
     let issued = token_hash.clone();
     let worker_id = req.worker_id;
-    let now_ms = now_millis();
+    let now = now_millis();
 
     // The root the pasted enrollment code names, written the way this leader writes one down. Compared with the row
     // rather than trusted: it rides the value in the clear beside the secret, and only the secret is hashed.
@@ -668,7 +668,7 @@ pub(crate) async fn enroll(State(state): State<AppState>, Json(req): Json<Enroll
     let enrolling = worker_id.clone();
     let spent = run_store(state.store.clone(), move |s| {
         let may: Vec<&str> = may_have_named.iter().map(String::as_str).collect();
-        s.spend_enrollment_code(&code_hash, &enrolling, &token_hash, now_ms, &presented, &may)
+        s.spend_enrollment_code(&code_hash, &enrolling, &token_hash, now, &presented, &may)
     })
     .await;
 

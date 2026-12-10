@@ -521,10 +521,10 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                     if !inside && near {
                         continue;
                     }
-                    let from = now_millis();
+                    let from = now_millis().as_millis();
                     let batch = crate::fake::poll(&mut reader.source, max_rows, max_bytes, timeout)
                         .map_err(|e| format!("{what}: {e}"))?;
-                    let to = now_millis();
+                    let to = now_millis().as_millis();
                     // A poll held up past its bucket's end may have read it, and did if it took anything.
                     let held_up = reader.last_drain.is_some_and(|at| at.elapsed() >= reader.bucket);
                     let inside = inside && !(held_up && !batch.is_empty());

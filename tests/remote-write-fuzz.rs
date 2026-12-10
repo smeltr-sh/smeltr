@@ -1535,7 +1535,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     let mut expected: std::collections::BTreeMap<String, Expected> = Default::default();
     // Every point lies in the ten minutes before now, each series' a second or more apart, so Prometheus holds all
     // of them and none is another's duplicate.
-    let now = now_millis();
+    let now = now_millis().as_millis();
     let mut clock = now - 600_000;
     // Every point's series and time, so no two points of a series share a millisecond.
     let mut taken: std::collections::HashSet<(String, i64)> = Default::default();

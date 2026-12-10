@@ -355,7 +355,7 @@ pub fn build(
 
     mark_warnings(&mut graph.nodes, warnings);
     if let Some(store) = series_store {
-        let since_ms = now_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
+        let since_ms = now_millis().as_millis() - POISON_WINDOW_BUCKETS * Tier::TenSeconds.bucket_ms();
         draw_poison(&mut graph, &latest_by_group_pair(store, BATCHES_DLQ_METRIC, since_ms));
     }
 
@@ -1237,7 +1237,7 @@ mod tests {
             .record_delta(
                 BATCHES_DLQ_METRIC,
                 r#"[["destination","quarantine"],["group","ingest-1"],["source","orders-east"]]"#,
-                now,
+                now.as_millis(),
                 2.0,
             )
             .unwrap();
@@ -1247,7 +1247,7 @@ mod tests {
             .record_delta(
                 BATCHES_DLQ_METRIC,
                 r#"[["destination","retired"],["group","ingest-1"],["source","orders-west"]]"#,
-                now,
+                now.as_millis(),
                 9.0,
             )
             .unwrap();

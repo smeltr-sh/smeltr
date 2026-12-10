@@ -49,7 +49,7 @@ impl RefusalRing {
     /// picked to stand for the call. Oldest dropped past [`REFUSAL_RING_CAP`].
     fn record(&self, dest: DestId, exemplar: &str) {
         let entry = Refusal {
-            at_millis: now_millis(),
+            at_millis: now_millis().as_millis(),
             message: truncate(exemplar, MAX_TEXT_LEN),
         };
         let mut by_dest = self.by_dest.lock();

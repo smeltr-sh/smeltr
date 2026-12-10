@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use super::certificates::newest_chain;
 use super::{AppState, SOURCE_LAG_METRIC, acme, deployed_configs, enrollment_codes, git, marks, run_store, tls, tree};
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadKind};
 use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
@@ -414,10 +414,16 @@ const DATED_BY_CLOCK: &[Condition] = &[
     Condition::GroupNotDeployed,
 ];
 
+/// Returns when the leader first saw `key`, in milliseconds, as a warning's `since_millis`; `None` when it has not seen
+/// `key`.
+fn since_millis(starts: &HashMap<FactKey, DateTime>, key: &FactKey) -> Option<i64> {
+    starts.get(key).map(|at| at.as_millis())
+}
+
 /// Dates each issue the clock dates by its fact's start in `starts` (`Registry::observe_facts`).
-pub(crate) fn date_by_clock(issues: &mut [Warning], starts: &HashMap<FactKey, i64>) {
+pub(crate) fn date_by_clock(issues: &mut [Warning], starts: &HashMap<FactKey, DateTime>) {
     for w in issues.iter_mut().filter(|w| DATED_BY_CLOCK.contains(&w.condition)) {
-        w.since_millis = starts.get(&issue_key(w)).copied();
+        w.since_millis = since_millis(starts, &issue_key(w));
     }
 }
 
@@ -522,7 +528,11 @@ pub(super) fn label<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a
 /// It goes quiet unevenly, which is why this is a warning rather than something to notice later: rustls does not
 /// read a root's expiry at all and OpenSSL does, so a worker keeps heartbeating while its `git fetch` stops, and
 /// the fleet reports healthy having quietly stopped taking configuration.
-fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredentialRecord], now_ms: i64) -> Vec<Warning> {
+fn authority_expiring(
+    snapshot: &[ThreadHealth],
+    credentials: &[WorkerCredentialRecord],
+    now: DateTime,
+) -> Vec<Warning> {
     // A revoked worker keeps its last snapshot in the registry and can never heartbeat again, so nothing it could
     // be told to do would clear this. Telling an operator to go and update a worker they decommissioned is a
     // warning that stays on the page forever.
@@ -549,9 +559,9 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
 
     soonest
         .into_iter()
-        .filter(|(_, (expires, _))| *expires - now_ms <= notice)
+        .filter(|(_, (expires, _))| *expires - now.as_millis() <= notice)
         .map(|(worker_id, (expires, group))| {
-            let expired = expires <= now_ms;
+            let expired = expires <= now.as_millis();
             Warning::new(
                 Condition::AuthorityExpiring,
                 SubjectKind::Worker,
@@ -566,7 +576,7 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
                          configuration from the leader. Copy the leader's current ca.pem to it"
                     )
                 } else {
-                    let days = (expires - now_ms) / (24 * 60 * 60 * 1000);
+                    let days = (expires - now.as_millis()) / (24 * 60 * 60 * 1000);
                     format!(
                         "worker {worker_id} holds a certificate authority that expires in {days} days; copy the \
                          leader's current ca.pem to it before then"
@@ -616,7 +626,7 @@ pub(crate) struct DeployedCertificate {
 /// together. A presented chain is only as good as its soonest part. A trust store holds several roots on purpose --
 /// during a far end's own rollover the outgoing one expires sooner and matters to nobody -- so trust runs out when
 /// the last of them does, not the first.
-pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64) -> Vec<Warning> {
+pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now: DateTime) -> Vec<Warning> {
     // Commit is part of the key: two commits are two separate trust stores, one per worker generation, and merging
     // them would let a fresh root on one hide an exhausted one on the other. Kind is part of it because a source
     // and a destination may share an id.
@@ -636,8 +646,8 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
             // verify a far end. A pre-staged rollover root, not valid yet, must never outrank one already good:
             // outranking it here is what reported a connector failed while its current root still worked.
             Half::Trusted => {
-                let held_valid = now_ms >= held.not_before_millis;
-                let candidate_valid = now_ms >= certificate.not_before_millis;
+                let held_valid = now.as_millis() >= held.not_before_millis;
+                let candidate_valid = now.as_millis() >= certificate.not_before_millis;
                 match (candidate_valid, held_valid) {
                     (true, false) => true,
                     (false, true) => false,
@@ -670,7 +680,7 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
         .into_values()
         .filter_map(|certificate| {
             let notice = notice_millis(certificate.not_before_millis, certificate.not_after_millis);
-            let remaining = certificate.not_after_millis - now_ms;
+            let remaining = certificate.not_after_millis - now.as_millis();
             // Not yet valid is a current failure, not a countdown, so it is reported whatever the notice window
             // says about a `not_after` still years off: a TLS peer rejects it today regardless of when it expires.
             let not_yet_valid = match certificate.half {
@@ -684,9 +694,9 @@ pub(crate) fn certificate_expiring(deployed: &[DeployedCertificate], now_ms: i64
                         certificate.subject_kind,
                         certificate.subject_id.as_str(),
                     );
-                    presented_starts.get(&key).is_some_and(|&start| now_ms < start)
+                    presented_starts.get(&key).is_some_and(|&start| now.as_millis() < start)
                 }
-                Half::Trusted => now_ms < certificate.not_before_millis,
+                Half::Trusted => now.as_millis() < certificate.not_before_millis,
             };
             if !not_yet_valid && remaining > notice {
                 return None;
@@ -776,13 +786,13 @@ pub(crate) enum Rotating {
 pub(crate) fn authority_aging(
     signing: Option<&crate::leader::tls::Described>,
     rotating: &Rotating,
-    now_ms: i64,
+    now: DateTime,
 ) -> Vec<Warning> {
     let Some(authority) = signing.filter(|_| !matches!(rotating, Rotating::UnderWay)) else {
         return Vec::new();
     };
     let notice = notice_millis(authority.not_before_millis, authority.not_after_millis);
-    let remaining = authority.not_after_millis - now_ms;
+    let remaining = authority.not_after_millis - now.as_millis();
     if remaining > notice {
         return Vec::new();
     }
@@ -834,9 +844,9 @@ pub(crate) struct Serving {
 /// failed, which is two thirds of the way through its life rather than the last tenth: the leader has been trying,
 /// and the operator has most of a third to put it right. Any other is said in its last tenth, by [`notice_millis`],
 /// and so is an ACME one ACME has stopped trying to renew.
-pub(crate) fn leader_certificate(serving: &Serving, now_ms: i64) -> Vec<Warning> {
+pub(crate) fn leader_certificate(serving: &Serving, now: DateTime) -> Vec<Warning> {
     let certificate = &serving.certificate;
-    let remaining = certificate.not_after_millis - now_ms;
+    let remaining = certificate.not_after_millis - now.as_millis();
     let expired = remaining <= 0;
     let when = if expired {
         "has expired".to_string()
@@ -1130,7 +1140,7 @@ fn unreachable_destinations(snapshot: &[ThreadHealth], heartbeat_interval: Durat
 /// twenty of them forever, so only a recent one still means "refusing now" rather than "refused once".
 fn refusing_destinations(
     snapshot: &[ThreadHealth],
-    now_ms: i64,
+    now: DateTime,
     heartbeat_interval: Duration,
 ) -> HashMap<(String, String), String> {
     let stale_after = stale_after_ms(heartbeat_interval);
@@ -1144,7 +1154,7 @@ fn refusing_destinations(
             let (Some(dest_id), Some(at_millis)) = (label(&m.labels, "destination"), refused_at(m)) else {
                 continue;
             };
-            if now_ms - at_millis > stale_after {
+            if now.as_millis() - at_millis > stale_after {
                 continue;
             }
             let MetricValueDto::Text(message) = &m.value else {
@@ -1284,7 +1294,7 @@ fn fails_tests_key(scope: &str, test: &str) -> FactKey {
 
 /// The fact of each worker not running the commit its supervisor named, read from that worker's freshest row. It
 /// holds from the first beat that names the commit, so its warning is dated from when the deployment started, and is
-/// raised only once the deployment started [`NOT_DEPLOYING_AFTER_MS`] ago.
+/// raised only once the deployment started [`NOT_DEPLOYING_AFTER`] ago.
 ///
 /// The registry keeps the last row for every thread id a worker has ever reported, and a deployment that removes
 /// a thread leaves its row behind saying whatever was true when it stopped reporting. Reading every row would let
@@ -1445,7 +1455,7 @@ fn humanize_bytes(bytes: u64) -> String {
 fn worker_silent(
     snapshot: &[ThreadHealth],
     credentials: &[WorkerCredentialRecord],
-    now_ms: i64,
+    now: DateTime,
     heartbeat_interval: Duration,
 ) -> Vec<Warning> {
     let revoked: HashSet<&str> = credentials
@@ -1471,7 +1481,7 @@ fn worker_silent(
                 worker_id.to_string(),
                 Some(t.report.group_id.clone()),
                 Severity::Failed,
-                Some(now_ms - ago as i64),
+                Some(now.as_millis() - ago as i64),
                 format!(
                     "worker {worker_id} has stopped sending heartbeats; check the process is running and can reach the \
                  leader"
@@ -1552,16 +1562,16 @@ fn source_errors(snapshot: &[ThreadHealth], stale_after: i64) -> Vec<Warning> {
 
 /// A destination whose most recent refusal is still fresh -- refusing now, not merely refused at some point in its
 /// kept history (`RefusalRing`).
-fn destination_refusing(snapshot: &[ThreadHealth], now_ms: i64, heartbeat_interval: Duration) -> Vec<Warning> {
+fn destination_refusing(snapshot: &[ThreadHealth], now: DateTime, heartbeat_interval: Duration) -> Vec<Warning> {
     let stale_after = stale_after_ms(heartbeat_interval);
-    refusing_destinations(snapshot, now_ms, heartbeat_interval)
+    refusing_destinations(snapshot, now, heartbeat_interval)
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
             let about = |m: &MetricSampleDto| label(&m.labels, "destination") == Some(dest_id.as_str());
             // A refusal stays in the ring after the refusing stops, so only a fresh refusal counts, as in
             // [`refusing_destinations`].
             let reporting = workers_showing(snapshot, &group, stale_after, |m| {
-                about(m) && refused_at(m).is_some_and(|at| now_ms - at <= stale_after)
+                about(m) && refused_at(m).is_some_and(|at| now.as_millis() - at <= stale_after)
             });
             let running = workers_showing(snapshot, &group, stale_after, about);
             Warning::new(
@@ -1665,11 +1675,11 @@ const MEMORY_BOUND_IDLE_BUCKETS: usize = 3;
 /// model cannot measure past the memory it has, so it cannot be sure, and the sentence says so. An Info: nothing is
 /// wrong. Only buckets the destination delivered in are read, and it must have delivered in nearly all of them, so a
 /// destination that stalled or stopped reporting is not called bound.
-fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
+fn destinations_memory_bound(store: Option<&RegistryStore>, now: DateTime) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let bucket = Tier::TenSeconds.bucket_ms();
     let buckets = (millis(MEMORY_BOUND_FOR) / bucket) as usize;
-    let since = now_ms - millis(MEMORY_BOUND_FOR);
+    let since = (now - MEMORY_BOUND_FOR).as_millis();
     let Ok(series) = store.series_since(PACE_HEADROOM_METRIC, Tier::TenSeconds, since) else {
         return Vec::new();
     };
@@ -1820,7 +1830,7 @@ pub(crate) fn below_reasons(
 pub(crate) fn outside_normal_warnings(
     readings: &[throughput::Reading],
     snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
+    starts: &HashMap<FactKey, DateTime>,
     marks: &Marks,
     heartbeat_interval: Duration,
 ) -> Vec<Warning> {
@@ -1832,7 +1842,7 @@ pub(crate) fn outside_normal_warnings(
                 throughput::Outside::Below => Condition::SourceRowsBelow,
                 throughput::Outside::Above => Condition::SourceRowsAbove,
             };
-            let since_millis = starts.get(&outside_key(r, side)).copied();
+            let since_millis = since_millis(starts, &outside_key(r, side));
             let answer = marks
                 .answer(throughput::Subject::source(&r.group, &r.source), since_millis)
                 .filter(|_| side == throughput::Outside::Below);
@@ -1891,7 +1901,7 @@ fn answered(answer: &Mark) -> String {
 pub(crate) fn senders_below_warnings(
     readings: &[throughput::Reading],
     snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
+    starts: &HashMap<FactKey, DateTime>,
     marks: &Marks,
     heartbeat_interval: Duration,
     back: impl Fn(&str, &str, i64) -> Vec<Sender>,
@@ -1902,7 +1912,10 @@ pub(crate) fn senders_below_warnings(
         let (Some(sender), Some(&since)) = (&r.sender, starts.get(&outside_key(r, throughput::Outside::Below))) else {
             continue;
         };
-        crossings.entry((&r.group, &r.source, since)).or_default().push(sender);
+        crossings
+            .entry((&r.group, &r.source, since.as_millis()))
+            .or_default()
+            .push(sender);
     }
     let judged = |group: &str, source: &str| {
         readings
@@ -2129,9 +2142,9 @@ pub(crate) fn spans(
 /// Not a fact-clock entry: unlike `source_blocked`/`destination_refusing`, the series already carries real timestamps,
 /// so `since_millis` is the window's first bucket rather than something a separate clock has to remember. A longer
 /// climb is still dated from there: the source's chart shows how far back it goes.
-fn lag_climbing(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
+fn lag_climbing(store: Option<&RegistryStore>, now: DateTime) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
-    let open = LAG_TIER.align(now_ms);
+    let open = LAG_TIER.align(now.as_millis());
     let since = open - millis(throughput::WINDOW);
     let series = match store.peaks_since(SOURCE_LAG_METRIC, LAG_TIER.bucket_ms(), since) {
         Ok(series) => series,
@@ -2310,7 +2323,7 @@ impl Logged {
 /// Every worker's latest row at `warn` or `error` per class and type in the last [`WORKER_LOG_WINDOW`], read once for
 /// [`worker_logged_warnings`] and [`fold_logged_details`] both. A revoked worker's logs never speak for it, the same
 /// exclusion `worker_silent` and `enrolled_never_heartbeating` apply.
-fn recent_logs(store: Option<&RegistryStore>, credentials: &[WorkerCredentialRecord], now_ms: i64) -> Vec<Logged> {
+fn recent_logs(store: Option<&RegistryStore>, credentials: &[WorkerCredentialRecord], now: DateTime) -> Vec<Logged> {
     let Some(store) = store else { return Vec::new() };
     let revoked: HashSet<&str> = credentials
         .iter()
@@ -2321,7 +2334,7 @@ fn recent_logs(store: Option<&RegistryStore>, credentials: &[WorkerCredentialRec
     let levels = ["warn".to_string(), "error".to_string()];
     // One query, not a page walk: no cap to pick means no cap to pick wrong -- whatever the table holds, past
     // `LOGS_KEPT` or not, this reads the window once and groups as it goes.
-    let rows = match store.latest_log_by_type(&levels, now_ms - millis(WORKER_LOG_WINDOW), now_ms) {
+    let rows = match store.latest_log_by_type(&levels, (now - WORKER_LOG_WINDOW).as_millis(), now.as_millis()) {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(
@@ -2453,8 +2466,8 @@ struct BehindTarget<'a> {
 
 fn worker_not_deploying_its_target(
     snapshot: &[ThreadHealth],
-    starts: &HashMap<FactKey, i64>,
-    now_ms: i64,
+    starts: &HashMap<FactKey, DateTime>,
+    now: DateTime,
 ) -> Vec<Warning> {
     // The group comes from the same row the rest of this does. A worker keeps its rows for every thread id it has
     // ever reported, so one that restarted into another group still has rows naming the old one, and reading the
@@ -2490,10 +2503,10 @@ fn worker_not_deploying_its_target(
             // it has started. Judged against a few heartbeats, most slow-but-fine deployments would read as failed
             // for the whole of their startup; this is that budget with room to spare.
             let since = starts.get(&not_deploying_key(worker_id, desired)).copied();
-            if since.is_none_or(|start| now_ms - start < NOT_DEPLOYING_AFTER_MS) {
+            if since.is_none_or(|start| now.since(start) < NOT_DEPLOYING_AFTER) {
                 return None;
             }
-            Some(Warning::new(Condition::WorkerNotDeployingItsTarget, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Failed, since,
+            Some(Warning::new(Condition::WorkerNotDeployingItsTarget, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Failed, since.map(DateTime::as_millis),
 // A worker whose first deployment never ran has nothing to fall back to, so what reassures an
 // operator about every other failure here -- that the old bundle is still processing -- is the
 // opposite of true for this one.
@@ -2518,7 +2531,7 @@ match (failure, running) {
 
 /// How long a worker may be behind the commit it found before that is a warning. Longer than the startup budget a
 /// worker gives a runtime, so a deployment that is merely slow is never reported as one that failed.
-const NOT_DEPLOYING_AFTER_MS: i64 = 5 * 60 * 1000;
+const NOT_DEPLOYING_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// The fleet's part of the fixed catalog (design doc, Control plane), read fresh from `snapshot` and `credentials` on
 /// every call. `starts` is the fact clock's answer (`Registry::observe_facts`) for [`not_deploying_facts`]; a warning
@@ -2528,25 +2541,25 @@ const NOT_DEPLOYING_AFTER_MS: i64 = 5 * 60 * 1000;
 pub(crate) fn derive(
     snapshot: &[ThreadHealth],
     credentials: &[WorkerCredentialRecord],
-    starts: &HashMap<FactKey, i64>,
-    now_ms: i64,
+    starts: &HashMap<FactKey, DateTime>,
+    now: DateTime,
     heartbeat_interval: Duration,
     series_store: Option<&RegistryStore>,
     deployed: &HashMap<String, String>,
 ) -> Vec<Warning> {
     let deployed_groups: HashSet<String> = deployed.keys().cloned().collect();
-    let mut out = worker_silent(snapshot, credentials, now_ms, heartbeat_interval);
+    let mut out = worker_silent(snapshot, credentials, now, heartbeat_interval);
     out.extend(enrolled_never_heartbeating(snapshot, credentials));
     out.extend(source_blocked(snapshot, stale_after_ms(heartbeat_interval)));
     out.extend(source_errors(snapshot, stale_after_ms(heartbeat_interval)));
-    out.extend(destination_refusing(snapshot, now_ms, heartbeat_interval));
+    out.extend(destination_refusing(snapshot, now, heartbeat_interval));
     out.extend(destination_unreachable(snapshot, heartbeat_interval));
-    out.extend(lag_climbing(series_store, now_ms));
-    out.extend(destinations_memory_bound(series_store, now_ms));
-    let logged = recent_logs(series_store, credentials, now_ms);
+    out.extend(lag_climbing(series_store, now));
+    out.extend(destinations_memory_bound(series_store, now));
+    let logged = recent_logs(series_store, credentials, now);
     out.extend(worker_logged_warnings(&logged));
     out.extend(group_not_deployed(snapshot, &deployed_groups));
-    out.extend(worker_not_deploying_its_target(snapshot, starts, now_ms));
+    out.extend(worker_not_deploying_its_target(snapshot, starts, now));
     out.extend(workers_on_another_build(
         snapshot,
         crate::version::commit(),
@@ -2558,9 +2571,9 @@ pub(crate) fn derive(
         crate::version::RELEASE,
     ));
     out.extend(workers_memory_high(snapshot, heartbeat_interval));
-    out.extend(authority_expiring(snapshot, credentials, now_ms));
-    out.extend(declared_fields_drifted(series_store, now_ms));
-    out.extend(streams_unrouted(series_store, now_ms, deployed));
+    out.extend(authority_expiring(snapshot, credentials, now));
+    out.extend(declared_fields_drifted(series_store, now));
+    out.extend(streams_unrouted(series_store, now, deployed));
     fold_logged_details(&mut out, &logged);
     out
 }
@@ -2637,7 +2650,7 @@ pub(crate) fn newer_release(newer: &crate::leader::updates::Newer, own: &str) ->
         "leader".to_string(),
         None,
         Severity::Info,
-        Some(newer.since),
+        Some(newer.since.as_millis()),
         format!("smeltr {} is out, and this leader runs {own}", newer.release),
     )
 }
@@ -2657,14 +2670,14 @@ pub(crate) enum Due {
 }
 
 /// Whether the certificate whose newest chain is `chain`, described, is due for its next version under `signing`.
-pub(crate) fn issued_due(chain: &[crate::leader::tls::Described], signing: &str, now_ms: i64) -> Option<Due> {
+pub(crate) fn issued_due(chain: &[crate::leader::tls::Described], signing: &str, now: DateTime) -> Option<Due> {
     let (Some(leaf), Some(root)) = (chain.first(), chain.last()) else {
         return Some(Due::Unreadable);
     };
     let renew_after = leaf.not_before_millis + (leaf.not_after_millis - leaf.not_before_millis) * 2 / 3;
     if root.fingerprint != signing {
         Some(Due::OtherRoot)
-    } else if now_ms >= renew_after {
+    } else if now.as_millis() >= renew_after {
         Some(Due::Aged(renew_after))
     } else {
         None
@@ -2678,16 +2691,16 @@ const RENEWAL_GRACE_MILLIS: i64 = 24 * 60 * 60 * 1000;
 /// The certificates this leader issued that it should have renewed and has not, by name and newest chain described.
 /// Only the aged ones: after a cutover every one is due at once and is renewed within the hour, and a failure there
 /// is in the log, as one here is.
-pub(crate) fn issued_certificates_not_renewed(issued: &[IssuedChain], signing: &str, now_ms: i64) -> Vec<Warning> {
+pub(crate) fn issued_certificates_not_renewed(issued: &[IssuedChain], signing: &str, now: DateTime) -> Vec<Warning> {
     let mut out = Vec::new();
     for (name, _, chain) in issued {
-        let Some(Due::Aged(since)) = issued_due(chain, signing, now_ms) else {
+        let Some(Due::Aged(since)) = issued_due(chain, signing, now) else {
             continue;
         };
-        if now_ms < since + RENEWAL_GRACE_MILLIS {
+        if now.as_millis() < since + RENEWAL_GRACE_MILLIS {
             continue;
         }
-        let remaining = chain[0].not_after_millis - now_ms;
+        let remaining = chain[0].not_after_millis - now.as_millis();
         let when = if remaining <= 0 {
             "has expired".to_string()
         } else {
@@ -2736,10 +2749,10 @@ pub(crate) fn encryption_key_warnings(
     standing: &KeyStanding,
     channels: &[Channel],
     kept: &std::collections::BTreeMap<String, crate::leader::store::Kept>,
-    starts: &HashMap<FactKey, i64>,
+    starts: &HashMap<FactKey, DateTime>,
 ) -> Vec<Warning> {
     let leader = |condition: Condition, subject_id: String, severity, message| {
-        let since = starts.get(&FactKey::new(condition, subject_id.clone())).copied();
+        let since = since_millis(starts, &FactKey::new(condition, subject_id.clone()));
         Warning::new(
             condition,
             SubjectKind::Leader,
@@ -2833,7 +2846,7 @@ pub(crate) fn sealed_setting_place<'a>(key: &'a str, channels: &[Channel]) -> (C
 }
 
 /// What is wrong with the deployed commit, as warnings: [`derive`]'s catalog takes these beside its own.
-pub(crate) fn deploy_checked(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+pub(crate) fn deploy_checked(checks: &Findings, starts: &HashMap<FactKey, DateTime>) -> Vec<Warning> {
     let mut out = deploy_does_not_load(checks, starts);
     out.extend(deploy_fails_tests(checks, starts));
     out.extend(deploy_breaks_schemas(checks, starts));
@@ -2842,7 +2855,7 @@ pub(crate) fn deploy_checked(checks: &Findings, starts: &HashMap<FactKey, i64>) 
 
 /// The schema findings at the deployed commit, one warning per pipeline of a group. A finding refuses nothing: the
 /// rows flow as they are, and whoever reads them by the schema meets what does not fit.
-fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, DateTime>) -> Vec<Warning> {
     let short = super::git::short(&checks.commit);
     let mut by_pipeline: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     for (group, f) in &checks.schemas {
@@ -2857,7 +2870,7 @@ fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> V
                 pipeline.to_string(),
                 Some(group.to_string()),
                 Severity::Warning,
-                starts.get(&breaks_schemas_key(group, pipeline)).copied(),
+                since_millis(starts, &breaks_schemas_key(group, pipeline)),
                 format!(
                     "{} at the deployed commit {short}: {}",
                     if each.len() == 1 {
@@ -2874,12 +2887,12 @@ fn deploy_breaks_schemas(checks: &Findings, starts: &HashMap<FactKey, i64>) -> V
 
 /// A group the deployed commit holds that does not load. Its workers refuse it and keep running what they had, and a
 /// worker that starts now runs nothing, so it is a failure however many workers are up to say so.
-fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, DateTime>) -> Vec<Warning> {
     let short = super::git::short(&checks.commit);
     checks
         .not_loading
         .iter()
-        .map(|n| Warning::new(Condition::DeployDoesNotLoad, SubjectKind::Group, n.group.clone(), Some(n.group.clone()), Severity::Failed, starts.get(&does_not_load_key(&n.group)).copied(), format!(
+        .map(|n| Warning::new(Condition::DeployDoesNotLoad, SubjectKind::Group, n.group.clone(), Some(n.group.clone()), Severity::Failed, since_millis(starts, &does_not_load_key(&n.group)), format!(
                 "worker group {:?} does not load at the deployed commit {short}: {}. Running workers keep their old config, \
                  but a restarted worker stops processing. Deploy a fix, or roll back on the History page",
                 n.group, n.why
@@ -2892,7 +2905,7 @@ fn deploy_does_not_load(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Ve
 /// the drift window, and one its step's rows have gone the window without while the step read them. A field is
 /// summed over every source and route of the group that ran its step, so it is gone only once none of them carries
 /// it.
-fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
+fn declared_fields_drifted(store: Option<&RegistryStore>, now: DateTime) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let fields = match store.declared_fields() {
         Ok(fields) => fields,
@@ -2907,7 +2920,7 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
     };
     let window = millis(DRIFT_WINDOW);
     // By group, pipeline, step and field, in the store's order, so each warning names its fields as they arrived.
-    let current = |f: &DeclaredField| f.failed_last_ms.is_some_and(|at| now_ms - at <= window);
+    let current = |f: &DeclaredField| f.failed_last_ms.is_some_and(|at| now.as_millis() - at <= window);
     let mut summed: Vec<DeclaredField> = Vec::new();
     let mut at: HashMap<(String, String, String, String), usize> = HashMap::new();
     for mut f in fields {
@@ -2938,10 +2951,10 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
             named.push(format!("{} in step {}", f.field, f.step));
             *earliest = earliest.take().into_iter().chain(since).min();
         };
-        if f.failed_last_ms.is_some_and(|at| now_ms - at <= window) {
+        if f.failed_last_ms.is_some_and(|at| now.as_millis() - at <= window) {
             raise(false, f.failing_since_ms);
         }
-        let Some(read) = f.read_last_ms.filter(|read| now_ms - read <= window) else {
+        let Some(read) = f.read_last_ms.filter(|read| now.as_millis() - read <= window) else {
             continue;
         };
         if let Some(present) = f.present_last_ms.filter(|at| read - at > window) {
@@ -2977,12 +2990,12 @@ fn declared_fields_drifted(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Wa
 /// once when its group is deployed at anything else.
 fn streams_unrouted(
     store: Option<&RegistryStore>,
-    now_ms: i64,
+    now: DateTime,
     deployed_configs: &HashMap<String, String>,
 ) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let deployed = |group: &str| deployed_configs.get(group).cloned();
-    let sources = match store.unrouted_since(now_ms - millis(DRIFT_WINDOW), deployed) {
+    let sources = match store.unrouted_since((now - DRIFT_WINDOW).as_millis(), deployed) {
         Ok(sources) => sources,
         Err(e) => {
             tracing::warn!(
@@ -3032,7 +3045,7 @@ fn untaken(keys: &[String]) -> String {
 
 /// The tests that fail at the deployed commit, one warning per subject: the pipeline they run, so the map shows it
 /// there, or for an end-to-end test, which names no pipeline, its group. A test in `shared/` belongs to no one group.
-fn deploy_fails_tests(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<Warning> {
+fn deploy_fails_tests(checks: &Findings, starts: &HashMap<FactKey, DateTime>) -> Vec<Warning> {
     let short = super::git::short(&checks.tests_at);
     // While a deploy's own tests run, what is shown is what the commit before it found.
     let tested = if checks.tests_pending() {
@@ -3061,7 +3074,7 @@ fn deploy_fails_tests(checks: &Findings, starts: &HashMap<FactKey, i64>) -> Vec<
                 Severity::Warning,
                 tests
                     .iter()
-                    .filter_map(|t| starts.get(&fails_tests_key(&t.scope, &t.id)).copied())
+                    .filter_map(|t| since_millis(starts, &fails_tests_key(&t.scope, &t.id)))
                     .min(),
                 format!(
                     "{} at {}: {}. Fix what it tests, or lock it again if the new output is \
@@ -3091,7 +3104,7 @@ pub async fn warnings_snapshot(state: &AppState) -> Result<Vec<Warning>, StoreEr
 /// doc, Control plane), info entries and all, derived fresh from the registry and the worker roster on every call --
 /// there is no warning table, so this is the only place the answer lives.
 pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError> {
-    let now_ms = now_millis();
+    let now = now_millis();
     let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
     let snapshot = state.registry.snapshot();
     let data_dir = state.data_dir.clone();
@@ -3104,7 +3117,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     .unwrap_or_default();
     let mut active_facts: HashSet<FactKey> = not_deploying_facts(&snapshot).collect();
     active_facts.extend(deploy_facts(&findings, &state.registry));
-    let readings = throughput::readings(state, now_ms, heartbeat_interval, true).await;
+    let readings = throughput::readings(state, now.as_millis(), heartbeat_interval, true).await;
     active_facts.extend(outside_normal_facts(&readings, &snapshot, heartbeat_interval));
     let (key, kept, channels, marks) = run_store(state.store.clone(), |s| {
         Ok((
@@ -3119,7 +3132,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     let channels = channels.unwrap_or_default();
     active_facts.extend(encryption_key_facts(&key, &channels));
     // Read, not yet observed: what else is active is known only once the whole catalog is.
-    let starts = state.registry.starts_of(&active_facts, now_ms);
+    let starts = state.registry.starts_of(&active_facts, now);
     if let Some(series) = state.registry.series()
         && let Err(e) = series.keep_reasons(&below_reasons(&readings, &snapshot, heartbeat_interval))
     {
@@ -3134,9 +3147,9 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     if let Some(series) = state.registry.series() {
         // A crossing the clock has not stamped yet reads as this look's now. A look beside this one reads it as its
         // own, so it is told from the next look on, once stamped, and is named by one time.
-        let stamped: std::collections::HashMap<FactKey, i64> = starts
+        let stamped: std::collections::HashMap<FactKey, DateTime> = starts
             .iter()
-            .filter(|(_, at)| **at != now_ms)
+            .filter(|(_, at)| **at != now)
             .map(|(k, at)| (k.clone(), *at))
             .collect();
         normal_warnings.extend(senders_below_warnings(
@@ -3156,7 +3169,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     // The steady state is every poll, and it does not pay for a table nothing would say anything about. Asked of the
     // same value the standing is read from, so the two cannot disagree about what an empty list means.
     let codes = if presenting.rotating() {
-        run_store(state.store.clone(), move |s| s.list_usable_enrollment_codes(now_ms)).await?
+        run_store(state.store.clone(), move |s| s.list_usable_enrollment_codes(now)).await?
     } else {
         Vec::new()
     };
@@ -3185,7 +3198,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
             &snapshot,
             &credentials,
             &starts,
-            now_ms,
+            now,
             heartbeat_interval,
             registry.series(),
             &deployed_configs(&data_dir, &commit, &groups),
@@ -3193,9 +3206,9 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     })
     .await
     .unwrap_or_default();
-    out.extend(authority_aging(signing.as_ref(), &rotating, now_ms));
+    out.extend(authority_aging(signing.as_ref(), &rotating, now));
     out.extend(enrollment_code_names_outgoing_authority(&codes, &presenting));
-    out.extend(certificate_expiring(&certificates, now_ms));
+    out.extend(certificate_expiring(&certificates, now));
     out.extend(held.as_ref().map(deploy_held));
     out.extend(remote_failure.as_ref().map(remote_not_followed));
     out.extend(
@@ -3214,8 +3227,8 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.extend(deploy_warnings);
     out.extend(normal_warnings);
     out.extend(key_warnings);
-    out.extend(super::certificates::issued_certificates_not_renewed(state, now_ms).await?);
-    out.extend(serving.map(|s| leader_certificate(&s, now_ms)).unwrap_or_default());
+    out.extend(super::certificates::issued_certificates_not_renewed(state, now).await?);
+    out.extend(serving.map(|s| leader_certificate(&s, now)).unwrap_or_default());
     for w in out.iter_mut().filter(|w| w.subject_kind == SubjectKind::Pipeline) {
         w.area = match findings.shared_pipelines.contains(&w.subject_id) {
             true => Some(crate::config_file::SHARED_DIR.to_string()),
@@ -3238,7 +3251,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
     out.sort_by(|a, b| order(a).cmp(&order(b)));
     let issues = issue_facts(&out, &active_facts);
     active_facts.extend(issues);
-    date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now_ms));
+    date_by_clock(&mut out, &state.registry.observe_facts(&active_facts, now));
     Ok(out)
 }
 
@@ -3510,7 +3523,10 @@ mod tests {
             ..Findings::default()
         };
         let registry = crate::leader::registry::Registry::default();
-        let starts: HashMap<FactKey, i64> = deploy_facts(&checks, &registry).into_iter().zip(1..).collect();
+        let starts: HashMap<FactKey, DateTime> = deploy_facts(&checks, &registry)
+            .into_iter()
+            .zip((1..).map(DateTime::from_millis))
+            .collect();
         let warnings = deploy_checked(&checks, &starts);
         let seen: Vec<(Condition, SubjectKind, &str, Option<&str>, Severity)> = warnings
             .iter()
@@ -3583,14 +3599,17 @@ mod tests {
         use crate::leader::deploy_checks::Findings;
         let registry = crate::leader::registry::Registry::default();
         let key = fails_tests_key("east", "t");
-        registry.observe_facts(&HashSet::from([key.clone()]), 1_000);
+        registry.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(1_000));
         let pending = Findings {
             commit: "b".to_string(),
             tests_at: "a".to_string(),
             ..Default::default()
         };
         let active: HashSet<FactKey> = deploy_facts(&pending, &registry).into_iter().collect();
-        assert_eq!(registry.observe_facts(&active, 9_000).get(&key), Some(&1_000));
+        assert_eq!(
+            registry.observe_facts(&active, DateTime::from_millis(9_000)).get(&key),
+            Some(&DateTime::from_millis(1_000))
+        );
         let settled = Findings {
             tests_at: "b".to_string(),
             ..pending
@@ -3625,8 +3644,16 @@ mod tests {
             "the fact is true from the first beat that names it"
         );
 
-        let just_now = HashMap::from([(not_deploying_key("w1", "newer"), NOW)]);
-        let warnings = derive(&snapshot, &[], &just_now, NOW, INTERVAL, None, &deployed());
+        let just_now = HashMap::from([(not_deploying_key("w1", "newer"), DateTime::from_millis(NOW))]);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &just_now,
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert!(
             !warnings
                 .iter()
@@ -3643,8 +3670,16 @@ mod tests {
             "source \"in\" presents a certificate whose Extended Key Usage does not permit client authentication";
         let snapshot = vec![behind("w1", Some("newer"), "newer", Some(refusing))];
         assert!(not_deploying_facts(&snapshot).any(|k| k == not_deploying_key("w1", "newer")));
-        let stuck = HashMap::from([(not_deploying_key("w1", "newer"), NOW - 600_000)]);
-        let warnings = derive(&snapshot, &[], &stuck, NOW, INTERVAL, None, &deployed());
+        let stuck = HashMap::from([(not_deploying_key("w1", "newer"), DateTime::from_millis(NOW - 600_000))]);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &stuck,
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let raised = (warnings.iter())
             .find(|w| w.condition == Condition::WorkerNotDeployingItsTarget)
             .expect("a worker refusing to restart is a warning");
@@ -3669,8 +3704,16 @@ mod tests {
             "newer",
             Some("it names a credential this host lacks"),
         )];
-        let stuck = HashMap::from([(not_deploying_key("w1", "newer"), NOW - 600_000)]);
-        let warnings = derive(&snapshot, &[], &stuck, NOW, INTERVAL, None, &deployed());
+        let stuck = HashMap::from([(not_deploying_key("w1", "newer"), DateTime::from_millis(NOW - 600_000))]);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &stuck,
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let raised = warnings
             .iter()
             .find(|w| w.condition == Condition::WorkerNotDeployingItsTarget)
@@ -3694,20 +3737,36 @@ mod tests {
     #[test]
     fn a_worker_pointed_at_a_different_commit_starts_its_grace_again() {
         let stuck_on_first = vec![behind("w1", None, "first", Some("it will not compile"))];
-        let long_ago = HashMap::from([(not_deploying_key("w1", "first"), NOW - 600_000)]);
+        let long_ago = HashMap::from([(not_deploying_key("w1", "first"), DateTime::from_millis(NOW - 600_000))]);
         assert!(
-            derive(&stuck_on_first, &[], &long_ago, NOW, INTERVAL, None, &deployed())
-                .iter()
-                .any(|w| w.condition == Condition::WorkerNotDeployingItsTarget),
+            derive(
+                &stuck_on_first,
+                &[],
+                &long_ago,
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .iter()
+            .any(|w| w.condition == Condition::WorkerNotDeployingItsTarget),
             "a worker past its grace on the commit it is stuck behind is a warning"
         );
 
         // Discovery has since found another commit, and this worker is at the very start of deploying it.
         let now_on_second = vec![behind("w1", None, "second", None)];
         assert!(
-            derive(&now_on_second, &[], &long_ago, NOW, INTERVAL, None, &deployed())
-                .iter()
-                .all(|w| w.condition != Condition::WorkerNotDeployingItsTarget),
+            derive(
+                &now_on_second,
+                &[],
+                &long_ago,
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .iter()
+            .all(|w| w.condition != Condition::WorkerNotDeployingItsTarget),
             "the replacement commit inherited the grace the one before it had already spent"
         );
     }
@@ -3722,8 +3781,16 @@ mod tests {
             "first",
             Some("it names a credential this host lacks"),
         )];
-        let stuck = HashMap::from([(not_deploying_key("w1", "first"), NOW - 600_000)]);
-        let warnings = derive(&snapshot, &[], &stuck, NOW, INTERVAL, None, &deployed());
+        let stuck = HashMap::from([(not_deploying_key("w1", "first"), DateTime::from_millis(NOW - 600_000))]);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &stuck,
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let raised = warnings
             .iter()
             .find(|w| w.condition == Condition::WorkerNotDeployingItsTarget)
@@ -3744,8 +3811,16 @@ mod tests {
     #[test]
     fn a_worker_running_the_commit_it_found_is_not_a_warning() {
         let snapshot = vec![behind("w1", Some("same"), "same", None)];
-        let long_ago = HashMap::from([(not_deploying_key("w1", "same"), NOW - 600_000)]);
-        let warnings = derive(&snapshot, &[], &long_ago, NOW, INTERVAL, None, &deployed());
+        let long_ago = HashMap::from([(not_deploying_key("w1", "same"), DateTime::from_millis(NOW - 600_000))]);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &long_ago,
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert!(
             !warnings
                 .iter()
@@ -3863,7 +3938,7 @@ mod tests {
             serving(crate::leader::acme::Source::Acme, 12),
             "the authority refused the order.",
         );
-        let said = leader_certificate(&due, NOW);
+        let said = leader_certificate(&due, DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].condition, Condition::AcmeRenewalFailing);
         assert_eq!(said[0].severity, Severity::Warning);
@@ -3881,9 +3956,15 @@ mod tests {
     #[test]
     fn an_acme_certificate_renewing_on_time_is_not_said() {
         let early = failing(serving(crate::leader::acme::Source::Acme, 20), "the authority is down");
-        assert!(leader_certificate(&early, NOW).is_empty(), "failed before it was due");
+        assert!(
+            leader_certificate(&early, DateTime::from_millis(NOW)).is_empty(),
+            "failed before it was due"
+        );
         let quiet = serving(crate::leader::acme::Source::Acme, 10);
-        assert!(leader_certificate(&quiet, NOW).is_empty(), "due, and nothing failed");
+        assert!(
+            leader_certificate(&quiet, DateTime::from_millis(NOW)).is_empty(),
+            "due, and nothing failed"
+        );
     }
 
     /// An error from before the renewal fell due, such as a Renew now that failed early, is not the renewal
@@ -3892,14 +3973,17 @@ mod tests {
     fn an_error_from_before_the_renewal_fell_due_is_not_said() {
         let mut stale = failing(serving(crate::leader::acme::Source::Acme, 12), "the authority is down");
         stale.acme.last_attempt_millis = stale.acme.renew_after_millis.map(|due| due - 1);
-        assert!(leader_certificate(&stale, NOW).is_empty());
+        assert!(leader_certificate(&stale, DateTime::from_millis(NOW)).is_empty());
     }
 
     /// ACME turned off, or its names no longer orderable, tries nothing and records no failure: the certificate
     /// still has to be said before it runs out.
     #[test]
     fn an_acme_certificate_nothing_renews_is_said_in_its_last_tenth() {
-        let said = leader_certificate(&serving(crate::leader::acme::Source::Acme, 4), NOW);
+        let said = leader_certificate(
+            &serving(crate::leader::acme::Source::Acme, 4),
+            DateTime::from_millis(NOW),
+        );
         assert_eq!(said[0].condition, Condition::LeaderCertificateRunningOut);
         assert!(
             said[0]
@@ -3913,7 +3997,7 @@ mod tests {
     #[test]
     fn an_acme_certificate_that_ran_out_is_a_failure() {
         let expired = failing(serving(crate::leader::acme::Source::Acme, -1), "the authority is down");
-        let said = leader_certificate(&expired, NOW);
+        let said = leader_certificate(&expired, DateTime::from_millis(NOW));
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(
             said[0]
@@ -3930,13 +4014,13 @@ mod tests {
         let mut uploaded = serving(crate::leader::acme::Source::Upload, 5);
         uploaded.entry = Some("web".to_string());
         assert!(
-            leader_certificate(&uploaded, NOW).is_empty(),
+            leader_certificate(&uploaded, DateTime::from_millis(NOW)).is_empty(),
             "45 days, 5 left: not in its last tenth yet"
         );
 
         let mut uploaded = serving(crate::leader::acme::Source::Upload, 4);
         uploaded.entry = Some("web".to_string());
-        let said = leader_certificate(&uploaded, NOW);
+        let said = leader_certificate(&uploaded, DateTime::from_millis(NOW));
         assert_eq!(said[0].condition, Condition::LeaderCertificateRunningOut);
         assert_eq!(
             said[0].since_millis,
@@ -3951,7 +4035,10 @@ mod tests {
 
     #[test]
     fn the_leaders_own_certificate_says_its_renewal_failed() {
-        let said = leader_certificate(&serving(crate::leader::acme::Source::Own, 0), NOW + 1);
+        let said = leader_certificate(
+            &serving(crate::leader::acme::Source::Own, 0),
+            DateTime::from_millis(NOW + 1),
+        );
         assert_eq!(said[0].severity, Severity::Failed);
         assert_eq!(
             said[0].message,
@@ -3994,12 +4081,12 @@ mod tests {
     #[test]
     fn a_certificate_with_most_of_its_life_left_is_not_work_yet() {
         let year = carried("acme", Half::Presented, 365, 200);
-        assert!(certificate_expiring(&[year], NOW).is_empty());
+        assert!(certificate_expiring(&[year], DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
     fn the_certificate_a_source_presents_is_worth_saying_before_it_goes() {
-        let said = certificate_expiring(&[carried("acme", Half::Presented, 365, 20)], NOW);
+        let said = certificate_expiring(&[carried("acme", Half::Presented, 365, 20)], DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].condition, Condition::CertificateExpiring);
         assert_eq!(said[0].subject_kind, SubjectKind::Source);
@@ -4017,7 +4104,7 @@ mod tests {
             subject_kind: SubjectKind::Destination,
             ..carried("kafka", Half::Presented, 365, 20)
         };
-        let said = certificate_expiring(&[source, destination], NOW);
+        let said = certificate_expiring(&[source, destination], DateTime::from_millis(NOW));
         let messages: Vec<&str> = said.iter().map(|w| w.message.as_str()).collect();
         assert_eq!(said.len(), 2, "{messages:?}");
         assert!(
@@ -4037,7 +4124,7 @@ mod tests {
     /// Working and something is off, until the day it is not working at all.
     #[test]
     fn a_certificate_that_has_run_out_is_a_failure_rather_than_a_warning() {
-        let said = certificate_expiring(&[carried("acme", Half::Presented, 365, -1)], NOW);
+        let said = certificate_expiring(&[carried("acme", Half::Presented, 365, -1)], DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(
@@ -4052,7 +4139,10 @@ mod tests {
     /// ordinary "expires soon" check at all.
     #[test]
     fn a_certificate_not_valid_yet_is_a_failure_however_far_off_it_expires() {
-        let said = certificate_expiring(&[carried("acme", Half::Presented, 365, 400)], NOW);
+        let said = certificate_expiring(
+            &[carried("acme", Half::Presented, 365, 400)],
+            DateTime::from_millis(NOW),
+        );
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(said[0].message.contains("not valid yet"), "{}", said[0].message);
@@ -4078,7 +4168,7 @@ mod tests {
             "the intermediate must not be the decisive member on its own expiry"
         );
 
-        let said = certificate_expiring(&[leaf, intermediate], NOW);
+        let said = certificate_expiring(&[leaf, intermediate], DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(said[0].message.contains("not valid yet"), "{}", said[0].message);
@@ -4086,7 +4176,7 @@ mod tests {
 
     #[test]
     fn an_authority_not_valid_yet_is_a_failure_however_far_off_it_expires() {
-        let said = certificate_expiring(&[carried("acme", Half::Trusted, 365, 400)], NOW);
+        let said = certificate_expiring(&[carried("acme", Half::Trusted, 365, 400)], DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(said[0].message.contains("not valid yet"), "{}", said[0].message);
@@ -4109,7 +4199,7 @@ mod tests {
             "the fixture must actually not be valid yet"
         );
 
-        let said = certificate_expiring(&[current, pre_staged], NOW);
+        let said = certificate_expiring(&[current, pre_staged], DateTime::from_millis(NOW));
         assert!(
             said.is_empty(),
             "a root the fleet can still verify against was outranked by one not valid yet: {said:?}"
@@ -4126,7 +4216,7 @@ mod tests {
     fn a_certificate_warning_begins_when_its_notice_did() {
         let year = carried("acme", Half::Presented, 365, 20);
         let notice = (365 * DAY) / 10;
-        let said = certificate_expiring(std::slice::from_ref(&year), NOW);
+        let said = certificate_expiring(std::slice::from_ref(&year), DateTime::from_millis(NOW));
         assert_eq!(said[0].since_millis, Some(year.not_after_millis - notice));
     }
 
@@ -4139,7 +4229,7 @@ mod tests {
                 carried("acme", Half::Presented, 3650, 2000),
                 carried("acme", Half::Presented, 365, 10),
             ],
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(said.len(), 1, "one source, one thing to say about what it presents");
         assert!(said[0].message.contains("expires in 10 days"), "{}", said[0].message);
@@ -4154,7 +4244,7 @@ mod tests {
             carried("acme", Half::Trusted, 3650, 2000),
         ];
         assert!(
-            certificate_expiring(&rolling_over, NOW).is_empty(),
+            certificate_expiring(&rolling_over, DateTime::from_millis(NOW)).is_empty(),
             "an outgoing root beside an incoming one is not trust running out"
         );
 
@@ -4163,7 +4253,7 @@ mod tests {
                 carried("acme", Half::Trusted, 3650, 5),
                 carried("acme", Half::Trusted, 3650, 20),
             ],
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(said.len(), 1);
         assert!(said[0].message.contains("last authority"), "{}", said[0].message);
@@ -4179,7 +4269,7 @@ mod tests {
                 on_commit("acme", Half::Trusted, 3650, 5, "old"),
                 on_commit("acme", Half::Trusted, 3650, 2000, "new"),
             ],
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(
             said.len(),
@@ -4199,7 +4289,7 @@ mod tests {
                 on_commit("acme", Half::Trusted, 30, 2, "old"),
                 on_commit("acme", Half::Trusted, 30, 2, "new"),
             ],
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(said.len(), 1, "{said:?}");
     }
@@ -4212,7 +4302,7 @@ mod tests {
                 carried("acme", Half::Presented, 365, 10),
                 carried("acme", Half::Trusted, 365, 10),
             ],
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(said.len(), 2);
         assert!(said.iter().all(|w| w.subject_id == "acme"));
@@ -4226,7 +4316,7 @@ mod tests {
         west.group = "west".to_string();
         let mut east = carried("corp-root", Half::Presented, 365, 10);
         east.group = "east".to_string();
-        let said = certificate_expiring(&[west, east], NOW);
+        let said = certificate_expiring(&[west, east], DateTime::from_millis(NOW));
         assert_eq!(said.len(), 2);
         assert_eq!(
             said.iter().map(|w| w.group.clone().unwrap()).collect::<Vec<_>>(),
@@ -4241,12 +4331,12 @@ mod tests {
     fn the_leaders_own_authority_is_worth_saying_in_the_last_part_of_its_life() {
         let decade = authority(3650, 400);
         assert!(
-            authority_aging(Some(&decade), &Rotating::None, NOW).is_empty(),
+            authority_aging(Some(&decade), &Rotating::None, DateTime::from_millis(NOW)).is_empty(),
             "a decade-long authority with over a year left is not work yet"
         );
 
         let decade = authority(3650, 300);
-        let said = authority_aging(Some(&decade), &Rotating::None, NOW);
+        let said = authority_aging(Some(&decade), &Rotating::None, DateTime::from_millis(NOW));
         assert_eq!(said.len(), 1, "a tenth of a decade left and nothing said");
         assert_eq!(said[0].severity, Severity::Warning);
         assert_eq!(said[0].subject_kind, SubjectKind::Leader);
@@ -4256,8 +4346,8 @@ mod tests {
     #[test]
     fn an_authority_already_being_rotated_is_not_worth_saying() {
         let expiring = authority(3650, 10);
-        assert!(!authority_aging(Some(&expiring), &Rotating::None, NOW).is_empty());
-        assert!(authority_aging(Some(&expiring), &Rotating::UnderWay, NOW).is_empty());
+        assert!(!authority_aging(Some(&expiring), &Rotating::None, DateTime::from_millis(NOW)).is_empty());
+        assert!(authority_aging(Some(&expiring), &Rotating::UnderWay, DateTime::from_millis(NOW)).is_empty());
     }
 
     /// Past the date it is not a warning about work to start, it is a leader no worker given that authority can
@@ -4265,7 +4355,7 @@ mod tests {
     #[test]
     fn an_expired_authority_is_a_failure_rather_than_a_warning() {
         let gone = authority(3650, -1);
-        let said = authority_aging(Some(&gone), &Rotating::None, NOW);
+        let said = authority_aging(Some(&gone), &Rotating::None, DateTime::from_millis(NOW));
         assert_eq!(said[0].severity, Severity::Failed);
         assert!(said[0].message.contains("has expired"), "{}", said[0].message);
     }
@@ -4285,7 +4375,7 @@ mod tests {
             ..thread_health("w1", "running", 200, vec![])
         };
         assert!(
-            authority_expiring(&[stale, live], &[], NOW).is_empty(),
+            authority_expiring(&[stale, live], &[], DateTime::from_millis(NOW)).is_empty(),
             "the retired thread's old authority raised a warning the worker cannot clear"
         );
     }
@@ -4304,7 +4394,7 @@ mod tests {
             ..thread_health("w1", "running", 200, vec![])
         };
         assert!(
-            authority_expiring(&[stale, live], &[], NOW).is_empty(),
+            authority_expiring(&[stale, live], &[], DateTime::from_millis(NOW)).is_empty(),
             "a retired thread's old authority raised a warning the worker no longer reports on"
         );
     }
@@ -4322,23 +4412,23 @@ mod tests {
             enrolled_at: None,
         }];
         assert_eq!(
-            authority_expiring(&snapshot, &[], NOW).len(),
+            authority_expiring(&snapshot, &[], DateTime::from_millis(NOW)).len(),
             1,
             "warned while enrolled"
         );
-        assert!(authority_expiring(&snapshot, &revoked, NOW).is_empty());
+        assert!(authority_expiring(&snapshot, &revoked, DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
     fn an_authority_with_plenty_of_life_left_is_not_worth_saying() {
         let snapshot = vec![holding_authority_until("w1", NOW + 365 * DAY)];
-        assert!(authority_expiring(&snapshot, &[], NOW).is_empty());
+        assert!(authority_expiring(&snapshot, &[], DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
     fn an_authority_running_out_is_a_warning_naming_the_worker_and_the_days() {
         let snapshot = vec![holding_authority_until("w1", NOW + 10 * DAY)];
-        let out = authority_expiring(&snapshot, &[], NOW);
+        let out = authority_expiring(&snapshot, &[], DateTime::from_millis(NOW));
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].condition, Condition::AuthorityExpiring);
@@ -4353,7 +4443,7 @@ mod tests {
     #[test]
     fn an_authority_already_expired_has_failed_rather_than_warned() {
         let snapshot = vec![holding_authority_until("w1", NOW - DAY)];
-        let out = authority_expiring(&snapshot, &[], NOW);
+        let out = authority_expiring(&snapshot, &[], DateTime::from_millis(NOW));
 
         assert_eq!(out[0].severity, Severity::Failed);
         assert!(out[0].message.contains("expired"), "{}", out[0].message);
@@ -4372,14 +4462,14 @@ mod tests {
                 ..thread_health("w1", "t1", 0, vec![])
             },
         ];
-        assert_eq!(authority_expiring(&snapshot, &[], NOW).len(), 1);
+        assert_eq!(authority_expiring(&snapshot, &[], DateTime::from_millis(NOW)).len(), 1);
     }
 
     /// A worker on plain HTTP, and one older than the field, report nothing. Silence is not an expiry.
     #[test]
     fn a_worker_that_reports_no_authority_raises_nothing() {
         let snapshot = vec![thread_health("w1", "t0", 0, vec![])];
-        assert!(authority_expiring(&snapshot, &[], NOW).is_empty());
+        assert!(authority_expiring(&snapshot, &[], DateTime::from_millis(NOW)).is_empty());
     }
 
     fn blocked_metric(source_id: &str, reason: &str) -> MetricSampleDto {
@@ -4607,16 +4697,32 @@ mod tests {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
         let fact = |entry: &str, id: &str| vec![(entry.to_string(), scoped_subject("g", id))];
         store
-            .sync_fact_clock(&[], &fact(Condition::SourceBlocked.name(), "s"), NOW - 30 * 60_000)
+            .sync_fact_clock(
+                &[],
+                &fact(Condition::SourceBlocked.name(), "s"),
+                DateTime::from_millis(NOW - 30 * 60_000),
+            )
             .unwrap();
         store
-            .sync_fact_clock(&fact(Condition::SourceBlocked.name(), "s"), &[], NOW - 20 * 60_000)
+            .sync_fact_clock(
+                &fact(Condition::SourceBlocked.name(), "s"),
+                &[],
+                DateTime::from_millis(NOW - 20 * 60_000),
+            )
             .unwrap();
         store
-            .sync_fact_clock(&[], &fact(Condition::SourceRowsBelow.name(), "s"), NOW - 10 * 60_000)
+            .sync_fact_clock(
+                &[],
+                &fact(Condition::SourceRowsBelow.name(), "s"),
+                DateTime::from_millis(NOW - 10 * 60_000),
+            )
             .unwrap();
         store
-            .sync_fact_clock(&[], &fact(Condition::SourceBlocked.name(), "other"), NOW - 10 * 60_000)
+            .sync_fact_clock(
+                &[],
+                &fact(Condition::SourceBlocked.name(), "other"),
+                DateTime::from_millis(NOW - 10 * 60_000),
+            )
             .unwrap();
 
         let got = spans(&store, SubjectKind::Source, "g", "s", NOW - 60 * 60_000).unwrap();
@@ -4654,7 +4760,10 @@ mod tests {
         let snapshot = [thread_health_in("g", "w1", "t0", 0, vec![rows_metric("s")])];
         let readings = [reading_of("s", 0.0)];
         let facts = outside_normal_facts(&readings, &snapshot, INTERVAL);
-        let starts: HashMap<FactKey, i64> = facts.into_iter().map(|k| (k, NOW - 60_000)).collect();
+        let starts: HashMap<FactKey, DateTime> = facts
+            .into_iter()
+            .map(|k| (k, DateTime::from_millis(NOW - 60_000)))
+            .collect();
         let w = &outside_normal_warnings(&readings, &snapshot, &starts, &Marks::default(), INTERVAL)[0];
         assert_eq!(w.since_millis, Some(NOW - 60_000));
     }
@@ -4677,7 +4786,10 @@ mod tests {
         };
         let outage = answered(Was::Outage);
         let at = |since: i64, marks: &Marks| -> Warning {
-            let starts: HashMap<FactKey, i64> = facts.iter().map(|k| (k.clone(), since)).collect();
+            let starts: HashMap<FactKey, DateTime> = facts
+                .iter()
+                .map(|k| (k.clone(), DateTime::from_millis(since)))
+                .collect();
             outside_normal_warnings(&readings, &snapshot, &starts, marks, INTERVAL).remove(0)
         };
         let marked = at(NOW - 60_000, &outage);
@@ -4723,7 +4835,7 @@ mod tests {
             of(sender("devname", "fw-12"), 100.0),
         ];
         let (first, later) = (NOW - 120_000, NOW - 60_000);
-        let starts: HashMap<FactKey, i64> = readings[1..4]
+        let starts: HashMap<FactKey, DateTime> = readings[1..4]
             .iter()
             .map(|r| {
                 let at = if r.sender.as_ref().is_some_and(|s| s.field == "action") {
@@ -4731,7 +4843,7 @@ mod tests {
                 } else {
                     first
                 };
-                (outside_key(r, throughput::Outside::Below), at)
+                (outside_key(r, throughput::Outside::Below), DateTime::from_millis(at))
             })
             .collect();
         let marks = Marks {
@@ -4896,7 +5008,7 @@ mod tests {
                 .record_streams("prod", &declared_window(source, 10, failed), true, None, at)
                 .unwrap();
         }
-        let warnings = declared_fields_drifted(Some(&store), 5_000 + HOUR);
+        let warnings = declared_fields_drifted(Some(&store), DateTime::from_millis(5_000 + HOUR));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let w = &warnings[0];
         assert_eq!(
@@ -4921,7 +5033,7 @@ mod tests {
              hour."
         );
         assert!(
-            declared_fields_drifted(Some(&store), 5_001 + HOUR).is_empty(),
+            declared_fields_drifted(Some(&store), DateTime::from_millis(5_001 + HOUR)).is_empty(),
             "a failure older than the window is past"
         );
     }
@@ -4959,7 +5071,7 @@ mod tests {
         };
         beat(&[("okta:system", 3), ("pan:threat", 2)], 1_000);
         beat(&[("pan:threat", 4)], 2_000 + HOUR);
-        let warnings = streams_unrouted(Some(&store), 2_000 + HOUR, &HashMap::new());
+        let warnings = streams_unrouted(Some(&store), DateTime::from_millis(2_000 + HOUR), &HashMap::new());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let w = &warnings[0];
         assert_eq!(
@@ -4977,12 +5089,12 @@ mod tests {
         );
         beat(&[("pan:threat", 1)], 3_000 + HOUR);
         assert_eq!(
-            streams_unrouted(Some(&store), 3_000 + HOUR, &HashMap::new())[0].since_millis,
+            streams_unrouted(Some(&store), DateTime::from_millis(3_000 + HOUR), &HashMap::new())[0].since_millis,
             Some(2_000 + HOUR),
             "rows within the hour carry the run on"
         );
         assert!(
-            streams_unrouted(Some(&store), 3_001 + 2 * HOUR, &HashMap::new()).is_empty(),
+            streams_unrouted(Some(&store), DateTime::from_millis(3_001 + 2 * HOUR), &HashMap::new()).is_empty(),
             "a window with none clears it, whatever route took them"
         );
     }
@@ -4999,7 +5111,7 @@ mod tests {
         };
         let at = |config: &str| HashMap::from([("prod".to_string(), config.to_string())]);
         let named = |config: &str, now: i64| {
-            streams_unrouted(Some(&store), now, &at(config))
+            streams_unrouted(Some(&store), DateTime::from_millis(now), &at(config))
                 .into_iter()
                 .map(|w| (w.message, w.since_millis))
                 .collect::<Vec<_>>()
@@ -5034,7 +5146,9 @@ mod tests {
             store
                 .record_streams("prod", &untaken_window("in", keys), true, None, 1_000)
                 .unwrap();
-            streams_unrouted(Some(&store), 1_000, &HashMap::new()).remove(0).message
+            streams_unrouted(Some(&store), DateTime::from_millis(1_000), &HashMap::new())
+                .remove(0)
+                .message
         };
         assert_eq!(
             said(&[("", 2)]),
@@ -5060,11 +5174,11 @@ mod tests {
         beat("b", 0, 2_000 + HOUR);
         let now = 2_000 + HOUR;
         assert!(
-            declared_fields_drifted(Some(&store), now).is_empty(),
+            declared_fields_drifted(Some(&store), DateTime::from_millis(now)).is_empty(),
             "b carried it within the hour"
         );
         beat("a", 0, 4_000 + HOUR);
-        let warnings = declared_fields_drifted(Some(&store), 4_000 + HOUR);
+        let warnings = declared_fields_drifted(Some(&store), DateTime::from_millis(4_000 + HOUR));
         assert_eq!(
             warnings
                 .iter()
@@ -5077,7 +5191,7 @@ mod tests {
             "pipeline normalize in worker group \"prod\": no row has held ts in step parse in the last hour."
         );
         assert!(
-            declared_fields_drifted(Some(&store), 5_000 + 2 * HOUR).is_empty(),
+            declared_fields_drifted(Some(&store), DateTime::from_millis(5_000 + 2 * HOUR)).is_empty(),
             "a step that stopped reading has nothing to say of its fields"
         );
     }
@@ -5110,7 +5224,7 @@ mod tests {
             &[],
             credentials,
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             Some(store),
             &deployed(),
@@ -5371,16 +5485,16 @@ mod tests {
             0,
             vec![destination_healthy_metric("search", 0.0)],
         )];
-        let starts: HashMap<FactKey, i64> = [(
+        let starts: HashMap<FactKey, DateTime> = [(
             FactKey::new(Condition::DestinationUnreachable, scoped_subject("g", "search")),
-            NOW - 90_000,
+            DateTime::from_millis(NOW - 90_000),
         )]
         .into();
         let mut warnings = derive(
             &snapshot,
             &[credential("w1", false)],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             Some(&store),
             &deployed(),
@@ -5520,7 +5634,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let logged = recent_logs(Some(&store), &[], NOW);
+        let logged = recent_logs(Some(&store), &[], DateTime::from_millis(NOW));
         let mut out = vec![
             catalog(
                 Condition::DestinationUnreachable,
@@ -5587,7 +5701,7 @@ mod tests {
             "search",
             "g",
         )];
-        fold_logged_details(&mut out, &recent_logs(Some(&store), &[], NOW));
+        fold_logged_details(&mut out, &recent_logs(Some(&store), &[], DateTime::from_millis(NOW)));
         assert_eq!(out[0].message, "it is wrong. Last reported by worker w1: newer");
     }
 
@@ -5633,7 +5747,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let logged = recent_logs(Some(&store), &[], NOW);
+        let logged = recent_logs(Some(&store), &[], DateTime::from_millis(NOW));
         let mut out = vec![
             catalog(
                 Condition::DestinationUnreachable,
@@ -5687,7 +5801,10 @@ mod tests {
             "search",
             "g",
         )];
-        fold_logged_details(&mut out, &recent_logs(Some(&store), &[credential("w1", true)], NOW));
+        fold_logged_details(
+            &mut out,
+            &recent_logs(Some(&store), &[credential("w1", true)], DateTime::from_millis(NOW)),
+        );
         assert_eq!(out[0].message, "it is wrong");
     }
 
@@ -5698,7 +5815,7 @@ mod tests {
             &healthy,
             &[credential("w1", false)],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &deployed(),
@@ -5709,7 +5826,15 @@ mod tests {
     #[test]
     fn worker_silent_raises_past_the_threshold_and_is_absent_within_it() {
         let quiet = vec![thread_health("w1", "t0", 10_000, vec![])];
-        let warnings = derive(&quiet, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &quiet,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].subject_kind, SubjectKind::Worker);
         assert_eq!(warnings[0].subject_id, "w1");
@@ -5719,7 +5844,16 @@ mod tests {
 
         let fresh = vec![thread_health("w1", "t0", 500, vec![])];
         assert!(
-            derive(&fresh, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &fresh,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "within the threshold, silence is absent -- this is the point of derived, never stored"
         );
     }
@@ -5747,7 +5881,7 @@ mod tests {
             &quiet,
             &[credential("w1", true)],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &deployed(),
@@ -5851,7 +5985,7 @@ mod tests {
         let newer = crate::leader::updates::Newer {
             release: "1.3.0".into(),
             url: "https://github.com/smeltr-sh/smeltr/releases/tag/v1.3.0".into(),
-            since: 42,
+            since: DateTime::from_millis(42),
         };
         let w = newer_release(&newer, "1.2.0");
         assert_eq!(
@@ -5923,13 +6057,16 @@ mod tests {
         let mut stopped = behind("w1", None, "newer", None);
         stopped.last_seen_millis_ago = 60_000;
         stopped.stopped_at_millis = Some(NOW - 60_000);
-        let long_ago = HashMap::from([(not_deploying_key("w1", "newer"), NOW - 60 * 60 * 1000)]);
+        let long_ago = HashMap::from([(
+            not_deploying_key("w1", "newer"),
+            DateTime::from_millis(NOW - 60 * 60 * 1000),
+        )]);
         let derived = |snapshot: &[ThreadHealth]| {
             derive(
                 snapshot,
                 &[credential("w1", false)],
                 &long_ago,
-                NOW,
+                DateTime::from_millis(NOW),
                 INTERVAL,
                 None,
                 &deployed(),
@@ -5957,7 +6094,15 @@ mod tests {
     #[test]
     fn enrolled_never_heartbeating_raises_and_clears_once_a_thread_appears() {
         let creds = vec![credential("w2", false)];
-        let warnings = derive(&[], &creds, &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &[],
+            &creds,
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].subject_kind, SubjectKind::Worker);
         assert_eq!(warnings[0].subject_id, "w2");
@@ -5973,7 +6118,7 @@ mod tests {
                 &now_reporting,
                 &creds,
                 &HashMap::new(),
-                NOW,
+                DateTime::from_millis(NOW),
                 INTERVAL,
                 None,
                 &deployed()
@@ -5989,7 +6134,7 @@ mod tests {
             &[],
             &[credential("w3", true)],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &deployed(),
@@ -6008,7 +6153,15 @@ mod tests {
                 "destination 2 refused a record and is set to block: bad schema. fix the schema, then it resumes.",
             )],
         )];
-        let warnings = derive(&held, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &held,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         let w = &warnings[0];
         assert_eq!(w.subject_kind, SubjectKind::Source);
@@ -6019,7 +6172,16 @@ mod tests {
 
         let resumed = vec![thread_health("w1", "reader-3", 0, vec![])];
         assert!(
-            derive(&resumed, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &resumed,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the fact clears the moment the reader stops reporting a reason"
         );
     }
@@ -6037,7 +6199,15 @@ mod tests {
             thread_health("w1", "reader-3", 0, vec![caused("waiting")]),
             thread_health("w2", "reader-3", 0, vec![caused("held")]),
         ];
-        let w = derive(&health, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let w = derive(
+            &health,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let got: Vec<_> = w.iter().map(|w| (w.condition, w.message.as_str())).collect();
         assert_eq!(got.len(), 2, "{w:?}");
         assert!(got.contains(&(Condition::SourceBlocked, "held")), "{got:?}");
@@ -6054,7 +6224,15 @@ mod tests {
                 m.labels.push(("cause".to_string(), cause.to_string()));
             }
             let health = vec![thread_health("w1", "reader-3", 0, vec![m])];
-            let w = derive(&health, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+            let w = derive(
+                &health,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed(),
+            );
             assert_eq!(w.len(), 1, "{w:?}");
             (w[0].condition, w[0].severity)
         };
@@ -6074,9 +6252,17 @@ mod tests {
         let mut starts = HashMap::new();
         starts.insert(
             FactKey::new(Condition::SourceBlocked, scoped_subject("g", "7")),
-            NOW - 240_000,
+            DateTime::from_millis(NOW - 240_000),
         );
-        let mut warnings = derive(&held, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(
+            &held,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 240_000));
 
@@ -6099,7 +6285,15 @@ mod tests {
                  'kafka-nowhere.invalid:9092': Name or service not known",
             )],
         )];
-        let warnings = derive(&unreachable, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &unreachable,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         let w = &warnings[0];
         assert_eq!(w.condition, Condition::SourceUnreachable);
@@ -6113,7 +6307,16 @@ mod tests {
         // `SourceBlocked` clearing once a reader stops reporting a block reason.
         let recovered = vec![thread_health("w1", "reader-3", 0, vec![])];
         assert!(
-            derive(&recovered, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &recovered,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the fact clears the moment the reader stops reporting a reason"
         );
     }
@@ -6189,7 +6392,18 @@ mod tests {
                 value: MetricValueDto::Counter(40),
             }],
         )];
-        assert!(derive(&idle, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty());
+        assert!(
+            derive(
+                &idle,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -6203,9 +6417,17 @@ mod tests {
         let mut starts = HashMap::new();
         starts.insert(
             FactKey::new(Condition::SourceUnreachable, scoped_subject("g", "7")),
-            NOW - 60_000,
+            DateTime::from_millis(NOW - 60_000),
         );
-        let mut warnings = derive(&unreachable, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(
+            &unreachable,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 60_000));
 
@@ -6223,7 +6445,15 @@ mod tests {
             0,
             vec![blocked_metric("7", "blocked"), unreachable_metric("7", "down")],
         )];
-        let warnings = derive(&both, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &both,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|w| w.condition == Condition::SourceBlocked));
         assert!(warnings.iter().any(|w| w.condition == Condition::SourceUnreachable));
@@ -6239,7 +6469,15 @@ mod tests {
             0,
             vec![destination_healthy_metric("2", 0.0)],
         )];
-        let warnings = derive(&down, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &down,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         let w = &warnings[0];
         assert_eq!(w.condition, Condition::DestinationUnreachable);
@@ -6257,7 +6495,16 @@ mod tests {
             vec![destination_healthy_metric("2", 1.0)],
         )];
         assert!(
-            derive(&recovered, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &recovered,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the fact clears the moment the gauge reports healthy again"
         );
     }
@@ -6278,9 +6525,17 @@ mod tests {
         // The worker itself going silent is its own, correct warning (`WorkerSilent`); what must not also appear
         // is a `DestinationUnreachable` extrapolated from a row nothing has refreshed in just as long.
         assert!(
-            !derive(&frozen, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
-                .iter()
-                .any(|w| w.condition == Condition::DestinationUnreachable),
+            !derive(
+                &frozen,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .iter()
+            .any(|w| w.condition == Condition::DestinationUnreachable),
             "a frozen row from a thread that has gone silent is not a current fact"
         );
     }
@@ -6304,9 +6559,17 @@ mod tests {
             ),
         ];
         assert!(
-            !derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
-                .iter()
-                .any(|w| w.subject_kind == SubjectKind::Source),
+            !derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .iter()
+            .any(|w| w.subject_kind == SubjectKind::Source),
             "a gone reader's row raises no source warning"
         );
     }
@@ -6338,10 +6601,18 @@ mod tests {
                 vec![unreachable_metric("orders", "refused")],
             ),
         ];
-        let w = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
-            .into_iter()
-            .find(|w| w.condition == Condition::SourceUnreachable)
-            .expect("w1 still cannot reach the broker");
+        let w = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        )
+        .into_iter()
+        .find(|w| w.condition == Condition::SourceUnreachable)
+        .expect("w1 still cannot reach the broker");
         assert!(w.message.contains("all 1 worker in this group"), "{}", w.message);
     }
 
@@ -6354,9 +6625,17 @@ mod tests {
         let mut orphan = thread_health("w1", "egress-2", 0, vec![destination_healthy_metric("2", 0.0)]);
         orphan.report.kind = None;
         assert!(
-            !derive(&[orphan], &[], &HashMap::new(), NOW, INTERVAL, None, &deployed())
-                .iter()
-                .any(|w| w.condition == Condition::DestinationUnreachable),
+            !derive(
+                &[orphan],
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .iter()
+            .any(|w| w.condition == Condition::DestinationUnreachable),
             "a leftover carried under a thread id nothing runs is not this worker's current say"
         );
     }
@@ -6372,9 +6651,17 @@ mod tests {
         let mut starts = HashMap::new();
         starts.insert(
             FactKey::new(Condition::DestinationUnreachable, scoped_subject("g", "2")),
-            NOW - 90_000,
+            DateTime::from_millis(NOW - 90_000),
         );
-        let mut warnings = derive(&down, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let mut warnings = derive(
+            &down,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         date_by_clock(&mut warnings, &starts);
         assert_eq!(warnings[0].since_millis, Some(NOW - 90_000));
 
@@ -6390,7 +6677,15 @@ mod tests {
             egress_thread_health("w1", "egress-2", 0, vec![destination_healthy_metric("2", 0.0)]),
             egress_thread_health("w2", "egress-2", 0, vec![destination_healthy_metric("2", 1.0)]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let w = warnings
             .iter()
             .find(|w| w.condition == Condition::DestinationUnreachable)
@@ -6408,7 +6703,15 @@ mod tests {
             egress_thread_health("w1", "egress-2", 0, vec![destination_healthy_metric("2", 0.0)]),
             egress_thread_health("w2", "egress-2", stale_ago, vec![destination_healthy_metric("2", 1.0)]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let w = warnings
             .iter()
             .find(|w| w.condition == Condition::DestinationUnreachable)
@@ -6429,7 +6732,15 @@ mod tests {
                 destination_healthy_metric("2", 0.0),
             ],
         )];
-        let warnings = derive(&both, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &both,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().any(|w| w.condition == Condition::DestinationRefusing));
         assert!(
@@ -6447,7 +6758,15 @@ mod tests {
             0,
             vec![refusal_metric("2", NOW - 500, "429 es_rejected_execution_exception")],
         )];
-        let warnings = derive(&fresh, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &fresh,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].subject_kind, SubjectKind::Destination);
         assert_eq!(warnings[0].subject_id, "2");
@@ -6462,7 +6781,16 @@ mod tests {
             vec![refusal_metric("2", stale_at, "429 ...")],
         )];
         assert!(
-            derive(&old, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &old,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the ring keeps history; a warning is not a log of what once happened"
         );
     }
@@ -6478,7 +6806,15 @@ mod tests {
             ),
             thread_health("w2", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "new wording")]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(
             warnings.len(),
             1,
@@ -6513,7 +6849,10 @@ mod tests {
         for (i, dip) in [(3, 0.3), (6, 0.5), (11, 0.4), (18, 0.2), (24, 0.1)] {
             values[i] = dip;
         }
-        let warnings = destinations_memory_bound(Some(&store_with_headroom(&values, |_| true, now)), now);
+        let warnings = destinations_memory_bound(
+            Some(&store_with_headroom(&values, |_| true, now)),
+            DateTime::from_millis(now),
+        );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].condition, Condition::DestinationMemoryBound);
         assert_eq!(warnings[0].severity, Severity::Info);
@@ -6527,11 +6866,19 @@ mod tests {
         let mut values = vec![0.0; 30];
         values[10] = 3.5;
         assert!(
-            destinations_memory_bound(Some(&store_with_headroom(&values, |_| true, now)), now).is_empty(),
+            destinations_memory_bound(
+                Some(&store_with_headroom(&values, |_| true, now)),
+                DateTime::from_millis(now)
+            )
+            .is_empty(),
             "a mean of more than a tenth"
         );
         assert!(
-            destinations_memory_bound(Some(&store_with_headroom(&[0.0; 26], |_| true, now)), now).is_empty(),
+            destinations_memory_bound(
+                Some(&store_with_headroom(&[0.0; 26], |_| true, now)),
+                DateTime::from_millis(now)
+            )
+            .is_empty(),
             "less than five minutes"
         );
     }
@@ -6541,10 +6888,10 @@ mod tests {
         let now = 1_000_000_000;
         // It stalled half way, and its last reading stood.
         let store = store_with_headroom(&[0.0; 30], |i| i < 15, now);
-        assert!(destinations_memory_bound(Some(&store), now).is_empty());
+        assert!(destinations_memory_bound(Some(&store), DateTime::from_millis(now)).is_empty());
         let store = store_with_headroom(&[0.0; 30], |i| i != 7, now);
         assert_eq!(
-            destinations_memory_bound(Some(&store), now).len(),
+            destinations_memory_bound(Some(&store), DateTime::from_millis(now)).len(),
             1,
             "a quiet moment is not a stall"
         );
@@ -6554,13 +6901,13 @@ mod tests {
     fn lag_climbing_stays_silent_on_too_few_samples_to_judge() {
         // Five rising peaks, one short of LAG_CLIMB_PEAKS.
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0]);
-        assert!(lag_climbing(Some(&store), NOW).is_empty());
+        assert!(lag_climbing(Some(&store), DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
     fn lag_climbing_raises_once_it_climbs_for_enough_straight_samples() {
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].condition, Condition::LagClimbing);
         assert_eq!(warnings[0].subject_kind, SubjectKind::Source);
@@ -6589,7 +6936,7 @@ mod tests {
     fn lag_climbing_stays_silent_on_a_climb_worth_under_a_minute_of_reading() {
         let store = store_with_lag(&[24.0, 27.0, 30.0, 33.0, 36.0, 39.0]);
         read_rows(&store, 10_500.0, 6);
-        assert!(lag_climbing(Some(&store), NOW).is_empty());
+        assert!(lag_climbing(Some(&store), DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
@@ -6597,7 +6944,7 @@ mod tests {
         // One record a second read, 600 behind.
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
         read_rows(&store, 300.0, 6);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(warnings.len(), 1);
         assert!(
             warnings[0]
@@ -6625,7 +6972,7 @@ mod tests {
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
         read_rows(&store, 100_000.0, 6);
         finish_messages(&store, 300.0, 6);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(warnings.len(), 1, "one message a second, 600 behind");
         let msg = &warnings[0].message;
         assert!(msg.contains("source 7 queue orders"), "{msg}");
@@ -6634,7 +6981,7 @@ mod tests {
         let store = store_with_lag(&[24.0, 27.0, 30.0, 33.0, 36.0, 39.0]);
         finish_messages(&store, 10_500.0, 6);
         assert!(
-            lag_climbing(Some(&store), NOW).is_empty(),
+            lag_climbing(Some(&store), DateTime::from_millis(NOW)).is_empty(),
             "35 messages a second, a second behind"
         );
 
@@ -6642,7 +6989,7 @@ mod tests {
         let store = store_with_lag(&[24.0, 27.0, 30.0, 33.0, 36.0, 39.0]);
         read_rows(&store, 100_000.0, 6);
         finish_messages(&store, 0.0, 6);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(
             warnings.len(),
             1,
@@ -6659,13 +7006,13 @@ mod tests {
     fn lag_climbing_is_absent_once_a_sample_no_longer_rises() {
         let flat = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 500.0]);
         assert!(
-            lag_climbing(Some(&flat), NOW).is_empty(),
+            lag_climbing(Some(&flat), DateTime::from_millis(NOW)).is_empty(),
             "holding steady is not climbing"
         );
 
         let falls = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 450.0]);
         assert!(
-            lag_climbing(Some(&falls), NOW).is_empty(),
+            lag_climbing(Some(&falls), DateTime::from_millis(NOW)).is_empty(),
             "catching up clears it immediately"
         );
     }
@@ -6674,7 +7021,7 @@ mod tests {
     fn a_longer_climb_is_dated_from_the_windows_start() {
         // Eight rising peaks: only the window's six are read.
         let store = store_with_lag(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(warnings[0].since_millis, Some(lag_bucket(2, 8)));
         assert!(warnings[0].message.contains("30 to 80"), "{}", warnings[0].message);
     }
@@ -6683,7 +7030,7 @@ mod tests {
     fn lag_climbing_is_absent_when_the_window_holds_a_dip() {
         // Dips at the window's second peak (300 -> 250), then rises to its end.
         let store = store_with_lag(&[100.0, 200.0, 300.0, 250.0, 260.0, 270.0, 280.0]);
-        assert!(lag_climbing(Some(&store), NOW).is_empty());
+        assert!(lag_climbing(Some(&store), DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
@@ -6702,7 +7049,7 @@ mod tests {
                 .unwrap();
         }
 
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         assert_eq!(warnings.len(), 1, "only the climbing partition raises");
         assert!(warnings[0].message.contains("partition 0"), "{}", warnings[0].message);
     }
@@ -6710,7 +7057,7 @@ mod tests {
     #[test]
     fn lag_climbings_sentence_names_the_source_the_partition_the_group_and_the_fix() {
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
-        let warnings = lag_climbing(Some(&store), NOW);
+        let warnings = lag_climbing(Some(&store), DateTime::from_millis(NOW));
         let msg = &warnings[0].message;
         assert!(msg.contains("source 7"), "{msg}");
         assert!(msg.contains("partition 0"), "{msg}");
@@ -6732,7 +7079,7 @@ mod tests {
                 .unwrap();
         }
 
-        let warnings = lag_climbing(Some(&g1), NOW);
+        let warnings = lag_climbing(Some(&g1), DateTime::from_millis(NOW));
         assert_eq!(
             warnings.len(),
             1,
@@ -6752,14 +7099,14 @@ mod tests {
             let lag = [300.0, 1_400.0, 2_900.0][n % 3];
             store.record_gauge_max(SOURCE_LAG_METRIC, &key, at, lag).unwrap();
         }
-        assert!(lag_climbing(Some(&store), NOW).is_empty());
+        assert!(lag_climbing(Some(&store), DateTime::from_millis(NOW)).is_empty());
     }
 
     #[test]
     fn lag_climbing_is_absent_once_the_partition_stops_reporting() {
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
         let later = NOW + LAG_TIER.bucket_ms();
-        assert!(lag_climbing(Some(&store), later).is_empty());
+        assert!(lag_climbing(Some(&store), DateTime::from_millis(later)).is_empty());
     }
 
     #[test]
@@ -6769,13 +7116,21 @@ mod tests {
         store
             .record_gauge_max(SOURCE_LAG_METRIC, &key, LAG_TIER.align(NOW), 10.0)
             .unwrap();
-        assert_eq!(lag_climbing(Some(&store), NOW).len(), 1);
+        assert_eq!(lag_climbing(Some(&store), DateTime::from_millis(NOW)).len(), 1);
     }
 
     #[test]
     fn derive_folds_lag_climbing_into_the_catalog() {
         let store = store_with_lag(&[100.0, 200.0, 300.0, 400.0, 500.0, 600.0]);
-        let warnings = derive(&[], &[], &HashMap::new(), NOW, INTERVAL, Some(&store), &deployed());
+        let warnings = derive(
+            &[],
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            Some(&store),
+            &deployed(),
+        );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].condition, Condition::LagClimbing);
     }
@@ -6787,7 +7142,7 @@ mod tests {
             &heartbeating,
             &[],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &HashMap::new(),
@@ -6829,7 +7184,7 @@ mod tests {
                 &snapshot,
                 &[],
                 &HashMap::new(),
-                NOW,
+                DateTime::from_millis(NOW),
                 INTERVAL,
                 None,
                 &deployed_at(&["a", "b"]),
@@ -6847,7 +7202,7 @@ mod tests {
                 &snapshot,
                 &[],
                 &HashMap::new(),
-                NOW,
+                DateTime::from_millis(NOW),
                 INTERVAL,
                 None,
                 &deployed_at(&["b"]),
@@ -6858,7 +7213,7 @@ mod tests {
                 &snapshot,
                 &[],
                 &HashMap::new(),
-                NOW,
+                DateTime::from_millis(NOW),
                 INTERVAL,
                 None,
                 &deployed_at(&["a"]),
@@ -6873,7 +7228,16 @@ mod tests {
     fn group_not_deployed_is_absent_once_main_holds_the_groups_subtree() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         assert!(
-            derive(&heartbeating, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            derive(
+                &heartbeating,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the worker is fine -- the group it reports is what main lacks"
         );
     }
@@ -6882,12 +7246,15 @@ mod tests {
     fn group_not_deployed_since_time_comes_from_the_fact_clock() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         let mut starts = HashMap::new();
-        starts.insert(FactKey::new(Condition::GroupNotDeployed, "w1"), NOW - 60_000);
+        starts.insert(
+            FactKey::new(Condition::GroupNotDeployed, "w1"),
+            DateTime::from_millis(NOW - 60_000),
+        );
         let mut warnings = derive(
             &heartbeating,
             &[],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &HashMap::new(),
@@ -6903,7 +7270,7 @@ mod tests {
             &heartbeating,
             &[],
             &HashMap::new(),
-            NOW,
+            DateTime::from_millis(NOW),
             INTERVAL,
             None,
             &HashMap::new(),
@@ -6957,7 +7324,15 @@ mod tests {
             ("g1".to_string(), "c1".to_string()),
             ("g2".to_string(), "c2".to_string()),
         ]);
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed,
+        );
         let held: Vec<&Warning> = warnings
             .iter()
             .filter(|w| w.condition == Condition::SourceBlocked)
@@ -6986,7 +7361,15 @@ mod tests {
             ("g1".to_string(), "c1".to_string()),
             ("g2".to_string(), "c2".to_string()),
         ]);
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed);
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed,
+        );
         let held: Vec<&Warning> = warnings
             .iter()
             .filter(|w| w.condition == Condition::SourceBlocked)
@@ -7012,7 +7395,15 @@ mod tests {
             thread_health("w2", "reader-3", 0, vec![idle_poll("7")]),
             thread_health("w3", "reader-3", 0, vec![idle_poll("7")]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let w = warnings
             .iter()
             .find(|w| w.condition == Condition::SourceUnreachable)
@@ -7028,7 +7419,15 @@ mod tests {
             thread_health("w1", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "429")]),
             thread_health("w2", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "429")]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let w = warnings
             .iter()
             .find(|w| w.condition == Condition::DestinationRefusing)
@@ -7042,7 +7441,15 @@ mod tests {
             thread_health("w1", "egress-2", 0, vec![refusal_metric("2", NOW - 100, "429")]),
             thread_health("w2", "egress-2", 0, vec![refusal_metric("2", NOW - 600_000, "429")]),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         let w = of(&warnings, Condition::DestinationRefusing)[0];
         assert!(w.message.contains("1 of 2 workers"), "{}", w.message);
     }
@@ -7063,7 +7470,15 @@ mod tests {
                 vec![blocked_metric("7", "the first worker's reason")],
             ),
         ];
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
         assert_eq!(
             of(&warnings, Condition::SourceBlocked)[0].message,
             "the first worker's reason"
@@ -7085,7 +7500,15 @@ mod tests {
         };
         let snapshot = vec![thread_health("w1", "capture", 0, vec![from_capture])];
 
-        let warnings = derive(&snapshot, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed());
+        let warnings = derive(
+            &snapshot,
+            &[],
+            &HashMap::new(),
+            DateTime::from_millis(NOW),
+            INTERVAL,
+            None,
+            &deployed(),
+        );
 
         assert!(
             warnings.is_empty(),
@@ -7101,7 +7524,16 @@ mod tests {
             vec![unreachable_metric("orders-west", "no brokers")],
         )];
         assert!(
-            !derive(&as_a_fact, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
+            !derive(
+                &as_a_fact,
+                &[],
+                &HashMap::new(),
+                DateTime::from_millis(NOW),
+                INTERVAL,
+                None,
+                &deployed()
+            )
+            .is_empty(),
             "the harness raises when the name is one the catalog reads"
         );
     }
@@ -7163,7 +7595,7 @@ mod tests {
         let said = authority_aging(
             Some(&dying),
             &Rotating::Stuck("the incoming authority's private key is missing.".to_string()),
-            NOW,
+            DateTime::from_millis(NOW),
         );
         assert_eq!(said.len(), 1, "a stuck rotation said nothing");
         assert!(
@@ -7177,7 +7609,7 @@ mod tests {
             said[0].message
         );
         assert!(
-            authority_aging(Some(&dying), &Rotating::UnderWay, NOW).is_empty(),
+            authority_aging(Some(&dying), &Rotating::UnderWay, DateTime::from_millis(NOW)).is_empty(),
             "a rotation that can still finish is an answer already coming"
         );
     }
@@ -7201,7 +7633,8 @@ mod tests {
             ],
         );
         let facts = encryption_key_facts(&broken, &[]);
-        let starts: HashMap<FactKey, i64> = facts.iter().map(|f| (f.clone(), NOW)).collect();
+        let starts: HashMap<FactKey, DateTime> =
+            facts.iter().map(|f| (f.clone(), DateTime::from_millis(NOW))).collect();
         let said = encryption_key_warnings(&broken, &[], &Default::default(), &starts);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].condition, Condition::SecretsKeyUnusable);

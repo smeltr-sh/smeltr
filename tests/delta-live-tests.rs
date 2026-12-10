@@ -246,7 +246,7 @@ fn workspace(location: String) -> String {
                 }
             }
             reader.read_exact(&mut vec![0; length]).unwrap();
-            let in_an_hour = now_millis() + 3_600_000;
+            let in_an_hour = now_millis().as_millis() + 3_600_000;
             let body = if line.starts_with("POST /oidc/v1/token") {
                 serde_json::json!({"access_token": "t", "expires_in": 3600})
             } else if line.starts_with("GET /api/2.1/unity-catalog/tables/catalog.web.access") {

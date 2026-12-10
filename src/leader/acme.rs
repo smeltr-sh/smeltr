@@ -19,7 +19,7 @@
 //! given the root that signed it and nothing about serving it is new. What this module keeps is under `tls/acme/`:
 //! the account, and when the next order is due.
 
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -213,8 +213,8 @@ fn write_state(tls_dir: &Path, state: &State) -> Result<(), String> {
 
 /// Whether the renewal task orders now: the certificate an order stored two thirds through its life, whether or not
 /// it is served. A first order is the administrator's.
-pub fn renews(state: &State, now_ms: i64) -> bool {
-    state.renew_after_millis.is_some_and(|after| now_ms >= after)
+pub fn renews(state: &State, now: DateTime) -> bool {
+    state.renew_after_millis.is_some_and(|after| now.as_millis() >= after)
 }
 
 /// Where a served certificate came from.
@@ -405,8 +405,8 @@ pub fn list(store: &Store, issued: &Issued) -> Result<tls::Entry, String> {
     })
 }
 
-/// Records that an attempt at `now_ms` issued `issued`, and when to renew it, whether or not it is served.
-pub fn succeeded(tls_dir: &Path, settings: &Settings, issued: &Issued, now_ms: i64) -> Result<(), String> {
+/// Records that an attempt at `now` issued `issued`, and when to renew it, whether or not it is served.
+pub fn succeeded(tls_dir: &Path, settings: &Settings, issued: &Issued, now: DateTime) -> Result<(), String> {
     let life = issued.certificate.not_after_millis - issued.certificate.not_before_millis;
     write_state(
         tls_dir,
@@ -414,7 +414,7 @@ pub fn succeeded(tls_dir: &Path, settings: &Settings, issued: &Issued, now_ms: i
             directory: settings.directory.clone(),
             not_after_millis: Some(issued.certificate.not_after_millis),
             renew_after_millis: Some(issued.certificate.not_before_millis + life / 3 * 2),
-            last_attempt_millis: Some(now_ms),
+            last_attempt_millis: Some(now.as_millis()),
             last_error: None,
         },
     )
@@ -438,10 +438,10 @@ pub fn abandoned(tls_dir: &Path) -> Result<(), String> {
     )
 }
 
-/// Records that an attempt at `now_ms` against `directory` failed with `error`, keeping what the last success left.
-pub fn failed(tls_dir: &Path, now_ms: i64, directory: &str, error: &str) -> Result<(), String> {
+/// Records that an attempt at `now` against `directory` failed with `error`, keeping what the last success left.
+pub fn failed(tls_dir: &Path, now: DateTime, directory: &str, error: &str) -> Result<(), String> {
     let mut state = state(tls_dir)?;
-    state.last_attempt_millis = Some(now_ms);
+    state.last_attempt_millis = Some(now.as_millis());
     state.last_error = Some(crate::noted!(
         name: "order_failed", target: "certificates",
         "ordering a certificate failed",
@@ -476,7 +476,7 @@ pub enum Step {
 /// The step the running order is on, and since when, or none while no order runs. One per leader, shared by
 /// whatever takes part in an order.
 #[derive(Default)]
-pub struct Progress(Mutex<Option<(Step, i64)>>);
+pub struct Progress(Mutex<Option<(Step, DateTime)>>);
 
 impl Progress {
     pub fn set(&self, step: Step) {
@@ -487,8 +487,8 @@ impl Progress {
         *self.0.lock() = None;
     }
 
-    /// The step and when it began, in milliseconds.
-    pub fn now(&self) -> Option<(Step, i64)> {
+    /// The step and when it began.
+    pub fn now(&self) -> Option<(Step, DateTime)> {
         *self.0.lock()
     }
 }
@@ -827,7 +827,7 @@ mod tests {
 
     /// The clock, where a date on a certificate issued now is compared with it.
     fn now() -> i64 {
-        now_millis()
+        now_millis().as_millis()
     }
 
     fn names() -> Vec<String> {
@@ -850,11 +850,11 @@ mod tests {
     fn took(dir: &Path, settings: &Settings, issued: &Issued, now_ms: i64) -> Result<(), String> {
         let entry = list(tls::tests::list_in(dir).as_ref(), issued)?;
         if issued.rotates {
-            tls::begin_supplied_rotation(dir, &entry, &names(), &[], now_ms)?;
+            tls::begin_supplied_rotation(dir, &entry, &names(), &[], DateTime::from_millis(now_ms))?;
         } else {
             tls::serve(dir, &entry, &names(), &[])?;
         }
-        succeeded(dir, settings, issued, now_ms)
+        succeeded(dir, settings, issued, DateTime::from_millis(now_ms))
     }
 
     /// A certificate authority of somebody else's, signing what it is asked to.
@@ -1147,7 +1147,7 @@ mod tests {
             if tls::rotation(&dir)?.map(|r| incoming(&r)) != Some(Source::Acme) {
                 return Err("the rotation does not serve what was ordered".to_string());
             }
-            if renews(&state(&dir)?, now()) {
+            if renews(&state(&dir)?, DateTime::from_millis(now())) {
                 return Err("a renewal is due the moment a certificate is ordered".to_string());
             }
             tls::cut_over(&dir, &tls::tests::open_incoming(&dir), names(), A_YEAR)?;
@@ -1182,7 +1182,7 @@ mod tests {
             coverage.reach("renewal-not-due");
             earlier.renew_after_millis.unwrap() - 1
         };
-        if !renews(&earlier, when) {
+        if !renews(&earlier, DateTime::from_millis(when)) {
             // Not due: the task would not order. Nothing else to check.
             return Ok(());
         }
@@ -1209,7 +1209,13 @@ mod tests {
     /// certificate from another authority.
     fn open_rotation(dir: &Path) {
         if !tls::current(dir).unwrap().supplied {
-            tls::begin_rotation(dir, A_YEAR, now() + 7 * 24 * 60 * 60 * 1000, now()).unwrap();
+            tls::begin_rotation(
+                dir,
+                A_YEAR,
+                DateTime::from_millis(now() + 7 * 24 * 60 * 60 * 1000),
+                DateTime::from_millis(now()),
+            )
+            .unwrap();
             return;
         }
         let switching = Authority::new("switching");
@@ -1253,12 +1259,18 @@ mod tests {
             },
         )
         .unwrap();
-        failed(&dir, NOW, "https://acme.test/dir", "the authority is down").unwrap();
+        failed(
+            &dir,
+            DateTime::from_millis(NOW),
+            "https://acme.test/dir",
+            "the authority is down",
+        )
+        .unwrap();
         let state = state(&dir).unwrap();
         assert_eq!(state.renew_after_millis, Some(NOW));
         assert_eq!(state.last_attempt_millis, Some(NOW));
         assert_eq!(state.last_error.as_deref(), Some("the authority is down"));
-        assert!(renews(&state, NOW));
+        assert!(renews(&state, DateTime::from_millis(NOW)));
         assert_eq!(source(&dir).unwrap(), Source::Own);
     }
 
@@ -1269,13 +1281,13 @@ mod tests {
             renew_after_millis: Some(NOW),
             ..State::default()
         };
-        assert!(renews(&issued, NOW));
-        assert!(!renews(&issued, NOW - 1));
+        assert!(renews(&issued, DateTime::from_millis(NOW)));
+        assert!(!renews(&issued, DateTime::from_millis(NOW - 1)));
         let never = State {
             last_error: Some(crate::logs::Noted::unlogged("the authority is down")),
             ..State::default()
         };
-        assert!(!renews(&never, NOW));
+        assert!(!renews(&never, DateTime::from_millis(NOW)));
     }
 
     /// An abandoned switch leaves the order in the list, due by its own dates. A renewal under a new root leaves the

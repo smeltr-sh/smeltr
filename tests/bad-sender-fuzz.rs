@@ -190,7 +190,7 @@ fn write_request(marker: &str) -> Vec<u8> {
     let mut label = Vec::new();
     field(&mut label, 1, b"__name__");
     field(&mut label, 2, marker.as_bytes());
-    let now = u64::try_from(now_millis()).expect("a clock after the epoch");
+    let now = u64::try_from(now_millis().as_millis()).expect("a clock after the epoch");
     let mut sample = vec![0x09];
     sample.extend(1.0f64.to_le_bytes());
     sample.push(0x10);

@@ -173,7 +173,7 @@ fn a_beat_the_leader_recorded_and_sent_again_counts_once() {
                     seq: Some(seq),
                     streams: None,
                 },
-                1_000,
+                smeltr::core::time::DateTime::from_millis(1_000),
             )
             .unwrap();
     };

@@ -11,8 +11,10 @@
 
 use crate::live;
 
+use smeltr::core::time::DateTime;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use smeltr::leader::git;
 use smeltr::leader::remote::{self, Remote};
@@ -204,7 +206,13 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
     // A save on a branch arrives with its lookup file in the host's LFS.
     let tip = commit(&repo, "al/cities", bundle(&pointer), "cities");
     assert_eq!(
-        remote::push_all(&repo, &remote, &HashMap::new(), 0, 0),
+        remote::push_all(
+            &repo,
+            &remote,
+            &HashMap::new(),
+            DateTime::from_millis(0),
+            Duration::ZERO
+        ),
         Ok(HashMap::new())
     );
     assert_eq!(api.branch(&name, "al/cities", Some(&tip)), Some(tip));
@@ -251,7 +259,14 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
         )],
         "ours",
     );
-    let refused = remote::push_all(&repo, &remote, &HashMap::new(), 0, 0).unwrap();
+    let refused = remote::push_all(
+        &repo,
+        &remote,
+        &HashMap::new(),
+        DateTime::from_millis(0),
+        Duration::ZERO,
+    )
+    .unwrap();
     let refused = &refused["al/cities"];
     assert!(refused.refused, "{refused:?}");
     assert_eq!(refused.tip.as_deref(), Some(ours.as_str()));

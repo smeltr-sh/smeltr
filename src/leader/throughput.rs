@@ -1835,6 +1835,7 @@ pub async fn readings(state: &AppState, now_ms: i64, heartbeat_interval: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::time::DateTime;
     use crate::leader::marks;
 
     const FIVE: i64 = 5 * 60 * 1000;
@@ -1952,7 +1953,9 @@ mod tests {
         );
         let subject = serde_json::to_string(&("g", "s")).unwrap();
         let fact = vec![("sourceRowsBelow".to_string(), subject.clone())];
-        stopped.sync_fact_clock(&[], &fact, END - FIVE).unwrap();
+        stopped
+            .sync_fact_clock(&[], &fact, DateTime::from_millis(END - FIVE))
+            .unwrap();
         let kept = serde_json::to_string(&reason).unwrap();
         stopped
             .keep_reasons(&[("sourceRowsBelow".to_string(), subject, kept)])
@@ -2074,7 +2077,9 @@ mod tests {
                 )
             })
             .collect();
-        store.sync_fact_clock(&[], &facts, dropped + 6 * FIVE).unwrap();
+        store
+            .sync_fact_clock(&[], &facts, DateTime::from_millis(dropped + 6 * FIVE))
+            .unwrap();
         (store, dropped)
     }
 
@@ -2553,9 +2558,11 @@ mod tests {
     /// `entry` held for the source from `started` until `ended`, or still.
     fn warned(store: &RegistryStore, entry: &str, started: i64, ended: Option<i64>) {
         let fact = vec![(entry.to_string(), serde_json::to_string(&("g", "s")).unwrap())];
-        store.sync_fact_clock(&[], &fact, started).unwrap();
+        store
+            .sync_fact_clock(&[], &fact, DateTime::from_millis(started))
+            .unwrap();
         if let Some(ended) = ended {
-            store.sync_fact_clock(&fact, &[], ended).unwrap();
+            store.sync_fact_clock(&fact, &[], DateTime::from_millis(ended)).unwrap();
         }
     }
 

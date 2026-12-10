@@ -6,7 +6,7 @@
 //! (`alerts_told` in the store). A row is written only once the channel took the send, so a send that failed is
 //! made again on the next look, and a restarted leader neither repeats nor drops one.
 
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -181,7 +181,7 @@ impl Alerts {
 
     /// Record that `channel` did not take a send, and log why, once for each new reason: a channel that stays down
     /// for the same reason is not logged again every look.
-    fn failed(&self, channel: &Channel, why: String, now: i64) {
+    fn failed(&self, channel: &Channel, why: String, now: DateTime) {
         let mut held = self.held();
         let (since, message) = match held.remove(&channel.id) {
             Some(was) if *was.message == why => (was.since, was.message),
@@ -192,13 +192,13 @@ impl Alerts {
                     why,
                     channel = %channel.name
                 );
-                (was.map_or(now, |w| w.since), message)
+                (was.map_or(now.as_millis(), |w| w.since), message)
             }
         };
         let failing = Failing {
             channel: channel.name.clone(),
             since,
-            last: now,
+            last: now.as_millis(),
             message,
         };
         held.insert(channel.id.clone(), failing);
@@ -269,8 +269,8 @@ struct Changes {
 
 /// What `channel` must be told at `now`, given the warnings that hold and what every channel was told. A muted
 /// channel is told nothing: what clears meanwhile is forgotten, and once the mute ends, what then holds is told.
-fn changes(channel: &Channel, now: i64, warnings: &[Warning], told: &[AlertTold]) -> Changes {
-    let muted = channel.muted_until.is_some_and(|until| until > now);
+fn changes(channel: &Channel, now: DateTime, warnings: &[Warning], told: &[AlertTold]) -> Changes {
+    let muted = channel.muted_until.is_some_and(|until| until > now.as_millis());
     let told: HashMap<&str, &AlertTold> = told
         .iter()
         .filter(|t| t.channel == channel.id)
@@ -286,7 +286,7 @@ fn changes(channel: &Channel, now: i64, warnings: &[Warning], told: &[AlertTold]
         .map(|(k, w)| AlertTold {
             channel: channel.id.clone(),
             warning: k.clone(),
-            told_at: now,
+            told_at: now.as_millis(),
             body: body(channel, w).to_string(),
         })
         .collect();
@@ -658,7 +658,7 @@ async fn look(state: &AppState) -> Result<(), StoreError> {
             raised = changes.raised.len(),
             cleared = changes.cleared.len(),
             dropped_untold = changes.dropped.len(),
-            muted = channel.muted_until.is_some_and(|until| until > now),
+            muted = channel.muted_until.is_some_and(|until| until > now.as_millis()),
             "a check worked out what an alert channel must be told"
         );
         if !changes.dropped.is_empty() {
@@ -1081,7 +1081,7 @@ async fn test(state: &AppState, channel: &Channel, secret: Option<String>) -> Re
     let told = AlertTold {
         channel: channel.id.clone(),
         warning: format!("smeltr-test-{}", channel.id),
-        told_at: now_millis(),
+        told_at: now_millis().as_millis(),
         body: "{}".into(),
     };
     match &channel.kind {
@@ -1195,18 +1195,18 @@ mod tests {
     fn a_channel_is_told_once_of_what_it_takes_and_again_when_it_clears() {
         let c = channel(None);
         let up = [warning(Condition::SourceUnreachable, "orders", Some("payments"))];
-        let first = changes(&c, 5, &up, &[]);
+        let first = changes(&c, DateTime::from_millis(5), &up, &[]);
         assert_eq!(first.raised.len(), 1);
         assert!(first.cleared.is_empty());
 
         let told = first.raised;
         assert_eq!(
-            changes(&c, 6, &up, &told),
+            changes(&c, DateTime::from_millis(6), &up, &told),
             Changes::default(),
             "a warning already told is not told again"
         );
 
-        let gone = changes(&c, 7, &[], &told);
+        let gone = changes(&c, DateTime::from_millis(7), &[], &told);
         assert!(gone.raised.is_empty());
         assert_eq!(gone.cleared, told);
     }
@@ -1227,8 +1227,8 @@ mod tests {
             conditions: vec![Condition::SendersBelow],
             ..channel(None)
         };
-        let told = changes(&c, 5, std::slice::from_ref(&first), &[]).raised;
-        let raised = changes(&c, 6, &[first, later.clone()], &told).raised;
+        let told = changes(&c, DateTime::from_millis(5), std::slice::from_ref(&first), &[]).raised;
+        let raised = changes(&c, DateTime::from_millis(6), &[first, later.clone()], &told).raised;
         assert_eq!(raised.len(), 1, "{raised:?}");
         assert_eq!(raised[0].warning, key(&later));
     }
@@ -1257,11 +1257,11 @@ mod tests {
             warning(Condition::SourceBlocked, "refunds", Some("payments")),
             warning(Condition::SourceUnreachable, "leader", None),
         ];
-        let raised = changes(&c, 5, &ws, &[]).raised;
+        let raised = changes(&c, DateTime::from_millis(5), &ws, &[]).raised;
         assert_eq!(raised.len(), 1, "{raised:?}");
         assert_eq!(raised[0].warning, key(&ws[0]));
 
-        let all = changes(&channel(None), 5, &ws, &[]).raised;
+        let all = changes(&channel(None), DateTime::from_millis(5), &ws, &[]).raised;
         assert_eq!(
             all.len(),
             3,
@@ -1274,15 +1274,18 @@ mod tests {
         let mut c = channel(None);
         c.muted_until = Some(10);
         let up = [warning(Condition::SourceUnreachable, "orders", None)];
-        let told = changes(&channel(None), 1, &up, &[]).raised;
-        assert_eq!(changes(&c, 5, &[up[0].clone()], &[]), Changes::default());
-        let meanwhile = changes(&c, 5, &[], &told);
+        let told = changes(&channel(None), DateTime::from_millis(1), &up, &[]).raised;
+        assert_eq!(
+            changes(&c, DateTime::from_millis(5), &[up[0].clone()], &[]),
+            Changes::default()
+        );
+        let meanwhile = changes(&c, DateTime::from_millis(5), &[], &told);
         assert!(
             meanwhile.raised.is_empty() && meanwhile.cleared.is_empty(),
             "nor of what cleared meanwhile"
         );
         assert_eq!(meanwhile.dropped, told, "which is forgotten");
-        let after = changes(&c, 10, &up, &[]);
+        let after = changes(&c, DateTime::from_millis(10), &up, &[]);
         assert_eq!(after.raised.len(), 1, "once it ends, it is told of what still holds");
     }
 
@@ -1290,9 +1293,9 @@ mod tests {
     fn a_warning_a_channel_stops_taking_is_forgotten_rather_than_cleared() {
         let mut c = channel(None);
         let up = [warning(Condition::SourceUnreachable, "orders", None)];
-        let told = changes(&c, 5, &up, &[]).raised;
+        let told = changes(&c, DateTime::from_millis(5), &up, &[]).raised;
         c.conditions.clear();
-        let after = changes(&c, 6, &up, &told);
+        let after = changes(&c, DateTime::from_millis(6), &up, &told);
         assert!(after.cleared.is_empty(), "{after:?}");
         assert_eq!(after.dropped, told);
     }
@@ -1301,10 +1304,10 @@ mod tests {
     fn a_channel_is_told_the_message_only_when_it_takes_messages() {
         let mut c = channel(None);
         let up = [warning(Condition::SourceUnreachable, "orders", None)];
-        let left_out = changes(&c, 5, &up, &[]).raised.remove(0);
+        let left_out = changes(&c, DateTime::from_millis(5), &up, &[]).raised.remove(0);
         assert!(!left_out.body.contains("row 42"), "{}", left_out.body);
         c.include_message = true;
-        let included = changes(&c, 5, &up, &[]).raised.remove(0);
+        let included = changes(&c, DateTime::from_millis(5), &up, &[]).raised.remove(0);
         assert!(included.body.contains("row 42"), "{}", included.body);
     }
 
@@ -1313,7 +1316,7 @@ mod tests {
         let c = channel(None);
         let told = changes(
             &c,
-            5,
+            DateTime::from_millis(5),
             &[warning(Condition::SourceUnreachable, "orders", Some("payments"))],
             &[],
         )
@@ -1333,7 +1336,7 @@ mod tests {
         c.include_message = true;
         let told = changes(
             &c,
-            5,
+            DateTime::from_millis(5),
             &[warning(Condition::SourceUnreachable, "orders", Some("payments"))],
             &[],
         )
@@ -1354,7 +1357,7 @@ mod tests {
     fn pagerduty_opens_an_incident_and_resolves_the_same_one() {
         let told = changes(
             &channel(None),
-            5,
+            DateTime::from_millis(5),
             &[warning(Condition::SourceUnreachable, "orders", None)],
             &[],
         )
@@ -1379,7 +1382,7 @@ mod tests {
         c.conditions = vec![Condition::NewerRelease];
         let mut info = warning(Condition::NewerRelease, "leader", None);
         info.severity = Severity::Info;
-        let told = changes(&c, 5, &[info], &[]).raised;
+        let told = changes(&c, DateTime::from_millis(5), &[info], &[]).raised;
         let open = webhook_body(Format::PagerDuty, Status::Raised, &told[0], Some("R0UT1NG"));
         assert_eq!(open["payload"]["severity"], "info");
     }
@@ -1391,14 +1394,14 @@ mod tests {
             warning(Condition::SourceUnreachable, "orders", Some("payments")),
             warning(Condition::SourceUnreachable, "clicks", None),
         ];
-        let both = changes(&c, 5, &ws, &[]);
+        let both = changes(&c, DateTime::from_millis(5), &ws, &[]);
         let (subject, body) = email(&both);
         assert_eq!(subject, "Smeltr: 2 raised, 0 cleared");
         assert_eq!(
             body,
             "Source error: orders in worker group payments\nSource error: clicks\n"
         );
-        let one = changes(&c, 6, &ws[..1], &both.raised);
+        let one = changes(&c, DateTime::from_millis(6), &ws[..1], &both.raised);
         assert_eq!(email(&one).0, "Smeltr: Cleared: Source error: clicks");
     }
 
@@ -1406,9 +1409,10 @@ mod tests {
     fn a_channel_fails_from_its_first_failed_send_until_one_is_taken() {
         let alerts = Alerts::default();
         let c = channel(None);
-        alerts.failed(&c, "the webhook answered 500".to_string(), 5);
-        alerts.failed(&c, "the webhook answered 503".to_string(), 9);
-        let logged = crate::logs::said(|| alerts.failed(&c, "the webhook answered 503".to_string(), 10));
+        alerts.failed(&c, "the webhook answered 500".to_string(), DateTime::from_millis(5));
+        alerts.failed(&c, "the webhook answered 503".to_string(), DateTime::from_millis(9));
+        let logged =
+            crate::logs::said(|| alerts.failed(&c, "the webhook answered 503".to_string(), DateTime::from_millis(10)));
         assert!(
             logged.is_empty(),
             "the same reason again is not logged again: {logged:?}"

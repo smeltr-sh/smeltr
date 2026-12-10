@@ -4,7 +4,7 @@
 //! The secrets encryption key is not in this file and not in the leader's data directory (`secrets`). It is read per
 //! operation rather than held: operator actions are rare, and a key that is not resident is not in a core dump.
 
-use crate::core::time::now_millis;
+use crate::core::time::{DateTime, now_millis};
 use crate::sync::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
 
@@ -796,7 +796,7 @@ impl Store {
             rusqlite::params![
                 name,
                 version,
-                now_millis(),
+                now_millis().as_millis(),
                 sealed.key_id(),
                 sealed.nonce(),
                 sealed.ciphertext(),
@@ -1027,7 +1027,7 @@ impl Store {
 
     /// Every enrollment code still usable, and every enrollment code that brought a worker in, newest first. The second
     /// is provenance: which workers arrived on an enrollment code outlives the enrollment code itself.
-    pub(crate) fn list_enrollment_codes(&self, now_ms: i64) -> Result<Vec<EnrollmentCodeRecord>, StoreError> {
+    pub(crate) fn list_enrollment_codes(&self, now: DateTime) -> Result<Vec<EnrollmentCodeRecord>, StoreError> {
         let conn = self.conn();
         // Still usable, or it brought somebody in. The second half is the provenance: which workers arrived on an
         // enrollment code is the question that outlives the enrollment code, and one that expired unused answers
@@ -1039,7 +1039,7 @@ impl Store {
               {NEWEST_FIRST}"
         ))?;
         let rows: Vec<EnrollmentCodeRecord> = statement
-            .query_map(rusqlite::named_params! { ":now": now_ms }, |row| {
+            .query_map(rusqlite::named_params! { ":now": now.as_millis() }, |row| {
                 Ok(EnrollmentCodeRecord {
                     id: row.get(0)?,
                     fingerprint: row.get(1)?,
@@ -1071,9 +1071,9 @@ impl Store {
     /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the security event saying who made
     /// it.
     #[cfg(test)]
-    pub(crate) fn withdraw_enrollment_code(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
+    pub(crate) fn withdraw_enrollment_code(&self, id: &str, now: DateTime) -> Result<bool, StoreError> {
         let conn = self.conn();
-        Ok(conn.execute(WITHDRAW_CODE, (id, now_ms))? > 0)
+        Ok(conn.execute(WITHDRAW_CODE, (id, now.as_millis()))? > 0)
     }
 
     /// Withdraw the enrollment code `id` and log the security event saying who withdrew it once that commits; `false`
@@ -1097,13 +1097,13 @@ impl Store {
     }
 
     /// Every enrollment code that can still bring a worker in, newest first.
-    pub(crate) fn list_usable_enrollment_codes(&self, now_ms: i64) -> Result<Vec<UsableEnrollmentCode>, StoreError> {
+    pub(crate) fn list_usable_enrollment_codes(&self, now: DateTime) -> Result<Vec<UsableEnrollmentCode>, StoreError> {
         let conn = self.conn();
         let mut usable = conn.prepare(&format!(
             "SELECT id, group_id, fingerprint FROM enrollment_codes WHERE {USABLE_CODE} {NEWEST_FIRST}"
         ))?;
         usable
-            .query_map(rusqlite::named_params! { ":now": now_ms }, |row| {
+            .query_map(rusqlite::named_params! { ":now": now.as_millis() }, |row| {
                 Ok(UsableEnrollmentCode {
                     id: row.get(0)?,
                     group_id: row.get(1)?,
@@ -1170,7 +1170,7 @@ impl Store {
     pub(crate) fn withdraw_enrollment_codes_not_naming(
         &self,
         may_have_named: &[&str],
-        now_ms: i64,
+        now: DateTime,
         event: &dyn Fn(&str) -> SecurityEvent,
     ) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn();
@@ -1186,7 +1186,7 @@ impl Store {
             // minted an enrollment code against -- which a `<>` comparison selects and a cutover would then withdraw
             // out from under it, stopping this leader with it.
             usable
-                .query_map(rusqlite::named_params! { ":now": now_ms }, |row| {
+                .query_map(rusqlite::named_params! { ":now": now.as_millis() }, |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .filter_map(|row| match row {
@@ -1196,7 +1196,7 @@ impl Store {
                 .collect::<Result<_, _>>()?
         };
         for id in &ids {
-            tx.execute(WITHDRAW_CODE, (id, now_ms))?;
+            tx.execute(WITHDRAW_CODE, (id, now.as_millis()))?;
             tx.note(&event(id));
         }
         tx.commit()?;
@@ -1223,7 +1223,7 @@ impl Store {
         code_hash: &str,
         worker_id: &str,
         token_hash: &str,
-        now_ms: i64,
+        now: DateTime,
         presented: &str,
         may_have_named: &[&str],
     ) -> Result<Spend, StoreError> {
@@ -1261,7 +1261,7 @@ impl Store {
             return Ok(Spend::Withdrawn);
         }
         if let Some(expires_at) = expires_at
-            && now_ms >= expires_at
+            && now.as_millis() >= expires_at
         {
             return Ok(Spend::Expired { expired_at: expires_at });
         }
@@ -1318,7 +1318,7 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO enrollment_code_uses (code_id, worker_id, used_at) VALUES (?1, ?2, ?3)",
-            (&id, worker_id, now_ms),
+            (&id, worker_id, now.as_millis()),
         )?;
         tx.commit()?;
         Ok(Spend::Spent {
@@ -1392,14 +1392,14 @@ impl Store {
     pub(crate) fn remove_worker(
         &self,
         worker_id: &str,
-        now_ms: i64,
+        now: DateTime,
         event: Option<&SecurityEvent>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
         let mut tx = Audited(conn.transaction()?, Vec::new());
         let updated = tx.execute(
             "UPDATE worker_credentials SET revoked = 1, removed_at = ?2 WHERE worker_id = ?1 AND removed_at IS NULL",
-            (worker_id, now_ms),
+            (worker_id, now.as_millis()),
         )? > 0;
         if let (true, Some(event)) = (updated, event) {
             tx.note(event);
@@ -1765,7 +1765,7 @@ impl Store {
             ));
         }
         if let KeyState::Mismatched { .. } = standing.key {
-            let now = now_millis() / 1000;
+            let now = now_millis().as_millis() / 1000;
             let aside = PathBuf::from(format!("{}.replaced-{now}", self.secret_key.display()));
             std::fs::rename(&self.secret_key, &aside)
                 .map_err(|e| StoreError::failed(format!("{}: {e}", self.secret_key.display())))?;
@@ -2166,7 +2166,7 @@ impl Store {
         }
         tx.execute(
             "UPDATE users SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, enabled as i64, now_millis()],
+            rusqlite::params![user_id, enabled as i64, now_millis().as_millis()],
         )?;
         // Disabling moves the generation in the same transaction. Ending the in-memory sessions is a separate
         // step, so a login that passed verification just before the disable could issue one afterward: refused
@@ -2251,7 +2251,7 @@ impl Store {
         let mut tx = Audited(conn.transaction()?, Vec::new());
         let renamed = tx.execute(
             "UPDATE users SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
-            rusqlite::params![user_id, display_name, now_millis()],
+            rusqlite::params![user_id, display_name, now_millis().as_millis()],
         )? > 0;
         if !renamed {
             return Ok(Err(AccountError::NoSuchUser));
@@ -2376,7 +2376,7 @@ impl Store {
         // account it cannot sign in with is not recovered.
         tx.execute(
             "UPDATE users SET enabled = 1, updated_at = ?2 WHERE id = ?1",
-            rusqlite::params![&user_id, now_millis()],
+            rusqlite::params![&user_id, now_millis().as_millis()],
         )?;
         let mut roles = given_roles_in(&tx, &user_id)?;
         if !roles.iter().any(|role| role == ADMINISTRATOR) {
@@ -2958,7 +2958,7 @@ fn read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
 }
 
 fn insert_local_user(tx: &rusqlite::Transaction<'_>, user: &NewLocalUser<'_>) -> Result<(), StoreError> {
-    let now = now_millis();
+    let now = now_millis().as_millis();
     tx.execute(
         "INSERT INTO users (id, auth_source, display_name, enabled, generation, created_at, updated_at)
          VALUES (?1, 'local', ?2, 1, 1, ?3, ?3)",
@@ -3075,7 +3075,7 @@ fn encode_roles(roles: &[String]) -> Result<String, StoreError> {
 fn bump_generation(conn: &Connection, user_id: &str) -> Result<usize, StoreError> {
     Ok(conn.execute(
         "UPDATE users SET generation = generation + 1, updated_at = ?2 WHERE id = ?1",
-        rusqlite::params![user_id, now_millis()],
+        rusqlite::params![user_id, now_millis().as_millis()],
     )?)
 }
 
@@ -3168,10 +3168,14 @@ mod tests {
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
 
         assert!(matches!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Spent { .. }
         ));
-        match s.spend_enrollment_code("h1", "w2", "t2", NOW, "fp", &["fp"]).unwrap() {
+        match s
+            .spend_enrollment_code("h1", "w2", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap()
+        {
             Spend::Exhausted { used_by } => assert_eq!(used_by, ["w1"]),
             other => panic!("{other:?}"),
         }
@@ -3184,12 +3188,22 @@ mod tests {
         s.create_enrollment_code(&a_code("j1", "h1", 3, NOW + AN_HOUR)).unwrap();
         for worker in ["w1", "w2", "w3"] {
             assert!(matches!(
-                s.spend_enrollment_code("h1", worker, &format!("t-{worker}"), NOW, "fp", &["fp"])
-                    .unwrap(),
+                s.spend_enrollment_code(
+                    "h1",
+                    worker,
+                    &format!("t-{worker}"),
+                    DateTime::from_millis(NOW),
+                    "fp",
+                    &["fp"]
+                )
+                .unwrap(),
                 Spend::Spent { .. }
             ));
         }
-        match s.spend_enrollment_code("h1", "w4", "t4", NOW, "fp", &["fp"]).unwrap() {
+        match s
+            .spend_enrollment_code("h1", "w4", "t4", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap()
+        {
             Spend::Exhausted { used_by } => assert_eq!(used_by, ["w1", "w2", "w3"]),
             other => panic!("{other:?}"),
         }
@@ -3199,7 +3213,10 @@ mod tests {
     fn an_enrollment_code_past_its_expiry_is_refused_and_says_so() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW)).unwrap();
-        match s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap() {
+        match s
+            .spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap()
+        {
             Spend::Expired { expired_at } => assert_eq!(expired_at, NOW),
             other => panic!("{other:?}"),
         }
@@ -3216,19 +3233,27 @@ mod tests {
 
         // "fp" is what `a_code` wrote down; this is a leader that has since moved to another root.
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["the root signed under now"])
-                .unwrap(),
+            s.spend_enrollment_code(
+                "h1",
+                "w1",
+                "t1",
+                DateTime::from_millis(NOW),
+                "fp",
+                &["the root signed under now"]
+            )
+            .unwrap(),
             Spend::WrongAuthority
         );
         assert_eq!(
-            s.list_enrollment_codes(NOW).unwrap()[0].uses,
+            s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap()[0].uses,
             0,
             "the use was spent on a worker that got nothing"
         );
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_none());
 
         assert!(matches!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Spent { .. }
         ));
     }
@@ -3241,7 +3266,8 @@ mod tests {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
         s.create_enrollment_code(&a_code("j2", "h2", 1, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
 
         assert!(
             !s.remove_worker_credential("w1", "another token entirely").unwrap(),
@@ -3252,7 +3278,8 @@ mod tests {
 
         assert!(
             matches!(
-                s.spend_enrollment_code("h2", "w1", "t2", NOW, "fp", &["fp"]).unwrap(),
+                s.spend_enrollment_code("h2", "w1", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                    .unwrap(),
                 Spend::Spent { .. }
             ),
             "the worker id is still occupied, so the remedy this leader names cannot be taken"
@@ -3268,7 +3295,9 @@ mod tests {
     fn unspending_an_enrollment_code_lets_the_same_worker_spend_it_again() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
-        let Spend::Spent { code_id, .. } = s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap()
+        let Spend::Spent { code_id, .. } = s
+            .spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap()
         else {
             panic!("expected the enrollment code to spend")
         };
@@ -3277,13 +3306,14 @@ mod tests {
 
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_none());
         assert_eq!(
-            s.list_enrollment_codes(NOW).unwrap()[0].uses,
+            s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap()[0].uses,
             0,
             "the use came back with the credential"
         );
         assert!(
             matches!(
-                s.spend_enrollment_code("h1", "w1", "t2", NOW, "fp", &["fp"]).unwrap(),
+                s.spend_enrollment_code("h1", "w1", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                    .unwrap(),
                 Spend::Spent { .. }
             ),
             "the same enrollment code, the same worker id, spent as if the first attempt had never happened"
@@ -3301,19 +3331,28 @@ mod tests {
         // What a leader serving an operator's publicly trusted certificate accepts: that root, or none.
         let may = ["fp", ""];
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "", &may).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "", &may)
+                .unwrap(),
             Spend::Altered,
             "an enrollment code minted against a root was spent naming none, and its worker would trust every \
              platform root"
         );
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "another root entirely", &may)
-                .unwrap(),
+            s.spend_enrollment_code(
+                "h1",
+                "w1",
+                "t1",
+                DateTime::from_millis(NOW),
+                "another root entirely",
+                &may
+            )
+            .unwrap(),
             Spend::Altered
         );
         assert!(
             matches!(
-                s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &may).unwrap(),
+                s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &may)
+                    .unwrap(),
                 Spend::Spent { .. }
             ),
             "the enrollment code as it was minted"
@@ -3332,13 +3371,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "", &["a root this leader signs under"])
-                .unwrap(),
+            s.spend_enrollment_code(
+                "h1",
+                "w1",
+                "t1",
+                DateTime::from_millis(NOW),
+                "",
+                &["a root this leader signs under"]
+            )
+            .unwrap(),
             Spend::WrongAuthority,
             "the platform's roots do not reach a certificate this leader signed itself"
         );
         assert!(matches!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "", &[""]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "", &[""])
+                .unwrap(),
             Spend::Spent { .. }
         ));
     }
@@ -3347,7 +3394,8 @@ mod tests {
     fn a_secret_this_leader_never_minted_is_unknown() {
         let s = store();
         assert_eq!(
-            s.spend_enrollment_code("nope", "w1", "t1", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("nope", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Unknown
         );
     }
@@ -3360,16 +3408,18 @@ mod tests {
         s.store_worker_credential("w1", "already").unwrap();
 
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::AlreadyEnrolled
         );
         assert_eq!(
-            s.list_enrollment_codes(NOW).unwrap()[0].uses,
+            s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap()[0].uses,
             0,
             "the use was not spent"
         );
         assert!(matches!(
-            s.spend_enrollment_code("h1", "w2", "t2", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w2", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Spent { .. }
         ));
     }
@@ -3382,13 +3432,15 @@ mod tests {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
         assert!(matches!(
-            s.spend_enrollment_code("h1", "w1", "lost", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "lost", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Spent { .. }
         ));
 
         assert!(
             matches!(
-                s.spend_enrollment_code("h1", "w1", "kept", NOW, "fp", &["fp"]).unwrap(),
+                s.spend_enrollment_code("h1", "w1", "kept", DateTime::from_millis(NOW), "fp", &["fp"])
+                    .unwrap(),
                 Spend::Spent { .. }
             ),
             "the enrollment code's one use went to this worker, so its retry needs none"
@@ -3403,7 +3455,7 @@ mod tests {
             .expect("the retry's credential");
         assert_eq!(kept.worker_id, "w1");
         assert!(!kept.used);
-        let code = &s.list_enrollment_codes(NOW).unwrap()[0];
+        let code = &s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap()[0];
         assert_eq!((code.uses, code.used_by.as_slice()), (1, ["w1".to_string()].as_slice()));
     }
 
@@ -3413,11 +3465,13 @@ mod tests {
     fn a_credential_in_use_is_not_replaced_by_a_retry() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 2, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
         s.mark_credential_used("t1").unwrap();
 
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t2", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::AlreadyEnrolled
         );
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_some_and(|c| c.used));
@@ -3432,16 +3486,19 @@ mod tests {
         // A use to spare, so what refuses the revoked worker is its being enrolled and not the count.
         s.create_enrollment_code(&a_code("j1", "h1", 2, NOW + AN_HOUR)).unwrap();
         s.create_enrollment_code(&a_code("j2", "h2", 1, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
 
         assert_eq!(
-            s.spend_enrollment_code("h2", "w1", "t2", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h2", "w1", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::AlreadyEnrolled
         );
 
         s.revoke_worker_credential("w1", None).unwrap();
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t3", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t3", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::AlreadyEnrolled
         );
         assert!(
@@ -3470,21 +3527,33 @@ mod tests {
             let worker = format!("pod-{n}");
             assert!(
                 matches!(
-                    s.spend_enrollment_code("h1", &worker, &format!("t-{n}"), later, "fp", &["fp"])
-                        .unwrap(),
+                    s.spend_enrollment_code(
+                        "h1",
+                        &worker,
+                        &format!("t-{n}"),
+                        DateTime::from_millis(later),
+                        "fp",
+                        &["fp"]
+                    )
+                    .unwrap(),
                     Spend::Spent { .. }
                 ),
                 "{worker}"
             );
         }
-        let code = &s.list_enrollment_codes(later).unwrap()[0];
+        let code = &s.list_enrollment_codes(DateTime::from_millis(later)).unwrap()[0];
         assert_eq!((code.uses, code.max_uses, code.expires_at), (60, None, None));
         assert_eq!(code.kind, WorkerKind::Ephemeral);
-        assert_eq!(s.list_usable_enrollment_codes(later).unwrap().len(), 1);
-
-        s.withdraw_enrollment_code("j1", later).unwrap();
         assert_eq!(
-            s.spend_enrollment_code("h1", "pod-60", "t-60", later, "fp", &["fp"])
+            s.list_usable_enrollment_codes(DateTime::from_millis(later))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        s.withdraw_enrollment_code("j1", DateTime::from_millis(later)).unwrap();
+        assert_eq!(
+            s.spend_enrollment_code("h1", "pod-60", "t-60", DateTime::from_millis(later), "fp", &["fp"])
                 .unwrap(),
             Spend::Withdrawn
         );
@@ -3501,11 +3570,12 @@ mod tests {
         })
         .unwrap();
         s.create_enrollment_code(&a_code("vm", "hv", 1, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("hf", "pod-1", "t1", NOW, "fp", &["fp"])
+        s.spend_enrollment_code("hf", "pod-1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
             .unwrap();
-        s.spend_enrollment_code("hf", "pod-2", "t2", NOW + 5, "fp", &["fp"])
+        s.spend_enrollment_code("hf", "pod-2", "t2", DateTime::from_millis(NOW + 5), "fp", &["fp"])
             .unwrap();
-        s.spend_enrollment_code("hv", "vm-1", "tv", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("hv", "vm-1", "tv", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
         s.revoke_worker_credential("pod-2", None).unwrap();
         assert_eq!(
             s.get_worker_credential_by_hash("t2").unwrap().unwrap().enrolled_at,
@@ -3529,7 +3599,7 @@ mod tests {
             .collect();
         assert_eq!(left, ["pod-2", "vm-1"]);
         let fleet = s
-            .list_enrollment_codes(NOW)
+            .list_enrollment_codes(DateTime::from_millis(NOW))
             .unwrap()
             .into_iter()
             .find(|j| j.id == "fleet")
@@ -3548,8 +3618,10 @@ mod tests {
             ..a_code("ephemeral", "he", 1, NOW + AN_HOUR)
         })
         .unwrap();
-        s.spend_enrollment_code("hp", "vm", "tp", NOW, "fp", &["fp"]).unwrap();
-        s.spend_enrollment_code("he", "pod", "te", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("hp", "vm", "tp", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
+        s.spend_enrollment_code("he", "pod", "te", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
 
         let kinds: Vec<(String, WorkerKind)> = s
             .list_worker_credentials()
@@ -3576,11 +3648,13 @@ mod tests {
     fn a_withdrawn_enrollment_code_retries_nothing() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
-        s.withdraw_enrollment_code("j1", NOW).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
+        s.withdraw_enrollment_code("j1", DateTime::from_millis(NOW)).unwrap();
 
         assert_eq!(
-            s.spend_enrollment_code("h1", "w1", "t2", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w1", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Withdrawn
         );
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_some());
@@ -3613,13 +3687,21 @@ mod tests {
             .unwrap();
         assert!(
             matches!(
-                s.spend_enrollment_code("outgoing-spent", "w1", "t1", NOW, "outgoing", &["outgoing"])
-                    .unwrap(),
+                s.spend_enrollment_code(
+                    "outgoing-spent",
+                    "w1",
+                    "t1",
+                    DateTime::from_millis(NOW),
+                    "outgoing",
+                    &["outgoing"]
+                )
+                .unwrap(),
                 Spend::Spent { .. }
             ),
             "the enrollment code this test needs spent was refused, so it is still usable and proves nothing"
         );
-        s.withdraw_enrollment_code("outgoing-withdrawn", NOW).unwrap();
+        s.withdraw_enrollment_code("outgoing-withdrawn", DateTime::from_millis(NOW))
+            .unwrap();
 
         // What this leader mints the worker inside its own process. A cutover taking it would refuse that
         // worker's enrollment, and that refusal stops this leader rather than just the thread.
@@ -3630,7 +3712,7 @@ mod tests {
         .unwrap();
 
         let (withdrawn, events) = recording(|| {
-            s.withdraw_enrollment_codes_not_naming(&[promoted, ""], NOW, &|id| SecurityEvent {
+            s.withdraw_enrollment_codes_not_naming(&[promoted, ""], DateTime::from_millis(NOW), &|id| SecurityEvent {
                 recorded: Default::default(),
                 id: format!("e-{id}"),
                 at: NOW,
@@ -3650,7 +3732,7 @@ mod tests {
         // The same answer read the other way: nothing still able to bring a worker in names anything but the root
         // now signed under.
         let mut left: Vec<String> = s
-            .list_usable_enrollment_codes(NOW)
+            .list_usable_enrollment_codes(DateTime::from_millis(NOW))
             .unwrap()
             .into_iter()
             .map(|code| code.id)
@@ -3673,7 +3755,7 @@ mod tests {
         s.create_enrollment_code(&a_code("live", "h1", 1, NOW + AN_HOUR))
             .unwrap();
 
-        let listed = s.list_enrollment_codes(NOW).unwrap();
+        let listed = s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap();
         assert_eq!(listed.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["live"]);
         assert_eq!(listed[0].minted_by, "u_1");
         assert_eq!(listed[0].max_uses, Some(1));
@@ -3684,11 +3766,12 @@ mod tests {
     fn an_enrollment_code_says_which_workers_it_brought_in() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 5, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
-        s.spend_enrollment_code("h1", "w2", "t2", NOW + 1, "fp", &["fp"])
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
+        s.spend_enrollment_code("h1", "w2", "t2", DateTime::from_millis(NOW + 1), "fp", &["fp"])
             .unwrap();
 
-        let outstanding = s.list_enrollment_codes(NOW).unwrap();
+        let outstanding = s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap();
         assert_eq!(outstanding[0].used_by, ["w1", "w2"]);
         assert_eq!(outstanding[0].uses, 2);
     }
@@ -3726,17 +3809,22 @@ mod tests {
     fn withdrawing_an_enrollment_code_stops_it_bringing_in_anybody_else() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 5, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
 
-        assert!(s.withdraw_enrollment_code("j1", NOW).unwrap());
-        assert!(!s.withdraw_enrollment_code("j1", NOW).unwrap(), "already withdrawn");
+        assert!(s.withdraw_enrollment_code("j1", DateTime::from_millis(NOW)).unwrap());
+        assert!(
+            !s.withdraw_enrollment_code("j1", DateTime::from_millis(NOW)).unwrap(),
+            "already withdrawn"
+        );
         assert_eq!(
-            s.spend_enrollment_code("h1", "w2", "t2", NOW, "fp", &["fp"]).unwrap(),
+            s.spend_enrollment_code("h1", "w2", "t2", DateTime::from_millis(NOW), "fp", &["fp"])
+                .unwrap(),
             Spend::Withdrawn
         );
         assert!(s.get_worker_credential_by_hash("t1").unwrap().is_some());
 
-        let listed = s.list_enrollment_codes(NOW).unwrap();
+        let listed = s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap();
         assert_eq!(
             listed.len(),
             1,
@@ -3752,9 +3840,10 @@ mod tests {
     fn an_enrollment_code_spent_out_still_says_who_it_brought_in() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
-        s.spend_enrollment_code("h1", "w1", "t1", NOW, "fp", &["fp"]).unwrap();
+        s.spend_enrollment_code("h1", "w1", "t1", DateTime::from_millis(NOW), "fp", &["fp"])
+            .unwrap();
 
-        let listed = s.list_enrollment_codes(NOW).unwrap();
+        let listed = s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap();
         assert_eq!(
             listed.len(),
             1,
@@ -3769,8 +3858,16 @@ mod tests {
     fn an_enrollment_code_that_expired_unused_is_not_kept() {
         let s = store();
         s.create_enrollment_code(&a_code("j1", "h1", 1, NOW + AN_HOUR)).unwrap();
-        assert_eq!(s.list_enrollment_codes(NOW).unwrap().len(), 1, "outstanding");
-        assert!(s.list_enrollment_codes(NOW + 2 * AN_HOUR).unwrap().is_empty());
+        assert_eq!(
+            s.list_enrollment_codes(DateTime::from_millis(NOW)).unwrap().len(),
+            1,
+            "outstanding"
+        );
+        assert!(
+            s.list_enrollment_codes(DateTime::from_millis(NOW + 2 * AN_HOUR))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3890,7 +3987,7 @@ mod tests {
         let current = r.current().expect("a stored value");
         assert_eq!(current.version, 1);
         assert!(current.usable);
-        assert!(current.set_at >= before);
+        assert!(current.set_at >= before.as_millis());
     }
 
     /// A certificate the leader keeps up to date says how until it is deleted; an uploaded one says nothing.

@@ -9,6 +9,7 @@ use super::envelope::{Envelope, Refusal};
 use super::secrets::{SecretOut, SecretVersionOut, is_certificate, store_value};
 use super::store::{Issued, Kept, Store, StoreError};
 use super::{AppState, accounts, asked_by, blocking, run_store, store, tls, warnings};
+use crate::core::time::DateTime;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,14 +276,14 @@ fn issued_chains(s: &Store, dir: &std::path::Path) -> Result<Option<(String, Vec
 /// ([`warnings::issued_certificates_not_renewed`]).
 pub(crate) async fn issued_certificates_not_renewed(
     state: &AppState,
-    now_ms: i64,
+    now: DateTime,
 ) -> Result<Vec<warnings::Warning>, StoreError> {
     let dir = tls::dir_of(&state.data_dir);
     run_store(state.store.clone(), move |s| {
         let Some((signing, issued)) = issued_chains(s, &dir)? else {
             return Ok(Vec::new());
         };
-        Ok(warnings::issued_certificates_not_renewed(&issued, &signing, now_ms))
+        Ok(warnings::issued_certificates_not_renewed(&issued, &signing, now))
     })
     .await
 }
@@ -295,7 +296,7 @@ pub static RENEW_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// newest version a regenerated encryption key cannot open, for the names and lifetime it was issued with. What the
 /// leader does on its own; moving what names one to the new version is an admin's. Answers each it tried, and how
 /// that went.
-pub async fn renew_issued(state: &AppState, now_ms: i64) -> Result<Vec<(String, Result<(), String>)>, StoreError> {
+pub async fn renew_issued(state: &AppState, now: DateTime) -> Result<Vec<(String, Result<(), String>)>, StoreError> {
     let dir = tls::dir_of(&state.data_dir);
     let due = run_store(state.store.clone(), move |s| {
         let Some((signing, issued)) = issued_chains(s, &dir)? else {
@@ -305,7 +306,7 @@ pub async fn renew_issued(state: &AppState, now_ms: i64) -> Result<Vec<(String, 
         Ok(issued
             .into_iter()
             .filter(|(name, _, chain)| {
-                warnings::issued_due(chain, &signing, now_ms).is_some()
+                warnings::issued_due(chain, &signing, now).is_some()
                     || unopenable.contains(&store::Unopenable::Certificate(name.clone()))
             })
             .map(|(name, how, _)| (name, how))
@@ -792,7 +793,7 @@ mod certificate_list_tests {
     }
 
     async fn renewed(state: &AppState, now_ms: i64) -> Vec<String> {
-        let tried = renew_issued(state, now_ms).await.unwrap();
+        let tried = renew_issued(state, DateTime::from_millis(now_ms)).await.unwrap();
         for (name, outcome) in &tried {
             assert!(outcome.is_ok(), "{name}: {outcome:?}");
         }
@@ -816,12 +817,14 @@ mod certificate_list_tests {
         assert!(renewed(&state, leaf.not_before_millis + 1).await.is_empty());
         let due = leaf.not_before_millis + (leaf.not_after_millis - leaf.not_before_millis) * 2 / 3;
         let late = due + 2 * 24 * 60 * 60 * 1000;
-        let said = issued_certificates_not_renewed(&state, late).await.unwrap();
+        let said = issued_certificates_not_renewed(&state, DateTime::from_millis(late))
+            .await
+            .unwrap();
         assert_eq!(said.len(), 1, "a day past due and not renewed is a warning");
         assert_eq!(said[0].condition, warnings::Condition::IssuedCertificateNotRenewed);
         assert_eq!(said[0].since_millis, Some(due));
         assert!(
-            issued_certificates_not_renewed(&state, due + 1)
+            issued_certificates_not_renewed(&state, DateTime::from_millis(due + 1))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -836,7 +839,12 @@ mod certificate_list_tests {
         assert_eq!(lifetime(&renewed_entry.chain[0]), 90);
         let now = renewed_entry.chain[0].not_before_millis + 1;
         assert!(renewed(&state, now).await.is_empty());
-        assert!(issued_certificates_not_renewed(&state, now).await.unwrap().is_empty());
+        assert!(
+            issued_certificates_not_renewed(&state, DateTime::from_millis(now))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A renewal needs nothing the old version sealed: after the key is regenerated, the leader issues a new key on
@@ -883,13 +891,13 @@ mod certificate_list_tests {
         let chain = tls::describe_each(chain.as_bytes(), "c").unwrap();
         let signing = tls::signing_root_fingerprint(&dir).unwrap();
         let now = chain[0].not_before_millis + 1;
-        assert_eq!(warnings::issued_due(&chain, &signing, now), None);
+        assert_eq!(warnings::issued_due(&chain, &signing, DateTime::from_millis(now)), None);
         assert_eq!(
-            warnings::issued_due(&chain, "another root", now),
+            warnings::issued_due(&chain, "another root", DateTime::from_millis(now)),
             Some(warnings::Due::OtherRoot)
         );
         assert_eq!(
-            warnings::issued_due(&[], &signing, now),
+            warnings::issued_due(&[], &signing, DateTime::from_millis(now)),
             Some(warnings::Due::Unreadable)
         );
         let how = Issued {
@@ -897,6 +905,9 @@ mod certificate_list_tests {
             validity_days: 365,
         };
         let issued = [("acme".to_string(), how, chain)];
-        assert!(warnings::issued_certificates_not_renewed(&issued, "another root", i64::MAX / 2).is_empty());
+        assert!(
+            warnings::issued_certificates_not_renewed(&issued, "another root", DateTime::from_millis(i64::MAX / 2))
+                .is_empty()
+        );
     }
 }

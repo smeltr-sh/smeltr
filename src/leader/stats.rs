@@ -329,7 +329,7 @@ pub fn build(
     live: Live<'_>,
 ) -> Envelope<Stats> {
     let point_ms = chart_point_ms(window);
-    let now_ms = now_millis();
+    let now_ms = now_millis().as_millis();
     // From the start of the point the window begins in, so the chart's first point is read whole.
     let since_ms = (now_ms - millis(window)).div_euclid(point_ms) * point_ms;
     let totals = |metric: &str| match series_store {
@@ -884,7 +884,7 @@ mod tests {
 
     fn seeded() -> RegistryStore {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let put = |metric: &str, key: &str, value: f64| store.record_delta(metric, key, now, value).unwrap();
         put(ROWS_IN_METRIC, r#"[["group","g"],["source","orders-west"]]"#, 1000.0);
         put(
@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn a_spread_is_over_the_finished_buckets_and_leaves_out_the_one_still_filling() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let bucket = Tier::TenSeconds.bucket_ms();
         let key = r#"[["group","g"],["source","orders-west"]]"#;
         for (ago, rows) in [(3, 1000.0), (2, 3000.0), (1, 2000.0), (0, 50.0)] {
@@ -1104,7 +1104,7 @@ mod tests {
     #[test]
     fn a_long_window_counts_its_newest_buckets_from_the_finer_tiers() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let minute = Tier::OneMinute.bucket_ms();
         let key = r#"[["group","g"],["source","orders-west"]]"#;
         store
@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn per_row_time_is_bucket_by_bucket_and_skips_buckets_that_took_no_row() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let bucket = Tier::TenSeconds.bucket_ms();
         let rows = r#"[["group","g"],["source","orders-west"]]"#;
         store
@@ -1172,7 +1172,7 @@ mod tests {
     #[test]
     fn a_sources_lag_is_each_partitions_peak_in_the_bucket_summed() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let minute = Tier::OneMinute.align(now) - Tier::OneMinute.bucket_ms();
         let partition =
             |p: &str| format!(r#"[["group","g"],["partition","{p}"],["source","orders-west"],["topic","orders"]]"#);
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn a_pipeline_adds_its_routes_per_bucket_and_a_destinations_round_trip_is_each_buckets_peak() {
         let store = RegistryStore::open(std::path::Path::new(":memory:")).unwrap();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let then = now - 2 * Tier::TenSeconds.bucket_ms();
         let route = |id: &str| format!(r#"[["group","g"],["route","{id}"],["source","orders-west"]]"#);
         store

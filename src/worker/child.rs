@@ -1781,7 +1781,7 @@ mod tests {
                 logs: vec![LogDto {
                     seq: 3,
                     // Said after the reader opened, which is all a reader is handed.
-                    timestamp_ms: now_millis() + 1_000,
+                    timestamp_ms: now_millis().as_millis() + 1_000,
                     level: "info".into(),
                     class: Some("logs".into()),
                     r#type: "mirror_obey_test".into(),

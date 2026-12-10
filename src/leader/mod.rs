@@ -76,7 +76,7 @@ pub mod updates;
 mod upload_pack;
 pub mod warnings;
 
-use crate::core::time::{millis, now_millis};
+use crate::core::time::{DateTime, now_millis};
 use crate::sync::Mutex;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -326,7 +326,7 @@ async fn heartbeat(
     // ... on
     // every heartbeat") -- reconciling the fact clock while the timing is exact, rather than waiting for someone to
     // ask for `/api/warnings`, since nothing else has a source of "now" if a fact starts and clears between two reads.
-    let now_ms = now_millis();
+    let now = now_millis();
     tracing::trace!(
         name: "received", target: "heartbeats",
         worker = %worker_id,
@@ -346,7 +346,7 @@ async fn heartbeat(
         req.took.as_deref(),
         stopping,
     );
-    record(&state, &mut req, threads, now_ms).await?;
+    record(&state, &mut req, threads, now).await?;
     // Before the worker is forgotten below, so a stopping ephemeral worker's last progress lands, and settling its
     // holds does not bring back a worker already forgotten.
     let holds = settle_holds(&state, &mut req).await?;
@@ -398,7 +398,7 @@ async fn record(
     state: &AppState,
     req: &mut HeartbeatRequest,
     threads: Vec<ThreadHeartbeat>,
-    now_ms: i64,
+    now: DateTime,
 ) -> Result<(), Refused> {
     let worker_id = req.worker_id.clone();
     // One blocking hop for both, and off the runtime's threads: each is a write transaction behind the registry's
@@ -414,7 +414,7 @@ async fn record(
     let boot_id = req.boot_id;
     // Empty from a worker too old to state one, which is stored as no group rather than as a group named "".
     let group = Some(req.group_id.clone()).filter(|g| !g.is_empty());
-    let facts = WorkerFacts::of(req, now_ms);
+    let facts = WorkerFacts::of(req, now);
     let data_dir = state.data_dir.clone();
     // Kept by worker rather than by thread, so a worker running nothing still counts toward a rotation. Set
     // before the hop to the blocking pool below, because the answer is built from it.
@@ -448,7 +448,7 @@ async fn record(
                 config: held.as_deref(),
             });
         let window = series::Window { boot_id, seq, streams };
-        registry.record_heartbeat(&worker, threads, facts, window, now_ms)
+        registry.record_heartbeat(&worker, threads, facts, window, now)
     })
     .await;
     // Said rather than swallowed: this is what updates the live view as well as the durable one, so a worker
@@ -1199,7 +1199,7 @@ async fn get_flow(
     axum::Extension(access): axum::Extension<access::Access>,
 ) -> Envelope<FlowResponse> {
     let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
-    let readings = throughput::readings(&state, now_millis(), heartbeat_interval, false).await;
+    let readings = throughput::readings(&state, now_millis().as_millis(), heartbeat_interval, false).await;
     let normals = readings.iter().filter_map(FlowNormal::of).collect();
     Envelope::ok(FlowResponse { normals }.visible_to(&access))
 }
@@ -1244,7 +1244,7 @@ async fn get_streams(
     axum::Extension(access): axum::Extension<access::Access>,
     Query(query): Query<StreamsQuery>,
 ) -> Result<Envelope<StreamsResponse>, Refusal> {
-    let since_ms = now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
+    let since_ms = now_millis().as_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
     let registry = state.registry.clone();
     let data_dir = state.data_dir.clone();
     let checks = state.deploy_checks.clone();
@@ -1259,7 +1259,7 @@ async fn get_streams(
         // `recent` is what the `StreamUnrouted` warning names: the same rows, read by the same rule.
         let at = checks.findings(&data_dir);
         let deployed = deployed_configs(&data_dir, &at.commit, &at.groups);
-        let since = now_millis() - millis(series::DRIFT_WINDOW);
+        let since = (now_millis() - series::DRIFT_WINDOW).as_millis();
         let unrouted = store.unrouted_since(since, |group| deployed.get(group).cloned())?;
         for u in &mut stored.unmatched {
             let named = unrouted
@@ -2239,7 +2239,7 @@ mod warnings_endpoint_tests {
             store: Arc::new(store),
             ..state("roster-unreadable")
         };
-        let read = registry::rotation_workers(&state, "incoming", 0).await;
+        let read = registry::rotation_workers(&state, "incoming", DateTime::from_millis(0)).await;
         assert!(
             read.as_ref()
                 .is_err_and(|e| e.starts_with("could not read which workers are enrolled: ")),
@@ -2262,7 +2262,7 @@ mod warnings_endpoint_tests {
                 }],
                 WorkerFacts::default(),
                 series::Window::default(),
-                0,
+                DateTime::from_millis(0),
             )
             .unwrap();
     }
@@ -2368,7 +2368,7 @@ mod warnings_endpoint_tests {
                     ..Default::default()
                 },
                 series::Window::default(),
-                0,
+                DateTime::from_millis(0),
             )
             .unwrap();
         assert!(warnings::warnings_snapshot(&state).await.unwrap().is_empty());
@@ -2416,7 +2416,7 @@ mod warnings_endpoint_tests {
         // A leader up long enough to have heard the silence: one just started forgets nobody for it.
         state.registry =
             Arc::new(Registry::default().started_at(std::time::Instant::now() - 2 * forget::DEFAULT_FORGET_AFTER));
-        let long_ago = now_millis() - 2 * millis(forget::DEFAULT_FORGET_AFTER);
+        let long_ago = now_millis() - 2 * forget::DEFAULT_FORGET_AFTER;
         run_store(state.store.clone(), move |s| {
             s.create_enrollment_code(&store::NewEnrollmentCode {
                 id: "j1".to_string(),
@@ -2424,7 +2424,7 @@ mod warnings_endpoint_tests {
                 fingerprint: "fp".to_string(),
                 group_id: "g".to_string(),
                 minted_by: "admin".to_string(),
-                minted_at: long_ago,
+                minted_at: long_ago.as_millis(),
                 expires_at: None,
                 max_uses: None,
                 kind: store::WorkerKind::Ephemeral,
@@ -2472,7 +2472,7 @@ mod warnings_endpoint_tests {
                     ..Default::default()
                 },
                 series::Window::default(),
-                0,
+                DateTime::from_millis(0),
             )
             .unwrap();
         run_store(state.store.clone(), |s| s.store_worker_credential("w2", "hash"))
@@ -2535,7 +2535,7 @@ mod warnings_endpoint_tests {
                     ..Default::default()
                 },
                 series::Window::default(),
-                0,
+                DateTime::from_millis(0),
             )
             .unwrap();
 
@@ -2543,7 +2543,13 @@ mod warnings_endpoint_tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         state
             .registry
-            .record_heartbeat("w1", vec![held], WorkerFacts::default(), series::Window::default(), 0)
+            .record_heartbeat(
+                "w1",
+                vec![held],
+                WorkerFacts::default(),
+                series::Window::default(),
+                DateTime::from_millis(0),
+            )
             .unwrap();
         let second = warnings::warnings_snapshot(&state).await.unwrap();
 
@@ -2657,9 +2663,14 @@ mod authority_delivery_tests {
         let tap = crate::logs::tap();
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
-        let now_ms = now_millis();
-        let rotation = tls::begin_rotation(&dir, Duration::from_secs(365 * 24 * 60 * 60), now_ms - 1000, now_ms)
-            .expect("a rotation past its deadline");
+        let now = now_millis();
+        let rotation = tls::begin_rotation(
+            &dir,
+            Duration::from_secs(365 * 24 * 60 * 60),
+            now - Duration::from_secs(1),
+            now,
+        )
+        .expect("a rotation past its deadline");
         let state = AppState {
             store: Arc::new(
                 store::Store::open(std::path::Path::new(":memory:"), &test_secret_key("cut-over")).unwrap(),
@@ -2679,7 +2690,7 @@ mod authority_delivery_tests {
             log_levels: Default::default(),
             data_dir,
         };
-        registry::cut_over_if_due(&state, now_ms).await;
+        registry::cut_over_if_due(&state, now).await;
         assert!(
             tls::rotation(&dir).unwrap().is_none(),
             "the deadline did not end the rotation"

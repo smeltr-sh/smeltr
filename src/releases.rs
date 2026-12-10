@@ -246,7 +246,7 @@ fn record_release() {
                 ..Default::default()
             },
             crate::leader::series::Window::default(),
-            1,
+            crate::core::time::DateTime::from_millis(1),
         )
         .expect("the heartbeat records");
     drop(registry);

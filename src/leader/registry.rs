@@ -15,7 +15,7 @@
 //! root, [`cut_over_if_due`] signs under it once they all do or the deadline passes, and [`authority_to_hand`] is the
 //! trust store a heartbeat hands a worker that holds a different one.
 
-use crate::core::time::{millis, now_millis};
+use crate::core::time::{DateTime, now_millis};
 use crate::sync::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -55,8 +55,8 @@ pub struct WorkerFacts {
 }
 
 impl WorkerFacts {
-    /// What `req` says about its worker, heard at `now_ms`.
-    pub(crate) fn of(req: &crate::heartbeat::HeartbeatRequest, now_ms: i64) -> WorkerFacts {
+    /// What `req` says about its worker, heard at `now`.
+    pub(crate) fn of(req: &crate::heartbeat::HeartbeatRequest, now: DateTime) -> WorkerFacts {
         WorkerFacts {
             stop_after_unreachable_secs: req.stop_after_unreachable_secs,
             commit: req.commit.clone(),
@@ -65,7 +65,7 @@ impl WorkerFacts {
             supervising: req.supervising.clone(),
             resources: req.resources,
             authority_expires_millis: req.authority_expires_millis,
-            stopped_at_ms: req.stopping.then_some(now_ms),
+            stopped_at_ms: req.stopping.then_some(now.as_millis()),
         }
     }
 }
@@ -189,7 +189,7 @@ struct Reported {
     held: Vec<String>,
     /// Whether the worker accepts authorities from this leader at all.
     takes: bool,
-    at_ms: i64,
+    at: DateTime,
 }
 
 pub struct Registry {
@@ -202,7 +202,7 @@ pub struct Registry {
     /// the more current answer in any case.
     authorities: Mutex<HashMap<String, Reported>>,
     /// When each currently-true catalog fact was first observed, in epoch milliseconds. See [`Registry::observe_facts`].
-    fact_clock: Mutex<HashMap<FactKey, i64>>,
+    fact_clock: Mutex<HashMap<FactKey, DateTime>>,
     /// The durable mirror refusing heartbeats, and refusing logs: each said once per change and then on the
     /// interval, not on every beat of every worker, and said over when it takes them again.
     mirror_failing: Mutex<crate::logs::Relog>,
@@ -264,7 +264,7 @@ impl Registry {
     /// `series` module docs).
     pub fn open(path: &std::path::Path) -> Result<Registry, StoreError> {
         let store = RegistryStore::open(path)?;
-        let now_ms = now_millis();
+        let now = now_millis();
 
         let mut threads = HashMap::new();
         let mut unreadable = (0usize, String::new());
@@ -289,7 +289,7 @@ impl Registry {
                                 authority_expires_millis: row.authority_expires_millis,
                                 stopped_at_ms: row.stopped_at_ms,
                             },
-                            last_seen: recovered_instant(row.last_seen_ms, now_ms),
+                            last_seen: recovered_instant(DateTime::from_millis(row.last_seen_ms), now),
                         },
                     );
                 }
@@ -314,7 +314,7 @@ impl Registry {
         // A name this build does not know is a fact it does not raise, and nothing it reads asks for its start.
         for (entry, subject, started_ms) in store.load_fact_clock()? {
             if let Some(fact) = Fact::from_name(&entry) {
-                fact_clock.insert(FactKey { fact, subject }, started_ms);
+                fact_clock.insert(FactKey { fact, subject }, DateTime::from_millis(started_ms));
             }
         }
 
@@ -372,19 +372,11 @@ impl Registry {
         reports: Vec<ThreadHeartbeat>,
         worker: WorkerFacts,
         window: super::series::Window<'_>,
-        now_ms: i64,
+        now: DateTime,
     ) -> Result<(), StoreError> {
         let stopping = worker.stopped_at_ms.is_some();
         let persisted = match &self.store {
-            Some(store) => persist_heartbeat(
-                store,
-                &self.mirror_failing,
-                worker_id,
-                &reports,
-                &worker,
-                window,
-                now_ms,
-            ),
+            Some(store) => persist_heartbeat(store, &self.mirror_failing, worker_id, &reports, &worker, window, now),
             None => Ok(()),
         };
         let mut threads = self.threads();
@@ -433,20 +425,20 @@ impl Registry {
         self.authorities().remove(worker_id);
     }
 
-    /// Whether a look for gone ephemeral workers is due at `now_ms`, and if so, that the next is `every` later.
+    /// Whether a look for gone ephemeral workers is due at `now`, and if so, that the next is `every` later.
     /// Asked on every housekeeping tick; true for one caller per `every`.
-    pub(crate) fn sweep_due(&self, now_ms: i64, every: Duration) -> bool {
-        due(&self.next_sweep_ms, now_ms, every)
+    pub(crate) fn sweep_due(&self, now: DateTime, every: Duration) -> bool {
+        due(&self.next_sweep_ms, now, every)
     }
 
-    /// Whether a look for the progress of sources no bundle reads is due at `now_ms`, as [`Registry::sweep_due`].
-    pub(crate) fn prune_due(&self, now_ms: i64, every: Duration) -> bool {
-        due(&self.next_prune_ms, now_ms, every)
+    /// Whether a look for the progress of sources no bundle reads is due at `now`, as [`Registry::sweep_due`].
+    pub(crate) fn prune_due(&self, now: DateTime, every: Duration) -> bool {
+        due(&self.next_prune_ms, now, every)
     }
 
-    /// Whether the housekeeping's look at every issue is due at `now_ms`, as [`Registry::sweep_due`].
-    pub(crate) fn issue_look_due(&self, now_ms: i64, every: Duration) -> bool {
-        due(&self.next_issue_look_ms, now_ms, every)
+    /// Whether the housekeeping's look at every issue is due at `now`, as [`Registry::sweep_due`].
+    pub(crate) fn issue_look_due(&self, now: DateTime, every: Duration) -> bool {
+        due(&self.next_issue_look_ms, now, every)
     }
 
     /// Records which authorities a worker would accept, as it just reported them, and whether it takes one from
@@ -457,7 +449,7 @@ impl Registry {
             Reported {
                 held: fingerprints,
                 takes: takes_authority,
-                at_ms: now_millis(),
+                at: now_millis(),
             },
         );
     }
@@ -476,7 +468,7 @@ impl Registry {
     }
 
     /// The roots each of `expected` would use to verify this leader, one entry per worker, as reported at or after
-    /// `since_ms`.
+    /// `since`.
     ///
     /// The question a rotation asks: signing under a root any of these lists lacks strands that worker. A worker
     /// in `expected` that has said nothing holds nothing, which is never ready -- how long to wait for one that is
@@ -489,23 +481,23 @@ impl Registry {
     /// out, so waiting on it is waiting for the deadline. [`Self::not_taking_authority`] names it to the operator
     /// instead, whose job the incoming root is.
     ///
-    /// A rotation passes its start as `since_ms`. A report from before it can list a root the worker has since
+    /// A rotation passes its start as `since`. A report from before it can list a root the worker has since
     /// dropped, as when it has just switched away from one, so it counts as nothing held.
-    pub(crate) fn authorities_held(&self, expected: &HashSet<String>, since_ms: i64) -> Vec<Vec<String>> {
-        self.holders(expected, since_ms)
+    pub(crate) fn authorities_held(&self, expected: &HashSet<String>, since: DateTime) -> Vec<Vec<String>> {
+        self.holders(expected, since)
             .into_iter()
             .map(|(_, held)| held)
             .collect()
     }
 
     /// [`Self::authorities_held`], each list beside the worker it is for, in id order.
-    pub(crate) fn holders(&self, expected: &HashSet<String>, since_ms: i64) -> Vec<(String, Vec<String>)> {
+    pub(crate) fn holders(&self, expected: &HashSet<String>, since: DateTime) -> Vec<(String, Vec<String>)> {
         let held = self.authorities();
         let mut holders: Vec<(String, Vec<String>)> = expected
             .iter()
             .filter_map(|worker| match held.get(worker) {
                 Some(reported) if !reported.takes => None,
-                Some(reported) if reported.at_ms >= since_ms => Some((worker.clone(), reported.held.clone())),
+                Some(reported) if reported.at >= since => Some((worker.clone(), reported.held.clone())),
                 _ => Some((worker.clone(), Vec::new())),
             })
             .collect();
@@ -610,18 +602,18 @@ impl Registry {
         clock.keys().filter(|k| k.fact == fact).cloned().collect()
     }
 
-    /// When each of `keys` began, as [`Registry::observe_facts`] would answer at `now_ms` without changing the
-    /// clock: the start it holds, or `now_ms` for a key it has not seen. What a caller reads while it is still
+    /// When each of `keys` began, as [`Registry::observe_facts`] would answer at `now` without changing the
+    /// clock: the start it holds, or `now` for a key it has not seen. What a caller reads while it is still
     /// working out the rest of what is active, before it observes the whole of it.
-    pub(crate) fn starts_of(&self, keys: &HashSet<FactKey>, now_ms: i64) -> HashMap<FactKey, i64> {
+    pub(crate) fn starts_of(&self, keys: &HashSet<FactKey>, now: DateTime) -> HashMap<FactKey, DateTime> {
         let clock = self.fact_clock.lock();
         keys.iter()
-            .map(|k| (k.clone(), clock.get(k).copied().unwrap_or(now_ms)))
+            .map(|k| (k.clone(), clock.get(k).copied().unwrap_or(now)))
             .collect()
     }
 
     /// Reconcile the fact clock against `active`, everything a catalog entry currently reads as true. A key seen
-    /// for the first time is stamped `now_ms`; one no longer present is forgotten -- so a fact that stops is a fact
+    /// for the first time is stamped `now`; one no longer present is forgotten -- so a fact that stops is a fact
     /// this clock has no memory of, same as the warning it times (design doc, Control plane: "derived, never
     /// stored"). Returns
     /// every active key's start time, for `warnings::derive` to attach to the warning it becomes.
@@ -629,17 +621,21 @@ impl Registry {
     /// Call this on every heartbeat, not only when a warning is read: a start time is only as accurate as how often
     /// this runs, and nothing else ticks this clock (design doc, Control plane: "recomputed ... on every
     /// heartbeat").
-    pub(crate) fn observe_facts(&self, active: &HashSet<FactKey>, now_ms: i64) -> HashMap<FactKey, i64> {
+    pub(crate) fn observe_facts(&self, active: &HashSet<FactKey>, now: DateTime) -> HashMap<FactKey, DateTime> {
         let mut clock = self.fact_clock.lock();
         // Catalogs run side by side; one that lost the race to the lock is older than the clock, and applying it
         // would clear and begin again whatever the newer one saw.
-        if self.observed_ms.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed) > now_ms {
+        if self
+            .observed_ms
+            .fetch_max(now.as_millis(), std::sync::atomic::Ordering::Relaxed)
+            > now.as_millis()
+        {
             return active
                 .iter()
-                .map(|k| (k.clone(), clock.get(k).copied().unwrap_or(now_ms)))
+                .map(|k| (k.clone(), clock.get(k).copied().unwrap_or(now)))
                 .collect();
         }
-        let removed: Vec<(FactKey, i64)> = clock
+        let removed: Vec<(FactKey, DateTime)> = clock
             .iter()
             .filter(|(k, _)| !active.contains(k))
             .map(|(k, start)| (k.clone(), *start))
@@ -648,7 +644,7 @@ impl Registry {
         let mut inserted: Vec<FactKey> = Vec::new();
         for k in active {
             if !clock.contains_key(k) {
-                clock.insert(k.clone(), now_ms);
+                clock.insert(k.clone(), now);
                 inserted.push(k.clone());
             }
         }
@@ -672,15 +668,15 @@ impl Registry {
                 group = it.group,
                 subject = it.subject,
                 commit = it.commit,
-                began_ms = *start,
-                held_secs = (now_ms - start).max(0) / 1000,
+                began_ms = start.as_millis(),
+                held_secs = now.since(*start).as_secs(),
                 "an issue cleared"
             );
         }
         if let Some(store) = &self.store {
             let removed: Vec<(String, String)> = removed.into_iter().map(|(k, _)| k.into_parts()).collect();
             let inserted: Vec<(String, String)> = inserted.into_iter().map(FactKey::into_parts).collect();
-            if let Err(e) = store.sync_fact_clock(&removed, &inserted, now_ms) {
+            if let Err(e) = store.sync_fact_clock(&removed, &inserted, now) {
                 tracing::warn!(
                     name: "fact_clock_not_persisted", target: "heartbeats",
                     error = %e,
@@ -692,14 +688,13 @@ impl Registry {
     }
 }
 
-/// `last_seen_ms` (epoch milliseconds, from a durable row) as an `Instant`, backdated by how long ago that was.
+/// `last_seen` (from a durable row) as an `Instant`, backdated by how long ago that was.
 /// `snapshot`/`workers_in` read `last_seen.elapsed()`, so this is what lets a reopened registry report the same
 /// "how long ago" a live one would have -- a worker that was heartbeating before the restart reads as recently
 /// seen, not as never seen.
-fn recovered_instant(last_seen_ms: i64, now_ms: i64) -> Instant {
-    let ago_ms = (now_ms - last_seen_ms).max(0) as u64;
+fn recovered_instant(last_seen: DateTime, now: DateTime) -> Instant {
     Instant::now()
-        .checked_sub(Duration::from_millis(ago_ms))
+        .checked_sub(now.since(last_seen))
         .unwrap_or_else(Instant::now)
 }
 
@@ -746,7 +741,7 @@ fn about_the_worker(report: &ThreadHeartbeat) -> bool {
 }
 
 /// Write-through to the durable registry: every thread's `latest_state` row, and every subject-scoped sample into
-/// the bucket `now_ms` falls in, in one transaction. Best-effort -- a heartbeat must not fail because its durable
+/// the bucket `now` falls in, in one transaction. Best-effort -- a heartbeat must not fail because its durable
 /// mirror did, so a write that errors is reported and dropped rather than propagated. A stopping heartbeat's rows
 /// are only those about the worker itself, as [`Registry::record_heartbeat`] keeps them; its samples are all of
 /// them.
@@ -760,7 +755,7 @@ fn persist_heartbeat(
     reports: &[ThreadHeartbeat],
     worker: &WorkerFacts,
     window: super::series::Window<'_>,
-    now_ms: i64,
+    now: DateTime,
 ) -> Result<(), StoreError> {
     let threads: Vec<LatestRow<'_>> = reports
         .iter()
@@ -799,7 +794,7 @@ fn persist_heartbeat(
         supervising_json: worker.supervising.as_ref().and_then(|s| serde_json::to_string(s).ok()),
         authority_expires_millis: worker.authority_expires_millis,
         stopped_at_ms: worker.stopped_at_ms,
-        now_ms,
+        now_ms: now.as_millis(),
     });
     let mut failing = failing.lock();
     match &recorded {
@@ -829,7 +824,7 @@ fn persist_heartbeat(
         }
     }
 
-    store.maybe_maintain(now_ms);
+    store.maybe_maintain(now);
     recorded
 }
 
@@ -864,13 +859,13 @@ fn series_points<'a>(worker_id: &str, reports: &'a [ThreadHeartbeat]) -> Vec<Ser
         .collect()
 }
 
-/// Whether `next_ms` has come at `now_ms`, and if so, moves it `every` later. True for one caller per `every`.
-fn due(next_ms: &std::sync::atomic::AtomicI64, now_ms: i64, every: Duration) -> bool {
+/// Whether `next_ms` has come at `now`, and if so, moves it `every` later. True for one caller per `every`.
+fn due(next_ms: &std::sync::atomic::AtomicI64, now: DateTime, every: Duration) -> bool {
     use std::sync::atomic::Ordering;
     let due = next_ms.load(Ordering::Relaxed);
-    now_ms >= due
+    now.as_millis() >= due
         && next_ms
-            .compare_exchange(due, now_ms + millis(every), Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(due, (now + every).as_millis(), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
 }
 
@@ -957,13 +952,17 @@ async fn expected_workers(state: &AppState) -> Result<std::collections::HashSet<
     })
 }
 
-/// Each worker an open rotation waits for, by id, and whether it has said it holds `incoming` since `since_ms`, as
+/// Each worker an open rotation waits for, by id, and whether it has said it holds `incoming` since `since`, as
 /// [`Registry::authorities_held`]. An error where the roster could not be read, which is not a fleet with nobody in it.
-pub async fn rotation_workers(state: &AppState, incoming: &str, since_ms: i64) -> Result<Vec<(String, bool)>, String> {
+pub async fn rotation_workers(
+    state: &AppState,
+    incoming: &str,
+    since: DateTime,
+) -> Result<Vec<(String, bool)>, String> {
     let expected = expected_workers(state).await?;
     Ok(state
         .registry
-        .holders(&expected, since_ms)
+        .holders(&expected, since)
         .into_iter()
         .map(|(worker, held)| (worker, held.iter().any(|root| root == incoming)))
         .collect())
@@ -974,7 +973,7 @@ pub async fn rotation_workers(state: &AppState, incoming: &str, since_ms: i64) -
 /// Called wherever the leader has a reason to look: the heartbeat that carries the evidence, and the page an
 /// operator watches it on -- a leader with no workers left has no beats and would otherwise wait out a deadline
 /// nobody is coming to satisfy.
-pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
+pub async fn cut_over_if_due(state: &AppState, now: DateTime) {
     let dir = tls::dir_of(&state.data_dir);
     // Asked first, and cheaply: no rotation is the ordinary state, and everything below -- a roster read included
     // -- is worth doing only while one is open.
@@ -988,16 +987,17 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
             return;
         }
     };
-    let holders = expected_workers(state)
-        .await
-        .ok()
-        .map(|expected| state.registry.authorities_held(&expected, rotation.started_millis));
+    let holders = expected_workers(state).await.ok().map(|expected| {
+        state
+            .registry
+            .authorities_held(&expected, DateTime::from_millis(rotation.started_millis))
+    });
     let cut_over = match tls::cut_over_if_due(
         &dir,
         crate::startup_config::leader_certificate_names(&state.origin_hosts),
         crate::startup_config::leader_ca_validity(),
         holders.as_deref(),
-        now_ms,
+        now,
     ) {
         Ok(cut_over) => cut_over,
         Err(e) => {
@@ -1046,7 +1046,7 @@ mod tests {
             vec![report("t1", "g")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_heartbeat(
@@ -1054,13 +1054,13 @@ mod tests {
             vec![report("t2", "g")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         // Only one of them has said what it holds this run.
         r.record_authority("w1", vec!["incoming".to_string()], true);
 
-        let held = r.authorities_held(&r.known_workers(), 0);
+        let held = r.authorities_held(&r.known_workers(), DateTime::from_millis(0));
         assert_eq!(
             held.len(),
             2,
@@ -1078,7 +1078,7 @@ mod tests {
         let r = Registry::default();
         r.record_authority("idle", vec!["incoming".to_string()], true);
         assert_eq!(
-            r.authorities_held(&r.known_workers(), 0),
+            r.authorities_held(&r.known_workers(), DateTime::from_millis(0)),
             vec![vec!["incoming".to_string()]]
         );
     }
@@ -1091,7 +1091,10 @@ mod tests {
         r.record_authority("follows", vec!["incoming".to_string()], true);
         r.record_authority("theirs", vec!["operators-root".to_string()], false);
         let expected = HashSet::from(["follows".to_string(), "theirs".to_string()]);
-        assert_eq!(r.authorities_held(&expected, 0), vec![vec!["incoming".to_string()]]);
+        assert_eq!(
+            r.authorities_held(&expected, DateTime::from_millis(0)),
+            vec![vec!["incoming".to_string()]]
+        );
         assert_eq!(r.not_taking_authority(), vec!["theirs".to_string()]);
     }
 
@@ -1102,7 +1105,7 @@ mod tests {
         let r = Registry::default();
         r.record_authority("spoke", vec!["incoming".to_string()], true);
         let expected = HashSet::from(["spoke".to_string(), "enrolled-and-silent".to_string()]);
-        let held = r.authorities_held(&expected, 0);
+        let held = r.authorities_held(&expected, DateTime::from_millis(0));
         assert_eq!(held.len(), 2);
         assert!(
             held.iter().any(Vec::is_empty),
@@ -1119,12 +1122,12 @@ mod tests {
             vec![report("t1", "g")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_authority("gone", vec!["outgoing".to_string()], true);
         // Expected is the caller's answer, and a revoked worker is not in it.
-        assert!(r.authorities_held(&HashSet::new(), 0).is_empty());
+        assert!(r.authorities_held(&HashSet::new(), DateTime::from_millis(0)).is_empty());
     }
 
     /// A report from before a rotation began can name a root the worker has since dropped.
@@ -1132,7 +1135,7 @@ mod tests {
     fn a_report_from_before_a_rotation_holds_nothing_for_it() {
         let r = Registry::default();
         r.record_authority("w1", vec!["incoming".to_string()], true);
-        let later = now_millis() + 1;
+        let later = now_millis() + Duration::from_millis(1);
         assert_eq!(
             r.authorities_held(&r.known_workers(), later),
             vec![Vec::<String>::new()]
@@ -1149,7 +1152,7 @@ mod tests {
             vec![report("t1", "g")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_authority("quiet", vec!["outgoing".to_string()], true);
@@ -1165,7 +1168,7 @@ mod tests {
         }
 
         assert_eq!(
-            r.authorities_held(&r.known_workers(), 0),
+            r.authorities_held(&r.known_workers(), DateTime::from_millis(0)),
             vec![vec!["outgoing".to_string()]]
         );
     }
@@ -1188,7 +1191,7 @@ mod tests {
             vec![report("t0", "pool")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_heartbeat(
@@ -1196,7 +1199,7 @@ mod tests {
             vec![report("t1", "pool")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_heartbeat(
@@ -1204,7 +1207,7 @@ mod tests {
             vec![report("t0", "pool")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         r.record_heartbeat(
@@ -1212,7 +1215,7 @@ mod tests {
             vec![report("t0", "prod")],
             WorkerFacts::default(),
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         let snapshot = r.snapshot();
@@ -1236,7 +1239,7 @@ mod tests {
                 ..Default::default()
             },
             Window::default(),
-            0,
+            DateTime::from_millis(0),
         )
         .unwrap();
         let json = serde_json::to_value(&r.snapshot()[0]).unwrap();
@@ -1265,8 +1268,8 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
-        let starts = r.observe_facts(&active, 1_000);
-        assert_eq!(starts[&key], 1_000);
+        let starts = r.observe_facts(&active, DateTime::from_millis(1_000));
+        assert_eq!(starts[&key], DateTime::from_millis(1_000));
     }
 
     #[test]
@@ -1274,10 +1277,11 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
-        r.observe_facts(&active, 1_000);
-        let starts = r.observe_facts(&active, 5_000);
+        r.observe_facts(&active, DateTime::from_millis(1_000));
+        let starts = r.observe_facts(&active, DateTime::from_millis(5_000));
         assert_eq!(
-            starts[&key], 1_000,
+            starts[&key],
+            DateTime::from_millis(1_000),
             "the fact has been true the whole time, so its start does not move"
         );
     }
@@ -1286,11 +1290,12 @@ mod tests {
     fn a_fact_no_longer_active_is_forgotten_and_restarts_if_it_returns() {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
-        r.observe_facts(&HashSet::from([key.clone()]), 1_000);
-        r.observe_facts(&HashSet::new(), 2_000);
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), 9_000);
+        r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(1_000));
+        r.observe_facts(&HashSet::new(), DateTime::from_millis(2_000));
+        let starts = r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(9_000));
         assert_eq!(
-            starts[&key], 9_000,
+            starts[&key],
+            DateTime::from_millis(9_000),
             "gone once, so this is a new occurrence, not the old one continuing"
         );
     }
@@ -1299,12 +1304,13 @@ mod tests {
     fn an_observation_older_than_the_clock_changes_nothing() {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
-        r.observe_facts(&HashSet::from([key.clone()]), 2_000);
+        r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(2_000));
         // A catalog that read the fleet before the one above, and reached the clock after it.
-        r.observe_facts(&HashSet::new(), 1_000);
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), 3_000);
+        r.observe_facts(&HashSet::new(), DateTime::from_millis(1_000));
+        let starts = r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(3_000));
         assert_eq!(
-            starts[&key], 2_000,
+            starts[&key],
+            DateTime::from_millis(2_000),
             "the stale look neither cleared it nor began it again"
         );
     }
@@ -1314,9 +1320,9 @@ mod tests {
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, r#"["prod","syslog"]"#);
         let began = crate::logs::said(|| {
-            r.observe_facts(&HashSet::from([key.clone()]), 1_000);
+            r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(1_000));
             // Still active: nothing new to say.
-            r.observe_facts(&HashSet::from([key.clone()]), 2_000);
+            r.observe_facts(&HashSet::from([key.clone()]), DateTime::from_millis(2_000));
         });
         assert_eq!(began.len(), 1, "{began:?}");
         let (level, class, kind, fields) = &began[0];
@@ -1331,7 +1337,7 @@ mod tests {
         assert_eq!(field("message"), Some("an issue began"));
 
         let cleared = crate::logs::said(|| {
-            r.observe_facts(&HashSet::new(), 61_000);
+            r.observe_facts(&HashSet::new(), DateTime::from_millis(61_000));
         });
         assert_eq!(cleared.len(), 1, "{cleared:?}");
         let (level, class, kind, fields) = &cleared[0];
@@ -1349,10 +1355,10 @@ mod tests {
         let r = Registry::default();
         let a = FactKey::new(warnings::Condition::SourceBlocked, "1");
         let b = FactKey::new(warnings::Condition::SourceBlocked, "2");
-        r.observe_facts(&HashSet::from([a.clone()]), 1_000);
-        let starts = r.observe_facts(&HashSet::from([a.clone(), b.clone()]), 2_000);
-        assert_eq!(starts[&a], 1_000, "already active");
-        assert_eq!(starts[&b], 2_000, "just appeared");
+        r.observe_facts(&HashSet::from([a.clone()]), DateTime::from_millis(1_000));
+        let starts = r.observe_facts(&HashSet::from([a.clone(), b.clone()]), DateTime::from_millis(2_000));
+        assert_eq!(starts[&a], DateTime::from_millis(1_000), "already active");
+        assert_eq!(starts[&b], DateTime::from_millis(2_000), "just appeared");
     }
 
     fn temp_registry_path(label: &str) -> std::path::PathBuf {
@@ -1389,7 +1395,7 @@ mod tests {
                     ..Default::default()
                 },
                 Window::default(),
-                at,
+                DateTime::from_millis(at),
             )
             .unwrap();
         };
@@ -1426,11 +1432,19 @@ mod tests {
             rows.sort();
             rows
         };
-        let stopped = vec![("w1-bootstrap".to_string(), Some(started_at + 1))];
+        let stopped = vec![(
+            "w1-bootstrap".to_string(),
+            Some((started_at + Duration::from_millis(1)).as_millis()),
+        )];
         {
             let r = Registry::open(&path).unwrap();
-            beat(&r, vec![reading, itself.clone()], false, started_at);
-            beat(&r, vec![itself.clone(), counted_last], true, started_at + 1);
+            beat(&r, vec![reading, itself.clone()], false, started_at.as_millis());
+            beat(
+                &r,
+                vec![itself.clone(), counted_last],
+                true,
+                (started_at + Duration::from_millis(1)).as_millis(),
+            );
             assert_eq!(rows(&r), stopped);
         }
 
@@ -1450,10 +1464,18 @@ mod tests {
                 .unwrap()
                 .points("smeltr_rows_polled_total", &key, series::Tier::TenSeconds)
                 .unwrap(),
-            vec![(series::Tier::TenSeconds.align(started_at + 1), 5.0)]
+            vec![(
+                series::Tier::TenSeconds.align((started_at + Duration::from_millis(1)).as_millis()),
+                5.0
+            )]
         );
 
-        beat(&r, vec![itself], false, started_at + 2);
+        beat(
+            &r,
+            vec![itself],
+            false,
+            (started_at + Duration::from_millis(2)).as_millis(),
+        );
         assert!(r.snapshot().iter().all(|t| t.stopped_at_millis.is_none()));
         drop(r);
         cleanup_registry_db(&path);
@@ -1480,7 +1502,7 @@ mod tests {
                 vec![report("reader-0", "pool")],
                 WorkerFacts::default(),
                 window,
-                0
+                DateTime::from_millis(0)
             )
             .is_err(),
             "a beat that was not recorded was answered as recorded"
@@ -1522,7 +1544,10 @@ mod tests {
             snapshot[0].last_seen_millis_ago
         );
 
-        let starts = r.observe_facts(&HashSet::from([key.clone()]), started_at + 50_000);
+        let starts = r.observe_facts(
+            &HashSet::from([key.clone()]),
+            started_at + Duration::from_millis(50_000),
+        );
         assert_eq!(
             starts[&key], started_at,
             "the fact's start is when it was first observed, not when the registry reopened"
@@ -1625,7 +1650,7 @@ mod tests {
             vec![report("t0", "pool")],
             WorkerFacts {
                 commit: Some("c0ffee".to_string()),
-                authority_expires_millis: Some(started_at + 1000),
+                authority_expires_millis: Some((started_at + Duration::from_millis(1000)).as_millis()),
                 ..Default::default()
             },
             Window::default(),
@@ -1645,11 +1670,11 @@ mod tests {
             vec![],
             WorkerFacts {
                 supervising: Some(supervising),
-                authority_expires_millis: Some(started_at + 9000),
+                authority_expires_millis: Some((started_at + Duration::from_millis(9000)).as_millis()),
                 ..Default::default()
             },
             Window::default(),
-            started_at + 1,
+            started_at + Duration::from_millis(1),
         )
         .unwrap();
 
@@ -1657,7 +1682,7 @@ mod tests {
         assert_eq!(snapshot.len(), 1, "the thread's row is still there to carry it");
         assert_eq!(
             snapshot[0].authority_expires_millis,
-            Some(started_at + 9000),
+            Some((started_at + Duration::from_millis(9000)).as_millis()),
             "an idle worker could not correct what its rows claim it holds"
         );
         assert_eq!(snapshot[0].commit, None, "nor what it is running");
@@ -1678,14 +1703,14 @@ mod tests {
     fn a_stranded_worker_s_authority_expiry_survives_a_restart() {
         let path = temp_registry_path("authority-reopen");
         let started_at = now_millis();
-        let expires = started_at + 3 * 24 * 60 * 60 * 1000;
+        let expires = started_at + Duration::from_secs(3 * 24 * 60 * 60);
         {
             let r = Registry::open(&path).unwrap();
             r.record_heartbeat(
                 "w1",
                 vec![report("t0", "pool")],
                 WorkerFacts {
-                    authority_expires_millis: Some(expires),
+                    authority_expires_millis: Some(expires.as_millis()),
                     ..Default::default()
                 },
                 Window::default(),
@@ -1697,7 +1722,7 @@ mod tests {
         let r = Registry::open(&path).unwrap();
         assert_eq!(
             r.snapshot()[0].authority_expires_millis,
-            Some(expires),
+            Some(expires.as_millis()),
             "a worker that cannot reach the leader again lost the expiry that says why"
         );
         cleanup_registry_db(&path);
@@ -1743,7 +1768,7 @@ mod tests {
             vec![reader, egress],
             WorkerFacts::default(),
             Window::default(),
-            12_345,
+            DateTime::from_millis(12_345),
         )
         .unwrap();
 
@@ -1796,7 +1821,7 @@ mod tests {
             vec![with_metrics],
             WorkerFacts::default(),
             Window::default(),
-            12_345,
+            DateTime::from_millis(12_345),
         )
         .unwrap();
 
@@ -1849,8 +1874,14 @@ mod tests {
             ],
             value: MetricValueDto::Gauge(12.0),
         }];
-        r.record_heartbeat("w1", vec![with_lag], WorkerFacts::default(), Window::default(), 12_345)
-            .unwrap();
+        r.record_heartbeat(
+            "w1",
+            vec![with_lag],
+            WorkerFacts::default(),
+            Window::default(),
+            DateTime::from_millis(12_345),
+        )
+        .unwrap();
 
         let key = subject_key(
             "pool",
@@ -1886,8 +1917,14 @@ mod tests {
             ],
             value: MetricValueDto::Gauge(4096.0),
         }];
-        r.record_heartbeat("w1", vec![deploy], WorkerFacts::default(), Window::default(), 12_345)
-            .unwrap();
+        r.record_heartbeat(
+            "w1",
+            vec![deploy],
+            WorkerFacts::default(),
+            Window::default(),
+            DateTime::from_millis(12_345),
+        )
+        .unwrap();
 
         let key = subject_key("pool", &[("worker".to_string(), "w1".to_string())]).unwrap();
         let points = r

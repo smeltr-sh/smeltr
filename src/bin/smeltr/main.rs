@@ -211,7 +211,7 @@ async fn get_map_measurements(
     };
     let readings = smeltr::leader::throughput::readings(
         &state,
-        now_millis(),
+        now_millis().as_millis(),
         smeltr::startup_config::leader_heartbeat_interval(),
         true,
     )
@@ -250,7 +250,7 @@ async fn get_map_measurements(
                     reading_now: &reading_now,
                 },
                 live,
-                now_millis(),
+                now_millis().as_millis(),
             )
             .with_expected(&readings)
             .visible_to(&access)
@@ -946,7 +946,7 @@ fn mint_embedded_enrollment_code(
         .mints_against()
         .to_string();
     let secret = smeltr::leader::auth::generate_secret();
-    let now_ms = now_millis();
+    let now_ms = now_millis().as_millis();
     store
         .create_enrollment_code(&smeltr::leader::store::NewEnrollmentCode {
             id: format!("ec_embedded_{now_ms}"),

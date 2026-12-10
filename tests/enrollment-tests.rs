@@ -724,12 +724,16 @@ fn a_worker_takes_a_rotated_authority_without_being_restarted() {
     let child = spawn_worker(&base, code["value"].as_str().unwrap(), &state_dir);
     assert!(heartbeating(&base, &ca_pem, Duration::from_secs(20)), "never enrolled");
 
-    let now_ms = now_millis();
+    let now = now_millis();
     // A deadline far enough out that nothing here can pass it: what ends this rotation has to be the worker
     // reporting the incoming root, not the clock running out.
-    let state =
-        smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now_ms + 60 * 60 * 1000, now_ms)
-            .expect("a rotation");
+    let state = smeltr::leader::tls::begin_rotation(
+        &dir,
+        Duration::from_secs(60 * 60),
+        now + Duration::from_secs(60 * 60),
+        now,
+    )
+    .expect("a rotation");
 
     assert!(
         kept_roots_become(&state_dir, Duration::from_secs(20), |roots| roots
@@ -773,8 +777,9 @@ fn a_rotation_cuts_over_at_its_deadline_without_a_beat() {
     // Enrolled and silent: the fleet never holds the incoming root, so only the deadline can end the rotation.
     stop(child);
 
-    let now_ms = now_millis();
-    smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now_ms - 1000, now_ms).expect("a rotation");
+    let now = now_millis();
+    smeltr::leader::tls::begin_rotation(&dir, Duration::from_secs(60 * 60), now - Duration::from_secs(1), now)
+        .expect("a rotation");
 
     assert!(
         finished(&dir, Duration::from_secs(20)),
@@ -996,14 +1001,15 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
     smeltr::leader::tls::ensure(&dir, names.clone(), a_year, &[]).expect("an authority");
     socket_caught_up(&dir);
 
-    let now_ms = now_millis();
-    let deadline = now_ms + 60 * 1000;
-    let rotation = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms).expect("a rotation");
+    let now = now_millis();
+    let deadline = now + Duration::from_secs(60);
+    let rotation = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now).expect("a rotation");
 
     // A real replacement moves the disk past what the socket has, with nothing here to reload it.
     serve_again(&dir, &names);
-    let held = smeltr::leader::tls::cut_over_if_due(&dir, names.clone(), a_year, None, deadline + 1);
-    let refused = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms);
+    let held =
+        smeltr::leader::tls::cut_over_if_due(&dir, names.clone(), a_year, None, deadline + Duration::from_millis(1));
+    let refused = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now);
     // The lock is what makes the answer binding: a caller can check, a reload can fail underneath it, and the
     // cutover still has to refuse when it gets there.
     let pressed = smeltr::leader::tls::cut_over(&dir, &rotation.incoming, names.clone(), a_year);
@@ -1038,7 +1044,8 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
 
     // Once they agree again the same deadline finishes it.
     assert!(
-        smeltr::leader::tls::cut_over_if_due(&dir, names, a_year, None, deadline + 1).expect("readable"),
+        smeltr::leader::tls::cut_over_if_due(&dir, names, a_year, None, deadline + Duration::from_millis(1))
+            .expect("readable"),
         "the deadline stopped deciding once the socket caught up"
     );
 }
@@ -1096,8 +1103,8 @@ fn a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired(
     );
 
     let tls_dir = smeltr::leader::tls::dir_of(&data_dir);
-    let now_ms = now_millis();
-    smeltr::leader::tls::begin_rotation(&tls_dir, Duration::from_secs(60 * 60), now_ms, now_ms).expect("a rotation");
+    let now = now_millis();
+    smeltr::leader::tls::begin_rotation(&tls_dir, Duration::from_secs(60 * 60), now, now).expect("a rotation");
 
     // What the Enrollment codes page says about it during the overlap. The outgoing root still verifies this leader, so
     // this enrollment code works -- and stops working at the cutover. Neither "fine" nor "dead": an operator told the
@@ -1146,9 +1153,9 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
 
     let own = smeltr::leader::tls::served(&dir).unwrap().expect("the leader's own");
     let (chain, key, theirs) = external_pki("follows-theirs");
-    let now_ms = now_millis();
+    let now = now_millis();
     let entry = listed(&dir, &chain, &key, &theirs);
-    let state = smeltr::leader::tls::begin_supplied_rotation(&dir, &entry, &names, &[], now_ms).expect("a switch");
+    let state = smeltr::leader::tls::begin_supplied_rotation(&dir, &entry, &names, &[], now).expect("a switch");
     assert!(
         holds(&state_dir, &state.incoming, Duration::from_secs(20)),
         "the worker never took the uploaded certificate's root"
@@ -1170,8 +1177,8 @@ fn a_worker_follows_the_certificate_to_an_uploaded_one_and_back() {
     );
 
     // And back to the leader's own.
-    let now_ms = now_millis();
-    let back = smeltr::leader::tls::begin_supplied_rotation(&dir, &own, &names, &[], now_ms).expect("a switch back");
+    let now = now_millis();
+    let back = smeltr::leader::tls::begin_supplied_rotation(&dir, &own, &names, &[], now).expect("a switch back");
     assert!(
         holds(&state_dir, &back.incoming, Duration::from_secs(20)),
         "the worker never took the leader's own root back"

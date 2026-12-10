@@ -289,8 +289,9 @@ impl Sequences {
 
     fn commit(&self, snapshot: &Snapshot, raised: Raised) -> Result<(), CommitError> {
         let version = snapshot.version + 1;
+        let now = now_millis().as_millis();
         let body = [
-            line("commitInfo", &snapshot.commit_info(now_millis(), "CHANGE COLUMN")),
+            line("commitInfo", &snapshot.commit_info(now, "CHANGE COLUMN")),
             line("metaData", &raised.metadata),
         ]
         .join("\n");

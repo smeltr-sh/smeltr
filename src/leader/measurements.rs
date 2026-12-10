@@ -171,7 +171,7 @@ pub fn reading_now(
     held: &[HeldSource],
     seen: impl Fn(&HeldSource) -> Option<Seen>,
 ) -> BTreeMap<(String, SourceKey), Option<i64>> {
-    let now = now_millis();
+    let now = now_millis().as_millis();
     let mut holds_of: HashMap<(&str, &str), usize> = HashMap::new();
     for h in held {
         *holds_of.entry((&h.group, &h.key.source)).or_default() += 1;
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn a_rate_is_the_newest_closed_bucket_per_second() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         let key = r#"[["group","g"],["source","orders"]]"#;
         store.record_delta(ROWS_IN_METRIC, key, open - 10_000, 1200.0).unwrap();
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn unmatched_rows_are_a_rate_off_the_rate_bucket() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         let metrics = r#"[["group","g"],["source","metrics"]]"#;
         let logs = r#"[["group","g"],["source","logs"]]"#;
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn a_quiet_node_has_an_age_and_no_rate() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         let key = r#"[["destination","es-prod"],["group","g"]]"#;
         store
@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn a_rate_is_current_for_the_last_closed_buckets_only() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         store
             .record_delta(
@@ -562,7 +562,7 @@ mod tests {
     #[test]
     fn the_same_id_in_two_groups_is_two_readings() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         store
             .record_delta(
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn lag_sums_current_partitions_only() {
         let store = store();
-        let now = now_millis();
+        let now = now_millis().as_millis();
         let open = Tier::TenSeconds.align(now);
         let key = |p: &str| format!(r#"[["group","g"],["partition","{p}"],["source","orders"],["topic","t"]]"#);
         store
@@ -621,7 +621,7 @@ mod tests {
             silent,
         ];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
+        let answer = build(&[], None, no_holds(), live(&fleet), now_millis().as_millis());
         let queue = reading(&answer, NodeKind::Destination, "es-prod")
             .queue
             .clone()
@@ -648,7 +648,7 @@ mod tests {
         now_in.report.group_id = "h".to_string();
         let fleet = [holding("w-stays", "es-prod", 20.0, 100.0, 0), left, now_in];
 
-        let answer = build(&[], None, no_holds(), live(&fleet), now_millis());
+        let answer = build(&[], None, no_holds(), live(&fleet), now_millis().as_millis());
         let in_g = answer
             .nodes
             .iter()
@@ -690,7 +690,7 @@ mod tests {
             },
         ];
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis());
+        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis().as_millis());
         assert_eq!(answer.nodes.len(), 2, "{:?}", answer.nodes);
         let conditions = |kind, id| -> Vec<Condition> {
             reading(&answer, kind, id)
@@ -741,7 +741,7 @@ mod tests {
         ];
         let payments = Access::Areas(BTreeMap::from([("payments".to_string(), Level::Viewer)]));
 
-        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis()).visible_to(&payments);
+        let answer = build(&warnings, None, no_holds(), live(&[]), now_millis().as_millis()).visible_to(&payments);
         let groups: BTreeSet<&str> = answer.nodes.iter().map(|n| n.group.as_str()).collect();
         assert_eq!(groups, BTreeSet::from(["payments"]));
         assert_eq!(answer.group_warnings, vec![warnings[2].clone()]);
@@ -792,7 +792,7 @@ mod tests {
             held: &holds,
             reading_now: &reading_now,
         };
-        let answer = build(&warnings, None, holding, live(&[]), now_millis());
+        let answer = build(&warnings, None, holding, live(&[]), now_millis().as_millis());
         let logs = reading(&answer, NodeKind::Source, "logs");
         assert_eq!((logs.holder.as_deref(), logs.ledger_entries), (Some("w1"), Some(42)));
         assert_eq!(logs.holder_heard_millis, Some(1_000));
@@ -832,7 +832,7 @@ mod tests {
             outside: None,
             gap: None,
         };
-        let answer = build(&[], None, no_holds(), live(&[]), now_millis()).with_expected(&[reading]);
+        let answer = build(&[], None, no_holds(), live(&[]), now_millis().as_millis()).with_expected(&[reading]);
         assert_eq!(answer.nodes.len(), 1);
         assert_eq!(
             (answer.nodes[0].kind, answer.nodes[0].id.as_str()),
@@ -867,7 +867,7 @@ mod tests {
         let sources: Vec<&str> = current.keys().map(|(_, k)| k.source.as_str()).collect();
         assert_eq!(sources, ["alone", "answered"]);
         let answered = current.iter().find(|((_, k), _)| k.source == "answered").unwrap().1;
-        let ago = now_millis() - answered.expect("heard");
+        let ago = now_millis().as_millis() - answered.expect("heard");
         assert!((5_000..6_000).contains(&ago), "{ago}");
         assert_eq!(current.iter().find(|((_, k), _)| k.source == "alone").unwrap().1, &None);
     }
