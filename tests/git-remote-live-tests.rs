@@ -189,7 +189,7 @@ fn a_leader_seeds_pushes_to_and_follows_a_real_git_host() {
         url: format!("{host}/{USER}/{name}.git"),
         user: USER.to_string(),
         token: Some(smeltr::leader::secrets::Secret::from(token)),
-        poll: None,
+        poll: std::time::Duration::ZERO,
         approve_pushes: false,
     };
 

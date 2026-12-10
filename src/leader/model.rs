@@ -39,17 +39,11 @@ use serde_json::{Value, json};
 
 use super::outbound;
 use super::secrets::Secret;
-use super::store::{Store, StoreError};
+use super::store::{Store, StoreError, StoredSettings};
 use crate::io::discovery::check_url;
 use crate::io::http::said;
 
-pub const ENABLED_KEY: &str = "agents.enabled";
-pub const PROVIDER_KEY: &str = "agents.provider";
-pub const ENDPOINT_KEY: &str = "agents.endpoint";
-pub const MODEL_KEY: &str = "agents.model";
 pub const API_KEY_KEY: &str = "agents.api_key";
-pub const KEEP_DAYS_KEY: &str = "agents.keep_days";
-pub const CONTEXT_KEY: &str = "agents.context_tokens";
 
 /// How many days a conversation nobody adds to is kept, unless an administrator sets otherwise.
 const DEFAULT_KEEP_DAYS: u32 = 90;
@@ -101,58 +95,48 @@ pub enum Provider {
     OpenAiCompatible,
 }
 
-impl Provider {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Provider::Anthropic => "anthropic",
-            Provider::OpenAi => "openai",
-            Provider::OpenAiCompatible => "openai-compatible",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Provider> {
-        [Provider::Anthropic, Provider::OpenAi, Provider::OpenAiCompatible]
-            .into_iter()
-            .find(|p| p.as_str() == text)
-    }
-}
-
 /// What an administrator set under Admin › System › AI agents.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
     pub provider: Provider,
     pub endpoint: String,
     pub model: String,
+    #[serde(skip)]
     pub api_key: Option<Secret>,
     /// How many days a conversation nobody adds to is kept.
     pub keep_days: u32,
     /// The tokens the model's context holds.
+    #[serde(rename = "contextTokens")]
     pub context: u64,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            enabled: false,
+            provider: Provider::default(),
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: None,
+            keep_days: DEFAULT_KEEP_DAYS,
+            context: DEFAULT_CONTEXT,
+        }
+    }
+}
+
+impl StoredSettings for Settings {
+    const KEY: &'static str = "agents";
+}
+
 impl Settings {
-    /// A provider this build does not know reads as Anthropic, turned off: what a newer build stored is not
-    /// guessed at.
+    /// Returns the settings as stored, with the API key opened; `Err` when the store cannot be read, or holds a
+    /// provider this build does not know.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
-        let provider = store.setting(PROVIDER_KEY)?;
-        let known = provider.as_deref().is_none_or(|p| Provider::parse(p).is_some());
         Ok(Settings {
-            enabled: known && store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
-            provider: provider.as_deref().and_then(Provider::parse).unwrap_or_default(),
-            endpoint: store.setting(ENDPOINT_KEY)?.unwrap_or_default(),
-            model: store.setting(MODEL_KEY)?.unwrap_or_default(),
             api_key: store.opened_setting(API_KEY_KEY)?,
-            keep_days: store
-                .setting(KEEP_DAYS_KEY)?
-                .and_then(|d| d.parse().ok())
-                .filter(|d| *d > 0)
-                .unwrap_or(DEFAULT_KEEP_DAYS),
-            context: store
-                .setting(CONTEXT_KEY)?
-                .and_then(|t| t.parse().ok())
-                .filter(|t| CONTEXT_RANGE.contains(t))
-                .unwrap_or(DEFAULT_CONTEXT),
+            ..StoredSettings::read(store)?
         })
     }
 
@@ -2287,11 +2271,5 @@ mod tests {
         assert!(check_endpoint("http://127.0.0.1:8080/v1").is_ok());
         assert!(check_endpoint("http://models.example.com").is_err());
         assert!(check_endpoint("https://api.openai.com?x=1").is_err());
-    }
-
-    #[test]
-    fn only_known_providers_parse() {
-        assert_eq!(Provider::parse("openai"), Some(Provider::OpenAi));
-        assert_eq!(Provider::parse("gemini"), None);
     }
 }

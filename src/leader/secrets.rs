@@ -20,7 +20,7 @@ use axum::http::StatusCode;
 
 use super::certificates::{RENEW_NOW, served_entries, served_names};
 use super::envelope::{Empty, Envelope, Refusal};
-use super::store::StoreError;
+use super::store::{StoreError, StoredSettings};
 use super::{
     AppState, SecretAt, accounts, alerts, asked_by, auth, blocking, certificate_versions, deployed_versions, git,
     kept_versions, run_store, running_deployments, store, tls, tree, warnings,
@@ -459,7 +459,10 @@ impl EncryptionKeyOut {
 
 pub(crate) async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKeyOut> {
     run_store(state.store, |s| {
-        Ok(EncryptionKeyOut::new(s.key_standing()?, &alerts::channels(s)?))
+        Ok(EncryptionKeyOut::new(
+            s.key_standing()?,
+            &Vec::<alerts::Channel>::read(s)?,
+        ))
     })
     .await
     .into()
@@ -472,7 +475,7 @@ pub(crate) async fn regenerate_encryption_key(
 ) -> Envelope<EncryptionKeyOut> {
     let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
     let regenerated = run_store(state.store, move |s| {
-        let channels = alerts::channels(s)?;
+        let channels = Vec::<alerts::Channel>::read(s)?;
         Ok(EncryptionKeyOut::new(s.regenerate_key(&event)?, &channels))
     })
     .await;

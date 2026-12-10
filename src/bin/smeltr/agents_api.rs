@@ -12,10 +12,10 @@ use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file::{SHARED_DIR, group_subtree};
 use smeltr::leader::access::{AgentPermissions, ByAgent};
-use smeltr::leader::envelope::{Envelope, Refusal};
+use smeltr::leader::envelope::{self, Envelope, Refusal};
 use smeltr::leader::model::{self, Provider, Settings};
 use smeltr::leader::secrets::Secret;
-use smeltr::leader::store::{Actor, SecretSave};
+use smeltr::leader::store::{Actor, SecretSave, StoredSettings};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::store_call;
@@ -81,20 +81,13 @@ pub async fn put_permissions(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
-    enabled: bool,
-    provider: Provider,
-    endpoint: String,
-    model: String,
+    #[serde(flatten)]
+    settings: Settings,
     /// Whether an API key is stored. The key itself is never sent back.
     api_key_set: bool,
-    keep_days: u32,
-    context_tokens: u64,
 }
 
-#[derive(Default, serde::Serialize)]
-pub struct AgentSettings {
-    settings: Option<SettingsDto>,
-}
+pub type AgentSettings = envelope::Settings<SettingsDto>;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,24 +117,11 @@ const MOST_KEEP_DAYS: u32 = 3650;
 async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<AgentSettings> {
     let store = auth.store.clone();
     let read = blocking(move || Settings::read(store.as_ref())).await;
-    match read {
-        Ok(settings) => Envelope::with(
-            AgentSettings {
-                settings: Some(SettingsDto {
-                    enabled: settings.enabled,
-                    provider: settings.provider,
-                    endpoint: settings.endpoint,
-                    model: settings.model,
-                    api_key_set: settings.api_key.is_some(),
-                    keep_days: settings.keep_days,
-                    context_tokens: settings.context,
-                }),
-            },
-            refused.as_ref().map_or(StatusCode::OK, |r| r.status),
-            refused.map(|r| r.errors).unwrap_or_default(),
-        ),
-        Err(e) => Envelope::refused(e),
-    }
+    let shown = read.map(|settings| SettingsDto {
+        api_key_set: settings.api_key.is_some(),
+        settings,
+    });
+    Envelope::settings(shown, refused)
 }
 
 /// `GET /api/settings/agent`.
@@ -163,58 +143,40 @@ pub async fn put_settings(
 }
 
 async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Envelope<AgentSettings> {
+    let refused = write(auth, actor, request).await.err();
+    answer(auth, refused).await
+}
+
+async fn write(auth: &Auth, actor: &Actor, request: PutSettings) -> Result<(), Refusal> {
+    let invalid = |why: &str| Err(Refusal::invalid(why));
     let endpoint = request.endpoint.trim().to_string();
     let model_name = request.model.trim().to_string();
-    if !endpoint.is_empty()
-        && let Err(e) = model::check_endpoint(&endpoint)
-    {
-        return answer(auth, Some(Refusal::invalid(e))).await;
+    if !endpoint.is_empty() {
+        model::check_endpoint(&endpoint).map_err(Refusal::invalid)?;
     }
     if model_name.len() > MOST_MODEL {
-        return answer(
-            auth,
-            Some(Refusal::invalid(format!("a model is at most {MOST_MODEL} bytes"))),
-        )
-        .await;
+        return invalid(&format!("a model is at most {MOST_MODEL} bytes"));
     }
     if request.api_key.as_ref().is_some_and(|k| k.len() > MOST_KEY) {
-        return answer(
-            auth,
-            Some(Refusal::invalid(format!("an API key is at most {MOST_KEY} bytes"))),
-        )
-        .await;
+        return invalid(&format!("an API key is at most {MOST_KEY} bytes"));
     }
     if request.keep_days.is_some_and(|d| d == 0 || d > MOST_KEEP_DAYS) {
-        return answer(
-            auth,
-            Some(Refusal::invalid(format!(
-                "conversations are kept from 1 to {MOST_KEEP_DAYS} days"
-            ))),
-        )
-        .await;
+        return invalid(&format!("conversations are kept from 1 to {MOST_KEEP_DAYS} days"));
     }
-
     if request
         .context_tokens
         .is_some_and(|t| !model::CONTEXT_RANGE.contains(&t))
     {
-        return answer(
-            auth,
-            Some(Refusal::invalid(format!(
-                "a context window is from {} to {} tokens",
-                model::CONTEXT_RANGE.start(),
-                model::CONTEXT_RANGE.end()
-            ))),
-        )
-        .await;
+        return invalid(&format!(
+            "a context window is from {} to {} tokens",
+            model::CONTEXT_RANGE.start(),
+            model::CONTEXT_RANGE.end()
+        ));
     }
 
-    let one_at_a_time = auth.settings_writes.lock().await;
+    let _one_at_a_time = auth.settings_writes.lock().await;
     let store = auth.store.clone();
-    let was = match blocking(move || Settings::read(store.as_ref())).await {
-        Ok(was) => was,
-        Err(e) => return answer(auth, Some(e.into())).await,
-    };
+    let was = blocking(move || Settings::read(store.as_ref())).await?;
     let key = SecretSave::sent(
         request.api_key,
         request.provider != was.provider || endpoint != was.endpoint,
@@ -232,14 +194,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
         .filter_map(|(lacks, name)| lacks.then_some(name))
         .collect();
         if !missing.is_empty() {
-            return answer(
-                auth,
-                Some(Refusal::invalid(format!(
-                    "Turning AI agents on needs: {}.",
-                    missing.join(", ")
-                ))),
-            )
-            .await;
+            return invalid(&format!("Turning AI agents on needs: {}.", missing.join(", ")));
         }
         let asked = model::Endpoint {
             provider: request.provider,
@@ -251,9 +206,7 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
         if let Some(said) = model::context_of(&asked).await {
             context = said;
         }
-        if let Err(e) = model::check(asked).await {
-            return answer(auth, Some(Refusal::invalid(e))).await;
-        }
+        model::check(asked).await.map_err(Refusal::invalid)?;
     }
 
     let what = accounts::changed(&[
@@ -268,19 +221,20 @@ async fn write_settings(auth: &Auth, actor: &Actor, request: PutSettings) -> Env
     ]);
     let event = accounts::event_for(actor, "agents-change", &what, "ok");
     let store = auth.store.clone();
-    let written = blocking(move || {
-        let mut entries = vec![
-            (model::ENABLED_KEY, request.enabled.to_string()),
-            (model::PROVIDER_KEY, request.provider.as_str().to_string()),
-            (model::ENDPOINT_KEY, endpoint),
-            (model::MODEL_KEY, model_name),
-            (model::KEEP_DAYS_KEY, keep_days.to_string()),
-            (model::CONTEXT_KEY, context.to_string()),
-        ];
+    blocking(move || {
+        let settings = Settings {
+            enabled: request.enabled,
+            provider: request.provider,
+            endpoint,
+            model: model_name,
+            api_key: None,
+            keep_days,
+            context,
+        };
+        let mut entries = vec![settings.entry()];
         entries.extend(key.entry(store.as_ref(), model::API_KEY_KEY)?);
         store.put_settings(&entries, Some(&event))
     })
-    .await;
-    drop(one_at_a_time);
-    answer(auth, written.err().map(Refusal::from)).await
+    .await
+    .map_err(Refusal::from)
 }

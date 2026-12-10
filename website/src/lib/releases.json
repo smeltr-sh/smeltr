@@ -84,7 +84,7 @@
           },
           {
             "text": "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db` and `leader.db`, a 1.3 leader refuses to start with them. Before you upgrade, stop the leader and copy both from its data directory. To roll back, put those copies back; what either recorded since the upgrade is lost, enrolled workers and changed accounts included.",
-            "prs": [1100, 1122]
+            "prs": [1100, 1122, 1463]
           },
           {
             "text": "Scripts that read `GET /api/security-events`: the route is gone. The leader no longer stores security events, and deletes those it stored when it upgrades. To keep them, read `GET /api/security-events` before you upgrade. Each new one is a line in the leader's logs, of class `api` and type `recorded`, with who did it, what they did, to what and the outcome as fields. Read them on the Logs page or with `GET /api/logs?class=api&type=recorded`. To keep them longer than the leader keeps its logs, collect the leader's console output.",

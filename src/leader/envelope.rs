@@ -77,6 +77,35 @@ impl<T: Default> Envelope<T> {
     }
 }
 
+/// What a settings page reads and saves: its settings, or none when they could not be read.
+#[derive(Debug, serde::Serialize)]
+pub struct Settings<T> {
+    pub settings: Option<T>,
+}
+
+impl<T> Default for Settings<T> {
+    fn default() -> Self {
+        Settings { settings: None }
+    }
+}
+
+impl<T> Envelope<Settings<T>> {
+    /// Answers with the settings `read`. When `refused` is given, the write was refused, and it stands beside the
+    /// settings so the form shows them and what to correct. A `read` that failed answers its refusal, with no settings.
+    pub fn settings(read: Result<T, impl Into<Refusal>>, refused: Option<Refusal>) -> Self {
+        let body = match read {
+            Ok(settings) => Settings {
+                settings: Some(settings),
+            },
+            Err(refusal) => return Envelope::refused(refusal),
+        };
+        match refused {
+            Some(Refusal { status, errors }) => Envelope::with(body, status, errors),
+            None => Envelope::ok(body),
+        }
+    }
+}
+
 impl Envelope {
     pub fn done() -> Self {
         Envelope::ok(Empty)
@@ -437,6 +466,20 @@ impl From<super::git::GitError> for Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write refused stands beside the settings as stored, so the form shows them and what to correct; a failed read
+    /// answers its refusal with no settings.
+    #[test]
+    fn settings_stand_beside_a_refusal_and_are_none_when_unread() {
+        let refused = Envelope::settings(Ok::<_, Refusal>(7), Some(Refusal::invalid("no")));
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused.body.settings, Some(7));
+        let read = Envelope::settings(Ok::<_, Refusal>(7), None);
+        assert_eq!((read.status, read.errors.len()), (StatusCode::OK, 0));
+        let unread = Envelope::<Settings<i32>>::settings(Err(Refusal::unavailable("down")), None);
+        assert_eq!(unread.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unread.body.settings, None);
+    }
 
     /// An answer written as it is serialized is the same answer a response carries.
     #[test]
