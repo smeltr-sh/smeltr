@@ -2049,10 +2049,6 @@ pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitEr
             }),
         }
     }
-    let loaded: Vec<_> = loaded
-        .iter()
-        .map(|(group, topology)| (group.clone(), topology))
-        .collect();
     let start_clashes = crate::config_file::check_shared_group_starts(&loaded)
         .into_iter()
         .map(|(group, e)| GroupProblem {

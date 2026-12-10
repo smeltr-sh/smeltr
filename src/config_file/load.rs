@@ -59,7 +59,7 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
-    validated_at(file, declared_at).map_or_else(|errs| errs, |_| Vec::new())
+    validated_at(file, declared_at).err().unwrap_or_default()
 }
 
 /// Returns the topology `file` resolves to, or every problem that stops it.
@@ -673,7 +673,7 @@ fn to_avro_read(kind: &SourceKindDto) -> Option<crate::io::settings::AvroRead> {
 /// one moves the partitions to its own start, away from the other's, so the pair is refused on the later group's
 /// source, and answered with that source's group. `groups` are the merged bundles of every worker group, by name,
 /// with blank group ids filled with their own.
-pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<(String, ValidationError)> {
+pub fn check_shared_group_starts(groups: &[(String, TopologyConfig)]) -> Vec<(String, ValidationError)> {
     let readers: Vec<(&str, &str, &KafkaSourceConfig)> = groups
         .iter()
         .flat_map(|(group, topology)| {

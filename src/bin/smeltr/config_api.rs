@@ -957,11 +957,7 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         afters.extend(topology_after.map(|t| (group, t)));
     }
     let starts = |groups: &[(String, TopologyConfig)]| {
-        let groups: Vec<_> = groups
-            .iter()
-            .map(|(group, topology)| (group.clone(), topology))
-            .collect();
-        config_file::check_shared_group_starts(&groups)
+        config_file::check_shared_group_starts(groups)
             .into_iter()
             .map(|(_, e)| e)
             .collect()
