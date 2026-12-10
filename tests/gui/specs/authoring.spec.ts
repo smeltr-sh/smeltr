@@ -1087,7 +1087,7 @@ test('A1: a capture from the pipeline page can target a destination', async ({
 async function jsonPipeline(
   api: Api,
   id: string,
-  declared: { name: string; type: string }[],
+  declared: { name: string; type: unknown }[],
   sample: { id: string; name: string; source?: string; records: string[] },
 ) {
   await api.put(`/api/areas/shared/pipelines/${id}${ON}`, {
@@ -1365,6 +1365,75 @@ test('A2: a parser writes into the object it names, and its fields are suggested
   // What arrives: the parsed keys under `order`, declared or not.
   await expect(admin.getByRole('table').first()).toContainText('order.total');
   await admin.screenshot({ path: 'results/write-into.png', fullPage: true });
+});
+
+// A2, a declared type nested to any depth: CloudTrail's array of events, each with objects of its own.
+test('A2: a parser declares objects and arrays inside each other, to any depth', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const str = (name: string) => ({ name, type: 'str' });
+  const records = {
+    type: 'array',
+    of: {
+      type: 'struct',
+      fields: [
+        str('eventName'),
+        { name: 'userIdentity', type: { type: 'struct', fields: [str('type'), str('arn')] } },
+        {
+          name: 'resources',
+          type: { type: 'array', of: { type: 'struct', fields: [str('ARN')], open: true } },
+        },
+        { name: 'grid', type: { type: 'array', of: { type: 'array', of: 'str' } } },
+      ],
+    },
+  };
+  await jsonPipeline(api, 'trail', [{ name: 'Records', type: records }], {
+    id: 'trail-sample',
+    name: 'trail',
+    records: [
+      '{"Records":[{"eventName":"ConsoleLogin","userIdentity":{"type":"IAMUser","arn":"arn:aws:iam::1:user/ana"},"resources":[{"ARN":"arn:aws:s3:::logs","type":"AWS::S3::Bucket"}],"grid":[["a"]]}]}',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/trail/for/trail-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await expect(admin.getByRole('combobox', { name: 'Records type' })).toHaveValue(
+    'array of objects',
+  );
+  await expect(admin.getByRole('combobox', { name: 'userIdentity type' })).toHaveValue('object');
+  await expect(admin.getByRole('combobox', { name: 'arn type', exact: true })).toHaveValue('str');
+  await expect(admin.getByRole('combobox', { name: 'resources type' })).toHaveValue(
+    'array of objects',
+  );
+  await expect(admin.getByRole('combobox', { name: 'grid type' })).toHaveValue('array of arrays');
+  await expect(admin.getByRole('combobox', { name: 'element type' })).toHaveValue('array of str');
+  // Records, userIdentity and resources each have an open switch, and only resources' is on.
+  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(3);
+  await expect(admin.getByRole('switch', { name: 'open', exact: true, checked: true })).toHaveCount(
+    1,
+  );
+  await admin.screenshot({ path: 'results/nested-types.png', fullPage: true });
+
+  // One more level of array, and an object inside the object inside the array.
+  await admin.getByRole('combobox', { name: 'element type' }).selectOption('array of arrays');
+  await admin.getByRole('combobox', { name: 'element type' }).nth(1).selectOption('array of i64');
+  await admin.getByRole('combobox', { name: 'arn type', exact: true }).selectOption('object');
+  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(4);
+  await admin.screenshot({ path: 'results/nested-types-edited.png', fullPage: true });
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const saved = (await api.get(`/api/areas/shared/pipelines/trail${ON}`)).pipeline.steps[0];
+  const fields = saved.declared[0].type.of.fields;
+  expect(fields[1].type.fields[1]).toEqual({ name: 'arn', type: { type: 'struct', fields: [] } });
+  expect(fields[2]).toEqual(records.of.fields[2]);
+  expect(fields[3].type).toEqual({
+    type: 'array',
+    of: { type: 'array', of: { type: 'array', of: 'i64' } },
+  });
 });
 
 // A3, where the sample is thin.

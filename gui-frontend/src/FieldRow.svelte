@@ -15,7 +15,7 @@
   import Button from './Button.svelte';
   import Help from './Help.svelte';
   import Ticked from './Ticked.svelte';
-  import { typeKey, withTypeKey, type DataTypeSpec, type TypeKey } from './pipeline';
+  import { objectOf, typeKey, withTypeKey, type DataTypeSpec, type TypeKey } from './pipeline';
 
   let {
     ty = $bindable(),
@@ -42,7 +42,8 @@
     actions?: Snippet;
     /** What stands in the menu's place, when the row has a single action of its own. */
     end?: Snippet;
-    /** Under the row, indented: an object's own fields. */
+    /** Shown under the row, indented, when the row's type is an object or array of objects (its fields) or an array of
+     * arrays (its element). */
     nested?: Snippet;
     /** A warning the field's type answers: a mark on the row opens it, with a button that writes the type. */
     fix?: { message: string; label: string; onfix: () => void };
@@ -87,20 +88,20 @@
     <DatetimeFormat bind:format={dt.format} {disabled} />
   </div>
 {/if}
-{#if nested}
+{#if nested && (objectOf(ty) || (ty.kind === 'array' && ty.of.kind === 'array'))}
   <Nested numbered={number !== undefined}>{@render nested()}</Nested>
 {/if}
 
 <style>
   .field-row {
     display: grid;
-    grid-template-columns: minmax(4rem, 1fr) minmax(0, 8.2rem) minmax(1.6rem, auto);
+    grid-template-columns: minmax(4rem, 1fr) minmax(0, 10.75rem) minmax(1.6rem, auto);
     align-items: center;
     gap: 0.4rem;
   }
 
   .field-row.numbered {
-    grid-template-columns: 1.3rem minmax(4rem, 1fr) minmax(0, 8.2rem) minmax(1.6rem, auto);
+    grid-template-columns: 1.3rem minmax(4rem, 1fr) minmax(0, 10.75rem) minmax(1.6rem, auto);
   }
 
   .number {
