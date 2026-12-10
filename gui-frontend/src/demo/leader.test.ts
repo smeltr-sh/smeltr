@@ -279,33 +279,31 @@ describe('DemoLeader', () => {
     expect(asked.map((a) => a.body.dictionary)).toEqual([true, false]);
   });
 
-  it("previews with the branch's schemas its pipelines produce, as the leader adds them", async () => {
+  it("previews with the branch's schemas the config names and does not declare, as the leader adds them", async () => {
     const asked: { group: { schemas: unknown[] } }[] = [];
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       asked.push(JSON.parse(init.body as string));
       return new Response(JSON.stringify({ ok: true, errors: [] }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    const schemas = [
-      { id: 'ecs-1', fields: [] },
-      { id: 'other', fields: [] },
-    ];
+    const schemas = ['made', 'accepted', 'own', 'other'].map((id) => ({ id, fields: [] }));
     await leader.answer(
       'PUT',
       at('/api/areas/network/schemas?branch=mine'),
       JSON.stringify(schemas),
     );
-    const pipelines = [{ id: 'p', name: 'p', steps: [], produces: ['ecs-1'] }];
+    const editors = { id: 'own', fields: [{ field: 'x' }] };
+    const config = {
+      pipelines: [{ id: 'p', name: 'p', steps: [], produces: ['made', 'own'] }],
+      destinations: [{ id: 'd', accepts: ['accepted'] }],
+      schemas: [editors],
+    };
     await leader.answer(
       'POST',
       at('/api/areas/network/preview/pipeline?branch=mine'),
-      JSON.stringify({
-        config: JSON.stringify({ pipelines, schemas: [] }),
-        pipeline: 'p',
-        sample: null,
-      }),
+      JSON.stringify({ config: JSON.stringify(config), pipeline: 'p', sample: null }),
     );
-    expect(asked.at(-1)!.group.schemas).toEqual([schemas[0]]);
+    expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0], schemas[1]]);
   });
 
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {
