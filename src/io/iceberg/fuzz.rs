@@ -138,9 +138,14 @@ const COVERED: &[&str] = &[
     "lacked geography",
     "lacked variant",
     "lacked unknown",
+    "lacked unknown_struct",
+    "lacked unknown_list",
+    "lacked unknown_map",
     "lacked nested",
     "lacked default",
     "lacked required default",
+    "unknown typed",
+    "unknown typed refused",
     "lacked default on a valueless field",
     "partition on a valueless field",
     "default partition on a valueless field",
@@ -180,6 +185,9 @@ const LACKED: &[&str] = &["str", "decimal", "uuid", "fixed", "time", "list", "ma
 /// The kinds of column only a table of format version 3 has.
 const LACKED_3: &[&str] = &["timestamp_ns", "geometry", "geography", "variant", "unknown"];
 
+/// The kinds of column no data file holds: an `unknown` one, and a struct, list or map of only such fields.
+const UNKNOWN: &[&str] = &["unknown", "unknown_struct", "unknown_list", "unknown_map"];
+
 /// What a data file holds in a column the record lacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Held {
@@ -187,11 +195,11 @@ enum Held {
     Null,
     /// The column's write default in every row, a value in every leaf.
     Default,
-    /// No column at all: an `unknown` one.
+    /// No column at all: a column of a kind in `UNKNOWN`.
     Nothing,
 }
 
-/// A column of `kind` (`LACKED`), its children's ids drawn from `next`.
+/// A column of `kind` (`LACKED`, `LACKED_3`, `UNKNOWN`), its children's ids drawn from `next`.
 fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
     let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
     match kind {
@@ -205,6 +213,32 @@ fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
         "geography" => other("geography(OGC:CRS84, vincenty)"),
         "variant" => other("variant"),
         "unknown" => other("unknown"),
+        // A struct of only `unknown` fields, which no file holds.
+        "unknown_struct" => Type::Struct(StructType {
+            fields: vec![NestedField {
+                id: next(),
+                name: "u".into(),
+                required: false,
+                field_type: other("unknown"),
+                doc: None,
+                other: Default::default(),
+            }],
+        }),
+        "unknown_list" => Type::List(ListType {
+            element_id: next(),
+            element_required: false,
+            element: Box::new(lacked_type("unknown_struct", next)),
+        }),
+        "unknown_map" => {
+            let (key, value) = (next(), next());
+            let Type::Struct(element) = lacked_type("unknown_struct", next) else {
+                unreachable!("an unknown_struct is a struct")
+            };
+            Type::Map(
+                serde_json::json!({"type": "map", "key-id": key, "key": "string", "value-id": value,
+                "value": {"type": "struct", "fields": element.fields}, "value-required": false}),
+            )
+        }
         "list" => Type::List(ListType {
             element_id: next(),
             element_required: false,
@@ -226,7 +260,7 @@ fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
     }
 }
 
-/// The spec's JSON single value of a column of `kind` (`LACKED`, `LACKED_3`); for a struct, `{}`, whose fields take
+/// The spec's JSON single value of a column of `kind` (`LACKED`, `LACKED_3`, `UNKNOWN`); for a struct, `{}`, whose fields take
 /// their own. None for a kind whose default is always null.
 fn lacked_default(kind: &str) -> Option<serde_json::Value> {
     use serde_json::json;
@@ -240,6 +274,9 @@ fn lacked_default(kind: &str) -> Option<serde_json::Value> {
         "map" => json!({"keys": ["k"], "values": [3]}),
         "struct" => json!({}),
         "timestamp_ns" => json!("1970-01-01T00:00:00.000000001"),
+        "unknown_struct" => json!({}),
+        "unknown_list" => json!([{}]),
+        "unknown_map" => json!({"keys": ["k"], "values": [{}]}),
         "geometry" | "geography" | "variant" | "unknown" => return None,
         other => unreachable!("{other} is no lacked type"),
     })
@@ -1235,9 +1272,15 @@ fn check_table(
 /// One seed's run: what it reached, or what went wrong.
 fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
+    // The stream that draws the kinds of column no data file holds, apart from the seed's other draws.
+    let mut unknowns = Rng::seeded(seed.rotate_left(29));
     // A random stream of its own for a move added after the seeds were chosen, so the seeds still reach what they
     // reached before the move existed.
     let mut apart = Rng::seeded(seed.rotate_left(23));
+    // The stream that draws an `unknown` column the record writes, apart from the seed's other draws.
+    let mut typing = Rng::seeded(seed.rotate_left(31));
+    // The earlier table's column that the record writes and the table holds as `unknown`.
+    let mut typed: Option<&str> = None;
     let mut columns: Vec<(&str, &str)> = Vec::new();
     let mut pool: Vec<(&str, &str)> = COLUMNS.to_vec();
     for _ in 0..1 + rng.below(5) {
@@ -1512,6 +1555,28 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 reached.push(format!("partition narrowed {to}"));
             }
         }
+        // As another engine made it: a column the record writes that the table holds as `unknown`, which takes the
+        // record's type.
+        let held = |name: &str| !narrow.keys().any(|k| k == name || k.starts_with(&format!("{name}.")));
+        let candidates: Vec<&str> = (earlier.iter())
+            .filter(|(name, kind)| *kind != "null" && held(name))
+            .map(|(name, _)| *name)
+            .collect();
+        if version_3 && evolution_refused.is_none() && !candidates.is_empty() && typing.chance(2) {
+            let name = *typing.pick(&candidates);
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let current = table.current_schema_id;
+            let schema = (table.schemas.iter_mut())
+                .find(|s| s.schema_id == current)
+                .ok_or("the earlier table has no current schema")?;
+            let field = (schema.fields.iter_mut())
+                .find(|f| f.name == name)
+                .ok_or(format!("the earlier table has no {name}"))?;
+            field.field_type = Type::Primitive(Primitive::Other("unknown".into()));
+            typed = Some(name);
+            evolve_needed = true;
+        }
         // As another engine evolved it: a column the record does not write, and one in a struct it does. Always at
         // version 3, which so few seeds reach that a draw can miss one of its types.
         if version_3 || rng.chance(2) {
@@ -1539,7 +1604,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             let mut other = serde_json::Map::new();
             if let Some(default) = default {
                 other.insert("write-default".into(), default);
-                if let Type::Struct(s) = &mut field_type {
+                if let (Type::Struct(s), "struct") = (&mut field_type, kind) {
                     s.fields[0].other.insert("write-default".into(), serde_json::json!(0.5));
                 }
                 reached.push("lacked default".into());
@@ -1563,6 +1628,24 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             };
             lacked.push((id, held));
             reached.push(format!("lacked {kind}"));
+            // A column no data file holds, beside the lacked column. The draws use a stream of their own, so the seeds'
+            // other draws stay as they were.
+            let nothing = (version_3 && unknowns.chance(2)).then(|| *unknowns.pick(UNKNOWN));
+            if let Some(nothing) = nothing.filter(|n| *n != kind) {
+                let id = next();
+                let field_type = lacked_type(nothing, &mut next);
+                let default = lacked_default(nothing).filter(|_| unknowns.chance(2));
+                schema.fields.push(NestedField {
+                    id,
+                    name: format!("lacked_{nothing}"),
+                    required: false,
+                    field_type,
+                    doc: None,
+                    other: default.map(|d| ("write-default".to_string(), d)).into_iter().collect(),
+                });
+                lacked.push((id, Held::Nothing));
+                reached.push(format!("lacked {nothing}"));
+            }
             if let Some(Type::Struct(ctx)) = (schema.fields.iter_mut())
                 .find(|f| f.name == "ctx")
                 .map(|f| &mut f.field_type)
@@ -1734,6 +1817,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     return Err(format!("expected {why}, and the writer was refused for: {e:?}"));
                 }
                 reached.push(why.into());
+                if typed.is_some() && why == "evolve schema refused" {
+                    reached.push("unknown typed refused".into());
+                }
                 let fake = fake.lock();
                 if fake.table.as_ref().is_some_and(|t| t.current_snapshot().is_some()) {
                     return Err(format!("a refused writer committed: {e:?}"));
@@ -1748,6 +1834,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             "built a writer for {partition_by:?}, which the record cannot fill, or over a column of another type, or \
              a table it may not change: {refused_change:?}"
         ));
+    }
+    if typed.is_some() {
+        reached.push("unknown typed".into());
     }
     if writers == 2 {
         reached.push("writers 2".into());

@@ -134,7 +134,7 @@ impl Addressed {
         message: String,
         mutate: impl FnOnce(&mut FileConfig) + Send + 'static,
     ) -> Envelope<Save> {
-        blocking_save(move || {
+        blocking_answer(move || {
             self.open()
                 .map_or_else(Save::refused, |writing| writing.save(touches, &message, &actor, mutate))
         })
@@ -1271,11 +1271,6 @@ pub(crate) fn read_status<T>(unreadable: &[T]) -> StatusCode {
     }
 }
 
-/// Every save runs off the async executor: it reads and writes git's files, and it holds a lock while it does.
-pub(crate) async fn blocking_save(f: impl FnOnce() -> Envelope<Save> + Send + 'static) -> Envelope<Save> {
-    blocking_answer(f).await
-}
-
 // -- sources / destinations / routes ---------------------------------------
 
 pub async fn put_sources(
@@ -1459,7 +1454,7 @@ pub async fn put_lookup_tables(
     at: Addressed,
     Json(tables): Json<Vec<LookupTableEdit>>,
 ) -> Envelope<Save> {
-    let saved = blocking_save(move || {
+    let saved = blocking_answer(move || {
         at.open()
             .map_or_else(Save::refused, |writing| save_lookup_tables(writing, tables, &actor))
     })
@@ -1869,7 +1864,7 @@ pub async fn delete_pipeline(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
 ) -> Envelope<Save> {
-    blocking_save(move || {
+    blocking_answer(move || {
         // The history names what was deleted, and a pipeline's id is not shown to its author.
         let name = open_for_read(&at.branch, &at.area)
             .ok()
@@ -1949,7 +1944,7 @@ pub enum UndoRequest {
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
 pub async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
-    blocking_save(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
+    blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
 /// `now` with the object `id` as `was` holds it, after the object it followed there, or removed when `was` has
@@ -2290,7 +2285,7 @@ pub async fn put_sample(
     if let Err(message) = config_file::refuse_sample_size(sample.table.rows.len()) {
         return Envelope::refused(Refusal::invalid(message));
     }
-    blocking_save(move || {
+    blocking_answer(move || {
         let message = format!("save sample {}", sample.name);
         at.open().map_or_else(Save::refused, |writing| {
             write_sample_file(
@@ -2311,7 +2306,7 @@ pub async fn delete_sample(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
 ) -> Envelope<Save> {
-    blocking_save(move || {
+    blocking_answer(move || {
         let message = format!("delete sample {id}");
         at.open().map_or_else(Save::refused, |writing| {
             write_sample_file(writing, &id, None, &message, &actor)
@@ -2603,7 +2598,7 @@ pub async fn put_file(
     at: Addressed,
     Json(body): Json<FileBody>,
 ) -> Envelope<Save> {
-    blocking_save(move || {
+    blocking_answer(move || {
         let content = Some(body.text.into_bytes());
         at.open().map_or_else(Save::refused, |writing| {
             write_listed_file(writing, &within, content, &actor)
@@ -2617,7 +2612,7 @@ pub async fn delete_file(
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
 ) -> Envelope<Save> {
-    blocking_save(move || {
+    blocking_answer(move || {
         at.open().map_or_else(Save::refused, |writing| {
             write_listed_file(writing, &within, None, &actor)
         })

@@ -1250,7 +1250,7 @@ async fn get_streams(
     let checks = state.deploy_checks.clone();
     // Off the runtime's threads: a blocking read behind the lock every heartbeat's write takes, and the bundles read
     // from the tree.
-    let stored = tokio::task::spawn_blocking(move || {
+    let stored = blocking(move || {
         let Some(store) = registry.series() else {
             return Ok(series::StoredStreams::default());
         };
@@ -1271,8 +1271,7 @@ async fn get_streams(
         }
         Ok::<_, StoreError>(stored)
     })
-    .await
-    .map_err(|e| Refusal::internal(e.to_string()))??;
+    .await?;
     Ok(Envelope::ok(
         StreamsResponse {
             parsers: stored.parsers,
@@ -1322,6 +1321,23 @@ mod streamed_tests {
         axum::body::to_bytes(broken, usize::MAX)
             .await
             .expect_err("a broken body");
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_on_the_pool_is_the_callers_error() {
+        let failed = blocking::<(), String>(|| panic!("the work broke")).await;
+        assert!(
+            failed.as_ref().is_err_and(|e| e.starts_with("internal error: ")),
+            "{failed:?}"
+        );
+        let refused = blocking_answer::<envelope::Empty>(|| panic!("the work broke")).await;
+        assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(refused.errors[0].message.starts_with("internal error: "), "{refused:?}");
     }
 }
 

@@ -23,7 +23,7 @@ use smeltr::leader::store::Actor;
 use smeltr::leader::{blocking, blocking_answer};
 use smeltr::startup_config::leader_data_dir;
 
-use crate::config_api::{self, Addressed, BranchQuery, ConfigQuery, Save, blocking_save};
+use crate::config_api::{self, Addressed, BranchQuery, ConfigQuery, Save};
 
 /// Which tests a list or a run covers: one area's, the same as every other config call, or -- what a review asks
 /// for -- every area the branch's own change reaches (`branch_api::scopes_touched`), since the branch under review
@@ -158,7 +158,7 @@ pub async fn put_test(
     Json(lock): Json<Lock>,
 ) -> Envelope<crate::config_api::Save> {
     let message = format!("lock test {}", lock.name);
-    blocking_save(move || {
+    blocking_answer(move || {
         let locked = match config_api::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock)) {
             Ok(locked) => locked,
             Err(e) => return Envelope::refused(e),
@@ -209,7 +209,7 @@ pub async fn delete_test(
     at: Addressed,
 ) -> Envelope<crate::config_api::Save> {
     let message = format!("delete test {id}");
-    blocking_save(move || {
+    blocking_answer(move || {
         at.open().map_or_else(Save::refused, |writing| {
             config_api::write_test_file(writing, &id, None, &message, &actor)
         })

@@ -20,12 +20,12 @@ use axum::http::HeaderMap;
 use smeltr::config_file::{self, FileConfig, FileSet};
 use smeltr::leader::access::{Access, Level};
 use smeltr::leader::store::Actor;
-use smeltr::leader::{AppState, blocking, git, tree};
+use smeltr::leader::{AppState, blocking, blocking_answer, git, tree};
 use smeltr::startup_config::leader_data_dir;
 
 use smeltr::leader::envelope::{Empty, Envelope, Refusal};
 
-use crate::config_api::{self, Save, UNNAMED_BRANCH, Writing, blocking_save};
+use crate::config_api::{self, Save, UNNAMED_BRANCH, Writing};
 
 #[derive(serde::Deserialize, Default)]
 pub struct WorkerGroupQuery {
@@ -469,7 +469,7 @@ pub async fn delete_worker_group(
     headers: HeaderMap,
 ) -> Envelope<Save> {
     let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
-    blocking_save(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
+    blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
 // -- PUT /api/worker-groups/:id/hue -----------------------------------------
@@ -502,7 +502,7 @@ pub async fn update_worker_group(
     Json(req): Json<UpdateWorkerGroupRequest>,
 ) -> Envelope<Save> {
     let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
-    blocking_save(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
+    blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
 pub async fn create_worker_group(
@@ -514,7 +514,7 @@ pub async fn create_worker_group(
 ) -> Envelope<Save> {
     let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
     let store = state.store.clone();
-    blocking_save(move || {
+    blocking_answer(move || {
         create_group_in(
             &leader_data_dir(),
             &branch,

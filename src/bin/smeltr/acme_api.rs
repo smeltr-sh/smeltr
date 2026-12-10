@@ -437,9 +437,7 @@ async fn order_once(
     certificates_api::record(auth, actor, what, &subject).await;
     let store = auth.store.clone();
     let listed = issued.clone();
-    let entry = tokio::task::spawn_blocking(move || acme::list(store.as_ref(), &listed))
-        .await
-        .map_err(|e| e.to_string())??;
+    let entry = blocking(move || acme::list(store.as_ref(), &listed)).await?;
     // At once under the root in force, else as the rotation a certificate under another root begins.
     if issued.rotates {
         tls::begin_supplied_rotation(&serving.dir, &entry, &serving.names, required, now_ms)?;
