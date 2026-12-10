@@ -1472,6 +1472,7 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
 /// A worker that cannot start a runtime runs nothing, and says so at error: nothing it is set up to do is done until
 /// someone acts.
 #[test]
+#[cfg(unix)]
 fn a_worker_that_cannot_start_a_runtime_says_so_at_error() {
     // A copy, so that removing it leaves the worker no file to start a runtime from.
     let binary = temp_dir("runtime-gone-binary");
