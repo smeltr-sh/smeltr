@@ -1830,7 +1830,7 @@
 
   /* A type picker takes the type column a declared field's row gives it (FieldRow), not the whole row. */
   .row-pair > :global(.type-picker) {
-    flex: 0 1 10.75rem;
+    flex: 0 1 11.5rem;
   }
 
   /* An assignment's target is almost always shorter than its expression, so

@@ -1469,6 +1469,11 @@ test('A2: a parser declares a datetime inside an object or array, in its format 
   await admin.getByRole('textbox', { name: 'format' }).fill('%d/%m/%Y %H:%M');
   await admin.getByRole('combobox', { name: 'seen type' }).selectOption('array of datetime');
   await expect(admin.getByRole('button', { name: /^auto/ })).toHaveCount(1);
+  // The preview runs the draft: each time reads, the formatted one included.
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toContainText(
+    '2024-03-15T07:30:00.000000Z',
+  );
+  await expect(admin.getByText(/failing/)).toHaveCount(0);
   await admin.screenshot({ path: 'results/nested-datetimes.png', fullPage: true });
 
   await admin.getByRole('button', { name: 'Save', exact: true }).click();

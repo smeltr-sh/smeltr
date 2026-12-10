@@ -96,13 +96,13 @@
 <style>
   .field-row {
     display: grid;
-    grid-template-columns: minmax(4rem, 1fr) minmax(0, 10.75rem) minmax(1.6rem, auto);
+    grid-template-columns: minmax(4rem, 1fr) minmax(0, 11.5rem) minmax(1.6rem, auto);
     align-items: center;
     gap: 0.4rem;
   }
 
   .field-row.numbered {
-    grid-template-columns: 1.3rem minmax(4rem, 1fr) minmax(0, 10.75rem) minmax(1.6rem, auto);
+    grid-template-columns: 1.3rem minmax(4rem, 1fr) minmax(0, 11.5rem) minmax(1.6rem, auto);
   }
 
   .number {
