@@ -7,7 +7,7 @@
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
 //! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`, as `parquet::narrows` says) is written as
-//! that type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
+//! that type; an `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
 //! column in the table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
@@ -39,6 +39,9 @@ pub(crate) struct Evolution {
     pub(crate) last_column_id: i32,
     /// The columns of the table that `schema` adds, by their paths. When any, a commit sets `schema`.
     pub(crate) changed: Vec<String>,
+    /// The table's `unknown` columns that `schema` gives the record's type, by their paths. When any, a commit sets
+    /// `schema`.
+    pub(crate) typed: Vec<String>,
 }
 
 /// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
@@ -71,6 +74,7 @@ pub(crate) fn table_schema(
                 last: 0,
                 version,
                 added: Vec::new(),
+                typed: Vec::new(),
             };
             let fields = ids.fresh_fields(&columns);
             Ok(Evolution {
@@ -82,6 +86,7 @@ pub(crate) fn table_schema(
                 },
                 last_column_id: ids.last,
                 changed: Vec::new(),
+                typed: Vec::new(),
             })
         }
         Some(current) => {
@@ -89,17 +94,19 @@ pub(crate) fn table_schema(
                 last: last_column_id,
                 version,
                 added: Vec::new(),
+                typed: Vec::new(),
             };
             let fields = ids.evolve_fields(&current.fields, &columns, "")?;
             Ok(Evolution {
                 schema: Schema {
                     kind: StructTag,
-                    schema_id: current.schema_id + i32::from(!ids.added.is_empty()),
+                    schema_id: current.schema_id + i32::from(!ids.added.is_empty() || !ids.typed.is_empty()),
                     identifier_field_ids: current.identifier_field_ids.clone(),
                     fields,
                 },
                 last_column_id: ids.last,
                 changed: ids.added,
+                typed: ids.typed,
             })
         }
     }
@@ -505,6 +512,8 @@ struct Ids {
     version: u8,
     /// The paths of the columns `evolve_fields` added.
     added: Vec<String>,
+    /// The paths of the `unknown` columns `evolve_type` gave the record's type.
+    typed: Vec<String>,
 }
 
 impl Ids {
@@ -612,6 +621,12 @@ impl Ids {
                 ..l.clone()
             })),
             (Type::Primitive(Primitive::Other(name)), DataType::Variant) if name == "variant" => Ok(table.clone()),
+            // An `unknown` column may be promoted to any type in format version 3 and later
+            // (https://iceberg.apache.org/spec/#schema-evolution).
+            (Type::Primitive(Primitive::Other(name)), t) if name == "unknown" => {
+                self.typed.push(path.to_string());
+                Ok(self.fresh_type(t))
+            }
             (Type::Primitive(p), t)
                 if !matches!(t, DataType::Array(_) | DataType::Struct(..))
                     && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to))) =>
@@ -776,6 +791,79 @@ mod tests {
         assert!(again.changed.is_empty());
         assert_eq!(again.last_column_id, first.last_column_id);
         assert_eq!(again.schema, first.schema);
+    }
+
+    #[test]
+    fn an_unknown_column_takes_the_records_type_keeping_its_id() {
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
+            .unwrap()
+            .schema;
+        table
+            .fields
+            .push(field(20, "u", prim(Primitive::Other("unknown".into()))));
+        table
+            .fields
+            .push(field(21, "o", prim(Primitive::Other("unknown".into()))));
+        let mut fields = vec![
+            ("u".to_string(), DataType::Str),
+            ("o".to_string(), st(&[("x", DataType::I64)], false)),
+        ];
+        let DataType::Struct(own, _) = record() else {
+            unreachable!("the record is a struct")
+        };
+        fields.splice(0..0, own);
+        let e = table_schema(
+            &DataType::Struct(fields, false),
+            &OtherKeys::default(),
+            Some(&table),
+            21,
+            3,
+        )
+        .unwrap();
+        assert!(e.changed.is_empty());
+        assert_eq!(e.typed, ["u", "o"]);
+        assert_eq!(e.schema.schema_id, table.schema_id + 1);
+        let u = e.schema.fields.iter().find(|f| f.name == "u").unwrap();
+        assert_eq!((u.id, &u.field_type), (20, &prim(Primitive::String)));
+        // A struct's fields take new ids.
+        let o = e.schema.fields.iter().find(|f| f.name == "o").unwrap();
+        assert_eq!(o.id, 21);
+        assert_eq!(o.field_type, strukt(vec![field(22, "x", prim(Primitive::Long))]));
+        assert_eq!(e.last_column_id, 22);
+
+        // The same holds in a struct and as a list's element; a field that never holds a value leaves the column
+        // `unknown`.
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 3)
+            .unwrap()
+            .schema;
+        let Type::Struct(http) = &mut table.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        http.fields
+            .push(field(20, "u", prim(Primitive::Other("unknown".into()))));
+        http.fields
+            .push(field(21, "n", prim(Primitive::Other("unknown".into()))));
+        table
+            .fields
+            .push(field(22, "l", list(23, prim(Primitive::Other("unknown".into())))));
+        let wider = st(
+            &[
+                ("http", st(&[("u", DataType::Bool), ("n", DataType::Null)], false)),
+                ("l", arr(DataType::F64)),
+            ],
+            false,
+        );
+        let e = table_schema(&wider, &OtherKeys::default(), Some(&table), 23, 3).unwrap();
+        assert_eq!(e.typed, ["http.u", "l[]"]);
+        let Type::Struct(http) = &e.schema.fields[1].field_type else {
+            panic!("http is a struct")
+        };
+        assert_eq!(http.fields[2].field_type, prim(Primitive::Boolean));
+        assert_eq!(http.fields[3].field_type, prim(Primitive::Other("unknown".into())));
+        assert_eq!(
+            e.schema.fields.last().unwrap().field_type,
+            list(23, prim(Primitive::Double))
+        );
     }
 
     #[test]
