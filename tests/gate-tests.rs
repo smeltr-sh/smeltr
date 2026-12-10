@@ -1905,8 +1905,16 @@ fn deploy_something(leader: &Leader, op: &Operator) {
     assert_eq!(status, 200, "{opened}");
     assert_eq!(opened["ok"], serde_json::Value::Bool(true), "{opened}");
 
-    let (status, deployed) = leader.post_as(op, "/api/branches/work/deploy", serde_json::json!({}));
-    assert_eq!(status, 200, "{deployed}");
+    // With no body, as scripts sent it before the deploy took one.
+    let deployed = ureq::post(format!("{}/api/branches/work/deploy", leader.base))
+        .header("origin", &leader.origin)
+        .header("cookie", &op.session.cookie)
+        .header("x-smeltr-csrf", &op.session.csrf)
+        .send_empty()
+        .expect("the deploy was answered")
+        .into_body()
+        .read_json::<serde_json::Value>()
+        .expect("the deploy answered JSON");
     assert_eq!(deployed["ok"], serde_json::Value::Bool(true), "{deployed}");
 }
 

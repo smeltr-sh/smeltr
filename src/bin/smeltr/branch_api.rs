@@ -883,8 +883,9 @@ pub async fn deploy_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
-    Json(req): Json<DeployChangeRequest>,
+    body: Option<Json<DeployChangeRequest>>,
 ) -> Response {
+    let confirm = body.is_some_and(|Json(b)| b.confirm);
     // Held until the deploy is done, so a remote saved meanwhile waits for it rather than following over it.
     let syncing = state.remote.clone();
     let _turn = syncing.turn.lock().await;
@@ -893,9 +894,7 @@ pub async fn deploy_change(
             let data_dir = leader_data_dir();
             // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
             let tip = judged_tip(&access, &data_dir, &branch)?;
-            if !req.confirm
-                && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?)
-            {
+            if !confirm && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?) {
                 return Ok(refused);
             }
             let deployed = match smeltr::leader::remote::configured(state.store.as_ref())? {
@@ -1083,7 +1082,8 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
 
 #[derive(serde::Deserialize)]
 pub struct DeployChangeRequest {
-    /// Approve it even if a group does not load there. The workers in that group refuse it and keep what they run.
+    /// Approve it even if a group does not load there, or reads a consumer group another group reads from a different
+    /// start. The workers in a group that does not load refuse it and keep what they run.
     #[serde(default)]
     confirm: bool,
 }
@@ -1091,7 +1091,8 @@ pub struct DeployChangeRequest {
 #[derive(serde::Deserialize)]
 pub struct DeployCommitRequest {
     commit: String,
-    /// Deploy it even if a group does not load there. The workers in that group refuse it and keep what they run.
+    /// Deploy it even if a group does not load there, or reads a consumer group another group reads from a different
+    /// start. The workers in a group that does not load refuse it and keep what they run.
     #[serde(default)]
     confirm: bool,
 }
@@ -1155,7 +1156,9 @@ fn deploy_question(commit: &str, problems: git::DeployProblems) -> Option<Envelo
     let short = git::short(commit);
     let named = |broken: &[git::GroupProblem]| {
         let mut groups: Vec<String> = broken.iter().map(|p| format!("{:?}", p.group)).collect();
-        // A group named for more than one source is named once.
+        // A group named for more than one source is named once. A group's sources' problems come together, as
+        // `check_shared_group_starts` walks one group's sources after another, so `dedup` finds each repeat beside the
+        // last.
         groups.dedup();
         let one = groups.len() == 1;
         (if one { "group" } else { "groups" }, groups.join(", "), one)

@@ -894,7 +894,8 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
         }
     };
     let named = |prefix: &str, raw: &RawBundle| -> Vec<config_file::ValidationError> {
-        (raw.unreadable.iter())
+        raw.unreadable
+            .iter()
             .map(|(path, message)| format!("{prefix}/{path}: {message}").into())
             .collect()
     };

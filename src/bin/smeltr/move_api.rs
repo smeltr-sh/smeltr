@@ -167,7 +167,8 @@ pub(crate) fn move_between(
     };
     if go == Go::List {
         // What the move would add to the bundles it reaches, as the save would answer it.
-        let added = (edits.iter())
+        let added = edits
+            .iter()
             .flat_map(|(_, added)| added.iter().map(ApiError::from_validation))
             .collect();
         return Envelope::with(answer, StatusCode::OK, added);

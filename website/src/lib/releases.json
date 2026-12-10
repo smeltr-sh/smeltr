@@ -354,7 +354,7 @@
             "prs": [1469]
           },
           {
-            "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run.",
+            "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run. Approve & deploy and History also ask first when groups read one consumer group from different starts.",
             "prs": [1469]
           },
           {
