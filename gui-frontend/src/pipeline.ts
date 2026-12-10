@@ -59,7 +59,11 @@ export const NESTED_TYPE_GROUPS: TypeKey[][] = [
 /** A declared field's picker, one group per run between separators. `skip` is a CSV column's or a key-value key's
  * alone: a parser that skips. */
 export function declaredTypeGroups(skips: boolean): TypeKey[][] {
-  const groups: TypeKey[][] = [[...PICKED_NAMED, 'datetime'], ...NESTED_TYPE_GROUPS.slice(1)];
+  const groups: TypeKey[][] = [
+    [...PICKED_NAMED, 'datetime'],
+    ARRAYS_OF_NAMED,
+    ['object', 'array of objects', 'array of arrays'],
+  ];
   return skips ? [...groups, ['skip']] : groups;
 }
 
