@@ -618,7 +618,8 @@ impl Ids {
                 ..l.clone()
             })),
             (Type::Primitive(Primitive::Other(name)), DataType::Variant) if name == "variant" => Ok(table.clone()),
-            // An `unknown` column may be promoted to any type (https://iceberg.apache.org/spec/#schema-evolution).
+            // An `unknown` column may be promoted to any type in format version 3 and later
+            // (https://iceberg.apache.org/spec/#schema-evolution).
             (Type::Primitive(Primitive::Other(name)), t) if name == "unknown" => {
                 self.typed.push(path.to_string());
                 Ok(self.fresh_type(t))

@@ -68,11 +68,11 @@ const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
 /// shortest life is 15 minutes.
 const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 
-/// Why a table whose `unknown` columns at `paths` the record writes is refused with `evolve schema` off.
+/// Returns why the table is refused: the record writes its `unknown` columns at `paths`, and `evolve schema` is off.
 fn not_typed(paths: &[String]) -> String {
     format!(
-        "the table's columns {} are `unknown`, and the record writes them. `evolve schema` is off, so remove those \
-         fields from the pipeline, give the columns a type in the table, or turn on `evolve schema`",
+        "the table's `unknown` columns the record writes: {}. `evolve schema` is off, so remove those fields from the \
+         pipeline, give the columns a type in the table, or turn on `evolve schema`",
         paths.join(", ")
     )
 }
@@ -1782,7 +1782,11 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed, &record) else {
             panic!("an unknown column the record writes must be refused with evolve schema off");
         };
-        assert!(e.message.contains("the table's columns u are `unknown`"), "{e}");
+        assert!(
+            e.message
+                .contains("the table's `unknown` columns the record writes: u."),
+            "{e}"
+        );
         assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 1);
 
         open(&mut client(&url), "d", &config, &record).unwrap();
