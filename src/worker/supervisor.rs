@@ -37,9 +37,9 @@ const IDLE_POLL: Duration = Duration::from_millis(250);
 const REDEPLOY_RETRY_MIN: Duration = Duration::from_secs(1);
 const REDEPLOY_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// How long a target may go on being refused before the refusal is a warning. Long enough for a secret version a commit
+/// How long a target may go on being refused before the refusal is an error. Long enough for a secret version a commit
 /// names to reach this worker, which a rotation races.
-const REFUSAL_WARN_AFTER: Duration = Duration::from_secs(30);
+const REFUSAL_ERROR_AFTER: Duration = Duration::from_secs(30);
 
 /// What a worker is, apart from whatever it happens to be running.
 ///
@@ -417,7 +417,7 @@ struct Schedule {
     retry_at: Option<Instant>,
     failures: u32,
     /// When this target was first refused. A commit can name a secret version a moment before the version reaches
-    /// this worker, so a refusal is only worth a warning once it has lasted.
+    /// this worker, so a refusal is only worth an error once it has lasted.
     refused_since: Option<Instant>,
     incarnation: u64,
     /// The commit the last runtime that started was built from, and what it was built of. A commit that will
@@ -1668,12 +1668,12 @@ impl Supervisor {
             Ok(validated) => validated,
             Err(why) => {
                 let since = *s.refused_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= REFUSAL_WARN_AFTER {
-                    tracing::warn!(
+                if since.elapsed() >= REFUSAL_ERROR_AFTER {
+                    tracing::error!(
                         name: "commit_refused", target: "deploy",
                         subject = %target.commit,
                         error = %why,
-                        "a commit was fetched but will not run, so this worker keeps running what it has"
+                        "a commit was fetched but will not run"
                     );
                 } else {
                     tracing::debug!(
@@ -1881,7 +1881,7 @@ impl Supervisor {
                     name: "not_started", target: "processes",
                     subject = %target.commit,
                     error = %e,
-                    "could not start a runtime process, so this worker is running nothing"
+                    "could not start a runtime process"
                 );
                 self.note_failure(Some(&format!("could not start a runtime process: {e}")));
                 return Begun::Refused(vacant);
@@ -1893,11 +1893,11 @@ impl Supervisor {
                 return Begun::Started(handle);
             }
             if let Some(reason) = inbox.failed.lock().clone() {
-                tracing::warn!(
+                tracing::error!(
                     name: "commit_refused", target: "deploy",
                     subject = %target.commit,
                     error = %reason,
-                    "a commit was fetched but will not run, so this worker keeps running what it has"
+                    "a commit was fetched but will not run"
                 );
                 self.note_failure(Some(&reason));
                 // Ended even though it said so itself: a process that refused its target has still been started,
@@ -1913,7 +1913,7 @@ impl Supervisor {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        tracing::warn!(
+        tracing::error!(
             name: "not_ready", target: "processes",
             subject = %target.commit,
             budget = ?STARTUP_BUDGET,
@@ -3125,6 +3125,38 @@ mod tests {
             panic!("a client certificate cannot serve")
         };
         assert!(refused.contains("Extended Key Usage"), "{refused}");
+    }
+
+    /// A commit that will not run is an error once its refusal has lasted, and only debug before then: a secret
+    /// version it names may still be on its way.
+    #[test]
+    fn a_commit_that_will_not_run_says_so_at_error_once_its_refusal_has_lasted() {
+        let mut supervisor = supervisor_for(temp_dir("refused-commit"));
+        let dir = repo("refused-commit-repo");
+        write(&dir, "groups/g/system.json", r#"{"version":1}"#);
+        write(
+            &dir,
+            "groups/g/sources.json",
+            r#"[{"id":"syslog","type":"socketReceiver","framing":"syslog","port":1514,"allowFrom":["10.0.0.0/8"],"certificate":"rx"}]"#,
+        );
+        let target = Target {
+            generation: 1,
+            commit: commit(&dir, "a receiver serving a certificate this worker does not hold"),
+        };
+        supervisor.repo_dir = dir;
+        let refused_at = |s: &mut Schedule| {
+            let said = crate::logs::said(|| {
+                supervisor.attempt(Slot::Vacant(Vacant::at_startup()), s, &target);
+            });
+            said.into_iter()
+                .find(|(_, _, name, _)| name == "commit_refused")
+                .map(|(level, ..)| level)
+        };
+
+        let mut s = Schedule::default();
+        assert_eq!(refused_at(&mut s), Some(tracing::Level::DEBUG));
+        s.refused_since = Instant::now().checked_sub(REFUSAL_ERROR_AFTER);
+        assert_eq!(refused_at(&mut s), Some(tracing::Level::ERROR));
     }
 
     /// Discovery fetches only to learn something: not while the leader's answer names the commit already fetched,
