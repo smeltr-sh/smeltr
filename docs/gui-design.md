@@ -579,8 +579,8 @@ deploy.
 Every page that affects configuration is backed by the JSON file that is
 actually used. The JSON stays directly editable: every page has a raw sub-page
 showing that section's content. A save reads the current bundle fresh from
-the branch, applies the one change, and lands as long as the full error list
-does not get worse than it already was. Reading is lenient: a read returns
+the branch, applies the one change, lands, and answers the errors it added,
+which the page places on their fields. Reading is lenient: a read returns
 whatever individually parses, with an advisory error list, and is of a commit,
 so nothing can move under it. There is no in-memory copy of the bundle
 between requests. The files are the state.

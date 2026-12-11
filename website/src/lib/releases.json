@@ -123,7 +123,7 @@
             "prs": [1216]
           },
           {
-            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, does not load. Saving it shows an error on the step, and deploying it asks first. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
             "prs": [1234, 1235]
           },
           {
@@ -149,6 +149,10 @@
           {
             "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
             "prs": [1390]
+          },
+          {
+            "text": "With a git remote, the fleet now follows the remote's `main` even when a worker group does not load there. That group's workers keep running what they ran, and the leader raises the \"Deployed config does not load\" warning. Before, the whole fleet stayed where it was, and the leader raised \"Remote not followed\".",
+            "prs": [1469]
           }
         ]
       },
@@ -329,11 +333,11 @@
             "prs": [1392]
           },
           {
-            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table now shows an error on the destination when it is saved. Before, nothing said so until it was deployed, and each worker refused it and kept running the configuration it ran before.",
             "prs": [1385]
           },
           {
-            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. The save shows an error on `partitionBy` when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, it also shows an error when a transform does not fit the field's type. For Delta, it also shows an error when the field is `bytes`. Before, this was refused only when the destination created its table.",
             "prs": [1388]
           },
           {
@@ -353,6 +357,14 @@
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "A save that breaks the configuration is now saved, and shows what it broke on the fields it is about. Before, it was refused.",
+            "prs": [1469]
+          },
+          {
+            "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run. Approve & deploy and History also ask first when groups read one consumer group from different starts.",
+            "prs": [1469]
+          },
           {
             "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
             "prs": [1351]

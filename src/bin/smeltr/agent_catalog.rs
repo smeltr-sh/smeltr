@@ -306,13 +306,13 @@ pub const CATALOG: &[Route] = &[
         method: "POST",
         path: "/api/branches/:name/deploy",
         what: "Approve and deploy: squash the branch onto main (or push to the remote), point the fleet at it, drop the branch. No query.",
-        body: "",
+        body: "{ confirm?: boolean (deploy even if a group does not load, or reads a consumer group another group reads from a different start) }",
     },
     Route {
         method: "POST",
         path: "/api/main/deploy",
         what: "Deploy a commit already in main's history (this is also rollback). No query.",
-        body: "{ commit: string, confirm?: boolean (deploy even if a group does not load) }",
+        body: "{ commit: string, confirm?: boolean (deploy even if a group does not load, or reads a consumer group another group reads from a different start) }",
     },
     // -- captures and samples --
     Route {

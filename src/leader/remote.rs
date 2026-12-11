@@ -184,14 +184,6 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
         git::follow(repo, &head).map_err(|e| refused(e.message))?;
         tracing::info!(name: "followed", target: "git", %from, to = %head, "main followed the remote");
     }
-    // Asked on every sync, not only the one that moved `main`: the fleet stays held until the remote mends it.
-    if let Some(why) = git::worse_than_running(repo, &head).map_err(|e| refused(e.message))?
-        && git::deployed(repo).as_deref() != Some(head.as_str())
-    {
-        return Err(refused(format!(
-            "{why}, so the fleet stays where it runs. Fix it on a branch and approve that, or release it from History"
-        )));
-    }
     Ok(Some(head))
 }
 
@@ -1777,46 +1769,18 @@ mod tests {
         assert_eq!(followed.author_id, None);
     }
 
-    /// `main` follows the host whatever it holds, so a fix can be approved on top of it; the fleet does not move onto
-    /// a group that stops loading, says why on every sync, and moves on with the host's fix.
+    /// `main` and the fleet follow the remote whatever it holds: where a group does not load, its workers refuse it
+    /// and warn, and a fix is approved on top of it.
     #[test]
-    fn a_commit_that_breaks_a_group_moves_main_and_holds_the_fleet() {
+    fn a_commit_that_breaks_a_group_is_followed_and_deployed() {
         let host = Host::start("refused-host");
-        let good = host.commit(&LOADS, "orders");
+        host.commit(&LOADS, "orders");
         let repo = leader("refused");
         sync(&repo, roots(), &host.remote()).unwrap();
         let bad = host.commit(&[("groups/standalone/sources.json", b"[{")], "break it");
-        for _ in 0..2 {
-            let (commit, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
-            assert_eq!(commit.as_deref(), Some(bad.as_str()));
-            assert!(why.contains("\"standalone\""), "{why}");
-            assert_eq!(git::main_head(&repo).as_deref(), Some(bad.as_str()));
-            assert_eq!(git::deployed(&repo).as_deref(), Some(good.as_str()));
-        }
-        let mended = host.commit(&LOADS, "mend it");
-        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(mended.clone())));
-        assert_eq!(git::deployed(&repo).as_deref(), Some(mended.as_str()));
-    }
-
-    /// A group already broken where the fleet runs does not stop the host's fix to another from being followed.
-    #[test]
-    fn a_fix_beside_a_group_already_broken_is_followed() {
-        let host = Host::start("beside-host");
-        host.commit(&LOADS, "orders");
-        let broken = host.commit(&[("groups/other/system.json", b"not json")], "a broken group");
-        let repo = leader("beside");
-        sync(&repo, roots(), &host.remote()).unwrap_err();
-        git::deploy_commit(data_dir(&repo), &broken, &Actor::system()).unwrap();
-
-        let fix = host.commit(
-            &[(
-                "groups/standalone/pipelines/orders.json",
-                br#"{"id":"orders","name":"orders v2","steps":[]}"#,
-            )],
-            "fix standalone",
-        );
-        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(fix.clone())));
-        assert_eq!(git::deployed(&repo).as_deref(), Some(fix.as_str()));
+        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(bad.clone())));
+        assert_eq!(git::main_head(&repo).as_deref(), Some(bad.as_str()));
+        assert_eq!(git::deployed(&repo).as_deref(), Some(bad.as_str()));
     }
 
     #[test]
@@ -3099,12 +3063,14 @@ mod tests {
         );
         assert_eq!(git::main_head(&repo).as_deref(), Some(commit.as_str()));
 
-        // A commit that does not load is a warning until a sync succeeds.
-        host.commit(&[("groups/standalone/sources.json", b"[{")], "break it");
+        // A remote that cannot be reached is a warning until a sync succeeds.
+        let unreachable = "http://127.0.0.1:9/nothing.git";
         assert!(
-            post_sync(State(state.clone()), None).await.succeeded(),
-            "a sync that reached the remote answers"
+            put_settings(State(state.clone()), None, put(unreachable, Some(TOKEN), 0))
+                .await
+                .succeeded()
         );
+        post_sync(State(state.clone()), None).await;
         let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
             warnings
@@ -3113,10 +3079,14 @@ mod tests {
             "{warnings:?}"
         );
 
-        // Mended on the host: the warning clears on the next sync.
-        let mended = host.commit(&LOADS, "mend it");
+        // Reached again: the warning clears on the next sync.
+        assert!(
+            put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
+                .await
+                .succeeded()
+        );
         let synced = post_sync(State(state.clone()), None).await.body.settings.unwrap().sync;
-        assert_eq!((synced.remote_head, synced.failure), (Some(mended), None));
+        assert_eq!((synced.remote_head, synced.failure), (Some(commit), None));
 
         // Saving with no token keeps the stored one for the same URL, and forgets it for another.
         assert!(

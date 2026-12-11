@@ -2009,20 +2009,57 @@ fn delete_change(repo_path: &Path, branch: &str) -> Result<(), GitError> {
 mod merge;
 pub use merge::{BringCurrent, BroughtCurrent, Choices, Conflict, Conflicts, Pick, bring_current};
 
-/// Every group in `tree` that does not load, and why, in the tree's order. Empty when every group it holds runs.
-///
-/// Every group, not only the one being edited: a merge or a deploy carries whatever else moved on `main`, and a
-/// bundle that will not load is one no worker in that group can run. A caller that refuses names the first and says
-/// what did not happen as a result, because that differs -- a merge leaves the branch alone, a deploy leaves `main`
-/// alone.
-fn groups_that_do_not_load(repo_path: &Path, tree: &str) -> Result<Vec<(String, String)>, GitError> {
-    Ok(super::tree::groups_at(repo_path, tree)?
+/// What deploying a tree would put in question, group by group, each with why. It covers every group, not only the
+/// one being edited, since a deploy carries whatever else moved on `main`.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployProblems {
+    /// Each group whose bundle does not load, in the tree's order. No worker in it can run the tree.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub does_not_load: Vec<GroupProblem>,
+    /// Each group with a source that reads a consumer group another group reads from a different start
+    /// (`config_file::check_shared_group_starts`). Its workers run the tree, and each deploy of one group moves the
+    /// shared partitions to its own start, away from the other's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub start_clashes: Vec<GroupProblem>,
+}
+
+/// A group a deploy has a problem with, and why.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GroupProblem {
+    pub group: String,
+    pub why: String,
+}
+
+impl DeployProblems {
+    pub fn is_empty(&self) -> bool {
+        self.does_not_load.is_empty() && self.start_clashes.is_empty()
+    }
+}
+
+/// Returns what deploying `tree` would put in question, or `Err` when its groups cannot be read.
+pub fn problems_at(repo_path: &Path, tree: &str) -> Result<DeployProblems, GitError> {
+    let (mut does_not_load, mut loaded) = (Vec::new(), Vec::new());
+    for group in super::tree::groups_at(repo_path, tree)? {
+        match super::tree::load_group_at(repo_path, tree, &group) {
+            Ok(system) => loaded.push((group, system.topology)),
+            Err(e) => does_not_load.push(GroupProblem {
+                group,
+                why: e.to_string(),
+            }),
+        }
+    }
+    let start_clashes = crate::config_file::check_shared_group_starts(&loaded)
         .into_iter()
-        .filter_map(|group| {
-            let why = super::tree::load_group_at(repo_path, tree, &group).err()?.to_string();
-            Some((group, why))
+        .map(|(group, e)| GroupProblem {
+            group,
+            why: e.to_string(),
         })
-        .collect())
+        .collect();
+    Ok(DeployProblems {
+        does_not_load,
+        start_clashes,
+    })
 }
 
 /// A commit id cut to the length a person reads it at.
@@ -2139,14 +2176,6 @@ pub(crate) fn squash_change_from(
         )));
     }
 
-    // What the fleet runs has to run. A branch can hold a commit smeltr did not make (design doc, Config plane), and
-    // two changes that each loaded alone can still leave `main` naming what the other removed.
-    if let Some(why) = worse_than_running(&repo, &tree)? {
-        return Err(GitError::conflict(format!(
-            "deploying {branch:?} would break what runs: {why}. Nothing was deployed"
-        )));
-    }
-
     // The squash is the only commit that survives: the branch and everything authored on it goes below. So it
     // carries both people -- the author in git's own author field, where `git log` and every tool that reads one
     // will find them, and the deployer in a trailer. An author who deploys their own change is both, and the
@@ -2220,7 +2249,7 @@ pub fn check_commit_id(commit: &str) -> Result<(), GitError> {
 /// history of what was written (W7).
 ///
 /// Nothing is checked about what `commit` holds: a way back has to stay open when the way back is broken too.
-/// [`deploying_would_not_load`] is the check a caller asks first.
+/// [`deploying_problems`] is the check a caller asks first.
 pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<String, GitError> {
     let repo = repo_path(data_dir);
     check_deployable(&repo, commit)?;
@@ -2243,12 +2272,12 @@ pub fn deploy_commit(data_dir: &Path, commit: &str, author: &Actor) -> Result<St
     Ok(target.to_string())
 }
 
-/// Every group that would not load if `commit` were deployed with [`deploy_commit`], and why. A commit
-/// [`deploy_commit`] would refuse anyway is refused here the same way.
-pub fn deploying_would_not_load(data_dir: &Path, commit: &str) -> Result<Vec<(String, String)>, GitError> {
+/// What deploying `commit` with [`deploy_commit`] would put in question. A commit [`deploy_commit`] would refuse anyway is refused
+/// here the same way.
+pub fn deploying_problems(data_dir: &Path, commit: &str) -> Result<DeployProblems, GitError> {
     let repo = repo_path(data_dir);
     check_deployable(&repo, commit)?;
-    groups_that_do_not_load(&repo, commit)
+    problems_at(&repo, commit)
 }
 
 fn check_deployable(repo: &Path, commit: &str) -> Result<(), GitError> {
@@ -2267,20 +2296,6 @@ fn check_deployable(repo: &Path, commit: &str) -> Result<(), GitError> {
 // differ only while a rollback holds the fleet behind `main`'s head. Every move of the pointer adds a marker to
 // [`DEPLOY_LOG_REF`], the same kind of marker chain a change keeps, so who moved it and when is the leader's own
 // record and never a claim a pushed commit could make.
-
-/// Why the fleet does not run `commit` once `main` is there: the first group that does not load at `commit` but does
-/// where the fleet runs, or is not there at all. `None` when deploying it would break nothing that runs now. The rule
-/// Approve keeps, so a fix to one group lands while another is still broken.
-pub(crate) fn worse_than_running(repo_path: &Path, commit: &str) -> Result<Option<String>, GitError> {
-    let broken_now = match deployed(repo_path) {
-        Some(running) => groups_that_do_not_load(repo_path, &running)?,
-        None => Vec::new(),
-    };
-    Ok(groups_that_do_not_load(repo_path, commit)?
-        .into_iter()
-        .find(|(group, _)| !broken_now.iter().any(|(was, _)| was == group))
-        .map(|(group, why)| format!("worker group {group:?} does not load at {}: {why}", short(commit))))
-}
 
 /// What the leader knows of each branch on the remote it follows, under this prefix: `main` as last fetched, and every
 /// other branch as last pushed (`leader::remote`). Hidden from workers.
@@ -2490,13 +2505,12 @@ fn swap_edit(
 
 /// Move `main` to `commit`, the remote's `main` as just fetched. Any commit is followed, not only one that descends
 /// from `main`: the remote owns `main`, and a force-push there is followed too, so that a fix can always be approved
-/// on top of it. The fleet moves with `main` unless a rollback holds it, or `commit` is [`worse_than_running`]; then
-/// it stays where it was.
+/// on top of it. The fleet moves with `main` unless a rollback holds it; then it stays where it was. The fleet moves to
+/// `commit` even for a group that does not load there: its workers refuse it, keep what they run, and warn.
 ///
 /// Every lookup file `commit` names must already be in the store; the caller fetches them first.
 pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
     let short = short(commit);
-    let worse = worse_than_running(repo_path, commit)?.is_some();
     let git = open(repo_path)?;
     let new = resolve(&git, commit)?;
     let head = main_head(repo_path).map(|head| resolve(&git, &head)).transpose()?;
@@ -2506,21 +2520,17 @@ pub(crate) fn follow(repo_path: &Path, commit: &str) -> Result<(), GitError> {
             "{MAIN_BRANCH} moved while {short} was being followed -- the next sync tries again"
         ))
     };
-    let main = match head {
-        Some(head) => Main::MovesFrom(head),
-        None => Main::Created,
-    };
-    // A fleet held only because the last `main` was worse moves on with the next one that is not.
-    if !worse && (running.is_none() || running == head || !rolled_back(&git)) {
-        let subject = format!("Follow the remote's {MAIN_BRANCH} to {short}");
-        return deploy_in(&git, new, running, main, &subject, false, &Actor::system()).map_err(moved);
+    match running.filter(|held| Some(*held) != head && rolled_back(&git)) {
+        Some(held) => move_main_under(&git, new, head, held).map_err(moved),
+        None => {
+            let main = match head {
+                Some(head) => Main::MovesFrom(head),
+                None => Main::Created,
+            };
+            let subject = format!("Follow the remote's {MAIN_BRANCH} to {short}");
+            deploy_in(&git, new, running, main, &subject, false, &Actor::system()).map_err(moved)
+        }
     }
-    let Some(held) = running else {
-        return Err(GitError::failed(format!(
-            "the remote's {MAIN_BRANCH} at {short} does not load, and nothing is deployed yet to hold the fleet on"
-        )));
-    };
-    move_main_under(&git, new, head, held).map_err(moved)
 }
 
 /// Move `main` from `head` to `new` and leave the fleet on `held`. The pointer is part of the swap, unmoved, so a
@@ -2568,8 +2578,7 @@ pub struct Hold {
     /// Who moved the fleet there, and when, unix seconds.
     pub by: Actor,
     pub since: i64,
-    /// A rollback put it there, so only a release ends it. Otherwise `main`'s head would break what runs, and the
-    /// fleet moves on with the first `main` that does not.
+    /// A rollback put it there, so only a release ends it. Otherwise the next `main` followed moves it.
     pub rolled_back: bool,
 }
 
@@ -5050,18 +5059,17 @@ mod tests {
         save(data, branch, &borrowed, message)
     }
 
-    /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so what a deploy
-    /// puts in front of live
-    /// data is checked at the deploy rather than trusted from the save.
+    /// A commit can reach a branch some way smeltr did not write it (design doc, Config plane), so a deploy's caller
+    /// asks what does not load at what it deploys, and the deploy goes ahead once its caller has asked.
     #[test]
-    fn deploying_a_branch_that_does_not_load_is_refused() {
+    fn a_branch_that_does_not_load_is_named_and_still_deploys() {
         let data = temp_dir("deploy-broken");
         let repo = repo_path(&data);
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
 
         // The branch routes to a pipeline it does not carry.
         create_branch(&data, "work").unwrap();
-        put(
+        let tip = put(
             &data,
             "work",
             &[(
@@ -5072,47 +5080,40 @@ mod tests {
         );
         open_change(&repo, "work", "Route to gone", "", &Actor::system()).unwrap();
 
-        let before = main_head(&repo).unwrap();
-        let err = deploy_change(&data, "work", &Actor::system()).expect_err("it would not run");
-        assert!(err.to_string().contains("west"), "it names the group: {err}");
-        assert!(err.to_string().contains("Nothing was deployed"), "{err}");
-        assert_eq!(main_head(&repo).as_deref(), Some(before.as_str()), "main unmoved");
-        assert!(branch_exists(&repo, "work").unwrap(), "and the branch is still there");
+        let broken = problems_at(&repo, &tip).unwrap().does_not_load;
+        assert_eq!(broken.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["west"]);
+        let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("asked, it deploys");
+        assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
         std::fs::remove_dir_all(&data).ok();
     }
 
-    /// A group already broken where the fleet runs is not made worse by a change that leaves it so: refusing would
-    /// make the fix to every other group wait on it.
+    /// Two groups that read one consumer group from different starts each load alone, so they are a start clash and
+    /// not a group that does not load, and only the later is named.
     #[test]
-    fn a_fix_to_one_group_deploys_while_another_is_still_broken() {
-        let data = temp_dir("deploy-beside-broken");
+    fn a_group_reading_a_shared_consumer_group_from_another_start_is_a_start_clash() {
+        let data = temp_dir("deploy-starts");
         let repo = repo_path(&data);
-        put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
-        save(
-            &data,
-            MAIN_BRANCH,
-            &[("groups/east/system.json", "not json")],
-            "a broken east",
-        );
-        deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
-
-        create_branch(&data, "work").unwrap();
-        put(&data, "work", &west("shipping"), "west runs shipping");
-        open_change(&repo, "work", "Shipping", "", &Actor::system()).unwrap();
-        let deployed_now = deploy_change(&data, "work", &Actor::system()).expect("east was broken already");
-        assert_eq!(deployed(&repo).as_deref(), Some(deployed_now.as_str()));
-
-        // A group that is new, or loads where the fleet runs, is still refused when the change breaks it.
-        create_branch(&data, "more").unwrap();
-        save(
-            &data,
-            "more",
-            &[("groups/north/system.json", "not json")],
-            "a broken north",
-        );
-        open_change(&repo, "more", "North", "", &Actor::system()).unwrap();
-        let err = deploy_change(&data, "more", &Actor::system()).expect_err("north is new and broken");
-        assert!(err.to_string().contains("north"), "{err}");
+        let reader = |group: &str, start: &str| {
+            [
+                (format!("groups/{group}/system.json"), r#"{"version":1}"#.to_string()),
+                (
+                    format!("groups/{group}/sources.json"),
+                    format!(
+                        r#"[{{"id":"k","type":"kafka","brokers":"127.0.0.1:9","topics":["t"],"groupId":"g","start":{{"type":"{start}"}}}}]"#
+                    ),
+                ),
+            ]
+        };
+        let files = [reader("east", "earliest"), reader("west", "latest")].concat();
+        let tip = put(&data, MAIN_BRANCH, &files, "two readers");
+        let DeployProblems {
+            does_not_load,
+            start_clashes,
+        } = problems_at(&repo, &tip).unwrap();
+        assert!(does_not_load.is_empty(), "{does_not_load:?}");
+        assert_eq!(start_clashes.len(), 1, "{start_clashes:?}");
+        assert_eq!(start_clashes[0].group, "west");
+        assert!(start_clashes[0].why.contains("different starts"), "{start_clashes:?}");
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -5227,11 +5228,11 @@ mod tests {
         put(&data, MAIN_BRANCH, &west("orders"), "a bundle for west");
         deploy_commit(&data, &main_head(&repo).unwrap(), &Actor::system()).unwrap();
 
-        let named = deploying_would_not_load(&data, &broken).unwrap();
+        let named = deploying_problems(&data, &broken).unwrap().does_not_load;
         assert_eq!(named.len(), 1, "{named:?}");
-        assert_eq!(named[0].0, "east");
+        assert_eq!(named[0].group, "east");
         assert!(
-            deploying_would_not_load(&data, "nonsense").is_err(),
+            deploying_problems(&data, "nonsense").is_err(),
             "refused as deploy_commit refuses it"
         );
         assert_eq!(deploy_commit(&data, &broken, &Actor::system()).unwrap(), broken);

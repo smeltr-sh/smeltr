@@ -59,10 +59,15 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
+    validated_at(file, declared_at).err().unwrap_or_default()
+}
+
+/// Returns the topology `file` resolves to, or every problem that stops it.
+pub fn validated_at(file: FileConfig, declared_at: &DeclaredAt) -> Result<TopologyConfig, Vec<ValidationError>> {
     match super::validate(file, declared_at) {
-        Ok(_) => Vec::new(),
-        Err(LoadError::Validation(errs)) => errs,
-        Err(e) => vec![e.to_string().into()],
+        Ok(system) => Ok(system.topology),
+        Err(LoadError::Validation(errs)) => Err(errs),
+        Err(e) => Err(vec![e.to_string().into()]),
     }
 }
 
@@ -654,8 +659,9 @@ fn to_avro_read(kind: &SourceKindDto) -> Option<crate::io::settings::AvroRead> {
 /// Sources in two worker groups that read one topic in one consumer group on the same brokers share its committed
 /// offsets, and each commit carries the start it descends from (`io::kafka`). Given different starts, each deploy of
 /// one moves the partitions to its own start, away from the other's, so the pair is refused on the later group's
-/// source. `groups` are the merged bundles of every worker group, by name, with blank group ids filled with their own.
-pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<ValidationError> {
+/// source, and answered with that source's group. `groups` are the merged bundles of every worker group, by name,
+/// with blank group ids filled with their own.
+pub fn check_shared_group_starts(groups: &[(String, TopologyConfig)]) -> Vec<(String, ValidationError)> {
     let readers: Vec<(&str, &str, &KafkaSourceConfig)> = groups
         .iter()
         .flat_map(|(group, topology)| {
@@ -677,11 +683,13 @@ pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<Va
             .then_some((*other_group, *other_id))
         });
         if let Some((other_group, other_id)) = earlier {
-            ItemErrors::new(&mut errors, "sources", id).at("start").push(format!(
+            let mut error = Vec::new();
+            ItemErrors::new(&mut error, "sources", id).at("start").push(format!(
                 "Sources {id:?} in {group} and {other_id:?} in {other_group} share consumer group {:?} but have \
                  different starts. Give them the same start or separate consumer groups.",
                 kafka.group_id
             ));
+            errors.extend(error.into_iter().map(|e| (group.to_string(), e)));
         }
     }
     errors

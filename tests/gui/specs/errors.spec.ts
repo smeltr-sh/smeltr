@@ -34,11 +34,7 @@ test('a refused call stays in the error bar until the same call succeeds', async
   await expect(errorBar(admin)).toBeHidden();
 });
 
-test('a refused save links from the error bar to the step that holds its error', async ({
-  admin,
-  api,
-  leader,
-}) => {
+test('a save that broke a step links from the error bar to it', async ({ admin, api, leader }) => {
   await api.put('/api/areas/shared/pipelines/orders?branch=work', {
     id: 'orders',
     name: 'orders',
@@ -102,7 +98,7 @@ test('a failed deploy opens a popup, which stays in the error bar once dismissed
   await expect(errorBar(admin)).toContainText('the store could not be written');
 });
 
-test('a refused route is marked on its condition, which the error bar opens its card to', async ({
+test('a route a save broke is marked on its condition, which the error bar opens its card to', async ({
   admin,
   api,
   leader,
@@ -138,10 +134,8 @@ test('a refused route is marked on its condition, which the error bar opens its 
   await expect(condition).toBeHidden();
   await link.click();
   await expect(condition).toBeFocused();
-  // Not under the save bar.
-  const saveBar = await admin.locator('.save-bar').boundingBox();
-  const field = await condition.boundingBox();
-  expect(field!.y + field!.height).toBeLessThanOrEqual(saveBar!.y);
+  // The save landed, so no save bar is open to cover it.
+  await expect(condition).toBeInViewport();
 
   await condition.fill('true');
   await expect(condition).toHaveAttribute('aria-invalid', 'false');

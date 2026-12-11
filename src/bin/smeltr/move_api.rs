@@ -166,7 +166,12 @@ pub(crate) fn move_between(
         commit: None,
     };
     if go == Go::List {
-        return Envelope::ok(answer);
+        // What the move would add to the bundles it reaches, as the save would answer it.
+        let added = edits
+            .iter()
+            .flat_map(|(_, added)| added.iter().map(ApiError::from_validation))
+            .collect();
+        return Envelope::with(answer, StatusCode::OK, added);
     }
     let Some(edits) = edits else {
         let errors = answer.exceptions.iter().map(ApiError::new).collect();
@@ -175,10 +180,13 @@ pub(crate) fn move_between(
     let message = format!("move {} {} to {to_area}", describe(ask.part), ask.id);
     let saved = from.commit_move(edits, &message, author);
     match saved.body.commit() {
-        Some(commit) => Envelope::ok(MoveAnswer {
-            commit: Some(commit.to_string()),
-            ..answer
-        }),
+        Some(commit) => {
+            let moved = MoveAnswer {
+                commit: Some(commit.to_string()),
+                ..answer
+            };
+            Envelope::with(moved, StatusCode::OK, saved.errors)
+        }
         None => Envelope::with(answer, saved.status, saved.errors),
     }
 }

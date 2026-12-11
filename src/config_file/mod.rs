@@ -70,7 +70,7 @@ pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, desc
 pub use links::{Connections, Kind, Links, Object};
 pub use load::{
     BundleAt, DeclaredAt, ItemRef, LoadError, ValidationError, check_shared_group_starts, fill_default_group_ids,
-    load_str, load_str_at, sql_connection, to_byte, validation_errors, validation_errors_at,
+    load_str, load_str_at, sql_connection, to_byte, validated_at, validation_errors, validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
 pub(crate) use merge::{

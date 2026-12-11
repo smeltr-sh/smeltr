@@ -1279,14 +1279,17 @@ function failed(call: Call, e: unknown): unknown {
   return new Reported(errorMessage(e), { cause: e });
 }
 
-/** Reports what `answer` refused, or clears what `call` reported last. */
+/** Reports what `answer` refused, or what a change it made broke, or clears what `call` reported last. */
 function answered(call: Call, answer: unknown): void {
   const body = answer as Record<string, unknown> | null;
   const handled = HANDLED.some((field) => {
     const v = body?.[field];
     return Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null;
   });
-  if (body?.ok === false && Array.isArray(body.errors) && body.errors.length > 0 && !handled) {
+  // A save lands whatever it breaks, and answers what it broke beside the commit.
+  const changed = !SAFE.has(call.key.split(' ')[0]);
+  const shown = body?.ok === false || changed;
+  if (shown && Array.isArray(body?.errors) && body.errors.length > 0 && !handled) {
     errors.report(call, body.errors as ApiError[], body.errors as ApiError[]);
   } else {
     errors.cleared(call);
@@ -1297,7 +1300,7 @@ function answered(call: Call, answer: unknown): void {
  * both sides changed and groups a deploy would not load (each a question the
  * page asks), and a read that came back with files it could not read beside
  * the ones it could (`UnreadableFiles`). */
-const HANDLED = ['conflicts', 'doesNotLoad', 'config', 'samples', 'pipelines'];
+const HANDLED = ['conflicts', 'doesNotLoad', 'startClashes', 'config', 'samples', 'pipelines'];
 
 /** The session ended: the shell shows the sign-in screen, so no page shows it as an error. */
 class SignedOut extends Reported {}
@@ -5150,6 +5153,10 @@ export interface BranchMutationResult {
   /** Each group that would not load at the commit a deploy was asked for.
    * Nothing was deployed; `deployCommit` with `confirm` deploys it. */
   doesNotLoad?: { group: string; why: string }[];
+  /** Each group that reads a consumer group another group reads from a
+   * different start at the commit a deploy was asked for, and why. Nothing was
+   * deployed; `deployCommit` with `confirm` deploys it. */
+  startClashes?: { group: string; why: string }[];
 }
 
 /** A side of a merge: `main`, or the branch being brought current with it. */
@@ -5375,9 +5382,12 @@ export function reviewChange(
 }
 
 /** Approve: squash-merges onto `main` and deletes the branch. Merging is
- * deploying -- there is no separate deploy step (W5). */
-export function deployChange(branch: string): Promise<BranchMutationResult> {
-  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, undefined, 'severe');
+ * deploying -- there is no separate deploy step (W5). A deploy is
+ * answered with `doesNotLoad` when a group does not load it, and with
+ * `startClashes` when groups read one consumer group from different starts,
+ * unless `confirm`. */
+export function deployChange(branch: string, confirm = false): Promise<BranchMutationResult> {
+  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, { confirm }, 'severe');
 }
 
 /** Bring a change current with `main`, which a change behind it must be
@@ -5448,8 +5458,10 @@ export function history(limit?: number): Promise<HistoryResult> {
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and
- * nothing else (W7); deploying `main`'s head releases a hold. One where a
- * group does not load is refused with `doesNotLoad` unless `confirm`. */
+ * nothing else (W7); deploying `main`'s head releases a hold. A deploy is
+ * answered with `doesNotLoad` when a group does not load it, and with
+ * `startClashes` when groups read one consumer group from different starts,
+ * unless `confirm`. */
 export function deployCommit(commit: string, confirm = false): Promise<BranchMutationResult> {
   return post('/api/main/deploy', { commit, confirm }, 'severe');
 }

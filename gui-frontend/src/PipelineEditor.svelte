@@ -616,6 +616,25 @@
         steps: submittedSteps.map(stepToDto),
         ...(submittedProduces.length > 0 ? { produces: submittedProduces } : {}),
       });
+      // What a save refused, or broke although it was saved, is placed on the steps it concerns.
+      if (!res.conflict && res.errors.length > 0) {
+        saveErrors = res.errors;
+        const broken = id === savingId ? orderedStepErrors(steps, saveErrorsByStep) : [];
+        if (broken.length > 0) jumpToStepId = broken[0].step.id;
+        // The bar lists what no step takes, and links to each step that holds the rest.
+        errors.claim(
+          res.errors,
+          () =>
+            orderedStepErrors(steps, saveErrorsByStep).flatMap(({ step, messages }) =>
+              messages.map((message) => ({
+                where: stepSummary(step, pipelineNames),
+                message,
+                go: () => (jumpToStepId = step.id),
+              })),
+            ),
+          res.errors.filter((e) => !onAStep(e)),
+        );
+      }
       if (res.ok) {
         const savedFrom = pipelineId;
         loadedId = targetId;
@@ -640,23 +659,6 @@
         // Its own panel, which offers the retry this dialog could not.
         conflict = res.conflict;
         errors.shown(res.errors);
-      } else {
-        saveErrors = res.errors;
-        const broken = id === savingId ? orderedStepErrors(steps, saveErrorsByStep) : [];
-        if (broken.length > 0) jumpToStepId = broken[0].step.id;
-        // The bar lists what no step takes, and links to each step that holds the rest.
-        errors.claim(
-          res.errors,
-          () =>
-            orderedStepErrors(steps, saveErrorsByStep).flatMap(({ step, messages }) =>
-              messages.map((message) => ({
-                where: stepSummary(step, pipelineNames),
-                message,
-                go: () => (jumpToStepId = step.id),
-              })),
-            ),
-          res.errors.filter((e) => !onAStep(e)),
-        );
       }
       return false;
     } catch {

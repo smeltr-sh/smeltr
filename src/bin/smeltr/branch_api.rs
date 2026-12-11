@@ -448,16 +448,10 @@ pub struct BranchMutation {
     /// What bringing a branch current needs a side chosen for. Nothing was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     conflicts: Option<git::Conflicts>,
-    /// Each group that would not load at the commit a deploy was asked for. Nothing was deployed; the same request
-    /// with `confirm` deploys it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    does_not_load: Vec<NotLoading>,
-}
-
-#[derive(serde::Serialize)]
-pub struct NotLoading {
-    group: String,
-    why: String,
+    /// What the commit a deploy was asked for would put in question. Nothing was deployed; the same request with
+    /// `confirm` deploys it.
+    #[serde(flatten)]
+    problems: git::DeployProblems,
 }
 
 impl BranchMutation {
@@ -879,6 +873,9 @@ pub async fn review_change(
 /// not refused for it, live workers or not: one still heartbeating there loads an empty group, so it stops every
 /// pipeline and idles until someone moves it to another group or shuts it down.
 ///
+/// A change that a group does not load is answered with [`deploy_question`] unless `confirm`, as when deploying from
+/// History.
+///
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
 /// it, and is refused otherwise, the change being merged on the host.
 pub async fn deploy_change(
@@ -886,7 +883,9 @@ pub async fn deploy_change(
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
+    body: Option<Json<DeployChangeRequest>>,
 ) -> Response {
+    let confirm = body.is_some_and(|Json(b)| b.confirm);
     // Held until the deploy is done, so a remote saved meanwhile waits for it rather than following over it.
     let syncing = state.remote.clone();
     let _turn = syncing.turn.lock().await;
@@ -895,6 +894,9 @@ pub async fn deploy_change(
             let data_dir = leader_data_dir();
             // Here rather than before the turn, so what is judged is the change as it stands when it deploys.
             let tip = judged_tip(&access, &data_dir, &branch)?;
+            if !confirm && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?) {
+                return Ok(refused);
+            }
             let deployed = match smeltr::leader::remote::configured(state.store.as_ref())? {
                 None => git::deploy_change_at(&data_dir, &branch, &tip, &actor)?,
                 Some(remote) => {
@@ -1079,9 +1081,18 @@ fn seen_history(repo: &Path, access: &Access, limit: u32) -> Result<Vec<git::Com
 }
 
 #[derive(serde::Deserialize)]
+pub struct DeployChangeRequest {
+    /// Approve it even if a group does not load there, or reads a consumer group another group reads from a different
+    /// start. The workers in a group that does not load refuse it and keep what they run.
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(serde::Deserialize)]
 pub struct DeployCommitRequest {
     commit: String,
-    /// Deploy it even if a group does not load there. The workers in that group refuse it and keep what they run.
+    /// Deploy it even if a group does not load there, or reads a consumer group another group reads from a different
+    /// start. The workers in a group that does not load refuse it and keep what they run.
     #[serde(default)]
     confirm: bool,
 }
@@ -1102,11 +1113,10 @@ pub async fn deploy_commit(
             if let Some(why) = lacking_for_fleet(&access, &data_dir, &req.commit)? {
                 return Err(forbidden(&why));
             }
-            if !req.confirm {
-                let broken = git::deploying_would_not_load(&data_dir, &req.commit)?;
-                if !broken.is_empty() {
-                    return Ok(would_not_load(&req.commit, broken));
-                }
+            if !req.confirm
+                && let Some(refused) = deploy_question(&req.commit, git::deploying_problems(&data_dir, &req.commit)?)
+            {
+                return Ok(refused);
             }
             let deployed = git::deploy_commit(&data_dir, &req.commit, &actor)?;
             Ok(BranchMutation::done(Some(deployed)))
@@ -1138,27 +1148,44 @@ fn lacking_for_fleet(access: &Access, data_dir: &Path, commit: &str) -> Result<O
     ))
 }
 
-fn would_not_load(commit: &str, broken: Vec<(String, String)>) -> Envelope<BranchMutation> {
-    let groups: Vec<String> = broken.iter().map(|(group, _)| format!("{group:?}")).collect();
-    let message = format!(
-        "{} {} {} not load at {}, so {} workers would not start it. Nothing was deployed",
-        if groups.len() == 1 { "group" } else { "groups" },
-        groups.join(", "),
-        if groups.len() == 1 { "does" } else { "do" },
-        git::short(commit),
-        if groups.len() == 1 { "its" } else { "their" },
-    );
-    Envelope::with(
+/// Returns the answer that stops a deploy of `commit` when `problems` names any group, or `None` when it names none.
+fn deploy_question(commit: &str, problems: git::DeployProblems) -> Option<Envelope<BranchMutation>> {
+    if problems.is_empty() {
+        return None;
+    }
+    let short = git::short(commit);
+    let named = |broken: &[git::GroupProblem]| {
+        let mut groups: Vec<String> = broken.iter().map(|p| format!("{:?}", p.group)).collect();
+        // A group named for more than one source is named once. A group's sources' problems come together, as
+        // `check_shared_group_starts` walks one group's sources after another, so `dedup` finds each repeat beside the
+        // last.
+        groups.dedup();
+        let one = groups.len() == 1;
+        (if one { "group" } else { "groups" }, groups.join(", "), one)
+    };
+    let mut said = Vec::new();
+    if !problems.does_not_load.is_empty() {
+        let (noun, groups, one) = named(&problems.does_not_load);
+        said.push(format!(
+            "{noun} {groups} {} not load at {short}, so {} workers would not start it.",
+            if one { "does" } else { "do" },
+            if one { "its" } else { "their" },
+        ));
+    }
+    if !problems.start_clashes.is_empty() {
+        let (noun, groups, _) = named(&problems.start_clashes);
+        said.push(format!(
+            "At {short}, {noun} {groups} read a consumer group another group reads from a different start."
+        ));
+    }
+    Some(Envelope::with(
         BranchMutation {
-            does_not_load: broken
-                .into_iter()
-                .map(|(group, why)| NotLoading { group, why })
-                .collect(),
+            problems,
             ..Default::default()
         },
         StatusCode::CONFLICT,
-        vec![message.into()],
-    )
+        vec![format!("{} Nothing was deployed", said.join(" ")).into()],
+    ))
 }
 
 // -- GET /api/main/diff ---------------------------------------------------

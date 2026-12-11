@@ -19,11 +19,11 @@ object is keyed by a string id, unique in its scope.
 
 ## Validation
 
-One rule governs the plane: **a save or a deploy never makes the
-configuration worse than it was**. A save is refused, with a reason, when it
-adds an error; a deploy, when it leaves a group not loading that loads in the
-fleet now, or that is new. A person rolling back may confirm a deploy past
-that. Configuration moves in one direction,
+One rule governs the plane: **a problem is said as soon as it is known, and
+the person decides**. A save that adds an error lands and answers with the
+errors it added. Approving a change, or deploying a commit from History, where
+a group does not load asks the person to confirm first; the workers in that
+group refuse it and keep what they run. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
@@ -217,8 +217,8 @@ An import into a group is compared with what the group runs, `shared/` merged
 with its own, and cannot replace an object `shared/` holds: it keeps the one already there
 or renames the imported one beside it. A lookup table is compared by its file's
 content, not its file's name. It writes the imported objects as one save onto the importer's branch, in
-shared or the chosen group. The save is refused if it adds errors to the
-configuration; otherwise the change is reviewed and deployed like any other. An object identical to one already
+shared or the chosen group, and answers the errors it adds to the configuration, as any save does; the change
+is reviewed and deployed like any other. An object identical to one already
 there is not written again. An id the importing leader holds for a different
 object is a conflict, answered per object, as bringing a change current
 answers one: keep the imported object, keep the one already held, or rename the
@@ -226,7 +226,7 @@ imported one, which rewrites every reference to it inside the import. Each
 secret and certificate an imported source or destination names is matched to
 one the importing leader lists. The importer can leave out any object; one that
 an imported object uses must then already exist where it is imported, or the
-save is refused.
+save names what is missing.
 
 ## Kafka client settings
 
@@ -268,15 +268,15 @@ and admits by the authorities alone (`io::trust`). One shape for every
 connector, because a connector must not have to know that one kind of client
 reaches TLS through properties and another through a client the code builds.
 TLS a connector also answers by hand, or under a protocol that negotiates no
-TLS, is refused at save time: there is one place each answer comes from, and
+TLS, is an error at save time: there is one place each answer comes from, and
 configuration nothing reads is a lie about what is running.
 
 ## The GUI is sugar over the file, never a second copy
 
 Every page that changes configuration writes the file that is actually used,
-and every save is a commit on a branch. A save is accepted when the bundle's
-error list does not get worse, so a stale reference elsewhere never blocks an
-unrelated fix. The GUI's own design is in [`gui-design.md`](../gui-design.md).
+and every save is a commit on a branch. A save lands and answers only the
+errors it adds, so a stale reference elsewhere is never laid on an unrelated
+fix, and a fix that takes two saves is never stopped at the first. The GUI's own design is in [`gui-design.md`](../gui-design.md).
 
 ## Review moves `main`, unless a git remote owns it
 
@@ -297,17 +297,14 @@ flowchart LR
   H[host main] -- fetch: timer or Sync now --> L{every lookup file<br/>in the store?}
   L -- no --> X[stays on the last commit followed;<br/>RemoteNotFollowed]
   L -- yes --> M[leader main]
-  M --> W{breaks a group<br/>the fleet runs?}
-  W -- no --> P[the pointer too,<br/>unless a rollback holds it]
-  W -- yes --> Y[the pointer stays;<br/>RemoteNotFollowed until a main that does not]
+  M --> P[the pointer too,<br/>unless a rollback holds it]
 ```
 
-Approve keeps the same rule: a group that does not load where the fleet runs
-does not stop a change, and one it would break does. `main` follows the host
-even when the fleet does not, so the fix is approved on top of it, and the
-fleet moves on with the first `main` that breaks nothing it runs. A rollback
-is a person's choice and holds the fleet through approvals and follows alike,
-until `main`'s head is released from History.
+A group that does not load at the `main` followed is its workers' to refuse:
+they keep what they run and raise WorkerNotDeployingItsTarget, and the fix is
+approved on top of it. A rollback is a person's choice and holds the fleet
+through approvals and follows alike, until `main`'s head is released from
+History.
 
 A lookup file the store lacks is downloaded from the host's Git LFS server, or
 the one the commit's `.lfsconfig` names, and checked against its pointer before
