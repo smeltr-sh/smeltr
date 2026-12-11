@@ -955,8 +955,14 @@ mod tests {
     /// runtime's registry.
     #[test]
     fn a_reader_that_fails_to_start_stops_those_started_before_it() {
-        let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let port = taken.local_addr().unwrap().port();
+        // Held where the receiver listens: Windows binds an address beside a socket that holds its port on 0.0.0.0.
+        let address = (crate::startup_config::worker_listen_address(), 0).into();
+        let listen = crate::io::settings::Listen {
+            transport: crate::io::settings::Transport::Tcp,
+            address,
+        };
+        let taken = crate::io::receiver::bind(listen).unwrap();
+        let port = taken.local_addr().unwrap().as_socket().unwrap().port();
         let spec = crate::worker::tests::unanswered(
             "reader-fails-to-start",
             &format!(
