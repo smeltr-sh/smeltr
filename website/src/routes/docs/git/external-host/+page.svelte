@@ -45,10 +45,10 @@
     </li>
     <li>
       <strong>Main comes in.</strong> The leader fetches the host on a timer and on
-      <strong>Sync now</strong>. When the host's <code>main</code> moves, the leader loads every
-      worker group at the new commit and deploys it only if all of them load. A commit that does not
-      load leaves the fleet on the last one that did, and Status reports
-      <strong>Remote not followed</strong> with the reason until a later sync succeeds.
+      <strong>Sync now</strong>. When the host's <code>main</code> moves, the leader deploys the new
+      commit. A worker group that does not load it keeps running what it ran, and Status reports
+      <strong>Deployed config does not load</strong> until a later commit fixes it. While a sync
+      fails, Status reports <strong>Remote not followed</strong> with the reason.
     </li>
   </ol>
   <h3 id="remote-settings">Connect a host</h3>
