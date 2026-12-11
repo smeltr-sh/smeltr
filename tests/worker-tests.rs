@@ -923,7 +923,8 @@ fn standalone_enrolls_its_own_worker() {
     // A fresh install is a fleet that runs: the group its worker was told to serve is on `main` before any change is
     // deployed, so the first thing this leader reports is not a warning about itself (design doc, Control plane).
     let groups = ready["groups"].as_array().expect("groups is a list");
-    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}");
+    let console = console.lock();
+    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}\n{console}");
     assert_eq!(groups[0]["id"], "standalone", "the group the worker named: {ready}");
     assert_eq!(groups[0]["deployed"], true, "seeded onto main, not pending: {ready}");
 }
