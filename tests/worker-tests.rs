@@ -1373,13 +1373,12 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     let proxied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let url: &'static str = Box::leak(format!("http://{}", proxy.local_addr().unwrap()).into_boxed_str());
     let counted = proxied.clone();
-    // Only a request for the leader counts: a release's check for a newer one reaches smeltr.sh through the proxy.
-    let leader = format!("CONNECT {address}:");
+    // Every request counts but a release's check for a newer one, which reaches smeltr.sh through the proxy.
     std::thread::spawn(move || {
         for stream in proxy.incoming().map_while(Result::ok) {
             let mut request = String::new();
             let _ = std::io::BufReader::new(stream).read_line(&mut request);
-            if request.starts_with(&leader) {
+            if !request.starts_with("CONNECT smeltr.sh:") {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
