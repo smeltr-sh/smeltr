@@ -4202,10 +4202,17 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('heading', { name: 'new Delta destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-web');
   const location = dialog.getByRole('textbox', { name: /^location/ });
+  const refusal = dialog.getByText("Give the table's location as s3://bucket/path,");
   await location.fill('lake/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
+  await expect(refusal).toBeVisible();
+  // A table in any object store is taken: S3, Google Cloud Storage or Azure Blob Storage.
+  await location.fill('gs://lake/tables/web');
+  await expect(refusal).toBeHidden();
+  await location.fill('abfss://lake@acct.dfs.core.windows.net/tables/web');
+  await expect(refusal).toBeHidden();
+  await admin.screenshot({ path: test.info().outputPath('delta-location-form.png') });
   await location.fill('s3://lake/tables/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
+  await expect(refusal).toBeHidden();
   await dialog.getByRole('button', { name: /^Table\b/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
@@ -4239,7 +4246,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
 });
 
 // A10, sources and destinations from a form. A Delta table named in Unity Catalog takes its root and storage
-// credentials from the catalog, so the form asks for the catalog's sign-in and the bucket's region instead.
+// credentials from the catalog, so the form asks for the catalog's sign-in instead. Its region is optional.
 test('A10: a Unity Catalog Delta destination is added from its form and saved as the leader accepts it', async ({
   admin,
   leader,
@@ -4263,7 +4270,6 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.getByRole('combobox', { name: /^table named by/ }).selectOption('unityCatalog');
   await expect(dialog.getByRole('textbox', { name: /^location/ })).toBeHidden();
   await expect(dialog.getByRole('combobox', { name: /^credential/ })).toBeHidden();
-  await expect(dialog.getByText("Name the bucket's region")).toBeVisible();
 
   const workspace = dialog.getByRole('textbox', { name: /^workspace/ });
   await workspace.fill('https://dbc-1234.cloud.databricks.com/browse?o=1234');
@@ -4280,7 +4286,6 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await table.fill('main.web.access_log');
   await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
-  await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
   // A Unity Catalog table's log at its location may be missing, which auto-create makes.
   await dialog.getByRole('button', { name: /^Table\b/ }).click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
