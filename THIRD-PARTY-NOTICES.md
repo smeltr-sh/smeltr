@@ -4000,7 +4000,7 @@ Used by:
 
 - [crc-fast 1.10.0](https://github.com/awesomized/crc-fast-rust)
 - [crypto-primes 0.7.2](https://github.com/entropyxyz/crypto-primes)
-- [email-encoding 0.4.3](https://github.com/lettre/email-encoding)
+- [email-encoding 0.4.4](https://github.com/lettre/email-encoding)
 - [email_address 0.2.10](https://github.com/johnstonskj/rust-email_address.git)
 - [instant-acme 0.8.5](https://github.com/djc/instant-acme)
 - [rustls-platform-verifier 0.7.1](https://github.com/rustls/rustls-platform-verifier)
@@ -6984,7 +6984,7 @@ limitations under the License.
 
 Used by:
 
-- [ecdsa 0.17.0](https://github.com/RustCrypto/signatures)
+- [ecdsa 0.17.1](https://github.com/RustCrypto/signatures)
 - [ed25519 3.0.0](https://github.com/RustCrypto/signatures)
 - [rfc6979 0.6.0](https://github.com/RustCrypto/signatures)
 
@@ -9442,7 +9442,7 @@ Used by:
 - [module-lattice 0.2.4](https://github.com/RustCrypto/KEMs)
 - [p256 0.14.0](https://github.com/RustCrypto/elliptic-curves)
 - [p384 0.14.0](https://github.com/RustCrypto/elliptic-curves)
-- [p521 0.14.0](https://github.com/RustCrypto/elliptic-curves)
+- [p521 0.14.1](https://github.com/RustCrypto/elliptic-curves)
 - [password-hash 0.6.1](https://github.com/RustCrypto/traits)
 - [pbkdf2 0.13.0](https://github.com/RustCrypto/password-hashes)
 - [pem-rfc7468 1.0.0](https://github.com/RustCrypto/formats)
@@ -14930,7 +14930,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [lettre 0.11.24](https://github.com/lettre/lettre)
+- [lettre 0.11.26](https://github.com/lettre/lettre)
 
 ```
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
