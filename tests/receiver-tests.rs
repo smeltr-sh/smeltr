@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::live;
 
 use crate::harness::fake;
-use crate::harness::receiver::commit;
+use crate::harness::receiver::{self, commit};
 use crate::harness::receiver::{HELD_PORTS, decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
 use crate::harness::remote_write;
 use crate::harness::{wait_for, wait_until};
@@ -2604,4 +2604,55 @@ fn a_process_lets_go_of_its_oldest_port_once_it_holds_enough() {
     for port in latest {
         assert!(lock(port).is_err(), "port {port} is not locked");
     }
+}
+
+/// How long the sender waits on a receiver that never answers.
+const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
+
+/// A receiver that reads a request's head and then closes is told apart from one that holds the connection
+/// unanswered.
+#[test]
+fn an_answer_names_a_read_that_timed_out_apart_from_a_close() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let read_head = |stream: &mut TcpStream| {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+        };
+        read_head(&mut listener.accept().unwrap().0);
+        let (mut silent, _) = listener.accept().unwrap();
+        read_head(&mut silent);
+        let _ = held.recv();
+    });
+    let request = receiver::Request {
+        method: "GET",
+        path: "/",
+        headers: b"",
+        body: b"",
+        chunked: false,
+        presents: receiver::Presents::Nothing,
+    };
+
+    let closed = receiver::http(TcpStream::connect(at).unwrap(), &request);
+    let silent = TcpStream::connect(at).unwrap();
+    silent.set_read_timeout(Some(UNANSWERED_WAIT)).unwrap();
+    let unanswered = receiver::http(silent, &request);
+    release.send(()).unwrap();
+    peer.join().unwrap();
+
+    assert_eq!((closed.status, closed.failed), (0, None));
+    assert_eq!(unanswered.status, 0);
+    assert!(
+        matches!(
+            unanswered.failed,
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ),
+        "{:?}",
+        unanswered.failed
+    );
 }
