@@ -10,7 +10,7 @@ shift
 env=$(mktemp)
 # The tests' own settings and the brokers'. Nothing else of the host's environment reaches the image.
 env | grep -E '^(CARGO|NEXTEST|RUST|SMELTR|KAFKA|KRB5)[A-Z0-9_]*=' >"$env"
-docker run --rm -i --read-only --user 1000 --network host --tmpfs /tmp:size=1g \
+docker run --rm -i --read-only --user 1000 --network host --tmpfs /tmp:size=1g,exec \
     -v "$SMELTR_TEST_SOURCE:/src:ro" -v "$SMELTR_TEST_SOURCE:$SMELTR_TEST_SOURCE:ro" \
     -v "$SMELTR_TEST_DIR/archive/target:/src/target:ro" -v "$SMELTR_TEST_DIR/archive:$SMELTR_TEST_DIR/archive:ro" \
     -v "$SMELTR_TEST_DIR/krb:/tmp/krb:ro" -v "$SMELTR_TEST_DIR/smeltr-tls:/tmp/smeltr-tls:ro" \
