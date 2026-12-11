@@ -1,6 +1,7 @@
 [
   {
     "version": "1.4.0",
+    "date": "2026-12-11",
     "summary": "Prometheus destinations send several requests at once, locked tests check each field's type, and workers reading Kafka or writing files stay within their memory limit.",
     "features": [
       {
@@ -153,6 +154,14 @@
           {
             "text": "With a git remote, the fleet now follows the remote's `main` even when a worker group does not load there. That group's workers keep running what they ran, and the leader raises the \"Deployed config does not load\" warning. Before, the whole fleet stayed where it was, and the leader raised \"Remote not followed\".",
             "prs": [1469]
+          },
+          {
+            "text": "Code steps that write a name inside an `if`, a loop or a `catch` with a type other than the one it already has, as in `let l = []; l = [1]; if (c) { l = \"s\"; }`: the step does not load on 1.4.0. Before, it compiled and the name became a variant. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. Write the name with one type.",
+            "prs": [1471]
+          },
+          {
+            "text": "HTTP receivers: a request whose records would need more memory than the receiver can ever hold for it, such as a body of many blank lines, is now answered 413. Before, it was answered 503, and its sender retried it forever. Send fewer records in each request.",
+            "prs": [1258]
           }
         ]
       },
@@ -351,6 +360,14 @@
           {
             "text": "Iceberg destinations, and Delta destinations through Unity Catalog, write each record to the table a pipeline names in `__destination.table`. A record that names none goes to the table the form now labels \"default table\". Auto-create, evolve schema and partition by apply to each such table as to the default table. The destination refuses a record for a table it cannot write, such as a missing one with auto-create off.",
             "prs": [1448]
+          },
+          {
+            "text": "A receiver's settings are now under TLS, Limits and Advanced. Each of the three marks when its settings differ from the defaults, and counts the errors on its own fields.",
+            "prs": [1087]
+          },
+          {
+            "text": "A Kafka destination now picks the partition for records without a key. Each group of them it sends at once goes to one partition, and the groups spread across the topic's partitions. Before, the Kafka client picked their partition. Records with a key still go where Kafka's `partitioner` property puts them. So does every record when `partitioner` is set to one that is not random.",
+            "prs": [1183]
           }
         ]
       },
@@ -484,6 +501,22 @@
           {
             "text": "In Admin › System › Alerts, saving the Mail server or What each channel gets panel keeps the other panel's unsaved changes. Before, either save discarded them.",
             "prs": [1332]
+          },
+          {
+            "text": "Marking a span Normal or Outage, or choosing a warning preset, is refused when the leader cannot read the marks it stored. Before, the change could erase every other source's marks.",
+            "prs": [1248]
+          },
+          {
+            "text": "A save that runs while the leader repacks its configuration repository keeps every file it commits. Before, the repack could remove a file the new commit names, and the repository was left broken.",
+            "prs": [1330]
+          },
+          {
+            "text": "A lookup table's file pushed to the followed git remote without Git LFS is refused without the leader reading it. Before, the leader read the whole file into memory on every sync, then refused it.",
+            "prs": [1353]
+          },
+          {
+            "text": "A leader whose role and non-loopback address are set only in `smeltr.toml` now reaches its own worker directly when `HTTPS_PROXY` is set. Before, that worker's enrollment and heartbeats, which carry its token, went through the proxy.",
+            "prs": [1307]
           }
         ]
       },
@@ -637,6 +670,38 @@
           {
             "text": "Iceberg tables: a required column that holds only `unknown` fields is refused when the destination starts, since no data file can hold such a column. Before, the destination wrote files without that column.",
             "prs": [1450]
+          },
+          {
+            "text": "A receiver that refuses a request before reading its body, such as with a 404 for a path it does not take, lets the sender read the refusal. Before, the sender could see a reset connection instead, on Windows in particular, and send the request again.",
+            "prs": [1206]
+          },
+          {
+            "text": "An object source reading an SQS, Pub/Sub or Azure Storage queue stops at once when its worker stops it. Before, it could wait up to 20 seconds.",
+            "prs": [1227]
+          },
+          {
+            "text": "A Splunk S2S receiver receives a line of up to `maxRequestBytes` whole when it arrives in many pieces. Before, it could close the connection without logging why, and the forwarder sent the line again, split, with parts of it received twice. A connection that can never fit is now logged as `connection_too_large`.",
+            "prs": [1228]
+          },
+          {
+            "text": "An Elasticsearch destination keeps each bulk request within `maxBulkBytes`, counting each document's action line. Before, many small documents under a long index or id could make a larger request, which the cluster refused with 413 before smeltr split it and sent it again.",
+            "prs": [1305]
+          },
+          {
+            "text": "A Kafka source reading Avro forgets every schema id the registry refused once it has kept 1,024 of them, and asks the registry again when a record names one. Before, it kept each refused id, so records naming many unknown ids grew its memory without bound.",
+            "prs": [1309]
+          },
+          {
+            "text": "A Delta destination writes a due checkpoint right after the commit that makes it due. Before, a slow checkpoint on a large table could leave the next commit no time to retry, and its records were sent again.",
+            "prs": [1322]
+          },
+          {
+            "text": "A Delta destination writes a checkpoint once `delta.checkpointInterval` commits have passed since the newest checkpoint, whoever made them. Before, it could skip a checkpoint when another commit took the version it was due at.",
+            "prs": [1338]
+          },
+          {
+            "text": "A Kafka source logs `assign_failed`, with the reason, when its client cannot take the partitions a rebalance gives it. Before, the failure was not logged.",
+            "prs": [1205]
           }
         ]
       },
@@ -710,6 +775,14 @@
           {
             "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
             "prs": [1321]
+          },
+          {
+            "text": "In `replaceFirst` and `replaceAll`, `$1` followed by a letter, a digit or `_` means group 1, as in JavaScript: `\"w=12\".replaceAll(/w=(\\d+)/, \"$1px\")` gives `\"12px\"`. Before, it gave `\"\"`.",
+            "prs": [1310]
+          },
+          {
+            "text": "The Move to… dialog says why its preview failed. Before, it could show Loading… without end.",
+            "prs": [1440]
           }
         ]
       },
@@ -731,6 +804,22 @@
           {
             "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
             "prs": [955]
+          },
+          {
+            "text": "The curve25519-dalek library is updated to 5.1.0 for RUSTSEC-2026-0620. Smeltr uses it for SFTP.",
+            "prs": [1138]
+          },
+          {
+            "text": "The cookie library is updated to 0.18.3 for CVE-2026-140014. Smeltr does not build the affected code, but image scanners report it.",
+            "prs": [1217]
+          },
+          {
+            "text": "The serde_json library is updated to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.",
+            "prs": [1429]
+          },
+          {
+            "text": "The lettre library is updated to 0.11.26 for RUSTSEC-2026-0665 to RUSTSEC-2026-0669, and p521 to 0.14.1 for RUSTSEC-2026-0662.",
+            "prs": [1472]
           }
         ]
       }
