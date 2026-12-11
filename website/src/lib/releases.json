@@ -1,6 +1,7 @@
 [
   {
     "version": "1.4.0",
+    "date": "2026-12-11",
     "summary": "Prometheus destinations send several requests at once, locked tests check each field's type, and workers reading Kafka or writing files stay within their memory limit.",
     "features": [
       {
