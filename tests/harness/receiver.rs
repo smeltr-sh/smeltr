@@ -621,6 +621,8 @@ pub struct Answer {
     pub status: u16,
     pub head: String,
     pub body: String,
+    /// What failed the exchange, where the sender's write or read did: a timeout or a reset, apart from a close.
+    pub failed: Option<std::io::ErrorKind>,
 }
 
 /// `request` over a new connection to `at`, under TLS where `tls` says. A body larger than fits in the sockets'
@@ -665,7 +667,14 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
     };
     head.extend(b"Connection: close\r\n\r\n");
     let mut answer = Vec::new();
-    if stream.write_all(&head).is_ok() {
+    let mut failed = None;
+    // Notes the first write or read that failed, and answers whether `r` succeeded.
+    let mut note = |r: std::io::Result<()>| {
+        let ok = r.is_ok();
+        failed = failed.or(r.err().map(|e| e.kind()));
+        ok
+    };
+    if note(stream.write_all(&head)) {
         if expect {
             // The interim answer, or the final one given before the body is read.
             let mut byte = [0];
@@ -674,13 +683,13 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
             }
             if answer.starts_with(b"HTTP/1.1 100") {
                 answer.clear();
-                let _ = stream.write_all(&body);
+                note(stream.write_all(&body));
             }
         } else {
-            let _ = stream.write_all(&body);
+            note(stream.write_all(&body));
         }
-        let _ = stream.flush();
-        let _ = stream.read_to_end(&mut answer);
+        note(stream.flush());
+        note(stream.read_to_end(&mut answer).map(drop));
     }
     let answer = String::from_utf8_lossy(&answer).to_string();
     let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
@@ -688,5 +697,62 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
         status: answer.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0),
         head: head.to_ascii_lowercase(),
         body: body.to_string(),
+        failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long the sender waits on a receiver that never answers.
+    const WAITED: Duration = Duration::from_millis(200);
+
+    /// A receiver that reads a request's head and then closes is told apart from one that holds the connection
+    /// unanswered.
+    #[test]
+    fn an_answer_names_a_read_that_timed_out_apart_from_a_close() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let receiver = std::thread::spawn(move || {
+            let read_head = |stream: &mut TcpStream| {
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+            };
+            read_head(&mut listener.accept().unwrap().0);
+            let (mut silent, _) = listener.accept().unwrap();
+            read_head(&mut silent);
+            let _ = held.recv();
+        });
+        let request = Request {
+            method: "GET",
+            path: "/",
+            headers: b"",
+            body: b"",
+            chunked: false,
+            presents: Presents::Nothing,
+        };
+
+        let closed = http(TcpStream::connect(at).unwrap(), &request);
+        let silent = TcpStream::connect(at).unwrap();
+        silent.set_read_timeout(Some(WAITED)).unwrap();
+        let unanswered = http(silent, &request);
+        release.send(()).unwrap();
+        receiver.join().unwrap();
+
+        assert_eq!((closed.status, closed.failed), (0, None));
+        assert_eq!(unanswered.status, 0);
+        assert!(
+            matches!(
+                unanswered.failed,
+                Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            ),
+            "{:?}",
+            unanswered.failed
+        );
     }
 }
