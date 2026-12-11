@@ -363,7 +363,7 @@
   <p>
     The destination only appends. Compact small files, and vacuum the files no version needs, with
     the table's own maintenance. Large files go up as multipart uploads, and a worker that stops
-    without shutting down can leave one unfinished. Give the bucket a
+    without shutting down can leave one unfinished. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a

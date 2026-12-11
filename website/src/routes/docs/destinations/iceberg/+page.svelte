@@ -92,8 +92,8 @@
     </li>
     <li>
       Keep the table's location, its <code>write.data.path</code> and its
-      <code>write.metadata.path</code> in one bucket. The destination refuses to start on a table whose
-      paths are in another bucket than its location.
+      <code>write.metadata.path</code> in one bucket or container. The destination refuses to start on
+      a table whose paths are in a different bucket or container from its location.
     </li>
     <li>
       Send this destination records of one type: the routes writing to it write the same record,
@@ -287,7 +287,7 @@
     file closes and aborts when it fails. Two things leave one unfinished: the worker stops without
     shutting down (it is killed, it crashes, or its host is lost) while the file is open, or storage
     does not answer the abort within <code>stallAfterSecs</code>. A file stays open at most
-    <code>fileIntervalSecs</code>, so give the bucket a
+    <code>fileIntervalSecs</code>. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a
