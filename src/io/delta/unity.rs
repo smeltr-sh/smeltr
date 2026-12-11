@@ -10,19 +10,22 @@
 //!   D->>W: GET /api/2.1/unity-catalog/tables/{catalog.schema.table}
 //!   W-->>D: table_id, storage_location
 //!   D->>W: POST /api/2.0/unity-catalog/temporary-table-credentials, READ_WRITE
-//!   W-->>D: AWS keys, when they expire
+//!   W-->>D: AWS keys, an Azure SAS token or a Google Cloud token, when it expires
 //! ```
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use object_store::aws::AwsCredential;
+use object_store::azure::AzureCredential;
+use object_store::gcp::GcpCredential;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::io::IoError;
 use crate::io::client_credentials::{ClientCredentials, HoldsToken, TokenAuth};
 use crate::io::http::percent_encode;
+use crate::io::vended::Credential;
 use crate::sync::Mutex;
 
 /// The most one answer may hold.
@@ -36,14 +39,14 @@ const SCOPE: &str = "unity-catalog";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Table {
     pub(crate) id: String,
-    /// The table's root, `s3://bucket/path`.
+    /// The table's root, `s3://bucket/path`, `abfss://container@account.dfs.core.windows.net/path` or `gs://bucket/path`.
     pub(crate) location: String,
 }
 
 /// Credentials for a table's storage, as Unity Catalog vends them.
 #[derive(Clone, Debug)]
 pub(crate) struct Grant {
-    pub(crate) credential: Arc<AwsCredential>,
+    pub(crate) credential: Credential,
     pub(crate) expires: SystemTime,
     /// The ARN of the S3 access point the credentials are for, when the table's external location is reached
     /// through one.
@@ -139,8 +142,18 @@ impl UnityCatalog {
             access_point: Option<String>,
         }
         #[derive(Deserialize)]
+        struct Sas {
+            sas_token: String,
+        }
+        #[derive(Deserialize)]
+        struct OAuth {
+            oauth_token: String,
+        }
+        #[derive(Deserialize)]
         struct Answer {
             aws_temp_credentials: Option<Aws>,
+            azure_user_delegation_sas: Option<Sas>,
+            gcp_oauth_token: Option<OAuth>,
             /// Milliseconds since the epoch.
             expiration_time: Option<u64>,
         }
@@ -152,21 +165,42 @@ impl UnityCatalog {
         }
         let answer: Answer = serde_json::from_slice(&body)
             .map_err(|e| IoError::transient(format!("Unity Catalog answered the credentials unreadably: {e}")))?;
-        let (Some(aws), Some(expires)) = (answer.aws_temp_credentials, answer.expiration_time) else {
+        let Some(expires) = answer.expiration_time else {
             return Err(IoError::transient(
-                "Unity Catalog vended no AWS credentials, or no expiry, for the table's storage; the table must be in \
-                 S3",
+                "Unity Catalog vended no expiry for the table's storage credentials",
             ));
         };
-        let credential = AwsCredential {
-            key_id: aws.access_key_id,
-            secret_key: aws.secret_access_key,
-            token: aws.session_token,
+        let (credential, access_point) = if let Some(aws) = answer.aws_temp_credentials {
+            let credential = AwsCredential {
+                key_id: aws.access_key_id,
+                secret_key: aws.secret_access_key,
+                token: aws.session_token,
+            };
+            (
+                Credential::Aws(Arc::new(credential)),
+                aws.access_point.filter(|arn| !arn.is_empty()),
+            )
+        } else if let Some(sas) = answer.azure_user_delegation_sas {
+            let pairs = object_store::azure::split_sas(&sas.sas_token)
+                .map_err(|e| IoError::transient(format!("Unity Catalog vended an unreadable SAS token: {e}")))?;
+            (Credential::Azure(Arc::new(AzureCredential::SASToken(pairs))), None)
+        } else if let Some(gcp) = answer.gcp_oauth_token {
+            (
+                Credential::Gcp(Arc::new(GcpCredential {
+                    bearer: gcp.oauth_token,
+                })),
+                None,
+            )
+        } else {
+            return Err(IoError::transient(
+                "Unity Catalog vended no credentials for the table's storage that this writer takes: AWS keys, an \
+                 Azure SAS token or a Google Cloud token",
+            ));
         };
         Ok(Grant {
-            credential: Arc::new(credential),
+            credential,
             expires: UNIX_EPOCH + Duration::from_millis(expires),
-            access_point: aws.access_point.filter(|arn| !arn.is_empty()),
+            access_point,
         })
     }
 
@@ -370,12 +404,11 @@ mod tests {
         });
         let (url, seen) = serve(vec![token("t"), (200, vended.to_string())]);
         let grant = unity(&url).credentials("6f1c").unwrap();
+        let Credential::Aws(aws) = &grant.credential else {
+            panic!("{:?}", grant.credential)
+        };
         assert_eq!(
-            (
-                grant.credential.key_id.as_str(),
-                grant.credential.secret_key.as_str(),
-                grant.credential.token.as_deref()
-            ),
+            (aws.key_id.as_str(), aws.secret_key.as_str(), aws.token.as_deref()),
             ("AK", "SK", Some("ST"))
         );
         assert_eq!(grant.expires, UNIX_EPOCH + Duration::from_millis(1_700_000_000_000));
@@ -406,11 +439,33 @@ mod tests {
     }
 
     #[test]
-    fn storage_outside_s3_vends_no_credentials_this_writer_takes() {
-        let vended = json!({"azure_user_delegation_sas": {"sas_token": "x"}, "expiration_time": 1});
-        let (url, _) = serve(vec![token("t"), (200, vended.to_string())]);
-        let error = unity(&url).credentials("6f1c").unwrap_err().to_string();
-        assert!(error.contains("the table must be in S3"), "{error}");
+    fn credentials_for_azure_and_google_cloud_are_a_sas_token_and_a_bearer_token() {
+        let credential = |vended: Value| {
+            let (url, _) = serve(vec![token("t"), (200, vended.to_string())]);
+            unity(&url).credentials("6f1c").map(|grant| grant.credential)
+        };
+        let sas = credential(json!({"azure_user_delegation_sas": {"sas_token": "sv=1&sig=x"}, "expiration_time": 1}));
+        let Ok(Credential::Azure(sas)) = sas else {
+            panic!("{sas:?}")
+        };
+        assert!(matches!(&*sas, AzureCredential::SASToken(pairs) if pairs.contains(&("sig".into(), "x".into()))));
+        let gcp = credential(json!({"gcp_oauth_token": {"oauth_token": "ya29"}, "expiration_time": 1}));
+        assert!(matches!(&gcp, Ok(Credential::Gcp(t)) if t.bearer == "ya29"), "{gcp:?}");
+        // Azure's Entra token, and Cloudflare R2's keys, are not taken.
+        for vended in [
+            json!({"azure_aad": {"aad_token": "x"}, "expiration_time": 1}),
+            json!({"r2_temp_credentials": {"access_key_id": "AK"}, "expiration_time": 1}),
+        ] {
+            let error = credential(vended).unwrap_err().to_string();
+            assert!(
+                error.contains("vended no credentials for the table's storage that this writer takes"),
+                "{error}"
+            );
+        }
+        let error = credential(json!({"gcp_oauth_token": {"oauth_token": "ya29"}}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no expiry"), "{error}");
     }
 
     #[test]
@@ -448,7 +503,7 @@ mod tests {
 
         use super::*;
         use crate::fuzz::{Coverage, Rng};
-        use crate::io::objects::{self, CatalogGrant};
+        use crate::io::objects::{self, CatalogGrant, Credentials};
         use crate::io::secrets::HeldSecrets;
         use crate::io::settings::{AwsSignIn, S3Access};
 
@@ -580,7 +635,11 @@ mod tests {
             "table unreadable",
             "credentials taken",
             "credentials through an access point",
-            "credentials not for S3",
+            "credentials for azure",
+            "credentials sas unreadable",
+            "credentials for google cloud",
+            "credentials none taken",
+            "credentials without expiry",
             "credentials unreadable",
         ];
 
@@ -667,7 +726,7 @@ mod tests {
         fn body(rng: &mut Rng, cov: &mut Coverage, mut fields: Map<String, Value>, known: &[&str]) -> (String, bool) {
             if rng.chance(3) {
                 cov.reach("body extra field");
-                let key = rng.pick(&["url", "owner", "properties", "ünï", "", "azure_user_delegation_sas"]);
+                let key = rng.pick(&["url", "owner", "properties", "ünï", "", "azure_aad"]);
                 let value = rng
                     .pick(&[json!("x"), json!(7), json!({"a": [1, null]}), Value::Null])
                     .clone();
@@ -967,11 +1026,17 @@ mod tests {
         /// What `credentials` vends, as the test compares it.
         #[derive(Debug, PartialEq)]
         struct Vended {
-            key: String,
-            secret: String,
-            token: Option<String>,
+            credential: Shown,
             expires: SystemTime,
             access_point: Option<String>,
+        }
+
+        /// A vended credential: AWS's key, secret and token, an Azure SAS token's pairs, or a Google Cloud token.
+        #[derive(Debug, PartialEq)]
+        enum Shown {
+            Aws(String, String, Option<String>),
+            Azure(Vec<(String, String)>),
+            Gcp(String),
         }
 
         /// An answer's access key id, secret access key, session token and access point.
@@ -1011,7 +1076,30 @@ mod tests {
                     at => aws[at].1 = field(rng, cov, &["AK", "ASIA0000", &arn]),
                 }
             }
+            // An Azure SAS token and a Google Cloud token: each absent, of another shape, or an object of its text.
+            let other = |rng: &mut Rng, cov: &mut Coverage, key: &str, likely: &[&str]| match rng.below(3) {
+                0 => None,
+                1 => Some(rng.pick(&[Value::Null, json!("x"), json!([])]).clone()),
+                _ => Some(Value::Object(
+                    field(rng, cov, likely)
+                        .map(|v| (key.to_string(), v))
+                        .into_iter()
+                        .collect(),
+                )),
+            };
+            let azure = other(
+                rng,
+                cov,
+                "sas_token",
+                &["sv=2024&sig=x", "?sig=x&se=1", "no pair", "%ff"],
+            );
+            let gcp = other(rng, cov, "oauth_token", &["ya29.x"]);
             let mut fields = Map::new();
+            for (key, value) in [("azure_user_delegation_sas", &azure), ("gcp_oauth_token", &gcp)] {
+                if let Some(value) = value {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
             let aws_value = match aws_whole {
                 true => Some(Value::Object(
                     aws.iter()
@@ -1028,7 +1116,18 @@ mod tests {
             if let Some(value) = &expiration {
                 fields.insert("expiration_time".into(), value.clone());
             }
-            let (body, readable) = body(rng, cov, fields, &["aws_temp_credentials", "expiration_time"]);
+            let known = [
+                "aws_temp_credentials",
+                "azure_user_delegation_sas",
+                "gcp_oauth_token",
+                "expiration_time",
+            ];
+            let (body, readable) = body(rng, cov, fields, &known);
+            let read = |value: &Option<Value>, key: &str| match value {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Object(object)) => required_text(object.get(key)).map(Some),
+                Some(_) => Err(()),
+            };
             let read_aws = || -> Result<Option<AwsFields>, ()> {
                 match &aws_value {
                     None | Some(Value::Null) => Ok(None),
@@ -1041,27 +1140,42 @@ mod tests {
                     Some(_) => Err(()),
                 }
             };
-            let (outcome, expected) = match (readable, read_aws(), optional_millis(expiration.as_ref())) {
-                (true, Ok(Some((key, secret, token, access_point))), Ok(Some(millis))) => {
-                    let access_point = access_point.filter(|a| !a.is_empty());
-                    let outcome = match access_point {
-                        Some(_) => "credentials through an access point",
-                        None => "credentials taken",
-                    };
-                    let expires = UNIX_EPOCH + Duration::from_millis(millis);
-                    let vended = Vended {
-                        key,
-                        secret,
-                        token,
-                        expires,
+            let fields = (
+                read_aws(),
+                read(&azure, "sas_token"),
+                read(&gcp, "oauth_token"),
+                optional_millis(expiration.as_ref()),
+            );
+            let (outcome, expected) = match fields {
+                (Ok(aws), Ok(sas), Ok(oauth), Ok(millis)) if readable => {
+                    let vended = |credential, access_point| Vended {
+                        credential,
+                        expires: UNIX_EPOCH + Duration::from_millis(millis.unwrap_or_default()),
                         access_point,
                     };
-                    (outcome, Ok(vended))
+                    match (millis, aws, sas, oauth) {
+                        (None, ..) => ("credentials without expiry", Err("no expiry".to_string())),
+                        (_, Some((key, secret, token, access_point)), _, _) => {
+                            let access_point = access_point.filter(|a| !a.is_empty());
+                            let outcome = match access_point {
+                                Some(_) => "credentials through an access point",
+                                None => "credentials taken",
+                            };
+                            (outcome, Ok(vended(Shown::Aws(key, secret, token), access_point)))
+                        }
+                        (_, None, Some(sas), _) => match object_store::azure::split_sas(&sas) {
+                            Ok(pairs) => ("credentials for azure", Ok(vended(Shown::Azure(pairs), None))),
+                            Err(_) => ("credentials sas unreadable", Err("an unreadable SAS token".to_string())),
+                        },
+                        (_, None, None, Some(bearer)) => {
+                            ("credentials for google cloud", Ok(vended(Shown::Gcp(bearer), None)))
+                        }
+                        (_, None, None, None) => (
+                            "credentials none taken",
+                            Err("vended no credentials for the table's storage that this writer takes".to_string()),
+                        ),
+                    }
                 }
-                (true, Ok(_), Ok(_)) => (
-                    "credentials not for S3",
-                    Err("vended no AWS credentials, or no expiry".to_string()),
-                ),
                 _ => (
                     "credentials unreadable",
                     Err("Unity Catalog answered the credentials unreadably".to_string()),
@@ -1126,10 +1240,18 @@ mod tests {
                         unity.table(name).map(|t| format!("{t:?}"))
                     } else {
                         unity.credentials(name).map(|grant| {
+                            let credential = match grant.credential {
+                                Credential::Aws(c) => {
+                                    Shown::Aws(c.key_id.clone(), c.secret_key.clone(), c.token.clone())
+                                }
+                                Credential::Azure(c) => match &*c {
+                                    AzureCredential::SASToken(pairs) => Shown::Azure(pairs.clone()),
+                                    other => panic!("vended {other:?}"),
+                                },
+                                Credential::Gcp(c) => Shown::Gcp(c.bearer.clone()),
+                            };
                             let vended = Vended {
-                                key: grant.credential.key_id.clone(),
-                                secret: grant.credential.secret_key.clone(),
-                                token: grant.credential.token.clone(),
+                                credential,
                                 expires: grant.expires,
                                 access_point: grant.access_point,
                             };
@@ -1198,11 +1320,12 @@ mod tests {
                     token: None,
                 };
                 let grant = CatalogGrant {
-                    credentials: Arc::new(StaticCredentialProvider::new(credential)),
+                    credentials: Credentials::Aws(Arc::new(StaticCredentialProvider::new(credential))),
                     access_point: Some(arn.clone()),
                 };
                 let stall = Duration::from_secs(1);
-                let store = match objects::s3_bucket(&access, "lake", Some(grant), None, stall, &secrets, &runtime) {
+                let lake = objects::Location::parse("s3://lake").unwrap();
+                let store = match lake.open(&access, Some(grant), None, stall, &secrets, &runtime) {
                     Err(e) if well_formed.is_some() => return Err(format!("{arn:?} refused: {}", e.message)),
                     Err(e) if !e.message.contains(&format!("{arn:?}")) => {
                         return Err(format!("{arn:?} refused without naming it: {}", e.message));

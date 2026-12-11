@@ -15,8 +15,9 @@
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
-//! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. Only tables in
-//! S3, or a store that speaks its API, are written.
+//! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. A table is
+//! written in S3, or a store that speaks its API, in Google Cloud Storage or in Azure Blob Storage, as its location
+//! says.
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
@@ -36,13 +37,14 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
     ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target,
 };
+use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, one_record,
     read, url_encode,
 };
-use crate::io::vended::Vended;
+use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
@@ -82,9 +84,6 @@ const WRITER_FEATURES: [&str; 19] = [
 
 /// The domain that holds a row-tracking table's highest row id.
 const ROW_TRACKING: &str = "delta.rowTracking";
-
-/// The schemes of an S3 location.
-const S3_SCHEMES: [&str; 2] = ["s3", "s3a"];
 
 /// A string bound in a file's statistics is cut to this many characters, as Delta's own writer cuts it.
 const STRING_PREFIX: usize = 32;
@@ -173,16 +172,8 @@ fn target(
         }
     };
     let refused = |why: String| IoError::rejected(format!("delta table {location}: {why}"));
-    let root = Root::parse(&location).map_err(refused)?;
-    let store = objects::s3_bucket(
-        &config.storage,
-        &root.bucket,
-        grant,
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        runtime,
-    )?;
+    let root = Location::parse(&location).map_err(refused)?;
+    let store = root.open(&config.storage, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
     let objects = objects::Objects {
         store: store.clone(),
         runtime: runtime.clone(),
@@ -273,7 +264,7 @@ fn unity_table(
     let catalog = Mutex::new(catalog);
     let id = found.id;
     let first_access_point = access_point.clone();
-    let vended = Vended::new(
+    let credentials = vended(
         "Unity Catalog".to_string(),
         (first.credential, first.expires),
         move || {
@@ -291,37 +282,10 @@ fn unity_table(
         },
     );
     let grant = objects::CatalogGrant {
-        credentials: Arc::new(vended),
+        credentials,
         access_point,
     };
     Ok((found.location, grant))
-}
-
-/// The table's root: a bucket, and the key under it.
-#[derive(Clone, Debug, PartialEq)]
-struct Root {
-    bucket: String,
-    /// Without a slash at either end. Empty for the bucket's root.
-    key: String,
-}
-
-impl Root {
-    fn parse(uri: &str) -> Result<Root, String> {
-        let (_, bucket, key) = objects::s3_uri(uri, &S3_SCHEMES, "a delta table")?;
-        Ok(Root {
-            bucket: bucket.to_string(),
-            key,
-        })
-    }
-
-    /// The key of `name`, relative to the root.
-    fn key(&self, name: &str) -> String {
-        if self.key.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}/{name}", self.key)
-        }
-    }
 }
 
 /// A column the table is partitioned by.
@@ -335,7 +299,7 @@ struct PartitionColumn {
 /// Adds closed files to the table as the log's next commit.
 struct DeltaCommitter {
     log: Log,
-    root: Root,
+    root: Location,
     /// The table as last read or committed.
     snapshot: Snapshot,
     /// The table's id when the destination started: one of another id at the location replaced it.
@@ -540,7 +504,7 @@ impl DeltaCommitter {
     /// says, each as far as `changes` allows. Err when the table cannot be written.
     fn open(
         log: Log,
-        root: Root,
+        root: Location,
         partition_by: &[String],
         record: &DataType,
         other_keys: &OtherKeys,
@@ -1627,10 +1591,7 @@ mod tests {
             other_keys: &OtherKeys,
             changes: TableChanges,
         ) -> Result<DeltaCommitter, IoError> {
-            let root = Root {
-                bucket: "b".into(),
-                key: "tbl".into(),
-            };
+            let root = Location::parse("s3://b/tbl").unwrap();
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
             DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)
         }
@@ -3441,24 +3402,6 @@ mod tests {
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &["host"]);
         let got = stats(&file, &schema, &meta, &[], 2);
         assert_eq!(got["nullCount"], json!({p("ts"): 0, p("msg"): 0}));
-    }
-
-    #[test]
-    fn a_location_is_an_s3_bucket_and_a_key() {
-        let root = |bucket: &str, key: &str| Root {
-            bucket: bucket.into(),
-            key: key.into(),
-        };
-        assert_eq!(Root::parse("s3://b/a/t/"), Ok(root("b", "a/t")));
-        assert_eq!(Root::parse("s3a://b"), Ok(root("b", "")));
-        let why = Root::parse("s3:///t").unwrap_err();
-        assert!(why.contains("names no bucket"), "{why}");
-        for other in ["gs://b/t", "abfss://b/t", "b/t"] {
-            let why = Root::parse(other).unwrap_err();
-            assert!(why.contains("is not in S3"), "{why}");
-        }
-        assert_eq!(root("b", "").key("x"), "x");
-        assert_eq!(root("b", "a/t").key("x"), "a/t/x");
     }
 }
 

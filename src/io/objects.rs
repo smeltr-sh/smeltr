@@ -56,8 +56,8 @@ use crate::format::bytes_text::BytesForm;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    AssumedBy, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
-    ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
+    AssumedBy, AwsSignIn, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess,
+    GcsStore, ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
 use crate::plan::config::OtherKeys;
 
@@ -442,70 +442,216 @@ fn s3(
     Ok(Arc::new(store))
 }
 
-/// An S3 URI's scheme, its bucket, and its key without a slash at either end, refused unless its scheme is one of
-/// `schemes`. `table` names what is written there, for the refusal.
-pub(crate) fn s3_uri<'u>(uri: &'u str, schemes: &[&str], table: &str) -> Result<(&'u str, &'u str, String), String> {
-    let (scheme, rest) = uri
-        .split_once("://")
-        .filter(|(scheme, _)| schemes.contains(scheme))
-        .ok_or_else(|| format!("its location {uri:?} is not in S3, the one store {table} is written to"))?;
-    let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
-    if bucket.is_empty() {
-        return Err(format!("its location {uri:?} names no bucket"));
-    }
-    Ok((scheme, bucket, key.trim_matches('/').to_string()))
+/// The schemes an S3 location is written with.
+pub(crate) const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
+
+/// Where a table's files are: a store, and a key in it, as the table writes it: `s3://bucket/key` (or `s3a`, `s3n`),
+/// `gs://bucket/key`, or `abfss://container@account.dfs.core.windows.net/key` (or `abfs`, `wasb`, `wasbs`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Location {
+    /// The URI up to the key, as the table writes it: `s3a://bucket`.
+    root: String,
+    /// The same store whichever of its cloud's schemes names it.
+    pub(crate) store: Store,
+    /// Without a slash at either end. Empty for the store's root.
+    pub(crate) key: String,
 }
 
-/// The store for the S3 `bucket` a table's files are in, reached as `access` says, each call retried for up to
-/// `stall_after`. `grant`, when given, signs every request in place of what `access` names.
-pub(crate) fn s3_bucket(
-    access: &S3Access,
-    bucket: &str,
-    grant: Option<CatalogGrant>,
-    tls: Option<&Tls>,
-    stall_after: Duration,
-    secrets: &HeldSecrets,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<Arc<dyn ObjectStore>, IoError> {
-    let connector = Connector {
-        tls: client_config(tls, secrets)?,
-    };
-    let retry = object_store::RetryConfig {
-        retry_timeout: stall_after,
-        ..object_store::RetryConfig::default()
-    };
-    let _entered = runtime.enter();
-    let mut builder = Aws::with_connector(access, connector, retry, secrets)?
-        .builder
-        .with_bucket_name(bucket);
-    let (credentials, access_point) = match grant {
-        Some(grant) => (Some(grant.credentials), grant.access_point),
-        None => (None, None),
-    };
-    if let Some(credentials) = credentials {
-        builder = builder.with_credentials(credentials);
+/// A bucket, or an Azure container.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Store {
+    S3(String),
+    Gcs(String),
+    /// `host` is its account's address, `account.dfs.core.windows.net`.
+    Azure {
+        container: String,
+        host: String,
+    },
+}
+
+impl Location {
+    pub(crate) fn parse(uri: &str) -> Result<Location, String> {
+        let (scheme, rest) = uri.split_once("://").unwrap_or(("", uri));
+        let (authority, key) = rest.split_once('/').unwrap_or((rest, ""));
+        let store = match scheme {
+            "gs" => Store::Gcs(authority.to_string()),
+            "abfs" | "abfss" | "wasb" | "wasbs" => {
+                let (container, host) = authority.split_once('@').unwrap_or(("", authority));
+                Store::Azure {
+                    container: container.to_string(),
+                    host: host.to_string(),
+                }
+            }
+            s3 if S3_SCHEMES.contains(&s3) => Store::S3(authority.to_string()),
+            _ => {
+                return Err(format!(
+                    "its location {uri:?} is in none of S3, as s3://bucket/path, Google Cloud Storage, as \
+                     gs://bucket/path, and Azure Blob Storage, as abfss://container@account.dfs.core.windows.net/path"
+                ));
+            }
+        };
+        match &store {
+            Store::S3(bucket) | Store::Gcs(bucket) if bucket.is_empty() => {
+                Err(format!("its location {uri:?} names no bucket"))
+            }
+            Store::Azure { container, host } if container.is_empty() || host.is_empty() => Err(format!(
+                "its location {uri:?} names no container and account, as container@account.dfs.core.windows.net"
+            )),
+            _ => Ok(Location {
+                root: format!("{scheme}://{authority}"),
+                store,
+                key: key.trim_matches('/').to_string(),
+            }),
+        }
     }
-    if let Some(arn) = access_point {
-        let (endpoint, region) =
-            access_point_address(&arn).map_err(|e| IoError::transient(format!("s3 bucket {bucket}: {e}")))?;
-        // The access point's address names the bucket, so a request's path holds only the key.
-        builder = builder
-            .with_region(region)
-            .with_endpoint(&endpoint)
-            .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
-            .with_virtual_hosted_style_request(true);
+
+    /// The key `name` under this location.
+    pub(crate) fn key(&self, name: &str) -> String {
+        match (self.key.is_empty(), name.is_empty()) {
+            (true, _) => name.to_string(),
+            (false, true) => self.key.clone(),
+            (false, false) => format!("{}/{name}", self.key),
+        }
     }
-    let store = builder
-        .build()
-        .map_err(|e| IoError::transient(format!("s3 bucket {bucket}: {e}")))?;
-    Ok(Arc::new(store))
+
+    /// The location `name` under this one.
+    pub(crate) fn join(&self, name: &str) -> Location {
+        Location {
+            key: self.key(name),
+            ..self.clone()
+        }
+    }
+
+    /// The URI of `key` in this location's store, written as this location is.
+    pub(crate) fn at(&self, key: &str) -> String {
+        format!("{}/{key}", self.root)
+    }
+
+    /// The URI of `name` under this location.
+    pub(crate) fn uri(&self, name: &str) -> String {
+        self.at(&self.key(name))
+    }
+
+    /// The key in this location's store of `uri`. Err when `uri` is in another store.
+    pub(crate) fn key_of(&self, uri: &str) -> Result<Path, String> {
+        let file = Location::parse(uri)?;
+        if file.store != self.store {
+            return Err(format!("{uri:?} is in another store than {:?}", self.root));
+        }
+        Path::parse(&file.key).map_err(|e| format!("{uri:?} is no path: {e}"))
+    }
+
+    /// The store this location is in, each call retried for up to `stall_after`. `grant`, when given, signs every
+    /// request. Else S3 is signed as `access` says, and another cloud with the host's credentials. `access.endpoint`
+    /// is the store's address in any cloud.
+    pub(crate) fn open(
+        &self,
+        access: &S3Access,
+        grant: Option<CatalogGrant>,
+        tls: Option<&Tls>,
+        stall_after: Duration,
+        secrets: &HeldSecrets,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<Arc<dyn ObjectStore>, IoError> {
+        let failed = |e: object_store::Error| IoError::transient(format!("{}: {e}", self.root));
+        let connector = Connector {
+            tls: client_config(tls, secrets)?,
+        };
+        let retry = object_store::RetryConfig {
+            retry_timeout: stall_after,
+            ..object_store::RetryConfig::default()
+        };
+        let _entered = runtime.enter();
+        let (credentials, access_point) = match grant {
+            Some(grant) => (Some(grant.credentials), grant.access_point),
+            None => (None, None),
+        };
+        let store: Arc<dyn ObjectStore> = match (&self.store, credentials) {
+            (Store::S3(bucket), credentials @ (None | Some(Credentials::Aws(_)))) => {
+                let mut builder = Aws::with_connector(access, connector, retry, secrets)?
+                    .builder
+                    .with_bucket_name(bucket);
+                if let Some(Credentials::Aws(credentials)) = credentials {
+                    builder = builder.with_credentials(credentials);
+                }
+                if let Some(arn) = access_point {
+                    let (endpoint, region) =
+                        access_point_address(&arn).map_err(|e| IoError::transient(format!("{}: {e}", self.root)))?;
+                    // The access point's address names the bucket, so a request's path holds only the key.
+                    builder = builder
+                        .with_region(region)
+                        .with_endpoint(&endpoint)
+                        .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint)
+                        .with_virtual_hosted_style_request(true);
+                }
+                Arc::new(builder.build().map_err(failed)?)
+            }
+            _ if !matches!(access.sign_in, AwsSignIn::Host) => {
+                return Err(IoError::rejected(format!(
+                    "{}: AWS credentials sign only for a table in S3",
+                    self.root
+                )));
+            }
+            (Store::Gcs(bucket), credentials @ (None | Some(Credentials::Gcp(_)))) => {
+                let gcs = GcsAccess {
+                    endpoint: access.endpoint.clone(),
+                    service_account_key: None,
+                };
+                let mut builder = Gcp::with_connector(&gcs, connector, retry, secrets)?
+                    .builder
+                    .with_bucket_name(bucket);
+                if let Some(Credentials::Gcp(credentials)) = credentials {
+                    builder = builder.with_credentials(credentials);
+                }
+                Arc::new(builder.build().map_err(failed)?)
+            }
+            (Store::Azure { container, host }, credentials @ (None | Some(Credentials::Azure(_)))) => {
+                let (account, blob) = blob_address(host);
+                let azure = AzureAccess {
+                    account: account.to_string(),
+                    endpoint: Some(access.endpoint.clone().unwrap_or(blob)),
+                    auth_endpoint: None,
+                    credential: None,
+                };
+                let mut builder = Azure::with_connector(&azure, connector, retry, secrets)?
+                    .builder
+                    .with_container_name(container);
+                if let Some(Credentials::Azure(credentials)) = credentials {
+                    builder = builder.with_credentials(credentials);
+                }
+                Arc::new(builder.build().map_err(failed)?)
+            }
+            _ => {
+                return Err(IoError::transient(format!(
+                    "{}: the catalog vends credentials for another cloud",
+                    self.root
+                )));
+            }
+        };
+        Ok(store)
+    }
+}
+
+/// The account an Azure storage `host` names, and its blob address in the cloud the host is in:
+/// `https://acct.blob.core.windows.net` for `acct.dfs.core.windows.net`.
+fn blob_address(host: &str) -> (&str, String) {
+    let (account, service) = host.split_once('.').unwrap_or((host, ""));
+    let cloud = service.split_once('.').map_or(service, |(_, cloud)| cloud);
+    (account, format!("https://{account}.blob.{cloud}"))
 }
 
 /// What a table's catalog vends for the table's storage.
 pub(crate) struct CatalogGrant {
-    pub(crate) credentials: AwsCredentialProvider,
+    pub(crate) credentials: Credentials,
     /// The ARN of the S3 access point the credentials are for, which every request then goes to.
     pub(crate) access_point: Option<String>,
+}
+
+/// Credentials for a store, of the cloud it is in.
+pub(crate) enum Credentials {
+    Aws(AwsCredentialProvider),
+    Azure(AzureCredentialProvider),
+    Gcp(GcpCredentialProvider),
 }
 
 /// AWS as one [`S3Access`] reaches it: a store for any bucket, and the signature for any other AWS call, all under
@@ -1353,7 +1499,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::io::settings::{AwsSignIn, SecretRef};
+    use crate::io::settings::{AccessKey, SecretRef};
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {
@@ -1709,5 +1855,111 @@ mod tests {
         assert!(refused.contains("BadScheme"), "{refused}");
         let tried = get(true);
         assert!(!tried.contains("BadScheme"), "{tried}");
+    }
+
+    #[test]
+    fn a_location_names_its_store_and_a_key_in_it() {
+        let at = |uri: &str| Location::parse(uri).unwrap();
+        let s3 = at("s3a://bucket/wh/t/");
+        assert_eq!((&s3.store, s3.key.as_str()), (&Store::S3("bucket".into()), "wh/t"));
+        assert_eq!(s3.uri("data/x.parquet"), "s3a://bucket/wh/t/data/x.parquet");
+        assert_eq!(s3.key_of("s3://bucket/wh/t/m.avro").unwrap().as_ref(), "wh/t/m.avro");
+        assert!(s3.key_of("s3://other/wh/t/m.avro").is_err());
+        assert!(s3.key_of("gs://bucket/wh/t/m.avro").is_err());
+        assert_eq!(at("gs://b").store, Store::Gcs("b".into()));
+        assert_eq!(at("gs://b").uri("x"), "gs://b/x");
+        let azure = at("abfss://lake@acct.dfs.core.windows.net/t");
+        let store = Store::Azure {
+            container: "lake".into(),
+            host: "acct.dfs.core.windows.net".into(),
+        };
+        assert_eq!(azure.store, store);
+        assert_eq!(
+            azure.join("data").uri("x"),
+            "abfss://lake@acct.dfs.core.windows.net/t/data/x"
+        );
+        assert!(azure.key_of("abfss://other@acct.dfs.core.windows.net/t/x").is_err());
+        for (uri, why) in [
+            ("s3:///t", "names no bucket"),
+            ("gs://", "names no bucket"),
+            ("abfss://acct.dfs.core.windows.net/t", "names no container"),
+            ("wasbs://lake@/t", "names no container"),
+            ("http://b/t", "none of S3"),
+            ("b/t", "none of S3"),
+        ] {
+            let e = Location::parse(uri).unwrap_err();
+            assert!(e.contains(why), "{uri}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_azure_host_names_its_account_and_blob_address() {
+        for (host, account, blob) in [
+            (
+                "acct.dfs.core.windows.net",
+                "acct",
+                "https://acct.blob.core.windows.net",
+            ),
+            (
+                "acct.blob.core.windows.net",
+                "acct",
+                "https://acct.blob.core.windows.net",
+            ),
+            (
+                "acct.dfs.core.usgovcloudapi.net",
+                "acct",
+                "https://acct.blob.core.usgovcloudapi.net",
+            ),
+        ] {
+            assert_eq!(blob_address(host), (account, blob.to_string()), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_location_opens_the_store_of_its_cloud() {
+        let runtime = runtime().unwrap();
+        let open = |uri: &str, access: &S3Access, credentials: Option<Credentials>| {
+            let grant = credentials.map(|credentials| CatalogGrant {
+                credentials,
+                access_point: None,
+            });
+            let stall = Duration::from_secs(1);
+            Location::parse(uri)
+                .unwrap()
+                .open(access, grant, None, stall, &HeldSecrets::default(), &runtime)
+        };
+        let host = S3Access {
+            region: Some("us-east-1".into()),
+            ..S3Access::default()
+        };
+        let sas = || {
+            let sas = object_store::azure::AzureCredential::SASToken(vec![("sig".into(), "x".into())]);
+            Credentials::Azure(Arc::new(object_store::StaticCredentialProvider::new(sas)))
+        };
+        let azure = open("abfss://lake@acct.dfs.core.windows.net/t", &host, Some(sas())).unwrap();
+        assert_eq!(azure.to_string(), "MicrosoftAzure { account: acct, container: lake }");
+        let token = object_store::gcp::GcpCredential { bearer: "t".into() };
+        let token = Credentials::Gcp(Arc::new(object_store::StaticCredentialProvider::new(token)));
+        assert_eq!(
+            open("gs://lake/t", &host, Some(token)).unwrap().to_string(),
+            "GoogleCloudStorage(lake)"
+        );
+        assert!(open("s3://lake/t", &host, None).unwrap().to_string().contains("lake"));
+
+        let e = open("s3://lake/t", &host, Some(sas())).err().unwrap();
+        assert!(e.to_string().contains("credentials for another cloud"), "{e}");
+        // Credentials the destination names for AWS sign nothing in another cloud.
+        let keyed = S3Access {
+            sign_in: AwsSignIn::Key(AccessKey {
+                id: SecretRef::WorkerLocal("AWS_ACCESS_KEY_ID".into()),
+                secret: SecretRef::WorkerLocal("AWS_SECRET_ACCESS_KEY".into()),
+            }),
+            ..host
+        };
+        let e = open("gs://lake/t", &keyed, None).err().unwrap();
+        assert!(
+            e.to_string().contains("AWS credentials sign only for a table in S3"),
+            "{e}"
+        );
     }
 }

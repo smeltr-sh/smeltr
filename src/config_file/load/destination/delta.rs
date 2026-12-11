@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaDestinationDto {
-    /// The table's root, `s3://bucket/path`. Exactly one of `location` and `unityCatalog`.
+    /// The table's root, `s3://bucket/path`, `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`.
+    /// Exactly one of `location` and `unityCatalog`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     location: Option<String>,
     /// A Unity Catalog external table, whose root and storage credentials the catalog gives.
@@ -96,22 +97,16 @@ impl DestinationSpec for DeltaDestinationDto {
         access.check(&what, errors);
         match (location, unity_catalog) {
             (Some(_), Some(_)) => errors.at("location").push(format!(
-                "{what} names both a location and a unityCatalog table. Name the table's root in S3 as location, or its \
+                "{what} names both a location and a unityCatalog table. Name the table's root as location, or its \
                  Unity Catalog table as unityCatalog, not both"
             )),
             (None, None) => errors.at("location").push(format!(
-                "{what} names no table. Name its root in S3 as location, as s3://bucket/path, or its Unity Catalog table \
+                "{what} names no table. Name its root as location, as s3://bucket/path, or its Unity Catalog table \
                  as unityCatalog"
             )),
             (Some(location), None) => {
-                let bucket = ["s3://", "s3a://"]
-                    .iter()
-                    .find_map(|scheme| location.trim().strip_prefix(scheme))
-                    .map(|rest| rest.split('/').next().unwrap_or_default());
-                if bucket.is_none_or(str::is_empty) {
-                    errors.at("location").push(format!(
-                        "{what} keeps its table at {location:?}; give the table's root in S3, as s3://bucket/path"
-                    ));
+                if let Err(why) = crate::io::objects::Location::parse(location.trim()) {
+                    errors.at("location").push(format!("{what}: {why}"));
                 }
             }
             (None, Some(uc)) => check_unity_catalog(uc, access, &what, errors),

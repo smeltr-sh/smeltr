@@ -58,11 +58,21 @@ use crate::plan::config::OtherKeys;
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
 
+/// Where the fuzzed table is: in each cloud a table is written to.
+const LOCATIONS: &[&str] = &[
+    "s3://bucket/wh/t",
+    "gs://bucket/wh/t",
+    "abfss://bucket@acct.dfs.core.windows.net/wh/t",
+];
+
 /// A file interval short enough that a table takes a commit while batches are still coming.
 const SHORT_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
+    "location s3",
+    "location gs",
+    "location abfss",
     "tables named",
     "table named as the default",
     "named table refused",
@@ -1271,14 +1281,21 @@ fn check_table(
     taken: &BTreeMap<i64, BTreeMap<String, Val>>,
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
-    let table = fake.lock().table.clone().ok_or("no table was made")?;
+    let (table, location) = {
+        let fake = fake.lock();
+        (
+            fake.table.clone().ok_or("no table was made")?,
+            fake.location().to_string(),
+        )
+    };
+    let root = Location::parse(&location)?.at("");
     // smeltr's own schema, which says whether a column holds a variant.
     let schema = table.schema().ok_or("the table has no current schema")?;
     let objects = runtime.block_on(async {
         let mut objects = Vec::new();
         for meta in store.list(None).try_collect::<Vec<_>>().await? {
             let bytes = store.get(&meta.location).await?.bytes().await?;
-            objects.push((format!("s3://bucket/{}", meta.location), bytes.to_vec()));
+            objects.push((format!("{root}{}", meta.location), bytes.to_vec()));
         }
         Ok::<_, object_store::Error>(objects)
     });
@@ -1298,9 +1315,7 @@ fn check_table(
     let spec = read.metadata.default_partition_spec();
     let lineage = read.metadata.format_version() as u8 >= ROW_LINEAGE_VERSION;
     let get = |uri: &str| -> Result<Vec<u8>, String> {
-        let key = uri
-            .strip_prefix("s3://bucket/")
-            .ok_or(format!("{uri} is outside the bucket"))?;
+        let key = uri.strip_prefix(&root).ok_or(format!("{uri} is outside the bucket"))?;
         let store = store.clone();
         let key = Path::parse(key).map_err(|e| format!("{uri}: {e}"))?;
         runtime
@@ -1327,11 +1342,11 @@ fn check_table(
                 entry.path.clone(),
             ));
         }
-        if !entry.path.starts_with("s3://bucket/wh/t/data/") {
+        if !entry.path.starts_with(&format!("{location}/data/")) {
             return Err(format!("a data file is at {}", entry.path));
         }
-        // S3 keys are at most 1024 bytes.
-        if entry.path.len() - "s3://bucket/".len() > 1024 {
+        // Object keys are at most 1024 bytes.
+        if entry.path.len() - root.len() > 1024 {
             return Err(format!("a data file's key is {} bytes long", entry.path.len()));
         }
         if entry.path.contains("/partition-") {
@@ -1471,7 +1486,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let record = record_of(&columns, open_record);
     let leaves = leaves(&columns);
 
-    let fake = Arc::new(Mutex::new(Fake::default()));
+    // Drawn apart too. Every cloud's table is written into the one store, whose keys name no bucket or container.
+    let location = *Rng::seeded(seed.wrapping_add(LOCATIONS.len() as u64)).pick(LOCATIONS);
+    reached.push(format!(
+        "location {}",
+        &location[..location.find(':').unwrap_or_default()]
+    ));
+    let mut table = Fake::default();
+    table.location = location.to_string();
+    let fake = Arc::new(Mutex::new(table));
     let url = serve(fake.clone());
     let store = Arc::new(InMemory::new());
     let runtime = objects::runtime().map_err(|e| e.message)?;

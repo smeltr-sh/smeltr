@@ -1,10 +1,12 @@
-//! The Delta destination against LocalStack's S3, as `just live-up` runs it.
+//! The Delta destination against LocalStack's S3, and through Unity Catalog against the GCS and Azure emulators, as
+//! `just live-up` runs them.
 //!
 //! `io::delta`'s unit tests cover the log, its commits and its checkpoints against an in-memory store. This file is
 //! the contract with a real S3 API: a commit is written only where none is, two destinations on one table take turns
 //! in its log, and the log's adds name exactly the data files in the bucket.
 //!
-//! Point it at `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
+//! Point it at `S3_TEST_ENDPOINT`, `GCS_TEST_ENDPOINT` and `AZURE_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a
+//! missing one fails rather than skips.
 
 use crate::harness;
 use crate::live;
@@ -224,9 +226,9 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
 }
 
 /// A Databricks workspace on 127.0.0.1 whose Unity Catalog places `catalog.web.access` at `location`, any other
-/// `catalog.web.<name>` but `gone`, which it does not hold, at `location_<name>`, and vends LocalStack's keys for them,
-/// to every caller, until the test ends.
-fn workspace(location: String) -> String {
+/// `catalog.web.<name>` but `gone`, which it does not hold, at `location_<name>`, and vends `vended` for them, with an
+/// expiry, to every caller, until the test ends.
+fn workspace(location: String, vended: serde_json::Value) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -255,7 +257,12 @@ fn workspace(location: String) -> String {
                 if name == "gone" {
                     let body = r#"{"error_code":"TABLE_DOES_NOT_EXIST","message":"no table catalog.web.gone"}"#;
                     let mut conn = reader.into_inner();
-                    write!(conn, "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    write!(
+                        conn,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
                     continue;
                 }
                 serde_json::json!({
@@ -268,10 +275,9 @@ fn workspace(location: String) -> String {
                     },
                 })
             } else {
-                serde_json::json!({
-                    "aws_temp_credentials": {"access_key_id": "test", "secret_access_key": "test", "session_token": "x"},
-                    "expiration_time": in_an_hour,
-                })
+                let mut credentials = vended.clone();
+                credentials["expiration_time"] = in_an_hour.into();
+                credentials
             }
             .to_string();
             let mut conn = reader.into_inner();
@@ -286,15 +292,16 @@ fn workspace(location: String) -> String {
     url
 }
 
-/// A table reached through Unity Catalog is found at the location it names and written with the credentials it vends:
-/// no bucket key is configured.
-#[test]
-fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
-    let Some(s3) = live::s3("live_a_unity_catalog_table_is_written_with_the_credentials_it_vends") else {
-        return;
-    };
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
-    let root = unique("unity");
+/// LocalStack's keys, as Unity Catalog vends AWS credentials.
+fn localstack_keys() -> serde_json::Value {
+    serde_json::json!({
+        "aws_temp_credentials": {"access_key_id": "test", "secret_access_key": "test", "session_token": "x"},
+    })
+}
+
+/// Writes a row to the Unity Catalog table at `location`, its store reached at `endpoint` and signed with `vended`,
+/// what the workspace vends.
+fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Value) {
     let plan = harness::compile_ok(vec![harness::code(
         0,
         "host: str; n: i64; Object.assign($, json(_raw));",
@@ -305,7 +312,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
         changes: TableChanges::ALL,
         location: String::new(),
         unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
-            workspace: workspace(format!("s3://{BUCKET}/{root}")),
+            workspace: workspace(location, vended),
             table: "catalog.web.access".to_string(),
             client_id: "app".to_string(),
             client_secret: stored("client-secret"),
@@ -313,7 +320,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
         partition_by: Vec::new(),
         storage: S3Access {
             region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.clone()),
+            endpoint: Some(endpoint.to_string()),
             auth_endpoint: None,
             sign_in: AwsSignIn::Host,
         },
@@ -341,6 +348,26 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
         ..OwnedRecord::default()
     }];
     deliver(d.as_mut(), 1, rows);
+}
+
+/// Of `names`, the table's first commit and its one data file under `root`.
+fn one_commit_and_one_file(root: &str, names: &[String]) {
+    let commit = format!("{root}/_delta_log/{:020}.json", 1);
+    assert!(names.contains(&commit), "{names:?}");
+    let files: Vec<_> = names.iter().filter(|n| n.ends_with(".parquet")).collect();
+    assert_eq!(files.len(), 1, "{names:?}");
+}
+
+/// A table reached through Unity Catalog is found at the location it names and written with the credentials it vends:
+/// no bucket key is configured.
+#[test]
+fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
+    let Some(s3) = live::s3("live_a_unity_catalog_table_is_written_with_the_credentials_it_vends") else {
+        return;
+    };
+    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    let root = unique("unity");
+    write_through_unity(format!("s3://{BUCKET}/{root}"), &s3, localstack_keys());
 
     let added: Vec<String> = commit(&s3, &root, 1)
         .iter()
@@ -349,6 +376,60 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
         .collect();
     assert_eq!(added.len(), 1, "{added:?}");
     assert!(keys(&s3, &root).contains(&added[0]), "{added:?}");
+}
+
+/// A Unity Catalog table in Cloud Storage is written with the token Unity Catalog vends for it.
+#[test]
+fn live_a_unity_catalog_table_in_gcs_is_written_with_the_token_it_vends() {
+    let Some(gcs) = live::gcs("live_a_unity_catalog_table_in_gcs_is_written_with_the_token_it_vends") else {
+        return;
+    };
+    let (bucket, root) = (unique("delta"), unique("unity"));
+    ureq::post(format!("{gcs}/storage/v1/b?project=smeltr"))
+        .send_json(serde_json::json!({ "name": bucket }))
+        .expect("bucket made");
+    let token = serde_json::json!({"gcp_oauth_token": {"oauth_token": "ya29.live"}});
+    write_through_unity(format!("gs://{bucket}/{root}"), &gcs, token);
+
+    let listing: serde_json::Value = ureq::get(format!("{gcs}/storage/v1/b/{bucket}/o?prefix={root}/"))
+        .call()
+        .expect("listed")
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let names: Vec<String> = (listing["items"].as_array().unwrap().iter())
+        .map(|o| o["name"].as_str().unwrap().to_string())
+        .collect();
+    one_commit_and_one_file(&root, &names);
+}
+
+/// A Unity Catalog table in Azure Blob Storage is written with the SAS token Unity Catalog vends for it.
+#[test]
+fn live_a_unity_catalog_table_in_azure_is_written_with_the_sas_token_it_vends() {
+    let Some(azure) = live::azure("live_a_unity_catalog_table_in_azure_is_written_with_the_sas_token_it_vends") else {
+        return;
+    };
+    use crate::store_access::{AZURE_ACCOUNT, AZURE_SAS};
+    let (container, root) = (unique("delta").replace('_', "-"), unique("unity"));
+    ureq::put(format!("{azure}/{container}?restype=container&{AZURE_SAS}"))
+        .send_empty()
+        .expect("container made");
+    let sas = serde_json::json!({"azure_user_delegation_sas": {"sas_token": AZURE_SAS}});
+    let location = format!("abfss://{container}@{AZURE_ACCOUNT}.dfs.core.windows.net/{root}");
+    write_through_unity(location, &azure, sas);
+
+    let listing = ureq::get(format!(
+        "{azure}/{container}?restype=container&comp=list&prefix={root}/&{AZURE_SAS}"
+    ))
+    .call()
+    .expect("listed")
+    .body_mut()
+    .read_to_string()
+    .unwrap();
+    let names: Vec<String> = (listing.split("<Name>").skip(1))
+        .map(|n| n[..n.find("</Name>").unwrap()].to_string())
+        .collect();
+    one_commit_and_one_file(&root, &names);
 }
 
 /// Rows name Unity Catalog tables (`__destination.table`): each table a row names is opened as its first row comes and
@@ -368,7 +449,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
         changes: TableChanges::ALL,
         location: String::new(),
         unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
-            workspace: workspace(format!("s3://{BUCKET}/{root}")),
+            workspace: workspace(format!("s3://{BUCKET}/{root}"), localstack_keys()),
             table: "catalog.web.access".to_string(),
             client_id: "app".to_string(),
             client_secret: stored("client-secret"),

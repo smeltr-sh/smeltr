@@ -20,6 +20,7 @@ use super::fuzz_loader::{
     table_bundle,
 };
 use crate::fuzz::Rng;
+use crate::io::objects::Location;
 use crate::io::settings::{AwsSignIn, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
@@ -38,7 +39,13 @@ const LOCATIONS: Pool = &[
     (r#""s3://""#, true),
     (r#""s3:///web""#, true),
     (r#""S3://lake/web""#, true),
-    (r#""gs://lake/web""#, true),
+    (r#""gs://lake/web""#, false),
+    (r#""s3n://lake/web""#, false),
+    (r#""abfss://lake@acct.dfs.core.windows.net/web""#, false),
+    (r#""wasbs://lake@acct.blob.core.windows.net""#, false),
+    (r#""gs://""#, true),
+    (r#""abfss://acct.dfs.core.windows.net/web""#, true),
+    (r#""abfss://lake@/web""#, true),
 ];
 
 /// Refused when it is no root URL.
@@ -441,6 +448,9 @@ fn known(rng: &mut Rng) -> Case {
 const PIECES: &[&str] = &[
     "s3://",
     "s3a://",
+    "gs://",
+    "abfss://",
+    "@",
     "https://",
     "http://",
     "lake",
@@ -584,7 +594,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
                 ));
             }
         }
-        None if !has_uc && c.location.starts_with("s3") && c.location == c.location.trim() => {}
+        None if !has_uc && Location::parse(&c.location).is_ok() && c.location == c.location.trim() => {}
         _ => {
             return Err(format!(
                 "built location {:?} and unityCatalog {:?}",

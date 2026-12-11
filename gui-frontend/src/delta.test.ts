@@ -30,9 +30,25 @@ describe('a Delta destination', () => {
   });
 
   it('reads a location as the load does', () => {
-    for (const bad of ['lake/tables/web', 'https://lake/tables/web', 's3://', 's3:///tables/web'])
+    for (const bad of [
+      'lake/tables/web',
+      'https://lake/tables/web',
+      's3://',
+      's3:///tables/web',
+      'gs://',
+      'abfss://acct.dfs.core.windows.net/web',
+      'abfss://lake@/web',
+    ])
       expect(locationRefusal(bad)).toMatch(/s3:\/\/bucket\/path/);
-    for (const fine of ['s3://lake/tables/web', 's3a://lake/tables/web', 's3://lake', ''])
+    for (const fine of [
+      's3://lake/tables/web',
+      's3a://lake/tables/web',
+      's3://lake',
+      'gs://lake/tables/web',
+      'abfss://lake@acct.dfs.core.windows.net/tables/web',
+      'wasbs://lake@acct.blob.core.windows.net',
+      '',
+    ])
       expect(locationRefusal(fine)).toBeUndefined();
   });
 

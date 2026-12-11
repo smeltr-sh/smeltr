@@ -50,17 +50,21 @@ export function setNaming(d: DeltaDestination, choice: TableNaming) {
 }
 
 /** The schemes a table's root may be named with. Mirrors `check_delta`. */
-const SCHEMES = ['s3://', 's3a://'];
+const BUCKET_SCHEMES = ['s3', 's3a', 's3n', 'gs'];
+const CONTAINER_SCHEMES = ['abfs', 'abfss', 'wasb', 'wasbs'];
 
-/** Why the location cannot be saved, or nothing. An empty one is the save's to name. */
+/** Why the location cannot be saved, or nothing, as the load reads it. An empty one is the save's to name. */
 export function locationRefusal(location: string): string | undefined {
   const l = location.trim();
   if (l === '') return undefined;
-  const rest = SCHEMES.map((s) => (l.startsWith(s) ? l.slice(s.length) : undefined)).find(
-    (r) => r !== undefined,
-  );
-  if (rest !== undefined && rest.split('/')[0] !== '') return undefined;
-  return "Give the table's root in S3, as s3://bucket/path.";
+  const at = l.indexOf('://');
+  const scheme = at < 0 ? '' : l.slice(0, at);
+  const authority = l.slice(at + 3).split('/')[0];
+  const container = authority.indexOf('@');
+  if (BUCKET_SCHEMES.includes(scheme) && authority !== '') return undefined;
+  if (CONTAINER_SCHEMES.includes(scheme) && container > 0 && container < authority.length - 1)
+    return undefined;
+  return "Give the table's root as s3://bucket/path, gs://bucket/path or abfss://container@account.dfs.core.windows.net/path.";
 }
 
 /** Why the partition columns cannot be saved, or nothing: Delta partitions by top-level columns, by their values, so

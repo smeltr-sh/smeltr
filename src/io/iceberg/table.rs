@@ -15,8 +15,9 @@
 //!   C-->>W: committed, 409: reload and commit again, or lost: look for it before the next commit
 //! ```
 //!
-//! Only tables in S3, or a store that speaks its API, are written. Storage is signed with what the destination names,
-//! else with what the catalog vends, renewed before it expires, else with the host's credentials.
+//! A table is written in S3, or a store that speaks its API, in Google Cloud Storage or in Azure Blob Storage, as its
+//! location says. Storage is signed with what the destination names, else with what the catalog vends, renewed before
+//! it expires, else with the host's credentials.
 
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
@@ -25,8 +26,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use object_store::aws::{AwsCredential, AwsCredentialProvider};
+use object_store::aws::AwsCredential;
+use object_store::azure::AzureCredential;
 use object_store::client::HttpRequestBody;
+use object_store::gcp::GcpCredential;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
@@ -44,25 +47,31 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, Tables, Target, wait,
 };
-use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
 use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
-use crate::io::vended::Vended;
+use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
-
-/// The schemes of an S3 location.
-const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
 
 /// The keys a catalog vends S3 credentials under (Iceberg's S3FileIOProperties).
 const ACCESS_KEY_ID: &str = "s3.access-key-id";
 const SECRET_ACCESS_KEY: &str = "s3.secret-access-key";
 const SESSION_TOKEN: &str = "s3.session-token";
 const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
+
+/// The keys a catalog vends an Azure SAS token under, each followed by the account's address (Iceberg's
+/// AzureProperties).
+const SAS_TOKEN: &str = "adls.sas-token.";
+const SAS_TOKEN_EXPIRES_AT_MS: &str = "adls.sas-token-expires-at-ms.";
+
+/// The keys a catalog vends a Google Cloud OAuth token under (Iceberg's GCPProperties).
+const OAUTH2_TOKEN: &str = "gcs.oauth2.token";
+const OAUTH2_TOKEN_EXPIRES_AT: &str = "gcs.oauth2.token-expires-at";
 
 /// How long vended credentials that name no expiry are kept before they are asked for again: an STS session's
 /// shortest life is 15 minutes.
@@ -139,7 +148,7 @@ fn target(
     let mut catalog = signed_in.another();
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
     let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
-    let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
+    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(
         config,
         &loaded.config,
@@ -148,18 +157,11 @@ fn target(
         &meta,
         || Ok(signed_in.another()),
     )?;
-    let store = objects::s3_bucket(
-        &access,
-        &location.bucket,
-        credentials.map(|credentials| objects::CatalogGrant {
-            credentials,
-            access_point: None,
-        }),
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        runtime,
-    )?;
+    let grant = credentials.map(|credentials| objects::CatalogGrant {
+        credentials,
+        access_point: None,
+    });
+    let store = location.open(&access, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
     let committer = IcebergCommitter::new(
         catalog,
         d,
@@ -591,7 +593,7 @@ fn storage(
     data: &Location,
     meta: &Location,
     renewing: impl FnOnce() -> Result<Catalog, IoError>,
-) -> Result<(S3Access, Option<AwsCredentialProvider>), IoError> {
+) -> Result<(S3Access, Option<Credentials>), IoError> {
     let mut access = config.storage.clone().unwrap_or(S3Access {
         region: None,
         endpoint: None,
@@ -599,6 +601,7 @@ fn storage(
         sign_in: AwsSignIn::Host,
     });
     if access.endpoint.is_none()
+        && matches!(data.store, Store::S3(_))
         && let Some(endpoint) = table_config.get("s3.endpoint")
     {
         // The catalog names this endpoint, not the admin, so plain HTTP off this host was never chosen.
@@ -619,7 +622,7 @@ fn storage(
     if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
-    let (data, meta) = (data.uri(""), meta.uri(""));
+    let (data, meta) = (data.clone(), meta.clone());
     let Some(first) = vended_credential(vended, table_config, &data, &meta)
         .map_err(|why| IoError::transient(format!("iceberg table {}: {why}", config.table)))?
     else {
@@ -643,21 +646,20 @@ fn storage(
         };
         found.ok_or_else(|| "the catalog vended no credentials for the table's storage".to_string())
     };
-    let provider = Vended::new("the catalog".to_string(), first, renew);
-    Ok((access, Some(Arc::new(provider))))
+    Ok((access, Some(vended::vended("the catalog".to_string(), first, renew))))
 }
 
-/// The credentials a catalog vended for the table's `data` and `meta` locations, and when they are to be renewed by:
-/// those whose prefix is the longest that holds both, whichever of `s3`, `s3a` and `s3n` either names, else the
-/// table's config when it vended none. `None` when it vended no keys. Err when it vended credentials and none holds
-/// both.
+/// The credentials a catalog vended for the table's `data` and `meta` locations, for the cloud they are in, and when
+/// they are to be renewed by: those whose prefix is the longest that holds both, whichever of `s3`, `s3a` and `s3n`
+/// either names, else the table's config when it vended none. `None` when it vended no keys. Err when it vended
+/// credentials and none holds both.
 fn vended_credential(
     vended: &[StorageCredential],
     table_config: &BTreeMap<String, String>,
-    data: &str,
-    meta: &str,
-) -> Result<Option<(Arc<AwsCredential>, SystemTime)>, String> {
-    let within = |location: &str| format!("{}/", s3_scheme(location).trim_end_matches('/'));
+    data: &Location,
+    meta: &Location,
+) -> Result<Option<(Credential, SystemTime)>, String> {
+    let within = |location: &Location| format!("{}/", s3_scheme(&location.uri("")).trim_end_matches('/'));
     let (data_within, meta_within) = (within(data), within(meta));
     let holding = vended
         .iter()
@@ -671,27 +673,52 @@ fn vended_credential(
         None if vended.is_empty() => table_config,
         None => {
             return Err(format!(
-                "the catalog vended no single credential for both the table's data location {data} and its metadata \
-                 location {meta}"
+                "the catalog vended no single credential for both the table's data location {} and its metadata \
+                 location {}",
+                data.uri(""),
+                meta.uri("")
             ));
         }
     };
+    let (credential, expires_at_ms) = match &data.store {
+        Store::S3(_) => {
+            let (Some(key_id), Some(secret_key)) = (properties.get(ACCESS_KEY_ID), properties.get(SECRET_ACCESS_KEY))
+            else {
+                return Ok(None);
+            };
+            let credential = AwsCredential {
+                key_id: key_id.clone(),
+                secret_key: secret_key.clone(),
+                token: properties.get(SESSION_TOKEN).cloned(),
+            };
+            (Credential::Aws(Arc::new(credential)), EXPIRES_AT_MS.to_string())
+        }
+        // Keyed by the account's address, as Iceberg's ADLSFileIO looks them up.
+        Store::Azure { host, .. } => {
+            let Some(token) = properties.get(&format!("{SAS_TOKEN}{host}")) else {
+                return Ok(None);
+            };
+            let pairs = object_store::azure::split_sas(token).map_err(|e| format!("its SAS token: {e}"))?;
+            let credential = Credential::Azure(Arc::new(AzureCredential::SASToken(pairs)));
+            (credential, format!("{SAS_TOKEN_EXPIRES_AT_MS}{host}"))
+        }
+        Store::Gcs(_) => {
+            let Some(token) = properties.get(OAUTH2_TOKEN) else {
+                return Ok(None);
+            };
+            let credential = GcpCredential { bearer: token.clone() };
+            (
+                Credential::Gcp(Arc::new(credential)),
+                OAUTH2_TOKEN_EXPIRES_AT.to_string(),
+            )
+        }
+    };
     let expires = properties
-        .get(EXPIRES_AT_MS)
+        .get(&expires_at_ms)
         .and_then(|ms| ms.parse::<u64>().ok())
         .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
         .unwrap_or_else(|| SystemTime::now() + RENEW_BEFORE + UNDATED_LIFE);
-    let (Some(key_id), Some(secret_key)) = (properties.get(ACCESS_KEY_ID), properties.get(SECRET_ACCESS_KEY)) else {
-        return Ok(None);
-    };
-    Ok(Some((
-        Arc::new(AwsCredential {
-            key_id: key_id.clone(),
-            secret_key: secret_key.clone(),
-            token: properties.get(SESSION_TOKEN).cloned(),
-        }),
-        expires,
-    )))
+    Ok(Some((credential, expires)))
 }
 
 /// `uri` with an S3 scheme written `s3`.
@@ -702,76 +729,28 @@ fn s3_scheme(uri: &str) -> String {
     }
 }
 
-/// An S3 location: its bucket, and the key it names under it.
-#[derive(Clone, Debug, PartialEq)]
-struct Location {
-    scheme: String,
-    bucket: String,
-    /// Without a slash at either end. Empty for the bucket's root.
-    key: String,
+/// Where the table's data files go, and where its manifests and manifest lists go, under `location`, the table's.
+fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Location), String> {
+    Ok((
+        within(location, table, "write.data.path", "data")?,
+        within(location, table, "write.metadata.path", "metadata")?,
+    ))
 }
 
-impl Location {
-    fn parse(uri: &str) -> Result<Location, String> {
-        let (scheme, bucket, key) = objects::s3_uri(uri, &S3_SCHEMES, "an iceberg table")?;
-        Ok(Location {
-            scheme: scheme.to_string(),
-            bucket: bucket.to_string(),
-            key,
-        })
+/// Where the table keeps one kind of file: the location `property` names, else `default` under `location`, the
+/// table's.
+fn within(location: &Location, table: &TableMetadata, property: &str, default: &str) -> Result<Location, String> {
+    let Some(uri) = table.properties.get(property) else {
+        return Ok(location.join(default));
+    };
+    let place = Location::parse(uri)?;
+    if place.store != location.store {
+        return Err(format!(
+            "its {property} {uri:?} is in another store than its location, {:?}",
+            location.uri("")
+        ));
     }
-
-    /// The key `name` under this location.
-    fn key(&self, name: &str) -> String {
-        match (self.key.is_empty(), name.is_empty()) {
-            (true, _) => name.to_string(),
-            (false, true) => self.key.clone(),
-            (false, false) => format!("{}/{name}", self.key),
-        }
-    }
-
-    /// The URI of `name` under this location, as the table's metadata names files.
-    fn uri(&self, name: &str) -> String {
-        format!("{}://{}/{}", self.scheme, self.bucket, self.key(name))
-    }
-
-    /// Where the table's data files go, and where its manifests and manifest lists go.
-    fn places(&self, table: &TableMetadata) -> Result<(Location, Location), String> {
-        Ok((
-            self.within(table, "write.data.path", "data")?,
-            self.within(table, "write.metadata.path", "metadata")?,
-        ))
-    }
-
-    /// Where the table keeps one kind of file: the location `property` names, else `default` under the table's.
-    fn within(&self, table: &TableMetadata, property: &str, default: &str) -> Result<Location, String> {
-        let Some(uri) = table.properties.get(property) else {
-            return Ok(Location {
-                key: self.key(default),
-                ..self.clone()
-            });
-        };
-        let place = Location::parse(uri)?;
-        if place.bucket != self.bucket {
-            return Err(format!(
-                "its {property} {uri:?} is in another bucket than its location's, {}",
-                self.bucket
-            ));
-        }
-        Ok(place)
-    }
-
-    /// The key under this location's bucket of `uri`, a file of the table.
-    fn key_of(&self, uri: &str) -> Result<Path, String> {
-        let file = Location::parse(uri)?;
-        if file.bucket != self.bucket {
-            return Err(format!(
-                "{uri:?} is in another bucket than the table's, {}",
-                self.bucket
-            ));
-        }
-        Path::parse(&file.key).map_err(|e| format!("{uri:?} is no path: {e}"))
-    }
+    Ok(place)
 }
 
 /// Records closed files as the table's next snapshot: a manifest of them, and a manifest list of it and the parent's
@@ -909,7 +888,7 @@ impl IcebergCommitter {
             .ok_or("the table has no default partition spec")?;
         let partition_types = partition_types(&spec, &schema, &metadata.schemas)?;
         let location = Location::parse(&metadata.location)?;
-        let (data, meta) = location.places(&metadata)?;
+        let (data, meta) = places(&location, &metadata)?;
         // Every file would be refused by S3, and its write retried until the destination stalls.
         for (place, what, longest) in [
             (&data, "data", LONGEST_DATA_NAME),
@@ -1052,7 +1031,7 @@ impl IcebergCommitter {
             .unwrap_or_default();
         Ok(DataFileEntry::added(
             snapshot_id,
-            format!("{}://{}/{}", self.location.scheme, self.location.bucket, file.path),
+            self.location.at(&file.path),
             partition,
             file.record_count as i64,
             file.size_bytes as i64,
@@ -1276,10 +1255,22 @@ mod tests {
         pub(super) token_asks: Vec<String>,
         /// The request line of each call for the catalog's config.
         pub(super) configs: Vec<String>,
+        /// Where a created table is. Empty is `s3://bucket/wh/t`.
+        pub(super) location: String,
     }
 
-    /// A REST catalog on 127.0.0.1 holding one table, under whatever namespace and name it is asked for, in
-    /// `s3://bucket/wh/t`. It hands out the token `fake-token` for any client credentials.
+    impl Fake {
+        /// Where a created table is.
+        pub(super) fn location(&self) -> &str {
+            match self.location.as_str() {
+                "" => "s3://bucket/wh/t",
+                named => named,
+            }
+        }
+    }
+
+    /// A REST catalog on 127.0.0.1 holding one table, under whatever namespace and name it is asked for, in the fake's
+    /// location. It hands out the token `fake-token` for any client credentials.
     pub(super) fn serve(fake: Arc<Mutex<Fake>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1340,8 +1331,8 @@ mod tests {
     }
 
     fn answer(fake: &mut Fake, line: &str, body: Value) -> (u16, Value) {
-        let loaded =
-            |table: &TableMetadata| json!({"metadata-location": "s3://bucket/wh/t/metadata/v.json", "metadata": table});
+        let location = fake.location().to_string();
+        let loaded = |table: &TableMetadata| json!({"metadata-location": format!("{location}/metadata/v.json"), "metadata": table});
         let mut words = line.split(' ');
         let method = words.next().unwrap_or_default();
         let path = words.next().unwrap_or_default();
@@ -1364,7 +1355,7 @@ mod tests {
                     next_row_id: None,
                     format_version: 2,
                     table_uuid: "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10".into(),
-                    location: "s3://bucket/wh/t".into(),
+                    location: location.clone(),
                     last_sequence_number: 0,
                     last_column_id: max_id(&serde_json::to_value(&schema).unwrap()),
                     current_schema_id: schema.schema_id,
@@ -2243,20 +2234,6 @@ mod tests {
     }
 
     #[test]
-    fn a_location_is_an_s3_bucket_and_a_key() {
-        let at = Location::parse("s3a://bucket/wh/t/").unwrap();
-        assert_eq!((at.bucket.as_str(), at.key.as_str()), ("bucket", "wh/t"));
-        assert_eq!(at.uri("data/x.parquet"), "s3a://bucket/wh/t/data/x.parquet");
-        assert_eq!(
-            at.key_of("s3a://bucket/wh/t/metadata/m.avro").unwrap().as_ref(),
-            "wh/t/metadata/m.avro"
-        );
-        assert!(at.key_of("s3://other/wh/t/m.avro").is_err());
-        assert!(Location::parse("gs://bucket/t").is_err());
-        assert!(Location::parse("s3:///t").is_err());
-    }
-
-    #[test]
     fn vended_credentials_are_the_longest_prefix_holding_the_table() {
         let credential = |prefix: &str, key: &str| StorageCredential {
             prefix: prefix.into(),
@@ -2271,27 +2248,65 @@ mod tests {
             credential("s3://bucket/wh/t", "long"),
             credential("s3://x/", "x"),
         ];
+        let at = |uri| Location::parse(uri).unwrap();
         let (found, expires) = vended_credential(
             &vended,
             &BTreeMap::new(),
-            "s3a://bucket/wh/t/data",
-            "s3a://bucket/wh/t/metadata",
+            &at("s3a://bucket/wh/t/data"),
+            &at("s3a://bucket/wh/t/metadata"),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(found.key_id, "long");
+        assert!(matches!(found, Credential::Aws(c) if c.key_id == "long"));
         assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(1));
         // Credentials naming no expiry are asked for again.
         let mut undated = credential("s3://bucket/wh/t/", "undated");
         undated.config.remove(EXPIRES_AT_MS);
-        let (_, renew_by) = vended_credential(&[undated], &BTreeMap::new(), "s3://bucket/wh/t", "s3://bucket/wh/t")
+        let table = at("s3://bucket/wh/t");
+        let (_, renew_by) = vended_credential(&[undated], &BTreeMap::new(), &table, &table)
             .unwrap()
             .unwrap();
         assert!(renew_by < SystemTime::now() + RENEW_BEFORE + UNDATED_LIFE + Duration::from_secs(1));
-        assert_eq!(
-            vended_credential(&[], &BTreeMap::new(), "s3://bucket/wh/t/", "s3://bucket/wh/t/"),
+        assert!(matches!(
+            vended_credential(&[], &BTreeMap::new(), &table, &table),
             Ok(None)
-        );
+        ));
+    }
+
+    #[test]
+    fn vended_credentials_are_read_for_the_cloud_the_table_is_in() {
+        let read = |uri: &str, config: &[(&str, &str)]| {
+            let table = Location::parse(uri).unwrap();
+            let config = config.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            vended_credential(&[], &config, &table, &table)
+        };
+        let host = "acct.dfs.core.windows.net";
+        let (sas, expires) = read(
+            &format!("abfss://lake@{host}/wh/t"),
+            &[
+                (&format!("{SAS_TOKEN}{host}"), "sv=2024&sig=abc"),
+                (&format!("{SAS_TOKEN_EXPIRES_AT_MS}{host}"), "2000"),
+                (&format!("{SAS_TOKEN}other.dfs.core.windows.net"), "sig=other"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        let Credential::Azure(sas) = sas else { panic!("{sas:?}") };
+        assert!(matches!(&*sas, AzureCredential::SASToken(pairs) if pairs.contains(&("sig".into(), "abc".into()))));
+        assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(2));
+        // Another account's token signs nothing here.
+        let other = [(&*format!("{SAS_TOKEN}other.dfs.core.windows.net"), "sig=other")];
+        assert!(matches!(read(&format!("abfss://lake@{host}/t"), &other), Ok(None)));
+
+        let gcs = [(OAUTH2_TOKEN, "ya29.t"), (OAUTH2_TOKEN_EXPIRES_AT, "3000")];
+        let (token, expires) = read("gs://lake/wh/t", &gcs).unwrap().unwrap();
+        assert!(matches!(token, Credential::Gcp(t) if t.bearer == "ya29.t"));
+        assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(3));
+        // Keys for S3 sign nothing in another cloud.
+        assert!(matches!(
+            read("gs://lake/t", &[(ACCESS_KEY_ID, "k"), (SECRET_ACCESS_KEY, "s")]),
+            Ok(None)
+        ));
     }
 
     #[test]
@@ -2435,16 +2450,17 @@ mod tests {
             credential("s3://bucket/lake", "lake"),
         ];
         let (data, meta) = ("s3a://bucket/lake/t", "s3://bucket/wh/t/metadata");
-        let (found, _) = vended_credential(&vended, &BTreeMap::new(), data, meta)
+        let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
+        let (found, _) = vended_credential(&vended, &BTreeMap::new(), &data, &meta)
             .unwrap()
             .unwrap();
-        assert_eq!(found.key_id, "bucket");
+        assert!(matches!(found, Credential::Aws(c) if c.key_id == "bucket"));
 
-        let Err(e) = vended_credential(&vended[1..], &BTreeMap::new(), data, meta) else {
+        let Err(e) = vended_credential(&vended[1..], &BTreeMap::new(), &data, &meta) else {
             panic!("credentials holding one location alone must be refused");
         };
         assert!(
-            e.contains("no single credential") && e.contains(data) && e.contains(meta),
+            e.contains("no single credential") && e.contains(&data.uri("")) && e.contains(&meta.uri("")),
             "{e}"
         );
 
@@ -2459,7 +2475,6 @@ mod tests {
             }),
             ..config("http://127.0.0.1:1", &[])
         };
-        let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
         let renewing = || {
             catalog(
                 &config,
