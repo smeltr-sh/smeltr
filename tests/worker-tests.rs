@@ -3,6 +3,7 @@
 //! git-fetched bundle, real Kafka records. Needs `KAFKA_TEST_BROKERS`.
 
 use smeltr::core::id::DestId;
+use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -923,7 +924,8 @@ fn standalone_enrolls_its_own_worker() {
     // A fresh install is a fleet that runs: the group its worker was told to serve is on `main` before any change is
     // deployed, so the first thing this leader reports is not a warning about itself (design doc, Control plane).
     let groups = ready["groups"].as_array().expect("groups is a list");
-    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}");
+    let console = console.lock();
+    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}\n{console}");
     assert_eq!(groups[0]["id"], "standalone", "the group the worker named: {ready}");
     assert_eq!(groups[0]["deployed"], true, "seeded onto main, not pending: {ready}");
 }
@@ -1371,9 +1373,14 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     let proxied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let url: &'static str = Box::leak(format!("http://{}", proxy.local_addr().unwrap()).into_boxed_str());
     let counted = proxied.clone();
+    // Every request counts but a release's check for a newer one, which reaches smeltr.sh through the proxy.
     std::thread::spawn(move || {
-        for _ in proxy.incoming() {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for stream in proxy.incoming().map_while(Result::ok) {
+            let mut request = String::new();
+            let _ = std::io::BufReader::new(stream).read_line(&mut request);
+            if !request.starts_with("CONNECT smeltr.sh:") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     });
     let reach = Reach {

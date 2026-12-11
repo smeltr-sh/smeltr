@@ -1023,7 +1023,10 @@ fn check_answer(sent: &Sent, answer: &Answer, max: usize, given: &BTreeMap<Strin
             }
             Ok(())
         }
-        expected => Err(format!("answered {status} {:?}, not {expected:?}", answer.body)),
+        expected => Err(format!(
+            "answered {status} {:?} ({:?}), not {expected:?}",
+            answer.body, answer.failed
+        )),
     }
 }
 

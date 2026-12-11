@@ -4274,11 +4274,11 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(
     dialog.getByText("Give the workspace's https:// URL and nothing after its host"),
   ).toBeHidden();
-  const table = dialog.getByRole('textbox', { name: /^table/ });
+  const table = dialog.getByRole('textbox', { name: /^default table/ });
   await table.fill('access_log');
-  await expect(dialog.getByText('as catalog.schema.table')).toBeVisible();
+  await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeVisible();
   await table.fill('main.web.access_log');
-  await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
+  await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
   await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
   // A Unity Catalog table's log at its location may be missing, which auto-create makes.
