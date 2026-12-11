@@ -3519,7 +3519,7 @@ mod tests {
             serde_json::json!({ "location": "s3://lake/web", "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "location",
         );
-        assert!(both.iter().any(|m| m.contains("not both")), "{both:?}");
+        assert!(both.iter().any(|m| m.contains("Name the table by one of them")), "{both:?}");
         let neither = delta_refusals(serde_json::json!({}), "location");
         assert!(neither.iter().any(|m| m.contains("names no table")), "{neither:?}");
     }
@@ -3549,15 +3549,12 @@ mod tests {
     }
 
     #[test]
-    fn a_unity_catalog_table_needs_the_region_unity_catalog_does_not_give() {
+    fn a_unity_catalog_table_needs_no_region() {
         let refused = delta_refusals(
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "region",
         );
-        assert!(
-            refused.iter().any(|m| m.contains("name the bucket's `region`")),
-            "{refused:?}"
-        );
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     #[test]

@@ -229,6 +229,10 @@
             "prs": [1061]
           },
           {
+            "text": "Iceberg and Delta destinations now write tables in Google Cloud Storage and Azure Blob Storage, as the table's location names them: `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`. In S3, storage is signed with the access key or role the destination names. Without one, and in other clouds, it is signed with the credentials the catalog or Unity Catalog vends for the table, else with the worker host's own. A Delta destination's Unity Catalog table no longer needs `region`, the region of the table's S3 bucket.",
+            "prs": [1478]
+          },
+          {
             "text": "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
             "prs": [1008]
           },

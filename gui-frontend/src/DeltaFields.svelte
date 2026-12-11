@@ -1,5 +1,5 @@
 <!--
-  A Delta destination's form: where its table is, by its root in S3 or as a
+  A Delta destination's form: where its table is, by its location or as a
   Unity Catalog table, how a created one is partitioned, how its bucket is
   signed for, and, under Advanced, where the bucket is reached and the
   delivery limits. Mutates `value` in place; the
@@ -26,7 +26,6 @@
     locationRefusal,
     namingOf,
     partitionRefusal,
-    regionRefusal,
     setNaming,
     storageModified,
     workspaceRefusal,
@@ -50,7 +49,8 @@
 
 <Field label="table named by">
   {#snippet help()}
-    Its root in S3, or a Unity Catalog table, whose root and storage credentials the catalog gives.
+    The table's location, or a Unity Catalog table, which gives the location and the storage
+    credentials.
   {/snippet}
   <select value={naming} onchange={(e) => setNaming(d, e.currentTarget.value as TableNaming)}>
     {#each Object.entries(TABLE_NAMINGS) as [choice, label] (choice)}
@@ -85,9 +85,9 @@
       {/snippet}
       <input type="text" bind:value={d.unityCatalog.table} placeholder="main.web.access_log" />
     </Field>
-    <Field optional field="region" label="region" error={regionRefusal(d) ?? null}>
+    <Field optional field="region" label="region">
       {#snippet help()}
-        The region of the table's bucket.
+        The region of the table's S3 bucket.
       {/snippet}
       <input
         type="text"
@@ -128,7 +128,8 @@
       error={locationRefusal(d.location ?? '') ?? null}
     >
       {#snippet help()}
-        The table's root in S3.
+        The table's location: s3://bucket/path, gs://bucket/path or
+        abfss://container@account.dfs.core.windows.net/path.
       {/snippet}
       <input type="text" bind:value={d.location} placeholder="s3://lake/tables/access_log" />
     </Field>

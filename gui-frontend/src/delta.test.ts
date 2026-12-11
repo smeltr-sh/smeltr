@@ -8,7 +8,6 @@ import {
   locationRefusal,
   namingOf,
   partitionRefusal,
-  regionRefusal,
   setNaming,
   storageModified,
   workspaceRefusal,
@@ -75,10 +74,10 @@ describe('a Delta destination', () => {
     expect(host).toContain('location');
     expect(host).not.toContain('access key ID');
     expect(host).toContain("each worker's credentials");
-    expect(host).not.toContain('s3://bucket/path');
+    expect(host).not.toContain("Give the table's location");
     const keyed = shown({ ...delta(), accessKeyId: 'AWS_ACCESS_KEY_ID', secretAccessKey: '' });
     expect(keyed).toContain('access key ID');
-    expect(shown({ ...delta(), location: 'lake/web' })).toContain('s3://bucket/path');
+    expect(shown({ ...delta(), location: 'lake/web' })).toContain("Give the table's location");
   });
 });
 
@@ -101,7 +100,6 @@ describe('a Unity Catalog Delta destination', () => {
     expect(workspaceRefusal(uc.workspace)).toBeUndefined();
     expect(catalogTableRefusal(uc.table)).toBeUndefined();
     expect(clientIdRefusal(uc.clientId)).toBeUndefined();
-    expect(regionRefusal(d)).toBeUndefined();
   });
 
   it("reads the workspace as the workspace's root, over https", () => {
@@ -132,13 +130,6 @@ describe('a Unity Catalog Delta destination', () => {
   it('names a client id', () => {
     expect(clientIdRefusal('')).toMatch(/OAuth client id/);
     expect(clientIdRefusal(' ')).toMatch(/OAuth client id/);
-  });
-
-  it("names the bucket's region, which the catalog does not give", () => {
-    const { region: _, ...d } = catalogued();
-    expect(regionRefusal(d)).toMatch(/Name the bucket's region/);
-    expect(regionRefusal({ ...d, region: ' ' })).toMatch(/Name the bucket's region/);
-    expect(regionRefusal(delta())).toBeUndefined();
   });
 
   it('names one table at a time, and drops the storage credentials the catalog gives', () => {
@@ -191,9 +182,9 @@ describe('a Unity Catalog Delta destination', () => {
     expect(body).not.toContain('s3://lake');
     expect(body).not.toContain("each worker's credentials");
     expect(body).not.toContain('role ARN');
-    expect(body).not.toContain("Name the bucket's region");
     const { region: _, ...regionless } = catalogued();
-    expect(shown(regionless)).toContain("Name the bucket's region");
+    expect(shown(regionless)).toContain('region');
+    expect(shown(regionless)).not.toContain('class="error');
     expect(
       shown({ ...catalogued(), unityCatalog: { ...catalogued().unityCatalog!, table: 'web' } }),
     ).toContain('catalog.schema.table');

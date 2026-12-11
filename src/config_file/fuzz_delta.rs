@@ -304,14 +304,8 @@ fn known(rng: &mut Rng) -> Case {
     // Storage credentials stay out of a clean case beside a Unity Catalog table, which vends its own.
     let credentials = if clean && has_uc { 0 } else { 3 };
     let region = field(rng, if clean && has_uc { 1 } else { 2 }, REGIONS);
-    match &region {
-        Some((_, true)) => {
-            refused.insert("region");
-        }
-        None if uc_only => {
-            refused.insert("region");
-        }
-        _ => {}
+    if let Some((_, true)) = &region {
+        refused.insert("region");
     }
 
     let certificate = match rng.below(4) {
@@ -583,9 +577,6 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
             let parts: Vec<_> = uc.table.split('.').collect();
             if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) || uc.client_id.trim().is_empty() {
                 return Err(format!("built a Unity Catalog table it should have refused: {uc:?}"));
-            }
-            if c.storage.region.as_deref().is_none_or(|r| r.trim().is_empty()) {
-                return Err("built a Unity Catalog table with no region".to_string());
             }
             if !matches!(c.storage.sign_in, AwsSignIn::Host) || c.storage.auth_endpoint.is_some() {
                 return Err(format!(

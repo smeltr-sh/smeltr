@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaDestinationDto {
-    /// The table's root, `s3://bucket/path`, `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`.
-    /// Exactly one of `location` and `unityCatalog`.
+    /// The table's root, `s3://bucket/path`, `gs://bucket/path` or
+    /// `abfss://container@account.dfs.core.windows.net/path`. Exactly one of `location` and `unityCatalog`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     location: Option<String>,
     /// A Unity Catalog external table, whose root and storage credentials the catalog gives.
@@ -97,12 +97,10 @@ impl DestinationSpec for DeltaDestinationDto {
         access.check(&what, errors);
         match (location, unity_catalog) {
             (Some(_), Some(_)) => errors.at("location").push(format!(
-                "{what} names both a location and a unityCatalog table. Name the table's root as location, or its \
-                 Unity Catalog table as unityCatalog, not both"
+                "{what} names both `location` and `unityCatalog`. Name the table by one of them"
             )),
             (None, None) => errors.at("location").push(format!(
-                "{what} names no table. Name its root as location, as s3://bucket/path, or its Unity Catalog table \
-                 as unityCatalog"
+                "{what} names no table. Set `location`, as s3://bucket/path, or `unityCatalog`"
             )),
             (Some(location), None) => {
                 if let Err(why) = crate::io::objects::Location::parse(location.trim()) {

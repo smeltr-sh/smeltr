@@ -485,8 +485,8 @@ impl Location {
             s3 if S3_SCHEMES.contains(&s3) => Store::S3(authority.to_string()),
             _ => {
                 return Err(format!(
-                    "its location {uri:?} is in none of S3, as s3://bucket/path, Google Cloud Storage, as \
-                     gs://bucket/path, and Azure Blob Storage, as abfss://container@account.dfs.core.windows.net/path"
+                    "its location {uri:?} is not in S3, Google Cloud Storage or Azure Blob Storage: write it as \
+                     s3://bucket/path, gs://bucket/path or abfss://container@account.dfs.core.windows.net/path"
                 ));
             }
         };
@@ -495,7 +495,8 @@ impl Location {
                 Err(format!("its location {uri:?} names no bucket"))
             }
             Store::Azure { container, host } if container.is_empty() || host.is_empty() => Err(format!(
-                "its location {uri:?} names no container and account, as container@account.dfs.core.windows.net"
+                "its location {uri:?} names no container and account: write it as \
+                 abfss://container@account.dfs.core.windows.net/path"
             )),
             _ => Ok(Location {
                 root: format!("{scheme}://{authority}"),
@@ -505,7 +506,7 @@ impl Location {
         }
     }
 
-    /// The key `name` under this location.
+    /// Returns the key `name` under this location.
     pub(crate) fn key(&self, name: &str) -> String {
         match (self.key.is_empty(), name.is_empty()) {
             (true, _) => name.to_string(),
@@ -514,7 +515,7 @@ impl Location {
         }
     }
 
-    /// The location `name` under this one.
+    /// Returns the location `name` under this one.
     pub(crate) fn join(&self, name: &str) -> Location {
         Location {
             key: self.key(name),
@@ -522,17 +523,17 @@ impl Location {
         }
     }
 
-    /// The URI of `key` in this location's store, written as this location is.
+    /// Returns the URI of `key` in this location's store, written as this location is.
     pub(crate) fn at(&self, key: &str) -> String {
         format!("{}/{key}", self.root)
     }
 
-    /// The URI of `name` under this location.
+    /// Returns the URI of `name` under this location.
     pub(crate) fn uri(&self, name: &str) -> String {
         self.at(&self.key(name))
     }
 
-    /// The key in this location's store of `uri`. Err when `uri` is in another store.
+    /// Returns the key of `uri` in this location's store; `Err` when `uri` is in another store.
     pub(crate) fn key_of(&self, uri: &str) -> Result<Path, String> {
         let file = Location::parse(uri)?;
         if file.store != self.store {
@@ -541,8 +542,8 @@ impl Location {
         Path::parse(&file.key).map_err(|e| format!("{uri:?} is no path: {e}"))
     }
 
-    /// The store this location is in, each call retried for up to `stall_after`. `grant`, when given, signs every
-    /// request. Else S3 is signed as `access` says, and another cloud with the host's credentials. `access.endpoint`
+    /// Opens the store this location is in, retrying each request for up to `stall_after`. `grant`, when given, signs
+    /// every request. Else S3 is signed as `access` says, and another cloud with the host's credentials. `access.endpoint`
     /// is the store's address in any cloud.
     pub(crate) fn open(
         &self,
@@ -588,7 +589,7 @@ impl Location {
             }
             _ if !matches!(access.sign_in, AwsSignIn::Host) => {
                 return Err(IoError::rejected(format!(
-                    "{}: AWS credentials sign only for a table in S3",
+                    "{}: AWS credentials sign only for a table in S3; take out the access key or role",
                     self.root
                 )));
             }
@@ -623,7 +624,7 @@ impl Location {
             }
             _ => {
                 return Err(IoError::transient(format!(
-                    "{}: the catalog vends credentials for another cloud",
+                    "{}: the catalog vends credentials for another cloud than the table's",
                     self.root
                 )));
             }
@@ -632,7 +633,7 @@ impl Location {
     }
 }
 
-/// The account an Azure storage `host` names, and its blob address in the cloud the host is in:
+/// Returns the account an Azure storage `host` names, and its blob address in the cloud the host is in:
 /// `https://acct.blob.core.windows.net` for `acct.dfs.core.windows.net`.
 fn blob_address(host: &str) -> (&str, String) {
     let (account, service) = host.split_once('.').unwrap_or((host, ""));
@@ -1884,8 +1885,8 @@ mod tests {
             ("gs://", "names no bucket"),
             ("abfss://acct.dfs.core.windows.net/t", "names no container"),
             ("wasbs://lake@/t", "names no container"),
-            ("http://b/t", "none of S3"),
-            ("b/t", "none of S3"),
+            ("http://b/t", "is not in S3"),
+            ("b/t", "is not in S3"),
         ] {
             let e = Location::parse(uri).unwrap_err();
             assert!(e.contains(why), "{uri}: {e}");

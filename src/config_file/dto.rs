@@ -575,7 +575,8 @@ pub enum DestinationKindDto {
     LogAnalytics(LogAnalyticsDestinationDto),
     /// Rows written as Parquet data files into an Iceberg table, committed through a REST catalog.
     Iceberg(IcebergDestinationDto),
-    /// Rows written as Parquet data files into a Delta table at a path in object storage, committed through its `_delta_log`.
+    /// Rows written as Parquet data files into a Delta table at a path in object storage, committed through its
+    /// `_delta_log`.
     Delta(DeltaDestinationDto),
 }
 

@@ -9,12 +9,12 @@ import { PLAIN_HTTP_TLS, tlsSet } from './http';
 
 export type DeltaDestination = Extract<DestinationDto, { type: 'delta' }>;
 
-/** How the destination names its table: by its root in S3, or as a Unity Catalog table, which gives the root. One
+/** How the destination names its table: by its location, or as a Unity Catalog table, which gives the location. One
  * choice, so the form never names both. */
 export type TableNaming = 'location' | 'unityCatalog';
 
 export const TABLE_NAMINGS: Record<TableNaming, string> = {
-  location: 'a path in S3',
+  location: 'a location',
   unityCatalog: 'a Unity Catalog table',
 };
 
@@ -64,7 +64,7 @@ export function locationRefusal(location: string): string | undefined {
   if (BUCKET_SCHEMES.includes(scheme) && authority !== '') return undefined;
   if (CONTAINER_SCHEMES.includes(scheme) && container > 0 && container < authority.length - 1)
     return undefined;
-  return "Give the table's root as s3://bucket/path, gs://bucket/path or abfss://container@account.dfs.core.windows.net/path.";
+  return "Give the table's location as s3://bucket/path, gs://bucket/path or abfss://container@account.dfs.core.windows.net/path.";
 }
 
 /** Why the partition columns cannot be saved, or nothing: Delta partitions by top-level columns, by their values, so
@@ -118,12 +118,6 @@ export function catalogTableRefusal(table: string): string | undefined {
 export function clientIdRefusal(clientId: string): string | undefined {
   if (clientId.trim() !== '') return undefined;
   return 'Name the OAuth client id of the service principal it signs in as.';
-}
-
-/** Why the region must be named, or nothing. */
-export function regionRefusal(d: DeltaDestination): string | undefined {
-  if (d.unityCatalog === undefined || (d.region ?? '').trim() !== '') return undefined;
-  return "Name the bucket's region, as us-west-2.";
 }
 
 /** Drives the Storage header's marker: every field it hides. Beside a Unity Catalog table it hides the endpoint

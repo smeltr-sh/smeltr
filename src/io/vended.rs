@@ -22,7 +22,8 @@ pub(crate) enum Credential {
 /// Asks the vending service for fresh credentials, and when they expire. Err is why it could not.
 type Renew = dyn Fn() -> Result<(Credential, SystemTime), String> + Send + Sync;
 
-/// `first`, the credential already vended and when it expires, renewed by `renew` [`RENEW_BEFORE`] it expires.
+/// Returns `first`, the credential already vended and when it expires, renewed by `renew` [`RENEW_BEFORE`] before it
+/// expires.
 /// `renew` blocks: it runs on tokio's blocking pool, one renewal at a time, and must vend for `first`'s cloud. `what`
 /// names the service in an error.
 pub(crate) fn vended(
@@ -40,7 +41,7 @@ pub(crate) fn vended(
 
 /// One cloud's credential.
 trait Cloud: std::fmt::Debug + Send + Sync + 'static {
-    /// The credential `vended` holds, when it is this cloud's.
+    /// Returns the credential `vended` holds, when it is this cloud's.
     fn of(vended: Credential) -> Option<Arc<Self>>;
 }
 
@@ -66,7 +67,7 @@ impl Cloud for GcpCredential {
     }
 }
 
-/// One cloud's credentials a service vends, renewed [`RENEW_BEFORE`] they expire.
+/// One cloud's credentials a service vends, renewed [`RENEW_BEFORE`] before they expire.
 struct Vended<C> {
     /// Who vends them, as an error names it: `the catalog`, `Unity Catalog`.
     what: String,

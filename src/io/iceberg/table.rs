@@ -649,10 +649,9 @@ fn storage(
     Ok((access, Some(vended::vended("the catalog".to_string(), first, renew))))
 }
 
-/// The credentials a catalog vended for the table's `data` and `meta` locations, for the cloud they are in, and when
-/// they are to be renewed by: those whose prefix is the longest that holds both, whichever of `s3`, `s3a` and `s3n`
-/// either names, else the table's config when it vended none. `None` when it vended no keys. Err when it vended
-/// credentials and none holds both.
+/// Returns the credentials the catalog vended for the table's `data` and `meta` locations, and when to renew them: from
+/// the entry whose prefix is the longest that holds both (`s3`, `s3a` and `s3n` count as one), else from the table's
+/// config when it vended none. `None` when it vended no keys; `Err` when it vended credentials and none holds both.
 fn vended_credential(
     vended: &[StorageCredential],
     table_config: &BTreeMap<String, String>,
@@ -698,7 +697,8 @@ fn vended_credential(
             let Some(token) = properties.get(&format!("{SAS_TOKEN}{host}")) else {
                 return Ok(None);
             };
-            let pairs = object_store::azure::split_sas(token).map_err(|e| format!("its SAS token: {e}"))?;
+            let pairs =
+                object_store::azure::split_sas(token).map_err(|e| format!("the SAS token the catalog vended: {e}"))?;
             let credential = Credential::Azure(Arc::new(AzureCredential::SASToken(pairs)));
             (credential, format!("{SAS_TOKEN_EXPIRES_AT_MS}{host}"))
         }
@@ -729,7 +729,8 @@ fn s3_scheme(uri: &str) -> String {
     }
 }
 
-/// Where the table's data files go, and where its manifests and manifest lists go, under `location`, the table's.
+/// Returns where the table's data files go, and where its manifests and manifest lists go: under the table's
+/// `location` unless a property says otherwise.
 fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Location), String> {
     Ok((
         within(location, table, "write.data.path", "data")?,
@@ -737,8 +738,8 @@ fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Locat
     ))
 }
 
-/// Where the table keeps one kind of file: the location `property` names, else `default` under `location`, the
-/// table's.
+/// Returns where the table keeps one kind of file: the location `property` names, else `default` under the table's
+/// `location`.
 fn within(location: &Location, table: &TableMetadata, property: &str, default: &str) -> Result<Location, String> {
     let Some(uri) = table.properties.get(property) else {
         return Ok(location.join(default));
@@ -889,7 +890,7 @@ impl IcebergCommitter {
         let partition_types = partition_types(&spec, &schema, &metadata.schemas)?;
         let location = Location::parse(&metadata.location)?;
         let (data, meta) = places(&location, &metadata)?;
-        // Every file would be refused by S3, and its write retried until the destination stalls.
+        // Every file would be refused by the store, and its write retried until the destination stalls.
         for (place, what, longest) in [
             (&data, "data", LONGEST_DATA_NAME),
             (&meta, "manifest", LONGEST_META_NAME),
@@ -897,7 +898,7 @@ impl IcebergCommitter {
             if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
                 return Err(format!(
                     "the table keeps its {what} files under {:?}, which leaves no room for a file's name in the {} \
-                     bytes of an S3 key",
+                     bytes of an object's key",
                     place.uri(""),
                     objects::MAX_KEY_BYTES
                 ));

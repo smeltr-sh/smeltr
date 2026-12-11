@@ -39,7 +39,8 @@ const SCOPE: &str = "unity-catalog";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Table {
     pub(crate) id: String,
-    /// The table's root, `s3://bucket/path`, `abfss://container@account.dfs.core.windows.net/path` or `gs://bucket/path`.
+    /// The table's root, `s3://bucket/path`, `gs://bucket/path` or
+    /// `abfss://container@account.dfs.core.windows.net/path`.
     pub(crate) location: String,
 }
 
