@@ -3519,7 +3519,10 @@ mod tests {
             serde_json::json!({ "location": "s3://lake/web", "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "location",
         );
-        assert!(both.iter().any(|m| m.contains("Name the table by one of them")), "{both:?}");
+        assert!(
+            both.iter().any(|m| m.contains("Name the table by one of them")),
+            "{both:?}"
+        );
         let neither = delta_refusals(serde_json::json!({}), "location");
         assert!(neither.iter().any(|m| m.contains("names no table")), "{neither:?}");
     }

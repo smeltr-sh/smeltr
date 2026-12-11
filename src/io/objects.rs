@@ -543,8 +543,8 @@ impl Location {
     }
 
     /// Opens the store this location is in, retrying each request for up to `stall_after`. `grant`, when given, signs
-    /// every request. Else S3 is signed as `access` says, and another cloud with the host's credentials. `access.endpoint`
-    /// is the store's address in any cloud.
+    /// every request. Else S3 is signed as `access` says, and another cloud with the host's credentials.
+    /// `access.endpoint` is the store's address in any cloud.
     pub(crate) fn open(
         &self,
         access: &S3Access,

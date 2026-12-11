@@ -1333,7 +1333,8 @@ mod tests {
 
     fn answer(fake: &mut Fake, line: &str, body: Value) -> (u16, Value) {
         let location = fake.location().to_string();
-        let loaded = |table: &TableMetadata| json!({"metadata-location": format!("{location}/metadata/v.json"), "metadata": table});
+        let metadata = format!("{location}/metadata/v.json");
+        let loaded = |table: &TableMetadata| json!({"metadata-location": metadata, "metadata": table});
         let mut words = line.split(' ');
         let method = words.next().unwrap_or_default();
         let path = words.next().unwrap_or_default();
