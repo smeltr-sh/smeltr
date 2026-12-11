@@ -2609,6 +2609,48 @@ fn a_process_lets_go_of_its_oldest_port_once_it_holds_enough() {
 /// How long the sender waits on a receiver that never answers.
 const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
 
+/// A wait for `100 Continue` that timed out is named even when the receiver closes after it, and a close alone is
+/// no failure.
+#[test]
+fn an_answer_names_a_wait_for_continue_that_timed_out() {
+    /// Takes every write and reads as closed, after one read that times out unless it starts closed.
+    struct Late(bool);
+    impl Read for Late {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            match std::mem::replace(&mut self.0, true) {
+                false => Err(std::io::ErrorKind::TimedOut.into()),
+                true => Ok(0),
+            }
+        }
+    }
+    impl Write for Late {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let body = vec![b'x'; 32 * 1024];
+    let request = receiver::Request {
+        method: "POST",
+        path: "/",
+        headers: b"",
+        body: &body,
+        chunked: false,
+        presents: receiver::Presents::Nothing,
+    };
+
+    let timed_out = receiver::http(Late(false), &request);
+    let closed = receiver::http(Late(true), &request);
+
+    assert_eq!(
+        (timed_out.status, timed_out.failed),
+        (0, Some(std::io::ErrorKind::TimedOut))
+    );
+    assert_eq!((closed.status, closed.failed), (0, None));
+}
+
 /// A receiver that reads a request's head and then closes is told apart from one that holds the connection
 /// unanswered.
 #[test]

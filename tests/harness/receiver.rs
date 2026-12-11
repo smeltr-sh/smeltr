@@ -668,17 +668,21 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
     head.extend(b"Connection: close\r\n\r\n");
     let mut answer = Vec::new();
     let mut failed = None;
-    // Notes the first write or read that failed, and answers whether `r` succeeded.
+    // Notes the first write or read that failed, and answers whether `r` succeeded. A close is no failure: only
+    // `read_exact` meets it as `UnexpectedEof`.
     let mut note = |r: std::io::Result<()>| {
         let ok = r.is_ok();
-        failed = failed.or(r.err().map(|e| e.kind()));
+        failed = failed.or(r
+            .err()
+            .map(|e| e.kind())
+            .filter(|k| *k != std::io::ErrorKind::UnexpectedEof));
         ok
     };
     if note(stream.write_all(&head)) {
         if expect {
             // The interim answer, or the final one given before the body is read.
             let mut byte = [0];
-            while !answer.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+            while !answer.ends_with(b"\r\n\r\n") && note(stream.read_exact(&mut byte)) {
                 answer.push(byte[0]);
             }
             if answer.starts_with(b"HTTP/1.1 100") {
