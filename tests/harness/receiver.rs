@@ -678,7 +678,7 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
         if expect {
             // The interim answer, or the final one given before the body is read.
             let mut byte = [0];
-            while !answer.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+            while !answer.ends_with(b"\r\n\r\n") && note(stream.read_exact(&mut byte)) {
                 answer.push(byte[0]);
             }
             if answer.starts_with(b"HTTP/1.1 100") {
