@@ -2609,10 +2609,11 @@ fn a_process_lets_go_of_its_oldest_port_once_it_holds_enough() {
 /// How long the sender waits on a receiver that never answers.
 const UNANSWERED_WAIT: Duration = Duration::from_millis(200);
 
-/// A wait for `100 Continue` that timed out is named even when the receiver closes after it.
+/// A wait for `100 Continue` that timed out is named even when the receiver closes after it, and a close alone is
+/// no failure.
 #[test]
 fn an_answer_names_a_wait_for_continue_that_timed_out() {
-    /// Takes every write, times out its first read and then reads as closed.
+    /// Takes every write and reads as closed, after one read that times out unless it starts closed.
     struct Late(bool);
     impl Read for Late {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -2640,9 +2641,14 @@ fn an_answer_names_a_wait_for_continue_that_timed_out() {
         presents: receiver::Presents::Nothing,
     };
 
-    let answer = receiver::http(Late(false), &request);
+    let timed_out = receiver::http(Late(false), &request);
+    let closed = receiver::http(Late(true), &request);
 
-    assert_eq!((answer.status, answer.failed), (0, Some(std::io::ErrorKind::TimedOut)));
+    assert_eq!(
+        (timed_out.status, timed_out.failed),
+        (0, Some(std::io::ErrorKind::TimedOut))
+    );
+    assert_eq!((closed.status, closed.failed), (0, None));
 }
 
 /// A receiver that reads a request's head and then closes is told apart from one that holds the connection
