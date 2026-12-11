@@ -77,9 +77,11 @@ path answer the same shape.
 | 405 | wrong method |
 | 409 | the state refuses it: a stale base, a name that exists, another build running |
 | 413 | too large |
+| 415 | the request does not say it is JSON (`Content-Type: application/json`) |
 | 422 | understood, and refused by validation |
 | 429 | throttled; `Retry-After` says when to ask again |
 | 500 | the leader's fault |
+| 502 | a service the leader asked failed |
 | 503 | try later |
 
 The routes that answer bytes are the exceptions: the authority's PEM (open),
