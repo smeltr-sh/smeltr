@@ -4364,6 +4364,13 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
     'catalog',
   );
   await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  // A partition term may name its partition field.
+  const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
+  await partitions.fill('day(@timestamp) as event_day');
+  await partitions.press('Enter');
+  await dialog.getByRole('button', { name: 'About partition by' }).click();
+  await admin.screenshot({ path: test.info().outputPath('iceberg-partition-help.png') });
+  await dialog.getByRole('button', { name: 'About partition by' }).click();
   await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -4385,6 +4392,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
       tokenUrl: 'https://auth.example.com/oauth2/token',
       scope: 'PRINCIPAL_ROLE:ALL',
       region: 'eu-west-1',
+      partitionBy: ['day(@timestamp) as event_day'],
     },
   ]);
 });

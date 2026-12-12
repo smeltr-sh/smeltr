@@ -104,6 +104,7 @@ const COVERED: &[&str] = &[
     "partition bucket",
     "partition truncate",
     "partition nested",
+    "partition named",
     "partition null",
     "partition path shortened",
     "partitioning refused",
@@ -1578,16 +1579,23 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
 
     let mut partition_by = Vec::new();
     let mut fits = true;
-    let mut names = Vec::new();
+    let (mut names, mut made) = (Vec::new(), Vec::new());
     for _ in 0..rng.below(3) {
-        let (term, ok) = term(&mut rng, &columns);
-        // Two terms naming one partition field are refused at save.
-        let (transform, path) = partition_term(&term).map_err(|e| format!("drew an unreadable term: {e}"))?;
-        let name = partition_name(&transform, &path);
-        if names.contains(&name) {
+        let (mut term, ok) = term(&mut rng, &columns);
+        let named = rng.chance(4);
+        if named {
+            term = format!("{term} as part_{}", names.len());
+        }
+        // Two terms naming one partition field, or making one transform of a column, are refused at save.
+        let (transform, path, name) = partition_term(&term).map_err(|e| format!("drew an unreadable term: {e}"))?;
+        if names.contains(&name) || made.contains(&(transform.clone(), path.clone())) {
             continue;
         }
         names.push(name);
+        made.push((transform, path));
+        if named {
+            reached.push("partition named".into());
+        }
         fits &= ok;
         partition_by.push(term);
     }
@@ -1983,7 +1991,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let refused_by_terms = !existing && !fits && refused_change.is_none();
     if !existing && fits {
         for t in &partition_by {
-            let (transform, path) = partition_term(t).map_err(|e| format!("drew an unreadable term: {e}"))?;
+            let (transform, path, _) = partition_term(t).map_err(|e| format!("drew an unreadable term: {e}"))?;
             if path.len() > 1 {
                 reached.push("partition nested".into());
             }

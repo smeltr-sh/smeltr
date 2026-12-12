@@ -187,21 +187,24 @@ impl DestinationSpec for IcebergDestinationDto {
         if blank(table) {
             errors.at("table").push(format!("{what} names no `table`"));
         }
-        let mut names = std::collections::HashSet::new();
+        let (mut names, mut fields) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for term in partition_by {
             match crate::io::iceberg::transform::partition_term(term) {
                 Err(why) => errors
                     .at("partitionBy")
                     .push(format!("{what} has a `partition by` term it cannot read: {why}")),
-                // Iceberg names each partition field once: a catalog refuses to create a table with a second of a name.
-                Ok((transform, path)) => {
-                    let name = crate::io::iceberg::transform::partition_name(&transform, &path);
-                    if names.contains(&name) {
+                // Iceberg names each partition field once, and makes one of a transform of a column: a catalog
+                // refuses to create a table with a second.
+                Ok((transform, path, name)) => {
+                    if !names.insert(name.clone()) {
                         errors.at("partitionBy").push(format!(
                             "{what} has two `partition by` terms naming the partition field {name:?}; keep one"
                         ));
+                    } else if !fields.insert((transform, path)) {
+                        errors.at("partitionBy").push(format!(
+                            "{what} has two `partition by` terms that partition by what {term:?} does; keep one"
+                        ));
                     }
-                    names.insert(name);
                 }
             }
         }

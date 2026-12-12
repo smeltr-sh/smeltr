@@ -66,10 +66,12 @@ describe('an Iceberg destination', () => {
   });
 
   it('reads partition terms as the load does', () => {
-    for (const good of ['host', 'day(ts)', ' bucket(16, user.id) ', 'truncate(4,name)', 'hour(ts)'])
-      expect(partitionRefusal(good)).toBeUndefined();
-    for (const bad of ['', 'day()', 'bucket(0, id)', 'bucket(id)', 'week(ts)', 'day(ts', 'a..b'])
-      expect(partitionRefusal(bad)).toMatch(/no partition term/);
+    const good = ['host', 'day(ts)', ' bucket(16, user.id) ', 'truncate(4,name)', 'hour(ts)'];
+    for (const term of [...good, 'day(@timestamp) as event_day', ' host  as  server '])
+      expect(partitionRefusal(term)).toBeUndefined();
+    const bad = ['', 'day()', 'bucket(0, id)', 'bucket(id)', 'week(ts)', 'day(ts', 'a..b'];
+    for (const term of [...bad, 'day(ts) as ', ' as ts_day'])
+      expect(partitionRefusal(term)).toMatch(/no partition term/);
   });
 
   it('needs a region to sign for when the catalog address names none', () => {

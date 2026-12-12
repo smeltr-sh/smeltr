@@ -829,16 +829,7 @@ mod tests {
             ),
         ];
         for (table, partition_by, refused) in cases {
-            let system = load_str(&format!(
-                r#"{{
-                  "version": 1,
-                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
-                  "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
-                  "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
-                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
-                }}"#
-            ))
-            .unwrap();
+            let system = load_str(&partitioned(table, partition_by)).unwrap();
             match (system.compile_topology(), refused) {
                 (Ok(_), None) => {}
                 (Err(errors), Some(why)) => assert!(
@@ -847,6 +838,42 @@ mod tests {
                 ),
                 (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
             }
+        }
+    }
+
+    /// A system whose route writes the record `{ a: "x" }` to `table`, partitioned by `partition_by`.
+    fn partitioned(table: &str, partition_by: &str) -> String {
+        format!(
+            r#"{{
+              "version": 1,
+              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+              "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
+              "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
+              "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
+            }}"#
+        )
+    }
+
+    /// Iceberg names each partition field once, and makes one of a transform of a column, so a save refuses a second.
+    #[test]
+    fn an_iceberg_partition_field_is_named_and_made_once() {
+        let iceberg =
+            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#;
+        assert!(load_str(&partitioned(iceberg, r#"["a as b", "bucket(4, a) as c"]"#)).is_ok());
+        for (partition_by, refused) in [
+            (
+                r#"["a", "a as b"]"#,
+                r#"two `partition by` terms that partition by what "a as b" does"#,
+            ),
+            (
+                r#"["a as b", "bucket(4, a) as b"]"#,
+                r#"two `partition by` terms naming the partition field "b""#,
+            ),
+        ] {
+            let Err(e) = load_str(&partitioned(iceberg, partition_by)) else {
+                panic!("{partition_by} must be refused");
+            };
+            assert!(e.to_string().contains(refused), "{partition_by}: {e}");
         }
     }
 

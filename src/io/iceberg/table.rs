@@ -40,7 +40,7 @@ use super::metadata::{
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
 use super::schema::{parquet_annotations, table_schema, with_field_ids};
-use super::transform::{TablePartitioner, literal_of, partition_name, partition_term, result_type};
+use super::transform::{TablePartitioner, literal_of, partition_term, result_type};
 use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
@@ -455,7 +455,7 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
         .iter()
         .zip(FIRST_PARTITION_ID..)
         .map(|(term, field_id)| {
-            let (transform, path) = partition_term(term)?;
+            let (transform, path, name) = partition_term(term)?;
             let source = column_id(&schema.fields, &path)
                 .ok_or_else(|| format!("`partition by` names {}, which the record lacks", path.join(".")))?;
             let Some(Type::Primitive(source_type)) = schema.field(source).map(|f| &f.field_type) else {
@@ -466,7 +466,7 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
             };
             result_type(&transform, source_type).map_err(|e| format!("`partition by` term {term:?}: {e}"))?;
             Ok(PartitionField {
-                name: partition_name(&transform, &path),
+                name,
                 transform,
                 source_id: source,
                 source_ids: None,

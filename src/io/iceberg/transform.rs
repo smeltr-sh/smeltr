@@ -29,16 +29,21 @@ use crate::plan::config::OtherKeys;
 
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
-/// One `partitionBy` term: `ts`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`. A nested column is named by its
-/// path, `http.host`. Gives the transform and the column's path. Err says what the term should look like.
-pub fn partition_term(term: &str) -> Result<(Transform, Vec<String>), String> {
+/// One `partitionBy` term: `ts`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`, each optionally named, as
+/// `day(@timestamp) as event_day`. A nested column is named by its path, `http.host`. Gives the transform, the
+/// column's path and the partition field's name. Err says what the term should look like.
+pub fn partition_term(term: &str) -> Result<(Transform, Vec<String>, String), String> {
     let refused = || {
         format!(
             "{term:?} is no partition term: write a column, or year, month, day or hour of one (day(ts)), or \
-             bucket(n, column) or truncate(width, column)"
+             bucket(n, column) or truncate(width, column), optionally followed by as and a name (day(ts) as ts_day)"
         )
     };
-    let term = term.trim();
+    let (term, name) = match term.rsplit_once(" as ") {
+        Some((_, name)) if name.trim().is_empty() => return Err(refused()),
+        Some((term, name)) => (term.trim(), Some(name.trim())),
+        None => (term.trim(), None),
+    };
     let (transform, column) = match term.split_once('(') {
         None => (Transform::Identity, term),
         Some((name, rest)) => {
@@ -62,12 +67,13 @@ pub fn partition_term(term: &str) -> Result<(Transform, Vec<String>), String> {
     {
         return Err(refused());
     }
-    Ok((transform, path))
+    let name = name.map_or_else(|| default_name(&transform, &path), str::to_string);
+    Ok((transform, path, name))
 }
 
 /// The partition field's name Iceberg gives a term: the column's for identity, else the column's with the
 /// transform's suffix (ts_day, id_bucket, name_trunc).
-pub fn partition_name(transform: &Transform, path: &[String]) -> String {
+fn default_name(transform: &Transform, path: &[String]) -> String {
     let column = path.join(".");
     match transform {
         Transform::Identity | Transform::Other(_) => column,
@@ -537,17 +543,27 @@ mod tests {
 
     #[test]
     fn partition_terms_read_as_written() {
-        let path = |p: &str| p.split('.').map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(partition_term("host"), Ok((Transform::Identity, path("host"))));
-        assert_eq!(partition_term("day(ts)"), Ok((Transform::Day, path("ts"))));
-        assert_eq!(
-            partition_term(" bucket(16, user.id) "),
-            Ok((Transform::Bucket(16), path("user.id")))
+        let read = |t: &str, transform: Transform, p: &str, name: &str| {
+            let path = p.split('.').map(str::to_string).collect();
+            assert_eq!(partition_term(t), Ok((transform, path, name.into())), "{t:?}");
+        };
+        read("host", Transform::Identity, "host", "host");
+        read("http.host", Transform::Identity, "http.host", "http.host");
+        read("day(ts)", Transform::Day, "ts", "ts_day");
+        read(
+            " bucket(16, user.id) ",
+            Transform::Bucket(16),
+            "user.id",
+            "user.id_bucket",
         );
-        assert_eq!(
-            partition_term("truncate(4,name)"),
-            Ok((Transform::Truncate(4), path("name")))
+        read("truncate(4,name)", Transform::Truncate(4), "name", "name_trunc");
+        read(
+            "day(@timestamp) as event_day",
+            Transform::Day,
+            "@timestamp",
+            "event_day",
         );
+        read(" host  as  server ", Transform::Identity, "host", "server");
         for bad in [
             "",
             "day()",
@@ -557,11 +573,11 @@ mod tests {
             "day(ts",
             "a..b",
             "day(a, b)",
+            "day(ts) as ",
+            " as ts_day",
         ] {
             assert!(partition_term(bad).is_err(), "{bad:?} should be refused");
         }
-        assert_eq!(partition_name(&Transform::Day, &path("ts")), "ts_day");
-        assert_eq!(partition_name(&Transform::Identity, &path("http.host")), "http.host");
     }
 
     #[test]
