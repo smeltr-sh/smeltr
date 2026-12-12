@@ -8,7 +8,7 @@
         "items": [
           {
             "text": "Routes whose pipelines write different records can now deliver to one Iceberg or Delta destination when each sets `__destination.table`: each table takes the record of the rows written to it. The routes that leave `__destination.table` unset write the default table, so they must write the same record. Before, save refused routes that wrote different records to one such destination.",
-            "prs": []
+            "prs": [1485]
           }
         ]
       }
