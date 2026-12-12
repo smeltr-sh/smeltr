@@ -45,7 +45,6 @@ impl Reader {
             losing: Default::default(),
             dropped_unsaid: 0,
             unreachable: Default::default(),
-            subject: source_label,
             refusals: Arc::new(RefusalRing::default()),
             wants_headers: Box::new(|| false),
             gate: None,
@@ -73,13 +72,6 @@ impl Reader {
     /// destination's history in one place, however many readers and transform threads dispatch to it.
     pub(crate) fn with_refusals(mut self, refusals: Arc<RefusalRing>) -> Reader {
         self.refusals = refusals;
-        self
-    }
-
-    /// The id the author gave the source, for this reader's lines and the source's own.
-    pub(crate) fn named(mut self, name: &str) -> Reader {
-        self.subject = name.to_string();
-        self.source.named(name);
         self
     }
 
@@ -128,14 +120,14 @@ impl Reader {
             Some(reason) => reason,
             None => {
                 if self.unreachable.clear() {
-                    tracing::info!(name: "source_error_cleared", target: "pipelines", subject = %self.subject, "source error cleared");
+                    tracing::info!(name: "source_error_cleared", target: "pipelines", "source error cleared");
                 }
                 return None;
             }
         };
         // One line for every source kind that knows its client's health, said once per change and on the interval.
         if let Some(error) = self.unreachable.fail_due(reason.clone()) {
-            tracing::warn!(name: "source_error", target: "pipelines", subject = %self.subject, error, "source error");
+            tracing::warn!(name: "source_error", target: "pipelines", error, "source error");
         }
         Some(crate::heartbeat::MetricSampleDto {
             metric: "smeltr_source_connection_error".to_string(),
@@ -163,13 +155,7 @@ impl Reader {
 
     /// One turn of ingest: apply what transform reported, commit what that completes, and poll -- or, past the depth
     /// limit, wait up to `timeout` for an acknowledgment instead.
-    #[tracing::instrument(
-        level = "trace",
-        target = "pipelines",
-        name = "a source read",
-        skip_all,
-        fields(subject = %self.subject)
-    )]
+    #[tracing::instrument(level = "trace", target = "pipelines", name = "a source read", skip_all)]
     pub fn step(
         &mut self,
         batches: &Handoff,
@@ -206,14 +192,13 @@ impl Reader {
             if self.losing.fail_due("dropping".to_string()).is_some() {
                 tracing::warn!(
                     name: "source_dropped", target: "pipelines",
-                    subject = %source_label,
                     dropped = self.dropped_unsaid,
                     "a source dropped records that arrived while it had no room for them"
                 );
                 self.dropped_unsaid = 0;
             }
         } else if self.losing.clear() {
-            tracing::info!(name: "source_dropping_ended", target: "pipelines", subject = %source_label, dropped = self.dropped_unsaid, "a source has room for records again");
+            tracing::info!(name: "source_dropping_ended", target: "pipelines", dropped = self.dropped_unsaid, "a source has room for records again");
             self.dropped_unsaid = 0;
         }
         for (reason, refused) in self.source.take_refused() {
@@ -384,7 +369,6 @@ impl Reader {
         let source_label = self.source_id.to_string();
         tracing::trace!(
             name: "committing", target: "pipelines",
-            source = %self.subject,
             batches = done.len(),
             "every destination is done with these batches, so the source commits them"
         );
@@ -395,7 +379,6 @@ impl Reader {
                 self.commit_failing = true;
                 tracing::warn!(
                     name: "commit_dropped", target: "pipelines",
-                    subject = %self.source_id,
                     error = %e,
                     "could not commit offsets, so the commit is dropped and reading continues. These records are \
                      already delivered; whatever reads these partitions next resumes from the last commit that \
@@ -409,7 +392,6 @@ impl Reader {
             self.commit_failing = false;
             tracing::info!(
                 name: "commit_resumed", target: "pipelines",
-                subject = %self.source_id,
                 "a source is committing offsets again"
             );
         }
@@ -435,7 +417,6 @@ impl Reader {
             self.poll_failing = Some(std::time::Instant::now());
             tracing::warn!(
                 name: "source_poll_failed", target: "pipelines",
-                subject = %self.source_id,
                 error = %e,
                 "a source could not be read, and is read again after a wait"
             );
@@ -447,7 +428,6 @@ impl Reader {
         if self.poll_failing.take().is_some() {
             tracing::info!(
                 name: "source_poll_recovered", target: "pipelines",
-                subject = %self.source_id,
                 "a source is being read again"
             );
         }
@@ -529,14 +509,12 @@ impl Reader {
             if let Err(e) = self.source.block() {
                 tracing::warn!(
                     name: "source_block_failed", target: "pipelines",
-                    subject = %self.source_id,
                     error = %e,
                     "a source could not be blocked"
                 );
             }
             tracing::warn!(
                 name: "source_blocked", target: "pipelines",
-                subject = %self.source_id,
                 why,
                 "a source is blocked: no offsets are being committed and nothing is being consumed on this thread, \
                  so lag will build until this clears"
@@ -555,14 +533,12 @@ impl Reader {
             if let Err(e) = self.source.release() {
                 tracing::warn!(
                     name: "source_release_failed", target: "pipelines",
-                    subject = %self.source_id,
                     error = %e,
                     "a source could not be resumed"
                 );
             }
             tracing::info!(
                 name: "source_resumed", target: "pipelines",
-                subject = %self.source_id,
                 "a source resumed: the destination is accepting records again"
             );
         }

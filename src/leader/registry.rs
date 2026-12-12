@@ -656,26 +656,18 @@ impl Registry {
         // the Issues page no longer shows it. `issue` marks the line as an issue's own, which the catalog's
         // "worker logged warnings" entry leaves out (`warnings::recent_logs`): it would be the same issue twice.
         for it in inserted.iter().filter_map(FactKey::logged) {
-            tracing::warn!(
-                name: "began", target: "status",
-                issue = it.issue,
-                group = it.group,
-                subject = it.subject,
-                commit = it.commit,
-                "an issue began"
-            );
+            it.span()
+                .in_scope(|| tracing::warn!(name: "began", target: "status", "an issue began"));
         }
         for (it, start) in removed.iter().filter_map(|(k, start)| Some((k.logged()?, start))) {
-            tracing::info!(
-                name: "cleared", target: "status",
-                issue = it.issue,
-                group = it.group,
-                subject = it.subject,
-                commit = it.commit,
-                began_ms = *start,
-                held_secs = (now_ms - start).max(0) / 1000,
-                "an issue cleared"
-            );
+            it.span().in_scope(|| {
+                tracing::info!(
+                    name: "cleared", target: "status",
+                    began_ms = *start,
+                    held_secs = (now_ms - start).max(0) / 1000,
+                    "an issue cleared"
+                )
+            });
         }
         if let Some(store) = &self.store {
             let removed: Vec<(String, String)> = removed.into_iter().map(|(k, _)| k.into_parts()).collect();
@@ -1309,39 +1301,63 @@ mod tests {
         );
     }
 
+    /// The log lines for an issue's start and end, by type, each with its fields.
+    fn issue_lines(f: impl FnOnce()) -> Vec<(tracing::Level, String, HashMap<String, crate::logs::Value>)> {
+        crate::logs::handed(f)
+            .into_iter()
+            .filter(|e| e.class.as_deref() == Some("status") && e.r#type != "finished")
+            .map(|e| {
+                let fields = e.fields.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+                (e.level, e.r#type.to_string(), fields)
+            })
+            .collect()
+    }
+
     #[test]
     fn an_issue_is_logged_when_it_begins_and_when_it_clears() {
+        use crate::logs::Value;
+        let str = |s: &str| Value::Str(s.into());
         let r = Registry::default();
         let key = FactKey::new(warnings::Condition::SourceBlocked, r#"["prod","syslog"]"#);
-        let began = crate::logs::said(|| {
+        let began = issue_lines(|| {
             r.observe_facts(&HashSet::from([key.clone()]), 1_000);
             // Still active: nothing new to say.
             r.observe_facts(&HashSet::from([key.clone()]), 2_000);
         });
         assert_eq!(began.len(), 1, "{began:?}");
-        let (level, class, kind, fields) = &began[0];
+        let (level, kind, fields) = &began[0];
+        assert_eq!((*level, kind.as_str()), (tracing::Level::WARN, "began"));
+        let field = |k: &str| fields.get(k).cloned();
+        assert_eq!(field("issue"), Some(str("sourceBlocked")));
+        assert_eq!(field("group"), Some(str("prod")));
         assert_eq!(
-            (*level, class.as_str(), kind.as_str()),
-            (tracing::Level::WARN, "status", "began")
+            field("source"),
+            Some(str("syslog")),
+            "named as the source its own logs show"
         );
-        let field = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(field("issue"), Some("sourceBlocked"));
-        assert_eq!(field("group"), Some("prod"));
-        assert_eq!(field("subject"), Some("syslog"));
-        assert_eq!(field("message"), Some("an issue began"));
+        assert_eq!(field("subject"), None);
 
-        let cleared = crate::logs::said(|| {
+        let cleared = issue_lines(|| {
             r.observe_facts(&HashSet::new(), 61_000);
         });
         assert_eq!(cleared.len(), 1, "{cleared:?}");
-        let (level, class, kind, fields) = &cleared[0];
-        assert_eq!(
-            (*level, class.as_str(), kind.as_str()),
-            (tracing::Level::INFO, "status", "cleared")
-        );
-        let field = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(field("held_secs"), Some("60"));
-        assert_eq!(field("message"), Some("an issue cleared"));
+        let (level, kind, fields) = &cleared[0];
+        assert_eq!((*level, kind.as_str()), (tracing::Level::INFO, "cleared"));
+        let field = |k: &str| fields.get(k).cloned();
+        assert_eq!(field("held_secs"), Some(Value::Int(60)));
+        assert_eq!(field("source"), Some(str("syslog")));
+    }
+
+    #[test]
+    fn an_issue_about_no_map_object_names_its_subject() {
+        let str = |s: &str| crate::logs::Value::Str(s.into());
+        let r = Registry::default();
+        let key = FactKey::new(warnings::Condition::WorkerSilent, "w1");
+        let began = issue_lines(|| {
+            r.observe_facts(&HashSet::from([key.clone()]), 1_000);
+        });
+        let fields = &began[0].2;
+        assert_eq!((fields.get("subject"), fields.get("source")), (Some(&str("w1")), None));
     }
 
     #[test]

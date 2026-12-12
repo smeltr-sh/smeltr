@@ -284,8 +284,8 @@ mod tests {
                         let class = &named[4];
                         let at = named.get(0).unwrap().start();
                         let is_span = span.is_match(&text[at.saturating_sub(200)..at]);
-                        // A library's target, said in a test of the layer.
-                        if class == "test" || class.is_empty() || class.contains("::") {
+                        // A library's target: librdkafka's, or one said in a test of the layer.
+                        if class == "test" || class.is_empty() || super::super::layer::is_library(class) {
                             continue;
                         }
                         if !CLASSES.contains(&class) {

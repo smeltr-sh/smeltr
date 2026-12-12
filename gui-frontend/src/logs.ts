@@ -175,3 +175,55 @@ export function fromText(text: string, levels: string[]): Filters {
   if (words.length > 0) f.q = words.join(' ');
   return f;
 }
+
+/** One suggestion of the search box: a term to add, under its section, with what a reader knows it
+ * by beside it. */
+export type Suggestion = { section: string; value: string; detail: string; label: string };
+
+/** What the search box can offer: the workers and groups the leader knows, the classes and services
+ * a line can name, and each object a line read here was about, with its group's name. */
+export type Offered = {
+  objects: { kind: MapNodeKind; id: string; group: string }[];
+  workers: string[];
+  groups: { id: string; name: string }[];
+  classes: string[];
+  services: string[];
+};
+
+/** The most the box lists at once, as the map's (`mapTerms.MAX_SUGGESTIONS`). */
+const MAX_SUGGESTIONS = 14;
+
+/** What the box offers for `text` as typed: every term the word being typed is part of, or with
+ * nothing being typed, every term, less those already in the text. */
+export function suggestions(text: string, offered: Offered): Suggestion[] {
+  const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
+  const used = new Set(text.split(/\s+/));
+  const groupName = (id: string) => offered.groups.find((g) => g.id === id)?.name ?? id;
+  const term = (
+    section: string,
+    field: string,
+    id: string,
+    detail = '',
+    label = `${field} ${id}`,
+  ) => ({
+    section,
+    value: `${field}:${id}`,
+    detail,
+    label,
+  });
+  const all: Suggestion[] = [
+    ...offered.objects.map((o) => {
+      const group = groupName(o.group);
+      return term('Objects', o.kind, o.id, group, `${o.kind} ${o.id}, worker group ${group}`);
+    }),
+    ...offered.workers.map((w) => term('Workers', 'worker', w)),
+    ...offered.groups.map((g) =>
+      term('Worker groups', 'group', g.id, g.name, `worker group ${g.name}`),
+    ),
+    ...offered.classes.map((c) => term('Classes', 'class', c)),
+    ...offered.services.map((v) => term('Services', 'service', v)),
+  ];
+  return all
+    .filter((t) => !used.has(t.value) && t.value.toLowerCase().includes(typing))
+    .slice(0, MAX_SUGGESTIONS);
+}

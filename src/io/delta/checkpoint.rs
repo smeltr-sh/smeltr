@@ -164,7 +164,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         sidecars: Vec::new(),
     };
     if let Err(why) = clean(log, metadata, &checkpoint, now) {
-        tracing::warn!(name: "log_not_cleaned", target: "destinations", subject = log.subject(), error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
+        tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = log.subject(), error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
     }
     Ok(checkpoint)
 }

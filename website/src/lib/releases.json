@@ -9,6 +9,10 @@
           {
             "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
             "prs": [1485]
+          },
+          {
+            "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
+            "prs": []
           }
         ]
       },
@@ -22,6 +26,19 @@
           {
             "text": "The Iceberg and Delta destination forms now have one Advanced section, which holds partitioning, storage, the delivery limits and the other table settings. On the Iceberg form, warehouse follows the catalog. Token URL and scope sit with the OAuth client's id and secret. The Iceberg form's region and endpoint are now named storage region and storage endpoint.",
             "prs": [1488]
+          }
+        ]
+      },
+      {
+        "title": "Logs",
+        "items": [
+          {
+            "text": "Logs has one search box: type words to find in the messages, or pick a source, destination, pipeline, worker, worker group, class or service from its suggestions. Each line shows the source, destination or pipeline it is about, and clicking it shows only that object's lines.",
+            "prs": []
+          },
+          {
+            "text": "On the map, the Logs button on a source, destination or pipeline opens Logs showing only its lines, including when its issues began and cleared and what its Kafka client logged.",
+            "prs": []
           }
         ]
       }

@@ -21,6 +21,7 @@ import type {
 } from '../api';
 import { heldTable } from '../capture';
 import { parseCsv } from '../lookups';
+import { fields } from '../logs';
 import { CHANGED_EVENT } from './guide';
 import { bareError } from '../errors.svelte';
 import { SERIES_PART } from './parts';
@@ -1001,47 +1002,15 @@ export class DemoLeader {
     const is = (key: string, value?: string | null) => !q.has(key) || q.get(key) === value;
     const has = (key: string, text: string) =>
       !q.has(key) || text.toLowerCase().includes(q.get(key)!.toLowerCase());
-    // MOCKUP: name the object by its kind, as the build would.
-    const kindOf: Record<string, string> = { destinations: 'destination', sources: 'source' };
-    const first = body.rows[0];
-    const injected: LogRowDto[] = [
-      {
-        ...first,
-        id: first.id + 2,
-        atMillis: first.atMillis + 30_000,
-        workerId: 'fw-collector-01',
-        group: 'network',
-        level: 'warn',
-        type: 'commit_failed',
-        message: 'a commit failed; trying again until the destination stalls',
-        fields: [
-          ['subject', { kind: 'str', value: 's3-archive' }],
-          ['error', { kind: 'str', value: 'the object store answered 503 Slow Down' }],
-          ['stall_after_secs', { kind: 'uint', value: 300 }],
-        ],
-      },
-    ];
-    const named = [...injected, ...body.rows].map((r) => ({
-      ...r,
-      fields: (r.fields as [string, unknown][]).map(([n, v]) =>
-        n === 'subject' && kindOf[r.class ?? ''] ? [kindOf[r.class!], v] : [n, v],
-      ),
-    }));
-    const rows = named.filter(
+    const rows = body.rows.filter(
       (r) =>
         (levels.length === 0 || levels.includes(r.level)) &&
         is('worker', r.workerId) &&
         is('group', r.group) &&
         is('class', r.class) &&
         is('service', r.service) &&
-        // MOCKUP: the recording's lines name their object as `subject`.
         ['source', 'pipeline', 'destination'].every(
-          (k) =>
-            !q.has(k) ||
-            (Array.isArray(r.fields) &&
-              (r.fields as [string, { value: unknown }][]).some(
-                ([n, v]) => (n === k || n === 'subject') && String(v.value) === q.get(k),
-              )),
+          (k) => !q.has(k) || fields(r).some((f) => f.name === k && f.value === q.get(k)),
         ) &&
         (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
         has('q', r.message) &&

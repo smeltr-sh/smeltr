@@ -1350,7 +1350,7 @@ impl Protocol for RemoteWrite {
                 // Only this line carries the store's refusal: the rows it did not write are dropped, not sent again.
                 tracing::error!(
                     name: "partly_written", target: "destinations",
-                    subject = self.unwritten.as_ref().map_or("prometheus", |u| u.subject()),
+                    destination = self.unwritten.as_ref().map_or("prometheus", |u| u.subject()),
                     status = response.status,
                     error = %response.describe(),
                     "the store wrote part of a request and refused the rest, which is dropped: sent again, it would be older than what the store now holds"

@@ -32,6 +32,7 @@ use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::body::Bytes;
@@ -308,14 +309,8 @@ where
         tokio::net::TcpListener::from_std(listener)
     }
     .map_err(|e| IoError::transient(format!("receiver could not serve {}: {e}", config.listen)))?;
-    let task = runtime.spawn(serve_streams(
-        listener,
-        allow_from,
-        config.connections,
-        tls,
-        shared.clone(),
-        handle,
-    ));
+    let task = runtime
+        .spawn(serve_streams(listener, allow_from, config.connections, tls, shared.clone(), handle).in_current_span());
     Ok(Box::new(ReceiverSource {
         shared,
         serving: Some(Serving::Task(task)),
@@ -372,14 +367,8 @@ pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecret
             };
             let listener = tokio::net::TcpListener::from_std(socket.into()).map_err(unserved)?;
             let limits = config.connections;
-            runtime.spawn(serve_streams(
-                listener,
-                allow_from,
-                limits,
-                tls,
-                shared.clone(),
-                read_to_end,
-            ))
+            runtime
+                .spawn(serve_streams(listener, allow_from, limits, tls, shared.clone(), read_to_end).in_current_span())
         }
     };
     Ok(Box::new(ReceiverSource {
@@ -465,7 +454,7 @@ pub(crate) fn serve_router(
             };
             let mut server = server.acceptor(acceptor).handle(handle.clone());
             bound_header_read(server.http_builder());
-            runtime.spawn(async move { stopped(server.serve(service).await) })
+            runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
         None => axum_server::from_tcp(listener).map(|server| {
             let acceptor = Tapping {
@@ -479,7 +468,7 @@ pub(crate) fn serve_router(
             };
             let mut server = server.acceptor(acceptor).handle(handle.clone());
             bound_header_read(server.http_builder());
-            runtime.spawn(async move { stopped(server.serve(service).await) })
+            runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
     };
     served
@@ -1082,7 +1071,7 @@ impl Shared {
         if since.is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY) {
             tracing::warn!(
                 name: "receiver_refused", target: "sources",
-                subject = %peer.ip().to_canonical(),
+                sender = %peer.ip().to_canonical(),
                 reason,
                 status = answer.status().as_u16(),
                 refused = *count,
@@ -2781,7 +2770,7 @@ impl Held {
                     tracing::warn!(
                         name: "connection_too_large",
                         target: "sources",
-                        subject = %self.remote,
+                        sender = %self.remote,
                         "a connection is closed: what it holds and its next read need {} bytes, and the receiver \
                          holds at most {}",
                         too_large.bytes,
@@ -2803,7 +2792,7 @@ impl Held {
                         tracing::warn!(
                             name: "connection_no_room",
                             target: "sources",
-                            subject = %self.remote,
+                            sender = %self.remote,
                             "a connection is closed: not enough memory for its next read"
                         );
                         return Err(Closed);
@@ -2883,7 +2872,7 @@ async fn serve_datagrams<C>(
         if !admitted {
             tracing::trace!(
                 name: "refused", target: "sources",
-                subject = %peer,
+                sender = %peer,
                 "a datagram is dropped: its address is in none of the receiver's allowFrom networks"
             );
         }
@@ -2979,7 +2968,7 @@ async fn serve_streams<H, F>(
         if !admits(&allow_from, peer) {
             tracing::trace!(
                 name: "refused", target: "sources",
-                subject = %peer,
+                sender = %peer,
                 "a connection is closed: its address is in none of the receiver's allowFrom networks"
             );
             offer_closed(&*shared, &remote, tls.is_some(), &refused(peer));
@@ -2996,35 +2985,38 @@ async fn serve_streams<H, F>(
         };
         let (tls, shared, handle) = (tls.clone(), shared.clone(), handle.clone());
         let tcp = Marked::new(tcp, &place, &open);
-        let abort = tasks.spawn(async move {
-            let (inner, tls): (Box<dyn Stream>, bool) = match tls {
-                None => (Box::new(tcp), false),
-                Some(tls) => match handshake(&tls, tcp).await {
-                    Ok(stream) => (Box::new(stream), true),
-                    Err(e) => {
-                        tracing::trace!(
-                            name: "receiver_handshake_failed", target: "sources",
-                            subject = %peer,
-                            error = %e,
-                            "a sender's TLS handshake failed"
-                        );
-                        offer_closed(&*shared, &remote, true, &format!("TLS handshake failed: {e}"));
-                        return;
-                    }
-                },
-            };
-            let stream = Box::new(Tapped {
-                inner,
-                tap: Some(shared.clone() as Arc<dyn RawTap>),
-                remote: remote.clone(),
-                tls,
-            });
-            handle(Connection {
-                stream,
-                inlet: Inlet { remote, shared },
-            })
-            .await;
-        });
+        let abort = tasks.spawn(
+            async move {
+                let (inner, tls): (Box<dyn Stream>, bool) = match tls {
+                    None => (Box::new(tcp), false),
+                    Some(tls) => match handshake(&tls, tcp).await {
+                        Ok(stream) => (Box::new(stream), true),
+                        Err(e) => {
+                            tracing::trace!(
+                                name: "receiver_handshake_failed", target: "sources",
+                                sender = %peer,
+                                error = %e,
+                                "a sender's TLS handshake failed"
+                            );
+                            offer_closed(&*shared, &remote, true, &format!("TLS handshake failed: {e}"));
+                            return;
+                        }
+                    },
+                };
+                let stream = Box::new(Tapped {
+                    inner,
+                    tap: Some(shared.clone() as Arc<dyn RawTap>),
+                    remote: remote.clone(),
+                    tls,
+                });
+                handle(Connection {
+                    stream,
+                    inlet: Inlet { remote, shared },
+                })
+                .await;
+            }
+            .in_current_span(),
+        );
         open.lock().started(place.id, abort);
     }
 }
@@ -3141,7 +3133,7 @@ impl Said {
                 self.budget
             ),
         };
-        tracing::warn!(name: "receiver_connection_closed", target: "sources", subject = %peer, "{message}");
+        tracing::warn!(name: "receiver_connection_closed", target: "sources", sender = %peer, "{message}");
     }
 
     /// Logs that a connection from `peer` was refused, and returns why.
@@ -3157,7 +3149,7 @@ impl Said {
             budget: self.budget,
         };
         if self.refused[at].due() {
-            tracing::warn!(name: "receiver_connection_refused", target: "sources", subject = %peer, "{refusal}");
+            tracing::warn!(name: "receiver_connection_refused", target: "sources", sender = %peer, "{refusal}");
         }
         refusal
     }
@@ -3361,7 +3353,7 @@ impl Sockets {
                 }
                 Err(e) => tracing::warn!(
                     name: "receiver_not_bound", target: "sources",
-                    subject = %named(listen),
+                    listen = %named(listen),
                     error = %e,
                     "the worker could not hold a receiver's address across deploys; the runtime will try it itself"
                 ),

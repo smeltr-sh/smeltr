@@ -115,7 +115,7 @@ impl Unwritten {
         }
         tracing::warn!(
             name: "unwritten", target: "destinations",
-            subject = %self.subject,
+            destination = %self.subject,
             kind,
             count,
             error = why(),
@@ -527,7 +527,7 @@ fn in_halves<P: Protocol, T: Transport>(
         return None;
     }
     let half = group.pending.len() / 2;
-    crate::debug_when!(round.said.halved.lock().due(), name: "request_halved", target: "destinations", subject = %round.subject, service = protocol.name(), items = group.pending.len(), "a request the service would not take whole is sent as two halves");
+    crate::debug_when!(round.said.halved.lock().due(), name: "request_halved", target: "destinations", destination = %round.subject, service = protocol.name(), items = group.pending.len(), "a request the service would not take whole is sent as two halves");
     let mut tail = Group {
         route: group.route.clone(),
         part: group.part,
@@ -574,7 +574,7 @@ fn deliver<P: Protocol, T: Transport>(
                     return halves;
                 }
                 // One document whose answer alone is past the bound: refused, since asking again reads the same answer.
-                tracing::debug!(name: "answer_too_large", target: "destinations", subject = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
+                tracing::debug!(name: "answer_too_large", target: "destinations", destination = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
                 let mib = MAX_ANSWER_BYTES >> 20;
                 let why = format!("the answer to one document was larger than {mib} MiB");
                 return round.failed(protocol.name(), group, IoError::rejected(why));
@@ -635,7 +635,7 @@ fn deliver<P: Protocol, T: Transport>(
 
 /// Says, at debug once every [`crate::logs::RELOG_EVERY`], that the service asked to be sent less.
 fn say_throttled<P: Protocol>(protocol: &P, response: &Response, round: &Round) {
-    crate::debug_when!(round.said.throttled.lock().due(), name: "throttled", target: "destinations", subject = %round.subject, service = protocol.name(), status = response.status, asked_wait_secs = response.asked_wait().map(|w| w.as_secs()), "the service asked to be sent less, so the rows go back to egress to be sent again after its wait");
+    crate::debug_when!(round.said.throttled.lock().due(), name: "throttled", target: "destinations", destination = %round.subject, service = protocol.name(), status = response.status, asked_wait_secs = response.asked_wait().map(|w| w.as_secs()), "the service asked to be sent less, so the rows go back to egress to be sent again after its wait");
 }
 
 /// Items bound for one route, in one part.

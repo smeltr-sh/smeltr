@@ -351,6 +351,8 @@ fn spawn_reader(
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
+    // Every thread the source and its reader start runs inside this, so each line they log names the source.
+    let _about = tracing::trace_span!(target: "sources", "a source", source = source_name).entered();
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
             let key = heartbeat::SourceKey {
@@ -501,6 +503,8 @@ pub(crate) fn deploy(
     // its pacing holds it to what its throughput asks.
     let queue_most = accounts.first().map_or(0, |(_, account)| account.largest());
     for (d, account) in accounts {
+        // Every thread the destination and its egress start runs inside this, so each line they log names it.
+        let _about = tracing::trace_span!(target: "destinations", "a destination", destination = %d.name).entered();
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.

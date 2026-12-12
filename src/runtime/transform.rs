@@ -244,7 +244,7 @@ impl Transform {
         let _span = tracing::trace_span!(
             target: "pipelines",
             "a transform",
-            subject = lane.source_name.as_deref().unwrap_or(&source_label),
+            source = lane.source_name.as_deref().unwrap_or(&source_label),
             batch
         )
         .entered();
@@ -310,7 +310,6 @@ impl Transform {
                         let panic = crate::logs::panic_text(&*panic);
                         tracing::error!(
                             name: "batch_poisoned", target: "pipelines",
-                            subject = lane.source_name.as_deref().unwrap_or(&source_label),
                             rows = row_count,
                             %panic,
                             "a batch made the pipelines panic, so it is answered as unprocessable rather than tried again"
@@ -545,7 +544,6 @@ impl Transform {
         let name = dest_name(&self.destinations, dest);
         tracing::error!(
             name: "record_too_large", target: "pipelines",
-            subject = %self.lanes[lane].source_id,
             destination = name,
             %why,
             "a record is larger than its destination can hold, so it meets the Unprocessable answer rather than waiting forever"
@@ -705,7 +703,7 @@ impl Transform {
                 Err(too_large) => {
                     tracing::error!(
                         name: "salvage_too_large", target: "pipelines",
-                        subject = %dlq,
+                        destination = dest_name(&self.destinations, dlq),
                         %too_large,
                         "refused records are larger than their dead-letter destination can hold, so they are lost"
                     );
@@ -814,7 +812,6 @@ impl Transform {
         if let Some(over) = refusal {
             tracing::error!(
                 name: "records_over_budget", target: "pipelines",
-                subject = %lane.source_id,
                 records = diverted,
                 over = %over,
                 "records do not fit the memory budget on their own, so they are diverted rather than retried forever"

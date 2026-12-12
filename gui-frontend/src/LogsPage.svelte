@@ -48,6 +48,7 @@
     toHash,
     toQuery,
     toggleLevel,
+    suggestions,
     wasTruncated,
     type Filters,
   } from './logs';
@@ -80,11 +81,9 @@
    * leader's own arrival order and unique for the life of the table. */
   let opened: Record<number, boolean> = $state({});
 
-  /** The fleet's known workers and groups, to pick a filter from rather than
-   * type one: `worker_id`/`group_id` match a log row exactly (`series::logs`),
-   * so a free-text box could only ever be right by copying an id from
-   * elsewhere. A worker is never deleted, only revoked, so every id a log
-   * row could carry is here once it has loaded. */
+  /** The fleet's known workers and groups, for the search box to offer:
+   * `worker_id`/`group_id` match a log row exactly (`series::logs`), so a
+   * term is right only when picked rather than guessed. */
   let workers: Pick<WorkerDto, 'workerId' | 'revoked'>[] = $state([]);
   let groups: WorkerGroupDto[] = $state([]);
   Promise.all([listWorkers(), liveGroups()])
@@ -93,30 +92,9 @@
       groups = live.toSorted((a, b) => a.name.localeCompare(b.name));
     })
     .catch(() => {
-      // The picker degrades to "any worker"/"any group" plus whatever the
-      // route already named; the table itself still reads without this.
+      // The box offers no workers or groups; the table itself still reads
+      // without this.
     });
-
-  /** A group can be deleted (`deleteWorkerGroup`) after it logged something;
-   * without this its id would drop off the list and the filter would look
-   * cleared instead of naming a group that is simply gone. */
-  let groupOptions = $derived(
-    filters.group && !groups.some((g) => g.id === filters.group)
-      ? [...groups, { id: filters.group, name: filters.group, deployed: false }]
-      : groups,
-  );
-
-  /** The same gap `groupOptions` closes, but reached differently: `workers`
-   * starts empty and fills once `listWorkers` answers, so a routed
-   * `?worker=` opened before then -- or a roster read that fails outright --
-   * would otherwise have no matching `<option>`. With none selected, the
-   * browser silently picks the first (`""`), and the next `fromForm` read
-   * drops the filter rather than keeping it. */
-  let workerOptions = $derived(
-    filters.worker && !workers.some((w) => w.workerId === filters.worker)
-      ? [...workers, { workerId: filters.worker, revoked: false }]
-      : workers,
-  );
 
   // Re-reads whenever the route's filters (position included) change,
   // which is the only way they change: every control below navigates
@@ -149,12 +127,6 @@
     };
   });
 
-  /** `known` with `routed` added when the route names one the leader did not
-   * list, so the filter shows what it narrows by rather than looking cleared. */
-  function withRouted(known: string[], routed: string | undefined): string[] {
-    return routed && !known.includes(routed) ? [...known, routed] : known;
-  }
-
   function go(next: Filters) {
     location.hash = toHash(next);
   }
@@ -165,45 +137,29 @@
     text = toText(filters);
   });
 
-  /** The terms worth offering for the word being typed: every worker, group, class and service the
-   * leader knows, and each object the rows on screen are about. */
-  /** Every object a row read here was about, kept across reads so a narrowed page still offers the rest. */
-  const known = new SvelteMap<string, string>();
+  /** Every object a line read here was about, kept across reads so a narrowed page still offers the
+   * rest, with the group that said it. */
+  const known = new SvelteMap<string, { kind: MapNodeKind; id: string; group: string }>();
   $effect(() => {
     for (const row of rows)
       for (const d of fields(row))
         if (OBJECT_KINDS.includes(d.name as MapNodeKind))
-          known.set(`${d.name}:${d.value}`, row.group ?? '');
+          known.set(`${d.name}:${d.value}`, {
+            kind: d.name as MapNodeKind,
+            id: d.value,
+            group: row.group ?? '',
+          });
   });
 
-  let items = $derived.by(() => {
-    const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
-    const all = [
-      ...[...known].map(([value, group]) => ({
-        section: 'Objects',
-        value,
-        detail: groupOptions.find((g) => g.id === group)?.name ?? group,
-      })),
-      ...workerOptions.map((w) => ({
-        section: 'Workers',
-        value: `worker:${w.workerId}`,
-        detail: '',
-      })),
-      ...groupOptions.map((g) => ({
-        section: 'Worker groups',
-        value: `group:${g.id}`,
-        detail: g.name,
-      })),
-      ...classes.map((c) => ({ section: 'Classes', value: `class:${c}`, detail: '' })),
-      ...services.map((v) => ({ section: 'Services', value: `service:${v}`, detail: '' })),
-    ];
-    const used = new Set(text.split(/\s+/));
-    return all
-      .filter(
-        (t) => !used.has(t.value) && (typing === '' || t.value.toLowerCase().includes(typing)),
-      )
-      .slice(0, 14);
-  });
+  let items = $derived(
+    suggestions(text, {
+      objects: [...known.values()],
+      workers: workers.map((w) => w.workerId),
+      groups,
+      classes,
+      services,
+    }),
+  );
 
   function pick(s: { value: string }): boolean {
     text = applySuggestion(text, s.value);
@@ -289,8 +245,9 @@
           mono
         >
           {#snippet option(s)}
-            <span class="mono">{s.value}</span>
-            {#if s.detail}<span class="dim">{s.detail}</span>{/if}
+            <span class="visually-hidden">{s.label}</span>
+            <span class="mono" aria-hidden="true">{s.value}</span>
+            {#if s.detail}<span class="dim" aria-hidden="true">{s.detail}</span>{/if}
           {/snippet}
         </SearchBox>
       </div>
@@ -325,7 +282,7 @@
             <td class="mono when">{clockTime(row.atMillis)}</td>
             <td><span class="chip {row.level} on">{row.level}</span></td>
             <td class="mono about">
-              {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (o.name)}
+              {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (`${o.name}:${o.value}`)}
                 <span class="dim">{o.name}</span>
                 <button
                   type="button"

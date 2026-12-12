@@ -110,13 +110,17 @@ impl<T: ?Sized> RwLock<T> {
 }
 
 /// Starts a thread its process cannot run without. If `body` panics, the process ends.
+///
+/// The thread runs inside the span it was started in, so it works for what its starter worked for: a thread a source
+/// starts names that source on every line it logs.
 pub fn spawn<T: Send + 'static>(
     name: impl Into<String>,
     body: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<JoinHandle<T>> {
+    let span = tracing::Span::current();
     std::thread::Builder::new().name(name.into()).spawn(move || {
         let _ends = EndsTheProcess;
-        body()
+        span.in_scope(body)
     })
 }
 
@@ -167,6 +171,27 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A thread runs inside the span it was started in, so what it logs names what its starter worked for.
+    #[test]
+    fn a_thread_runs_in_the_span_it_was_started_in() {
+        let events = crate::logs::handed(|| {
+            let _about = tracing::trace_span!(target: "sources", "a source", source = "orders").entered();
+            // The test's subscriber is this thread's alone; the process's is every thread's.
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            let said = || tracing::warn!(name: "helped", target: "sources", "a helper line");
+            super::spawn("helper", move || tracing::dispatcher::with_default(&dispatch, said))
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        let line = events.iter().find(|e| e.r#type == "helped").expect("the line");
+        assert!(
+            line.fields
+                .iter()
+                .any(|(n, v)| n == "source" && *v == crate::logs::Value::Str("orders".into()))
+        );
+    }
+
     use super::*;
 
     /// The environment variable that makes the second run of this test panic on a thread started with [`spawn`].
