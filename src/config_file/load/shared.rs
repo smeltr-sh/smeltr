@@ -1881,11 +1881,6 @@ pub(super) fn check_unity_catalog(uc: &UnityCatalogDto, access: &S3AccessDto, wh
              nothing after its host, as https://dbc-1234.cloud.databricks.com"
         ));
     }
-    if access.region.as_deref().is_none_or(blank) {
-        errors.at("region").push(format!(
-            "{what} names no `region` beside a Unity Catalog table; name the bucket's `region`, such as us-west-2"
-        ));
-    }
     let table = &uc.table;
     let parts: Vec<&str> = table.trim().split('.').collect();
     if parts.len() != 3 || parts.iter().copied().any(blank) {

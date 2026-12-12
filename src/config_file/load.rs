@@ -3449,21 +3449,28 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_location_outside_s3_is_refused_at_location() {
+    fn a_delta_location_in_no_object_store_is_refused_at_location() {
         for bad in [
             "",
             "lake/tables/web",
             "https://lake/tables/web",
             "s3://",
             "s3:///tables/web",
+            "abfss://acct.dfs.core.windows.net/web",
         ] {
             let refused = delta_refusals(serde_json::json!({ "location": bad }), "location");
             assert!(
-                refused.iter().any(|m| m.contains("s3://bucket/path")),
+                refused.iter().any(|m| m.contains(&format!("{bad:?}"))),
                 "{bad:?}: {refused:?}"
             );
         }
-        for fine in ["s3://lake/tables/web", "s3a://lake/tables/web", "s3://lake"] {
+        for fine in [
+            "s3://lake/tables/web",
+            "s3a://lake/tables/web",
+            "s3://lake",
+            "gs://lake/tables/web",
+            "abfss://lake@acct.dfs.core.windows.net/tables/web",
+        ] {
             let refused = delta_refusals(serde_json::json!({ "location": fine }), "location");
             assert!(refused.is_empty(), "{fine:?}: {refused:?}");
         }
@@ -3512,7 +3519,10 @@ mod tests {
             serde_json::json!({ "location": "s3://lake/web", "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "location",
         );
-        assert!(both.iter().any(|m| m.contains("not both")), "{both:?}");
+        assert!(
+            both.iter().any(|m| m.contains("Name the table by one of them")),
+            "{both:?}"
+        );
         let neither = delta_refusals(serde_json::json!({}), "location");
         assert!(neither.iter().any(|m| m.contains("names no table")), "{neither:?}");
     }
@@ -3542,15 +3552,12 @@ mod tests {
     }
 
     #[test]
-    fn a_unity_catalog_table_needs_the_region_unity_catalog_does_not_give() {
+    fn a_unity_catalog_table_needs_no_region() {
         let refused = delta_refusals(
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "region",
         );
-        assert!(
-            refused.iter().any(|m| m.contains("name the bucket's `region`")),
-            "{refused:?}"
-        );
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     #[test]

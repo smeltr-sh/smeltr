@@ -7032,7 +7032,7 @@
       {
         "type": "iceberg",
         "name": "Apache Iceberg",
-        "summary": "Writes Parquet files to an Iceberg table in S3 and commits them through its REST catalog.",
+        "summary": "Writes Parquet files to an Iceberg table in S3, Google Cloud Storage or Azure Blob Storage and commits them through its REST catalog.",
         "settings": [
           {
             "name": "catalog",
@@ -7177,14 +7177,14 @@
             "type": "string",
             "absent": "the region the catalog gives the table, else the one the catalog's AWS address names, else the host's, else `us-east-1`",
             "examples": ["us-east-2", "eu-west-1", "ap-southeast-2"],
-            "what": "The bucket's region."
+            "what": "The region of the table's S3 bucket."
           },
           {
             "name": "endpoint",
             "type": "string",
             "absent": "the one the catalog gives the table, else the host's, else AWS",
             "examples": ["https://minio.example.com:9000", "https://10.0.8.20:9000"],
-            "what": "An S3-compatible service's address. Without an access key, the worker host's AWS settings, such as `AWS_ENDPOINT_URL`, come after the catalog's."
+            "what": "The storage service's address, such as an S3-compatible service's or an emulator's. Without an access key, the worker host's AWS settings, such as `AWS_ENDPOINT_URL`, come after the catalog's."
           },
           {
             "name": "accessKeyId",
@@ -7415,14 +7415,14 @@
       {
         "type": "delta",
         "name": "Delta Lake",
-        "summary": "Writes Parquet files to a Delta table in S3 and commits them to its log.",
+        "summary": "Writes Parquet files to a Delta table in S3, Google Cloud Storage or Azure Blob Storage and commits them to its log.",
         "settings": [
           {
             "name": "location",
             "type": "string",
             "absent": "the table `unityCatalog` names",
             "examples": ["s3://lake/tables/web", "s3://acme-logs/delta/firewall"],
-            "what": "The table's root in S3, `s3://bucket/path`. A missing table is created there from the route's record. Exactly one of `location` and `unityCatalog`."
+            "what": "The table's location: `s3://bucket/path`, `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`. A missing table is created there from the route's record. Exactly one of `location` and `unityCatalog`."
           },
           {
             "name": "unityCatalog",
@@ -7527,14 +7527,14 @@
             "type": "string",
             "absent": "the host's, else `us-east-1`",
             "examples": ["us-east-2", "eu-west-1", "ap-southeast-2"],
-            "what": "The bucket's region."
+            "what": "The region of the table's S3 bucket."
           },
           {
             "name": "endpoint",
             "type": "string",
             "absent": "the host's, else AWS",
             "examples": ["https://minio.example.com:9000", "https://10.0.8.20:9000"],
-            "what": "An S3-compatible service's address. Without an access key, the worker host's AWS settings, such as `AWS_ENDPOINT_URL`, come first."
+            "what": "The storage service's address, such as an S3-compatible service's or an emulator's. Without an access key, the worker host's AWS settings, such as `AWS_ENDPOINT_URL`, come first."
           },
           {
             "name": "roleArn",

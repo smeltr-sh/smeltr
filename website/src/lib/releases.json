@@ -1,7 +1,7 @@
 [
   {
     "version": "1.4.1",
-    "summary": "Routes that write different records can share an Iceberg or Delta destination when each names its own table.",
+    "summary": "Iceberg and Delta destinations write tables in Google Cloud Storage and Azure Blob Storage, and routes that write records of different types can share one destination when each names its own table.",
     "features": [
       {
         "title": "Before you upgrade",
@@ -9,6 +9,15 @@
           {
             "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
             "prs": [1485]
+          }
+        ]
+      },
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "Iceberg and Delta destinations now write tables in Google Cloud Storage and Azure Blob Storage, as the table's location names them: `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`. In S3, storage is signed with the access key or role the destination names. Without one, and in other clouds, it is signed with the credentials the catalog or Unity Catalog vends for the table, else with the worker host's own. A Delta destination's Unity Catalog table no longer needs `region`, the region of the table's S3 bucket.",
+            "prs": [1478]
           }
         ]
       }
