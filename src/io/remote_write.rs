@@ -71,7 +71,7 @@ use super::IoError;
 use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Unwritten};
 use super::prometheus::{
     BucketSpan, Exemplar, ExemplarV2, Histogram, HistogramCount, HistogramZeroCount, Label, MetadataV2, MetricMetadata,
-    MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2,
+    MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2, WRITTEN,
 };
 use crate::format::row_value::{Read, RowValue};
 use crate::io::otlp::rows::{integer, micros, number, temporality};
@@ -98,13 +98,6 @@ struct RequestV2 {
 
 /// The `Content-Type` of remote_write 2.0.
 const V2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
-
-/// The headers a 2.0 receiver answers with, saying how many of each it wrote.
-const WRITTEN: [&str; 3] = [
-    "x-prometheus-remote-write-samples-written",
-    "x-prometheus-remote-write-histograms-written",
-    "x-prometheus-remote-write-exemplars-written",
-];
 
 /// How many families' metadata a 2.0 destination remembers. Past it, a new family's takes the place of another's.
 const FAMILIES: usize = 10_000;

@@ -1504,9 +1504,9 @@ fn remote_write_v2(at: SocketAddr, body: &[u8]) -> String {
 
 /// A remote_write 2.0 request reads to the records 1.0's does, its labels from its table of strings, a sample's start
 /// time its `startTime`, and its family's metadata one record ahead of its first series. Its sender hears 202 once
-/// they are committed, naming no counts, so it assumes nothing was written.
+/// they are committed, with how many samples, histograms and exemplars it sent.
 #[test]
-fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
+fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202_with_its_counts() {
     use prost::Message;
     use remote_write::v2::*;
 
@@ -1600,7 +1600,12 @@ fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
     commit(&mut source, &records);
     let answer = sent.join().unwrap();
     assert!(answer.starts_with("http/1.1 202"), "{answer}");
-    assert!(!answer.contains("-written"), "{answer}");
+    for counted in ["samples-written: 2", "histograms-written: 0", "exemplars-written: 1"] {
+        assert!(
+            answer.contains(&format!("x-prometheus-remote-write-{counted}\r\n")),
+            "{answer}"
+        );
+    }
 }
 
 /// A remote_write 2.0 request that breaks the protocol is taken, and is one record that says why on transform: a label
