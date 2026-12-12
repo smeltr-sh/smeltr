@@ -347,8 +347,10 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
                 .filter_map(|s| {
                     let found = declared.get(s.as_str()).cloned();
                     if found.is_none() {
-                        (errors.at("produces"))
-                            .push(format!("pipeline {:?} produces schema {s:?}, which does not exist", p.id));
+                        (errors.at("produces")).push(format!(
+                            "pipeline {:?} produces schema {s:?}, which does not exist",
+                            p.id
+                        ));
                     }
                     found
                 })
@@ -1727,8 +1729,11 @@ mod tests {
 
     #[test]
     fn a_pipeline_names_declared_schemas() {
-        let system =
-            from_file_config_at(with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#), &DeclaredAt::new()).unwrap();
+        let system = from_file_config_at(
+            with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#),
+            &DeclaredAt::new(),
+        )
+        .unwrap();
         let ids = |s: &[Arc<Schema>]| s.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(system.produced_by(0)), ["acme-audit", "acme-login"]);
     }
