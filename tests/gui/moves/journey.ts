@@ -1660,6 +1660,9 @@ const parsedInProduction = (w: World) =>
     .map((r) => r.pipeline)
     .filter((p) => p.endsWith('-parse') && w.editing.pipelines.includes(p));
 
+/** The card of the Parser a capture's pipeline starts with (`src/leader/onboard.rs`). fix-schema-type adds others. */
+const CAPTURE_PARSER = '#step-parse';
+
 const declareFromProduction: Move = {
   name: 'declare-from-production',
   weight: (w) => (heartbeating(w, 'default').length && parsedInProduction(w).length ? 1 : 0),
@@ -1668,16 +1671,16 @@ const declareFromProduction: Move = {
     const pipeline = rng.pick(parsedInProduction(world));
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
-    // The editor opens on the steps it opened last, so the Parser may be open already. The capture's Parser is the
-    // first step; fix-schema-type adds others after it.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ }).first();
+    // The editor opens on the steps it opened last, so the Parser may be open already.
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     // At its start: on a narrow page the step's controls, arriving on hover, cover the head's middle.
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const suggested = page.getByRole('group', { name: 'Suggested fields' });
+    const suggested = step.getByRole('group', { name: 'Suggested fields' });
     // Shown once a worker's heartbeat has carried what the parser read to the leader. Suggesting again reads again.
     await expect(async () => {
-      await page.getByRole('button', { name: 'Suggest fields' }).click();
+      await step.getByRole('button', { name: 'Suggest fields' }).click();
       await expect(suggested).toContainText('production', { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
     const offered = suggested
@@ -1728,16 +1731,9 @@ const writeInto: Move = {
     const pipeline = rng.pick(parsing(world));
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
-    // The step's head: once records show, each field's step glyph names the step too. The capture's Parser is the
-    // first step; fix-schema-type adds others after it, so the move holds to that step's card.
-    const head = /^Parser .*as JSON/;
-    const id = await page
-      .locator('.card')
-      .filter({ has: page.getByRole('button', { name: head }) })
-      .first()
-      .getAttribute('id');
-    const step = page.locator(`[id="${id}"]`);
-    const parser = step.getByRole('button', { name: head });
+    // The step's head: once records show, each field's step glyph names the step too.
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
     const box = step.getByRole('textbox', { name: 'write into' });
@@ -1757,10 +1753,9 @@ const writeInto: Move = {
       );
       for (const p of res.config.pipelines as {
         name: string;
-        steps: { type: string; into: string }[];
+        steps: { id: string; into: string }[];
       }[])
-        // The capture's Parser, the first; fix-schema-type's write into the record.
-        if (p.name === pipeline) written.push(p.steps.find((s) => s.type === 'parser')!.into);
+        if (p.name === pipeline) written.push(p.steps.find((s) => s.id === 'parse')!.into);
     }
     expect(written, `${pipeline} writes into ${into}`).toEqual([into]);
     return `parse "${pipeline}" into ${into === '$' ? 'the record' : into}`;
