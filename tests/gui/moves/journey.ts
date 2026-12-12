@@ -3652,12 +3652,15 @@ const refusedSignIn: Move = {
     await openAdmin(page, 'Accounts');
     await page.getByRole('link', { name: 'Roles', exact: true }).click();
     await page.getByRole('button', { name: 'Refused sign-ins' }).click();
-    const row = page.getByRole('row').filter({ hasText: 'sign_in_refused' }).first();
+    const row = page
+      .getByRole('row')
+      .filter({ hasText: 'an OIDC sign-in is in no group that has a role' })
+      .first();
     // The leader's own logs reach the page on its next pass, so the page is read again until they do.
     await expect(async () => {
       await page.reload();
       await expect(row).toBeVisible({ timeout: 1000 });
-    }).toPass();
+    }).toPass({ timeout: 60_000 });
     await row.getByRole('button', { name: /^\d+ fields?$/ }).click();
     await expect(row).toContainText(STRANGER_GROUP);
     world.refusalSeen = true;
