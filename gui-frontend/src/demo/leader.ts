@@ -1001,13 +1001,30 @@ export class DemoLeader {
     const is = (key: string, value?: string | null) => !q.has(key) || q.get(key) === value;
     const has = (key: string, text: string) =>
       !q.has(key) || text.toLowerCase().includes(q.get(key)!.toLowerCase());
-    const rows = body.rows.filter(
+    // MOCKUP: name the object by its kind, as the build would.
+    const kindOf: Record<string, string> = { destinations: 'destination', sources: 'source' };
+    const named = body.rows.map((r) => ({
+      ...r,
+      fields: (r.fields as [string, unknown][]).map(([n, v]) =>
+        n === 'subject' && kindOf[r.class ?? ''] ? [kindOf[r.class!], v] : [n, v],
+      ),
+    }));
+    const rows = named.filter(
       (r) =>
         (levels.length === 0 || levels.includes(r.level)) &&
         is('worker', r.workerId) &&
         is('group', r.group) &&
         is('class', r.class) &&
         is('service', r.service) &&
+        // MOCKUP: the recording's lines name their object as `subject`.
+        ['source', 'pipeline', 'destination'].every(
+          (k) =>
+            !q.has(k) ||
+            (Array.isArray(r.fields) &&
+              (r.fields as [string, { value: unknown }][]).some(
+                ([n, v]) => (n === k || n === 'subject') && String(v.value) === q.get(k),
+              )),
+        ) &&
         (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
         has('q', r.message) &&
         r.atMillis >= Number(q.get('sinceMillis') ?? -Infinity) &&

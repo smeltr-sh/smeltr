@@ -2,7 +2,7 @@
  * shape a stored field list renders as. Kept out of the component so they
  * can be tested without one (`logs.test.ts`). */
 
-import type { LogRowDto } from './api';
+import type { LogRowDto, MapNodeKind } from './api';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -20,6 +20,9 @@ export type Filters = {
   type?: string;
   typeExact?: boolean;
   service?: string;
+  /** The source, destination or pipeline a line is about, by the id its
+   * author gave it: what a map panel's Logs link asks for. */
+  object?: { kind: MapNodeKind; id: string };
   q?: string;
   /** The pager's position: rows below/above this id
    * (`LogsResponseDto.nextBefore` / `.nextAfter`). Carried like a filter, in
@@ -48,6 +51,7 @@ function params(f: Filters): URLSearchParams {
     if (value) params.set(name, value);
   }
   if (f.type && f.typeExact) params.set('typeExact', 'true');
+  if (f.object) params.set(f.object.kind, f.object.id);
   for (const [name, value] of [
     ['before', f.before],
     ['after', f.after],
@@ -92,7 +96,8 @@ export function toggleLevel(levels: string[], level: string): string[] {
  * control has something to do. */
 export function isFiltered(f: Filters): boolean {
   return (
-    f.levels.length > 0 || Boolean(f.worker || f.group || f.class || f.type || f.service || f.q)
+    f.levels.length > 0 ||
+    Boolean(f.worker || f.group || f.class || f.type || f.service || f.object || f.q)
   );
 }
 

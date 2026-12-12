@@ -29,6 +29,7 @@
     listWorkers,
     liveGroups,
     type LogRowDto,
+    type MapNodeKind,
     type WorkerDto,
     type WorkerGroupDto,
   } from './api';
@@ -50,6 +51,8 @@
   /** How many rows one read asks for. The server clamps its own maximum;
    * this is what a screen can usefully show at once. */
   const PAGE = 200;
+
+  const OBJECT_KINDS: MapNodeKind[] = ['source', 'pipeline', 'destination'];
 
   /** How long typing pauses before a search box's edit becomes a read.
    * Short enough that a pause between words already fires it, long
@@ -164,8 +167,13 @@
       // Whole only while the box still holds the type that was clicked.
       ...(filters.typeExact && text('type') === filters.type && { typeExact: true }),
       service: text('service'),
+      ...objectFrom(text('kind'), text('object')),
       q: text('q'),
     };
+  }
+
+  function objectFrom(kind: string | undefined, id: string | undefined): Pick<Filters, 'object'> {
+    return kind && id ? { object: { kind: kind as MapNodeKind, id } } : {};
   }
 
   let debounceHandle: ReturnType<typeof setTimeout> | undefined;
@@ -274,6 +282,13 @@
           <option value={s}>{s}</option>
         {/each}
       </select>
+      <select name="kind" value={filters.object?.kind ?? ''} onchange={onSelect}>
+        <option value="">object</option>
+        {#each OBJECT_KINDS as k (k)}
+          <option value={k}>{k}</option>
+        {/each}
+      </select>
+      <input name="object" placeholder="name" value={filters.object?.id ?? ''} oninput={onType} />
       <input name="q" placeholder="in the message" value={filters.q ?? ''} oninput={onType} />
       <button type="submit">Search</button>
       {#if isFiltered(filters)}
@@ -321,6 +336,19 @@
                   {row.class}
                 </button>
               {/if}
+              {#each detail.filter((d) => OBJECT_KINDS.includes(d.name as MapNodeKind)) as o (o.name)}
+                <button
+                  type="button"
+                  class="link dim object"
+                  onclick={() =>
+                    go({
+                      ...resetCursor(filters),
+                      object: { kind: o.name as MapNodeKind, id: o.value },
+                    })}
+                >
+                  {o.value}
+                </button>
+              {/each}
             </td>
             <td class="mono type">
               <button
@@ -469,6 +497,9 @@
   th,
   td {
     vertical-align: top;
+  }
+  .object {
+    display: block;
   }
   .when,
   .who {

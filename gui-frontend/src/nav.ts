@@ -62,6 +62,7 @@ export type Route =
       type?: string;
       typeExact?: boolean;
       service?: string;
+      object?: { kind: MapNodeKind; id: string };
       q?: string;
       /** The pager's position: rows below this id. Set from a previous read's `nextBefore`. */
       before?: number;
@@ -476,6 +477,15 @@ function only(search: string): { only?: string[] } {
   return ids.length > 0 ? { only: ids } : {};
 }
 
+/** The one object a logs link names, if it names one: `?destination=s3-archive`. */
+function objectOf(params: URLSearchParams): { object?: { kind: MapNodeKind; id: string } } {
+  for (const kind of ['source', 'pipeline', 'destination'] as const) {
+    const id = params.get(kind);
+    if (id) return { object: { kind, id } };
+  }
+  return {};
+}
+
 export function parseRoute(hash: string): Route {
   // Split the query off first: it belongs to the route, not to whichever
   // path segment happened to come last.
@@ -543,6 +553,7 @@ export function parseRoute(hash: string): Route {
         type: one('type'),
         ...(params.get('typeExact') === 'true' && { typeExact: true }),
         service: one('service'),
+        ...objectOf(params),
         q: one('q'),
         before: cursor('before'),
         after: cursor('after'),

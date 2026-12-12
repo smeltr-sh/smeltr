@@ -623,6 +623,7 @@
             type: route.type,
             typeExact: route.typeExact,
             service: route.service,
+            object: route.object,
             q: route.q,
             before: route.before,
             after: route.after,
