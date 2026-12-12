@@ -21,6 +21,15 @@
         ]
       },
       {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "Schemas offer ECS 9.6.0 in place of 9.5.0.",
+            "prs": [1490]
+          }
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
           {
@@ -62,6 +71,10 @@
           {
             "text": "Routes whose pipelines write different records can now deliver to one Iceberg or Delta destination when each sets `__destination.table`: each table takes the record of the rows written to it. The routes that leave `__destination.table` unset write the default table, so they must write the same record. Before, save refused routes that wrote different records to one such destination.",
             "prs": [1485]
+          },
+          {
+            "text": "A Prometheus receiver now answers a remote_write 2.0 request with how many samples, histograms and exemplars it received, in the `X-Prometheus-Remote-Write-*-Written` headers. Before, it answered without them.",
+            "prs": [1493]
           }
         ]
       }
