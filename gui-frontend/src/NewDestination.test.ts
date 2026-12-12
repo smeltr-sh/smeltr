@@ -20,7 +20,6 @@ const original = (): DestinationDto => ({
   brokers: 'k1:9093,k2:9093',
   defaultTopic: 'alerts',
   compression: 'zstd',
-  accepts: ['ecs'],
   exceptions: { kinds: { Refused: 'drop' } },
   properties: { 'security.protocol': 'SASL_SSL', 'sasl.username': 'smeltr' },
   credentials: { 'sasl.password': { secret: 'kafka-sasl', version: 1 } },

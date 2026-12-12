@@ -2248,22 +2248,15 @@ const produceSchema: Move = {
   },
 };
 
-/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts) in `on`,
- * as a page shows every destination's picker at once, makes a schema with the id `id` from the built-in ECS release,
- * and saves it, naming a branch if the GUI asks for one. */
-async function newSchemaFrom(
-  j: Journey,
-  on: Page | Locator,
-  named: string,
-  id: string,
-  listed: string[],
-) {
+/** Opens New schema from the schema picker named `named`, a pipeline's Produces, makes a schema with the id `id` from
+ * the built-in ECS release, and saves it, naming a branch if the GUI asks for one. */
+async function newSchemaFrom(j: Journey, named: string, id: string, listed: string[]) {
   const { page } = j;
   // A picker with no schema left to offer is the New schema button alone, under the picker's name. Until the
   // schemas load it is the button whatever is left, so which it settles on comes from the branch.
   if (j.world.editing.schemas.some((s) => !listed.includes(s))) {
-    await on.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
-  } else await on.getByRole('button', { name: named }).click();
+    await page.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
+  } else await page.getByRole('button', { name: named }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'ECS', exact: true }).click();
   await dialog.getByLabel('id', { exact: true }).fill(id);
@@ -2276,48 +2269,24 @@ async function newSchemaFrom(
 
 const makeSchemaInPlace: Move = {
   name: 'make-schema-in-place',
-  weight: (w) =>
-    w.password &&
-    w.editing.schemas.length < 2 &&
-    (w.editing.pipelines.length || w.editing.destinations.length)
-      ? 1
-      : 0,
+  weight: (w) => (w.password && w.editing.schemas.length < 2 && w.editing.pipelines.length ? 1 : 0),
   run: async (j) => {
     const { page, leader, rng, world } = j;
     const id = `schema-${world.made++}`;
-    const pipelines = world.editing.pipelines;
-    const destinations = world.editing.destinations;
-    if (pipelines.length && (!destinations.length || rng.chance(2))) {
-      const pipeline = rng.pick(pipelines);
-      await goto(page, leader, '#/build/pipelines');
-      await page.getByRole('link', { name: pipeline, exact: true }).click();
-      const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
-      await newSchemaFrom(
-        j,
-        page,
-        'Add a schema it produces',
-        id,
-        produced.map((ps) => ps.slice(pipeline.length + 1)),
-      );
-      await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
-      world.editing.produces.push(`${pipeline}:${id}`);
-      await editingIsSaved(j);
-      return `make schema ${id} from what "${pipeline}" produces`;
-    }
-    const destination = rng.pick(destinations);
-    await goto(page, leader, `#/build/destinations/${encodeURIComponent(destination)}`);
-    const on = encodeURIComponent(world.branch ?? 'main');
-    const before = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
-    const accepts = before.config.destinations.find(
-      (d: { id: string }) => d.id === destination,
-    ).accepts;
-    const card = page.locator(`#destination-${destination}`);
-    await newSchemaFrom(j, card, 'Add a schema it accepts', id, accepts ?? []);
-    await save(j, unsaved(page));
+    const pipeline = rng.pick(world.editing.pipelines);
+    await goto(page, leader, '#/build/pipelines');
+    await page.getByRole('link', { name: pipeline, exact: true }).click();
+    const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
+    await newSchemaFrom(
+      j,
+      'Add a schema it produces',
+      id,
+      produced.map((ps) => ps.slice(pipeline.length + 1)),
+    );
+    await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
+    world.editing.produces.push(`${pipeline}:${id}`);
     await editingIsSaved(j);
-    const saved = await savedOn(j, 'destinations', destination);
-    expect(saved.accepts, `${destination} accepts the schema made from it`).toContain(id);
-    return `make schema ${id} from what ${destination} accepts`;
+    return `make schema ${id} from what "${pipeline}" produces`;
   },
 };
 

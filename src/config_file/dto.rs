@@ -539,9 +539,10 @@ pub struct DestinationDto {
     /// The destination's answer to `Refused`, over the group's. It names no other kind.
     #[serde(default, rename = "exceptions", skip_serializing_if = "Option::is_none")]
     pub(crate) on_exception: Option<OnExceptionDto>,
-    /// The schemas, by id, a pipeline that sends here produces one of. Empty accepts any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accepts: Vec<String>,
+    /// Retired in 1.4.1: read and dropped, so a file 1.4.0 wrote still loads; to be deleted in 2.0. A destination
+    /// names no schemas.
+    #[serde(default, rename = "accepts", skip_serializing)]
+    pub(crate) _accepts: serde::de::IgnoredAny,
     #[serde(flatten)]
     pub(crate) kind: DestinationKindDto,
 }
@@ -2304,8 +2305,7 @@ pub struct CustomPatternDto {
     pub(crate) pattern: String,
 }
 
-/// A schema the bundle declares (`schema`): a table of fields, named by id from the pipelines that produce it and
-/// the destinations that accept it.
+/// A schema the bundle declares (`schema`): a table of fields, named by id from the pipelines that produce it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDto {

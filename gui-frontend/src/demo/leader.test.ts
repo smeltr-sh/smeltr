@@ -286,7 +286,7 @@ describe('DemoLeader', () => {
       return new Response(JSON.stringify({ ok: true, errors: [] }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    const schemas = ['made', 'accepted', 'own', 'other'].map((id) => ({ id, fields: [] }));
+    const schemas = ['made', 'own', 'other'].map((id) => ({ id, fields: [] }));
     await leader.answer(
       'PUT',
       at('/api/areas/network/schemas?branch=mine'),
@@ -295,7 +295,6 @@ describe('DemoLeader', () => {
     const editors = { id: 'own', fields: [{ field: 'x' }] };
     const config = {
       pipelines: [{ id: 'p', name: 'p', steps: [], produces: ['made', 'own'] }],
-      destinations: [{ id: 'd', accepts: ['accepted'] }],
       schemas: [editors],
     };
     await leader.answer(
@@ -303,7 +302,7 @@ describe('DemoLeader', () => {
       at('/api/areas/network/preview/pipeline?branch=mine'),
       JSON.stringify({ config: JSON.stringify(config), pipeline: 'p', sample: null }),
     );
-    expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0], schemas[1]]);
+    expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0]]);
   });
 
   it('narrows the recorded logs by every filter the leader takes', async () => {

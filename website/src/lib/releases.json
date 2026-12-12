@@ -11,6 +11,10 @@
             "prs": [1485]
           },
           {
+            "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved. Schemas are named only by the pipelines that produce them.",
+            "prs": [1492]
+          },
+          {
             "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
             "prs": []
           }

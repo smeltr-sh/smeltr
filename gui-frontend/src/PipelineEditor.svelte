@@ -22,7 +22,6 @@
   import StepList from './StepList.svelte';
   import Connections from './Connections.svelte';
   import PipelineProduces from './PipelineProduces.svelte';
-  import { acceptedBy } from './schemas';
   import SectionShell from './SectionShell.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import Toggle from './Toggle.svelte';
@@ -327,11 +326,6 @@
         ownGrokPatterns = res.config.grokPatterns ?? [];
         ownSchemas = res.config.schemas ?? [];
         ownConfig = res.config;
-      }
-      // A new route's pipeline starts producing what the route's destinations accept.
-      if (making?.to && produces.length === 0) {
-        const destinations = [...(res.config?.destinations ?? []), ...(shared?.destinations ?? [])];
-        produces = acceptedBy(making.to, destinations);
       }
       if (shared) {
         sharedPipelines = shared.pipelines;
