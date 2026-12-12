@@ -1915,80 +1915,79 @@ impl ClientContext for Routes {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, message: &str) {
-        self.in_about(|| super::librdkafka_said(level, fac, message));
+        let _about = self.0.about.get().map(tracing::Span::enter);
+        super::librdkafka_said(level, fac, message);
     }
 
     /// Runs on librdkafka's own thread. Weighs what the client took against what it received, and the brokers it
     /// fetches from against those it names: more than [`FETCH_EXPANSION`] for each byte received, or more brokers, can
     /// take the client past the memory it is sized to.
     fn stats(&self, stats: rdkafka::Statistics) {
-        self.in_about(|| {
-            let received: u64 = stats.brokers.values().map(|b| b.rxbytes).sum();
-            let taken = self.0.taken.load(Ordering::Relaxed);
-            let mut last = self.0.expansion.lock();
-            // The brokers learned from the cluster's metadata have node ids; those the bootstrap list names have none.
-            let learned = stats.brokers.values().filter(|b| b.nodeid >= 0).count();
-            let sizing = self.sizing();
-            if learned <= sizing.brokers {
-                last.unnamed.clear();
-            } else if let Some(error) = last.unnamed.fail_due(format!(
-                "the client fetches from {learned} brokers, where memory is sized for the {} its bootstrap list names",
-                sizing.brokers
-            )) {
-                tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");
-            }
-            // A broker the client no longer lists takes its count with it.
-            if received < last.received {
-                (last.received, last.taken) = (received, taken);
-                return;
-            }
-            let fetched = received - last.received;
-            if fetched < EXPANSION_SAMPLE_BYTES {
-                return;
-            }
-            let took = taken - last.taken;
+        let _about = self.0.about.get().map(tracing::Span::enter);
+        let received: u64 = stats.brokers.values().map(|b| b.rxbytes).sum();
+        let taken = self.0.taken.load(Ordering::Relaxed);
+        let mut last = self.0.expansion.lock();
+        // The brokers learned from the cluster's metadata have node ids; those the bootstrap list names have none.
+        let learned = stats.brokers.values().filter(|b| b.nodeid >= 0).count();
+        let sizing = self.sizing();
+        if learned <= sizing.brokers {
+            last.unnamed.clear();
+        } else if let Some(error) = last.unnamed.fail_due(format!(
+            "the client fetches from {learned} brokers, where memory is sized for the {} its bootstrap list names",
+            sizing.brokers
+        )) {
+            tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");
+        }
+        // A broker the client no longer lists takes its count with it.
+        if received < last.received {
             (last.received, last.taken) = (received, taken);
-            if took <= fetched * sizing.expansion as u64 {
-                last.over.clear();
-                return;
+            return;
+        }
+        let fetched = received - last.received;
+        if fetched < EXPANSION_SAMPLE_BYTES {
+            return;
+        }
+        let took = taken - last.taken;
+        (last.received, last.taken) = (received, taken);
+        if took <= fetched * sizing.expansion as u64 {
+            last.over.clear();
+            return;
+        }
+        // A quarter more than measured, so records a little larger than these do not resize it again.
+        let measured = usize::try_from((took * 5).div_ceil(fetched * 4)).unwrap_or(usize::MAX);
+        if sizing.expanding(measured).request() < sizing.request() {
+            if self.0.resize.fetch_max(measured, Ordering::Relaxed) == 0 {
+                tracing::info!(name: "fetch_resized", target: "sources", group = %self.group(), from = sizing.expansion, to = measured, "a Kafka source's records take more memory for each byte fetched than its client is sized for, so the client stops fetching and, once what its sources handed over has committed, is built again to fetch less at once");
             }
-            // A quarter more than measured, so records a little larger than these do not resize it again.
-            let measured = usize::try_from((took * 5).div_ceil(fetched * 4)).unwrap_or(usize::MAX);
-            if sizing.expanding(measured).request() < sizing.request() {
-                if self.0.resize.fetch_max(measured, Ordering::Relaxed) == 0 {
-                    tracing::info!(name: "fetch_resized", target: "sources", group = %self.group(), from = sizing.expansion, to = measured, "a Kafka source's records take more memory for each byte fetched than its client is sized for, so the client stops fetching and, once what its sources handed over has committed, is built again to fetch less at once");
-                }
-            } else if let Some(error) = last.over.fail_due(format!(
-                "records took {:.1} times the memory of the bytes fetched for them, where memory is sized for {}",
-                // A ratio for a person to read: a tenth is all it shows.
-                took as f64 / fetched as f64,
-                sizing.expansion
-            )) {
-                tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; give the worker more memory");
-            }
-        });
+        } else if let Some(error) = last.over.fail_due(format!(
+            "records took {:.1} times the memory of the bytes fetched for them, where memory is sized for {}",
+            // A ratio for a person to read: a tenth is all it shows.
+            took as f64 / fetched as f64,
+            sizing.expansion
+        )) {
+            tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; give the worker more memory");
+        }
     }
 
     fn generate_oauth_token(
         &self,
         config: Option<&str>,
     ) -> Result<rdkafka::client::OAuthToken, Box<dyn std::error::Error>> {
-        self.in_about(|| {
-            // librdkafka asks again on its own schedule, so a refusal stalls the client until one is answered.
-            match super::entra::token(config) {
-                Ok(token) => {
-                    self.0.sign_in.lock().clear();
-                    tracing::debug!(name: "token_refreshed", target: "sources", group = %self.group(), principal = %token.principal_name, "signed in to Kafka as the pod's workload identity");
-                    Ok(token)
-                }
-                Err(e) => {
-                    if let Some(error) = self.0.sign_in.lock().fail_due(e.to_string()) {
-                        tracing::warn!(name: "sign_in_failed", target: "sources", group = %self.group(), error, "a source could not sign in to Kafka as the pod's workload identity, so it cannot connect until a sign-in works");
-                    }
-                    Err(e)
-                }
+        let _about = self.0.about.get().map(tracing::Span::enter);
+        // librdkafka asks again on its own schedule, so a refusal stalls the client until one is answered.
+        match super::entra::token(config) {
+            Ok(token) => {
+                self.0.sign_in.lock().clear();
+                tracing::debug!(name: "token_refreshed", target: "sources", group = %self.group(), principal = %token.principal_name, "signed in to Kafka as the pod's workload identity");
+                Ok(token)
             }
-        })
+            Err(e) => {
+                if let Some(error) = self.0.sign_in.lock().fail_due(e.to_string()) {
+                    tracing::warn!(name: "sign_in_failed", target: "sources", group = %self.group(), error, "a source could not sign in to Kafka as the pod's workload identity, so it cannot connect until a sign-in works");
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The most recent global error wins: a DNS failure that later becomes a connection refusal should read as the
@@ -1999,14 +1998,6 @@ impl ClientContext for Routes {
 }
 
 impl Routes {
-    /// Runs `f` in the client's span, which names its sources: librdkafka calls back on threads of its own.
-    fn in_about<T>(&self, f: impl FnOnce() -> T) -> T {
-        match self.0.about.get() {
-            Some(about) => about.in_scope(f),
-            None => f(),
-        }
-    }
-
     /// Names every source attached on the client's lines, as a source attaches or goes.
     fn name_sources(&self) {
         if let Some(about) = self.0.about.get() {
