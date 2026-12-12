@@ -309,6 +309,8 @@ async function next(walk: Walk): Promise<Action> {
   // Somebody signed out stays out longer, so the screens shown in place of a page get walked too.
   const eager = walk.who === 'signed-out' ? walk.rng.chance(4) : !walk.rng.chance(3);
   if ((on === 'sign-in' || on === 'choose-password') && walk.signIns < 4 && eager) return 'sign-in';
+  // Few screens hold a select, so one on screen is chosen from often, or a run of seeds might never choose.
+  if ((await controls(walk.page, 'select')).length > 0 && walk.rng.chance(2)) return 'choose';
   const action = walk.rng.pick(ACTIONS);
   if (action === 'lose-session' && !walk.rng.chance(3)) return 'click';
   return action;
