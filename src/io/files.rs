@@ -599,7 +599,7 @@ pub enum Writes {
 pub struct Tables {
     /// The default table's name: a row that names it goes to the default table.
     pub default: String,
-    /// The record types the rows have; a table is opened for the one of the first row for it.
+    /// The record types the rows have; a table is opened for the record type of the first row for it.
     pub records: Records,
     pub open: Opener,
 }
@@ -699,7 +699,7 @@ pub struct FileDestination {
 }
 
 impl FileDestination {
-    /// Starts the writer thread, writing where `writes` says. `runtime` is the tables' stores'
+    /// Starts the writer thread, writing the targets `writes` names. `runtime` is the tables' stores'
     /// (`io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its
     /// lines; `account` is its egress queue's.
     pub fn new(

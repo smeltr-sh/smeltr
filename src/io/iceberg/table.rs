@@ -77,9 +77,9 @@ fn not_typed(paths: &[String]) -> String {
     )
 }
 
-/// The destination `config` names, writing its default table and any other a row names, each opened when the first
-/// row for it arrives, for that row's record type. Err is the catalog could not be signed in to, which a restart asks
-/// again.
+/// Returns the destination `config` names, writing its default table and any other a row names, each opened when the
+/// first row for it arrives, for that row's record type. `Err` when the catalog cannot be signed in to; a restart
+/// tries again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,

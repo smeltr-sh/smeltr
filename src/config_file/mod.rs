@@ -435,7 +435,8 @@ impl LoadedSystem {
                 records.entry(dest).or_default().insert(of, record.clone());
             }
         };
-        // The routes whose pipelines set `__destination.table`; `Placement::ALL` is in declaration order.
+        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
+        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
         let mut sets_table = HashSet::new();
         for (r, route) in compiled.routes.iter().enumerate() {
             let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {

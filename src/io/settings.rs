@@ -486,10 +486,10 @@ impl DestinationKind {
         }
     }
 
-    /// Why a table destination cannot write `records`, with the setting at fault when there is one: those of the
+    /// Why a table destination cannot write `records`, with the setting at fault when there is one: the records of its
     /// default table are not one record, which a table's one schema needs, or a table created of one of them cannot
-    /// take its `partitionBy`. A record of a route in `sets_table` goes to the table its rows name, where this
-    /// destination reads `__destination.table`. `None` when it can, and for any other destination.
+    /// take its `partitionBy`. A route in `sets_table` writes the table its rows name, so its record is not judged,
+    /// when this destination reads `__destination.table`. `None` when it can, and for any other destination.
     pub(crate) fn table_refusal(
         &self,
         records: &Records,

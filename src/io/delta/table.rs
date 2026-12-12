@@ -95,9 +95,9 @@ const INDEXED_COLUMNS: usize = 32;
 /// What a null partition value reads as in a data file's path.
 const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// The destination `config` names, writing its default table and, through Unity Catalog, any other a row names, each
-/// opened when the first row for it arrives, for that row's record type. Err is Unity Catalog could not be signed in
-/// to, which a restart asks again.
+/// Returns the destination `config` names, writing its default table and, through Unity Catalog, any other a row
+/// names, each opened when the first row for it arrives, for that row's record type. `Err` when Unity Catalog cannot
+/// be signed in to; a restart tries again.
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
