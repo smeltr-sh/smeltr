@@ -363,18 +363,20 @@ export async function withKey(
   }
 }
 
-/** A second administrator, past their first-sign-in password change, signed in over the API. */
+/** A second account holding `roles`, an administrator by default, past its first-sign-in password change, signed in
+ * over the API. */
 export async function addAccount(
   leader: Leader,
   api: Api,
   username: string,
   displayName: string,
+  roles: string[] = ['administrator'],
 ): Promise<Api> {
   const made = await api.post('/api/accounts', {
     authSource: 'local',
     username,
     displayName,
-    roles: ['administrator'],
+    roles,
   });
   const first = await signedIn(leader, username, made.temporaryPassword);
   const password = `${username}-chosen-password`;
