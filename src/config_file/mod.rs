@@ -39,7 +39,7 @@ mod sample;
 mod test;
 mod upgrade;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
@@ -47,6 +47,7 @@ use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::io::settings::{DestinationKind, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
+use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -434,12 +435,17 @@ impl LoadedSystem {
                 records.entry(dest).or_default().insert(of, record.clone());
             }
         };
+        // The routes whose pipelines set `__destination.table`; `Placement::ALL` is in declaration order.
+        let mut sets_table = HashSet::new();
         for (r, route) in compiled.routes.iter().enumerate() {
             let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
             write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
+            if plan.placement_slots[Placement::Table as usize].is_some() {
+                sets_table.insert(RecordOf::Route(r as u32));
+            }
         }
         // The group's answers deliver a record no pipeline ran on with its source's record type
         // (`runtime::encode::Arrived::form`).
@@ -490,7 +496,7 @@ impl LoadedSystem {
             })
             .collect::<Vec<_>>();
         for d in &parquet {
-            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r)) {
+            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r, &sets_table)) {
                 errors.push(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
                 );
@@ -757,6 +763,45 @@ mod tests {
                     .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
                 "{errors:?}"
             );
+        }
+    }
+
+    /// A route whose pipeline sets `__destination.table` writes the table its rows name, so only the routes writing the
+    /// default table must write one record. A destination that reads no `__destination.table` writes every route to
+    /// its one table.
+    #[test]
+    fn routes_naming_their_tables_may_write_different_records() {
+        let iceberg = r#"{ "id": "table", "type": "iceberg", "catalog": "https://catalog.example/api",
+                           "namespace": "logs", "table": "access" }"#;
+        let delta = r#"{ "id": "table", "type": "delta", "location": "s3://bucket/access" }"#;
+        let system = |table: &str, named: [&str; 2]| {
+            load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{table}],
+                  "pipelines": [{{ "id": "str", "name": "str",
+                                   "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\"; {}" }}] }},
+                                {{ "id": "i64", "name": "i64",
+                                   "steps": [{{ "id": "s", "type": "code", "body": "$.a = 1; {}" }}] }}],
+                  "routes": [{{ "id": "r1", "source": "k", "pipeline": "str", "deliver": [{{ "to": ["table"] }}] }},
+                             {{ "id": "r2", "source": "k", "pipeline": "i64", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#,
+                named[0], named[1]
+            ))
+            .unwrap()
+            .compile_topology()
+        };
+        let names = |table: &str| format!(r#"__destination.table = \"{table}\";"#);
+        assert!(system(iceberg, [&names("str"), &names("i64")]).is_ok());
+        assert!(
+            system(iceberg, [&names("str"), ""]).is_ok(),
+            "only `i64` writes the default table"
+        );
+        let mixed = format!("destination `table`: {}", crate::io::table::MIXED_RECORDS);
+        for refused in [system(iceberg, ["", ""]), system(delta, [&names("str"), &names("i64")])] {
+            let errors = refused.expect_err("two records on one table");
+            assert!(errors.iter().any(|e| e.message == mixed), "{errors:?}");
         }
     }
 

@@ -1,6 +1,6 @@
 //! The settings of every kind of source and destination, as they are loaded from the config file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
@@ -486,21 +486,31 @@ impl DestinationKind {
         }
     }
 
-    /// Why a table destination cannot write `records`, with the setting at fault when there is one: they are not one
-    /// record, which a table's one schema needs, or a table created of that record cannot take its `partitionBy`.
-    /// `None` when it can, and for any other destination.
-    pub(crate) fn table_refusal(&self, records: &Records) -> Option<(Option<&'static str>, String)> {
-        let mut all = records.values();
-        let record = all.next()?;
-        let partitions = match self {
-            DestinationKind::Iceberg(c) => crate::io::iceberg::table::partition_refusal(c, record),
-            DestinationKind::Delta(c) => crate::io::delta::table::partition_refusal(c, record),
-            _ => return None,
-        };
-        if all.any(|t| t != record) {
+    /// Why a table destination cannot write `records`, with the setting at fault when there is one: those of the
+    /// default table are not one record, which a table's one schema needs, or a table created of one of them cannot
+    /// take its `partitionBy`. A record of a route in `sets_table` goes to the table its rows name, where this
+    /// destination reads `__destination.table`. `None` when it can, and for any other destination.
+    pub(crate) fn table_refusal(
+        &self,
+        records: &Records,
+        sets_table: &HashSet<RecordOf>,
+    ) -> Option<(Option<&'static str>, String)> {
+        let partitions = (records.values())
+            .map(|record| match self {
+                DestinationKind::Iceberg(c) => Some(crate::io::iceberg::table::partition_refusal(c, record)),
+                DestinationKind::Delta(c) => Some(crate::io::delta::table::partition_refusal(c, record)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut default = (records.iter())
+            .filter(|(of, _)| self.placement().is_none() || !sets_table.contains(of))
+            .map(|(_, record)| record);
+        if let Some(record) = default.next()
+            && default.any(|t| t != record)
+        {
             return Some((None, crate::io::table::MIXED_RECORDS.into()));
         }
-        partitions.map(|why| (Some("partitionBy"), why))
+        (partitions.into_iter().flatten().next()).map(|why| (Some("partitionBy"), why))
     }
 
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).

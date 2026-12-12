@@ -42,7 +42,7 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
-    Partition, Tables, Target, wait,
+    Partition, Tables, Target, Writes, wait,
 };
 use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
 use crate::io::parquet;
@@ -50,7 +50,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved};
 use crate::io::vended::Vended;
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -77,8 +77,9 @@ fn not_typed(paths: &[String]) -> String {
     )
 }
 
-/// The destination `config` names, writing its default table and any other a row names. Err is the default table
-/// could not be opened, which a restart asks again.
+/// The destination `config` names, writing its default table and any other a row names, each opened when the first
+/// row for it arrives, for that row's record type. Err is the catalog could not be signed in to, which a restart asks
+/// again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
@@ -86,12 +87,9 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let record = one_record(records).map_err(refused)?.clone();
     let runtime = objects::runtime()?;
     // One sign-in for every table the destination opens.
     let signed_in = catalog(config, d, secrets, &runtime)?;
-    let default = target(config, d, account, &record, secrets, &runtime, &signed_in)?;
     let open = {
         let (config, d, account, secrets, runtime) = (
             config.clone(),
@@ -100,24 +98,25 @@ pub(crate) fn destination(
             secrets.clone(),
             runtime.clone(),
         );
-        move |table: &str| {
+        move |table: &str, record: &DataType| {
             let config = IcebergDestinationConfig {
                 table: table.to_string(),
                 ..config.clone()
             };
-            target(&config, &d, &account, &record, &secrets, &runtime, &signed_in)
+            target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
         }
     };
     let tables = Tables {
         default: config.table.clone(),
+        records: records.cloned().unwrap_or_default(),
         open: Box::new(open),
     };
-    let files = FileConfig::new(d, config.file_interval, config.in_flight, Some(tables));
+    let files = FileConfig::new(d, config.file_interval, config.in_flight);
     Ok(FileDestination::new(
         "iceberg",
         &d.name,
         files,
-        default,
+        Writes::Tables(tables),
         runtime,
         account.clone(),
     ))
@@ -1241,7 +1240,7 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::io::settings::{RecordOf, SecretRef, TableChanges};
+    use crate::io::settings::{SecretRef, TableChanges};
 
     use super::*;
     use crate::io::files::Partition;
@@ -2597,16 +2596,6 @@ mod tests {
             assert!(e.message.contains(term), "{e}");
         }
         assert!(fake.lock().table.is_none());
-    }
-
-    #[test]
-    fn one_record_is_written_to_a_table() {
-        let a = st(&[("a", DataType::Str)]);
-        let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
-            .into_iter()
-            .collect();
-        assert_eq!(one_record(Some(&records)), Ok(&a));
-        assert!(one_record(None).is_err());
     }
 }
 
