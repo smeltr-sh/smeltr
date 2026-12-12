@@ -3,6 +3,7 @@
  * can be tested without one (`logs.test.ts`). */
 
 import type { LogRowDto, MapNodeKind } from './api';
+import { MAX_SUGGESTIONS } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -189,9 +190,6 @@ export type Offered = {
   classes: string[];
   services: string[];
 };
-
-/** The most the box lists at once, as the map's (`mapTerms.MAX_SUGGESTIONS`). */
-const MAX_SUGGESTIONS = 14;
 
 /** What the box offers for `text` as typed: every term the word being typed is part of, or with
  * nothing being typed, every term, less those already in the text. */
