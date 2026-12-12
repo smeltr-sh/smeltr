@@ -404,8 +404,9 @@
       {:else if store === 'elasticsearch'}
         What the client signs in with. A cluster with security off needs none.
       {:else if store === 'iceberg'}
-        What signs in to the table's storage. Keep the first choice when the catalog vends
-        credentials: any other choice signs in in their place.
+        What signs in to the table's storage and, with AWS signatures, to the catalog. Keep "what
+        the catalog vends, else each worker's credentials" when the catalog vends credentials. Any
+        other choice replaces what the catalog vends.
       {:else if store === 's3'}
         How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
         role, or environment variables), keep each worker's credentials and name nothing. Pick an
