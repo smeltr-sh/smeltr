@@ -194,6 +194,16 @@ describe('the search box text', () => {
     expect(toText(fromText(text, []))).toBe(text);
   });
 
+  it('keeps an id with spaces whole, in quotes', () => {
+    const text = 'pipeline:"Order Events" failed';
+    expect(fromText(text, [])).toEqual({
+      levels: [],
+      object: { kind: 'pipeline', id: 'Order Events' },
+      q: 'failed',
+    });
+    expect(toText(fromText(text, []))).toBe(text);
+  });
+
   it('marks an object as a narrowing', () => {
     expect(isFiltered(fromText('pipeline:orders', []))).toBe(true);
   });
@@ -217,6 +227,14 @@ describe('suggestions', () => {
         label: 'destination iceberg-1, worker group West',
       },
     ]);
+  });
+
+  it('quotes an object whose id holds a space', () => {
+    const spaced = {
+      ...offered,
+      objects: [{ kind: 'pipeline' as const, id: 'Order Events', group: 'g1' }],
+    };
+    expect(suggestions('order', spaced)[0].value).toBe('pipeline:"Order Events"');
   });
 
   it('offers everything after a space, except a term already in the box', () => {

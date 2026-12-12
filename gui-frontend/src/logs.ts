@@ -3,6 +3,7 @@
  * can be tested without one (`logs.test.ts`). */
 
 import type { LogRowDto, MapNodeKind } from './api';
+import { quoted, queryWords } from './map';
 import { MAX_SUGGESTIONS } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
@@ -152,25 +153,26 @@ export function toText(f: Filters): string {
     ['type', f.type],
     ['service', f.service],
   ];
-  return [...terms.filter(([, v]) => v).map(([k, v]) => `${k}:${v}`), f.q ?? ''].join(' ').trim();
+  return [...terms.filter(([, v]) => v).map(([k, v]) => `${k}:${quoted(v!)}`), f.q ?? '']
+    .join(' ')
+    .trim();
 }
 
 /** The search box's text as filters, with `levels` kept from the level chips. */
 export function fromText(text: string, levels: string[]): Filters {
   const f: Filters = { levels };
   const words: string[] = [];
-  for (const word of text.split(/\s+/).filter(Boolean)) {
-    const m = /^([a-z]+):(.+)$/.exec(word);
-    const field = m?.[1] as TermField | undefined;
-    if (!m || !field || !TERMS.includes(field)) {
-      words.push(word);
-    } else if (field === 'source' || field === 'pipeline' || field === 'destination') {
-      f.object = { kind: field, id: m[2] };
-    } else if (field === 'type') {
-      f.type = m[2];
+  for (const { field, value } of queryWords(text)) {
+    const term = TERMS.find((t) => t === field);
+    if (!term || !value) {
+      words.push(field === null ? value : `${field}:${value}`);
+    } else if (term === 'source' || term === 'pipeline' || term === 'destination') {
+      f.object = { kind: term, id: value };
+    } else if (term === 'type') {
+      f.type = value;
       f.typeExact = true;
     } else {
-      f[field] = m[2];
+      f[term] = value;
     }
   }
   if (words.length > 0) f.q = words.join(' ');
@@ -212,7 +214,13 @@ export function suggestions(text: string, offered: Offered): Suggestion[] {
   const all: Suggestion[] = [
     ...offered.objects.map((o) => {
       const group = groupName(o.group);
-      return term('Objects', o.kind, o.id, group, `${o.kind} ${o.id}, worker group ${group}`);
+      return term(
+        'Objects',
+        o.kind,
+        quoted(o.id),
+        group,
+        `${o.kind} ${o.id}, worker group ${group}`,
+      );
     }),
     ...offered.workers.map((w) => term('Workers', 'worker', w)),
     ...offered.groups.map((g) =>
