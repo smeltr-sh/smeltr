@@ -115,7 +115,7 @@ pub(crate) fn report_rejections(
         let reasons: HashSet<&str> = rows.iter().map(|(_, reason)| reason.as_str()).collect();
         tracing::warn!(
             name: "rows_rejected", target: "pipelines",
-            subject = dest_name,
+            destination = dest_name,
             rows = rows.len(),
             reasons = reasons.len(),
             reason = %rows[0].1,

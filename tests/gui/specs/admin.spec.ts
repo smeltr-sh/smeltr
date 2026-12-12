@@ -226,23 +226,19 @@ test('log levels under System → Logging name a class, a class and a type, or a
   await expect(admin.getByLabel('level for kafka')).toHaveValue('debug');
 
   await goto(admin, leader, '#/status/logs');
-  await admin.getByRole('combobox').filter({ hasText: 'class' }).first().selectOption('deploy');
-  // Typed, a type is matched in part.
-  await admin.getByPlaceholder('type', { exact: true }).fill('mov');
-  await admin.getByRole('button', { name: 'Search', exact: true }).click();
+  const search = admin.getByRole('combobox', { name: 'Search the logs' });
+  await search.fill('type:moved');
+  await search.press('Enter');
+  await expect(admin).toHaveURL(/type=moved&typeExact=true/);
   const rows = admin.getByRole('row').filter({ hasText: 'the fleet was deployed to a commit' });
   await expect(rows.first()).toBeVisible();
   await expect(
     admin.getByRole('row').filter({ hasText: 'an audited action was recorded' }),
   ).toHaveCount(0);
-  expect(admin.url()).toContain('class=deploy');
-  expect(admin.url()).not.toContain('typeExact');
-  // Clicked, it is matched whole, until the box is edited.
-  await rows.first().getByRole('button', { name: 'moved', exact: true }).click();
-  await expect(admin).toHaveURL(/type=moved&typeExact=true/);
-  await expect(rows.first()).toBeVisible();
-  await admin.getByPlaceholder('type', { exact: true }).fill('move');
-  await expect(admin).not.toHaveURL(/typeExact/);
+  // A class in the about column narrows to it too, in the box's terms.
+  await rows.first().getByRole('button', { name: 'deploy', exact: true }).click();
+  await expect(search).toHaveValue('class:deploy type:moved');
+  await expect(admin).toHaveURL(/class=deploy/);
 });
 
 test('the leader certificate is the certificate leader in the list', async ({ admin }) => {

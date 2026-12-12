@@ -15,12 +15,10 @@ use super::hand_off;
 /// Every `tracing` event in the process arrives here -- our own call sites, and anything a library reports
 /// through the `log` facade.
 ///
-/// A span of ours lends its fields to every line raised inside it, so a line deep in a commit says which source
-/// and batch it was about without its call site knowing. Only when the span was kept as it opened: the data path
-/// opens its spans at trace, so below trace a line names what it is about itself. When a kept one closes it is said,
-/// at its own level, with how long it was open. Every span of ours lends its class, kept or not, since a library's
-/// line inside it has no other. A library's spans are neither: what it names in them is its own business, and
-/// it opens far too many to say.
+/// A span of ours lends its fields and its class to every line raised inside it, kept or not, so a line deep in a
+/// commit says which source and batch it was about without its call site knowing, and a library's line inside it has
+/// a class. When a kept one closes it is said, at its own level, with how long it was open. A library's spans are
+/// neither: what it names in them is its own business, and it opens far too many to say.
 pub(crate) struct LogLayer;
 
 /// What a span of ours knew, kept on it for the lines raised inside it and for its own closing line.
@@ -74,9 +72,7 @@ where
         }
         let kept = ours_kept(attrs.metadata());
         let mut collected = Collect::default();
-        if kept {
-            attrs.record(&mut collected);
-        }
+        attrs.record(&mut collected);
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(Known {
                 class: attrs.metadata().target(),
@@ -167,27 +163,33 @@ where
         .find_map(|span| span.extensions().get::<Known>().map(|known| known.class))
 }
 
-/// A line `library` said for a part of smeltr of `class`, where no span of ours is around it to lend one.
-/// librdkafka calls back on its own threads, for a source's client or a destination's.
-pub(crate) fn library_said(
-    class: &'static str,
-    library: &'static str,
-    level: Level,
-    message: String,
-    fields: Vec<(Cow<'static, str>, super::event::Value)>,
-) {
-    let level = as_said_here(library, level);
-    let service = super::levels::service(library);
-    if super::levels::keeps(level, Some(class), library, service) {
-        hand_off(shaped(
-            level,
-            Some(class),
-            Cow::Borrowed(library),
-            service,
-            message,
-            fields,
-        ));
+/// Gives `into` every `field` that each of `from` lends, in place of any it had: how a thread that works for several
+/// things at once, such as the Kafka client several sources share, names each of them on its lines as they come and
+/// go.
+pub(crate) fn gather<'a>(into: &tracing::Span, field: &'static str, from: impl IntoIterator<Item = &'a tracing::Span>) {
+    let mut gathered = Vec::new();
+    for span in from {
+        with_known(span, |known| {
+            gathered.extend(known.fields.iter().filter(|(n, _)| n == field).cloned())
+        });
     }
+    with_known(into, |known| {
+        known.fields.retain(|(name, _)| name != field);
+        known.fields.append(&mut gathered);
+    });
+}
+
+/// Runs `f` on what `span` knows, when it is a span of ours.
+fn with_known(span: &tracing::Span, f: impl FnOnce(&mut Known)) {
+    span.with_subscriber(|(id, dispatch)| {
+        let Some(registry) = dispatch.downcast_ref::<tracing_subscriber::Registry>() else {
+            return;
+        };
+        let Some(span) = registry.span(id) else { return };
+        if let Some(known) = span.extensions_mut().get_mut::<Known>() {
+            f(known);
+        }
+    });
 }
 
 /// A library's line's type: its crate, which is its target's first part.
@@ -195,14 +197,16 @@ fn library(target: &str) -> &str {
     target.split_once("::").map_or(target, |(krate, _)| krate)
 }
 
-/// `known`'s fields, onto `fields` where they do not already name the same thing.
+/// `known`'s fields, onto `fields` where they do not already name the same thing. A name the span gives more than
+/// once is lent each time.
 fn lend(
     extensions: &tracing_subscriber::registry::Extensions<'_>,
     fields: &mut Vec<(Cow<'static, str>, super::event::Value)>,
 ) {
     let Some(known) = extensions.get::<Known>() else { return };
+    let named = fields.len();
     for (name, value) in &known.fields {
-        if !fields.iter().any(|(n, _)| n == name) {
+        if !fields[..named].iter().any(|(n, _)| n == name) {
             fields.push((name.clone(), value.clone()));
         }
     }
@@ -234,7 +238,7 @@ fn shaped(
 }
 
 /// Whether `target` is a library's: a module path, the `log` facade's relay, or librdkafka, which names itself.
-fn is_library(target: &str) -> bool {
+pub(super) fn is_library(target: &str) -> bool {
     target == "log" || target == "librdkafka" || target.contains("::")
 }
 
@@ -419,18 +423,53 @@ pub(super) mod tests {
         assert_eq!(said, [(None, "outside"), (Some("destinations"), "inside")]);
     }
 
-    /// A span below its level still lends its class, since a thread's span opens once and a library's line in it
-    /// has no other; it lends no fields and says nothing when it ends.
+    /// A span below its level still lends its class and its fields, to our lines and a library's alike: the data
+    /// path opens its spans at trace, and a line raised inside one at warn must still say which destination it is
+    /// about. It says nothing when it ends.
     #[test]
-    fn a_span_not_kept_lends_its_class_and_nothing_else() {
+    fn a_span_not_kept_lends_its_class_and_fields() {
+        use super::super::event::Value;
         let events = handed_at(Level::INFO, || {
-            let span = tracing::trace_span!(target: "destinations", "an egress thread", subject = "d1");
+            let span = tracing::trace_span!(target: "destinations", "a destination", destination = "d1");
             let _entered = span.enter();
-            tracing::warn!(target: "ureq::pool", "inside");
+            tracing::warn!(name: "stalled", target: "destinations", "a destination is stalled");
+            tracing::warn!(target: "librdkafka", facility = "FAIL", "a broker is down");
         });
-        assert_eq!(events.len(), 1, "no line for the span's end");
-        assert_eq!(events[0].class.as_deref(), Some("destinations"));
-        assert!(field(&events[0], "subject").is_none());
+        assert_eq!(events.len(), 2, "no line for the span's end");
+        for line in &events {
+            assert_eq!(line.class.as_deref(), Some("destinations"));
+            assert_eq!(field(line, "destination"), Some(&Value::Str("d1".into())));
+        }
+    }
+
+    /// A span that gathers another's field lends every value gathered, and gathering again replaces them: a client
+    /// several sources share names each one attached now.
+    #[test]
+    fn a_span_lends_every_value_it_gathered() {
+        use super::super::event::Value;
+        let sources = |events: &[Event]| -> Vec<Value> {
+            let line = events.iter().find(|e| e.r#type == "rebalanced").expect("the line");
+            line.fields
+                .iter()
+                .filter(|(n, _)| n == "source")
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        let said = |gathered: &[&str]| {
+            handed(|| {
+                let spans: Vec<_> = (gathered.iter())
+                    .map(|name| tracing::trace_span!(target: "sources", "a source", source = *name))
+                    .collect();
+                let client = tracing::trace_span!(target: "sources", "a Kafka client", group = "g");
+                super::gather(&client, "source", &spans);
+                client.in_scope(|| tracing::info!(name: "rebalanced", target: "sources", "partitions moved"));
+            })
+        };
+        assert_eq!(
+            sources(&said(&["a", "b"])),
+            vec![Value::Str("a".into()), Value::Str("b".into())]
+        );
+        assert_eq!(sources(&said(&[])), vec![]);
     }
 
     #[test]

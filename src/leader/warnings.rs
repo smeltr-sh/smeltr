@@ -149,6 +149,30 @@ conditions! {
     AlertChannelFailing => "alertChannelFailing", "Alert channel failing", Leader;
 }
 
+impl Condition {
+    /// The kind of map object every issue of this condition is about, when it is about one.
+    fn object(self) -> Option<SubjectKind> {
+        match self {
+            Condition::SourceBlocked
+            | Condition::SourceRefused
+            | Condition::SourceWaiting
+            | Condition::SourceUnreachable
+            | Condition::LagClimbing
+            | Condition::SourceRowsBelow
+            | Condition::SourceRowsAbove
+            | Condition::SendersBelow
+            | Condition::StreamUnrouted => Some(SubjectKind::Source),
+            Condition::DestinationRefusing | Condition::DestinationUnreachable | Condition::DestinationMemoryBound => {
+                Some(SubjectKind::Destination)
+            }
+            Condition::DeployBreaksSchemas | Condition::DeclaredFieldFailing | Condition::DeclaredFieldGone => {
+                Some(SubjectKind::Pipeline)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A heading the catalog's entries are listed under where a person picks among them, such as the issues an alert
 /// channel takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -377,6 +401,27 @@ pub(crate) struct LoggedIssue<'a> {
     pub(crate) subject: &'a str,
     /// The commit a worker is not deploying, for that one issue.
     pub(crate) commit: Option<&'a str>,
+    /// The kind of map object `subject` is, when every issue of its condition is about one.
+    kind: Option<SubjectKind>,
+}
+
+impl LoggedIssue<'_> {
+    /// The span its began and cleared lines are said in, which lends them what names the issue. A subject that is a
+    /// source, a destination or a pipeline goes under the field of its kind, the field every line about that object
+    /// carries, so the issue shows among that object's logs.
+    pub(crate) fn span(&self) -> tracing::Span {
+        let named = |kind| (self.kind == kind).then_some(self.subject);
+        tracing::trace_span!(
+            target: "status", "an issue",
+            issue = self.issue,
+            group = self.group,
+            commit = self.commit,
+            source = named(Some(SubjectKind::Source)),
+            destination = named(Some(SubjectKind::Destination)),
+            pipeline = named(Some(SubjectKind::Pipeline)),
+            subject = named(None),
+        )
+    }
 }
 
 /// A fact for each issue in `issues` that no fact in `clocked` already is, keyed by its condition's name: what lets
@@ -426,27 +471,18 @@ pub(crate) fn date_by_clock(issues: &mut [Warning], starts: &HashMap<FactKey, i6
 
 /// What an issue's log line says of the fact of `condition` about `subject`.
 pub(crate) fn logged_issue(condition: Condition, subject: &str) -> LoggedIssue<'_> {
-    let issue = condition.name();
     let pair = serde_json::from_str::<(&str, &str)>(subject).ok();
-    match (condition, pair) {
-        (Condition::WorkerNotDeployingItsTarget, Some((worker, commit))) => LoggedIssue {
-            issue,
-            group: None,
-            subject: worker,
-            commit: Some(commit),
-        },
-        (_, Some((group, object))) => LoggedIssue {
-            issue,
-            group: Some(group),
-            subject: object,
-            commit: None,
-        },
-        (_, None) => LoggedIssue {
-            issue,
-            group: None,
-            subject,
-            commit: None,
-        },
+    let (group, subject, commit) = match (condition, pair) {
+        (Condition::WorkerNotDeployingItsTarget, Some((worker, commit))) => (None, worker, Some(commit)),
+        (_, Some((group, object))) => (Some(group), object, None),
+        (_, None) => (None, subject, None),
+    };
+    LoggedIssue {
+        issue: condition.name(),
+        group,
+        subject,
+        commit,
+        kind: condition.object(),
     }
 }
 

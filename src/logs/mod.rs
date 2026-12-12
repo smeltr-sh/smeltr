@@ -36,7 +36,7 @@ pub(crate) use layer::tests::handed;
 pub(crate) use console::{render_fields, render_value, stamp};
 #[cfg(test)]
 pub(crate) use layer::LogLayer;
-pub(crate) use layer::library_said;
+pub(crate) use layer::gather;
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};

@@ -7,6 +7,7 @@
 // where they are authored, Branches is review and deploy, Admin is the fleet
 // itself.
 
+import type { Filters } from './logs';
 import { untrack } from 'svelte';
 import { isAdministrator, viewsAGroup } from './access';
 import { session } from './session';
@@ -52,22 +53,7 @@ export type Route =
   // What the fleet's workers have said, newest first. Every filter lives
   // in the hash so a view worth showing someone is a link (design doc,
   // Observability).
-  | {
-      tab: 'status';
-      page: 'logs';
-      levels: string[];
-      worker?: string;
-      group?: string;
-      class?: string;
-      type?: string;
-      typeExact?: boolean;
-      service?: string;
-      q?: string;
-      /** The pager's position: rows below this id. Set from a previous read's `nextBefore`. */
-      before?: number;
-      /** The pager's position: rows above this id. Set from a previous read's `nextAfter`. */
-      after?: number;
-    }
+  | ({ tab: 'status'; page: 'logs' } & Filters)
   // The topology map itself: every source, pipeline and destination a
   // route or delivery rule names, or -- when the branch does not compile
   // -- the problems stopping it from drawing one.
@@ -532,6 +518,9 @@ export function parseRoute(hash: string): Route {
         type: one('type'),
         ...(params.get('typeExact') === 'true' && { typeExact: true }),
         service: one('service'),
+        source: one('source'),
+        pipeline: one('pipeline'),
+        destination: one('destination'),
         q: one('q'),
         before: cursor('before'),
         after: cursor('after'),

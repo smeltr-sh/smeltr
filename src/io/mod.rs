@@ -550,10 +550,6 @@ pub trait Source: Send {
         None
     }
 
-    /// The name the bundle gives this source, for the lines it logs itself. The default keeps none: a source that
-    /// logs nothing of its own has no use for it.
-    fn named(&mut self, _name: &str) {}
-
     /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
     /// before the first `poll_batch`. The default is none: its reader polls every batch.
     fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {

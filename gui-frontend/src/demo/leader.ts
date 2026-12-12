@@ -21,6 +21,7 @@ import type {
 } from '../api';
 import { heldTable } from '../capture';
 import { parseCsv } from '../lookups';
+import { fields } from '../logs';
 import { CHANGED_EVENT } from './guide';
 import { bareError } from '../errors.svelte';
 import { SERIES_PART } from './parts';
@@ -1007,6 +1008,9 @@ export class DemoLeader {
         is('group', r.group) &&
         is('class', r.class) &&
         is('service', r.service) &&
+        ['source', 'pipeline', 'destination'].every(
+          (k) => !q.has(k) || fields(r).some((f) => f.name === k && f.value === q.get(k)),
+        ) &&
         (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
         has('q', r.message) &&
         r.atMillis >= Number(q.get('sinceMillis') ?? -Infinity) &&

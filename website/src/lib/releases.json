@@ -13,6 +13,10 @@
           {
             "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved. Schemas are named only by the pipelines that produce them.",
             "prs": [1492]
+          },
+          {
+            "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
+            "prs": [1495]
           }
         ]
       },
@@ -30,6 +34,19 @@
           {
             "text": "A table an Iceberg destination creates names its partition fields without the characters a folder name would percent-encode: `day(@timestamp)` writes to `timestamp_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`. A table that exists keeps its partition field names. To name them yourself, leave `partition by` empty and add the partition fields to the table with your query engine.",
             "prs": [1494]
+          }
+        ]
+      },
+      {
+        "title": "Logs",
+        "items": [
+          {
+            "text": "Logs has one search box: type words to find in the messages, or pick a source, destination, pipeline, worker, worker group, class or service from its suggestions. Each line shows the source, destination or pipeline it is about, and clicking it shows only that object's lines.",
+            "prs": [1495]
+          },
+          {
+            "text": "On the map, the Logs button on a source, destination or pipeline opens Logs showing only its lines, including when its issues began and cleared and what its Kafka client logged.",
+            "prs": [1495]
           }
         ]
       }

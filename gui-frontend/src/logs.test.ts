@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   fields,
+  fromText,
   isFiltered,
   NO_FILTERS,
   resetCursor,
+  suggestions,
   toHash,
   toQuery,
   toggleLevel,
+  toText,
   wasTruncated,
 } from './logs';
 import { parseRoute } from './nav';
@@ -44,6 +47,7 @@ describe('toHash', () => {
       type: 'poll',
       typeExact: true,
       service: 'kafka',
+      destination: 'iceberg-1',
       q: '100%',
     };
     const route = parseRoute(toHash(filters));
@@ -160,5 +164,81 @@ describe('wasTruncated', () => {
   it('marks a message that reached the cut', () => {
     expect(wasTruncated('x'.repeat(200), 200)).toBe(true);
     expect(wasTruncated('x'.repeat(199), 200)).toBe(false);
+  });
+});
+
+describe('the search box text', () => {
+  it('reads each term as its filter and the rest as the message search', () => {
+    expect(
+      fromText('destination:iceberg-1 group:west type:commit refused twice', ['error']),
+    ).toEqual({
+      levels: ['error'],
+      destination: 'iceberg-1',
+      group: 'west',
+      type: 'commit',
+      typeExact: true,
+      q: 'refused twice',
+    });
+  });
+
+  it('keeps a word that only looks like a term in the message search', () => {
+    expect(fromText('http://host status:500', [])).toEqual({
+      levels: [],
+      q: 'http://host status:500',
+    });
+  });
+
+  it('round trips through the filters it stands for', () => {
+    const text =
+      'worker:w-1 group:west source:syslog class:sources type:poll service:kafka timed out';
+    expect(toText(fromText(text, []))).toBe(text);
+  });
+
+  it('keeps an id with spaces whole, in quotes', () => {
+    const text = 'pipeline:"Order Events" failed';
+    expect(fromText(text, [])).toEqual({
+      levels: [],
+      pipeline: 'Order Events',
+      q: 'failed',
+    });
+    expect(toText(fromText(text, []))).toBe(text);
+  });
+
+  it('marks an object as a narrowing', () => {
+    expect(isFiltered(fromText('pipeline:orders', []))).toBe(true);
+  });
+});
+
+describe('suggestions', () => {
+  const offered = {
+    objects: [{ kind: 'destination' as const, id: 'iceberg-1', group: 'g1' }],
+    workers: ['w-1'],
+    groups: [{ id: 'g1', name: 'West' }],
+    classes: ['sources'],
+    services: ['kafka'],
+  };
+
+  it('offers what matches the word being typed, naming an object by its group', () => {
+    expect(suggestions('iceb', offered)).toEqual([
+      {
+        section: 'Objects',
+        value: 'destination:iceberg-1',
+        detail: 'West',
+        label: 'destination iceberg-1, worker group West',
+      },
+    ]);
+  });
+
+  it('quotes an object whose id holds a space', () => {
+    const spaced = {
+      ...offered,
+      objects: [{ kind: 'pipeline' as const, id: 'Order Events', group: 'g1' }],
+    };
+    expect(suggestions('order', spaced)[0].value).toBe('pipeline:"Order Events"');
+  });
+
+  it('offers everything after a space, except a term already in the box', () => {
+    const values = suggestions('worker:w-1 ', offered).map((s) => s.value);
+    expect(values).toEqual(['destination:iceberg-1', 'group:g1', 'class:sources', 'service:kafka']);
   });
 });

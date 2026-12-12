@@ -116,10 +116,12 @@ store, the Logs page and the Smeltr logs source.
 
 A library's lines are filtered when they are logged, not at a call site, so
 they take their class from where they run. They are the one exception to
-every line having a class and a type that says what happened. librdkafka's get
-the service kafka and the class of the source or destination whose client logged
-them, and the part of librdkafka that logged them in a `facility` field. Any
-other library's line takes the class of the Smeltr span it runs inside.
+every line having a class and a type that says what happened. librdkafka's are
+logged inside the span of the source or destination whose client logged them,
+so they get its class and name it, and a client that several sources share
+names each of them. They get the service kafka, and the part of librdkafka that
+logged them in a `facility` field. Any other library's line takes the class of
+the Smeltr span it runs inside.
 Outside any span it has no class, since nothing says which part of Smeltr it
 is about, and the default level applies to it. A library says no type of its
 own, so its line's type is the library's name (`ureq`, `librdkafka`).
@@ -174,8 +176,11 @@ line carries how long it held, so a reader of the log alone can see the
 outage whole. A failure that repeats is logged once, with its count, not once
 per retry; what a loop refuses it reports once with a count. A call site
 names a literal class and type with one constant sentence, and what varies
-rides in fields: `subject` names the thing the line is about, `error` carries
-what failed. Every refused answer the leader gives is logged by the layer
+rides in fields: `source`, `destination` or `pipeline` names the object the
+line is about, `subject` names anything else it is about, and `error` carries
+what failed. An issue's `began` and `cleared` lines name its object the same
+way, so they are among that object's lines. Every refused answer the leader
+gives is logged by the layer
 that shapes it, and every security event by the store, once the change it
 records has committed, so neither depends on the handler remembering to. A
 security event is a `recorded` line of class `api`, and nothing else holds
@@ -189,7 +194,10 @@ status and how long it took, and never a body.
 A span marks a stretch of work and names what it is about. Every line logged
 inside it carries the span's fields, so a line deep in a commit names its
 source and batch, and the span is logged when it closes, with how long it was
-open. A thing that recurs, such as a failure retried every round, is logged at
+open. A span lends its fields whether or not its own level keeps it, and a
+thread runs inside the span it was started in, so every line the threads of a
+source or a destination log names it. A thing that recurs, such as a failure
+retried every round, is logged at
 trace each time, and at debug when it starts and every `RELOG_EVERY` while it
 goes on.
 

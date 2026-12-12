@@ -27,6 +27,8 @@
 
 <script lang="ts">
   import Ticked from './Ticked.svelte';
+  import LogsIcon from './LogsIcon.svelte';
+  import { toHash as logsHash } from './logs';
   import Button, { FIRST_PAGE, LAST_PAGE } from './Button.svelte';
   import { chartRange, type SourceGap } from './map';
   import {
@@ -460,6 +462,15 @@
   {#snippet actions()}
     <a class="btn icon" href={wideHash} title={wide ? 'Narrow' : 'Widen'}
       ><WidenIcon open={wide} /></a
+    >
+    <a
+      class="btn icon"
+      href={logsHash({
+        levels: [],
+        group: node.group,
+        [node.kind]: node.authorId,
+      })}
+      title="Logs of {node.name}"><LogsIcon /></a
     >
     <a class="btn icon" href={editHash} onclick={onedit} title="Edit {node.name}"><PencilIcon /></a>
   {/snippet}

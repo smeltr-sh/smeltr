@@ -2,7 +2,9 @@
  * shape a stored field list renders as. Kept out of the component so they
  * can be tested without one (`logs.test.ts`). */
 
-import type { LogRowDto } from './api';
+import type { LogRowDto, MapNodeKind } from './api';
+import { quoted, queryWords } from './map';
+import { MAX_SUGGESTIONS } from './mapTerms';
 
 /** The levels a filter may name, most severe first. Mirrors
  * `logs::LEVEL_LABELS`. */
@@ -20,6 +22,11 @@ export type Filters = {
   type?: string;
   typeExact?: boolean;
   service?: string;
+  // The source, pipeline and destination a line must be about, each by the id its author gave it;
+  // a map panel's Logs link sets one of them.
+  source?: string;
+  pipeline?: string;
+  destination?: string;
   q?: string;
   /** The pager's position: rows below/above this id
    * (`LogsResponseDto.nextBefore` / `.nextAfter`). Carried like a filter, in
@@ -30,6 +37,19 @@ export type Filters = {
 
 export const NO_FILTERS: Filters = { levels: [] };
 
+/** The search box's terms, in the map search's `field:value` form (`mapTerms.ts`). What no term
+ * names is searched for in the message. */
+const TERMS = [
+  'worker',
+  'group',
+  'source',
+  'pipeline',
+  'destination',
+  'class',
+  'type',
+  'service',
+] as const;
+
 /** These filters as query parameters. One builder, so the hash a reader
  * copies and the request the screen makes cannot drift apart. */
 function params(f: Filters): URLSearchParams {
@@ -37,14 +57,8 @@ function params(f: Filters): URLSearchParams {
   // One comma-separated key, not a repeated one: the leader decodes its
   // query with `serde_urlencoded`, which refuses a repeated key outright.
   if (f.levels.length > 0) params.set('level', f.levels.join(','));
-  for (const [name, value] of [
-    ['worker', f.worker],
-    ['group', f.group],
-    ['class', f.class],
-    ['type', f.type],
-    ['service', f.service],
-    ['q', f.q],
-  ] as const) {
+  for (const name of [...TERMS, 'q'] as const) {
+    const value = f[name];
     if (value) params.set(name, value);
   }
   if (f.type && f.typeExact) params.set('typeExact', 'true');
@@ -91,9 +105,7 @@ export function toggleLevel(levels: string[], level: string): string[] {
 /** True when anything is narrowed, which is what decides whether a "clear"
  * control has something to do. */
 export function isFiltered(f: Filters): boolean {
-  return (
-    f.levels.length > 0 || Boolean(f.worker || f.group || f.class || f.type || f.service || f.q)
-  );
+  return f.levels.length > 0 || Boolean(TERMS.some((t) => f[t]) || f.q);
 }
 
 /** One field of a row, flattened for display from the delivered
@@ -120,4 +132,84 @@ export function fields(row: Pick<LogRowDto, 'fields'>): Field[] {
  * reader is owed that fact rather than left to wonder. */
 export function wasTruncated(message: string, messageLimit: number): boolean {
   return message.length >= messageLimit;
+}
+
+/** `f` as the text of the search box: a term for each narrowing, then the message search. */
+export function toText(f: Filters): string {
+  const terms = TERMS.flatMap((t) => (f[t] ? [`${t}:${quoted(f[t])}`] : []));
+  return [...terms, f.q ?? ''].join(' ').trim();
+}
+
+/** The search box's text as filters, with `levels` kept from the level chips. */
+export function fromText(text: string, levels: string[]): Filters {
+  const f: Filters = { levels };
+  const words: string[] = [];
+  for (const { field, value } of queryWords(text)) {
+    const term = TERMS.find((t) => t === field);
+    if (!term || !value) {
+      words.push(field === null ? value : `${field}:${value}`);
+    } else if (term === 'type') {
+      f.type = value;
+      f.typeExact = true;
+    } else {
+      f[term] = value;
+    }
+  }
+  if (words.length > 0) f.q = words.join(' ');
+  return f;
+}
+
+/** One suggestion of the search box: a term to add, under its section, with what a reader knows it
+ * by beside it. */
+export type Suggestion = { section: string; value: string; detail: string; label: string };
+
+/** What the search box can offer: the workers and groups the leader knows, the classes and services
+ * a line can name, and each object a line read here was about, with its group's name. */
+export type Offered = {
+  objects: { kind: MapNodeKind; id: string; group: string }[];
+  workers: string[];
+  groups: { id: string; name: string }[];
+  classes: string[];
+  services: string[];
+};
+
+/** What the box offers for `text` as typed: every term the word being typed is part of, or with
+ * nothing being typed, every term, less those already in the text. */
+export function suggestions(text: string, offered: Offered): Suggestion[] {
+  const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
+  const used = new Set(text.split(/\s+/));
+  const groupName = (id: string) => offered.groups.find((g) => g.id === id)?.name ?? id;
+  const term = (
+    section: string,
+    field: string,
+    id: string,
+    detail = '',
+    label = `${field} ${id}`,
+  ) => ({
+    section,
+    value: `${field}:${id}`,
+    detail,
+    label,
+  });
+  const all: Suggestion[] = [
+    ...offered.objects.map((o) => {
+      const group = groupName(o.group);
+      return term(
+        'Objects',
+        o.kind,
+        quoted(o.id),
+        group,
+        `${o.kind} ${o.id}, worker group ${group}`,
+      );
+    }),
+    ...offered.workers.map((w) => term('Workers', 'worker', w)),
+    ...offered.groups.map((g) =>
+      term('Worker groups', 'group', g.id, g.name, `worker group ${g.name}`),
+    ),
+    ...offered.classes.map((c) => term('Classes', 'class', c)),
+    ...offered.services.map((v) => term('Services', 'service', v)),
+  ];
+  return all
+    .filter((t) => !used.has(t.value) && t.value.toLowerCase().includes(typing))
+    .slice(0, MAX_SUGGESTIONS);
 }

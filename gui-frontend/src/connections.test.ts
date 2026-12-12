@@ -55,7 +55,7 @@ describe('connections', () => {
     expect(objectHash(at('route', 'r'))).toBe('#/build/routes?only=r');
     expect(listHash('destination', ['x', 'y,z'])).toBe('#/build/destinations?only=x&only=y%2Cz');
     expect(mapHash('source', 's', ['edge'])).toBe('#/map?group=edge&kind=source&id=s');
-    expect(mapHash('pipeline', 'p', ['edge', 'core'])).toBe('#/map?q=kind%3Apipeline+id%3A%22p%22');
+    expect(mapHash('pipeline', 'p', ['edge', 'core'])).toBe('#/map?q=kind%3Apipeline+id%3Ap');
     expect(mapHash('pipeline', 'p', [])).toBeUndefined();
     expect(mapHash('route', 'r', ['edge'])).toBeUndefined();
   });

@@ -984,7 +984,7 @@ pub(crate) fn last_checkpoint(log: &Log) -> Option<i64> {
     let (bytes, _held) = match log.get("_last_checkpoint") {
         Ok(got) => got?,
         Err(e) => {
-            tracing::debug!(name: "checkpoint_hint_unreadable", target: "destinations", subject = log.subject(), error = %e, "the log's checkpoint hint could not be read, so the log is listed from its start");
+            tracing::debug!(name: "checkpoint_hint_unreadable", target: "destinations", destination = log.subject(), error = %e, "the log's checkpoint hint could not be read, so the log is listed from its start");
             return None;
         }
     };
