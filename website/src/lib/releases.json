@@ -11,7 +11,7 @@
             "prs": [1485]
           },
           {
-            "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved; nothing needs changing before you upgrade. Schemas are named only by the pipelines that produce them.",
+            "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved. Schemas are named only by the pipelines that produce them.",
             "prs": [1492]
           }
         ]
