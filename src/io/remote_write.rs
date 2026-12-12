@@ -100,7 +100,7 @@ struct RequestV2 {
 const V2_CONTENT_TYPE: &str = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
 
 /// The headers a 2.0 receiver answers with, saying how many of each it wrote.
-const WRITTEN: [&str; 3] = [
+pub(crate) const WRITTEN: [&str; 3] = [
     "x-prometheus-remote-write-samples-written",
     "x-prometheus-remote-write-histograms-written",
     "x-prometheus-remote-write-exemplars-written",

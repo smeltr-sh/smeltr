@@ -1304,8 +1304,8 @@ fn metadata_size(metadata: &[u8]) -> usize {
 /// What `series`, a 2.0 `TimeSeries`'s bytes, holds once decoded and taken as 1.0's, read from its fields as
 /// [`decoded_size`] reads 1.0's: its references, its labels and exemplars at the strings they name, its samples and
 /// histograms, and its metadata's strings. A reference past the table counts as nothing here; checking the series
-/// refuses it.
-fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Result<usize, String> {
+/// refuses it. With it, how many samples, histograms and exemplars it holds.
+fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Result<(usize, Written), String> {
     let not = |e: String| format!("not a remote_write request: {e}");
     let named = |refs: &[u8]| -> Result<(usize, usize), String> {
         let (mut n, mut bytes, mut rest) = (0usize, 0usize, refs);
@@ -1364,7 +1364,7 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Res
     } else {
         exemplar_bytes.saturating_add(9)
     };
-    Ok((size_of::<TimeSeriesV2>()
+    let size = (size_of::<TimeSeriesV2>()
         + room(refs) * size_of::<u32>()
         + room(refs / 2) * size_of::<Label>()
         + 2 * label_bytes
@@ -1378,7 +1378,8 @@ fn decoded_size_v2(series: &[u8], symbols: &[Range<usize>], limit: usize) -> Res
         0
     } else {
         metadata_bytes + label_bytes
-    }))
+    });
+    Ok((size, [samples, histograms, exemplars]))
 }
 
 /// What a decompressed `WriteRequest` holds decoded, read from its bytes without decoding its series. Each histogram
@@ -1393,7 +1394,11 @@ struct Scan {
     symbol_count: usize,
     widest: usize,
     series_count: usize,
+    written: Written,
 }
+
+/// How many samples, histograms and exemplars a 2.0 request holds, in the order of the headers that answer them.
+pub(crate) type Written = [usize; 3];
 
 /// Why a request's [`Scan`] stops.
 enum Unread {
@@ -1423,6 +1428,7 @@ impl Scan {
             symbol_count,
             widest: 0,
             series_count: 0,
+            written: [0; 3],
         };
         if scan.size(body.len()) > limit {
             return Ok(scan);
@@ -1438,7 +1444,8 @@ impl Scan {
                 Entry::Metadata(metadata) => metadata_size(metadata),
                 Entry::SeriesV2(series) => {
                     series_count += 1;
-                    let size = decoded_size_v2(series, &symbols, limit).map_err(Unread::Malformed)?;
+                    let (size, written) = decoded_size_v2(series, &symbols, limit).map_err(Unread::Malformed)?;
+                    (scan.written.iter_mut().zip(written)).for_each(|(total, n)| *total += n);
                     // Many series naming one long string decode to far more than the request holds, one at a time.
                     decoded = decoded.saturating_add(size);
                     if decoded > limit {
@@ -1472,18 +1479,18 @@ fn held(len: usize, symbol_count: usize, series_count: usize, widest: usize) -> 
     len + room(symbol_count) * size_of::<Range<usize>>() + room(series_count) * 2 * size_of::<u64>() + widest
 }
 
-/// Why a decompressed request of `version` holds more decoded than `limit`, read from its bytes without decoding it,
-/// so a receiver refuses it before it takes it. `None` when it decodes within `limit`, and when it does not read,
-/// which decoding it notes.
-pub(crate) fn too_large(body: &[u8], version: Version, limit: usize) -> Option<String> {
+/// What a decompressed request of `version` holds, read from its bytes without decoding it, so a receiver answers
+/// with it before transform decodes it: a 2.0 request's [`Written`], `None` for 1.0's and for one that does not
+/// read, which decoding notes. Why it holds more decoded than `limit`, which a receiver refuses before it takes it.
+pub(crate) fn taken(body: &[u8], version: Version, limit: usize) -> Result<Option<Written>, String> {
     match Scan::of(body, version, limit) {
-        Ok(scan) => {
-            let size = scan.size(body.len());
-            (size > limit)
-                .then(|| format!("a request holds {size} bytes decoded, and a request decodes within {limit}"))
-        }
-        Err(Unread::TooLarge(why)) => Some(why),
-        Err(Unread::Malformed(_)) => None,
+        Ok(scan) if scan.size(body.len()) > limit => Err(format!(
+            "a request holds {} bytes decoded, and a request decodes within {limit}",
+            scan.size(body.len())
+        )),
+        Ok(scan) => Ok((version == Version::V2).then_some(scan.written)),
+        Err(Unread::TooLarge(why)) => Err(why),
+        Err(Unread::Malformed(_)) => Ok(None),
     }
 }
 
@@ -1877,7 +1884,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(request.len() < 110_000, "a byte a delta: {}", request.len());
-        let why = too_large(&request, Version::V1, 1_000_000).expect("it is counted, not decoded");
+        let why = taken(&request, Version::V1, 1_000_000).expect_err("it is counted, not decoded");
         assert!(why.contains("bytes decoded"), "{why}");
     }
 
@@ -2979,23 +2986,27 @@ mod tests {
     /// A receiver refuses a request that decodes past its limit before it takes it, whether one entry is wide or many
     /// series name one long string, and takes one that does not read, which decoding notes.
     #[test]
-    fn too_large_reads_what_a_request_decodes_to_without_decoding_it() {
+    fn taken_reads_what_a_request_decodes_to_without_decoding_it() {
         let mut v2 = V2::new();
         let long = "v".repeat(10_000);
         for n in 0..100 {
             v2.series(&[("__name__", "up"), ("big", &long)], &[(1.0, n, 0)]);
         }
         let body = decompress(&v2.body()).unwrap();
-        assert_eq!(too_large(&body, Version::V2, usize::MAX), None);
-        let why = too_large(&body, Version::V2, 500_000).expect("its series copy the string a hundred times");
+        assert_eq!(
+            taken(&body, Version::V2, usize::MAX),
+            Ok(Some([100, 0, 0])),
+            "a sample a series"
+        );
+        let why = taken(&body, Version::V2, 500_000).expect_err("its series copy the string a hundred times");
         assert!(why.contains("between them"), "{why}");
         let mut one = V2::new();
         one.series(&[("__name__", "up"), ("big", &long)], &[(1.0, 1, 0)]);
         let (body, size) = (decompress(&one.body()).unwrap(), one.samples().unwrap().size());
-        let why = too_large(&body, Version::V2, size - 1).expect("one byte short of what it holds");
+        let why = taken(&body, Version::V2, size - 1).expect_err("one byte short of what it holds");
         assert!(why.contains(&format!("holds {size} bytes decoded")), "{why}");
-        assert_eq!(too_large(&body, Version::V2, size), None);
-        assert_eq!(too_large(b"\xff\xff\xff", Version::V1, 1 << 20), None, "not a request");
+        assert!(taken(&body, Version::V2, size).is_ok());
+        assert_eq!(taken(b"\xff\xff\xff", Version::V1, 1 << 20), Ok(None), "not a request");
     }
 
     #[test]
