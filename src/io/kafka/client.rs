@@ -1624,6 +1624,13 @@ impl Routes {
         }
     }
 
+    /// Names every source attached on the client's lines, as a source attaches or goes.
+    fn name_sources(&self) {
+        if let Some(about) = self.0.about.get() {
+            crate::logs::gather(about, "source", self.0.slots.lock().iter().map(|s| &s.about));
+        }
+    }
+
     fn detach(&self, slot: &Arc<Slot>) {
         self.0.slots.lock().retain(|s| !Arc::ptr_eq(s, slot));
         self.name_sources();
@@ -1994,15 +2001,6 @@ impl ClientContext for Routes {
     /// latter, not stay frozen on the first symptom seen.
     fn error(&self, error: KafkaError, reason: &str) {
         *self.0.last_error.lock() = Some(format!("{error}: {reason}"));
-    }
-}
-
-impl Routes {
-    /// Names every source attached on the client's lines, as a source attaches or goes.
-    fn name_sources(&self) {
-        if let Some(about) = self.0.about.get() {
-            crate::logs::gather(about, "source", self.0.slots.lock().iter().map(|s| &s.about));
-        }
     }
 }
 
