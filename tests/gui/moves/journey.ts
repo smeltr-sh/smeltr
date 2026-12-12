@@ -1759,8 +1759,8 @@ const writeInto: Move = {
         name: string;
         steps: { type: string; into: string }[];
       }[])
-        if (p.name === pipeline)
-          for (const step of p.steps) if (step.type === 'parser') written.push(step.into);
+        // The capture's Parser, the first; fix-schema-type's write into the record.
+        if (p.name === pipeline) written.push(p.steps.find((s) => s.type === 'parser')!.into);
     }
     expect(written, `${pipeline} writes into ${into}`).toEqual([into]);
     return `parse "${pipeline}" into ${into === '$' ? 'the record' : into}`;
