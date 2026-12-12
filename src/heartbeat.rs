@@ -47,10 +47,10 @@ pub(crate) const MAX_TEXT_LEN: usize = 1000;
 
 /// Fields one log carries onward: what its call site said and what the spans around it lent, such as each source a
 /// shared Kafka client serves. A line with more than this has stopped describing an event, and the rest are dropped.
-const MAX_LOG_FIELDS: usize = 64;
+const MAX_LOG_FIELDS: usize = 32;
 
 /// What the leader will read from one heartbeat. Stated rather than inherited from the web framework, because
-/// the bounds above are chosen against it: a full batch of the worst event there can be measures 34.7 MB
+/// the bounds above are chosen against it: a full batch of the worst event there can be measures 17.6 MB
 /// (`what_rides_the_wire_is_bounded_however_much_a_call_site_said` measures it), and
 /// nothing bounds how many metric series a worker's own thread and reader count can add beside it the way
 /// [`LOGS_PER_HEARTBEAT`] bounds logs.
@@ -2057,7 +2057,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<super::SqlVerdict>(&text).unwrap(), new);
     }
 
-    /// A Kafka client that 40 sources share names every one of them, so each source's logs find its lines.
+    /// A Kafka client that 30 sources share names every one of them, so each source's logs find its lines.
     #[test]
     fn a_shared_client_names_every_source_it_serves() {
         let event = crate::logs::Event {
@@ -2067,7 +2067,7 @@ mod tests {
             r#type: "librdkafka".into(),
             service: None,
             message: "a broker is down".into(),
-            fields: (0..40)
+            fields: (0..30)
                 .map(|i| ("source".into(), crate::logs::Value::Str(format!("topic-{i}"))))
                 .chain([("facility".into(), crate::logs::Value::Str("FAIL".into()))])
                 .collect(),
@@ -2081,7 +2081,7 @@ mod tests {
             .iter()
             .filter(|(name, _)| name == "source")
             .count();
-        assert_eq!(named, 40);
+        assert_eq!(named, 30);
     }
 
     /// The bound that keeps one verbose destination from wedging a worker. Without it, a refusal reason carrying a
@@ -2128,6 +2128,11 @@ mod tests {
         assert!(
             worst + BESIDE_THE_LOGS < HEARTBEAT_BODY_LIMIT,
             "a full batch is {worst}, and with {BESIDE_THE_LOGS} beside it must fit {HEARTBEAT_BODY_LIMIT}"
+        );
+        let warns_at = (HEARTBEAT_BODY_LIMIT as f64 * HEARTBEAT_BODY_WARNING) as usize;
+        assert!(
+            worst + BESIDE_THE_LOGS < warns_at,
+            "the bounded logs and BESIDE_THE_LOGS reach the heartbeat size warning"
         );
     }
 
