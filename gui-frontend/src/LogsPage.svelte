@@ -24,11 +24,16 @@
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
+  import SearchBox from './SearchBox.svelte';
+  import { applySuggestion } from './mapTerms';
+  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import {
     getLogs,
     listWorkers,
     liveGroups,
     type LogRowDto,
+    type MapNodeKind,
     type WorkerDto,
     type WorkerGroupDto,
   } from './api';
@@ -36,11 +41,14 @@
   import {
     LEVELS,
     fields,
+    fromText,
+    toText,
     isFiltered,
     resetCursor,
     toHash,
     toQuery,
     toggleLevel,
+    suggestions,
     wasTruncated,
     type Filters,
   } from './logs';
@@ -50,6 +58,8 @@
   /** How many rows one read asks for. The server clamps its own maximum;
    * this is what a screen can usefully show at once. */
   const PAGE = 200;
+
+  const OBJECT_KINDS: MapNodeKind[] = ['source', 'pipeline', 'destination'];
 
   /** How long typing pauses before a search box's edit becomes a read.
    * Short enough that a pause between words already fires it, long
@@ -71,11 +81,9 @@
    * leader's own arrival order and unique for the life of the table. */
   let opened: Record<number, boolean> = $state({});
 
-  /** The fleet's known workers and groups, to pick a filter from rather than
-   * type one: `worker_id`/`group_id` match a log row exactly (`series::logs`),
-   * so a free-text box could only ever be right by copying an id from
-   * elsewhere. A worker is never deleted, only revoked, so every id a log
-   * row could carry is here once it has loaded. */
+  /** The fleet's known workers and groups, for the search box to offer:
+   * `worker_id`/`group_id` match a log row exactly (`series::logs`), so a
+   * term is right only when picked rather than guessed. */
   let workers: Pick<WorkerDto, 'workerId' | 'revoked'>[] = $state([]);
   let groups: WorkerGroupDto[] = $state([]);
   Promise.all([listWorkers(), liveGroups()])
@@ -84,30 +92,9 @@
       groups = live.toSorted((a, b) => a.name.localeCompare(b.name));
     })
     .catch(() => {
-      // The picker degrades to "any worker"/"any group" plus whatever the
-      // route already named; the table itself still reads without this.
+      // The box offers no workers or groups; the table itself still reads
+      // without this.
     });
-
-  /** A group can be deleted (`deleteWorkerGroup`) after it logged something;
-   * without this its id would drop off the list and the filter would look
-   * cleared instead of naming a group that is simply gone. */
-  let groupOptions = $derived(
-    filters.group && !groups.some((g) => g.id === filters.group)
-      ? [...groups, { id: filters.group, name: filters.group, deployed: false }]
-      : groups,
-  );
-
-  /** The same gap `groupOptions` closes, but reached differently: `workers`
-   * starts empty and fills once `listWorkers` answers, so a routed
-   * `?worker=` opened before then -- or a roster read that fails outright --
-   * would otherwise have no matching `<option>`. With none selected, the
-   * browser silently picks the first (`""`), and the next `fromForm` read
-   * drops the filter rather than keeping it. */
-  let workerOptions = $derived(
-    filters.worker && !workers.some((w) => w.workerId === filters.worker)
-      ? [...workers, { workerId: filters.worker, revoked: false }]
-      : workers,
-  );
 
   // Re-reads whenever the route's filters (position included) change,
   // which is the only way they change: every control below navigates
@@ -140,32 +127,44 @@
     };
   });
 
-  /** `known` with `routed` added when the route names one the leader did not
-   * list, so the filter shows what it narrows by rather than looking cleared. */
-  function withRouted(known: string[], routed: string | undefined): string[] {
-    return routed && !known.includes(routed) ? [...known, routed] : known;
-  }
-
   function go(next: Filters) {
     location.hash = toHash(next);
   }
 
-  function fromForm(form: HTMLFormElement): Filters {
-    const data = new FormData(form);
-    const text = (name: string) => String(data.get(name) ?? '').trim() || undefined;
-    // A fresh object rather than `{ ...filters, ... }`: a new search reads a
-    // different set of rows, so a page position from the old one goes with it.
-    return {
-      levels: filters.levels,
-      worker: text('worker'),
-      group: text('group'),
-      class: text('class'),
-      type: text('type'),
-      // Whole only while the box still holds the type that was clicked.
-      ...(filters.typeExact && text('type') === filters.type && { typeExact: true }),
-      service: text('service'),
-      q: text('q'),
-    };
+  /** The box's text, written from the filters whenever they change and read back as it is typed. */
+  let text = $state('');
+  $effect(() => {
+    text = toText(filters);
+  });
+
+  /** Every object a line read here was about, kept across reads so a narrowed page still offers the
+   * rest, with the group that said it. */
+  const known = new SvelteMap<string, { kind: MapNodeKind; id: string; group: string }>();
+  $effect(() => {
+    for (const row of rows)
+      for (const d of fields(row))
+        if (OBJECT_KINDS.includes(d.name as MapNodeKind))
+          known.set(`${d.name}:${d.value}`, {
+            kind: d.name as MapNodeKind,
+            id: d.value,
+            group: row.group ?? '',
+          });
+  });
+
+  let items = $derived(
+    suggestions(text, {
+      objects: [...known.values()],
+      workers: workers.map((w) => w.workerId),
+      groups,
+      classes,
+      services,
+    }),
+  );
+
+  function pick(s: { value: string }): boolean {
+    text = applySuggestion(text, s.value);
+    go(fromText(text, filters.levels));
+    return true;
   }
 
   let debounceHandle: ReturnType<typeof setTimeout> | undefined;
@@ -177,27 +176,18 @@
     }
   }
 
-  // A search box applies as it is typed; submitting the form (Enter, or the
-  // button) skips the wait.
-  function onType(event: Event) {
-    const form = (event.currentTarget as HTMLInputElement).form;
-    if (!form) return;
+  // The box applies as it is typed; Enter skips the wait.
+  $effect(() => {
+    const typed = text;
     clearDebounce();
-    debounceHandle = setTimeout(() => go(fromForm(form)), SEARCH_DEBOUNCE_MS);
-  }
-
-  // A picked option is a whole answer, not a keystroke to wait out.
-  function onSelect(event: Event) {
-    const form = (event.currentTarget as HTMLSelectElement).form;
-    if (!form) return;
-    clearDebounce();
-    go(fromForm(form));
-  }
+    if (typed === untrack(() => toText(filters))) return;
+    debounceHandle = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
+  });
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
     clearDebounce();
-    go(fromForm(event.target as HTMLFormElement));
+    go(fromText(text, filters.levels));
   }
 
   $effect(() => clearDebounce);
@@ -244,41 +234,23 @@
     </div>
 
     <form class="text" onsubmit={submit}>
-      <select
-        name="worker"
-        value={filters.worker ?? ''}
-        onchange={onSelect}
-        disabled={!workerOptions.length}
-      >
-        <option value="">worker</option>
-        {#each workerOptions as w (w.workerId)}
-          <option value={w.workerId}>{w.workerId}{w.revoked ? ' (revoked)' : ''}</option>
-        {/each}
-      </select>
-      <select name="group" value={filters.group ?? ''} onchange={onSelect}>
-        <option value="">worker group</option>
-        {#each groupOptions as g (g.id)}
-          <option value={g.id}>{g.name}</option>
-        {/each}
-      </select>
-      <select name="class" value={filters.class ?? ''} onchange={onSelect}>
-        <option value="">class</option>
-        {#each withRouted(classes, filters.class) as c (c)}
-          <option value={c}>{c}</option>
-        {/each}
-      </select>
-      <input name="type" placeholder="type" value={filters.type ?? ''} oninput={onType} />
-      <select name="service" value={filters.service ?? ''} onchange={onSelect}>
-        <option value="">service</option>
-        {#each withRouted(services, filters.service) as s (s)}
-          <option value={s}>{s}</option>
-        {/each}
-      </select>
-      <input name="q" placeholder="in the message" value={filters.q ?? ''} oninput={onType} />
-      <button type="submit">Search</button>
-      {#if isFiltered(filters)}
-        <button type="button" onclick={() => go({ levels: [] })}>Clear</button>
-      {/if}
+      <div class="search">
+        <SearchBox
+          bind:query={text}
+          {items}
+          onpick={pick}
+          id="logs-suggestion"
+          label="Search the logs"
+          placeholder="Search the messages"
+          mono
+        >
+          {#snippet option(s)}
+            <span class="visually-hidden">{s.label}</span>
+            <span class="mono" aria-hidden="true">{s.value}</span>
+            {#if s.detail}<span class="dim" aria-hidden="true">{s.detail}</span>{/if}
+          {/snippet}
+        </SearchBox>
+      </div>
     </form>
   </div>
 
@@ -298,9 +270,7 @@
         <tr>
           <th>when</th>
           <th>level</th>
-          <th>class</th>
-          <th>type</th>
-          <th>service</th>
+          <th>about</th>
           <th>message</th>
           <th>worker</th>
         </tr>
@@ -311,48 +281,41 @@
           <tr class:open={opened[row.id]}>
             <td class="mono when">{clockTime(row.atMillis)}</td>
             <td><span class="chip {row.level} on">{row.level}</span></td>
-            <td class="mono">
-              {#if row.class}
+            <td class="mono about">
+              {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (`${o.name}:${o.value}`)}
+                <span class="dim">{o.name}</span>
                 <button
                   type="button"
                   class="link"
-                  onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
+                  onclick={() =>
+                    go({
+                      ...resetCursor(filters),
+                      [o.name]: o.value,
+                    })}
                 >
-                  {row.class}
+                  {o.value}
                 </button>
-              {/if}
-            </td>
-            <td class="mono type">
-              <button
-                type="button"
-                class="link"
-                onclick={() =>
-                  go({
-                    ...resetCursor(filters),
-                    class: row.class ?? undefined,
-                    type: row.type,
-                    typeExact: true,
-                  })}
-              >
-                {row.type}
-              </button>
-            </td>
-            <td class="mono">
-              {#if row.service}
-                <button
-                  type="button"
-                  class="link"
-                  onclick={() => go({ ...resetCursor(filters), service: row.service ?? undefined })}
-                >
-                  {row.service}
-                </button>
-              {/if}
+              {:else}
+                {#if row.class}
+                  <span class="dim">class</span>
+                  <button
+                    type="button"
+                    class="link"
+                    onclick={() => go({ ...resetCursor(filters), class: row.class ?? undefined })}
+                  >
+                    {row.class}
+                  </button>
+                {/if}
+              {/each}
             </td>
             <td>
               {row.message}{#if wasTruncated(row.message, messageLimit)}<span
                   class="dim"
                   title="cut to {messageLimit} characters on delivery">…</span
                 >{/if}
+              {#each detail.filter((d) => d.name === 'error') as e, at (at)}
+                <div class="mono error-field"><span class="dim">error:</span> {e.value}</div>
+              {/each}
               {#if detail.length > 0}
                 <button
                   type="button"
@@ -366,7 +329,7 @@
               {/if}
               {#if opened[row.id]}
                 <dl class="detail">
-                  {#each detail as field (field.name)}
+                  {#each detail as field, at (at)}
                     <dt class="mono">{field.name}</dt>
                     <dd class="mono">{field.value}</dd>
                   {/each}
@@ -389,9 +352,6 @@
                 >
                   {row.group}
                 </button>
-              {/if}
-              {#if row.thread}
-                <span class="dim">{row.thread}</span>
               {/if}
             </td>
           </tr>
@@ -433,9 +393,10 @@
     gap: 0.4rem;
     align-items: center;
   }
-  .text input,
-  .text select {
-    min-width: 8rem;
+  .search {
+    display: flex;
+    flex: 1 1 32rem;
+    max-width: 48rem;
   }
   .chip {
     border: 1px solid var(--border);
@@ -469,6 +430,12 @@
   th,
   td {
     vertical-align: top;
+  }
+  .about {
+    white-space: nowrap;
+  }
+  .error-field {
+    color: var(--error);
   }
   .when,
   .who {

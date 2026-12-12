@@ -317,7 +317,7 @@ describe('DemoLeader', () => {
       type,
       service: 'kafka',
       message,
-      fields: [],
+      fields: [['destination', { kind: 'str', value: id === 2 ? 'iceberg-1' : 'files-1' }]],
     });
     r.answers['/api/logs?limit=200'] = config({
       rows: [
@@ -345,6 +345,8 @@ describe('DemoLeader', () => {
     expect(await ids('&q=BROKER')).toEqual([3, 2]);
     expect(await ids(`&sinceMillis=${RECORDED - 2}`)).toEqual([2, 1]);
     expect(await ids(`&untilMillis=${RECORDED - 3}`)).toEqual([3]);
+    expect(await ids('&destination=iceberg-1')).toEqual([2]);
+    expect(await ids('&source=iceberg-1')).toEqual([]);
   });
 
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {

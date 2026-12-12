@@ -685,7 +685,7 @@ impl KafkaSource {
         if self.slot.touch() {
             tracing::info!(
                 name: "reader_resumed", target: "sources",
-                subject = %self.topic,
+                topic = %self.topic,
                 "a Kafka source's reader is reading again; its topics rejoin the subscription"
             );
             self.client.routes.changed();
@@ -800,7 +800,7 @@ impl KafkaSource {
             if repeated {
                 tracing::warn!(
                     name: "commit_stale", target: "sources",
-                    subject = %self.topic,
+                    topic = %self.topic,
                     error = cause,
                     "dropping an offset commit, in the second rebalance within ten minutes: the group is \
                      rebalancing often. Their new owner resumes from the last committed offset, so records between \
@@ -810,7 +810,7 @@ impl KafkaSource {
             } else {
                 tracing::info!(
                     name: "commit_stale", target: "sources",
-                    subject = %self.topic,
+                    topic = %self.topic,
                     error = cause,
                     "dropping an offset commit: the consumer group rebalanced and these partitions are no \
                      longer this consumer's. Their new owner resumes from the last committed offset, so \
@@ -826,7 +826,7 @@ impl KafkaSource {
                 if self.stale_commit_logged {
                     tracing::info!(
                         name: "commit_current", target: "sources",
-                        subject = %self.topic,
+                        topic = %self.topic,
                         dropped = self.stale_commits,
                         "commits are landing again after some were dropped while the consumer group rebalanced"
                     );
@@ -1233,6 +1233,8 @@ struct DeliveryTracker {
     /// The destination's topics, whose partition counts each statistics report sets. Weak, so the destination alone
     /// owns its topic handles and destroys them before the producer.
     topics: std::sync::Weak<Mutex<Topics>>,
+    /// The span the destination was built in, which names it: librdkafka calls back on its own threads, outside it.
+    about: tracing::Span,
 }
 
 /// Whether the producer reaches a broker, as its callbacks tell it.
@@ -1279,29 +1281,25 @@ fn any_broker_up(stats: &Statistics) -> bool {
         .any(|b| matches!(b.source.as_str(), "configured" | "learned") && b.state == "UP")
 }
 
-/// A line librdkafka said for a client of `class`'s, at `level`, from its facility `fac`.
-pub(super) fn librdkafka_said(class: &'static str, level: rdkafka::config::RDKafkaLogLevel, fac: &str, message: &str) {
+/// A line librdkafka said, from its facility `fac`. It is said inside the span of the client it is about; the span
+/// gives the line its class and names its source or destination.
+pub(super) fn librdkafka_said(level: rdkafka::config::RDKafkaLogLevel, fac: &str, message: &str) {
     use rdkafka::config::RDKafkaLogLevel as Said;
-    let level = match level {
-        Said::Emerg | Said::Alert | Said::Critical | Said::Error => tracing::Level::ERROR,
-        Said::Warning => tracing::Level::WARN,
-        Said::Notice | Said::Info => tracing::Level::INFO,
-        Said::Debug => tracing::Level::DEBUG,
-    };
-    crate::logs::library_said(
-        class,
-        "librdkafka",
-        level,
-        message.to_string(),
-        vec![("facility".into(), crate::logs::Value::Str(fac.to_string()))],
-    );
+    match level {
+        Said::Emerg | Said::Alert | Said::Critical | Said::Error => {
+            tracing::error!(target: "librdkafka", facility = fac, "{message}")
+        }
+        Said::Warning => tracing::warn!(target: "librdkafka", facility = fac, "{message}"),
+        Said::Notice | Said::Info => tracing::info!(target: "librdkafka", facility = fac, "{message}"),
+        Said::Debug => tracing::debug!(target: "librdkafka", facility = fac, "{message}"),
+    }
 }
 
 impl ClientContext for DeliveryTracker {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, message: &str) {
-        librdkafka_said("destinations", level, fac, message);
+        self.about.in_scope(|| librdkafka_said(level, fac, message));
     }
 
     fn generate_oauth_token(&self, config: Option<&str>) -> Result<OAuthToken, Box<dyn std::error::Error>> {
@@ -1718,7 +1716,6 @@ impl KafkaDestination {
         let (message_bytes, batch_bytes) = request_sizes(ceiling);
         tracing::info!(
             name: "message_ceiling", target: "destinations",
-            destination = %id,
             topic = %config.default_topic,
             ceiling_bytes = ceiling,
             ceiling_from,
@@ -1745,6 +1742,7 @@ impl KafkaDestination {
             gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
                 && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
             topics: Arc::downgrade(&topics),
+            about: tracing::Span::current(),
         };
         let spread = spreads(producer_config.get("partitioner"));
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
@@ -2220,6 +2218,7 @@ mod tests {
             reach: Arc::default(),
             gzip_to_event_hubs: false,
             topics: std::sync::Weak::new(),
+            about: tracing::Span::none(),
         };
         let producer: BaseProducer<DeliveryTracker> = ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:1")

@@ -99,21 +99,21 @@ impl Handler {
             End::Gone { partial: 0 } | End::Stopping => {}
             End::Gone { partial } => tracing::trace!(
                 name: "partial", target: "sources",
-                subject = %remote,
+                sender = %remote,
                 bytes = partial,
                 "a sender hung up partway through a message, and what arrived of it is dropped"
             ),
             End::Malformed(Malformed { at, what }) => match self.framing {
                 Framing::Syslog(_) => tracing::warn!(
                     name: "malformed", target: "sources",
-                    subject = %remote,
+                    sender = %remote,
                     offset = at,
                     what = %what,
                     "a sender sent what this receiver does not read as syslog (RFC 6587); its connection is closed"
                 ),
                 _ => tracing::warn!(
                     name: "malformed", target: "sources",
-                    subject = %remote,
+                    sender = %remote,
                     offset = at,
                     what = %what,
                     "a sender sent what this receiver's framing does not read; its connection is closed"
@@ -140,7 +140,7 @@ impl Handler {
             if let Some(truncated) = truncations.due(false) {
                 tracing::warn!(
                     name: "truncated", target: "sources",
-                    subject = %peer,
+                    sender = %peer,
                     limit = self.max_message_bytes,
                     truncated,
                     "a datagram larger than the receiver's `message size` keeps only the first bytes that fit"
@@ -237,7 +237,7 @@ impl Handler {
         if let Some(truncated) = framer.truncations.due(ending) {
             tracing::warn!(
                 name: "truncated", target: "sources",
-                subject = %remote,
+                sender = %remote,
                 limit = self.max_message_bytes,
                 truncated,
                 "a sender sent messages larger than the receiver's `message size`; each keeps only the first bytes that fit"

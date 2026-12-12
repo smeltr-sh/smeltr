@@ -448,9 +448,6 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
 /// The egress thread: answers for every delivery unit handed over, and hands over again what was not delivered.
 fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     let destination = &*queue.destination;
-    // Lends the destination to every line this thread says while it is kept at trace. It opens once, so a line at
-    // trace names its destination itself too, for when trace is turned on after the thread started.
-    let _span = tracing::trace_span!(target: "destinations", "an egress thread", subject = name).entered();
     // Delivery units to hand over again, each with when: ones that were not delivered, and refused rows kept.
     let mut again: Vec<(Instant, DeliveryUnit)> = Vec::new();
     let mut backoff = RETRY_MIN;
@@ -541,7 +538,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                     };
                     tracing::trace!(
                         name: "completed", target: "destinations",
-                        subject = name,
+                        destination = name,
                         batch = owed.delivery_unit.batch,
                         sent_as = c.batch,
                         refused = c.rejections.len(),
@@ -734,7 +731,7 @@ fn finish(
     let holds = queue.holds_refusals.load(Ordering::Relaxed);
     tracing::trace!(
         name: "finished", target: "destinations",
-        subject = name,
+        destination = name,
         batch = delivery_unit.batch,
         rows = delivery_unit.rows.len(),
         refused = rejections.len(),
@@ -883,7 +880,7 @@ fn note_stall(metrics: &MetricsHandle, id: DestId, name: &str, e: &IoError, stal
         *stalled = Some(Instant::now());
         tracing::warn!(
             name: "stalled", target: "destinations",
-            subject = name,
+            destination = name,
             error = %e,
             "a destination is stalled: its rows are held here and re-sent until it recovers. Nothing is committed \
              past them, and the sources feeding it stop once this destination's buffer is full."
@@ -1061,7 +1058,7 @@ fn clear_stall(metrics: &MetricsHandle, id: DestId, name: &str, stalled: &mut Op
     if stalled.take().is_some() {
         tracing::info!(
             name: "recovered", target: "destinations",
-            subject = name,
+            destination = name,
             "a destination recovered"
         );
     }

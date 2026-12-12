@@ -889,6 +889,9 @@ pub(crate) struct LogFilter<'a> {
     pub(crate) r#type: Option<&'a str>,
     pub(crate) type_exact: bool,
     pub(crate) service: Option<&'a str>,
+    /// The sources, destinations and pipelines a line must be about, all of them, each by the field that names it
+    /// (`source = "orders"`).
+    pub(crate) about: Vec<(&'static str, &'a str)>,
     /// Matched anywhere in the message. Truncated at delivery, so this cannot find what was cut.
     pub(crate) message_contains: Option<&'a str>,
     pub(crate) since_ms: Option<i64>,
@@ -1613,9 +1616,11 @@ impl RegistryStore {
     /// `after_id` walks toward the newest and is fetched ascending so `LIMIT` bounds the right end of the
     /// range, then reversed; every other case is already newest-first.
     ///
-    /// No index covers `level`, `class`, `type`, `service` or `message` (only `at_ms` and the delivery key). At the cap of
-    /// [`LOGS_KEPT`] the worst case -- a substring that matches nothing, so every row is read -- measures
-    /// ~13 ms, and an ordinary filtered page ~1 ms. The cap is doing the work an index would, so there is none.
+    /// No index covers `level`, `class`, `type`, `service`, `message` or the fields (only `at_ms` and the delivery
+    /// key). At the cap of [`LOGS_KEPT`] the worst case -- a substring or an object that matches nothing, so every
+    /// row is read -- measures ~13 ms for a substring and ~30 ms for an object, and an ordinary filtered page ~1-4 ms
+    /// (an object's measured on an in-memory store of 100,000 lines with three fields each). The cap is doing the
+    /// work an index would, so there is none.
     pub(crate) fn logs(&self, filter: &LogFilter, limit: usize) -> Result<Vec<StoredLog>, StoreError> {
         let mut sql = String::from(
             "SELECT id, at_ms, worker_id, group_id, thread_name, level, class, type, service, message, fields_json \
@@ -1654,6 +1659,13 @@ impl RegistryStore {
                 sql.push_str(&format!(" AND {column} = ?"));
                 args.push(Box::new(value.to_string()));
             }
+        }
+        // A line names what it is about among its fields; a line a shared client logs names each source it serves.
+        // The pair is found in the column's text as `record_logs` wrote it, so no row is parsed.
+        for &(field, id) in &filter.about {
+            sql.push_str(" AND instr(fields_json, ?) > 0");
+            let pair = (field, crate::heartbeat::FieldValueDto::Str(id.to_string()));
+            args.push(Box::new(serde_json::to_string(&pair).expect("a name and a string")));
         }
         // `escape`d, so a type or message containing `%` or `_` searches for those characters rather than for
         // every row.
@@ -2930,6 +2942,13 @@ pub(crate) struct LogsQuery {
     r#type: Option<String>,
     type_exact: bool,
     service: Option<String>,
+    /// The source whose lines are asked for, by the id its author gave it. A line is returned only when it is about
+    /// every source, destination and pipeline asked for.
+    source: Option<String>,
+    /// The destination whose lines are asked for, by the id its author gave it.
+    destination: Option<String>,
+    /// The pipeline whose lines are asked for, by the id its author gave it.
+    pipeline: Option<String>,
     /// Matched anywhere in the message.
     q: Option<String>,
     since_millis: Option<i64>,
@@ -3062,6 +3081,14 @@ pub(crate) async fn get_logs(
                 r#type: query.r#type.as_deref(),
                 type_exact: query.type_exact,
                 service: query.service.as_deref(),
+                about: [
+                    ("source", &query.source),
+                    ("destination", &query.destination),
+                    ("pipeline", &query.pipeline),
+                ]
+                .into_iter()
+                .filter_map(|(field, id)| Some((field, id.as_deref()?)))
+                .collect(),
                 message_contains: query.q.as_deref(),
                 since_ms: query.since_millis,
                 until_ms: query.until_millis,
@@ -4033,6 +4060,58 @@ mod tests {
                 "enrollment.enroll_failed"
             ]
         );
+    }
+
+    /// A line is about what its fields name, by the field that names it: a destination of one name is not a source
+    /// of that name, and a line a shared client logs, naming each of its sources, is about every one of them.
+    #[test]
+    fn about_finds_a_line_by_any_field_that_names_it() {
+        use crate::heartbeat::FieldValueDto::Str;
+        let store = memory_store();
+        let naming = |seq, line, fields: &[(&str, &str)]| crate::heartbeat::LogDto {
+            fields: fields
+                .iter()
+                .map(|(n, v)| (n.to_string(), Str(v.to_string())))
+                .collect(),
+            ..at(seq, 100 + seq as i64, "warn", line, "a line")
+        };
+        let lines_of = [
+            naming(0, "destinations.stalled", &[("destination", "orders")]),
+            naming(1, "sources.poll_failed", &[("source", "orders")]),
+            naming(
+                2,
+                "sources.rebalance_failed",
+                &[("source", "orders"), ("source", "payments")],
+            ),
+            naming(3, "status.began", &[("subject", "payments")]),
+            naming(4, "destinations.quoted", &[("destination", r#"say "hi""#)]),
+        ];
+        store.record_logs("w-1", 7, Some("west"), &lines_of).unwrap();
+        let about = |field, id| {
+            let filter = LogFilter {
+                about: vec![(field, id)],
+                ..Default::default()
+            };
+            lines(&store.logs(&filter, 10).unwrap())
+        };
+        assert_eq!(about("destination", "orders"), vec!["destinations.stalled"]);
+        assert_eq!(
+            about("source", "orders"),
+            vec!["sources.rebalance_failed", "sources.poll_failed"]
+        );
+        assert_eq!(about("source", "payments"), vec!["sources.rebalance_failed"]);
+        assert!(about("pipeline", "orders").is_empty());
+        assert!(about("destination", "order").is_empty(), "a name is matched whole");
+        let both = LogFilter {
+            about: vec![("source", "orders"), ("source", "payments")],
+            ..Default::default()
+        };
+        assert_eq!(
+            lines(&store.logs(&both, 10).unwrap()),
+            vec!["sources.rebalance_failed"],
+            "every object named"
+        );
+        assert_eq!(about("destination", r#"say "hi""#), vec!["destinations.quoted"]);
     }
 
     #[test]

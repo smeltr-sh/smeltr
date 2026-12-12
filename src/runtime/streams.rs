@@ -168,6 +168,12 @@ impl Counting {
 }
 
 impl Streams {
+    /// Returns the id its author gave `plan`'s pipeline, or the plan's label (its position) when the deployment named
+    /// none. The id outlives a redeploy; the position does not.
+    pub(crate) fn pipeline_id<'a>(&'a self, plan: &'a Plan) -> &'a str {
+        self.pipelines.get(plan.id).unwrap_or(&plan.id_label)
+    }
+
     /// An account over `routes` routes, each tallying one batch every `interval`, of a deployment whose pipelines are
     /// `pipelines`, by position.
     pub fn new(routes: usize, pipelines: Vec<String>, interval: Duration, edits: SenderEdits) -> Streams {
@@ -304,11 +310,7 @@ impl Streams {
             let mut shape = ParserShape {
                 source: source.to_string(),
                 route: route.to_string(),
-                pipeline: self
-                    .pipelines
-                    .get(plan.id)
-                    .cloned()
-                    .unwrap_or_else(|| plan.id_label.clone()),
+                pipeline: self.pipeline_id(plan).to_string(),
                 step: step.clone(),
                 rows: parse.rows as u64,
                 fields: Vec::new(),
@@ -433,6 +435,26 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+
+    /// A pipeline is named by the id its author gave it, or by its position when the deployment named none.
+    #[test]
+    fn a_pipeline_is_named_by_its_authors_id() {
+        let plan = |id| {
+            let config = crate::plan::config::PipelineConfig {
+                id,
+                name: "Orders".into(),
+                body: Vec::new(),
+                step_ids: Default::default(),
+                lookup_tables: Default::default(),
+                grok_patterns: Default::default(),
+                produces: Vec::new(),
+            };
+            crate::plan::compile::compile(&config, &crate::plan::fields::SourceMeta::KAFKA).expect("an empty pipeline")
+        };
+        let streams = Streams::new(1, vec!["orders".into()], Duration::from_secs(1), SenderEdits::default());
+        assert_eq!(streams.pipeline_id(&plan(0)), "orders");
+        assert_eq!(streams.pipeline_id(&plan(1)), "1");
+    }
 
     #[test]
     fn a_route_is_due_once_per_interval_and_to_one_thread() {
