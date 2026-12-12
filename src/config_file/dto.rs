@@ -2303,8 +2303,7 @@ pub struct CustomPatternDto {
     pub(crate) pattern: String,
 }
 
-/// A schema the bundle declares (`schema`): a table of fields, named by id from the pipelines that produce it and
-/// the destinations that accept it.
+/// A schema the bundle declares (`schema`): a table of fields, named by id from the pipelines that produce it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDto {
