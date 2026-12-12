@@ -77,7 +77,7 @@ describe('an Iceberg destination', () => {
     expect(signingRegion(glue.catalog)).toBe('us-east-2');
     expect(regionRefusal({ ...glue, signingName: 'glue' })).toBeUndefined();
     const proxied = { ...iceberg(), signingName: 's3tables' };
-    expect(regionRefusal(proxied)).toMatch(/Set the region under Storage/);
+    expect(regionRefusal(proxied)).toMatch(/Set the storage region under Advanced/);
     expect(regionRefusal({ ...proxied, region: 'eu-west-1' })).toBeUndefined();
     expect(signingRegion('https://amazonaws.com')).toBeUndefined();
     expect(signingNameRefusal({ ...iceberg(), signingName: 's3' })).toMatch(/glue or s3tables/);
@@ -105,6 +105,6 @@ describe('an Iceberg destination', () => {
     expect(client).not.toContain('signing service');
     const aws = shown({ ...iceberg(), signingName: 's3tables' });
     expect(aws).toContain('signing service');
-    expect(aws).toContain('Set the region under Storage');
+    expect(aws).toContain('Set the storage region under Advanced');
   });
 });

@@ -115,7 +115,7 @@ export function partitionRefusal(term: string): string | undefined {
 export function regionRefusal(d: IcebergDestination): string | undefined {
   if (d.signingName === undefined || d.region !== undefined) return undefined;
   if (signingRegion(d.catalog) !== undefined) return undefined;
-  return "The catalog's address names no AWS region to sign its calls for. Set the region under Storage, or use the service's own address, such as https://glue.us-east-1.amazonaws.com/iceberg.";
+  return "The catalog's address names no AWS region to sign its calls for. Set the storage region under Advanced, or use the service's own address, such as https://glue.us-east-1.amazonaws.com/iceberg.";
 }
 
 /** Why the signing service cannot be saved, or nothing. */

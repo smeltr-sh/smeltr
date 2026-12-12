@@ -314,13 +314,13 @@
     iceberg: [
       {
         key: 'region',
-        name: 'region',
+        name: 'storage region',
         placeholder: "the catalog's, else each worker's region",
         help: "The bucket's region, and with AWS signatures the catalog's when its address names none. Left empty, the region the catalog gives the table, else the one its AWS address names, else each worker's region.",
       },
       {
         key: 'endpoint',
-        name: 'endpoint',
+        name: 'storage endpoint',
         placeholder: "the catalog's, else AWS",
         help: "An S3-compatible service's address. Left empty, the one the catalog gives the table, else AWS.",
       },
@@ -397,7 +397,11 @@
     </div>
     {@render serverField('username', 'username', 'The user it signs in as.')}
   {/if}
-  <Field label="credential" required={store === 'sftp'} optional={store !== 'sftp'}>
+  <Field
+    label={store === 'iceberg' ? 'storage credential' : 'credential'}
+    required={store === 'sftp'}
+    optional={store !== 'sftp'}
+  >
     {#snippet help()}
       {#if store === 'sftp'}
         What the user signs in with: a password, or an unencrypted private key in OpenSSH's format.
