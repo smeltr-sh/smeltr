@@ -1724,9 +1724,9 @@ impl RegistryStore {
         Ok(rows)
     }
 
-    /// The latest row each worker logged of each class and type about each subject (its `subject` field, or none) at
-    /// one of `levels`, within `[since_ms, until_ms]` -- one entry per (worker, class, type, subject), not one per
-    /// row. Per subject because one worker can log one line about two destinations, and each is told on its own
+    /// The latest row each worker logged of each class and type about each subject (the first of its `source`,
+    /// `destination`, `pipeline` and `subject` fields, or none) at one of `levels`, within `[since_ms, until_ms]` --
+    /// one entry per (worker, class, type, subject), not one per row. Per subject because one worker can log one line about two destinations, and each is told on its own
     /// warning. `worker_logged_warnings` wants one warning per worker, class and type,
     /// so it does the grouping here rather than paging through every qualifying row itself: a page walk needs a
     /// cap on how many pages to read, and any cap short of the whole table can let a noisy worker's rows fill it
@@ -1755,7 +1755,8 @@ impl RegistryStore {
                  FROM ( \
                      SELECT *, (SELECT CAST(json_extract(f.value, '$[1].value') AS TEXT) \
                                 FROM json_each(logs.fields_json) AS f \
-                                WHERE json_extract(f.value, '$[0]') = 'subject' LIMIT 1) AS subject \
+                                WHERE json_extract(f.value, '$[0]') IN ('source', 'destination', 'pipeline', 'subject') \
+                                LIMIT 1) AS subject \
                      FROM logs WHERE level IN ({holes}) AND at_ms >= ? AND at_ms <= ? \
                  ) \
              ) WHERE nth = 1"
