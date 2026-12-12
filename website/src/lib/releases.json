@@ -56,6 +56,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "An Iceberg destination now follows a partition spec that another writer gives its table, such as a partition field added in Trino: by the second commit after the change, it writes its records by the new spec. Before, it kept writing by the spec it started with until its worker restarted.",
+            "prs": []
+          },
+          {
             "text": "Routes whose pipelines write different records can now deliver to one Iceberg or Delta destination when each sets `__destination.table`: each table takes the record of the rows written to it. The routes that leave `__destination.table` unset write the default table, so they must write the same record. Before, save refused routes that wrote different records to one such destination.",
             "prs": [1485]
           }

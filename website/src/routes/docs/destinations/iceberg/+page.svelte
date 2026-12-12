@@ -355,6 +355,12 @@
       >
     </dt>
     <dd>Write to a table whose partition fields each transform one column.</dd>
+    <dt><strong>another writer changed the table's partition spec</strong></dt>
+    <dd>
+      The table's partition spec changed under the destination, as when an engine adds a partition
+      field. The destination reads the table again and writes the same records by the new spec. The
+      error then clears by itself.
+    </dd>
     <dt><strong>it is encrypted, and an encrypted table is not written</strong></dt>
     <dd>Write to a table that is not encrypted.</dd>
     <dt>

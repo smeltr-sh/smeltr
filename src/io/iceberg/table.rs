@@ -45,7 +45,7 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
-    Partition, Tables, Target, Writes, wait,
+    Partition, Reopen, Tables, Target, Writes, wait,
 };
 use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
 use crate::io::parquet;
@@ -186,35 +186,51 @@ fn assemble(
     store: Arc<dyn ObjectStore>,
 ) -> Result<Target, IoError> {
     let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
-    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
-        .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
+    let reopen: Reopen = Box::new({
+        let (table, record, config) = (committer.clone(), record.clone(), config.clone());
+        move || {
+            table.lock().reopen()?;
+            layout(&table, &record, &config)
+        }
+    });
+    let layout = layout(&committer, record, config).map_err(refused)?;
+    Ok(Target::new(
+        layout,
+        Some(reopen),
+        store,
+        Box::new(committer),
+        settings.file_bytes,
+        settings.row_group_bytes,
+    ))
+}
+
+/// Returns how `record`'s rows become files of the table, as it was last read.
+fn layout(
+    table: &Arc<Mutex<IcebergCommitter>>,
+    record: &DataType,
+    config: &IcebergDestinationConfig,
+) -> Result<Layout, String> {
+    let held = table.lock();
+    let partitioner = TablePartitioner::new(&held.spec, &held.schema)?.reading(record, &config.other_keys);
+    let options = WriteSettings::of(&held.metadata.properties, config).options;
+    drop(held);
     let format = match config.other_keys {
         OtherKeys::Each => {
-            let (table, config, route) = (committer.clone(), config.clone(), record.clone());
+            let (table, config, route) = (table.clone(), config.clone(), record.clone());
             let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
-            ParquetFormat::widening(&[record], Box::new(widen), settings.options)
+            ParquetFormat::widening(&[record], Box::new(widen), options)
         }
         _ => {
             let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
-            let file_schema = schema.and_then(|s| committer.lock().file_schema(s)).map_err(refused)?;
-            ParquetFormat::new(vec![file_schema], settings.options)
+            ParquetFormat::new(vec![table.lock().file_schema(schema?)?], options)
         }
     };
-    let layout = Layout {
+    Ok(Layout {
         format: Arc::new(format),
         partitioner: Arc::new(partitioner),
-    };
-    let (file_bytes, take_bytes) = (settings.file_bytes, settings.row_group_bytes);
-    Ok(Target::new(
-        layout,
-        None,
-        store,
-        Box::new(committer),
-        file_bytes,
-        take_bytes,
-    ))
+    })
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.
@@ -782,6 +798,20 @@ struct IcebergCommitter {
     lost: Lost<i64>,
 }
 
+/// Returns the table's default spec, and each of its fields' value type and transform, for files written with
+/// `schema`.
+fn default_spec(
+    metadata: &TableMetadata,
+    schema: &Schema,
+) -> Result<(PartitionSpec, Vec<(Primitive, Transform)>), String> {
+    let spec = metadata
+        .spec()
+        .cloned()
+        .ok_or("the table has no default partition spec")?;
+    let types = partition_types(&spec, schema, &metadata.schemas)?;
+    Ok((spec, types))
+}
+
 /// The longest name a data file takes under the table's data location: a partition's digest folder, then the file.
 const LONGEST_DATA_NAME: usize = "partition-".len() + 32 + 1 + 32 + ".parquet".len();
 
@@ -818,6 +848,13 @@ impl Committer for IcebergCommitter {
             if self.landed() {
                 return Ok(());
             }
+        }
+        // Files written under an earlier spec stay valid in the table; rows written after the table is reopened go by
+        // its current default spec.
+        if self.metadata.default_spec_id != self.spec.spec_id {
+            return Err(CommitError::Unfit(
+                "another writer changed the table's partition spec".into(),
+            ));
         }
         let snapshot = self.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
@@ -882,11 +919,7 @@ impl IcebergCommitter {
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
-        let spec = metadata
-            .spec()
-            .cloned()
-            .ok_or("the table has no default partition spec")?;
-        let partition_types = partition_types(&spec, &schema, &metadata.schemas)?;
+        let (spec, partition_types) = default_spec(&metadata, &schema)?;
         let location = Location::parse(&metadata.location)?;
         let (data, meta) = places(&location, &metadata)?;
         // Every file would be refused by the store, and its write retried until the destination stalls.
@@ -967,6 +1000,13 @@ impl IcebergCommitter {
             return Err("the table was replaced by another of its name; the destination restarts on it".into());
         }
         self.metadata = loaded.metadata;
+        Ok(())
+    }
+
+    /// Reads the table as it is now, and partitions the files written from now on by its default spec.
+    fn reopen(&mut self) -> Result<(), String> {
+        self.reload()?;
+        (self.spec, self.partition_types) = default_spec(&self.metadata, &self.schema)?;
         Ok(())
     }
 
@@ -2557,6 +2597,50 @@ mod tests {
         );
         // Any other transform reads its source, which must be in the current schema.
         assert!(partition_types(&spec(vec![field("gone", Transform::Identity, 2)]), &current, &schemas).is_err());
+    }
+
+    /// Files of the spec the destination opened with are refused as unfit once another writer gives the table a new
+    /// default spec, and the files written after the table is reopened go by the new one.
+    #[test]
+    fn a_spec_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(
+            &url,
+            &config,
+            &st(&[("host", DataType::Str), ("zone", DataType::Str)]),
+            &store,
+        );
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut spec = table.partition_specs[0].clone();
+            spec.spec_id = 1;
+            spec.fields[0].source_id = table.schemas[0].fields[1].id;
+            spec.fields[0].name = "zone".into();
+            table.partition_specs.push(spec);
+            table.default_spec_id = 1;
+        }
+
+        // The commit that reads the new spec still succeeds: a table holds files of an earlier spec.
+        committer.commit(&[file(&committer, &[("host", "a")], 3)]).unwrap();
+        let refused = committer.commit(&[file(&committer, &[("host", "b")], 3)]);
+        assert!(
+            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("partition spec")),
+            "{refused:?}"
+        );
+        committer.reopen().unwrap();
+        committer.commit(&[file(&committer, &[("zone", "z")], 3)]).unwrap();
+        let live: Vec<_> = live_files(&committer).into_iter().map(|e| e.partition).collect();
+        assert_eq!(
+            live,
+            [
+                vec![Some(Literal::String("z".into()))],
+                vec![Some(Literal::String("a".into()))]
+            ]
+        );
     }
 
     #[test]

@@ -104,6 +104,7 @@ const COVERED: &[&str] = &[
     "partition bucket",
     "partition truncate",
     "partition nested",
+    "spec changed by another writer",
     "partition null",
     "partition path shortened",
     "partitioning refused",
@@ -953,6 +954,160 @@ fn key_arrives(
     }
 }
 
+/// A table that another writer partitions by `id` while the destination writes it unpartitioned: once the destination
+/// reads the new spec, the files it writes after go by it, and every row is recorded once.
+fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
+    let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
+    let config = IcebergDestinationConfig {
+        catalog: serve(fake.clone()),
+        file_interval: SHORT_INTERVAL,
+        changes: TableChanges::ALL,
+        partition_by: Vec::new(),
+        ..w.config.clone()
+    };
+    let mut dest = writer(&config, w.d, w.secrets, w.record, &store, w.runtime).map_err(|e| format!("{e:?}"))?;
+    let (mut taken, mut resent) = (BTreeMap::new(), false);
+    for batch in 1..=3u64 {
+        if batch == 2 {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("no table was made")?;
+            let id = table
+                .schema()
+                .and_then(|s| s.fields.iter().find(|f| f.name == "id"))
+                .ok_or("the table has no id")?
+                .id;
+            table.partition_specs.push(PartitionSpec {
+                spec_id: 1,
+                fields: vec![PartitionField {
+                    name: "id".into(),
+                    transform: Transform::Identity,
+                    source_id: id,
+                    source_ids: None,
+                    field_id: 1000,
+                }],
+            });
+            table.default_spec_id = 1;
+            table.last_partition_id = 1000;
+        }
+        let rows: Vec<_> = (0..1 + rng.below(8))
+            .map(|i| {
+                let id = batch as i64 * 100 + i as i64;
+                let mut row = BTreeMap::from([("id".to_string(), Val::Long(id))]);
+                for (leaf, kind) in w.leaves.iter().skip(1) {
+                    row.insert(leaf.clone(), value(rng, kind));
+                }
+                taken.insert(id, ());
+                Some(row)
+            })
+            .collect();
+        let (refused, again) = drive_one(&mut dest, w.record, w.leaves, batch, &rows)?;
+        if !refused.is_empty() {
+            return Err(format!("batch {batch}: rows {refused:?} were refused"));
+        }
+        resent |= again;
+    }
+    drop(dest);
+    let ids = live_ids(&fake, &store, w.runtime, w.leaves)?;
+    let landed: BTreeMap<i64, ()> = ids.iter().map(|(id, _)| (*id, ())).collect();
+    if ids.len() != taken.len() || landed != taken {
+        return Err(format!("after the spec changed, the table holds rows {ids:?}"));
+    }
+    if !resent || !ids.iter().any(|(_, path)| path.contains("/id=")) {
+        return Err(format!("no batch was written again by the new spec: {ids:?}"));
+    }
+    reached.push("spec changed by another writer".into());
+    Ok(())
+}
+
+/// Sends one batch of `rows` and waits until it is delivered, sending it again after a failure, as egress does.
+/// Returns the rows refused, and whether the batch was sent again.
+fn drive_one(
+    dest: &mut FileDestination,
+    record: &DataType,
+    leaves: &[(String, &str)],
+    batch: u64,
+    rows: &[Option<BTreeMap<String, Val>>],
+) -> Result<(Vec<usize>, bool), String> {
+    let rows = delivered(record, leaves, rows);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for again in [false, true] {
+        let mut refused: Vec<usize> = dest
+            .send(batch, &rows)
+            .map_err(|e| format!("batch {batch} not delivered: {e:?}"))?
+            .iter()
+            .map(|r| r.doc)
+            .collect();
+        loop {
+            match dest.poll_completions() {
+                Ok(done) => {
+                    if let Some(c) = done.iter().find(|c| c.batch == batch) {
+                        refused.extend(c.rejections.iter().map(|r| r.doc));
+                        return Ok((refused, again));
+                    }
+                }
+                Err(_) if !again => break,
+                Err(e) => return Err(format!("batch {batch} sent again did not land: {e:?}")),
+            }
+            if Instant::now() > deadline {
+                return Err(format!("batch {batch} never landed"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Err(format!("batch {batch} never landed"))
+}
+
+/// Every object in `store`, by its URI under `root`.
+fn objects_in(
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    root: &str,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let objects = runtime.block_on(async {
+        let mut objects = Vec::new();
+        for meta in store.list(None).try_collect::<Vec<_>>().await? {
+            let bytes = store.get(&meta.location).await?.bytes().await?;
+            objects.push((format!("{root}{}", meta.location), bytes.to_vec()));
+        }
+        Ok::<_, object_store::Error>(objects)
+    });
+    objects.map_err(|e| e.to_string())
+}
+
+/// Each row the table's live files hold: its id, and the file's path.
+fn live_ids(
+    fake: &Arc<Mutex<Fake>>,
+    store: &Arc<InMemory>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    leaves: &[(String, &str)],
+) -> Result<Vec<(i64, String)>, String> {
+    let (table, location) = {
+        let fake = fake.lock();
+        (
+            fake.table.clone().ok_or("no table was made")?,
+            fake.location().to_string(),
+        )
+    };
+    let root = Location::parse(&location)?.at("");
+    let objects = objects_in(store, runtime, &root)?;
+    let bytes: BTreeMap<String, Vec<u8>> = objects.iter().cloned().collect();
+    let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+    let mut ids = Vec::new();
+    for file in read_back::read(&metadata, objects)?.files {
+        let held = bytes
+            .get(&file.path)
+            .ok_or(format!("{} is not in the store", file.path))?;
+        for row in file_rows(held.clone(), leaves)? {
+            let Some(Val::Long(id)) = row.get("id") else {
+                return Err(format!("a row of {} has no id", file.path));
+            };
+            ids.push((*id, file.path.clone()));
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
 /// Each table a destination opened, by name: its catalog and its store.
 type Opened = BTreeMap<String, (Arc<Mutex<Fake>>, Arc<InMemory>)>;
 
@@ -1292,15 +1447,7 @@ fn check_table(
     let root = Location::parse(&location)?.at("");
     // smeltr's own schema, which says whether a column holds a variant.
     let schema = table.schema().ok_or("the table has no current schema")?;
-    let objects = runtime.block_on(async {
-        let mut objects = Vec::new();
-        for meta in store.list(None).try_collect::<Vec<_>>().await? {
-            let bytes = store.get(&meta.location).await?.bytes().await?;
-            objects.push((format!("{root}{}", meta.location), bytes.to_vec()));
-        }
-        Ok::<_, object_store::Error>(objects)
-    });
-    let objects = objects.map_err(|e| e.to_string())?;
+    let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
     let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
     let read = read_back::read(&metadata, objects)?;
@@ -2147,15 +2294,18 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         reached.push(key_arrives(&config, &d, &secrets, &record, &store, &runtime, &fake)?.into());
         fake.lock().faults = faults;
     }
+    let w = Writing {
+        config: &config,
+        d: &d,
+        secrets: &secrets,
+        record: &record,
+        leaves: &leaves,
+        runtime: &runtime,
+    };
     if rng.chance(4) {
-        let w = Writing {
-            config: &config,
-            d: &d,
-            secrets: &secrets,
-            record: &record,
-            leaves: &leaves,
-            runtime: &runtime,
-        };
+        spec_changes(&mut rng, &w, reached)?;
+    }
+    if rng.chance(4) {
         tables_named(&mut rng, &w, reached)?;
     }
     let fake = fake.lock();
