@@ -24,7 +24,10 @@
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
-  import RemovableChip from './RemovableChip.svelte';
+  import SearchBox from './SearchBox.svelte';
+  import { applySuggestion } from './mapTerms';
+  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import {
     getLogs,
     listWorkers,
@@ -38,6 +41,8 @@
   import {
     LEVELS,
     fields,
+    fromText,
+    toText,
     isFiltered,
     resetCursor,
     toHash,
@@ -154,42 +159,52 @@
     location.hash = toHash(next);
   }
 
-  function fromForm(form: HTMLFormElement): Filters {
-    const data = new FormData(form);
-    const text = (name: string) => String(data.get(name) ?? '').trim() || undefined;
-    // A fresh object rather than `{ ...filters, ... }`: a new search reads a
-    // different set of rows, so a page position from the old one goes with it.
-    return {
-      levels: filters.levels,
-      worker: text('worker'),
-      group: text('group'),
-      class: filters.class,
-      // Whole only while the box still holds the type that was clicked.
-      type: filters.type,
-      typeExact: filters.typeExact,
-      service: filters.service,
-      object: filters.object,
-      q: text('q'),
-    };
-  }
+  /** The box's text, written from the filters whenever they change and read back as it is typed. */
+  let text = $state('');
+  $effect(() => {
+    text = toText(filters);
+  });
 
-  /** The filters a click in a row set, each a chip that takes itself out. */
-  function narrowed(f: Filters): { label: string; value: string; without: Filters }[] {
-    const base = resetCursor(f);
-    return [
-      f.object && {
-        label: f.object.kind,
-        value: f.object.id,
-        without: { ...base, object: undefined },
-      },
-      f.class && { label: 'class', value: f.class, without: { ...base, class: undefined } },
-      f.type && {
-        label: 'type',
-        value: f.type,
-        without: { ...base, type: undefined, typeExact: undefined },
-      },
-      f.service && { label: 'service', value: f.service, without: { ...base, service: undefined } },
-    ].filter((n) => !!n);
+  /** The terms worth offering for the word being typed: every worker, group, class and service the
+   * leader knows, and each object the rows on screen are about. */
+  /** Every object a row read here was about, kept across reads so a narrowed page still offers the rest. */
+  const known = new SvelteMap<string, string>();
+  $effect(() => {
+    for (const row of rows)
+      for (const d of fields(row))
+        if (OBJECT_KINDS.includes(d.name as MapNodeKind))
+          known.set(`${d.name}:${d.value}`, row.group ?? '');
+  });
+
+  let items = $derived.by(() => {
+    const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
+    const all = [
+      ...[...known].map(([value, group]) => ({ section: 'Objects', value, detail: group })),
+      ...workerOptions.map((w) => ({
+        section: 'Workers',
+        value: `worker:${w.workerId}`,
+        detail: '',
+      })),
+      ...groupOptions.map((g) => ({
+        section: 'Worker groups',
+        value: `group:${g.id}`,
+        detail: g.name,
+      })),
+      ...classes.map((c) => ({ section: 'Classes', value: `class:${c}`, detail: '' })),
+      ...services.map((v) => ({ section: 'Services', value: `service:${v}`, detail: '' })),
+    ];
+    const used = new Set(text.split(/\s+/));
+    return all
+      .filter(
+        (t) => !used.has(t.value) && (typing === '' || t.value.toLowerCase().includes(typing)),
+      )
+      .slice(0, 14);
+  });
+
+  function pick(s: { value: string }): boolean {
+    text = applySuggestion(text, s.value);
+    go(fromText(text, filters.levels));
+    return true;
   }
 
   let debounceHandle: ReturnType<typeof setTimeout> | undefined;
@@ -201,27 +216,18 @@
     }
   }
 
-  // A search box applies as it is typed; submitting the form (Enter, or the
-  // button) skips the wait.
-  function onType(event: Event) {
-    const form = (event.currentTarget as HTMLInputElement).form;
-    if (!form) return;
+  // The box applies as it is typed; Enter skips the wait.
+  $effect(() => {
+    const typed = text;
+    if (typed === untrack(() => toText(filters))) return;
     clearDebounce();
-    debounceHandle = setTimeout(() => go(fromForm(form)), SEARCH_DEBOUNCE_MS);
-  }
-
-  // A picked option is a whole answer, not a keystroke to wait out.
-  function onSelect(event: Event) {
-    const form = (event.currentTarget as HTMLSelectElement).form;
-    if (!form) return;
-    clearDebounce();
-    go(fromForm(form));
-  }
+    debounceHandle = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
+  });
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
     clearDebounce();
-    go(fromForm(event.target as HTMLFormElement));
+    go(fromText(text, filters.levels));
   }
 
   $effect(() => clearDebounce);
@@ -268,32 +274,24 @@
     </div>
 
     <form class="text" onsubmit={submit}>
-      <select
-        name="worker"
-        value={filters.worker ?? ''}
-        onchange={onSelect}
-        disabled={!workerOptions.length}
-      >
-        <option value="">worker</option>
-        {#each workerOptions as w (w.workerId)}
-          <option value={w.workerId}>{w.workerId}{w.revoked ? ' (revoked)' : ''}</option>
-        {/each}
-      </select>
-      <select name="group" value={filters.group ?? ''} onchange={onSelect}>
-        <option value="">worker group</option>
-        {#each groupOptions as g (g.id)}
-          <option value={g.id}>{g.name}</option>
-        {/each}
-      </select>
-      {#each narrowed(filters) as n (n.label)}
-        <RemovableChip removeLabel="Remove the {n.label} {n.value} filter" onremove={() => go(n.without)}
-          >{n.label}&nbsp;<b class="mono">{n.value}</b></RemovableChip
+      <div class="search">
+        <SearchBox
+          bind:query={text}
+          {items}
+          onpick={pick}
+          id="logs-suggestion"
+          label="Search the logs"
+          placeholder="Search"
+          mono
         >
-      {/each}
-      <input name="q" placeholder="in the message" value={filters.q ?? ''} oninput={onType} />
-      <button type="submit">Search</button>
+          {#snippet option(s)}
+            <span class="mono">{s.value}</span>
+            {#if s.detail}<span class="dim">{s.detail}</span>{/if}
+          {/snippet}
+        </SearchBox>
+      </div>
       {#if isFiltered(filters)}
-        <button type="button" onclick={() => go({ levels: [] })}>Clear</button>
+        <button type="button" onclick={() => go({ levels: filters.levels })}>Clear</button>
       {/if}
     </form>
   </div>
@@ -437,9 +435,10 @@
     gap: 0.4rem;
     align-items: center;
   }
-  .text input,
-  .text select {
-    min-width: 8rem;
+  .search {
+    display: flex;
+    flex: 1 1 32rem;
+    max-width: 48rem;
   }
   .chip {
     border: 1px solid var(--border);

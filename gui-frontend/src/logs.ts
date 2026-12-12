@@ -126,3 +126,52 @@ export function fields(row: Pick<LogRowDto, 'fields'>): Field[] {
 export function wasTruncated(message: string, messageLimit: number): boolean {
   return message.length >= messageLimit;
 }
+
+/** The search box's terms, in the map search's `field:value` form (`mapTerms.ts`). What no term
+ * names is searched for in the message. */
+const TERMS = [
+  'worker',
+  'group',
+  'source',
+  'pipeline',
+  'destination',
+  'class',
+  'type',
+  'service',
+] as const;
+type TermField = (typeof TERMS)[number];
+
+/** `f` as the text of the search box: a term for each narrowing, then the message search. */
+export function toText(f: Filters): string {
+  const terms: [TermField, string | undefined][] = [
+    ['worker', f.worker],
+    ['group', f.group],
+    [f.object?.kind ?? 'source', f.object?.id],
+    ['class', f.class],
+    ['type', f.type],
+    ['service', f.service],
+  ];
+  return [...terms.filter(([, v]) => v).map(([k, v]) => `${k}:${v}`), f.q ?? ''].join(' ').trim();
+}
+
+/** The search box's text as filters, with `levels` kept from the level chips. */
+export function fromText(text: string, levels: string[]): Filters {
+  const f: Filters = { levels };
+  const words: string[] = [];
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const m = /^([a-z]+):(.+)$/.exec(word);
+    const field = m?.[1] as TermField | undefined;
+    if (!m || !field || !TERMS.includes(field)) {
+      words.push(word);
+    } else if (field === 'source' || field === 'pipeline' || field === 'destination') {
+      f.object = { kind: field, id: m[2] };
+    } else if (field === 'type') {
+      f.type = m[2];
+      f.typeExact = true;
+    } else {
+      f[field] = m[2];
+    }
+  }
+  if (words.length > 0) f.q = words.join(' ');
+  return f;
+}
