@@ -49,13 +49,13 @@ Nothing else exists, and a type annotation names one of these but `null`.
 ```text
 bool
 i64 | f64                  overflow fails the record; no u64
-datetime | duration        i64-backed
+datetime | duration        an instant and a span, to the microsecond
 str                        valid UTF-8, always
 bytes                      never text; written as base64
-array<T>                   offsets + a flattened child column
-struct                     named child columns; a shape the compiler knows, and its unclaimed fields, closed or open
+array<T>                   an ordered list of T
+struct                     named fields; a shape the compiler knows, and its unclaimed fields, closed or open
 variant                    a value whose shape only the record knows
-null                       no value; a column of it is Empty
+null                       no value
 ```
 
 Arithmetic on two `i64` yields `i64`, and with an `f64` on either side

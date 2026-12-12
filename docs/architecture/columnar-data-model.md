@@ -34,20 +34,13 @@ Empty(T)                   all null, no buffers
 Constant(T)                one value, every row; no buffers
 ```
 
-A constant column is one value and a row count. The encoder reads the
-value. So does a comparison, or arithmetic on numbers, dates and durations,
-given one as an operand; a chain of `+` on text, `&&`, `||` or `??`; and a
-function given one as an argument its kernel reads as one value: a needle,
-count, index, unit or format, a bound of `min`, `max` or `clamp`, the
-replacement of `replaceAll`. `status == 200`, `"user:" + name` and
-`includes(path, "/api")` each read one column, not two. Every other reader
-is given rows, built from the batch's own pool, so it pays what a literal
-broadcast to every row has always cost. A literal assigned to a field stays
-one value for the batch exactly where the encoder is its only reader, and
-there it is never broadcast. So does a `__source` field every record of a
-batch shares: an OTLP export's resource and scope, which its receiver's polls
-end where they change. Egress reads the delivery's topic and identity
-itself, so a literal assigned to either is rows.
+A constant column is one value and a row count. A reader that can use the one
+value reads it, as the encoder and a comparison do, so `status == 200` reads
+one column, not two. Every other reader is given rows, built from the batch's
+own pool, so it pays the cost of a literal broadcast to every row. A
+literal assigned to a field stays one value for the batch where the encoder is
+its only reader, and so does a `__source` field every record of a batch
+shares.
 
 ## The unclaimed fields
 
@@ -116,8 +109,7 @@ record's.
 
 A block a row can leave early is a region: the pipeline, an `if` branch, a
 loop and each of its trips, an inlined function's body, a `try`. A region's
-guard is a mask of the rows still in it. The pipeline's mask is the batch's
-first slot, which no name in a pipeline reaches. Leaving clears a row's bit
+guard is a mask of the rows still in it. Leaving clears a row's bit
 in every region from the innermost out to the one it leaves: `drop()` the
 pipeline, `continue` the trip, `break` the loop, `return` the body, and a
 failure the nearest `try` with a `catch`, or with none the outermost `try`.
@@ -129,32 +121,26 @@ outside the trip, so a row the test fails takes no further trip and a
 
 ## The record a source hands
 
-A source declares its record's fields by name and type, and a batch's slots
-begin with them: the pipeline's mask, then the record, then the kind's
-`__source` fields.
+A source declares its record's fields by name and type, and the `__source`
+fields of its kind.
 
-```mermaid
-flowchart LR
-  live["the pipeline's mask"] --> record["the record: _raw, or one field per typed column"] --> meta["__source fields"] --> rest["what the pipeline writes"]
-```
-
-Every source hands each poll's records as one chunk of columns, and each
+Every source hands each poll's records as one batch of columns, and each
 record is a row of it. Retry, parking and the bounded hand-off stay per
 record, while the data stays in columns.
 
 ```mermaid
 flowchart LR
-  poll["one poll"] --> chunk["chunk"]
-  chunk -->|"byte source: one bytes column"| bytes["__source.bytes: bytes"]
+  poll["one poll"] --> batch["batch"]
+  batch -->|"byte source: one bytes column"| bytes["__source.bytes: bytes"]
   bytes -->|"decode with the source's encoding"| raw["_raw: str"]
   bytes -->|"encoding none"| alone["no _raw: the payload alone"]
-  chunk -->|"typed source: a column per field"| gather["gather"] --> fields["declared fields"]
-  chunk -->|"records parked past their batch"| own["a chunk of their own rows"]
+  batch -->|"typed source: a column per field"| gather["gather"] --> fields["declared fields"]
+  batch -->|"records parked past their batch"| own["a batch of their own rows"]
 ```
 
 A byte source is one whose client hands over payloads. Its record is one field,
 `_raw: str`, and it lists `__source.bytes: bytes` among its `__source` fields.
-Its chunk is one column, the payloads as read. `__source.bytes` is that column,
+Its batch is one column, the payloads as read. `__source.bytes` is that column,
 undecoded, and a pipeline reads it like any `__source` field, paying nothing
 when it does not. `_raw` is that column decoded before routing, with the
 encoding the source declares, so `str` is text from there on and no string
@@ -165,23 +151,22 @@ unless it names another.
 
 A `str` column holds valid UTF-8 and a `bytes` column holds any bytes, in the
 same layout. Only `str` is text: a text kernel takes `str`, and `bytes` become
-text in one spelling, base64 (`format::bytes_text`), wherever they are written
+text in one spelling, base64, wherever they are written
 as text.
 
 A source whose data arrives already in typed columns, as a query's rows do,
-declares a field per column, and its chunk has those columns. It has no
+declares a field per column, and its batch has those columns. It has no
 `__source.bytes`. Transform copies each
-field's rows out of the chunk, with nothing parsed. A value that is not its
+field's rows out of the batch, with nothing parsed. A value that is not its
 field's type is null, and its record carries the exception naming the field.
 
 A record kept past its batch, for a retry or a full destination, holds only its
-own rows: parking copies the parked rows into a chunk of their own, unless they
-are the whole chunk.
+own rows.
 
 ## Arrow
 
 A column is laid out as an Arrow array is: a typed buffer, a validity bitmap,
-and u32 offsets into a flat buffer for text, bytes and arrays. It is not an
+and offsets into a flat buffer for text, bytes and arrays. It is not an
 Arrow array, and the engine runs no Arrow kernels, because four things here
 have no Arrow form:
 
