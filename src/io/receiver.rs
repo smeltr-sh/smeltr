@@ -52,7 +52,6 @@ use super::otlp;
 use super::pending::Pending;
 use super::prometheus;
 use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
-use super::remote_write;
 use super::s2s_receiver;
 use super::socket_receiver;
 use super::{BatchId, ChunkRows, IoError, Meta, Source, SourceRecord};
@@ -1972,7 +1971,7 @@ async fn prometheus_write(
         let delivered = matches!(outcome, Outcome::Delivered | Outcome::Acked(_));
         let mut answer = server.answer(outcome);
         if let (true, Some(Some(counts))) = (delivered, written.get()) {
-            for (header, n) in remote_write::WRITTEN.into_iter().zip(*counts) {
+            for (header, n) in prometheus::WRITTEN.into_iter().zip(*counts) {
                 answer.headers_mut().insert(header, n.into());
             }
         }

@@ -1397,7 +1397,14 @@ struct Scan {
     written: Written,
 }
 
-/// How many samples, histograms and exemplars a 2.0 request holds, in the order of the headers that answer them.
+/// The headers a 2.0 receiver answers with, saying how many of each it wrote.
+pub(crate) const WRITTEN: [&str; 3] = [
+    "x-prometheus-remote-write-samples-written",
+    "x-prometheus-remote-write-histograms-written",
+    "x-prometheus-remote-write-exemplars-written",
+];
+
+/// How many samples, histograms and exemplars a 2.0 request holds, in [`WRITTEN`]'s order.
 pub(crate) type Written = [usize; 3];
 
 /// Why a request's [`Scan`] stops.
