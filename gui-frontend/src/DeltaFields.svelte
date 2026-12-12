@@ -1,9 +1,8 @@
 <!--
   A Delta destination's form: where its table is, by its location or as a
-  Unity Catalog table, how a created one is partitioned, how its bucket is
-  signed for, and, under Advanced, where the bucket is reached and the
-  delivery limits. Mutates `value` in place; the
-  page's Save commits.
+  Unity Catalog table, and how its storage is signed in to. Under Advanced:
+  how a table it creates is shaped, where its storage is reached, and the
+  delivery limits. Mutates `value` in place; the page's Save commits.
 -->
 <script lang="ts">
   import Advanced from './Advanced.svelte';

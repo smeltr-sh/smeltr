@@ -125,7 +125,7 @@ export function signingNameRefusal(d: IcebergDestination): string | undefined {
   return `The signing service is ${SIGNING_NAMES.join(' or ')}.`;
 }
 
-/** Drives the Storage header's marker: every field it hides. */
+/** Whether a storage setting is away from its default, for the Advanced header's marker. */
 export function storageModified(d: IcebergDestination): boolean {
   return credentialOf('iceberg', d) !== 'catalog' || accessModified('iceberg', d);
 }

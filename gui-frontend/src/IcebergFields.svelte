@@ -1,7 +1,8 @@
 <!--
-  An Iceberg destination's form: the catalog and the table it writes, how it
-  signs in to the catalog, and, under Advanced, how storage is signed in to
-  and reached, and the delivery limits. Mutates `value` in place; the page's Save commits.
+  An Iceberg destination's form: the catalog and the table it writes, and how
+  it signs in to the catalog. Under Advanced: how a table it creates is shaped,
+  how storage is signed in to and reached, and the delivery limits. Mutates
+  `value` in place; the page's Save commits.
 -->
 <script lang="ts">
   import Advanced from './Advanced.svelte';

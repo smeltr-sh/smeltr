@@ -1,8 +1,7 @@
 <!--
   The delivery limits that end a table destination's Advanced section: how its
   Parquet files are written and uploaded, and how long records wait for a
-  commit.
-  Mutates `value` in place.
+  commit. Mutates `value` in place.
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';

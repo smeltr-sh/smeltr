@@ -120,8 +120,9 @@ export function clientIdRefusal(clientId: string): string | undefined {
   return 'Name the OAuth client id of the service principal it signs in as.';
 }
 
-/** Drives the Storage header's marker: every field it hides. Beside a Unity Catalog table it hides the endpoint
- * alone, since the region is asked for in the open and the catalog gives the rest. */
+/** Whether a storage setting under Advanced is away from its default, for the Advanced header's marker. Beside a
+ * Unity Catalog table that is the endpoint alone, since the region is asked for in the open and the catalog gives
+ * the rest. */
 export function storageModified(d: DeltaDestination): boolean {
   return d.unityCatalog !== undefined ? d.endpoint !== undefined : accessModified('s3', d);
 }
