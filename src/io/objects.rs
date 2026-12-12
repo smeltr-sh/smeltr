@@ -45,7 +45,7 @@ use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, ParquetFormat, Partition,
-    Partitioner, TAKE_BYTES, Target,
+    Partitioner, TAKE_BYTES, Target, UNKNOWN_RECORD, Writes,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -269,13 +269,13 @@ pub fn destination(
     );
     let files = FileConfig {
         attributes,
-        ..FileConfig::new(d, config.file_interval, config.in_flight, None)
+        ..FileConfig::new(d, config.file_interval, config.in_flight)
     };
     Ok(FileDestination::new(
         cloud_name(&config.cloud),
         &d.name,
         files,
-        bucket,
+        Writes::One(bucket),
         runtime,
         account.clone(),
     ))
@@ -347,8 +347,7 @@ impl Partitioner for ObjectsPartitioner {
         let prefix = prefix_of(&self.prefix, row)?;
         let part = match &self.part_of {
             None => 0,
-            Some(part_of) => *(row.record_of.and_then(|of| part_of.get(&of)))
-                .ok_or("this row's record type is not one this destination writes, so it has no columns here")?,
+            Some(part_of) => *(row.record_of.and_then(|of| part_of.get(&of))).ok_or(UNKNOWN_RECORD)?,
         };
         Ok(Partition {
             table: None,

@@ -53,6 +53,7 @@ use super::other_keys::Parts;
 use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::column::DataType;
+use crate::io::settings::Records;
 use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
@@ -546,8 +547,6 @@ impl FileEncoder for ParquetEncoder {
 }
 
 pub struct FileConfig {
-    /// Opens the tables rows name (`__destination.table`); None writes every row to the default table.
-    pub tables: Option<Tables>,
     /// How often open files are closed and committed.
     pub commit_interval: Duration,
     /// How long a commit may take, retries included, before the destination fails.
@@ -565,14 +564,8 @@ pub struct FileConfig {
 impl FileConfig {
     /// The files of destination `d`: committed every `commit_interval`, `parts_in_flight` parts of one uploading at
     /// once, encoded on up to the worker's thread limit, with no attributes.
-    pub(crate) fn new(
-        d: &DestinationConfig,
-        commit_interval: Duration,
-        parts_in_flight: usize,
-        tables: Option<Tables>,
-    ) -> FileConfig {
+    pub(crate) fn new(d: &DestinationConfig, commit_interval: Duration, parts_in_flight: usize) -> FileConfig {
         FileConfig {
-            tables,
             commit_interval,
             stall_after: d.stall_after,
             attributes: Attributes::new(),
@@ -591,16 +584,29 @@ pub struct Layout {
     pub partitioner: Arc<dyn Partitioner>,
 }
 
-/// The tables rows may name besides the default one (`__destination.table`).
+/// Why a row whose record type the destination does not write is refused.
+pub(crate) const UNKNOWN_RECORD: &str =
+    "this row's record type is not one this destination writes, so it has no columns here";
+
+/// Where a file destination writes: one target, open from the start, or tables, each opened when the first row
+/// for it arrives.
+pub enum Writes {
+    One(Target),
+    Tables(Tables),
+}
+
+/// The tables rows write: the default one, and any other a row names (`__destination.table`).
 pub struct Tables {
     /// The default table's name: a row that names it goes to the default table.
     pub default: String,
+    /// The record types the rows have; a table is opened for the record type of the first row for it.
+    pub records: Records,
     pub open: Opener,
 }
 
-/// Opens the table of a name. A rejection refuses the table's rows until the next commit; any other error holds
-/// their batch, which egress hands over again.
-pub type Opener = Box<dyn Fn(&str) -> Result<Target, IoError> + Send + Sync>;
+/// Opens the table of a name for rows of a record type. A rejection refuses the table's rows until the next commit;
+/// any other error holds their batch, which egress hands over again.
+pub type Opener = Box<dyn Fn(&str, &DataType) -> Result<Target, IoError> + Send + Sync>;
 
 /// One table the destination writes: how its rows become files, where the files go, and how they are committed.
 pub struct Target {
@@ -647,7 +653,7 @@ impl Target {
     }
 }
 
-/// The tables open, by the name rows give them; `None` is the default table, open from the start. A table that could
+/// The tables open, by the name rows give them; `None` is the default table, or the one target. A table that could
 /// not be opened holds why, and its rows are refused until the next commit.
 type Targets = RwLock<HashMap<Option<Arc<str>>, Result<Arc<Target>, String>>>;
 
@@ -693,19 +699,22 @@ pub struct FileDestination {
 }
 
 impl FileDestination {
-    /// Starts the writer thread, writing `default` and the tables `config` opens. `runtime` is the tables' stores'
+    /// Starts the writer thread, writing the targets `writes` names. `runtime` is the tables' stores'
     /// (`io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its
     /// lines; `account` is its egress queue's.
     pub fn new(
         name: &'static str,
         subject: &str,
-        mut config: FileConfig,
-        default: Target,
+        config: FileConfig,
+        writes: Writes,
         runtime: Arc<tokio::runtime::Runtime>,
         account: Arc<MemoryAccount>,
     ) -> FileDestination {
-        let tables = config.tables.take();
-        let targets = Arc::new(RwLock::new(HashMap::from([(None, Ok(Arc::new(default)))])));
+        let (opened, tables) = match writes {
+            Writes::One(target) => (HashMap::from([(None, Ok(Arc::new(target)))]), None),
+            Writes::Tables(tables) => (HashMap::new(), Some(tables)),
+        };
+        let targets = Arc::new(RwLock::new(opened));
         let writing = targets.clone();
         let (jobs, inbox) = channel();
         let (reports, results) = channel();
@@ -870,18 +879,27 @@ impl Destination for FileDestination {
         Ok(refused)
     }
 
-    /// Opens the tables `records` name that are not open.
+    /// Opens the tables `records` write that are not open, each for the record type of the first row for it.
     fn prepare(&self, records: &[OwnedRecord]) -> Result<(), IoError> {
         let Some(tables) = &self.tables else {
             return Ok(());
         };
-        let named: HashSet<&str> = records.iter().filter_map(|row| self.table(row)).collect();
-        for table in named {
-            let name = Some(Arc::from(table));
+        // A row whose record type the destination does not write does not decide its table's record type: a table
+        // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
+        // has one.
+        let mut named = HashMap::new();
+        for row in records {
+            let record = row.record_of.and_then(|of| tables.records.get(&of));
+            let first = named.entry(self.table(row)).or_insert(record);
+            *first = first.or(record);
+        }
+        for (table, record) in named {
+            let name = table.map(Arc::from);
             if self.targets.read().contains_key(&name) {
                 continue;
             }
-            let opened = match (tables.open)(table) {
+            let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            let opened = match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record)) {
                 Ok(target) => Ok(Arc::new(target)),
                 Err(e) if e.is_rejection() => Err(e.to_string()),
                 Err(e) => return Err(e),
@@ -1267,8 +1285,9 @@ impl Writer {
     fn next_interval(&mut self) {
         self.next_commit = Instant::now() + self.shared.config.commit_interval;
         self.shared.targets.write().retain(|table, target| {
-            // A job still queued holds the target too, so its table stays open for the files it is yet to write.
-            table.is_none()
+            // A job still queued holds the target too, so its table stays open for the files it is yet to write. The
+            // default table, once open, stays open.
+            (table.is_none() && target.is_ok())
                 || target
                     .as_ref()
                     .is_ok_and(|t| t.used.swap(false, Ordering::Relaxed) || Arc::strong_count(t) > 1)

@@ -495,7 +495,6 @@ pub(crate) fn run_and_encode(
         }
         dests.clear();
         // A delivered row goes where its answer says, and to none of the rules'.
-        let by_rules = !matches!(answers[row], Answer::Deliver(_));
         if let Answer::Deliver(targets) = &answers[row] {
             dests.extend_from_slice(targets);
             dests.sort_unstable();
@@ -518,22 +517,17 @@ pub(crate) fn run_and_encode(
         let Reached { reads, id_fields } = &placed.reached[set as usize];
         let mut out = EncodedRecord {
             set,
-            placements: Default::default(),
-            doc_id: None,
-            doc_id_by_dest: Vec::new(),
+            placements: plan
+                .placement_slots
+                .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row))),
+            doc_id: plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row)),
+            doc_id_by_dest: (id_fields.iter())
+                .map(|(dest, name)| (*dest, encoder.text(name, row)))
+                .collect(),
             origin: origin[row] as u32,
             columns: None,
             forms: Vec::with_capacity(reads.forms.len()),
         };
-        if by_rules {
-            out.placements = plan
-                .placement_slots
-                .map(|slot| slot.and_then(|slot| read_text(&batch, slot, row)));
-            out.doc_id = plan.id_out_slot.and_then(|slot| read_text(&batch, slot, row));
-            out.doc_id_by_dest = (id_fields.iter())
-                .map(|(dest, name)| (*dest, encoder.text(name, row)))
-                .collect();
-        }
         let forms = match marked.contains_key(&(row as u32)) {
             true => tagged_forms.get_or_insert_with(|| Forms::new(&tagged, rows, schemas, now.as_micros())),
             false => &mut plain_forms,

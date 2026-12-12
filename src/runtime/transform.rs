@@ -1260,6 +1260,12 @@ impl Transform {
                     continue;
                 }
                 let doc_id = row.doc_id_for(target.id).map(str::to_string);
+                // The row's value of the `__destination` field the destination at `slot` reads.
+                let placement_at = |slot: usize| {
+                    self.destinations[slot]
+                        .placement
+                        .and_then(|p| row.placements[p as usize].clone())
+                };
                 // Where a refusal of this row goes, worked out while the row's identities are still here: a refusal
                 // comes back with the acknowledgment, after the columns are gone. Every DLQ down the chain, since a
                 // DLQ that refuses sends it on to its own; one a rule already sent the row to has it, and is left out.
@@ -1270,10 +1276,12 @@ impl Transform {
                         .map(|&dlq| SalvageTarget {
                             dlq,
                             doc_id: row.doc_id_for(dlq).map(str::to_string),
+                            placement: slot_of.get(dlq).copied().flatten().and_then(placement_at),
                             reached: dests.contains(&dlq),
                         })
                         .collect()
                 });
+                let placement = placement_at(slot);
                 // A payload of the source record's bytes, made once per record and shared by its rows.
                 let mut bytes_form = |payload: &Payload| {
                     matches!(payload, Payload::Bytes { .. }).then(|| {
@@ -1314,7 +1322,7 @@ impl Transform {
                         value,
                         payload: payload.clone(),
                         unfit,
-                        placement: target.placement.and_then(|p| row.placements[p as usize].clone()),
+                        placement,
                         doc_id,
                         key: None,
                         salvaged: false,
