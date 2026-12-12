@@ -65,10 +65,17 @@ pub fn partition_term(term: &str) -> Result<(Transform, Vec<String>), String> {
     Ok((transform, path))
 }
 
-/// The partition field's name Iceberg gives a term: the column's for identity, else the column's with the
-/// transform's suffix (ts_day, id_bucket, name_trunc).
+/// Returns the partition field's name for a term: the column's name for identity, else the column's name with the
+/// transform's suffix (ts_day, id_bucket, name_trunc), as Iceberg does. The column's name keeps only ASCII letters and
+/// digits, `.`, `-` and `_`, so the table's folders read plainly: `day(@timestamp)` is `timestamp_day`. A column whose
+/// name has none of these characters keeps its name.
 pub fn partition_name(transform: &Transform, path: &[String]) -> String {
     let column = path.join(".");
+    let plain: String = column
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let column = if plain.is_empty() { column } else { plain };
     match transform {
         Transform::Identity | Transform::Other(_) => column,
         Transform::Year => format!("{column}_year"),
@@ -562,6 +569,9 @@ mod tests {
         }
         assert_eq!(partition_name(&Transform::Day, &path("ts")), "ts_day");
         assert_eq!(partition_name(&Transform::Identity, &path("http.host")), "http.host");
+        assert_eq!(partition_name(&Transform::Day, &path("@timestamp")), "timestamp_day");
+        assert_eq!(partition_name(&Transform::Identity, &path("user name")), "username");
+        assert_eq!(partition_name(&Transform::Hour, &path("время")), "время_hour");
     }
 
     #[test]
