@@ -43,8 +43,9 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
+/// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
+    d.prepare(&rows).expect("opened");
     let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
@@ -180,6 +181,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
                     chunk: chunk.clone(),
                     row,
                 }),
+                record_of: Some(smeltr::io::RecordOf::Route(0)),
                 ..OwnedRecord::default()
             })
             .collect::<Vec<_>>()
@@ -340,9 +342,11 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
                 chunk: chunk.clone(),
                 row,
             }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
             ..OwnedRecord::default()
         })
         .collect();
+    d.prepare(&rows).expect("opened");
     let refused = d.send(1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
     assert_eq!(

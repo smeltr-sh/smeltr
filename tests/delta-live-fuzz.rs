@@ -653,16 +653,14 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-    let refused = smeltr::io::build_destination(
+    let uncreated = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config.clone())),
         &crate::harness::queue_account(),
         metrics.clone(),
         &secrets,
         Some(&records),
     )
-    .err()
-    .expect("a missing table is refused with auto-create off");
-    assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+    .expect("built");
     let config = DeltaDestinationConfig {
         changes: TableChanges {
             auto_create: true,
@@ -696,6 +694,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                             // Through Unity Catalog, every other row names the default table, which takes it as the
                             // rows naming none.
                             placement: (case.unity && row % 2 == 0).then(|| "catalog.web.access".to_string()),
+                            record_of: Some(smeltr::io::RecordOf::Route(0)),
                             ..OwnedRecord::default()
                         })
                         .collect();
@@ -704,18 +703,32 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                 .collect()
         })
         .collect();
+    let rows = &writers[0][0].1;
+    uncreated.prepare(rows).expect("prepared");
+    let refused = uncreated.send(0, rows).expect("answered");
+    assert!(
+        refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
+        "a missing table is refused with auto-create off: {refused:?}"
+    );
+    drop(uncreated);
+    // A table is made when its first rows are prepared.
+    let made = || {
+        let d = build();
+        d.prepare(rows).expect("made");
+        d
+    };
     // Setting the interval needs the table: the first writer makes it, and finds the change on its first commit.
     // An identity column and in-commit timestamps are there before any writer opens the table, as they are for a
     // table another engine made. Otherwise the writers race to make it.
     let before = case.identity.is_some() || case.in_commit_timestamps;
     let mut first = match (before, case.checkpoint_interval) {
         (true, interval) => {
-            drop(build());
+            drop(made());
             amend(s3, &root, interval, case.identity, case.in_commit_timestamps);
             None
         }
         (false, Some(interval)) => {
-            let d = build();
+            let d = made();
             amend(s3, &root, Some(interval), None, false);
             Some(d)
         }
@@ -791,6 +804,7 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
     };
     for (batch, rows, then) in batches {
+        d.prepare(&rows).expect("opened");
         let refused = d.send(batch, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch);
