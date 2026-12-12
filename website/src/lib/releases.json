@@ -9,6 +9,10 @@
           {
             "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
             "prs": [1485]
+          },
+          {
+            "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved; nothing needs changing before you upgrade. Schemas are named only by the pipelines that produce them.",
+            "prs": []
           }
         ]
       }

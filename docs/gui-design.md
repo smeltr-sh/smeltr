@@ -566,9 +566,9 @@ leader runs the pipeline over the file's records as a preview runs, and each
 row it writes is a field. A field's example shows in its own column when any
 field has one.
 
-A pipeline names what it produces in the editor's Produces row, and a
-destination what it accepts on its own form. Where the records do not fit, the
-editor says so at the step that wrote the field, and gives each field a
+A pipeline names what it produces in the editor's Produces row. Where the
+records do not fit, the editor says so at the step that wrote the field, and
+gives each field a
 schema requires and the records lack a column of its own, with the type to write
 it as, and lists it in the Fields menu. Review lists it under its
 Schemas tab and counts it in the dock, and none of it blocks a save or a

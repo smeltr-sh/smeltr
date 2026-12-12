@@ -322,7 +322,6 @@ impl Objects {
             Part::Schema => {
                 f.schemas.iter_mut().for_each(|s| swap(&mut s.id));
                 f.pipelines.iter_mut().flat_map(|p| &mut p.produces).for_each(swap);
-                f.destinations.iter_mut().flat_map(|d| &mut d.accepts).for_each(swap);
             }
             Part::Sample => {
                 self.samples.iter_mut().for_each(|s| swap(&mut s.id));

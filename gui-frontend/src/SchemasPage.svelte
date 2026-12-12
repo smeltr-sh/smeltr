@@ -1,7 +1,7 @@
 <!--
   Schemas page: the bundle's `schemas/`, read through `GET /api/areas/:area` and written with `PUT /api/areas/:area/schemas`, plus the
   raw-JSON page. A schema is a contract a pipeline's rows are held to: a table of fields, each a dotted path and a
-  type. The pipeline names it under Produces, and a destination may name it under accepts.
+  type. The pipeline names it under Produces.
 
   One list, searched as one, by a schema's id, its title and its fields' paths: the group's own, editable, and
   `shared/`'s, changed in `shared/`. A row opens to the schema's fields, narrowed to the search.
@@ -32,14 +32,13 @@
     type ExportFormat,
     sharedConfig,
     putSchemas,
-    type DestinationDto,
     type FileConfigDto,
     type PipelineDto,
     type SchemaDto,
     type Requirement,
     type SchemaFieldDto,
   } from './api';
-  import { fileName, matchesOf, userHash, usersOf, type User } from './schemas';
+  import { fileName, matchesOf, producersOf } from './schemas';
   import { downloadJson } from './download';
   import { idProblem } from './ids';
   import { count } from './time';
@@ -58,7 +57,6 @@
   let sharedSchemas: SchemaDto[] = $state([]);
   /** What names a schema, here and in `shared/`. */
   let pipelines: PipelineDto[] = $state([]);
-  let destinations: DestinationDto[] = $state([]);
   /** The group's own bundle as loaded, which an import runs a pipeline of. */
   let config: FileConfigDto | null = $state(null);
   const validation = provideValidation('schemas');
@@ -74,12 +72,11 @@
       const shared = await sharedConfig();
       sharedSchemas = shared?.schemas ?? [];
       pipelines = [...(shared?.pipelines ?? []), ...loaded.pipelines];
-      destinations = [...(shared?.destinations ?? []), ...loaded.destinations];
     },
   });
   void editor.load();
 
-  let users = $derived(usersOf(pipelines, destinations));
+  let users = $derived(producersOf(pipelines));
 
   /** The rows opened to their fields, by schema id. */
   let opened = $state(new Set<string>());
@@ -166,7 +163,7 @@
       {#snippet help()}
         A schema is what a pipeline's rows should hold: each field's type, and the fields they
         should have. A pipeline names the schemas it produces, and the editor and review say where
-        its rows do not fit them. A destination can name the schemas it accepts.
+        its rows do not fit them.
       {/snippet}
     </PageHeader>
     <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/schemas" ariaLabel="Resources" />
@@ -350,12 +347,12 @@
   {/if}
 {/snippet}
 
-{#snippet usedBy(list: User[] | undefined)}
+{#snippet usedBy(list: string[] | undefined)}
   {#if !list || list.length === 0}
     <span class="dim">—</span>
   {:else}
-    {#each list as u, i (`${u.kind} ${u.id}`)}{i > 0 ? ', ' : ''}<a href={userHash(u)}
-        >{u.kind} {u.id}</a
+    {#each list as id, i (id)}{i > 0 ? ', ' : ''}<a
+        href="#/build/pipelines/{encodeURIComponent(id)}">pipeline {id}</a
       >{/each}
   {/if}
 {/snippet}

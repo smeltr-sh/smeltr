@@ -582,10 +582,7 @@ type HttpRequestsDto = TlsDto & {
  * shape: the two kinds share only `id`, and the loader rejects unknown
  * fields, so a Kafka field left on an Elasticsearch destination would stop
  * the bundle loading. */
-export type DestinationDto = {
-  /** The schemas a pipeline delivering here should produce one of, by id. Review checks it; nothing refuses. */
-  accepts?: string[];
-} & (
+export type DestinationDto =
   | (TlsDto & {
       id: string;
       type: 'kafka';
@@ -820,8 +817,7 @@ export type DestinationDto = {
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
       } & OtherKeys &
-      TableChanges)
-);
+      TableChanges);
 
 /** Whether a table destination creates its missing table, and adds the record's new fields to it as columns. Absent
  * is on: the config names one only to turn it off. */
@@ -6330,7 +6326,7 @@ export function exportSchema(schema: SchemaDto, format: ExportFormat): Promise<E
 export interface SchemaFindingDto {
   group: string;
   pipeline: string;
-  /** The step that wrote the field. Absent for a field no step writes, and for a destination's accepts. */
+  /** The step that wrote the field. Absent for a field no step writes. */
   step?: string;
   message: string;
   /** False for recommended fields the rows lack, which review shows and does not count. */

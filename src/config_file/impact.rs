@@ -686,7 +686,7 @@ mod tests {
                 stall_after_secs: Default::default(),
                 props: Default::default(),
             }),
-            accepts: vec![],
+            accepts: Default::default(),
         };
         let routes = vec![
             route("r1", "orders-west", "orders-normalize", &["es"]),

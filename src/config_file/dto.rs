@@ -539,9 +539,9 @@ pub struct DestinationDto {
     /// The destination's answer to `Refused`, over the group's. It names no other kind.
     #[serde(default, rename = "exceptions", skip_serializing_if = "Option::is_none")]
     pub(crate) on_exception: Option<OnExceptionDto>,
-    /// The schemas, by id, a pipeline that sends here produces one of. Empty accepts any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub accepts: Vec<String>,
+    /// Read and dropped, so a file 1.4.0 wrote still loads. A destination names no schemas.
+    #[serde(default, skip_serializing)]
+    pub accepts: serde::de::IgnoredAny,
     #[serde(flatten)]
     pub(crate) kind: DestinationKindDto,
 }
