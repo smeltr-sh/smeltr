@@ -11,7 +11,7 @@
             "prs": [1478]
           },
           {
-            "text": "The Iceberg and Delta destination forms gather partitioning, the other table settings, storage and the delivery limits under one Advanced section. On the Iceberg form, warehouse follows the catalog, token URL and scope sit with the OAuth client's id and secret, and storage's settings are named storage credential, storage region and storage endpoint.",
+            "text": "The Iceberg and Delta destination forms now have one Advanced section, which holds partitioning, storage, the delivery limits and the other table settings. On the Iceberg form, warehouse follows the catalog. Token URL and scope sit with the OAuth client's id and secret. The storage settings are now named storage credential, storage region and storage endpoint.",
             "prs": [1488]
           }
         ]
