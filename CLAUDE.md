@@ -68,6 +68,9 @@ What a leader stores and what builds send each other outlive the build that wrot
 - A change to a store's schema or meaning appends a step to it. Never edit a released step.
 - A change to `system.json`'s format adds a converter from the old version to the new.
 - A field added to a heartbeat or enrollment message is optional. Never refuse unknown fields there.
+- A field is retired, not deleted: nothing reads or writes it, and it stays as `_<name>`, renamed to its stored key,
+  an `IgnoredAny` never serialized, its comment naming the release that retired it. Every file its major wrote still
+  loads, and the next save drops it. The next major deletes it, and its notes say to save such a file first.
 - Cutting a release runs `just cut-release <release>`, which records it, commits that and tags it.
 
 ## Checks

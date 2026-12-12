@@ -741,7 +741,7 @@ mod tests {
                 stall_after_secs: Default::default(),
                 props: Default::default(),
             }),
-            accepts: Default::default(),
+            _accepts: Default::default(),
         }
     }
 

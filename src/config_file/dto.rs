@@ -539,9 +539,10 @@ pub struct DestinationDto {
     /// The destination's answer to `Refused`, over the group's. It names no other kind.
     #[serde(default, rename = "exceptions", skip_serializing_if = "Option::is_none")]
     pub(crate) on_exception: Option<OnExceptionDto>,
-    /// Read and dropped, so a file 1.4.0 wrote still loads. A destination names no schemas.
-    #[serde(default, skip_serializing)]
-    pub accepts: serde::de::IgnoredAny,
+    /// Retired in 1.4.1: read and dropped, so a file 1.4.0 wrote still loads; deleted at 2.0. A destination names no
+    /// schemas.
+    #[serde(default, rename = "accepts", skip_serializing)]
+    pub(crate) _accepts: serde::de::IgnoredAny,
     #[serde(flatten)]
     pub(crate) kind: DestinationKindDto,
 }
