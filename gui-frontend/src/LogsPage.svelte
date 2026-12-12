@@ -263,10 +263,10 @@
       </select>
       {#if filters.object}
         <RemovableChip
-          removeLabel="Show every object's logs"
+          removeLabel="Remove the {filters.object.id} filter"
           onremove={() => go({ levels: filters.levels })}
           >{filters.object.kind}&nbsp;<b class="mono">{filters.object.id}</b>&nbsp;<span class="dim"
-            >in {groupOptions.find((g) => g.id === filters.group)?.name ?? filters.group}</span
+            >in worker group {groupOptions.find((g) => g.id === filters.group)?.name ?? filters.group}</span
           ></RemovableChip
         >
       {:else}
@@ -388,7 +388,7 @@
                   title="cut to {messageLimit} characters on delivery">…</span
                 >{/if}
               {#each detail.filter((d) => d.name === 'error') as e (e.name)}
-                <div class="mono error-field">{e.value}</div>
+                <div class="mono error-field"><span class="dim">error:</span> {e.value}</div>
               {/each}
               {#if detail.length > 0}
                 <button
