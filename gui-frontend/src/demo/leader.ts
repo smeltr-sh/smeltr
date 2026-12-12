@@ -1003,7 +1003,25 @@ export class DemoLeader {
       !q.has(key) || text.toLowerCase().includes(q.get(key)!.toLowerCase());
     // MOCKUP: name the object by its kind, as the build would.
     const kindOf: Record<string, string> = { destinations: 'destination', sources: 'source' };
-    const named = body.rows.map((r) => ({
+    const first = body.rows[0];
+    const injected: LogRowDto[] = [
+      {
+        ...first,
+        id: first.id + 2,
+        atMillis: first.atMillis + 30_000,
+        workerId: 'fw-collector-01',
+        group: 'network',
+        level: 'warn',
+        type: 'commit_failed',
+        message: 'a commit failed; trying again until the destination stalls',
+        fields: [
+          ['subject', { kind: 'str', value: 's3-archive' }],
+          ['error', { kind: 'str', value: 'the object store answered 503 Slow Down' }],
+          ['stall_after_secs', { kind: 'uint', value: 300 }],
+        ],
+      },
+    ];
+    const named = [...injected, ...body.rows].map((r) => ({
       ...r,
       fields: (r.fields as [string, unknown][]).map(([n, v]) =>
         n === 'subject' && kindOf[r.class ?? ''] ? [kindOf[r.class!], v] : [n, v],
