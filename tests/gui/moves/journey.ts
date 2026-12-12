@@ -1660,6 +1660,9 @@ const parsedInProduction = (w: World) =>
     .map((r) => r.pipeline)
     .filter((p) => p.endsWith('-parse') && w.editing.pipelines.includes(p));
 
+/** The card of the Parser a capture's pipeline starts with (`src/leader/onboard.rs`). fix-schema-type adds others. */
+const CAPTURE_PARSER = '#step-parse';
+
 const declareFromProduction: Move = {
   name: 'declare-from-production',
   weight: (w) => (heartbeating(w, 'default').length && parsedInProduction(w).length ? 1 : 0),
@@ -1669,14 +1672,15 @@ const declareFromProduction: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     // The editor opens on the steps it opened last, so the Parser may be open already.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     // At its start: on a narrow page the step's controls, arriving on hover, cover the head's middle.
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const suggested = page.getByRole('group', { name: 'Suggested fields' });
+    const suggested = step.getByRole('group', { name: 'Suggested fields' });
     // Shown once a worker's heartbeat has carried what the parser read to the leader. Suggesting again reads again.
     await expect(async () => {
-      await page.getByRole('button', { name: 'Suggest fields' }).click();
+      await step.getByRole('button', { name: 'Suggest fields' }).click();
       await expect(suggested).toContainText('production', { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
     const offered = suggested
@@ -1728,12 +1732,13 @@ const writeInto: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     // The step's head: once records show, each field's step glyph names the step too.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const box = page.getByRole('textbox', { name: 'write into' });
+    const box = step.getByRole('textbox', { name: 'write into' });
     // Advanced is open where it holds something set.
-    if (!(await box.isVisible())) await page.getByRole('button', { name: /^Advanced/ }).click();
+    if (!(await box.isVisible())) await step.getByRole('button', { name: /^Advanced/ }).click();
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
@@ -1741,17 +1746,16 @@ const writeInto: Move = {
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
-    const written: string[] = [];
+    const written: (string | undefined)[] = [];
     for (const scope of ['shared', 'default']) {
       const res = await truth.get(
         `/api/areas/${scope}?branch=${encodeURIComponent(world.branch!)}`,
       );
       for (const p of res.config.pipelines as {
         name: string;
-        steps: { type: string; into: string }[];
+        steps: { id: string; into: string }[];
       }[])
-        if (p.name === pipeline)
-          for (const step of p.steps) if (step.type === 'parser') written.push(step.into);
+        if (p.name === pipeline) written.push(p.steps.find((s) => s.id === 'parse')?.into);
     }
     expect(written, `${pipeline} writes into ${into}`).toEqual([into]);
     return `parse "${pipeline}" into ${into === '$' ? 'the record' : into}`;
@@ -2244,15 +2248,22 @@ const produceSchema: Move = {
   },
 };
 
-/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts), makes a
- * schema with the id `id` from the built-in ECS release, and saves it, naming a branch if the GUI asks for one. */
-async function newSchemaFrom(j: Journey, named: string, id: string, listed: string[]) {
+/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts) in `on`,
+ * as a page shows every destination's picker at once, makes a schema with the id `id` from the built-in ECS release,
+ * and saves it, naming a branch if the GUI asks for one. */
+async function newSchemaFrom(
+  j: Journey,
+  on: Page | Locator,
+  named: string,
+  id: string,
+  listed: string[],
+) {
   const { page } = j;
   // A picker with no schema left to offer is the New schema button alone, under the picker's name. Until the
   // schemas load it is the button whatever is left, so which it settles on comes from the branch.
   if (j.world.editing.schemas.some((s) => !listed.includes(s))) {
-    await page.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
-  } else await page.getByRole('button', { name: named }).click();
+    await on.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
+  } else await on.getByRole('button', { name: named }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'ECS', exact: true }).click();
   await dialog.getByLabel('id', { exact: true }).fill(id);
@@ -2283,6 +2294,7 @@ const makeSchemaInPlace: Move = {
       const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
       await newSchemaFrom(
         j,
+        page,
         'Add a schema it produces',
         id,
         produced.map((ps) => ps.slice(pipeline.length + 1)),
@@ -2299,7 +2311,8 @@ const makeSchemaInPlace: Move = {
     const accepts = before.config.destinations.find(
       (d: { id: string }) => d.id === destination,
     ).accepts;
-    await newSchemaFrom(j, 'Add a schema it accepts', id, accepts ?? []);
+    const card = page.locator(`#destination-${destination}`);
+    await newSchemaFrom(j, card, 'Add a schema it accepts', id, accepts ?? []);
     await save(j, unsaved(page));
     await editingIsSaved(j);
     const saved = await savedOn(j, 'destinations', destination);
@@ -3316,6 +3329,8 @@ export const PROVIDER_GROUP = 'journey-people';
 export const REVIEW_GROUP = 'journey-reviewers';
 /** A group the provider puts nobody into. */
 const OTHER_GROUP = 'journey-others';
+/** A group no move gives a role, which the provider's person holds alone when they are refused. */
+const STRANGER_GROUP = 'journey-strangers';
 
 const LEVELS = ['viewer', 'editor', 'deployer'] as const;
 
@@ -3646,20 +3661,23 @@ const ssoSignIn: Move = {
   },
 };
 
-/** The provider's person is turned away while their groups give no role, and an administrator reads why. */
+/** The provider's person is turned away while their groups give no role, and an administrator reads why. They hold
+ * only a group no role is given by, so whatever roles the journey has made, nothing lets them in. */
 const refusedSignIn: Move = {
   name: 'refused-sign-in',
-  weight: (w) =>
-    w.sso && !w.refusalSeen && givenBy(w, [PROVIDER_GROUP, REVIEW_GROUP]).length === 0 ? 1 : 0,
+  weight: (w) => (w.sso && !w.refusalSeen ? 1 : 0),
   run: async (j) => {
     const { page, leader, browser, provider, world } = j;
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const groups = provider.person.groups;
+    provider.person.groups = [STRANGER_GROUP];
     try {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await theirs.getByRole('link', { name: 'Sign in with SSO' }).click();
       await expect(theirs.getByText('single sign-on refused that account')).toBeVisible();
     } finally {
+      provider.person.groups = groups;
       await context.close();
     }
     await openAdmin(page, 'Accounts');
@@ -3672,7 +3690,7 @@ const refusedSignIn: Move = {
       await expect(row).toBeVisible({ timeout: 1000 });
     }).toPass();
     await row.getByRole('button', { name: /^\d+ fields?$/ }).click();
-    await expect(row).toContainText(`${PROVIDER_GROUP}, ${REVIEW_GROUP}`);
+    await expect(row).toContainText(STRANGER_GROUP);
     world.refusalSeen = true;
     return `${provider.person.name} is refused, and the logs name their groups`;
   },
