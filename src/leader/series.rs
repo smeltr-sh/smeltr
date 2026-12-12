@@ -889,8 +889,9 @@ pub(crate) struct LogFilter<'a> {
     pub(crate) r#type: Option<&'a str>,
     pub(crate) type_exact: bool,
     pub(crate) service: Option<&'a str>,
-    /// The source, destination or pipeline the line is about, by the field that names it (`source = "orders"`).
-    pub(crate) about: Option<(&'static str, &'a str)>,
+    /// The sources, destinations and pipelines a line must be about, all of them, each by the field that names it
+    /// (`source = "orders"`).
+    pub(crate) about: Vec<(&'static str, &'a str)>,
     /// Matched anywhere in the message. Truncated at delivery, so this cannot find what was cut.
     pub(crate) message_contains: Option<&'a str>,
     pub(crate) since_ms: Option<i64>,
@@ -1661,7 +1662,7 @@ impl RegistryStore {
         }
         // A line names what it is about among its fields; a line a shared client logs names each source it serves.
         // The pair is found in the column's text as `record_logs` wrote it, so no row is parsed.
-        if let Some((field, id)) = filter.about {
+        for &(field, id) in &filter.about {
             sql.push_str(" AND instr(fields_json, ?) > 0");
             let pair = (field, crate::heartbeat::FieldValueDto::Str(id.to_string()));
             args.push(Box::new(serde_json::to_string(&pair).expect("a name and a string")));
@@ -2941,9 +2942,12 @@ pub(crate) struct LogsQuery {
     r#type: Option<String>,
     type_exact: bool,
     service: Option<String>,
-    /// The object whose lines are asked for, by the id its author gave it. At most one object is asked for.
+    /// The source whose lines are asked for, by the id its author gave it. A line is returned only when it is about
+    /// every source, destination and pipeline asked for.
     source: Option<String>,
+    /// The destination whose lines are asked for, by the id its author gave it.
     destination: Option<String>,
+    /// The pipeline whose lines are asked for, by the id its author gave it.
     pipeline: Option<String>,
     /// Matched anywhere in the message.
     q: Option<String>,
@@ -3083,7 +3087,8 @@ pub(crate) async fn get_logs(
                     ("pipeline", &query.pipeline),
                 ]
                 .into_iter()
-                .find_map(|(field, id)| Some((field, id.as_deref()?))),
+                .filter_map(|(field, id)| Some((field, id.as_deref()?)))
+                .collect(),
                 message_contains: query.q.as_deref(),
                 since_ms: query.since_millis,
                 until_ms: query.until_millis,
@@ -4084,7 +4089,7 @@ mod tests {
         store.record_logs("w-1", 7, Some("west"), &lines_of).unwrap();
         let about = |field, id| {
             let filter = LogFilter {
-                about: Some((field, id)),
+                about: vec![(field, id)],
                 ..Default::default()
             };
             lines(&store.logs(&filter, 10).unwrap())
@@ -4097,6 +4102,15 @@ mod tests {
         assert_eq!(about("source", "payments"), vec!["sources.rebalance_failed"]);
         assert!(about("pipeline", "orders").is_empty());
         assert!(about("destination", "order").is_empty(), "a name is matched whole");
+        let both = LogFilter {
+            about: vec![("source", "orders"), ("source", "payments")],
+            ..Default::default()
+        };
+        assert_eq!(
+            lines(&store.logs(&both, 10).unwrap()),
+            vec!["sources.rebalance_failed"],
+            "every object named"
+        );
         assert_eq!(about("destination", r#"say "hi""#), vec!["destinations.quoted"]);
     }
 

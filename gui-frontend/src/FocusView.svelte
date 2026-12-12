@@ -468,7 +468,7 @@
       href={logsHash({
         levels: [],
         group: node.group,
-        object: { kind: node.kind, id: node.authorId },
+        [node.kind]: node.authorId,
       })}
       title="Logs of {node.name}"><LogsIcon /></a
     >

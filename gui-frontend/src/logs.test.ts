@@ -47,7 +47,7 @@ describe('toHash', () => {
       type: 'poll',
       typeExact: true,
       service: 'kafka',
-      object: { kind: 'destination' as const, id: 'iceberg-1' },
+      destination: 'iceberg-1',
       q: '100%',
     };
     const route = parseRoute(toHash(filters));
@@ -173,7 +173,7 @@ describe('the search box text', () => {
       fromText('destination:iceberg-1 group:west type:commit refused twice', ['error']),
     ).toEqual({
       levels: ['error'],
-      object: { kind: 'destination', id: 'iceberg-1' },
+      destination: 'iceberg-1',
       group: 'west',
       type: 'commit',
       typeExact: true,
@@ -198,7 +198,7 @@ describe('the search box text', () => {
     const text = 'pipeline:"Order Events" failed';
     expect(fromText(text, [])).toEqual({
       levels: [],
-      object: { kind: 'pipeline', id: 'Order Events' },
+      pipeline: 'Order Events',
       q: 'failed',
     });
     expect(toText(fromText(text, []))).toBe(text);

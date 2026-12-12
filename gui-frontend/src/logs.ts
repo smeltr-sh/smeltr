@@ -22,9 +22,11 @@ export type Filters = {
   type?: string;
   typeExact?: boolean;
   service?: string;
-  /** The source, destination or pipeline a line is about, by the id its
-   * author gave it: what a map panel's Logs link asks for. */
-  object?: { kind: MapNodeKind; id: string };
+  // The source, pipeline and destination a line must be about, each by the id its author gave it;
+  // a map panel's Logs link sets one of them.
+  source?: string;
+  pipeline?: string;
+  destination?: string;
   q?: string;
   /** The pager's position: rows below/above this id
    * (`LogsResponseDto.nextBefore` / `.nextAfter`). Carried like a filter, in
@@ -35,6 +37,19 @@ export type Filters = {
 
 export const NO_FILTERS: Filters = { levels: [] };
 
+/** The search box's terms, in the map search's `field:value` form (`mapTerms.ts`). What no term
+ * names is searched for in the message. */
+const TERMS = [
+  'worker',
+  'group',
+  'source',
+  'pipeline',
+  'destination',
+  'class',
+  'type',
+  'service',
+] as const;
+
 /** These filters as query parameters. One builder, so the hash a reader
  * copies and the request the screen makes cannot drift apart. */
 function params(f: Filters): URLSearchParams {
@@ -42,18 +57,11 @@ function params(f: Filters): URLSearchParams {
   // One comma-separated key, not a repeated one: the leader decodes its
   // query with `serde_urlencoded`, which refuses a repeated key outright.
   if (f.levels.length > 0) params.set('level', f.levels.join(','));
-  for (const [name, value] of [
-    ['worker', f.worker],
-    ['group', f.group],
-    ['class', f.class],
-    ['type', f.type],
-    ['service', f.service],
-    ['q', f.q],
-  ] as const) {
+  for (const name of [...TERMS, 'q'] as const) {
+    const value = f[name];
     if (value) params.set(name, value);
   }
   if (f.type && f.typeExact) params.set('typeExact', 'true');
-  if (f.object) params.set(f.object.kind, f.object.id);
   for (const [name, value] of [
     ['before', f.before],
     ['after', f.after],
@@ -97,10 +105,7 @@ export function toggleLevel(levels: string[], level: string): string[] {
 /** True when anything is narrowed, which is what decides whether a "clear"
  * control has something to do. */
 export function isFiltered(f: Filters): boolean {
-  return (
-    f.levels.length > 0 ||
-    Boolean(f.worker || f.group || f.class || f.type || f.service || f.object || f.q)
-  );
+  return f.levels.length > 0 || Boolean(TERMS.some((t) => f[t]) || f.q);
 }
 
 /** One field of a row, flattened for display from the delivered
@@ -129,33 +134,10 @@ export function wasTruncated(message: string, messageLimit: number): boolean {
   return message.length >= messageLimit;
 }
 
-/** The search box's terms, in the map search's `field:value` form (`mapTerms.ts`). What no term
- * names is searched for in the message. */
-const TERMS = [
-  'worker',
-  'group',
-  'source',
-  'pipeline',
-  'destination',
-  'class',
-  'type',
-  'service',
-] as const;
-type TermField = (typeof TERMS)[number];
-
 /** `f` as the text of the search box: a term for each narrowing, then the message search. */
 export function toText(f: Filters): string {
-  const terms: [TermField, string | undefined][] = [
-    ['worker', f.worker],
-    ['group', f.group],
-    [f.object?.kind ?? 'source', f.object?.id],
-    ['class', f.class],
-    ['type', f.type],
-    ['service', f.service],
-  ];
-  return [...terms.filter(([, v]) => v).map(([k, v]) => `${k}:${quoted(v!)}`), f.q ?? '']
-    .join(' ')
-    .trim();
+  const terms = TERMS.flatMap((t) => (f[t] ? [`${t}:${quoted(f[t])}`] : []));
+  return [...terms, f.q ?? ''].join(' ').trim();
 }
 
 /** The search box's text as filters, with `levels` kept from the level chips. */
@@ -166,8 +148,6 @@ export function fromText(text: string, levels: string[]): Filters {
     const term = TERMS.find((t) => t === field);
     if (!term || !value) {
       words.push(field === null ? value : `${field}:${value}`);
-    } else if (term === 'source' || term === 'pipeline' || term === 'destination') {
-      f.object = { kind: term, id: value };
     } else if (term === 'type') {
       f.type = value;
       f.typeExact = true;

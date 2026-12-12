@@ -290,7 +290,7 @@
                   onclick={() =>
                     go({
                       ...resetCursor(filters),
-                      object: { kind: o.name as MapNodeKind, id: o.value },
+                      [o.name]: o.value,
                     })}
                 >
                   {o.value}
