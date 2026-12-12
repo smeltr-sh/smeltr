@@ -854,7 +854,8 @@ mod tests {
         )
     }
 
-    /// Iceberg names each partition field once, and makes one of a transform of a column, so a save refuses a second.
+    /// A partition field name appears once in a spec, and so does a transform of a column, so a save refuses a second of
+    /// either.
     #[test]
     fn an_iceberg_partition_field_is_named_and_made_once() {
         let iceberg =
@@ -863,11 +864,11 @@ mod tests {
         for (partition_by, refused) in [
             (
                 r#"["a", "a as b"]"#,
-                r#"two `partition by` terms that partition by what "a as b" does"#,
+                r#"two `partition by` terms that apply the same transform to column "a""#,
             ),
             (
                 r#"["a as b", "bucket(4, a) as b"]"#,
-                r#"two `partition by` terms naming the partition field "b""#,
+                r#"two `partition by` terms naming the same partition field "b""#,
             ),
         ] {
             let Err(e) = load_str(&partitioned(iceberg, partition_by)) else {

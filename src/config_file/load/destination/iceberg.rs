@@ -193,16 +193,17 @@ impl DestinationSpec for IcebergDestinationDto {
                 Err(why) => errors
                     .at("partitionBy")
                     .push(format!("{what} has a `partition by` term it cannot read: {why}")),
-                // Iceberg names each partition field once, and makes one of a transform of a column: a catalog
-                // refuses to create a table with a second.
+                // A partition field name appears once in a spec, and so does a transform of a column: a catalog
+                // refuses to create a table with a second of either.
                 Ok((transform, path, name)) => {
                     if !names.insert(name.clone()) {
                         errors.at("partitionBy").push(format!(
-                            "{what} has two `partition by` terms naming the partition field {name:?}; keep one"
+                            "{what} has two `partition by` terms naming the same partition field {name:?}; keep one"
                         ));
-                    } else if !fields.insert((transform, path)) {
+                    } else if !fields.insert((transform, path.clone())) {
                         errors.at("partitionBy").push(format!(
-                            "{what} has two `partition by` terms that partition by what {term:?} does; keep one"
+                            "{what} has two `partition by` terms that apply the same transform to column {:?}; keep one",
+                            path.join(".")
                         ));
                     }
                 }

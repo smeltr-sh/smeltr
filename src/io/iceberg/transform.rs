@@ -30,13 +30,13 @@ use crate::plan::config::OtherKeys;
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
 /// One `partitionBy` term: `ts`, `day(ts)`, `bucket(16, id)`, `truncate(4, name)`, each optionally named, as
-/// `day(@timestamp) as event_day`. A nested column is named by its path, `http.host`. Gives the transform, the
-/// column's path and the partition field's name. Err says what the term should look like.
+/// `day(@timestamp) as event_day`. A nested column is named by its path, `http.host`. Returns the transform, the
+/// column's path and the partition field's name; `Err` says what the term should look like.
 pub fn partition_term(term: &str) -> Result<(Transform, Vec<String>, String), String> {
     let refused = || {
         format!(
-            "{term:?} is no partition term: write a column, or year, month, day or hour of one (day(ts)), or \
-             bucket(n, column) or truncate(width, column), optionally followed by as and a name (day(ts) as ts_day)"
+            "{term:?} is not a partition term. Write a column; year, month, day or hour of a column, as day(ts); \
+             bucket(n, column) or truncate(width, column). Each may end in `as` and a name, as in day(ts) as ts_day"
         )
     };
     let (term, name) = match term.rsplit_once(" as ") {

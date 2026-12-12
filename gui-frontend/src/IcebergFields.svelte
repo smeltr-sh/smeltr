@@ -176,8 +176,8 @@
       {#snippet help()}
         How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
         <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
-        <code>truncate(width, column)</code>. Add <code>as name</code> to name the partition field,
-        which the table's folders show: <code>day(@timestamp) as event_day</code> writes to
+        <code>truncate(width, column)</code>. Add <code>as name</code> to name the partition field;
+        the table's folders show that name: <code>day(@timestamp) as event_day</code> writes to
         <code>event_day=2026-12-12/</code>. A table that exists keeps its own. Default none: an
         unpartitioned table.
       {/snippet}

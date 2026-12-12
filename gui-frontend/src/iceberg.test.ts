@@ -71,7 +71,7 @@ describe('an Iceberg destination', () => {
       expect(partitionRefusal(term)).toBeUndefined();
     const bad = ['', 'day()', 'bucket(0, id)', 'bucket(id)', 'week(ts)', 'day(ts', 'a..b'];
     for (const term of [...bad, 'day(ts) as ', ' as ts_day'])
-      expect(partitionRefusal(term)).toMatch(/no partition term/);
+      expect(partitionRefusal(term)).toMatch(/not a partition term/);
   });
 
   it('needs a region to sign for when the catalog address names none', () => {
