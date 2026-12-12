@@ -753,8 +753,8 @@ mod tests {
         }
     }
 
-    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
-    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term cannot be applied to the
+    /// record: a field it lacks, a transform that does not fit the field's type, or a name that is another column's.
     #[test]
     fn a_table_is_partitioned_by_what_its_record_holds() {
         let iceberg =
@@ -768,6 +768,12 @@ mod tests {
                 Some("`partition by` names missing, which the record lacks"),
             ),
             (iceberg, r#"["day(a)"]"#, Some("`partition by` term \"day(a)\"")),
+            (iceberg, r#"["a as a", "bucket(4, a) as b"]"#, None),
+            (
+                iceberg,
+                r#"["bucket(4, a) as a"]"#,
+                Some("`partition by` term \"bucket(4, a) as a\": a is a column of the record"),
+            ),
             (delta, r#"["a"]"#, None),
             (
                 delta,

@@ -465,6 +465,13 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
                 ));
             };
             result_type(&transform, source_type).map_err(|e| format!("`partition by` term {term:?}: {e}"))?;
+            // Iceberg lets a partition field take a column's name only when the field is that column's identity.
+            let named: Vec<String> = name.split('.').map(str::to_string).collect();
+            if column_id(&schema.fields, &named).is_some_and(|id| id != source || transform != Transform::Identity) {
+                return Err(format!(
+                    "`partition by` term {term:?}: {name} is a column of the record; give the partition field another name with `as`"
+                ));
+            }
             Ok(PartitionField {
                 name,
                 transform,

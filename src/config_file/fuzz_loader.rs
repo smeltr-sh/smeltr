@@ -255,7 +255,7 @@ pub(crate) fn table_bundle(dest: &Value, routed: bool) -> String {
     let mut file = parse(super::test_fixtures::example_json());
     file["destinations"].as_array_mut().unwrap().push(dest.clone());
     if routed {
-        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.ts_day = "d"; $.id = 1; $.name = "n";
+        let body = r#"$.host = "h"; $.day = "d"; $.region = "r"; $.ts = now(); $.id = 1; $.name = "n";
                       $.http.host = "h"; $.event.ts = now();"#;
         file["pipelines"]
             .as_array_mut()

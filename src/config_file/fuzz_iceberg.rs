@@ -112,7 +112,6 @@ const TERMS: &[(&str, bool, &str, &str)] = &[
     ("host", false, "host", "host"),
     (" host ", false, "host", "host"),
     ("day(ts)", false, "ts_day", "day(ts)"),
-    ("ts_day", false, "ts_day", "ts_day"),
     ("hour( ts )", false, "ts_hour", "hour(ts)"),
     ("bucket(16, id)", false, "id_bucket", "bucket16(id)"),
     ("bucket(8,id)", false, "id_bucket", "bucket8(id)"),
