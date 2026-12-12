@@ -288,7 +288,7 @@
           <option value={k}>{k}</option>
         {/each}
       </select>
-      <input name="object" placeholder="name" value={filters.object?.id ?? ''} oninput={onType} />
+      <input name="object" placeholder="id" value={filters.object?.id ?? ''} oninput={onType} />
       <input name="q" placeholder="in the message" value={filters.q ?? ''} oninput={onType} />
       <button type="submit">Search</button>
       {#if isFiltered(filters)}
