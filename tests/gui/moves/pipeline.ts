@@ -88,7 +88,7 @@ export type Model = {
   erred: Set<string>;
   /** The steps the last save named as not compiling, whose errors the editor shows in place of the preview's until the
    * next save. */
-  named: string[] | null;
+  saveNamed: string[] | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -113,7 +113,7 @@ export function newModel(): Model {
     saved: [],
     open: new Map(),
     erred: new Set(),
-    named: null,
+    saveNamed: null,
     made: 0,
     sampled: false,
     paused: null,
@@ -586,7 +586,7 @@ const save: Move = {
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
-    model.named = broken ? brokenSteps(model) : null;
+    model.saveNamed = broken ? brokenSteps(model) : null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
     return broken ? `save, which names ${broken}, which does not compile` : 'save';
   },
@@ -615,7 +615,7 @@ const reload: Move = {
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.named = null;
+    j.model.saveNamed = null;
     return 'reload';
   },
 };
@@ -630,7 +630,7 @@ const leaveAndReturn: Move = {
     // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.named = null;
+    j.model.saveNamed = null;
     return 'leave the editor and come back';
   },
 };
@@ -875,11 +875,11 @@ const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-
 
 /** Notes the cards errors open: each step the standing save named, or else each that does not compile, whose
  * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
- * `before`, and after one that brings the preview's answer anew, which a save's that named steps stand in for. */
+ * `before`, and after one that brings the preview's answer anew, which the errors a save named stand in for. */
 export function noteErrors(model: Model, move: string, before: string) {
   const changed = JSON.stringify(model.editing) !== before;
-  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.named))) return;
-  for (const id of model.named ?? brokenSteps(model)) model.erred.add(id);
+  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.saveNamed))) return;
+  for (const id of model.saveNamed ?? brokenSteps(model)) model.erred.add(id);
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and
