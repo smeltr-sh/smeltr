@@ -1729,13 +1729,20 @@ const writeInto: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     // The step's head: once records show, each field's step glyph names the step too. The capture's Parser is the
-    // first step; fix-schema-type adds others after it.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ }).first();
+    // first step; fix-schema-type adds others after it, so the move holds to that step's card.
+    const head = /^Parser .*as JSON/;
+    const id = await page
+      .locator('.card')
+      .filter({ has: page.getByRole('button', { name: head }) })
+      .first()
+      .getAttribute('id');
+    const step = page.locator(`[id="${id}"]`);
+    const parser = step.getByRole('button', { name: head });
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const box = page.getByRole('textbox', { name: 'write into' });
+    const box = step.getByRole('textbox', { name: 'write into' });
     // Advanced is open where it holds something set.
-    if (!(await box.isVisible())) await page.getByRole('button', { name: /^Advanced/ }).click();
+    if (!(await box.isVisible())) await step.getByRole('button', { name: /^Advanced/ }).click();
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
