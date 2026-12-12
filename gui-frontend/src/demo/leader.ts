@@ -50,7 +50,6 @@ export interface Pool {
 }
 type Bundle = Record<string, unknown> & {
   pipelines?: { id: string; steps?: unknown[]; produces?: string[] }[];
-  destinations?: { accepts?: string[] }[];
   schemas?: { id: string }[];
 };
 
@@ -1477,13 +1476,10 @@ export class DemoLeader {
         bareError(`there is no sample ${JSON.stringify(req.sample)} on this branch`),
       ]);
     }
-    // The leader adds the schemas the branch holds that the config names, in `produces` or `accepts`, and does not
+    // The leader adds the schemas the branch holds that the config's pipelines produce and the config does not
     // declare, as `with_branch_schemas` does. The editor declares none.
     const config: Bundle = JSON.parse(req.config);
-    const named = new Set([
-      ...(config.pipelines ?? []).flatMap((p) => p.produces ?? []),
-      ...(config.destinations ?? []).flatMap((d) => d.accepts ?? []),
-    ]);
+    const named = new Set((config.pipelines ?? []).flatMap((p) => p.produces ?? []));
     for (const s of config.schemas ?? []) named.delete(s.id);
     const branchHolds = branch.bundles[scope]?.schemas ?? [];
     config.schemas = [...(config.schemas ?? []), ...branchHolds.filter((s) => named.has(s.id))];

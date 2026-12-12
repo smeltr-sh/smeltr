@@ -90,8 +90,8 @@ have. A field may say how it maps in Elasticsearch, a piece of mapping laid
 over the one its type has; its `type` is checked at save to be one a value of
 the field's type can be indexed as, and its other parameters are
 Elasticsearch's to check. A pipeline
-names the schemas it produces, and a destination may name the schemas it
-accepts. Both are checked at save to name a schema the group can see. The
+names the schemas it produces, and each is checked at save to name a schema the
+group can see. The
 pipeline editor exports a pipeline's Elasticsearch mapping with each field's
 mapping taken from the schemas the pipeline produces, when every one that names
 the field agrees and the type the pipeline writes can be indexed as it.
@@ -104,9 +104,7 @@ reader takes comes in that way.
 ```mermaid
 flowchart LR
   S[the bundle's schemas] --> P[pipeline produces]
-  S --> D[destination accepts]
   P --> F{records fit?}
-  D --> F
   F -- no --> W[finding: editor, review, deployed commit]
 ```
 
@@ -127,8 +125,7 @@ so a standard's recommended fields inside an object are asked for only where a
 record has that object. A field several schemas name is a misfit only where every
 one of them says so, a field one requires is missing only where every schema
 the pipeline produces requires it, and a field is recommended where every one
-of them requires or recommends it. A route delivering to a destination whose
-accepts names none of what its pipeline produces is a finding of the same kind.
+of them requires or recommends it.
 
 ## Groups and `shared/`
 
@@ -186,7 +183,7 @@ pipelines it calls, however deep, the lookup tables they read, the grok
 patterns they name, however deep, the schemas they produce, and the tests that
 lock any of them, with the samples those tests run over. With routes included, the export adds each
 route that runs the pipeline, its source, the destinations it delivers to and
-those their refusals go to, and the schemas those destinations accept. The exporter can leave out any of these, the
+those their refusals go to. The exporter can leave out any of these, the
 pipeline itself included; a sample goes with the tests that read it. The
 group's own settings stay behind: its exception answers, what only they
 deliver to, and its name. The importing group runs under its own. A lookup file

@@ -108,7 +108,6 @@ impl<'a> Moving<'a> {
         for d in &f.destinations {
             let by = || (Part::Destination, d.id.clone());
             linked(&links.refusals, &d.id).for_each(|r| add(by(), Part::Destination, r, "delivers to"));
-            d.accepts.iter().for_each(|s| add(by(), Part::Schema, s, "accepts"));
         }
         for g in &f.grok_patterns {
             linked(&links.pattern_names, &g.id)

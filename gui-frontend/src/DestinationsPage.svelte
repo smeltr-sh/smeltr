@@ -18,7 +18,6 @@
   import ExceptionsFold from './ExceptionsFold.svelte';
   import { BUILT_IN, lay, overrideCount, problems } from './exceptions';
   import DestinationFields from './DestinationFields.svelte';
-  import SchemaChips from './SchemaChips.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
   import {
@@ -31,7 +30,6 @@
     type FileConfigDto,
     type PipelineDto,
     type RouteDto,
-    type SchemaDto,
     type SecretDto,
   } from './api';
   import { holdsSomewhere, mayCapture } from './access';
@@ -59,17 +57,6 @@
   let routes: RouteDto[] = $state([]);
   let pipelines: PipelineDto[] = $state([]);
   let shared = $state<FileConfigDto | null>(null);
-  /** What an accepts list may name beside the built-ins. */
-  let ownSchemas: SchemaDto[] = $state([]);
-  let sharedSchemas: SchemaDto[] = $state([]);
-  /** The scope's bundle as the leader reads it, which a schema import's pipeline runs in. */
-  let ownConfig: FileConfigDto | null = $state.raw(null);
-  function made(schema: SchemaDto, commit: string | null) {
-    ownSchemas.push(schema);
-    // The schema's save moved the branch past what the page read, so the page's own save is made against the
-    // branch as it now is.
-    editor.readAtCommit = commit;
-  }
   let all = $derived([...destinations, ...sharedDestinations]);
   let refusals = $derived(
     problems(
@@ -103,8 +90,6 @@
       group = config.exceptions;
       routes = config.routes;
       pipelines = config.pipelines;
-      ownSchemas = config.schemas ?? [];
-      ownConfig = config;
       await loadShared();
     },
   });
@@ -113,7 +98,6 @@
   async function loadShared() {
     shared = await sharedConfig();
     sharedDestinations = shared ? shared.destinations : [];
-    sharedSchemas = shared?.schemas ?? [];
   }
 
   void editor.load();
@@ -226,26 +210,6 @@
             <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
           </div>
           <DestinationFields {destination} {secrets} {kafka} />
-          <Field field="accepts" label="accepts">
-            {#snippet help()}
-              A pipeline sending here should produce one of these schemas. Review says where one
-              does not; nothing blocks it. Left empty, any pipeline may send here.
-            {/snippet}
-            <div class="accepts">
-              <SchemaChips
-                bind:ids={
-                  () => destination.accepts ?? [],
-                  (ids) => (destination.accepts = ids.length > 0 ? ids : undefined)
-                }
-                shared={sharedSchemas}
-                own={ownSchemas}
-                config={ownConfig}
-                importers={pipelines.map((p) => ({ id: p.id, name: p.name }))}
-                adding="Add a schema it accepts"
-                onmade={made}
-              />
-            </div>
-          </Field>
           <ExceptionsFold
             bind:value={destination.exceptions}
             name={destination.id}
@@ -345,12 +309,5 @@
 
   input {
     font-family: var(--mono);
-  }
-
-  .accepts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-    align-items: center;
   }
 </style>
