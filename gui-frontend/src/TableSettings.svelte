@@ -25,7 +25,6 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import Advanced from './Advanced.svelte';
   import Field from './Field.svelte';
   import OtherKeysField from './OtherKeysField.svelte';
   import Toggle from './Toggle.svelte';
@@ -43,30 +42,26 @@
   } = $props();
 </script>
 
-<Advanced label="Table" modified={tableModified(d)} errors={partitionError ? 1 : 0}>
-  {@render children()}
-  <OtherKeysField value={d} />
-  <Field optional field="autoCreate" label="auto-create">
-    {#snippet help()}
-      Creates the table from the route's record when the table does not exist. When off, the
-      destination refuses to start until the table exists.
-    {/snippet}
-    <Toggle
-      bind:checked={() => d.autoCreate !== false, (on) => (d.autoCreate = on ? undefined : false)}
-      ariaLabel="auto-create"
-    />
-  </Field>
-  <Field optional field="evolveSchema" label="evolve schema">
-    {#snippet help()}
-      Adds a column to the table for each field of the record that the table lacks. When off, the
-      table's columns are never changed, and the destination refuses to start while the record has a
-      field the table lacks.
-    {/snippet}
-    <Toggle
-      bind:checked={
-        () => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)
-      }
-      ariaLabel="evolve schema"
-    />
-  </Field>
-</Advanced>
+{@render children()}
+<OtherKeysField value={d} />
+<Field optional field="autoCreate" label="auto-create">
+  {#snippet help()}
+    Creates the table from the route's record when the table does not exist. When off, the
+    destination refuses to start until the table exists.
+  {/snippet}
+  <Toggle
+    bind:checked={() => d.autoCreate !== false, (on) => (d.autoCreate = on ? undefined : false)}
+    ariaLabel="auto-create"
+  />
+</Field>
+<Field optional field="evolveSchema" label="evolve schema">
+  {#snippet help()}
+    Adds a column to the table for each field of the record that the table lacks. When off, the
+    table's columns are never changed, and the destination refuses to start while the record has a
+    field the table lacks.
+  {/snippet}
+  <Toggle
+    bind:checked={() => d.evolveSchema !== false, (on) => (d.evolveSchema = on ? undefined : false)}
+    ariaLabel="evolve schema"
+  />
+</Field>
