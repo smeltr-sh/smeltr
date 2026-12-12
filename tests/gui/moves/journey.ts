@@ -3329,6 +3329,8 @@ export const PROVIDER_GROUP = 'journey-people';
 export const REVIEW_GROUP = 'journey-reviewers';
 /** A group the provider puts nobody into. */
 const OTHER_GROUP = 'journey-others';
+/** A group no move gives a role, which the provider's person holds alone when they are refused. */
+const STRANGER_GROUP = 'journey-strangers';
 
 const LEVELS = ['viewer', 'editor', 'deployer'] as const;
 
@@ -3659,20 +3661,23 @@ const ssoSignIn: Move = {
   },
 };
 
-/** The provider's person is turned away while their groups give no role, and an administrator reads why. */
+/** The provider's person is turned away while their groups give no role, and an administrator reads why. They hold
+ * only a group no role is given by, so whatever roles the journey has made, nothing lets them in. */
 const refusedSignIn: Move = {
   name: 'refused-sign-in',
-  weight: (w) =>
-    w.sso && !w.refusalSeen && givenBy(w, [PROVIDER_GROUP, REVIEW_GROUP]).length === 0 ? 1 : 0,
+  weight: (w) => (w.sso && !w.refusalSeen ? 1 : 0),
   run: async (j) => {
     const { page, leader, browser, provider, world } = j;
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const groups = provider.person.groups;
+    provider.person.groups = [STRANGER_GROUP];
     try {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await theirs.getByRole('link', { name: 'Sign in with SSO' }).click();
       await expect(theirs.getByText('single sign-on refused that account')).toBeVisible();
     } finally {
+      provider.person.groups = groups;
       await context.close();
     }
     await openAdmin(page, 'Accounts');
@@ -3685,7 +3690,7 @@ const refusedSignIn: Move = {
       await expect(row).toBeVisible({ timeout: 1000 });
     }).toPass();
     await row.getByRole('button', { name: /^\d+ fields?$/ }).click();
-    await expect(row).toContainText(`${PROVIDER_GROUP}, ${REVIEW_GROUP}`);
+    await expect(row).toContainText(STRANGER_GROUP);
     world.refusalSeen = true;
     return `${provider.person.name} is refused, and the logs name their groups`;
   },
