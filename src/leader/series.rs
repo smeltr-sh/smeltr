@@ -1724,11 +1724,11 @@ impl RegistryStore {
         Ok(rows)
     }
 
-    /// The latest row each worker logged of each class and type about each subject (the first of its `source`,
-    /// `destination`, `pipeline` and `subject` fields, or none) at one of `levels`, within `[since_ms, until_ms]` --
-    /// one entry per (worker, class, type, subject), not one per row. Per subject because one worker can log one line about two destinations, and each is told on its own
-    /// warning. `worker_logged_warnings` wants one warning per worker, class and type,
-    /// so it does the grouping here rather than paging through every qualifying row itself: a page walk needs a
+    /// The latest row each worker logged of each class and type about each subject (whichever of its `source`,
+    /// `destination`, `pipeline` or `subject` fields the line carries first, or none) at one of `levels`, within
+    /// `[since_ms, until_ms]` -- one entry per (worker, class, type, subject), not one per row. Per subject because
+    /// one worker can log one line about two destinations, and each is told on its own warning.
+    /// `worker_logged_warnings` wants one warning per worker, class and type, so it does the grouping here rather than paging through every qualifying row itself: a page walk needs a
     /// cap on how many pages to read, and any cap short of the whole table can let a noisy worker's rows fill it
     /// before the scan reaches an older, quieter one's own inside the same window. A single query has no such cap
     /// to pick -- it reads the window once, whatever the table holds, and groups as it goes.
