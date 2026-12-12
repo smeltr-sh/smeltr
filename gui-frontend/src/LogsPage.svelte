@@ -179,7 +179,11 @@
   let items = $derived.by(() => {
     const typing = text.endsWith(' ') ? '' : (text.split(/\s+/).pop() ?? '').toLowerCase();
     const all = [
-      ...[...known].map(([value, group]) => ({ section: 'Objects', value, detail: group })),
+      ...[...known].map(([value, group]) => ({
+        section: 'Objects',
+        value,
+        detail: groupOptions.find((g) => g.id === group)?.name ?? group,
+      })),
       ...workerOptions.map((w) => ({
         section: 'Workers',
         value: `worker:${w.workerId}`,
@@ -281,7 +285,7 @@
           onpick={pick}
           id="logs-suggestion"
           label="Search the logs"
-          placeholder="Search"
+          placeholder="Search the messages"
           mono
         >
           {#snippet option(s)}
@@ -290,9 +294,6 @@
           {/snippet}
         </SearchBox>
       </div>
-      {#if isFiltered(filters)}
-        <button type="button" onclick={() => go({ levels: filters.levels })}>Clear</button>
-      {/if}
     </form>
   </div>
 
