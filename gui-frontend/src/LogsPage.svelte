@@ -286,7 +286,7 @@
         {/each}
       </select>
       {#each narrowed(filters) as n (n.label)}
-        <RemovableChip removeLabel="Remove the {n.value} filter" onremove={() => go(n.without)}
+        <RemovableChip removeLabel="Remove the {n.label} {n.value} filter" onremove={() => go(n.without)}
           >{n.label}&nbsp;<b class="mono">{n.value}</b></RemovableChip
         >
       {/each}
@@ -341,6 +341,7 @@
                 </button>
               {:else}
                 {#if row.class}
+                  <span class="dim">class</span>
                   <button
                     type="button"
                     class="link"
