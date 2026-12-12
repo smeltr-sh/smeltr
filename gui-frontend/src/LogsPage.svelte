@@ -162,16 +162,34 @@
     return {
       levels: filters.levels,
       worker: text('worker'),
-      // One object's logs come from its own group, so the group goes with the object.
-      group: filters.object ? filters.group : text('group'),
-      class: text('class'),
-      type: text('type'),
+      group: text('group'),
+      class: filters.class,
       // Whole only while the box still holds the type that was clicked.
-      ...(filters.typeExact && text('type') === filters.type && { typeExact: true }),
-      service: text('service'),
+      type: filters.type,
+      typeExact: filters.typeExact,
+      service: filters.service,
       object: filters.object,
       q: text('q'),
     };
+  }
+
+  /** The filters a click in a row set, each a chip that takes itself out. */
+  function narrowed(f: Filters): { label: string; value: string; without: Filters }[] {
+    const base = resetCursor(f);
+    return [
+      f.object && {
+        label: f.object.kind,
+        value: f.object.id,
+        without: { ...base, object: undefined },
+      },
+      f.class && { label: 'class', value: f.class, without: { ...base, class: undefined } },
+      f.type && {
+        label: 'type',
+        value: f.type,
+        without: { ...base, type: undefined, typeExact: undefined },
+      },
+      f.service && { label: 'service', value: f.service, without: { ...base, service: undefined } },
+    ].filter((n) => !!n);
   }
 
   let debounceHandle: ReturnType<typeof setTimeout> | undefined;
@@ -261,35 +279,17 @@
           <option value={w.workerId}>{w.workerId}{w.revoked ? ' (revoked)' : ''}</option>
         {/each}
       </select>
-      {#if filters.object}
-        <RemovableChip
-          removeLabel="Remove the {filters.object.id} filter"
-          onremove={() => go({ levels: filters.levels })}
-          >{filters.object.kind}&nbsp;<b class="mono">{filters.object.id}</b>&nbsp;<span class="dim"
-            >in worker group {groupOptions.find((g) => g.id === filters.group)?.name ?? filters.group}</span
-          ></RemovableChip
+      <select name="group" value={filters.group ?? ''} onchange={onSelect}>
+        <option value="">worker group</option>
+        {#each groupOptions as g (g.id)}
+          <option value={g.id}>{g.name}</option>
+        {/each}
+      </select>
+      {#each narrowed(filters) as n (n.label)}
+        <RemovableChip removeLabel="Remove the {n.value} filter" onremove={() => go(n.without)}
+          >{n.label}&nbsp;<b class="mono">{n.value}</b></RemovableChip
         >
-      {:else}
-        <select name="group" value={filters.group ?? ''} onchange={onSelect}>
-          <option value="">worker group</option>
-          {#each groupOptions as g (g.id)}
-            <option value={g.id}>{g.name}</option>
-          {/each}
-        </select>
-        <select name="class" value={filters.class ?? ''} onchange={onSelect}>
-          <option value="">class</option>
-          {#each withRouted(classes, filters.class) as c (c)}
-            <option value={c}>{c}</option>
-          {/each}
-        </select>
-        <input name="type" placeholder="type" value={filters.type ?? ''} oninput={onType} />
-        <select name="service" value={filters.service ?? ''} onchange={onSelect}>
-          <option value="">service</option>
-          {#each withRouted(services, filters.service) as s (s)}
-            <option value={s}>{s}</option>
-          {/each}
-        </select>
-      {/if}
+      {/each}
       <input name="q" placeholder="in the message" value={filters.q ?? ''} oninput={onType} />
       <button type="submit">Search</button>
       {#if isFiltered(filters)}
@@ -314,11 +314,7 @@
         <tr>
           <th>when</th>
           <th>level</th>
-          {#if !filters.object}
-            <th>class</th>
-            <th>type</th>
-            <th>service</th>
-          {/if}
+          <th>about</th>
           <th>message</th>
           <th>worker</th>
         </tr>
@@ -329,8 +325,21 @@
           <tr class:open={opened[row.id]}>
             <td class="mono when">{clockTime(row.atMillis)}</td>
             <td><span class="chip {row.level} on">{row.level}</span></td>
-            {#if !filters.object}
-              <td class="mono">
+            <td class="mono about">
+              {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (o.name)}
+                <span class="dim">{o.name}</span>
+                <button
+                  type="button"
+                  class="link"
+                  onclick={() =>
+                    go({
+                      ...resetCursor(filters),
+                      object: { kind: o.name as MapNodeKind, id: o.value },
+                    })}
+                >
+                  {o.value}
+                </button>
+              {:else}
                 {#if row.class}
                   <button
                     type="button"
@@ -340,48 +349,8 @@
                     {row.class}
                   </button>
                 {/if}
-                {#each detail.filter( (d) => OBJECT_KINDS.includes(d.name as MapNodeKind) ) as o (o.name)}
-                  <button
-                    type="button"
-                    class="link dim object"
-                    onclick={() =>
-                      go({
-                        ...resetCursor(filters),
-                        object: { kind: o.name as MapNodeKind, id: o.value },
-                      })}
-                  >
-                    {o.value}
-                  </button>
-                {/each}
-              </td>
-              <td class="mono type">
-                <button
-                  type="button"
-                  class="link"
-                  onclick={() =>
-                    go({
-                      ...resetCursor(filters),
-                      class: row.class ?? undefined,
-                      type: row.type,
-                      typeExact: true,
-                    })}
-                >
-                  {row.type}
-                </button>
-              </td>
-              <td class="mono">
-                {#if row.service}
-                  <button
-                    type="button"
-                    class="link"
-                    onclick={() =>
-                      go({ ...resetCursor(filters), service: row.service ?? undefined })}
-                  >
-                    {row.service}
-                  </button>
-                {/if}
-              </td>
-            {/if}
+              {/each}
+            </td>
             <td>
               {row.message}{#if wasTruncated(row.message, messageLimit)}<span
                   class="dim"
@@ -418,7 +387,7 @@
               >
                 {row.workerId}
               </button>
-              {#if row.group && !filters.object}
+              {#if row.group}
                 <button
                   type="button"
                   class="link dim"
@@ -426,9 +395,6 @@
                 >
                   {row.group}
                 </button>
-              {/if}
-              {#if row.thread && !filters.object}
-                <span class="dim">{row.thread}</span>
               {/if}
             </td>
           </tr>
@@ -507,8 +473,8 @@
   td {
     vertical-align: top;
   }
-  .object {
-    display: block;
+  .about {
+    white-space: nowrap;
   }
   .error-field {
     color: var(--error);
