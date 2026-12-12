@@ -86,8 +86,9 @@ export type Model = {
   /** The steps whose card a compile error opened: the editor keeps it open, whatever it remembers, until the card is
    * shown anew or shut. */
   erred: Set<string>;
-  /** The steps a refused save named, whose errors the editor shows in place of the preview's until the next save. */
-  refused: string[] | null;
+  /** The steps the last save named as not compiling, whose errors the editor shows in place of the preview's until the
+   * next save. */
+  saveNamed: string[] | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -112,7 +113,7 @@ export function newModel(): Model {
     saved: [],
     open: new Map(),
     erred: new Set(),
-    refused: null,
+    saveNamed: null,
     made: 0,
     sampled: false,
     paused: null,
@@ -578,19 +579,16 @@ const save: Move = {
     const broken = brokenStep(model);
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     if (broken) {
-      // The leader keeps its saved pipeline, and the editor its unsaved steps.
+      // The save lands, and the leader names what does not compile.
       const alert = page.getByRole('alert');
       await expect(alert).toBeVisible();
       await alert.locator('..').getByRole('button', { name: 'Dismiss' }).click();
-      await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
-      model.refused = brokenSteps(model);
-      return `save, refused for ${broken}, which does not compile`;
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
-    model.refused = null;
+    model.saveNamed = broken ? brokenSteps(model) : null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
-    return 'save';
+    return broken ? `save, which names ${broken}, which does not compile` : 'save';
   },
 };
 
@@ -617,7 +615,7 @@ const reload: Move = {
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.refused = null;
+    j.model.saveNamed = null;
     return 'reload';
   },
 };
@@ -632,7 +630,7 @@ const leaveAndReturn: Move = {
     // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.refused = null;
+    j.model.saveNamed = null;
     return 'leave the editor and come back';
   },
 };
@@ -875,13 +873,13 @@ const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? nul
 /** The moves that bring the steps' errors anew without changing the steps. */
 const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-sample']);
 
-/** Notes the cards errors open: each step a standing refused save named, or else each that does not compile, whose
+/** Notes the cards errors open: each step the standing save named, or else each that does not compile, whose
  * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
- * `before`, and after one that brings the preview's answer anew, which a refused save's stand in for. */
+ * `before`, and after one that brings the preview's answer anew, which the errors a save named stand in for. */
 export function noteErrors(model: Model, move: string, before: string) {
   const changed = JSON.stringify(model.editing) !== before;
-  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.refused))) return;
-  for (const id of model.refused ?? brokenSteps(model)) model.erred.add(id);
+  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.saveNamed))) return;
+  for (const id of model.saveNamed ?? brokenSteps(model)) model.erred.add(id);
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and

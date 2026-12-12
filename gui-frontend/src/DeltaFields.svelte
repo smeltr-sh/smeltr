@@ -1,15 +1,13 @@
 <!--
-  A Delta destination's form: where its table is, by its root in S3 or as a
-  Unity Catalog table, how a created one is partitioned, how its bucket is
-  signed for, and, under Advanced, where the bucket is reached and the
-  delivery limits. Mutates `value` in place; the
-  page's Save commits.
+  A Delta destination's form: where its table is, by its location or as a
+  Unity Catalog table, and how its storage is signed in to. Under Advanced:
+  how a table it creates is shaped, where its storage is reached, and the
+  delivery limits. Mutates `value` in place; the page's Save commits.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
   import Advanced from './Advanced.svelte';
-  import TableSettings from './TableSettings.svelte';
-  import TableDelivery from './TableDelivery.svelte';
+  import TableSettings, { tableModified } from './TableSettings.svelte';
+  import TableDelivery, { tableDeliveryModified } from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -26,7 +24,6 @@
     locationRefusal,
     namingOf,
     partitionRefusal,
-    regionRefusal,
     setNaming,
     storageModified,
     workspaceRefusal,
@@ -38,19 +35,14 @@
 
   const naming = $derived(namingOf(d));
 
-  // A refusal in a closed section would point at a field no one can see.
-  let storageOpen = $state(untrack(() => storageModified(d)));
-  $effect(() => {
-    if (endpointRefusal(d)) storageOpen = true;
-  });
-
   /** An empty text box unsets the field rather than naming `""`. */
   const optional = (v: string) => (v.trim() === '' ? undefined : v);
 </script>
 
 <Field label="table named by">
   {#snippet help()}
-    Its root in S3, or a Unity Catalog table, whose root and storage credentials the catalog gives.
+    The table's location, or a Unity Catalog table, which gives the location and the storage
+    credentials.
   {/snippet}
   <select value={naming} onchange={(e) => setNaming(d, e.currentTarget.value as TableNaming)}>
     {#each Object.entries(TABLE_NAMINGS) as [choice, label] (choice)}
@@ -85,9 +77,9 @@
       {/snippet}
       <input type="text" bind:value={d.unityCatalog.table} placeholder="main.web.access_log" />
     </Field>
-    <Field optional field="region" label="region" error={regionRefusal(d) ?? null}>
+    <Field optional field="region" label="region">
       {#snippet help()}
-        The region of the table's bucket.
+        The region of the table's S3 bucket.
       {/snippet}
       <input
         type="text"
@@ -128,7 +120,8 @@
       error={locationRefusal(d.location ?? '') ?? null}
     >
       {#snippet help()}
-        The table's root in S3.
+        The table's location: s3://bucket/path, gs://bucket/path or
+        abfss://container@account.dfs.core.windows.net/path.
       {/snippet}
       <input type="text" bind:value={d.location} placeholder="s3://lake/tables/access_log" />
     </Field>
@@ -137,32 +130,36 @@
 {#if naming === 'location'}
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
-<TableSettings value={d} partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}>
-  <Field
-    optional
-    field="partitionBy"
-    label="partition by"
-    group
-    error={partitionRefusal(d.partitionBy ?? []) ?? null}
-  >
-    {#snippet help()}
-      The columns a table it creates is partitioned by, each a top-level column of the record. A
-      table that exists keeps its own. Default none: an unpartitioned table.
-    {/snippet}
-    <TokenListInput
-      bind:values={
-        () => d.partitionBy ?? [],
-        (columns) => {
-          if (columns.length > 0) d.partitionBy = columns;
-          else delete d.partitionBy;
-        }
-      }
-      placeholder="host"
-    />
-  </Field>
-</TableSettings>
 <TlsFields value={d} farEnd="destination" />
-<Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>
+<Advanced
+  modified={tableModified(d) || storageModified(d) || tableDeliveryModified(d)}
+  errors={(partitionRefusal(d.partitionBy ?? []) !== undefined ? 1 : 0) +
+    (endpointRefusal(d) ? 1 : 0)}
+>
+  <TableSettings value={d}>
+    <Field
+      optional
+      field="partitionBy"
+      label="partition by"
+      group
+      error={partitionRefusal(d.partitionBy ?? []) ?? null}
+    >
+      {#snippet help()}
+        The columns a table it creates is partitioned by, each a top-level column of the record. A
+        table that exists keeps its own. Default none: an unpartitioned table.
+      {/snippet}
+      <TokenListInput
+        bind:values={
+          () => d.partitionBy ?? [],
+          (columns) => {
+            if (columns.length > 0) d.partitionBy = columns;
+            else delete d.partitionBy;
+          }
+        }
+        placeholder="host"
+      />
+    </Field>
+  </TableSettings>
   {#if naming === 'unityCatalog'}
     <UrlField
       field="endpoint"
@@ -185,8 +182,8 @@
       errors={{ endpoint: endpointRefusal(d) }}
     />
   {/if}
+  <TableDelivery value={d} calls="the store" commit="a version to the table's log" />
 </Advanced>
-<TableDelivery value={d} calls="the store" commit="a version to the table's log" />
 
 <style>
   input,

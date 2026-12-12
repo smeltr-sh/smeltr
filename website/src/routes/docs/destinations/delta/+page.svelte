@@ -51,14 +51,16 @@
 
 <GuideLayout
   title="Delta Lake destination"
-  description="Commit records as Parquet files to a Delta table in S3 through its _delta_log: an example, every setting, the storage permissions it needs, and the columns it writes."
+  description="Commit records as Parquet files to a Delta table in S3, Google Cloud Storage or Azure Blob Storage through its _delta_log: an example, every setting, the storage permissions it needs, and the columns it writes."
   {sections}
 >
   <h1>Delta Lake</h1>
   <p class="lede">
-    Writes records as Parquet files to a Delta table in S3, or a store that speaks its API, and
-    commits them as the next entry of the table's <code>_delta_log</code>. The table is reached by
-    its location, or by its name in Databricks Unity Catalog. Each commit is a version of the table.
+    Writes records as Parquet files to a Delta table in S3 (or a store that speaks its API), Google
+    Cloud Storage or Azure Blob Storage, and commits them as the next entry of the table's <code
+      >_delta_log</code
+    >. The table is reached by its location, or by its name in Databricks Unity Catalog. Each commit
+    is a version of the table.
   </p>
 
   <h2 id="example">Example</h2>
@@ -70,9 +72,9 @@
   <ProductScreenshot
     source="delta-destination-form"
     width={832}
-    height={608}
-    alt="The Delta form on the Destinations page: id lake-access, location s3://lake/tables/access_log, partition by host, the host's credentials."
-    caption="A Delta destination on the Destinations page. Region, endpoint and role sit under Storage."
+    height={512}
+    alt="The Delta form on the Destinations page: id lake-access, table named by a location, location s3://lake/tables/access_log, each worker's credentials."
+    caption="A Delta destination on the Destinations page. Partition by, region, endpoint and role sit under Advanced."
   />
   <p>
     Writes the same table in a MinIO bucket, signed with the access key in the worker-host variables <code
@@ -85,8 +87,12 @@
   <h2 id="before-you-start">Before you start</h2>
   <ul>
     <li>
-      Have a bucket in S3, or in a store that speaks its API, including conditional writes: a write
-      with <code>If-None-Match: *</code> must succeed only when no object is at its key.
+      Have a bucket in S3 or a store that speaks its API, including conditional writes: a write with
+      <code>If-None-Match: *</code> must succeed only when no object is at its key. You can also use
+      a bucket in Google Cloud Storage, or a container in Azure Blob Storage. The table's location
+      names it:
+      <code>s3://bucket/path</code>, <code>gs://bucket/path</code> or
+      <code>abfss://container@account.dfs.core.windows.net/path</code>.
     </li>
     <li>
       The table is the one at <code>location</code>, and the destination creates a missing one there
@@ -140,9 +146,10 @@
       The destination refuses to start on any other, and says why.
     </li>
     <li>
-      Give whatever signs for storage the permissions <a href="#permissions">Storage permissions</a> lists:
-      the access key or role the destination names, else the worker host's AWS credentials. Through Unity
-      Catalog, the credentials it vends must carry them.
+      Give the credentials that sign for storage the permissions listed under
+      <a href="#permissions">Storage permissions</a>: the access key or role the destination names
+      (S3 only), else the worker host's own. Through Unity Catalog, the credentials it vends must
+      carry them.
     </li>
     <li>
       Send this destination records of one type: the routes writing to it write the same record,
@@ -166,6 +173,10 @@
     <li><code>s3:GetObject</code>, <code>s3:PutObject</code> and <code>s3:DeleteObject</code>;</li>
     <li><code>s3:AbortMultipartUpload</code>.</li>
   </ul>
+  <p>
+    In Google Cloud Storage or Azure Blob Storage, the signing credentials need to list, read, write
+    and delete objects under the table's location.
+  </p>
   <p>A policy for the table in the example:</p>
   <pre><code>{@html highlight(json(policy))}</code></pre>
   <p>
@@ -178,14 +189,15 @@
     A Delta table registered in Databricks Unity Catalog is named by <code>unityCatalog</code>, in
     place of <code>location</code>. The destination signs in to the workspace as a service
     principal, takes the table's location and storage credentials from Unity Catalog, and renews the
-    credentials before they expire, so it holds no AWS credentials of its own. The table is an
-    external Delta table in S3, and it must exist. Everything after that is as for a table named by
+    credentials before they expire, so it holds no storage credentials of its own. The table is an
+    external Delta table in S3, Google Cloud Storage or Azure Blob Storage, and it must exist.
+    Everything after that is as for a table named by
     <code>location</code>.
   </p>
   <p>
     Writes the external table <code>main.logs.web</code>, signed in to its workspace as the service
     principal whose OAuth secret is in the worker-host variable
-    <code>DATABRICKS_CLIENT_SECRET</code>. The table's bucket is in <code>us-west-2</code>.
+    <code>DATABRICKS_CLIENT_SECRET</code>. The table's S3 bucket is in <code>us-west-2</code>.
   </p>
   <pre><code>{@html highlight(json(examples.deltaUnityCatalogDestination))}</code></pre>
 
@@ -209,7 +221,7 @@
       <code>clientSecret</code> is the <a href="/docs/secrets">credential</a> holding its OAuth secret;
     </li>
     <li>
-      <code>region</code>, beside <code>unityCatalog</code>, is the region of the table's bucket.
+      <code>region</code>, beside <code>unityCatalog</code>, is the region of the table's S3 bucket.
     </li>
   </ul>
 
@@ -223,7 +235,6 @@
     </li>
     <li>names a <code>table</code> that is not three parts, <code>catalog.schema.table</code>;</li>
     <li>names no <code>clientId</code>;</li>
-    <li>names no <code>region</code> beside <code>unityCatalog</code>;</li>
     <li>
       names <code>accessKeyId</code>, <code>secretAccessKey</code>, <code>roleArn</code> or
       <code>authEndpoint</code> beside <code>unityCatalog</code>: the destination takes its storage
@@ -231,8 +242,8 @@
     </li>
   </ul>
   <p>
-    The destination refuses to start on a table that is not Delta, not external, or not in S3, and
-    on one reached through a multi-region access point.
+    The destination refuses to start on a table that is not Delta or not external, and on one
+    reached through a multi-region access point.
   </p>
 
   <h2 id="columns">Columns</h2>
@@ -352,7 +363,7 @@
   <p>
     The destination only appends. Compact small files, and vacuum the files no version needs, with
     the table's own maintenance. Large files go up as multipart uploads, and a worker that stops
-    without shutting down can leave one unfinished. Give the bucket a
+    without shutting down can leave one unfinished. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a
@@ -497,11 +508,7 @@
       <strong>names no table</strong>
     </dt>
     <dd>
-      Name the table's root in S3 as <code>location</code>, or its <code>unityCatalog</code> table.
-    </dd>
-    <dt><strong>names no region beside a unityCatalog table</strong></dt>
-    <dd>
-      Name the region of the table's bucket as <code>region</code>.
+      Name the table's root as <code>location</code>, or its <code>unityCatalog</code> table.
     </dd>
     <dt><strong>names … beside a unityCatalog table</strong></dt>
     <dd>
@@ -542,17 +549,21 @@
     </dd>
     <dt>
       <strong
-        >Unity Catalog vended no AWS credentials, or no expiry, for the table's storage; the table
-        must be in S3</strong
+        >Unity Catalog vended no credentials for the table's storage that this writer takes</strong
       >
     </dt>
-    <dd>The destination writes only tables in S3.</dd>
+    <dd>
+      Unity Catalog vended credentials this destination does not take. It takes AWS keys, an Azure
+      SAS token or a Google Cloud token.
+    </dd>
   </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>
     <li><a href="/docs/destinations">Destinations</a></li>
     <li><a href="/docs/destinations/s3">Amazon S3 destination</a></li>
+    <li><a href="/docs/destinations/gcs">Google Cloud Storage destination</a></li>
+    <li><a href="/docs/destinations/azure-blob">Azure Blob Storage destination</a></li>
     <li><a href="/docs/destinations/iceberg">Apache Iceberg destination</a></li>
     <li><a href="/docs/delivery">Delivery</a></li>
     <li><a href="/docs/secrets">Secrets & credentials</a></li>

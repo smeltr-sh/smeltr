@@ -4202,11 +4202,18 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('heading', { name: 'new Delta destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-web');
   const location = dialog.getByRole('textbox', { name: /^location/ });
+  const refusal = dialog.getByText("Give the table's location as s3://bucket/path,");
   await location.fill('lake/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
+  await expect(refusal).toBeVisible();
+  // A table in any object store is taken: S3, Google Cloud Storage or Azure Blob Storage.
+  await location.fill('gs://lake/tables/web');
+  await expect(refusal).toBeHidden();
+  await location.fill('abfss://lake@acct.dfs.core.windows.net/tables/web');
+  await expect(refusal).toBeHidden();
+  await admin.screenshot({ path: test.info().outputPath('delta-location-form.png') });
   await location.fill('s3://lake/tables/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
-  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(refusal).toBeHidden();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
@@ -4239,7 +4246,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
 });
 
 // A10, sources and destinations from a form. A Delta table named in Unity Catalog takes its root and storage
-// credentials from the catalog, so the form asks for the catalog's sign-in and the bucket's region instead.
+// credentials from the catalog, so the form asks for the catalog's sign-in instead. Its region is optional.
 test('A10: a Unity Catalog Delta destination is added from its form and saved as the leader accepts it', async ({
   admin,
   leader,
@@ -4263,7 +4270,6 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.getByRole('combobox', { name: /^table named by/ }).selectOption('unityCatalog');
   await expect(dialog.getByRole('textbox', { name: /^location/ })).toBeHidden();
   await expect(dialog.getByRole('combobox', { name: /^credential/ })).toBeHidden();
-  await expect(dialog.getByText("Name the bucket's region")).toBeVisible();
 
   const workspace = dialog.getByRole('textbox', { name: /^workspace/ });
   await workspace.fill('https://dbc-1234.cloud.databricks.com/browse?o=1234');
@@ -4280,9 +4286,8 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await table.fill('main.web.access_log');
   await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
-  await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
   // A Unity Catalog table's log at its location may be missing, which auto-create makes.
-  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
@@ -4314,6 +4319,74 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(admin.getByRole('button', { name: /^lake-uc\b/ })).toContainText(
     'main.web.access_log',
   );
+});
+
+// A10, sources and destinations from a form. An Iceberg destination asks for its catalog, then how it signs in to
+// the catalog, with an OAuth client's token URL and scope beside its id and secret. How storage is signed in to and
+// reached sits under Advanced, beside the table's settings and the delivery limits.
+test('A10: an Iceberg destination is added from its form and saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'polaris-secret',
+    custody: 'leader-stored',
+    description: 'the smeltr client of the Polaris catalog',
+    value: 'polaris0123456789',
+  });
+
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Iceberg', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-ice');
+  await dialog
+    .getByRole('textbox', { name: /^catalog/ })
+    .fill('https://polaris.example.com/api/catalog');
+  await dialog.getByRole('textbox', { name: /^warehouse/ }).fill('analytics');
+  await dialog.getByRole('textbox', { name: /^namespace/ }).fill('web');
+  await dialog.getByRole('textbox', { name: /^default table/ }).fill('access_log');
+  await dialog.getByRole('combobox', { name: /^catalog sign-in/ }).selectOption('client');
+  await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr');
+  await dialog
+    .getByRole('combobox', { name: 'client secret source' })
+    .selectOption('polaris-secret');
+  await dialog
+    .getByRole('textbox', { name: /^token URL/ })
+    .fill('https://auth.example.com/oauth2/token');
+  await dialog.getByRole('textbox', { name: /^scope/ }).fill('PRINCIPAL_ROLE:ALL');
+  // Storage is closed away: a catalog that vends credentials needs none of it.
+  await expect(dialog.getByRole('combobox', { name: /^storage credential/ })).toBeHidden();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await expect(dialog.getByRole('combobox', { name: /^storage credential/ })).toHaveValue(
+    'catalog',
+  );
+  await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'lake-ice',
+      type: 'iceberg',
+      catalog: 'https://polaris.example.com/api/catalog',
+      warehouse: 'analytics',
+      namespace: 'web',
+      table: 'access_log',
+      clientId: 'smeltr',
+      clientSecret: { secret: 'polaris-secret', version: 1 },
+      tokenUrl: 'https://auth.example.com/oauth2/token',
+      scope: 'PRINCIPAL_ROLE:ALL',
+      region: 'eu-west-1',
+    },
+  ]);
 });
 
 // A10, sources and destinations from a form. An Event Hubs destination asks for its namespace, its default event hub

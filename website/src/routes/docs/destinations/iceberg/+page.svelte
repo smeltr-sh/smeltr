@@ -23,13 +23,14 @@
 
 <GuideLayout
   title="Apache Iceberg destination"
-  description="Commit records as Parquet files to an Iceberg table in S3 through its REST catalog: an example, every setting, how it signs in, and the columns it writes."
+  description="Commit records as Parquet files to an Iceberg table in S3, Google Cloud Storage or Azure Blob Storage through its REST catalog: an example, every setting, how it signs in, and the columns it writes."
   {sections}
 >
   <h1>Apache Iceberg</h1>
   <p class="lede">
-    Writes records as Parquet files to an Iceberg table in S3, or a store that speaks its API, and
-    commits them to the table through its REST catalog. Each commit is a snapshot of the table.
+    Writes records as Parquet files to an Iceberg table in S3 (or a store that speaks its API),
+    Google Cloud Storage or Azure Blob Storage, and commits them to the table through its REST
+    catalog. Each commit is a snapshot of the table.
   </p>
 
   <h2 id="example">Example</h2>
@@ -43,9 +44,9 @@
   <ProductScreenshot
     source="iceberg-destination-form"
     width={832}
-    height={1100}
-    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, default table access_log, partition by day(ts) and bucket(16, user.id), catalog sign-in OAuth client credentials, client id smeltr."
-    caption="An Iceberg destination on the Destinations page. Choose the catalog sign-in, and its fields follow. Warehouse and scope sit under Catalog and storage."
+    height={844}
+    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, default table access_log, catalog sign-in OAuth client credentials, client id smeltr."
+    caption="An Iceberg destination on the Destinations page. Choose the catalog sign-in, and its fields follow."
   />
   <p>
     Signs in to AWS Glue's Iceberg endpoint with AWS signatures, as the worker host's AWS
@@ -65,7 +66,9 @@
       <a
         href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html"
         >S3 Tables</a
-      >. The table's files are in S3 or a store that speaks its API.
+      >. The table's files are in S3 (or a store that speaks its API), Google Cloud Storage or Azure
+      Blob Storage, as the table's location says: <code>s3://</code>, <code>gs://</code> or
+      <code>abfss://</code>.
     </li>
     <li>
       Create the namespace in the catalog. The destination creates a missing table in it, unless
@@ -89,8 +92,8 @@
     </li>
     <li>
       Keep the table's location, its <code>write.data.path</code> and its
-      <code>write.metadata.path</code> in one bucket. The destination refuses to start on a table whose
-      paths are in another bucket than its location.
+      <code>write.metadata.path</code> in one bucket or container. The destination refuses to start on
+      a table whose paths are in a different bucket or container from its location.
     </li>
     <li>
       Send this destination records of one type: the routes writing to it write the same record,
@@ -160,14 +163,18 @@
   <p>Storage is signed with the first of these the destination has:</p>
   <ol>
     <li>
-      The access key in <code>accessKeyId</code> and <code>secretAccessKey</code>, or the role in
-      <code>roleArn</code>.
+      For a table in S3, the access key in <code>accessKeyId</code> and
+      <code>secretAccessKey</code>, or the role in <code>roleArn</code>.
     </li>
     <li>
-      The credentials the catalog vends for the table. The destination asks for them when it loads
-      the table, and asks again five minutes before they expire.
+      The credentials the catalog vends for the table: AWS keys, an Azure SAS token or a Google
+      Cloud token. The destination asks for them when it loads the table, and asks again five
+      minutes before they expire.
     </li>
-    <li>The worker host's own AWS credentials, such as an instance role.</li>
+    <li>
+      The worker host's own credentials for the table's cloud, such as an instance role, a managed
+      identity or Application Default Credentials.
+    </li>
   </ol>
   <p>
     The table's bucket is in <code>region</code>, else the region the catalog gives the table, else
@@ -175,6 +182,10 @@
     is reached at <code>endpoint</code>, else the endpoint the catalog gives the table, else, with
     no access key named, the one the worker host's AWS settings name, else AWS's own address for the
     region.
+  </p>
+  <p>
+    A table in Google Cloud Storage or Azure Blob Storage is reached at <code>endpoint</code>, else
+    at its cloud's own address.
   </p>
 
   <h2 id="columns">Columns</h2>
@@ -276,7 +287,7 @@
     file closes and aborts when it fails. Two things leave one unfinished: the worker stops without
     shutting down (it is killed, it crashes, or its host is lost) while the file is open, or storage
     does not answer the abort within <code>stallAfterSecs</code>. A file stays open at most
-    <code>fileIntervalSecs</code>, so give the bucket a
+    <code>fileIntervalSecs</code>. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a
@@ -358,6 +369,11 @@
       The catalog gives the table an <code>http://</code> endpoint on another host. Name an
       <code>https://</code> <code>endpoint</code>.
     </dd>
+    <dt><strong>AWS credentials sign only for a table in S3</strong></dt>
+    <dd>
+      The table is in Google Cloud Storage or Azure Blob Storage. Take out the access key or the
+      role, so the catalog's credentials or the worker host's sign for storage.
+    </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
       Check that whatever signs for storage may write and delete objects under the table's data
@@ -369,6 +385,8 @@
   <ul>
     <li><a href="/docs/destinations">Destinations</a></li>
     <li><a href="/docs/destinations/s3">Amazon S3 destination</a></li>
+    <li><a href="/docs/destinations/gcs">Google Cloud Storage destination</a></li>
+    <li><a href="/docs/destinations/azure-blob">Azure Blob Storage destination</a></li>
     <li><a href="/docs/delivery">Delivery</a></li>
     <li><a href="/docs/secrets">Secrets & credentials</a></li>
   </ul>
