@@ -112,7 +112,10 @@ pub(crate) fn destination(
         .as_ref()
         .map(|table| unity_catalog(d, table, secrets))
         .transpose()?;
-    let default = (config.unity_catalog.as_ref()).map_or(&config.location, |unity| &unity.table);
+    let default = config
+        .unity_catalog
+        .as_ref()
+        .map_or(&config.location, |unity| &unity.table);
     let open = {
         let (config, d, account, secrets, runtime) = (
             config.clone(),
@@ -123,7 +126,7 @@ pub(crate) fn destination(
         );
         move |table: &str, record: &DataType| {
             let config = DeltaDestinationConfig {
-                unity_catalog: (config.unity_catalog.clone()).map(|unity| UnityCatalogTable {
+                unity_catalog: config.unity_catalog.clone().map(|unity| UnityCatalogTable {
                     table: table.to_string(),
                     ..unity
                 }),

@@ -495,14 +495,16 @@ impl DestinationKind {
         records: &Records,
         sets_table: &HashSet<RecordOf>,
     ) -> Option<(Option<&'static str>, String)> {
-        let partitions = (records.values())
+        let partitions = records
+            .values()
             .map(|record| match self {
                 DestinationKind::Iceberg(c) => Some(crate::io::iceberg::table::partition_refusal(c, record)),
                 DestinationKind::Delta(c) => Some(crate::io::delta::table::partition_refusal(c, record)),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        let mut default = (records.iter())
+        let mut default = records
+            .iter()
             .filter(|(of, _)| self.placement().is_none() || !sets_table.contains(of))
             .map(|(_, record)| record);
         if let Some(record) = default.next()
@@ -510,7 +512,11 @@ impl DestinationKind {
         {
             return Some((None, crate::io::table::MIXED_RECORDS.into()));
         }
-        (partitions.into_iter().flatten().next()).map(|why| (Some("partitionBy"), why))
+        partitions
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|why| (Some("partitionBy"), why))
     }
 
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).

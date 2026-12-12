@@ -1823,10 +1823,11 @@ fn a_batch_naming_a_table_not_open_waits_until_prepare_opens_it_and_each_table_c
 }
 
 #[test]
-fn each_table_is_opened_for_the_record_type_of_the_first_row_for_it() {
+fn each_table_is_opened_for_the_record_type_of_the_first_row_for_it_the_destination_writes() {
     let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
-    let mut rows = naming(&["one:a", "two:b", "one:c", "three:d"]);
-    for (row, route) in rows.iter_mut().zip([Some(1), Some(2), Some(0), None]) {
+    // `one`'s first row is of no record type the destination writes, so `one` is opened for its second row's.
+    let mut rows = naming(&["one:z", "one:a", "two:b", "one:c", "three:d"]);
+    for (row, route) in rows.iter_mut().zip([None, Some(1), Some(2), Some(0), None]) {
         row.record_of = route.map(RecordOf::Route);
     }
     let refused = t.deliver(1, &rows);

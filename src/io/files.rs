@@ -884,18 +884,21 @@ impl Destination for FileDestination {
         let Some(tables) = &self.tables else {
             return Ok(());
         };
-        // Reversed, so the first row for a table is the one its entry keeps.
-        let named: HashMap<_, _> = records
-            .iter()
-            .rev()
-            .map(|row| (self.table(row), row.record_of))
-            .collect();
-        for (table, of) in named {
+        // A row whose record type the destination does not write does not decide its table's record type: a table
+        // opens for the first row naming it whose record type is written, and is refused, with its rows, when no row
+        // has one.
+        let mut named = HashMap::new();
+        for row in records {
+            let record = row.record_of.and_then(|of| tables.records.get(&of));
+            let first = named.entry(self.table(row)).or_insert(record);
+            *first = first.or(record);
+        }
+        for (table, record) in named {
             let name = table.map(Arc::from);
             if self.targets.read().contains_key(&name) {
                 continue;
             }
-            let record = (of.and_then(|of| tables.records.get(&of))).ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
+            let record = record.ok_or_else(|| IoError::rejected(UNKNOWN_RECORD));
             let opened = match record.and_then(|record| (tables.open)(table.unwrap_or(&tables.default), record)) {
                 Ok(target) => Ok(Arc::new(target)),
                 Err(e) if e.is_rejection() => Err(e.to_string()),
