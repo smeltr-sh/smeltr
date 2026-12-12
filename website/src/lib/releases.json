@@ -16,7 +16,7 @@
           },
           {
             "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
-            "prs": []
+            "prs": [1495]
           }
         ]
       },
@@ -38,11 +38,11 @@
         "items": [
           {
             "text": "Logs has one search box: type words to find in the messages, or pick a source, destination, pipeline, worker, worker group, class or service from its suggestions. Each line shows the source, destination or pipeline it is about, and clicking it shows only that object's lines.",
-            "prs": []
+            "prs": [1495]
           },
           {
             "text": "On the map, the Logs button on a source, destination or pipeline opens Logs showing only its lines, including when its issues began and cleared and what its Kafka client logged.",
-            "prs": []
+            "prs": [1495]
           }
         ]
       }
