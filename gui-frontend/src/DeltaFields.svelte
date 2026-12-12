@@ -6,10 +6,7 @@
   page's Save commits.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import Advanced from './Advanced.svelte';
   import TableSettings from './TableSettings.svelte';
-  import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -36,12 +33,6 @@
   let { value: d, secrets }: { value: DeltaDestination; secrets: SecretDto[] } = $props();
 
   const naming = $derived(namingOf(d));
-
-  // A refusal in a closed section would point at a field no one can see.
-  let storageOpen = $state(untrack(() => storageModified(d)));
-  $effect(() => {
-    if (endpointRefusal(d)) storageOpen = true;
-  });
 
   /** An empty text box unsets the field rather than naming `""`. */
   const optional = (v: string) => (v.trim() === '' ? undefined : v);
@@ -138,7 +129,15 @@
 {#if naming === 'location'}
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
-<TableSettings value={d} partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}>
+<TlsFields value={d} farEnd="destination" />
+<TableSettings
+  value={d}
+  partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}
+  storageModified={storageModified(d)}
+  storageErrors={endpointRefusal(d) ? 1 : 0}
+  calls="the store"
+  commit="a version to the table's log"
+>
   <Field
     optional
     field="partitionBy"
@@ -161,33 +160,31 @@
       placeholder="host"
     />
   </Field>
+  {#snippet storage()}
+    {#if naming === 'unityCatalog'}
+      <UrlField
+        field="endpoint"
+        label="endpoint"
+        bind:value={d.endpoint}
+        sends
+        optional
+        error={endpointRefusal(d) ?? null}
+        placeholder="https://s3.amazonaws.com"
+      >
+        {#snippet help()}
+          An S3-compatible service's address. Left empty, AWS.
+        {/snippet}
+      </UrlField>
+    {:else}
+      <ConnectorAccess
+        store="s3"
+        value={d}
+        show="advanced"
+        errors={{ endpoint: endpointRefusal(d) }}
+      />
+    {/if}
+  {/snippet}
 </TableSettings>
-<TlsFields value={d} farEnd="destination" />
-<Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>
-  {#if naming === 'unityCatalog'}
-    <UrlField
-      field="endpoint"
-      label="endpoint"
-      bind:value={d.endpoint}
-      sends
-      optional
-      error={endpointRefusal(d) ?? null}
-      placeholder="https://s3.amazonaws.com"
-    >
-      {#snippet help()}
-        An S3-compatible service's address. Left empty, AWS.
-      {/snippet}
-    </UrlField>
-  {:else}
-    <ConnectorAccess
-      store="s3"
-      value={d}
-      show="advanced"
-      errors={{ endpoint: endpointRefusal(d) }}
-    />
-  {/if}
-</Advanced>
-<TableDelivery value={d} calls="the store" commit="a version to the table's log" />
 
 <style>
   input,

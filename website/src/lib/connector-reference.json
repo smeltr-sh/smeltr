@@ -831,11 +831,8 @@
               "queueUrl",
               "accessKeyId",
               "secretAccessKey",
-
               "rolesAnywhereCertificate",
-
               "trustAnchorArn",
-
               "profileArn",
               "format",
               "fields",
@@ -1206,11 +1203,8 @@
               "prefix",
               "accessKeyId",
               "secretAccessKey",
-
               "rolesAnywhereCertificate",
-
               "trustAnchorArn",
-
               "profileArn",
               "format",
               "fields",
@@ -6623,11 +6617,8 @@
               "bucket",
               "accessKeyId",
               "secretAccessKey",
-
               "rolesAnywhereCertificate",
-
               "trustAnchorArn",
-
               "profileArn",
               "prefix",
               "format",
@@ -7357,11 +7348,14 @@
           {
             "settings": [
               "catalog",
+              "warehouse",
               "namespace",
               "table",
               "token",
               "clientId",
               "clientSecret",
+              "tokenUrl",
+              "scope",
               "signingName",
               "certificate",
               "trustedAuthorities",
@@ -7369,39 +7363,23 @@
             ]
           },
           {
-            "section": "Table",
+            "section": "Advanced",
             "settings": [
               "partitionBy",
               "otherKeys",
               "otherKeysColumn",
               "autoCreate",
-              "evolveSchema"
-            ]
-          },
-          {
-            "section": "Catalog and storage",
-            "settings": [
-              "warehouse",
-              "tokenUrl",
-              "scope",
+              "evolveSchema",
               "accessKeyId",
               "secretAccessKey",
-
               "rolesAnywhereCertificate",
-
               "trustAnchorArn",
-
               "profileArn",
               "region",
               "endpoint",
               "roleArn",
               "externalId",
-              "authEndpoint"
-            ]
-          },
-          {
-            "section": "Delivery",
-            "settings": [
+              "authEndpoint",
               "compression",
               "compressionLevel",
               "inFlight",
@@ -7684,11 +7662,8 @@
               "unityCatalog",
               "accessKeyId",
               "secretAccessKey",
-
               "rolesAnywhereCertificate",
-
               "trustAnchorArn",
-
               "profileArn",
               "certificate",
               "trustedAuthorities",
@@ -7696,22 +7671,18 @@
             ]
           },
           {
-            "section": "Table",
+            "section": "Advanced",
             "settings": [
               "partitionBy",
               "otherKeys",
               "otherKeysColumn",
               "autoCreate",
-              "evolveSchema"
-            ]
-          },
-          {
-            "section": "Storage",
-            "settings": ["region", "endpoint", "roleArn", "externalId", "authEndpoint"]
-          },
-          {
-            "section": "Delivery",
-            "settings": [
+              "evolveSchema",
+              "region",
+              "endpoint",
+              "roleArn",
+              "externalId",
+              "authEndpoint",
               "compression",
               "compressionLevel",
               "inFlight",

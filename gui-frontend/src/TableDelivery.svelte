@@ -1,6 +1,7 @@
 <!--
-  The Delivery section a table destination's form ends with: how its Parquet
-  files are written and uploaded, and how long records wait for a commit.
+  The delivery limits that end a table destination's Advanced section: how its
+  Parquet files are written and uploaded, and how long records wait for a
+  commit.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
@@ -18,7 +19,7 @@
     fileIntervalSecs?: number;
   };
 
-  /** Drives the Delivery header's marker: every setting it hides. */
+  /** Whether any delivery limit is away from its default, for the Advanced header's marker. */
   export function tableDeliveryModified(d: TableDelivery): boolean {
     return (
       (d.compression ?? 'zstd') !== 'zstd' ||

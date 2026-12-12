@@ -4,10 +4,7 @@
   and reached, and the delivery limits. Mutates `value` in place; the page's Save commits.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import Advanced from './Advanced.svelte';
-  import TableSettings, { tableModified } from './TableSettings.svelte';
-  import TableDelivery, { tableDeliveryModified } from './TableDelivery.svelte';
+  import TableSettings from './TableSettings.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -37,12 +34,6 @@
   const partitionError = $derived(
     (d.partitionBy ?? []).map(partitionRefusal).find((r) => r !== undefined),
   );
-
-  // A refusal in a closed section would point at a field no one can see.
-  let storageOpen = $state(untrack(() => storageModified(d)));
-  $effect(() => {
-    if (regionRefusal(d)) storageOpen = true;
-  });
 
   /** An empty text box unsets the field rather than naming `""`. */
   const optional = (v: string) => (v.trim() === '' ? undefined : v);
@@ -173,41 +164,43 @@
   </Nested>
 {/if}
 <TlsFields value={d} farEnd="destination" />
-<Advanced
-  modified={tableModified(d) || storageModified(d) || tableDeliveryModified(d)}
-  errors={partitionError !== undefined ? 1 : 0}
-  bind:open={storageOpen}
+<TableSettings
+  value={d}
+  partitionError={partitionError !== undefined}
+  storageModified={storageModified(d)}
+  storageErrors={regionRefusal(d) ? 1 : 0}
+  calls="the store or the catalog"
+  commit="a snapshot"
 >
-  <TableSettings value={d} partitionError={partitionError !== undefined}>
-    <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
-      {#snippet help()}
-        How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
-        <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
-        <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
-        unpartitioned table.
-      {/snippet}
-      <TokenListInput
-        bind:values={
-          () => d.partitionBy ?? [],
-          (terms) => {
-            if (terms.length > 0) d.partitionBy = terms;
-            else delete d.partitionBy;
-          }
+  <Field optional field="partitionBy" label="partition by" group error={partitionError ?? null}>
+    {#snippet help()}
+      How a table it creates is partitioned: a column, or <code>year</code>, <code>month</code>,
+      <code>day</code> or <code>hour</code> of one, or <code>bucket(n, column)</code> or
+      <code>truncate(width, column)</code>. A table that exists keeps its own. Default none: an
+      unpartitioned table.
+    {/snippet}
+    <TokenListInput
+      bind:values={
+        () => d.partitionBy ?? [],
+        (terms) => {
+          if (terms.length > 0) d.partitionBy = terms;
+          else delete d.partitionBy;
         }
-        comma={false}
-        placeholder="day(ts)"
-      />
-    </Field>
-  </TableSettings>
-  <ConnectorAccess store="iceberg" value={d} show="credential" {secrets} />
-  <ConnectorAccess
-    store="iceberg"
-    value={d}
-    show="advanced"
-    errors={{ region: regionRefusal(d) }}
-  />
-  <TableDelivery value={d} calls="the store or the catalog" commit="a snapshot" />
-</Advanced>
+      }
+      comma={false}
+      placeholder="day(ts)"
+    />
+  </Field>
+  {#snippet storage()}
+    <ConnectorAccess store="iceberg" value={d} show="credential" {secrets} />
+    <ConnectorAccess
+      store="iceberg"
+      value={d}
+      show="advanced"
+      errors={{ region: regionRefusal(d) }}
+    />
+  {/snippet}
+</TableSettings>
 
 <style>
   /* The namespace beside the table it holds. */
