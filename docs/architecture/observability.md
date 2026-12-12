@@ -103,7 +103,8 @@ Every line carries a class and a type, and a service when it talks to one.
 Each is its own field wherever the line goes: the heartbeat, the leader's
 store, the Logs page and the Smeltr logs source.
 
-- The class is the part of Smeltr the line is about, one of a fixed list: sources, destinations, pipelines, deploy and so on.
+- The class is the part of Smeltr the line is about, one of a fixed list:
+  sources, destinations, pipelines, deploy and so on.
 - The type is what happened, in snake_case. It never repeats the class, the
   service or the process that logged it, since the process is on every line
   already.

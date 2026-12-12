@@ -159,21 +159,22 @@ be enough.
 **Architecture:** control plane (live sampling), runtime stages
 (transform).
 
-Workers own sources and destinations. A capture is a worker tapping its
-own ingest and reporting what it caught to the leader, outbound only. The invitation rides in the heartbeat response,
-as the design doc's Control plane describes. The leader compiles the branch and runs the *transform*
-over those records in process, with capture destinations, and the GUI
-shows output records, which route matched and where each record would have
-gone, and per-function metrics from the leader's own registry. A
-reviewer runs the same preview on a change.
+Workers own sources and destinations. A capture is a worker tapping its own
+ingest and reporting what it caught to the leader, outbound only. The
+invitation rides in the heartbeat response, as the design doc's Control plane
+describes. The leader compiles the branch and runs the *transform* over those
+records in process, with capture destinations, and the GUI shows output
+records, which route matched and where each record would have gone, and
+per-function metrics from the leader's own registry. A reviewer runs the same
+preview on a change.
 
 Two ways to get records. A tap on live ingest works for any source a
 worker is running. A read that does not advance the source is something a
 source declares it supports, the same way it declares whether it can
 report lag, and is the only way to sample a source nothing consumes yet.
 
-**Reuses:** the compiler and executor a worker runs, over the captured
-records in process. `/api/areas/:area/preview/pipeline` becomes "this branch over this
+**Reuses:** the compiler and executor a worker runs, over the captured records
+in process. `/api/areas/:area/preview/pipeline` becomes "this branch over this
 session". The leader needs no source or destination credential.
 
 **Worse:** sampled production data reaches the control plane and sits in

@@ -138,9 +138,10 @@ One batch fans out to delivery units for each destination it touched, encoded
 once. A capture taps a batch at both ends of transform: as its records
 arrive, and as each route's pipeline finishes its records.
 
-A batch runs through transform in slices sized to fit a thread's cache, since a pipeline runs each step over all its input
-before the next. A batch stays whole on either side: it is read, delivered
-and committed once, whatever its slices.
+A batch runs through transform in slices sized to fit a thread's cache, since
+a pipeline runs each step over all its input before the next. A batch stays
+whole on either side: it is read, delivered and committed once, whatever its
+slices.
 
 A route selects a pipeline for a source's records. Routes have no order: every
 route sees every record of its source, and a record two routes match runs both
@@ -162,17 +163,17 @@ delivered backs off as a whole.
 Egress paces each destination with BBR (Bottleneck Bandwidth and Round-trip
 propagation time), as the IETF draft
 [draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)
-specifies it, with a batch for a packet and for the send quantum.
-The destination's budget is the congestion window: a delivery unit is handed
-over once the window has room for it, or nothing is in flight. The window is
-never over the destination's limit; a limit under one batch still gives one batch. A delivery
-unit is made before it takes room, so the next one is ready while the last is
-on the wire. An answer that asks to be
-sent less (429, 503, or a full queue) counts as loss. Its rows come back to
-egress as soon as it is answered and go again after the wait the destination
-asked for, so the model hears a throttle within the round trip that drew it, as
-TCP hears a loss. A destination that delivers a batch in order waits a throttle
-out itself, since its rows cannot go back behind those after them.
+specifies it, with a batch for a packet and for the send quantum. The
+destination's budget is the congestion window: a delivery unit is handed over
+once the window has room for it, or nothing is in flight. The window is never
+over the destination's limit; a limit under one batch still gives one batch. A
+delivery unit is made before it takes room, so the next one is ready while the
+last is on the wire. An answer that asks to be sent less (429, 503, or a full
+queue) counts as loss. Its rows come back to egress as soon as it is answered
+and go again after the wait the destination asked for, so the model hears a
+throttle within the round trip that drew it, as TCP hears a loss. A
+destination that delivers a batch in order waits a throttle out itself, since
+its rows cannot go back behind those after them.
 
 Every destination is handed each delivery unit by the transform thread that
 made it, as soon as the budget has room for it. The budget is the only gate. A

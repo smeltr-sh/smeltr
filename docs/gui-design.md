@@ -474,13 +474,14 @@ in `gui-frontend/STYLE_GUIDE.md`, "Lists".
 ## Errors
 
 Every refusal and failed call reaches the person on its own, without a page
-having to show it. Every call reports each failure to one store, and one bar under the nav, held at the top as the page
-scrolls, shows what the store holds. An error the leader pins to a field or a
-step shows there, and the bar links to it rather than saying it twice. A
-failure that leaves the person believing something happened that did not, a
-deploy or a rollback, opens a popup first, which collapses into the bar when
-dismissed. An error that belongs to its own control, a rename box or a lookup
-probe, stays beside that control, and its call keeps out of the store.
+having to show it. Every call reports each failure to one store, and one bar
+under the nav, held at the top as the page scrolls, shows what the store
+holds. An error the leader pins to a field or a step shows there, and the bar
+links to it rather than saying it twice. A failure that leaves the person
+believing something happened that did not, a deploy or a rollback, opens a
+popup first, which collapses into the bar when dismissed. An error that
+belongs to its own control, a rename box or a lookup probe, stays beside that
+control, and its call keeps out of the store.
 
 ```mermaid
 flowchart LR

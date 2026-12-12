@@ -122,7 +122,7 @@ flowchart TD
 
 - A batch parked as unprocessable is not run again: it is sent straight on.
 - A destination named here answers for what it refuses with its own `Refused` answer, so its targets take the records and the commit waits for them too.
-- Over budget is the neighboring path. A single record that will not fit alone meets the `Unprocessable` answer: under block, the whole batch is held; under deliver, the record is handed over with this batch's records, so that commit waits for it.
+- Over budget is the neighboring path. A range of the batch's rows that the memory budget refuses is split and run again. A single record that will not fit alone meets the `Unprocessable` answer: under block, the whole batch is held; under deliver, the record is handed over with this batch's records, so that commit waits for it.
 
 ## Refused
 

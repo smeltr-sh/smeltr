@@ -39,8 +39,8 @@ properties differ:
 
 ## The buffer belongs to the process
 
-Log sites emit where no deployment exists — during
-startup, config validation, enrollment, and the paths that exit. A process-scoped buffer carries all of them.
+Startup, config validation, enrollment and the paths that exit all log where
+no deployment exists. A process-scoped buffer carries all of them.
 
 The metrics registry moves to the same scope, which is where the design
 doc's Observability already describes it. Counters then survive a redeploy.
