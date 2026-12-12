@@ -1124,7 +1124,7 @@ impl Writer {
             let bound = self.shared.bound();
             let full = self.held >= commit_at(bound);
             if full && !finishing && Instant::now() < self.next_commit && !self.holds_nothing() {
-                tracing::debug!(name: "committed_for_room", target: "destinations", subject = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
+                tracing::debug!(name: "committed_for_room", target: "destinations", destination = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
             }
             let mut due = full || finishing || Instant::now() >= self.next_commit;
             if due && !full && finishing {
@@ -1343,7 +1343,7 @@ impl Writer {
             let Some((target, error)) = failed else {
                 tracing::info!(
                     name: "committed", target: "destinations",
-                    subject = %subject,
+                    destination = %subject,
                     files,
                     rows,
                     after_failure = warned.then_some(true),
@@ -1358,14 +1358,14 @@ impl Writer {
                         // Another writer committed first: ordinary for a shared table, so no warning.
                         CommitError::Conflict => tracing::debug!(
                             name: "commit_conflict", target: "destinations",
-                            subject = %subject,
+                            destination = %subject,
                             "another writer committed first; committing again"
                         ),
                         CommitError::Transient(why) | CommitError::Unknown(why) if !warned => {
                             warned = true;
                             tracing::warn!(
                                 name: "commit_failed", target: "destinations",
-                                subject = %subject,
+                                destination = %subject,
                                 error = %why,
                                 stall_after_secs = config.stall_after.as_secs(),
                                 "a commit failed; trying again until the destination stalls"
@@ -1388,7 +1388,7 @@ impl Writer {
                     // Only this line can say the rows may land twice: the stall that follows says the commit failed.
                     tracing::error!(
                         name: "commit_abandoned", target: "destinations",
-                        subject = %subject,
+                        destination = %subject,
                         files = self.closed.len(),
                         rows = self.closed.iter().map(|f| f.record_count).sum::<u64>(),
                         maybe_landed = !unsure.is_empty(),
@@ -1436,7 +1436,7 @@ impl Writer {
         if self.reset_said.due() {
             tracing::warn!(
                 name: "writer_reset", target: "destinations",
-                subject = %self.shared.subject,
+                destination = %self.shared.subject,
                 files_aborted = open,
                 files_deleted = self.closed.len(),
                 batches = self.pending.len(),
@@ -1480,7 +1480,7 @@ impl Writer {
         if let Some(error) = left.first() {
             tracing::warn!(
                 name: "orphans_left", target: "destinations",
-                subject = %self.shared.subject,
+                destination = %self.shared.subject,
                 count = left.len(),
                 error,
                 "files of a commit that did not land could not be deleted, so the store keeps them as orphans"
@@ -1571,7 +1571,7 @@ impl Encoder {
                         .map(|(p, _)| p.clone())
                         .expect("a full map has an oldest file");
                     let file = self.open.remove(&oldest).expect("found just now");
-                    tracing::debug!(name: "rotated", target: "destinations", subject = %self.shared.subject, open = MAX_OPEN_FILES, "the oldest open file was closed to make room for another partition's file");
+                    tracing::debug!(name: "rotated", target: "destinations", destination = %self.shared.subject, open = MAX_OPEN_FILES, "the oldest open file was closed to make room for another partition's file");
                     self.close(vec![file])?;
                 }
                 let file = self.open_file(target, partition.clone())?;
@@ -1632,7 +1632,7 @@ impl Encoder {
             if file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;
             } else {
-                tracing::debug!(name: "closed_for_room", target: "destinations", subject = %self.shared.subject, "an open file with nothing to upload was closed early: the open files' codecs filled the encoder's share of the buffer");
+                tracing::debug!(name: "closed_for_room", target: "destinations", destination = %self.shared.subject, "an open file with nothing to upload was closed early: the open files' codecs filled the encoder's share of the buffer");
                 let file = self.open.remove(&most).expect("found just now");
                 self.close(vec![file])?;
             }
@@ -1858,7 +1858,7 @@ impl Upload {
     async fn abort_parts(&self, parts: WriteMultipart) {
         if let Err(e) = timed(self.stall_after, parts.abort()).await {
             // A part left behind is an orphan the store's own lifecycle removes.
-            tracing::debug!(name: "upload_not_aborted", target: "destinations", subject = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
+            tracing::debug!(name: "upload_not_aborted", target: "destinations", destination = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
         }
     }
 

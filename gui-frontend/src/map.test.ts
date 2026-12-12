@@ -27,6 +27,8 @@ import {
   mapEdges,
   nodeKey,
   parseQuery,
+  queryWords,
+  quoted,
   presentGroups,
   search,
   routeKey,
@@ -783,6 +785,15 @@ describe('edgeDimmed', () => {
     expect(edgeDimmed(matched, { from: 'a', to: 'b' })).toBe(false);
     expect(edgeDimmed(matched, { from: 'a', to: 'c' })).toBe(true);
     expect(edgeDimmed(matched, { from: 'c', to: 'd' })).toBe(true);
+  });
+});
+
+describe('quoted', () => {
+  it('quotes only what a word cannot hold, and parses back to the same value', () => {
+    expect(quoted('orders')).toBe('orders');
+    for (const value of ['Order Events', 'say "hi"', 'back\\slash', '']) {
+      expect(queryWords(`id:${quoted(value)}`)).toEqual([{ field: 'id', value }]);
+    }
   });
 });
 

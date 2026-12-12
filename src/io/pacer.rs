@@ -56,15 +56,12 @@ pub(crate) struct Pacer {
     kind: &'static str,
     backoff: Backoff,
     failing: Relog,
-    /// The source's name, once the reader has given it (`Source::named`).
-    pub(crate) subject: String,
 }
 
 impl Pacer {
     pub(crate) fn new(kind: &'static str) -> Self {
         Pacer {
             kind,
-            subject: String::new(),
             backoff: Backoff::default(),
             failing: Relog::default(),
         }
@@ -83,7 +80,7 @@ impl Pacer {
     pub(crate) fn relog(&mut self) {
         let kind = self.kind;
         if let Some(why) = self.failing.due() {
-            tracing::warn!(name: "poll_failed", target: "sources", subject = %self.subject, source = kind, error = %why, "a source could not read; trying again");
+            tracing::warn!(name: "poll_failed", target: "sources", kind, error = %why, "a source could not read; trying again");
         }
     }
 
@@ -91,7 +88,7 @@ impl Pacer {
     pub(crate) fn landed(&mut self) {
         self.backoff.succeeded();
         if self.failing.clear() {
-            tracing::info!(name: "poll_recovered", target: "sources", subject = %self.subject, source = self.kind, "a source reads again");
+            tracing::info!(name: "poll_recovered", target: "sources", kind = self.kind, "a source reads again");
         }
     }
 

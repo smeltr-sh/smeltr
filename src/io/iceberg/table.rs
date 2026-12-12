@@ -436,7 +436,7 @@ fn create(
         (CODEC.to_string(), codec_name(config.compression).to_string()),
     ]);
     let created = catalog.create_table(&config.namespace, &config.table, &fresh.schema, &spec, &properties)?;
-    tracing::info!(name: "table_created", target: "destinations", subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
+    tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
     Ok(created)
 }
 
@@ -538,7 +538,7 @@ fn evolve(
         ];
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
+                tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
@@ -852,7 +852,7 @@ impl Committer for IcebergCommitter {
                 self.reload().map_err(CommitError::Transient)?;
                 // The conflict may be a lost commit of these files that landed late.
                 if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", subject = %self.subject, table = %self.table, "a commit whose answer was lost had landed");
+                    tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.table, "a commit whose answer was lost had landed");
                     return Ok(());
                 }
                 Err(CommitError::Conflict)

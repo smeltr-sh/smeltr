@@ -166,8 +166,11 @@ line carries how long it held, so a reader of the log alone can see the
 outage whole. A failure that repeats is logged once, with its count, not once
 per retry; what a loop refuses it reports once with a count. A call site
 names a literal class and type with one constant sentence, and what varies
-rides in fields: `subject` names the thing the line is about, `error` carries
-what failed. Every refused answer the leader gives is logged by the layer
+rides in fields: `source`, `destination` or `pipeline` names the object the
+line is about, `subject` names anything else it is about, and `error` carries
+what failed. Every line about an object names it, whoever logs the line: its
+threads, a library its client uses, and its issues' `began` and `cleared` lines.
+Every refused answer the leader gives is logged by the layer
 that shapes it, and every security event by the store, once the change it
 records has committed, so neither depends on the handler remembering to. A
 security event is a `recorded` line of class `api`, and nothing else holds

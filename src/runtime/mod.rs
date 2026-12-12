@@ -207,8 +207,6 @@ pub struct Reader {
     dropped_unsaid: u64,
     /// The source's system unreachable, said once per change and on the interval, with the recovery.
     unreachable: crate::logs::Relog,
-    /// What this reader's lines call the source: the id its author gave it, or its number until [`Reader::named`].
-    subject: String,
     /// Recent refusals every destination this reader hears from gave, for the heartbeat. Shared with the transform
     /// threads serving the same destinations; a fresh, private ring until [`Reader::with_refusals`] injects a
     /// deployment-wide one.
@@ -571,9 +569,6 @@ pub fn lane(
     let mut reader = Reader::new(id, source, max_in_flight, metrics).with_byte_budget(byte_budget);
     if let Some(gate) = gate {
         reader = reader.with_gate(gate);
-    }
-    if let Some(name) = name {
-        reader = reader.named(name);
     }
     let read = topology.reads(id, "__source.headers");
     let watching = captures.cloned().zip(name.map(str::to_string));

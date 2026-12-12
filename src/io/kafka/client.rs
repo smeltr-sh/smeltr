@@ -438,11 +438,14 @@ impl Client {
             sizing: Mutex::new(ClientSizing::of(config).split_over(fill_queues)),
             ..RoutesInner::default()
         }));
+        // Its own span, not the first source's, for it reads for every source that attaches.
+        let about = tracing::trace_span!(target: "sources", parent: None, "a Kafka client", group = %config.group_id);
+        let _ = routes.0.about.set(about.clone());
         let ticket = super::kerberos::hold(&client_config)?;
         let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(routes.clone())?;
         let queues = routes.open_queues(&mut consumer);
         let consumer = Arc::new(consumer);
-        let engine = Engine::start(&consumer, queues, &routes, &clients)?;
+        let engine = about.in_scope(|| Engine::start(&consumer, queues, &routes, &clients))?;
         Ok(Arc::new(Client {
             routes,
             client_config,
@@ -893,6 +896,8 @@ pub(super) struct Slot {
     /// Woken when a fill queue goes from empty to holding records, a rebalance touches this source, or the client
     /// fails.
     pub(super) arrived: Wake,
+    /// The span its source attached in, which names the source to the client it shares (`Routes::name_sources`).
+    about: tracing::Span,
 }
 
 /// What a source, its fills and the client thread share, under the slot's lock.
@@ -958,6 +963,7 @@ impl Slot {
             fill_queues: Mutex::new(Arc::new(Vec::new())),
             next_fill: AtomicUsize::new(0),
             fillers: OnceLock::new(),
+            about: tracing::Span::current(),
             offsets: Mutex::new(super::Offsets::default()),
             state: Mutex::new(SlotState {
                 blocked: false,
@@ -1317,6 +1323,9 @@ struct RoutesInner {
     settling: Mutex<bool>,
     /// What `stats` last weighed.
     expansion: Mutex<Expansion>,
+    /// Set as the client starts: the span its threads and librdkafka's callbacks log in, which names every source
+    /// attached.
+    about: OnceLock<tracing::Span>,
 }
 
 /// What the client received and took when `Routes::stats` last weighed them, whether they took more memory per byte
@@ -1588,6 +1597,7 @@ impl Routes {
             slot.lock().settling = *settling;
             self.0.slots.lock().push(Arc::clone(slot));
         }
+        self.name_sources();
         let taken = {
             let mut by_topic = self.0.by_topic.lock();
             match slot.topics.iter().find(|t| by_topic.contains_key(t.as_ref())) {
@@ -1614,8 +1624,16 @@ impl Routes {
         }
     }
 
+    /// Names every source attached on the client's lines, as a source attaches or goes.
+    fn name_sources(&self) {
+        if let Some(about) = self.0.about.get() {
+            crate::logs::gather(about, "source", self.0.slots.lock().iter().map(|s| &s.about));
+        }
+    }
+
     fn detach(&self, slot: &Arc<Slot>) {
         self.0.slots.lock().retain(|s| !Arc::ptr_eq(s, slot));
+        self.name_sources();
         self.0.by_topic.lock().retain(|_, s| !Arc::ptr_eq(s, slot));
         slot.close_fill_queues();
         self.changed();
@@ -1904,13 +1922,15 @@ impl ClientContext for Routes {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, message: &str) {
-        super::librdkafka_said("sources", level, fac, message);
+        let _about = self.0.about.get().map(tracing::Span::enter);
+        super::librdkafka_said(level, fac, message);
     }
 
     /// Runs on librdkafka's own thread. Weighs what the client took against what it received, and the brokers it
     /// fetches from against those it names: more than [`FETCH_EXPANSION`] for each byte received, or more brokers, can
     /// take the client past the memory it is sized to.
     fn stats(&self, stats: rdkafka::Statistics) {
+        let _about = self.0.about.get().map(tracing::Span::enter);
         let received: u64 = stats.brokers.values().map(|b| b.rxbytes).sum();
         let taken = self.0.taken.load(Ordering::Relaxed);
         let mut last = self.0.expansion.lock();
@@ -1960,6 +1980,7 @@ impl ClientContext for Routes {
         &self,
         config: Option<&str>,
     ) -> Result<rdkafka::client::OAuthToken, Box<dyn std::error::Error>> {
+        let _about = self.0.about.get().map(tracing::Span::enter);
         // librdkafka asks again on its own schedule, so a refusal stalls the client until one is answered.
         match super::entra::token(config) {
             Ok(token) => {

@@ -2,6 +2,7 @@
 // connections, the line they fold into, and where each name leads.
 
 import type { Connected, ConnectionKind, ConnectionsResponse } from './api';
+import { quoted } from './map';
 
 /** How many names a row shows before the rest fold into "and N more". */
 export const SHOWN = 5;
@@ -110,11 +111,6 @@ export function listHash(kind: ConnectionKind, ids: string[]): string {
 /** The list at `hash`, narrowed to `ids` (`Narrowing`). */
 export function narrowedHash(hash: string, ids: string[]): string {
   return `${hash}?${new URLSearchParams(ids.map((id) => ['only', id]))}`;
-}
-
-/** `id` as one term of the map's search, whatever it holds (`map.ts`'s `parseQuery`). */
-function quoted(id: string): string {
-  return `"${id.replace(/["\\]/g, '\\$&')}"`;
 }
 
 /** Where the map draws the object, if it does: its node, or where several groups each draw it,
