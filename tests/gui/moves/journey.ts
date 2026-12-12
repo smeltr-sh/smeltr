@@ -1746,7 +1746,7 @@ const writeInto: Move = {
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
-    const written: string[] = [];
+    const written: (string | undefined)[] = [];
     for (const scope of ['shared', 'default']) {
       const res = await truth.get(
         `/api/areas/${scope}?branch=${encodeURIComponent(world.branch!)}`,
@@ -1755,7 +1755,7 @@ const writeInto: Move = {
         name: string;
         steps: { id: string; into: string }[];
       }[])
-        if (p.name === pipeline) written.push(p.steps.find((s) => s.id === 'parse')!.into);
+        if (p.name === pipeline) written.push(p.steps.find((s) => s.id === 'parse')?.into);
     }
     expect(written, `${pipeline} writes into ${into}`).toEqual([into]);
     return `parse "${pipeline}" into ${into === '$' ? 'the record' : into}`;
