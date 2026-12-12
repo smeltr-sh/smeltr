@@ -1,7 +1,7 @@
 <!--
-  An Iceberg destination's form: the table it writes, how it signs in to the
-  catalog, and, under Advanced, the catalog's and storage's own settings and
-  the delivery limits. Mutates `value` in place; the page's Save commits.
+  An Iceberg destination's form: the catalog and the table it writes, how it
+  signs in to the catalog, and, under Advanced, how storage is signed in to
+  and reached, and the delivery limits. Mutates `value` in place; the page's Save commits.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -20,13 +20,13 @@
     SIGN_INS,
     SIGNING_NAMES,
     catalogRefusal,
-    catalogStorageModified,
     namespaceRefusal,
     partitionRefusal,
     regionRefusal,
     setSignIn,
     signInOf,
     signingNameRefusal,
+    storageModified,
     type CatalogSignIn,
     type IcebergDestination,
   } from './iceberg';
@@ -39,7 +39,7 @@
   );
 
   // A refusal in a closed section would point at a field no one can see.
-  let storageOpen = $state(untrack(() => catalogStorageModified(d)));
+  let storageOpen = $state(untrack(() => storageModified(d)));
   $effect(() => {
     if (regionRefusal(d)) storageOpen = true;
   });
@@ -61,6 +61,17 @@
     The REST catalog's base address, before <code>/v1</code>.
   {/snippet}
 </UrlField>
+<Field optional field="warehouse" label="warehouse">
+  {#snippet help()}
+    The warehouse the catalog serves the table from.
+  {/snippet}
+  <input
+    type="text"
+    value={d.warehouse ?? ''}
+    oninput={(e) => (d.warehouse = optional(e.currentTarget.value))}
+    placeholder="the catalog's default"
+  />
+</Field>
 <div class="pair">
   <Field required field="namespace" label="namespace" error={namespaceRefusal(d.namespace) ?? null}>
     {#snippet help()}
@@ -75,8 +86,7 @@
 <Field label="catalog sign-in">
   {#snippet help()}
     What it signs in to the catalog with. AWS signatures sign every catalog call for Glue's Iceberg
-    endpoint or S3 Tables, with the storage credential and role under Catalog and storage, else each
-    worker's credentials.
+    endpoint or S3 Tables, with the credential under Storage, else each worker's credentials.
   {/snippet}
   <select value={signIn} onchange={(e) => setSignIn(d, e.currentTarget.value as CatalogSignIn)}>
     {#each Object.entries(SIGN_INS) as [choice, label] (choice)}
@@ -114,6 +124,30 @@
           {secrets}
           label="client secret"
           onchange={(v) => (d.clientSecret = v ?? '')}
+        />
+      </Field>
+      <UrlField
+        field="tokenUrl"
+        label="token URL"
+        bind:value={d.tokenUrl}
+        sends
+        optional
+        placeholder="https://auth.example.com/oauth2/token"
+      >
+        {#snippet help()}
+          Where the client's token is obtained. Default: the catalog's own <code
+            >/v1/oauth/tokens</code
+          >.
+        {/snippet}
+      </UrlField>
+      <Field optional field="scope" label="scope">
+        {#snippet help()}
+          The scope the client's token is asked for. Use the scope your catalog takes.
+        {/snippet}
+        <input
+          type="text"
+          value={d.scope ?? ''}
+          oninput={(e) => (d.scope = optional(e.currentTarget.value))}
         />
       </Field>
     {:else if signIn === 'aws'}
@@ -159,44 +193,7 @@
   </Field>
 </TableSettings>
 <TlsFields value={d} farEnd="destination" />
-<Advanced label="Catalog and storage" modified={catalogStorageModified(d)} bind:open={storageOpen}>
-  <Field optional field="warehouse" label="warehouse">
-    {#snippet help()}
-      The warehouse the catalog serves the table from.
-    {/snippet}
-    <input
-      type="text"
-      value={d.warehouse ?? ''}
-      oninput={(e) => (d.warehouse = optional(e.currentTarget.value))}
-      placeholder="the catalog's default"
-    />
-  </Field>
-  {#if signIn === 'client'}
-    <UrlField
-      field="tokenUrl"
-      label="token URL"
-      bind:value={d.tokenUrl}
-      sends
-      optional
-      placeholder="https://auth.example.com/oauth2/token"
-    >
-      {#snippet help()}
-        Where the client's token is obtained. Default: the catalog's own <code
-          >/v1/oauth/tokens</code
-        >.
-      {/snippet}
-    </UrlField>
-    <Field optional field="scope" label="scope">
-      {#snippet help()}
-        The scope the client's token is asked for. Use the scope your catalog takes.
-      {/snippet}
-      <input
-        type="text"
-        value={d.scope ?? ''}
-        oninput={(e) => (d.scope = optional(e.currentTarget.value))}
-      />
-    </Field>
-  {/if}
+<Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>
   <ConnectorAccess store="iceberg" value={d} show="credential" {secrets} />
   <ConnectorAccess
     store="iceberg"

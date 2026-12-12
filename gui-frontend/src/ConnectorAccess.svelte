@@ -397,20 +397,15 @@
     </div>
     {@render serverField('username', 'username', 'The user it signs in as.')}
   {/if}
-  <Field
-    label={store === 'iceberg' ? 'storage credential' : 'credential'}
-    required={store === 'sftp'}
-    optional={store !== 'sftp'}
-  >
+  <Field label="credential" required={store === 'sftp'} optional={store !== 'sftp'}>
     {#snippet help()}
       {#if store === 'sftp'}
         What the user signs in with: a password, or an unencrypted private key in OpenSSH's format.
       {:else if store === 'elasticsearch'}
         What the client signs in with. A cluster with security off needs none.
       {:else if store === 'iceberg'}
-        What signs in to the table's storage. A catalog that vends credentials needs nothing named
-        here; without them, each worker's own credentials sign in. A role ARN is assumed in place of
-        what the catalog vends.
+        What signs in to the table's storage. Keep the first choice when the catalog vends
+        credentials: any other choice signs in in their place.
       {:else if store === 's3'}
         How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
         role, or environment variables), keep each worker's credentials and name nothing. Pick an

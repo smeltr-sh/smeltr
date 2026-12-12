@@ -115,7 +115,7 @@ export function partitionRefusal(term: string): string | undefined {
 export function regionRefusal(d: IcebergDestination): string | undefined {
   if (d.signingName === undefined || d.region !== undefined) return undefined;
   if (signingRegion(d.catalog) !== undefined) return undefined;
-  return "The catalog's address names no AWS region to sign its calls for. Set the region under Catalog and storage, or use the service's own address, such as https://glue.us-east-1.amazonaws.com/iceberg.";
+  return "The catalog's address names no AWS region to sign its calls for. Set the region under Storage, or use the service's own address, such as https://glue.us-east-1.amazonaws.com/iceberg.";
 }
 
 /** Why the signing service cannot be saved, or nothing. */
@@ -125,13 +125,7 @@ export function signingNameRefusal(d: IcebergDestination): string | undefined {
   return `The signing service is ${SIGNING_NAMES.join(' or ')}.`;
 }
 
-/** Drives the Catalog and storage header's marker: every field it hides. */
-export function catalogStorageModified(d: IcebergDestination): boolean {
-  return (
-    d.warehouse !== undefined ||
-    d.tokenUrl !== undefined ||
-    d.scope !== undefined ||
-    credentialOf('iceberg', d) !== 'catalog' ||
-    accessModified('iceberg', d)
-  );
+/** Drives the Storage header's marker: every field it hides. */
+export function storageModified(d: IcebergDestination): boolean {
+  return credentialOf('iceberg', d) !== 'catalog' || accessModified('iceberg', d);
 }
