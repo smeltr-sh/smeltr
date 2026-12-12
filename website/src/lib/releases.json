@@ -30,6 +30,10 @@
           {
             "text": "The Iceberg and Delta destination forms now have one Advanced section, which holds partitioning, storage, the delivery limits and the other table settings. On the Iceberg form, warehouse follows the catalog. Token URL and scope sit with the OAuth client's id and secret. The Iceberg form's region and endpoint are now named storage region and storage endpoint.",
             "prs": [1488]
+          },
+          {
+            "text": "A table an Iceberg destination creates names its partition fields without the characters a folder name would percent-encode: `day(@timestamp)` writes to `timestamp_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`. A table that exists keeps its partition field names. To name them yourself, leave `partition by` empty and add the partition fields to the table with your query engine.",
+            "prs": [1494]
           }
         ]
       },
