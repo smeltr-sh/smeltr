@@ -179,8 +179,8 @@
   // The box applies as it is typed; Enter skips the wait.
   $effect(() => {
     const typed = text;
-    if (typed === untrack(() => toText(filters))) return;
     clearDebounce();
+    if (typed === untrack(() => toText(filters))) return;
     debounceHandle = setTimeout(() => go(fromText(typed, filters.levels)), SEARCH_DEBOUNCE_MS);
   });
 
@@ -329,7 +329,7 @@
               {/if}
               {#if opened[row.id]}
                 <dl class="detail">
-                  {#each detail as field (field.name)}
+                  {#each detail as field, at (at)}
                     <dt class="mono">{field.name}</dt>
                     <dd class="mono">{field.value}</dd>
                   {/each}
