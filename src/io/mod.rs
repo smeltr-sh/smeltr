@@ -623,6 +623,9 @@ pub struct SalvageTarget {
     pub dlq: DestId,
     /// The identity the record is keyed on there.
     pub doc_id: Option<String>,
+    /// The record's value of the `__destination` field the DLQ reads: where in the DLQ the record goes. `None` when the
+    /// DLQ reads none, or the record has no value for it.
+    pub placement: Option<String>,
     /// A delivery rule already sent the record there, so a refusal does not send it again.
     pub reached: bool,
 }
@@ -749,13 +752,13 @@ impl OwnedRecord {
 
     /// This record as `dlq`, which writes `payload`, is sent it in salvage: keyed as its plan says, or `None` when a
     /// delivery rule already sent it there. A DLQ the plan does not know of is sent it keyed as here. The plan goes
-    /// along, for the next DLQ down the chain if `dlq` refuses it too. The placement stays behind: it routes within the
-    /// destination it was computed for.
+    /// along, for the next DLQ down the chain if `dlq` refuses it too. The record goes where the plan places it in `dlq`,
+    /// or to `dlq`'s default topic, index, prefix or table when the plan has no placement for `dlq`.
     pub(crate) fn salvage_for<'s>(&'s self, dlq: DestId, payload: &'s Payload) -> Option<OutgoingRecord<'s>> {
-        let doc_id = match self.salvage_to.iter().flatten().find(|t| t.dlq == dlq) {
+        let (doc_id, placement) = match self.salvage_to.iter().flatten().find(|t| t.dlq == dlq) {
             Some(t) if t.reached => return None,
-            Some(t) => t.doc_id.as_deref(),
-            None => self.doc_id.as_deref(),
+            Some(t) => (t.doc_id.as_deref(), t.placement.as_deref()),
+            None => (self.doc_id.as_deref(), None),
         };
         let (value, unfit) = match self.kept.iter().find(|(p, _)| p == payload) {
             _ if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
@@ -766,7 +769,7 @@ impl OwnedRecord {
             value,
             payload,
             unfit,
-            placement: None,
+            placement,
             doc_id,
             key: self.key.as_deref(),
             salvaged: true,

@@ -2,6 +2,17 @@
   {
     "version": "1.4.1",
     "summary": "Routes that write different records can share an Iceberg or Delta destination when each names its own table.",
+    "features": [
+      {
+        "title": "Before you upgrade",
+        "items": [
+          {
+            "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
+            "prs": [1485]
+          }
+        ]
+      }
+    ],
     "fixes": [
       {
         "title": "Sources and destinations",
