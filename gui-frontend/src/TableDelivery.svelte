@@ -18,7 +18,7 @@
     fileIntervalSecs?: number;
   };
 
-  /** Whether any delivery limit is away from its default, for the Advanced header's marker. */
+  /** Returns whether any delivery limit differs from its default, for the Advanced header's marker. */
   export function tableDeliveryModified(d: TableDelivery): boolean {
     return (
       (d.compression ?? 'zstd') !== 'zstd' ||

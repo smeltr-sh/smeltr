@@ -11,7 +11,7 @@
 
   type TableShape = TableChanges & OtherKeys & { partitionBy?: string[] };
 
-  /** Whether a table setting is away from its default, for the Advanced header's marker. */
+  /** Returns whether a table setting differs from its default, for the Advanced header's marker. */
   export function tableModified(d: TableShape): boolean {
     return (
       (d.partitionBy?.length ?? 0) > 0 ||
