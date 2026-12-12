@@ -1,5 +1,31 @@
 [
   {
+    "version": "1.4.1",
+    "summary": "Routes that write different records can share an Iceberg or Delta destination when each names its own table.",
+    "features": [
+      {
+        "title": "Before you upgrade",
+        "items": [
+          {
+            "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
+            "prs": [1485]
+          }
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "Routes whose pipelines write different records can now deliver to one Iceberg or Delta destination when each sets `__destination.table`: each table takes the record of the rows written to it. The routes that leave `__destination.table` unset write the default table, so they must write the same record. Before, save refused routes that wrote different records to one such destination.",
+            "prs": [1485]
+          }
+        ]
+      }
+    ]
+  },
+  {
     "version": "1.4.0",
     "date": "2026-12-11",
     "summary": "Prometheus destinations send several requests at once, locked tests check each field's type, and workers reading Kafka or writing files stay within their memory limit.",

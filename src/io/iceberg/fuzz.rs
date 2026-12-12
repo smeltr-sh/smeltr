@@ -51,7 +51,7 @@ use crate::io::iceberg::metadata::{
 };
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
-use crate::io::settings::{Compression, DestinationConfig, SecretRef, TableChanges};
+use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
 use crate::io::{Destination, OwnedRecord, Unsent};
 use crate::plan::config::OtherKeys;
 
@@ -898,8 +898,8 @@ fn writer(
     Ok(FileDestination::new(
         "iceberg",
         "d",
-        FileConfig::new(d, config.file_interval, config.in_flight, None),
-        table,
+        FileConfig::new(d, config.file_interval, config.in_flight),
+        Writes::One(table),
         runtime.clone(),
         account,
     ))
@@ -986,7 +986,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             runtime.clone(),
         );
         let (opened, asked) = (opened.clone(), asked.clone());
-        move |table: &str| {
+        move |table: &str, _: &DataType| {
             asked.lock().push(table.to_string());
             let (fake, store) = (opened.lock().entry(table.to_string()))
                 .or_insert_with(|| (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new())))
@@ -1004,17 +1004,17 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
             assemble(&config, &record, committer, store)
         }
     };
-    let default = open(&config.table).map_err(|e| format!("the default table: {e:?}"))?;
     let tables = Tables {
         default: config.table.clone(),
+        records: Records::from([(RecordOf::Route(0), record.clone())]),
         open: Box::new(open),
     };
     let account = crate::memory_bank::MemoryBank::new(1 << 30).open(1 << 30);
     let dest = FileDestination::new(
         "iceberg",
         "d",
-        FileConfig::new(d, config.file_interval, config.in_flight, Some(tables)),
-        default,
+        FileConfig::new(d, config.file_interval, config.in_flight),
+        Writes::Tables(tables),
         runtime.clone(),
         account,
     );
@@ -1050,6 +1050,7 @@ fn tables_named(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
         let mut rows = delivered(record, leaves, &rows);
         for (row, name) in rows.iter_mut().zip(named) {
             row.placement = name;
+            row.record_of = Some(RecordOf::Route(0));
         }
         let now = loop {
             match dest.send(batch, &rows) {

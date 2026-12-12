@@ -22,10 +22,11 @@ use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
     BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
-    FileRow, Layout, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target, Unpartitioned,
+    FileRow, Layout, Opener, ParquetFormat, Partition, Partitioner, Refused, Reopen, TAKE_BYTES, Tables, Target,
+    Unpartitioned, Writes,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
-use smeltr::io::settings::Compression;
+use smeltr::io::settings::{Compression, RecordOf};
 use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, Unsent, held_bytes};
 use smeltr::memory_bank::MemoryBank;
 use smeltr::plan::config::Payload;
@@ -293,9 +294,14 @@ struct Table {
     record: Record,
 }
 
-/// A test destination's settings: the file writer's, and its default table's.
+/// The record type of each route, by its index, that a destination writing tables writes.
+const ROUTE_RECORDS: [DataType; 3] = [DataType::Str, DataType::I64, DataType::F64];
+
+/// A test destination's settings: the file writer's, its default table's, and what opens the other tables rows name,
+/// if they may name any.
 struct Config {
     files: FileConfig,
+    others: Option<Opener>,
     layout: Layout,
     reopen: Option<Reopen>,
     max_file_bytes: usize,
@@ -318,8 +324,8 @@ impl std::ops::DerefMut for Config {
 
 fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> Config {
     Config {
+        others: None,
         files: FileConfig {
-            tables: None,
             commit_interval: INTERVAL,
             stall_after: Duration::from_secs(30),
             attributes: Attributes::new(),
@@ -355,17 +361,33 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
     });
     let Config {
         files,
+        others,
         layout,
         reopen,
         max_file_bytes,
         take_bytes,
     } = config;
     let default = Target::new(layout, reopen, store.clone(), committer, max_file_bytes, take_bytes);
+    let writes = match others {
+        None => Writes::One(default),
+        // The default table, `main`, opens once: it stays open.
+        Some(others) => {
+            let main = Mutex::new(Some(default));
+            Writes::Tables(Tables {
+                default: "main".into(),
+                records: (0..).zip(ROUTE_RECORDS).map(|(r, t)| (RecordOf::Route(r), t)).collect(),
+                open: Box::new(move |name, record| match name {
+                    "main" => Ok(main.lock().take().expect("main opens once")),
+                    _ => others(name, record),
+                }),
+            })
+        }
+    };
     let d = FileDestination::new(
         "table",
         "d",
         files,
-        default,
+        writes,
         runtime.clone(),
         MemoryBank::new(share).open(share),
     );
@@ -378,8 +400,9 @@ fn sharing(config: Config, answers: &[Answer], share: usize) -> Table {
 }
 
 impl Table {
-    /// Hands `rows` over as `batch`, which the destination takes in flight.
+    /// Opens the tables `rows` write and hands them over as `batch`, which the destination takes in flight.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
+        self.d.prepare(rows).unwrap();
         self.d.send(batch, rows).unwrap()
     }
 
@@ -1706,12 +1729,13 @@ fn a_put_that_never_answers_beside_two_of_one_encoder_that_landed_leaves_no_file
 
 // --- many tables --------------------------------------------------------------
 
-/// What a destination's opener did: each table's committer record, by name, and every name it was asked to open.
+/// What a destination's opener did: each table's committer record, by name, and every name it was asked to open,
+/// with the record type of the row it was opened for.
 #[derive(Default)]
 struct Opened {
     records: Mutex<HashMap<String, Record>>,
     stores: Mutex<HashMap<String, Arc<InMemory>>>,
-    asked: Mutex<Vec<String>>,
+    asked: Mutex<Vec<(String, DataType)>>,
 }
 
 impl Opened {
@@ -1720,7 +1744,7 @@ impl Opened {
     }
 
     fn asked(&self) -> Vec<String> {
-        self.asked.lock().clone()
+        self.asked.lock().iter().map(|(name, _)| name.clone()).collect()
     }
 }
 
@@ -1741,33 +1765,30 @@ fn many_of(
 ) -> (Table, Arc<Opened>) {
     let opened = Arc::new(Opened::default());
     let asked = opened.clone();
-    c.tables = Some(Tables {
-        default: "main".into(),
-        open: Box::new(move |name| {
-            asked.asked.lock().push(name.to_string());
-            let answers = open(name)?;
-            let record = Record::default();
-            asked.records.lock().insert(name.to_string(), record.clone());
-            let layout = Layout {
-                format: Arc::new(ParquetFormat::new(vec![raw_schema()], Compression::None.into())),
-                partitioner: Arc::new(Unpartitioned),
-            };
-            let committer = Box::new(Recording {
-                answers: answers.into(),
-                record,
-            });
-            let store = Arc::new(InMemory::new());
-            asked.stores.lock().insert(name.to_string(), store.clone());
-            Ok(Target::new(
-                layout,
-                None,
-                store,
-                committer,
-                64 * 1024 * 1024,
-                TAKE_BYTES,
-            ))
-        }),
-    });
+    c.others = Some(Box::new(move |name, record| {
+        asked.asked.lock().push((name.to_string(), record.clone()));
+        let answers = open(name)?;
+        let record = Record::default();
+        asked.records.lock().insert(name.to_string(), record.clone());
+        let layout = Layout {
+            format: Arc::new(ParquetFormat::new(vec![raw_schema()], Compression::None.into())),
+            partitioner: Arc::new(Unpartitioned),
+        };
+        let committer = Box::new(Recording {
+            answers: answers.into(),
+            record,
+        });
+        let store = Arc::new(InMemory::new());
+        asked.stores.lock().insert(name.to_string(), store.clone());
+        Ok(Target::new(
+            layout,
+            None,
+            store,
+            committer,
+            64 * 1024 * 1024,
+            TAKE_BYTES,
+        ))
+    }));
     let t = table(c, answers);
     opened.records.lock().insert("main".into(), t.record.clone());
     (t, opened)
@@ -1778,6 +1799,7 @@ fn naming(texts: &[&str]) -> Vec<OwnedRecord> {
     let mut rows = rows(&raw_schema(), texts);
     for (row, text) in rows.iter_mut().zip(texts) {
         row.placement = text.split_once(':').map(|(table, _)| table.to_string());
+        row.record_of = Some(RecordOf::Route(0));
     }
     rows
 }
@@ -1798,6 +1820,23 @@ fn a_batch_naming_a_table_not_open_waits_until_prepare_opens_it_and_each_table_c
     assert_eq!(t.completed(1), vec![1]);
     assert_eq!(rows_in(&opened.commits("main")), 2);
     assert_eq!(rows_in(&opened.commits("other")), 2);
+}
+
+#[test]
+fn each_table_is_opened_for_the_record_type_of_the_first_row_for_it_the_destination_writes() {
+    let (mut t, opened) = many(&[], |_| Ok(Vec::new()));
+    // `one`'s first row is of no record type the destination writes, so `one` is opened for its second row's.
+    let mut rows = naming(&["one:z", "one:a", "two:b", "one:c", "three:d"]);
+    for (row, route) in rows.iter_mut().zip([None, Some(1), Some(2), Some(0), None]) {
+        row.record_of = route.map(RecordOf::Route);
+    }
+    let refused = t.deliver(1, &rows);
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].reason.contains("record type"), "{}", refused[0].reason);
+    let mut asked = opened.asked.lock().clone();
+    asked.sort_by(|a, b| a.0.cmp(&b.0));
+    let [_, one, two] = ROUTE_RECORDS;
+    assert_eq!(asked, [("one".to_string(), one), ("two".to_string(), two)]);
 }
 
 #[test]
