@@ -853,6 +853,7 @@
       placeholder={CHOOSE.pipeline}
       invalid={!route.pipeline}
       newLabel={'+ New pipeline…'}
+      empty={route.source ? undefined : 'choose a source first'}
       onnew={route.source && onnewpipeline ? () => onnewpipeline(route) : undefined}
       onpick={(pipeline) => (route.pipeline = pipeline)}
     />
