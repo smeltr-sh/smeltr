@@ -1,15 +1,6 @@
 // Change and deploy (W1-W11) and reading the history (S4): editing on a branch, opening a change, reviewing
 // it, bringing it current, deploying it, closing it, rolling back, and the branch list.
-import {
-  test,
-  expect,
-  addAccount,
-  goto,
-  signedIn,
-  signInThroughGui,
-  type Api,
-  type Leader,
-} from '../fleet';
+import { test, expect, addAccount, goto, signInThroughGui, type Api, type Leader } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import type { Page } from '@playwright/test';
 import { historyRow } from '../moves/change';
@@ -148,15 +139,7 @@ test('a branch is offered to start only to an editor somewhere', async ({
     ['vera', 'readers', 0],
     ['eddie', 'writers', 1],
   ] as const) {
-    const made = await api.post('/api/accounts', {
-      authSource: 'local',
-      username,
-      displayName: username,
-      roles: [role],
-    });
-    const first = await signedIn(leader, username, made.temporaryPassword);
-    await first.put('/api/auth/password', { username, newPassword: `${username}-chosen-password` });
-    await first.ctx.dispose();
+    await (await addAccount(leader, api, username, username, [role])).ctx.dispose();
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
     await page.goto(leader.url);
