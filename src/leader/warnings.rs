@@ -2304,8 +2304,9 @@ struct Fold {
 }
 
 enum FoldBy {
-    /// A source or destination, by its author's name, within the group the row was delivered under.
-    Subject,
+    /// A source or destination, by its author's name in the row's field of this name, within the group the row was
+    /// delivered under.
+    Field(&'static str),
     Worker,
 }
 
@@ -2314,7 +2315,7 @@ const FOLDS: &[Fold] = &[
         line: ("destinations", "stalled"),
         condition: Condition::DestinationUnreachable,
         detail: "error",
-        by: FoldBy::Subject,
+        by: FoldBy::Field("destination"),
     },
     Fold {
         line: ("deploy", "commit_refused"),
@@ -2459,8 +2460,8 @@ fn fold_logged_details(out: &mut [Warning], logged: &[Logged]) {
             .iter()
             .filter(|l| l.is(fold.line))
             .filter(|l| match fold.by {
-                FoldBy::Subject => {
-                    l.row.group_id == warning.group && l.field("subject") == Some(warning.subject_id.as_str())
+                FoldBy::Field(field) => {
+                    l.row.group_id == warning.group && l.field(field) == Some(warning.subject_id.as_str())
                 }
                 FoldBy::Worker => l.row.worker_id == warning.subject_id,
             })
@@ -5389,14 +5390,14 @@ mod tests {
                         NOW - 60_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "search"), ("error", "connection refused")],
+                        &[("destination", "search"), ("error", "connection refused")],
                     ),
                     line_event(
                         1,
                         NOW - 30_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "search"), ("error", "503 unavailable")],
+                        &[("destination", "search"), ("error", "503 unavailable")],
                     ),
                 ],
             )
@@ -5528,7 +5529,7 @@ mod tests {
                         NOW - 50_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "es-prod"), ("error", "connection refused")],
+                        &[("destination", "es-prod"), ("error", "connection refused")],
                     ),
                     // No `error` field: the sentence stands in for it.
                     line_event(
@@ -5612,7 +5613,7 @@ mod tests {
                         at,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "search"), ("error", error)],
+                        &[("destination", "search"), ("error", error)],
                     )],
                 )
                 .unwrap();
@@ -5643,14 +5644,14 @@ mod tests {
                         NOW - 50_000,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "search"), ("error", "search refused")],
+                        &[("destination", "search"), ("error", "search refused")],
                     ),
                     line_event(
                         1,
                         NOW - 20_000,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "archive"), ("error", "archive refused")],
+                        &[("destination", "archive"), ("error", "archive refused")],
                     ),
                     line_event(
                         2,
@@ -5713,7 +5714,7 @@ mod tests {
                     NOW - 20_000,
                     "destinations.stalled",
                     "stalled",
-                    &[("subject", "search"), ("error", "refused")],
+                    &[("destination", "search"), ("error", "refused")],
                 )],
             )
             .unwrap();
