@@ -2244,15 +2244,22 @@ const produceSchema: Move = {
   },
 };
 
-/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts), makes a
- * schema with the id `id` from the built-in ECS release, and saves it, naming a branch if the GUI asks for one. */
-async function newSchemaFrom(j: Journey, named: string, id: string, listed: string[]) {
+/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts) in `on`,
+ * as a page shows every destination's picker at once, makes a schema with the id `id` from the built-in ECS release,
+ * and saves it, naming a branch if the GUI asks for one. */
+async function newSchemaFrom(
+  j: Journey,
+  on: Page | Locator,
+  named: string,
+  id: string,
+  listed: string[],
+) {
   const { page } = j;
   // A picker with no schema left to offer is the New schema button alone, under the picker's name. Until the
   // schemas load it is the button whatever is left, so which it settles on comes from the branch.
   if (j.world.editing.schemas.some((s) => !listed.includes(s))) {
-    await page.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
-  } else await page.getByRole('button', { name: named }).click();
+    await on.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
+  } else await on.getByRole('button', { name: named }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'ECS', exact: true }).click();
   await dialog.getByLabel('id', { exact: true }).fill(id);
@@ -2283,6 +2290,7 @@ const makeSchemaInPlace: Move = {
       const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
       await newSchemaFrom(
         j,
+        page,
         'Add a schema it produces',
         id,
         produced.map((ps) => ps.slice(pipeline.length + 1)),
@@ -2299,7 +2307,8 @@ const makeSchemaInPlace: Move = {
     const accepts = before.config.destinations.find(
       (d: { id: string }) => d.id === destination,
     ).accepts;
-    await newSchemaFrom(j, 'Add a schema it accepts', id, accepts ?? []);
+    const card = page.locator(`#destination-${destination}`);
+    await newSchemaFrom(j, card, 'Add a schema it accepts', id, accepts ?? []);
     await save(j, unsaved(page));
     await editingIsSaved(j);
     const saved = await savedOn(j, 'destinations', destination);
