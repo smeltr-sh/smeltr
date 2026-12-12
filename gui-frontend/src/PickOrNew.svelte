@@ -13,6 +13,7 @@
     onpick,
     label,
     invalid = false,
+    empty = 'nothing to choose yet',
     class: className,
   }: {
     value: string;
@@ -28,17 +29,24 @@
     label?: string;
     /** Marks the picker `aria-invalid` when its value would make the save refused. The caller draws the mark. */
     invalid?: boolean;
+    /** Why there is nothing to choose, said in place of the placeholder while the picker has neither a choice nor
+     * `onnew`, and is disabled. */
+    empty?: string;
     class?: string;
   } = $props();
 
   /** No id is ever this, since it is not a word. */
   const NEW = '\u0000new';
+
+  let nothing = $derived(choices.length === 0 && !onnew);
 </script>
 
 <select
   class={className}
   aria-label={label}
   aria-invalid={invalid}
+  disabled={nothing}
+  data-why={nothing ? empty : undefined}
   {value}
   onchange={(e) => {
     const el = e.currentTarget;
@@ -48,7 +56,14 @@
     else if (v !== '') onpick(v);
   }}
 >
-  {#if !value}<option value="">{placeholder}</option>{/if}
+  {#if !value}<option value="">{nothing ? empty : placeholder}</option>{/if}
   {#each choices as c}<option value={c}>{choiceLabel(c)}</option>{/each}
   {#if onnew}<option value={NEW}>{newLabel}</option>{/if}
 </select>
+
+<style>
+  select:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+</style>

@@ -798,6 +798,9 @@ test('A1: a route is started before anything else is saved, its source made from
   await expect(admin.getByText('a route names no source')).toBeVisible();
   await expect(source).toHaveAttribute('aria-invalid', 'true');
   await expect(save).toBeDisabled();
+  // With no pipeline yet, a new one waits on the source's capture: nothing to choose until a source is.
+  await expect(pipeline).toBeDisabled();
+  await expect(pipeline).toContainText('choose a source first');
   await source.selectOption({ label: '+ New source\u2026' });
   const dialog = admin.getByRole('dialog', { name: 'add source' });
   await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
@@ -807,6 +810,7 @@ test('A1: a route is started before anything else is saved, its source made from
   await expect(source).toHaveValue('metrics-1');
   await expect(source).toHaveAttribute('aria-invalid', 'false');
   await expect(admin.getByText('a route from metrics-1 names no pipeline')).toBeVisible();
+  await expect(pipeline).toBeEnabled();
   await expect(pipeline).toHaveAttribute('aria-invalid', 'true');
   await expect(save).toBeDisabled();
   // Saved there and then, as a destination made from the card is.
