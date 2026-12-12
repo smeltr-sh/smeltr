@@ -7063,10 +7063,9 @@
             "examples": [
               ["day(ts)", "host"],
               ["bucket(16, user.id)"],
-              ["truncate(4, name)", "hour(ts)"],
-              ["day(@timestamp) as event_day"]
+              ["truncate(4, name)", "hour(ts)"]
             ],
-            "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. Add `as name` to name the partition field; the table's folders show that name: `day(@timestamp) as event_day` writes to `event_day=2026-12-12/`. A table that exists keeps its own."
+            "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
           },
           {
             "name": "otherKeys",

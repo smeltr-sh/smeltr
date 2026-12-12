@@ -107,29 +107,27 @@ const TABLES: Pool = &[
     (r#""  ""#, true),
 ];
 
-/// A partition term, whether it is refused, the partition field it names, and the transform of a column it makes.
-const TERMS: &[(&str, bool, &str, &str)] = &[
-    ("host", false, "host", "host"),
-    (" host ", false, "host", "host"),
-    ("day(ts)", false, "ts_day", "day(ts)"),
-    ("hour( ts )", false, "ts_hour", "hour(ts)"),
-    ("bucket(16, id)", false, "id_bucket", "bucket16(id)"),
-    ("bucket(8,id)", false, "id_bucket", "bucket8(id)"),
-    ("truncate(4, name)", false, "name_trunc", "truncate4(name)"),
-    ("http.host", false, "http.host", "http.host"),
-    ("year(event.ts)", false, "event.ts_year", "year(event.ts)"),
-    ("day(ts) as event_day", false, "event_day", "day(ts)"),
-    ("hour(ts) as ts_day", false, "ts_day", "hour(ts)"),
-    ("", true, "", ""),
-    ("  ", true, "", ""),
-    ("day(ts", true, "", ""),
-    ("bucket(0, id)", true, "", ""),
-    ("bucket(id)", true, "", ""),
-    ("day(a, b)", true, "", ""),
-    ("month()", true, "", ""),
-    ("frobnicate(ts)", true, "", ""),
-    ("a..b", true, "", ""),
-    ("day(ts) as ", true, "", ""),
+/// A partition term, whether it is refused, and the partition field it names.
+const TERMS: &[(&str, bool, &str)] = &[
+    ("host", false, "host"),
+    (" host ", false, "host"),
+    ("day(ts)", false, "ts_day"),
+    ("ts_day", false, "ts_day"),
+    ("hour( ts )", false, "ts_hour"),
+    ("bucket(16, id)", false, "id_bucket"),
+    ("bucket(8,id)", false, "id_bucket"),
+    ("truncate(4, name)", false, "name_trunc"),
+    ("http.host", false, "http.host"),
+    ("year(event.ts)", false, "event.ts_year"),
+    ("", true, ""),
+    ("  ", true, ""),
+    ("day(ts", true, ""),
+    ("bucket(0, id)", true, ""),
+    ("bucket(id)", true, ""),
+    ("day(a, b)", true, ""),
+    ("month()", true, ""),
+    ("frobnicate(ts)", true, ""),
+    ("a..b", true, ""),
 ];
 
 /// A credential is refused when its name is blank: no worker could look it up.
@@ -448,19 +446,18 @@ fn known(rng: &mut Rng) -> Case {
     let (mut unreadable, mut duplicate) = (false, false);
     if rng.chance(2) {
         let mut terms = Vec::new();
-        let (mut names, mut made) = (BTreeSet::new(), BTreeSet::new());
+        let mut names = BTreeSet::new();
         for _ in 0..rng.below(4) {
-            let picks: Vec<_> = TERMS.iter().filter(|(_, bad, ..)| !clean || !bad).collect();
-            let (term, bad, name, field) = **rng.pick(&picks);
-            // Two terms naming one partition field, or making one transform of a column, are refused.
-            if clean && (names.contains(name) || made.contains(field)) {
+            let picks: Vec<_> = TERMS.iter().filter(|(_, bad, _)| !clean || !bad).collect();
+            let (term, bad, name) = **rng.pick(&picks);
+            // Two terms naming one partition field are refused.
+            if clean && names.contains(name) {
                 continue;
             }
             if bad {
                 unreadable = true;
-            } else {
-                let (new_name, new_field) = (names.insert(name), made.insert(field));
-                duplicate |= !(new_name && new_field);
+            } else if !names.insert(name) {
+                duplicate = true;
             }
             terms.push(Value::from(term));
         }

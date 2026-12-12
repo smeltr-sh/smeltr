@@ -2727,7 +2727,7 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         (
             r#","partitionBy":["week(ts)"]"#.to_string(),
             "partitionBy",
-            "is not a partition term",
+            "is no partition term",
         ),
         (
             format!(r#","token":{secret},"clientId":"me","clientSecret":{secret}"#),

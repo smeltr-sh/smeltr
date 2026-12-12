@@ -28,7 +28,7 @@
             "prs": [1488]
           },
           {
-            "text": "An Iceberg destination's `partition by` term can now end in `as name`, which names the partition field. The table's folders show it: `day(@timestamp) as event_day` writes to `event_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`.",
+            "text": "A table an Iceberg destination creates names its partition fields without the characters a folder name would percent-encode: `day(@timestamp)` writes to `timestamp_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`. A table that exists keeps its partition field names. To name them yourself, leave `partition by` empty and add the partition fields to the table with your query engine.",
             "prs": [1494]
           }
         ]

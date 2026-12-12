@@ -753,8 +753,8 @@ mod tests {
         }
     }
 
-    /// A table is created partitioned by `partitionBy`, so a save is refused when a term cannot be applied to the
-    /// record: a field it lacks, a transform that does not fit the field's type, or a name that is another column's.
+    /// A table is created partitioned by `partitionBy`, so a save is refused when a term of it is one the record
+    /// cannot take: a field it lacks, or a transform that does not fit the field's type.
     #[test]
     fn a_table_is_partitioned_by_what_its_record_holds() {
         let iceberg =
@@ -768,12 +768,6 @@ mod tests {
                 Some("`partition by` names missing, which the record lacks"),
             ),
             (iceberg, r#"["day(a)"]"#, Some("`partition by` term \"day(a)\"")),
-            (iceberg, r#"["a as a", "bucket(4, a) as b"]"#, None),
-            (
-                iceberg,
-                r#"["bucket(4, a) as a"]"#,
-                Some("`partition by` term \"bucket(4, a) as a\": a column of the record is already named a"),
-            ),
             (delta, r#"["a"]"#, None),
             (
                 delta,
@@ -782,7 +776,16 @@ mod tests {
             ),
         ];
         for (table, partition_by, refused) in cases {
-            let system = load_str(&partitioned(table, partition_by)).unwrap();
+            let system = load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
+                  "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
+                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#
+            ))
+            .unwrap();
             match (system.compile_topology(), refused) {
                 (Ok(_), None) => {}
                 (Err(errors), Some(why)) => assert!(
@@ -791,43 +794,6 @@ mod tests {
                 ),
                 (got, _) => panic!("{table} {partition_by}: {:?}", got.err()),
             }
-        }
-    }
-
-    /// A system whose route writes the record `{ a: "x" }` to `table`, partitioned by `partition_by`.
-    fn partitioned(table: &str, partition_by: &str) -> String {
-        format!(
-            r#"{{
-              "version": 1,
-              "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
-              "destinations": [{{ "id": "table", {table}, "partitionBy": {partition_by} }}],
-              "pipelines": [{{ "id": "p", "name": "p", "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\";" }}] }}],
-              "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["table"] }}] }}]
-            }}"#
-        )
-    }
-
-    /// A partition field name appears once in a spec, and so does a transform of a column, so a save refuses a second of
-    /// either.
-    #[test]
-    fn an_iceberg_partition_field_is_named_and_made_once() {
-        let iceberg =
-            r#""type": "iceberg", "catalog": "https://catalog.example/api", "namespace": "logs", "table": "t""#;
-        assert!(load_str(&partitioned(iceberg, r#"["a as b", "bucket(4, a) as c"]"#)).is_ok());
-        for (partition_by, refused) in [
-            (
-                r#"["a", "a as b"]"#,
-                r#"two `partition by` terms that apply the same transform to column "a""#,
-            ),
-            (
-                r#"["a as b", "bucket(4, a) as b"]"#,
-                r#"two `partition by` terms naming the same partition field "b""#,
-            ),
-        ] {
-            let Err(e) = load_str(&partitioned(iceberg, partition_by)) else {
-                panic!("{partition_by} must be refused");
-            };
-            assert!(e.to_string().contains(refused), "{partition_by}: {e}");
         }
     }
 

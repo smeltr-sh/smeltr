@@ -85,10 +85,8 @@ const POSITIVE_U32 = (n: string) =>
 
 /** Why a partition term cannot be read, or nothing. Mirrors `io::iceberg::transform::partition_term`. */
 export function partitionRefusal(term: string): string | undefined {
-  const refused = `"${term}" is not a partition term. Write a column; year, month, day or hour of a column, as day(ts); bucket(n, column) or truncate(width, column). Each may end in \`as\` and a name, as in day(ts) as ts_day.`;
-  const named = term.lastIndexOf(' as ');
-  if (named >= 0 && term.slice(named + 4).trim() === '') return refused;
-  const t = (named < 0 ? term : term.slice(0, named)).trim();
+  const refused = `"${term}" is no partition term: write a column, or year, month, day or hour of one (day(ts)), or bucket(n, column) or truncate(width, column).`;
+  const t = term.trim();
   let column: string;
   const open = t.indexOf('(');
   if (open < 0) {

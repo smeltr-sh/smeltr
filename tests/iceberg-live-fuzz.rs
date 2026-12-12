@@ -29,7 +29,7 @@ use arrow_array::{Array, StructArray};
 use iceberg::spec::PrimitiveLiteral;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
-use smeltr::io::iceberg::transform::partition_term;
+use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
@@ -286,22 +286,18 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         }
     }
     let mut partition_by = Vec::new();
-    let (mut names, mut made) = (Vec::new(), Vec::new());
+    let mut names = Vec::new();
     for _ in 0..rng.below(4) {
-        let Some(mut term) = term(rng, &columns) else {
+        let Some(term) = term(rng, &columns) else {
             continue;
         };
-        let named = rng.chance(4);
-        if named {
-            term = format!("{term} as part_{}", names.len());
-        }
-        // Two terms naming one partition field, or making one transform of a column, are refused at save.
-        let (transform, path, name) = partition_term(&term).unwrap();
-        if names.contains(&name) || made.contains(&(transform.clone(), path.clone())) {
+        let (transform, path) = partition_term(&term).unwrap();
+        // Two terms naming one partition field are refused at save.
+        let name = partition_name(&transform, &path);
+        if names.contains(&name) {
             continue;
         }
         names.push(name);
-        made.push((transform.clone(), path.clone()));
         // An existing table keeps its own partitioning.
         if earlier.is_none() {
             coverage.reach(format!(
@@ -310,9 +306,6 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
             ));
             if path.len() > 1 {
                 coverage.reach("partition nested");
-            }
-            if named {
-                coverage.reach("partition named");
             }
         }
         partition_by.push(term);
@@ -451,7 +444,6 @@ fn live_generated_tables_hold_every_row_once() {
             "partition bucket",
             "partition truncate",
             "partition nested",
-            "partition named",
             "partition null",
             "partition path shortened",
             "new table",
@@ -768,8 +760,8 @@ fn verify(
     } else {
         (case.partition_by.iter())
             .map(|t| {
-                let (transform, _, name) = partition_term(t).unwrap();
-                (name, transform.to_string())
+                let (transform, path) = partition_term(t).unwrap();
+                (partition_name(&transform, &path), transform.to_string())
             })
             .collect()
     };
