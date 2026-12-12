@@ -45,11 +45,10 @@ A person holds one of three levels in each area (viewer, editor, deployer), or
 is an administrator ([security.md](security.md), Identity and access). Each
 operator route needs one of: a level in the area its path names, a level in
 at least one area, any account, or an administrator. The gate decides the need
-from the method and path alone, against one table (`policy.rs`), and a route
+from the method and path alone, against one table, and a route
 the table does not name is for administrators. A route whose area is in its
 body or its branch needs a level in at least one area, and its handler checks
-the rest once it knows the area. Each route's need lives in the same row as the
-agent catalog's description of it, so the two cannot drift.
+the rest once it knows the area.
 
 A signed-in person's request may carry a body of up to 1 GiB: a bundle edited
 as JSON, a file to import or preview, a lookup table. The gate refuses a

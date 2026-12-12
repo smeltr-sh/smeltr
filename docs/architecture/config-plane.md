@@ -57,22 +57,22 @@ required field, should hold a recommended one, and may hold an optional one. A p
 a declaration spells one, so a schema, a parser's field table and a
 declaration read the same. A bundle declares its schemas as such tables. A
 schema is also read from a file a standard or a spreadsheet gives, each format
-by its own reader: JSON Schema (`schema::json_schema`), ECS's `fields.csv` or
-`ecs_flat.yml` (`schema::ecs`), one class of `ocsf-schema-compiler`'s output,
-cut to as many keys deep, to the requirements and to the profiles asked for (`schema::ocsf`),
+by its own reader: JSON Schema, ECS's `fields.csv` or
+`ecs_flat.yml`, one class of `ocsf-schema-compiler`'s output,
+cut to as many keys deep, to the requirements and to the profiles asked for,
 and a CSV of fields, one row per field, its columns chosen by their place or
-found by the header's names (`schema::csv`). The leader carries one release of
+found by the header's names. The leader carries one release of
 ECS and the releases of OCSF its destinations read, compiled and cut to what
-`schema::ocsf` reads, so each is read without its file (`schema::standard`);
+smeltr reads, so each is read without its file;
 another release is uploaded.
 A schema is also made from one OpenTelemetry signal's records, the fields an
 OTLP receiver gives and an OTLP destination reads, with the `resource` and
-`scope` a record came under (`schema::otlp`). A field is required where the
+`scope` a record came under. A field is required where the
 destination refuses a record without it.
 An imported ECS schema's required fields are required and its core fields
 recommended, unless Elastic Security's requirements are asked for: then the
 fields its field reference requires are required, those it uses recommended
-and the rest optional (`standard::ELASTIC_SECURITY`, kept by hand). An
+and the rest optional. An
 imported OCSF attribute keeps the requirement OCSF gives it. A profile adds
 attributes to the classes and objects that take it, and applies only to a record
 that names it in `metadata.profiles`, so a profile's attributes are read only
@@ -81,7 +81,7 @@ and `metadata.profiles`, whatever depth and requirements it is read at. The
 description of a schema read from an OCSF class names the release, class, depth,
 requirements and profiles it was read with. A recommended field is exported to JSON Schema as a field a record may lack. A type is read as smeltr spells
 it, or by the name a database, a spreadsheet or a standard gives it, from one
-map every reader shares (`schema::named`); a CSV's type the map does not know
+map every reader shares; a CSV's type the map does not know
 is read as the type it is told. Each reader gives the same table, checked as a
 bundle's schema is, and a field may carry an example of a value it holds, which ECS,
 OCSF and the CSV fill. A schema is exported as
@@ -261,7 +261,7 @@ PEM in the bundle. A worker presents the entry's newest version. A form's
 save refuses a name the list does not hold. A client
 trusts the authorities on top of the public roots, Mozilla's and its host's,
 unless told to trust the authorities alone; a receiver serves the certificate
-and admits by the authorities alone (`io::trust`). One shape for every
+and admits by the authorities alone. One shape for every
 connector, because a connector must not have to know that one kind of client
 reaches TLS through properties and another through a client the code builds.
 TLS a connector also answers by hand, or under a protocol that negotiates no
@@ -292,13 +292,13 @@ leader's `main`, but for an Approve the host has already taken:
 ```mermaid
 flowchart LR
   H[host main] -- fetch: timer or Sync now --> L{every lookup file<br/>in the store?}
-  L -- no --> X[stays on the last commit followed;<br/>RemoteNotFollowed]
+  L -- no --> X[stays on the last commit followed;<br/>Remote not followed]
   L -- yes --> M[leader main]
   M --> P[the pointer too,<br/>unless a rollback holds it]
 ```
 
 A group that does not load at the `main` followed is its workers' to refuse:
-they keep what they run and raise WorkerNotDeployingItsTarget, and the fix is
+they keep what they run and raise Not deploying its target, and the fix is
 approved on top of it. A rollback is a person's choice and holds the fleet
 through approvals and follows alike, until `main`'s head is released from
 History.

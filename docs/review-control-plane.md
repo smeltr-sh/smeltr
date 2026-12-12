@@ -33,10 +33,10 @@ One repository is the source of truth, on the leader's own disk or on an
 external host it is pointed at. Every group's bundle is a subtree of it,
 `groups/<group-id>/`, beside the `shared/` one they all draw on, so
 logic used by several groups is one file rather than a copy per group. A
-group tracks a ref, `main`, rather than a hash: deploy is whatever moves
-`main`, and rollback is deploying an earlier commit, applied so history
-stays linear and a worker's "the commit changed, redeploy" logic is
-untouched.
+group tracks a pointer into `main`'s history rather than a hash it is
+told: a deploy moves the pointer with `main`, and a rollback moves only
+the pointer back, so history is never rewritten and a worker's "the
+commit changed, redeploy" logic is untouched.
 
 Pointing the leader at a host it does not own changes the URL a worker
 is given and nothing else. What it changes is who can move `main`, which
@@ -50,9 +50,10 @@ the author's own branch, since "which `main` is this off?" is a question
 nobody should have to answer. One tree makes a shared pipeline one file,
 so drift is not discouraged but impossible.
 
-**Reuses:** `leader::git`. Nothing is named to a worker: it tracks `main`
-and redeploys when its own subtree or `shared/` moved, so the heartbeat
-carries a group's policy and not a commit.
+**Reuses:** the leader's git repository. A directive names no commit: a
+worker fetches the deployed pointer itself and redeploys when its own
+subtree or `shared/` moved, and the heartbeat names the pointer's commit
+only as a cue to fetch.
 
 **Worse:** with the repository on the leader, leader HA is
 restore-from-backup until a shared store exists; a second replica has
@@ -81,7 +82,7 @@ lookup table is nothing. A worker compares the tree git stores for its own subtr
 `shared/` against what it is running, so a commit that touched only
 another group never redeploys it.
 
-**Reuses:** the authenticated worker API, `load_bundle_dir`, git itself.
+**Reuses:** the authenticated worker API, the bundle loader, git itself.
 
 **Worse:** every host downloads every group's objects. Lookup files would make
 that unaffordable, so they travel beside git, fetched by hash and only by
@@ -107,10 +108,10 @@ A save onto a branch that moved is refused with both versions shown. One
 file per pipeline is what makes two people editing different pipelines
 merge cleanly by construction.
 
-**Reuses:** one file per pipeline, which was split for exactly this;
-`leader::git`.
+**Reuses:** one file per pipeline, which was split for exactly this; the
+leader's git repository.
 
-A branch is deleted by whoever created it or by anyone holding `deploy`
+A branch is deleted by whoever created it or by anyone holding `deployer`
 on the objects it touches, warning when it carries someone else's
 commits. There is no upload endpoint and no bundle archive: configuration
 reaches a leader through the GUI, which commits to a branch, or through
@@ -133,18 +134,20 @@ If `main` has moved, the branch is brought current and its tests re-run
 before it can be deployed: merging is deploying, and a stale green
 result would put untested config in front of live data. A conflict
 belongs to the author, who wrote the content, rather than the reviewer,
-who may hold only `deploy` over it — refuse and reopen is honest until
+who may hold only `deployer` over it — refuse and reopen is honest until
 there is somewhere to resolve one.
 
 Approval merges to `main` as one commit and deletes the branch. There is
-no separate deploy step: `main` moving is what workers pick up. An
+no separate deploy step: approval moves `main` and the deployed pointer
+together, and the pointer is what workers pick up. An
 author may review and deploy their own change, and the history records
 when author and deployer are the same person, as it records a deploy over
 a failing test. Closing a change keeps the branch, so no work is lost.
 
 A deploy squashes the branch away, so the commit it leaves carries both:
-the author in git's own author field, the deployer in a trailer. `main`'s
-reflog is the deploy history, so there is no separate audit table.
+the author in git's own author field, the deployer in a trailer. A deploy
+log beside the pointer records every move of it, so there is no separate
+audit table.
 
 **Reuses:** git's own history and merge.
 
@@ -157,8 +160,7 @@ be enough.
 (transform).
 
 Workers own sources and destinations. A capture is a worker tapping its
-own ingest: copy up to N raw records for session S, POST them to the
-leader, outbound only. The invitation rides in the heartbeat response,
+own ingest and reporting what it caught to the leader, outbound only. The invitation rides in the heartbeat response,
 as the design doc's Control plane describes. The leader compiles the branch and runs the *transform*
 over those records in process, with capture destinations, and the GUI
 shows output records, which route matched and where each record would have
@@ -170,12 +172,9 @@ worker is running. A read that does not advance the source is something a
 source declares it supports, the same way it declares whether it can
 report lag, and is the only way to sample a source nothing consumes yet.
 
-**Reuses:** `Transform` without a `Reader`: a `Handoff` fed by the
-capture endpoint, stepped by `Transform` with capture targets.
-`/api/areas/:area/preview/pipeline` becomes "this branch over this
+**Reuses:** the compiler and executor a worker runs, over the captured
+records in process. `/api/areas/:area/preview/pipeline` becomes "this branch over this
 session". The leader needs no source or destination credential.
-
-**Removes:** `live.rs` and its hand-built worker.
 
 **Worse:** sampled production data reaches the control plane and sits in
 leader memory for the session: over TLS, never persisted, bounded by
@@ -238,9 +237,8 @@ be attacked offline. A version leaks nothing and diffs as well.
 A worker runs nothing until it has received one directive from a leader.
 Startup is check in, fetch `main`, run. The local clone buys speed, not
 independence: a `main` already on disk starts instantly. After the first
-directive the worker runs indefinitely without a leader, subject to the
-group's `stop_after_unreachable_secs`, which travels in the bundle -- so
-a deployment always runs under the policy it started with.
+directive the worker runs indefinitely without a leader, subject to its
+own stop-after-unreachable setting.
 
 **Worse:** a worker that restarts while the leader is down runs nothing
 until the leader returns. Chosen: a worker that started from a clone the
@@ -261,7 +259,7 @@ until a deployment asks.
   machine.** Git is the store.
 - **The OPA-style policy engine.** A role's level per area is the only
   new state.
-- **The separate audit log.** Commits, merges and the reflog.
+- **The separate audit log.** Commits, merges and the deploy log.
 - **The Postgres store.** Until a shared git host exists, a second
   leader replica has nothing to share.
 
@@ -277,9 +275,8 @@ the budget stays a per-record safety net.
 
 ## Order
 
-Branches, review and deploy landed, and the GUI is a commit path
-(`config_api`, `leader::git::deploy_change`). Capture and preview landed
-with them, and `live.rs` went. What remains:
+Branches, review and deploy landed, and the GUI is a commit path. Capture
+and preview landed with them. What remains:
 
 1. Roles, then OIDC. Everything else works on a laptop
    without them.
