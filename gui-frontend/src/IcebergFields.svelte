@@ -86,7 +86,8 @@
 <Field label="catalog sign-in">
   {#snippet help()}
     What it signs in to the catalog with. AWS signatures sign every catalog call for Glue's Iceberg
-    endpoint or S3 Tables, with the credential under Storage, else each worker's credentials.
+    endpoint or S3 Tables, with the storage credential under Advanced, else each worker's
+    credentials.
   {/snippet}
   <select value={signIn} onchange={(e) => setSignIn(d, e.currentTarget.value as CatalogSignIn)}>
     {#each Object.entries(SIGN_INS) as [choice, label] (choice)}
@@ -171,6 +172,7 @@
     {/if}
   </Nested>
 {/if}
+<TlsFields value={d} farEnd="destination" />
 <Advanced
   modified={tableModified(d) || storageModified(d) || tableDeliveryModified(d)}
   errors={partitionError !== undefined ? 1 : 0}
@@ -204,7 +206,6 @@
     show="advanced"
     errors={{ region: regionRefusal(d) }}
   />
-  <TlsFields value={d} farEnd="destination" />
   <TableDelivery value={d} calls="the store or the catalog" commit="a snapshot" />
 </Advanced>
 
