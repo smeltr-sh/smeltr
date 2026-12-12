@@ -465,7 +465,11 @@
     >
     <a
       class="btn icon"
-      href={logsHash({ levels: [], group: node.group, object: { kind: node.kind, id: node.authorId } })}
+      href={logsHash({
+        levels: [],
+        group: node.group,
+        object: { kind: node.kind, id: node.authorId },
+      })}
       title="Logs of {node.name}"><LogsIcon /></a
     >
     <a class="btn icon" href={editHash} onclick={onedit} title="Edit {node.name}"><PencilIcon /></a>
