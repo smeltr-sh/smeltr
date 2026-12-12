@@ -35,14 +35,14 @@ use super::unity::UnityCatalog;
 use crate::core::column::DataType;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
-    ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target,
+    ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target, Writes,
 };
 use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, one_record,
-    read, url_encode,
+    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
+    url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -94,8 +94,9 @@ const INDEXED_COLUMNS: usize = 32;
 /// What a null partition value reads as in a data file's path.
 const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// The destination `config` names, writing its default table and, through Unity Catalog, any other a row names. Err
-/// is the default table could not be opened, which a restart asks again.
+/// Returns the destination `config` names, writing its default table and, through Unity Catalog, any other a row
+/// names, each opened when the first row for it arrives, for that row's record type. `Err` when Unity Catalog cannot
+/// be signed in to; a restart tries again.
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
@@ -103,8 +104,6 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
-    let record = (one_record(records).cloned())
-        .map_err(|why| IoError::transient(format!("delta table {}: {why}", config.location)))?;
     let runtime = objects::runtime()?;
     // One sign-in for every table the destination opens.
     let signed_in = config
@@ -112,40 +111,40 @@ pub(crate) fn destination(
         .as_ref()
         .map(|table| unity_catalog(d, table, secrets))
         .transpose()?;
-    let default = target(config, d, account, &record, secrets, &runtime, signed_in.as_ref())?;
-    let tables = config
+    let default = config
         .unity_catalog
-        .clone()
-        .zip(signed_in)
-        .map(|(unity, signed_in)| Tables {
-            default: unity.table.clone(),
-            open: Box::new({
-                let (config, d, account, secrets, runtime) = (
-                    config.clone(),
-                    d.clone(),
-                    account.clone(),
-                    secrets.clone(),
-                    runtime.clone(),
-                );
-                move |table: &str| {
-                    let table = UnityCatalogTable {
-                        table: table.to_string(),
-                        ..unity.clone()
-                    };
-                    let config = DeltaDestinationConfig {
-                        unity_catalog: Some(table),
-                        ..config.clone()
-                    };
-                    target(&config, &d, &account, &record, &secrets, &runtime, Some(&signed_in))
-                }
-            }),
-        });
-    let files = FileConfig::new(d, config.file_interval, config.in_flight, tables);
+        .as_ref()
+        .map_or(&config.location, |unity| &unity.table);
+    let open = {
+        let (config, d, account, secrets, runtime) = (
+            config.clone(),
+            d.clone(),
+            account.clone(),
+            secrets.clone(),
+            runtime.clone(),
+        );
+        move |table: &str, record: &DataType| {
+            let config = DeltaDestinationConfig {
+                unity_catalog: config.unity_catalog.clone().map(|unity| UnityCatalogTable {
+                    table: table.to_string(),
+                    ..unity
+                }),
+                ..config.clone()
+            };
+            target(&config, &d, &account, record, &secrets, &runtime, signed_in.as_ref())
+        }
+    };
+    let tables = Tables {
+        default: default.clone(),
+        records: records.cloned().unwrap_or_default(),
+        open: Box::new(open),
+    };
+    let files = FileConfig::new(d, config.file_interval, config.in_flight);
     Ok(FileDestination::new(
         "delta",
         &d.name,
         files,
-        default,
+        Writes::Tables(tables),
         runtime,
         account.clone(),
     ))

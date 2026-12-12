@@ -1030,6 +1030,32 @@ fn pipeline_set_placement_and_id_reach_the_destination_unserialized() {
     );
 }
 
+/// A row an exception answer delivers carries its placement and id like a row the delivery rules placed.
+#[test]
+fn a_row_an_exception_delivers_keeps_its_placement_and_id() {
+    let mut on_exception = OnException::default();
+    on_exception.answers[ExceptionKind::Unparsable.index()] = deliver(&[DestId::new(1)]);
+    let steps = vec![code(
+        0,
+        r#"__destination.index = "failed"; __destination.id = "id-1"; status: i64; Object.assign($, json(_raw));"#,
+    )];
+    let src = FakeSource::new([record("[1,2,3]", 0, 0)]);
+    let mut w = worker(answering(on_exception, plain_route()), vec![pipeline(0, steps)], &src);
+    let (main, failed) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(keyed(DestId::new(0), main.clone()));
+    w.add_destination(keyed(DestId::new(1), failed.clone()));
+
+    tick(&mut w).unwrap();
+
+    assert!(main.sent().is_empty());
+    let sent = failed.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].placement.as_deref(), sent[0].doc_id.as_deref()),
+        (Some("failed"), Some("id-1"))
+    );
+}
+
 /// A placement or id assigned a bare literal is one value for the whole batch; every row still carries it.
 #[test]
 fn a_literal_placement_and_id_reach_the_destination_on_every_row() {
@@ -4242,12 +4268,13 @@ fn a_dlq_owed_two_units_of_a_batch_acknowledges_it_after_both() {
     assert_eq!(src.committed().len(), 1);
 }
 
-/// Each DLQ is sent a refused row keyed on its own identity field, not the refusing destination's.
+/// Each DLQ is sent a refused row keyed on its own identity field, not the refusing destination's, and placed by the
+/// `__destination` field it reads.
 #[test]
-fn each_dlq_keys_a_salvaged_row_on_its_own_identity() {
+fn each_dlq_keys_and_places_a_salvaged_row_by_its_own_fields() {
     let src = FakeSource::new([record("a", 10, 0)]);
-    let mut topology =
-        compile_topology(&plain_route(), &[pipeline(0, vec![code(0, r#"k = "key-1";"#)])]).expect("compiles");
+    let steps = vec![code(0, r#"k = "key-1"; __destination.index = "salvaged";"#)];
+    let mut topology = compile_topology(&plain_route(), &[pipeline(0, steps)]).expect("compiles");
     topology.dlq_of = [(DestId::new(0), vec![DestId::new(1), DestId::new(2)])]
         .into_iter()
         .collect();
@@ -4274,8 +4301,14 @@ fn each_dlq_keys_a_salvaged_row_on_its_own_identity() {
 
     let keyed_rows = &keyed_dlq.records()[0].1;
     assert_eq!(keyed_rows[0].doc_id.as_deref(), Some("key-1"), "keyed on its own field");
+    assert_eq!(
+        keyed_rows[0].placement.as_deref(),
+        Some("salvaged"),
+        "placed by the field it reads"
+    );
     let plain_rows = &plain_dlq.records()[0].1;
     assert_eq!(plain_rows[0].doc_id, None, "a DLQ with no identity gets none");
+    assert_eq!(plain_rows[0].placement, None, "a DLQ that reads no placement gets none");
 }
 
 /// A row a delivery rule already sent to the DLQ is not sent there again when its destination refuses it.
