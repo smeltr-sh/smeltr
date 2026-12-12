@@ -1668,8 +1668,9 @@ const declareFromProduction: Move = {
     const pipeline = rng.pick(parsedInProduction(world));
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
-    // The editor opens on the steps it opened last, so the Parser may be open already.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    // The editor opens on the steps it opened last, so the Parser may be open already. The capture's Parser is the
+    // first step; fix-schema-type adds others after it.
+    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ }).first();
     // At its start: on a narrow page the step's controls, arriving on hover, cover the head's middle.
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
@@ -1727,8 +1728,9 @@ const writeInto: Move = {
     const pipeline = rng.pick(parsing(world));
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
-    // The step's head: once records show, each field's step glyph names the step too.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    // The step's head: once records show, each field's step glyph names the step too. The capture's Parser is the
+    // first step; fix-schema-type adds others after it.
+    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ }).first();
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
     const box = page.getByRole('textbox', { name: 'write into' });
