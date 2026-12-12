@@ -1,0 +1,206 @@
+<script lang="ts">
+  import { copyButtons } from '#lib/copy-buttons.ts';
+  import { highlight } from '#lib/highlight/highlight.ts';
+  import {
+    at,
+    configFiles,
+    deployed,
+    engineLabel,
+    harnessBound,
+    PIPELINE_NAMES,
+    points,
+    rerun,
+    samples,
+    TRANSPORT_NAMES,
+    type Line,
+    type Row,
+  } from '#lib/benchmarks.ts';
+
+  let { line, row, threads }: { line: Line; row: Row; threads: number } = $props();
+
+  const point = $derived(points(row).find((p) => p.threads === threads));
+  let tab: 'config' | 'data' | 'rerun' = $state('config');
+  let file = $state('');
+  let nth = $state(0);
+
+  const isSmeltr = $derived(row.engine === 'smeltr');
+  const files = $derived(
+    isSmeltr
+      ? [...deployed(row).map((d) => d.file), 'lookups', 'docker-run.txt']
+      : configFiles(row),
+  );
+  // smeltr's pipeline first: it is what a reader came to see.
+  const shown = $derived(
+    files.includes(file)
+      ? file
+      : (files.find((f) => f.startsWith('deployed-pipelines-')) ?? files[0]),
+  );
+  const paste = $derived(deployed(row).find((d) => d.file === shown));
+  const sample = $derived(samples(row));
+  const record = $derived(sample[nth % Math.max(1, sample.length)]);
+  const lookups = $derived(
+    JSON.parse(row.published['deployed-lookup-tables.json'] ?? '[]').map((t: { path: string }) =>
+      t.path.split('/').at(-1),
+    ),
+  );
+  const pretty = (v: unknown) => JSON.stringify(v, null, 2);
+  const nameOf = (f: string) => deployed(row).find((d) => d.file === f)?.name ?? f;
+</script>
+
+<div class="run">
+  <header>
+    <span
+      ><b>{engineLabel(row.engine, row.transport)}</b> · {PIPELINE_NAMES[row.pipeline] ??
+        row.pipeline} ·
+      {TRANSPORT_NAMES[row.transport] ?? row.transport} · {threads} threads</span
+    >
+    {#if point}
+      <span class="ok">output checked</span>
+      {#if harnessBound(row, point)}<span class="warn">near the harness's ceiling</span>{/if}
+      <span class="dim"
+        >{point.rounds.length === 1 ? '' : 'rounds '}{point.rounds
+          .map((r) => Math.round(r.records_per_sec!).toLocaleString('en-US'))
+          .join(' · ')} records/s, timed {point.rounds
+          .map((r) => `${r.seconds!.toFixed(1)}\u00a0s`)
+          .join(' · ')}, {point.rounds.map((r) => r.threads_used!.toFixed(2)).join(' · ')} of {threads}
+        threads used</span
+      >
+    {/if}
+  </header>
+  <div class="choices" role="tablist">
+    <button
+      role="tab"
+      aria-selected={tab === 'config'}
+      class:on={tab === 'config'}
+      onclick={() => (tab = 'config')}>Configuration</button
+    >
+    <button
+      role="tab"
+      aria-selected={tab === 'data'}
+      class:on={tab === 'data'}
+      onclick={() => (tab = 'data')}>Input and output</button
+    >
+    <button
+      role="tab"
+      aria-selected={tab === 'rerun'}
+      class:on={tab === 'rerun'}
+      onclick={() => (tab = 'rerun')}>Rerun this</button
+    >
+  </div>
+
+  {#if tab === 'config'}
+    <div class="choices">
+      {#each files as f (f)}
+        <button class:on={shown === f} onclick={() => (file = f)}
+          >{f === 'lookups' ? 'Lookup files' : nameOf(f)}</button
+        >
+      {/each}
+      {#if !isSmeltr}<a href={at(`tests/engines/${row.engine.split('-')[0]}`)}
+          >Its source on GitHub ↗</a
+        >{/if}
+    </div>
+    {#if shown === 'lookups'}
+      <ul class="dl">
+        {#each lookups as f (f)}<li>
+            <a href="/benchmarks/lookups/{row.pipeline}/{f}" download>{f}</a>
+          </li>{/each}
+      </ul>
+      <p class="hint">Upload each under Build › Lookup Tables before pasting the tables.</p>
+    {:else}
+      {@const text = row.published[shown]}
+      <div class="paste">
+        <span
+          >{#if paste}Paste into <b>{paste.pasteInto}</b>{:else}{text.split('\n').length} lines{/if}</span
+        >
+      </div>
+      {#key shown}<div use:copyButtons>
+          <pre class="code">{#if shown.endsWith('.json')}{@html highlight(
+                text,
+              )}{:else}{text}{/if}</pre>
+        </div>{/key}
+    {/if}
+  {:else if tab === 'data'}
+    {#if record}
+      <div class="choices">
+        <button onclick={() => (nth = (nth + sample.length - 1) % sample.length)}>‹ Previous</button
+        >
+        <button onclick={() => (nth = (nth + 1) % sample.length)}>Next ›</button>
+        <span class="dim">record {(nth % sample.length) + 1} of the first {sample.length} sent</span
+        >
+      </div>
+      <div class="two">
+        <figure>
+          <figcaption>The record, as sent</figcaption>
+          <pre class="code">{@html highlight(pretty(record.sent))}</pre>
+        </figure>
+        <figure>
+          <figcaption>The record every engine must deliver for it</figcaption>
+          {#if record.expected === null}<p class="hint">None: the pipeline drops this record.</p>
+          {:else}<pre class="code">{@html highlight(pretty(record.expected))}</pre>{/if}
+        </figure>
+      </div>
+      <p class="hint">
+        Before it is timed, every record an engine delivers for the first 20,000 is compared with
+        what the pipeline must make: none missing, none extra, none different. The records come from
+        a seeded corpus in
+        <a href={at(`tests/reference/${row.pipeline}.rs`)}>tests/reference</a>, so anyone can make
+        the same ones.
+      </p>
+    {/if}
+  {:else}
+    <div class="paste">
+      <span>On the harness host, with the engine host's Docker reachable at ENGINE_DOCKER_HOST</span
+      >
+    </div>
+    {#key rerun(line, threads)}<div use:copyButtons><pre>{rerun(line, threads)}</pre></div>{/key}
+    <p class="hint">
+      It runs the thread counts before this one too, because each run times what the engine's run
+      before it made in 30 seconds. What each setting does is in <a
+        href={at('docs/engine-benchmarks.md')}>docs/engine-benchmarks.md</a
+      > at the commit these runs were made at.
+    </p>
+  {/if}
+</div>
+
+<style>
+  .run {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 1rem 1.4rem;
+    margin-top: 2rem;
+  }
+  header {
+    margin-bottom: 0.8rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1rem;
+    align-items: baseline;
+  }
+  .ok {
+    color: var(--added);
+    font-size: 0.9rem;
+  }
+  .warn {
+    color: var(--accent);
+    font-size: 0.9rem;
+  }
+  .choices a {
+    margin-left: auto;
+    font-size: 0.88rem;
+  }
+  .dl {
+    columns: 2;
+  }
+  .paste {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 0.5rem;
+    font-size: 0.9rem;
+  }
+  figcaption {
+    color: var(--dim);
+    font-size: 0.88rem;
+    margin-bottom: 0.4rem;
+  }
+</style>
