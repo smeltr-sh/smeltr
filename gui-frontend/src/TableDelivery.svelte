@@ -1,7 +1,7 @@
 <!--
-  The Delivery section a table destination's form ends with: how its Parquet
-  files are written and uploaded, and how long records wait for a commit.
-  Mutates `value` in place.
+  The delivery limits that end a table destination's Advanced section: how its
+  Parquet files are written and uploaded, and how long records wait for a
+  commit. Mutates `value` in place.
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
@@ -18,7 +18,7 @@
     fileIntervalSecs?: number;
   };
 
-  /** Drives the Delivery header's marker: every setting it hides. */
+  /** Returns whether any delivery limit differs from its default, for the Advanced header's marker. */
   export function tableDeliveryModified(d: TableDelivery): boolean {
     return (
       (d.compression ?? 'zstd') !== 'zstd' ||
@@ -33,7 +33,6 @@
 </script>
 
 <script lang="ts">
-  import Advanced from './Advanced.svelte';
   import LimitedInput from './LimitedInput.svelte';
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
@@ -53,67 +52,65 @@
   } = $props();
 </script>
 
-<Advanced label="Delivery" modified={tableDeliveryModified(d)}>
-  <Field field="compression" label="compression">
-    {#snippet help()}
-      How each Parquet file compresses its columns.
-    {/snippet}
-    <select
-      value={d.compression ?? 'zstd'}
-      onchange={(e) => {
-        const v = e.currentTarget.value as Compression;
-        if (v === 'zstd') delete d.compression;
-        else d.compression = v;
-        delete d.compressionLevel;
-      }}
-    >
-      {#each COMPRESSIONS as codec (codec)}
-        <option value={codec}>{codec}</option>
-      {/each}
-    </select>
-  </Field>
-  <CompressionLevel value={d} codec={d.compression ?? 'zstd'} by="parquet" />
-  <Field optional field="inFlight" label="parts uploading at once">
-    {#snippet help()}
-      How many parts of one file upload at once.
-    {/snippet}
-    <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
-  </Field>
-  <Field optional field="maxObjectBytes" label="largest file">
-    {#snippet help()}
-      The largest data file it writes, compressed.
-    {/snippet}
-    <LimitedInput
-      bytes
-      value={d.maxObjectBytes}
-      limit={LIMITS.maxObjectBytes}
-      onchange={(n) => (d.maxObjectBytes = n)}
-    />
-  </Field>
-  <Field optional field="stallAfterSecs" label="stall after (seconds)">
-    {#snippet help()}
-      How long one call to {calls}, or one commit, may take before it counts as stalled.
-    {/snippet}
-    <LimitedInput
-      value={d.stallAfterSecs}
-      limit={LIMITS.stallAfterSecs}
-      onchange={(n) => (d.stallAfterSecs = n)}
-    />
-  </Field>
-  <Field optional field="fileIntervalSecs" label="file interval (seconds)">
-    {#snippet help()}
-      The longest time records wait before they are committed to the table. Each commit adds
-      {commit}, so a short interval makes many. Sources feeding this destination are held open until
-      their records are committed, for up to this long. Between {LIMITS.fileIntervalSecs.min} and
-      {LIMITS.fileIntervalSecs.max} seconds.
-    {/snippet}
-    <LimitedInput
-      value={d.fileIntervalSecs}
-      limit={LIMITS.fileIntervalSecs}
-      onchange={(n) => (d.fileIntervalSecs = n)}
-    />
-  </Field>
-</Advanced>
+<Field field="compression" label="compression">
+  {#snippet help()}
+    How each Parquet file compresses its columns.
+  {/snippet}
+  <select
+    value={d.compression ?? 'zstd'}
+    onchange={(e) => {
+      const v = e.currentTarget.value as Compression;
+      if (v === 'zstd') delete d.compression;
+      else d.compression = v;
+      delete d.compressionLevel;
+    }}
+  >
+    {#each COMPRESSIONS as codec (codec)}
+      <option value={codec}>{codec}</option>
+    {/each}
+  </select>
+</Field>
+<CompressionLevel value={d} codec={d.compression ?? 'zstd'} by="parquet" />
+<Field optional field="inFlight" label="parts uploading at once">
+  {#snippet help()}
+    How many parts of one file upload at once.
+  {/snippet}
+  <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
+</Field>
+<Field optional field="maxObjectBytes" label="largest file">
+  {#snippet help()}
+    The largest data file it writes, compressed.
+  {/snippet}
+  <LimitedInput
+    bytes
+    value={d.maxObjectBytes}
+    limit={LIMITS.maxObjectBytes}
+    onchange={(n) => (d.maxObjectBytes = n)}
+  />
+</Field>
+<Field optional field="stallAfterSecs" label="stall after (seconds)">
+  {#snippet help()}
+    How long one call to {calls}, or one commit, may take before it counts as stalled.
+  {/snippet}
+  <LimitedInput
+    value={d.stallAfterSecs}
+    limit={LIMITS.stallAfterSecs}
+    onchange={(n) => (d.stallAfterSecs = n)}
+  />
+</Field>
+<Field optional field="fileIntervalSecs" label="file interval (seconds)">
+  {#snippet help()}
+    The longest time records wait before they are committed to the table. Each commit adds
+    {commit}, so a short interval makes many. Sources feeding this destination are held open until
+    their records are committed, for up to this long. Between {LIMITS.fileIntervalSecs.min} and
+    {LIMITS.fileIntervalSecs.max} seconds.
+  {/snippet}
+  <LimitedInput
+    value={d.fileIntervalSecs}
+    limit={LIMITS.fileIntervalSecs}
+    onchange={(n) => (d.fileIntervalSecs = n)}
+  />
+</Field>
 
 <style>
   select {

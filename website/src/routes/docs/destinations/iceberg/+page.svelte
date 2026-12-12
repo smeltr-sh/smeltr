@@ -44,9 +44,9 @@
   <ProductScreenshot
     source="iceberg-destination-form"
     width={832}
-    height={1100}
-    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, default table access_log, partition by day(ts) and bucket(16, user.id), catalog sign-in OAuth client credentials, client id smeltr."
-    caption="An Iceberg destination on the Destinations page. Choose the catalog sign-in, and its fields follow. Warehouse and scope sit under Catalog and storage."
+    height={844}
+    alt="The Apache Iceberg form on the Destinations page: catalog https://polaris.example.com/api/catalog, namespace analytics.web, default table access_log, catalog sign-in OAuth client credentials, client id smeltr."
+    caption="An Iceberg destination on the Destinations page. Choose the catalog sign-in, and its fields follow."
   />
   <p>
     Signs in to AWS Glue's Iceberg endpoint with AWS signatures, as the worker host's AWS

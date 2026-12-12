@@ -18,6 +18,10 @@
           {
             "text": "Iceberg and Delta destinations now write tables in Google Cloud Storage and Azure Blob Storage, as the table's location names them: `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`. In S3, storage is signed with the access key or role the destination names. Without one, and in other clouds, it is signed with the credentials the catalog or Unity Catalog vends for the table, else with the worker host's own. A Delta destination's Unity Catalog table no longer needs `region`, the region of the table's S3 bucket.",
             "prs": [1478]
+          },
+          {
+            "text": "The Iceberg and Delta destination forms now have one Advanced section, which holds partitioning, storage, the delivery limits and the other table settings. On the Iceberg form, warehouse follows the catalog. Token URL and scope sit with the OAuth client's id and secret. The Iceberg form's region and endpoint are now named storage region and storage endpoint.",
+            "prs": [1488]
           }
         ]
       }

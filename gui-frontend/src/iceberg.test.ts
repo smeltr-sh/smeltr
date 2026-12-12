@@ -4,7 +4,7 @@ import IcebergFields from './IcebergFields.svelte';
 import { tableDeliveryModified } from './TableDelivery.svelte';
 import {
   catalogRefusal,
-  catalogStorageModified,
+  storageModified,
   namespaceRefusal,
   partitionRefusal,
   regionRefusal,
@@ -77,7 +77,7 @@ describe('an Iceberg destination', () => {
     expect(signingRegion(glue.catalog)).toBe('us-east-2');
     expect(regionRefusal({ ...glue, signingName: 'glue' })).toBeUndefined();
     const proxied = { ...iceberg(), signingName: 's3tables' };
-    expect(regionRefusal(proxied)).toMatch(/Set the region under Catalog and storage/);
+    expect(regionRefusal(proxied)).toMatch(/Set the storage region under Advanced/);
     expect(regionRefusal({ ...proxied, region: 'eu-west-1' })).toBeUndefined();
     expect(signingRegion('https://amazonaws.com')).toBeUndefined();
     expect(signingNameRefusal({ ...iceberg(), signingName: 's3' })).toMatch(/glue or s3tables/);
@@ -85,11 +85,11 @@ describe('an Iceberg destination', () => {
 
   it('marks each Advanced section for what it hides, and not at the defaults', () => {
     const d = iceberg();
-    expect(catalogStorageModified(d)).toBe(false);
+    expect(storageModified(d)).toBe(false);
     expect(tableDeliveryModified({ ...d, compression: 'zstd', fileIntervalSecs: 300 })).toBe(false);
-    expect(catalogStorageModified({ ...d, warehouse: 'analytics' })).toBe(true);
-    expect(catalogStorageModified({ ...d, region: 'eu-west-1' })).toBe(true);
-    expect(catalogStorageModified({ ...d, accessKeyId: 'AWS_ACCESS_KEY_ID' })).toBe(true);
+    expect(storageModified({ ...d, warehouse: 'analytics' })).toBe(false);
+    expect(storageModified({ ...d, region: 'eu-west-1' })).toBe(true);
+    expect(storageModified({ ...d, accessKeyId: 'AWS_ACCESS_KEY_ID' })).toBe(true);
     expect(tableDeliveryModified({ ...d, compression: 'snappy' })).toBe(true);
     expect(tableDeliveryModified({ ...d, fileIntervalSecs: 120 })).toBe(true);
   });
@@ -105,6 +105,6 @@ describe('an Iceberg destination', () => {
     expect(client).not.toContain('signing service');
     const aws = shown({ ...iceberg(), signingName: 's3tables' });
     expect(aws).toContain('signing service');
-    expect(aws).toContain('Set the region under Catalog and storage');
+    expect(aws).toContain('Set the storage region under Advanced');
   });
 });

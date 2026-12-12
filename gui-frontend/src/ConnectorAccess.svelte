@@ -314,13 +314,13 @@
     iceberg: [
       {
         key: 'region',
-        name: 'region',
+        name: 'storage region',
         placeholder: "the catalog's, else each worker's region",
         help: "The bucket's region, and with AWS signatures the catalog's when its address names none. Left empty, the region the catalog gives the table, else the one its AWS address names, else each worker's region.",
       },
       {
         key: 'endpoint',
-        name: 'endpoint',
+        name: 'storage endpoint',
         placeholder: "the catalog's, else AWS",
         help: "An S3-compatible service's address. Left empty, the one the catalog gives the table, else AWS.",
       },
@@ -408,9 +408,9 @@
       {:else if store === 'elasticsearch'}
         What the client signs in with. A cluster with security off needs none.
       {:else if store === 'iceberg'}
-        What signs in to the table's storage. A catalog that vends credentials needs nothing named
-        here; without them, each worker's own credentials sign in. A role ARN is assumed in place of
-        what the catalog vends.
+        What signs in to the table's storage and, with AWS signatures, to the catalog. Keep "what
+        the catalog vends, else each worker's credentials" when the catalog vends credentials. Any
+        other choice replaces what the catalog vends.
       {:else if store === 's3'}
         How each worker signs in to AWS. Where each worker has AWS credentials (an EC2, ECS or EKS
         role, or environment variables), keep each worker's credentials and name nothing. Pick an

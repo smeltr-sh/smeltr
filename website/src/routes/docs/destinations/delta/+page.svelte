@@ -72,9 +72,9 @@
   <ProductScreenshot
     source="delta-destination-form"
     width={832}
-    height={608}
-    alt="The Delta form on the Destinations page: id lake-access, location s3://lake/tables/access_log, partition by host, the host's credentials."
-    caption="A Delta destination on the Destinations page. Region, endpoint and role sit under Storage."
+    height={512}
+    alt="The Delta form on the Destinations page: id lake-access, table named by a location, location s3://lake/tables/access_log, each worker's credentials."
+    caption="A Delta destination on the Destinations page. Partition by, region, endpoint and role sit under Advanced."
   />
   <p>
     Writes the same table in a MinIO bucket, signed with the access key in the worker-host variables <code
