@@ -954,8 +954,8 @@ fn key_arrives(
     }
 }
 
-/// A table another writer partitions by `id` while the destination writes it, unpartitioned: once a commit reads the new
-/// spec, the files written after go by it, and every row lands once.
+/// A table that another writer partitions by `id` while the destination writes it unpartitioned: once the destination
+/// reads the new spec, the files it writes after go by it, and every row is recorded once.
 fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result<(), String> {
     let (fake, store) = (Arc::new(Mutex::new(Fake::default())), Arc::new(InMemory::new()));
     let config = IcebergDestinationConfig {
@@ -1019,8 +1019,8 @@ fn spec_changes(rng: &mut Rng, w: &Writing, reached: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Sends one batch of `rows` and waits until it lands, sending it again after a failure, as egress does. Gives the
-/// rows refused, and whether the batch was sent again.
+/// Sends one batch of `rows` and waits until it is delivered, sending it again after a failure, as egress does.
+/// Returns the rows refused, and whether the batch was sent again.
 fn drive_one(
     dest: &mut FileDestination,
     record: &DataType,

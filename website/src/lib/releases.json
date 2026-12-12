@@ -56,7 +56,7 @@
         "title": "Sources and destinations",
         "items": [
           {
-            "text": "An Iceberg destination now follows a partition spec another writer gives its table, such as a partition field added in Trino: once a commit reads the new spec, the records after it are written by it. Before, it kept writing by the spec it started with until its worker restarted.",
+            "text": "An Iceberg destination now follows a partition spec that another writer gives its table, such as a partition field added in Trino: by the second commit after the change, it writes its records by the new spec. Before, it kept writing by the spec it started with until its worker restarted.",
             "prs": []
           },
           {

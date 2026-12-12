@@ -206,7 +206,7 @@ fn assemble(
     ))
 }
 
-/// How `record`'s rows become files of the table `table` holds, as `table` last read it.
+/// Returns how `record`'s rows become files of the table, as it was last read.
 fn layout(
     table: &Arc<Mutex<IcebergCommitter>>,
     record: &DataType,
@@ -798,7 +798,8 @@ struct IcebergCommitter {
     lost: Lost<i64>,
 }
 
-/// The table's default spec, and each of its fields' value type and transform, for files written with `schema`.
+/// Returns the table's default spec, and each of its fields' value type and transform, for files written with
+/// `schema`.
 fn default_spec(
     metadata: &TableMetadata,
     schema: &Schema,
@@ -848,7 +849,8 @@ impl Committer for IcebergCommitter {
                 return Ok(());
             }
         }
-        // Files of an earlier spec are valid, but rows from now on go by the table's own, once it is reopened.
+        // Files written under an earlier spec stay valid in the table; rows written after the table is reopened go by
+        // its current default spec.
         if self.metadata.default_spec_id != self.spec.spec_id {
             return Err(CommitError::Unfit(
                 "another writer changed the table's partition spec".into(),
@@ -2622,7 +2624,7 @@ mod tests {
             table.default_spec_id = 1;
         }
 
-        // The commit that reads the new spec still lands: a table holds files of an earlier spec.
+        // The commit that reads the new spec still succeeds: a table holds files of an earlier spec.
         committer.commit(&[file(&committer, &[("host", "a")], 3)]).unwrap();
         let refused = committer.commit(&[file(&committer, &[("host", "b")], 3)]);
         assert!(
