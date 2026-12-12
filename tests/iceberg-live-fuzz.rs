@@ -565,10 +565,6 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
     if case.earlier.is_none() {
-        let records = smeltr::io::settings::Records::from([(
-            smeltr::io::RecordOf::Route(0),
-            harness::record(&plan(&case.columns)),
-        )]);
         let uncreated = IcebergDestinationConfig {
             changes: TableChanges {
                 auto_create: false,
@@ -576,16 +572,14 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             },
             ..config.clone()
         };
-        let refused = smeltr::io::build_destination(
-            &crate::harness::destination(DestinationKind::Iceberg(uncreated)),
-            &crate::harness::queue_account(),
-            metrics.clone(),
-            &secrets,
-            Some(&records),
-        )
-        .err()
-        .expect("a missing table is refused with auto-create off");
-        assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+        let (d, plan) = build(&uncreated, &case.columns);
+        let rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
+        d.prepare(&rows).expect("prepared");
+        let refused = d.send(0, &rows).expect("answered");
+        assert!(
+            refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
+            "a missing table is refused with auto-create off: {refused:?}"
+        );
     }
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
@@ -668,19 +662,8 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
         }
     };
     for batch in batches {
-        let texts: Vec<String> = batch.rows.iter().map(|r| row_json(r, tags)).collect();
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let chunk = harness::cut(plan, &texts);
-        let rows: Vec<OwnedRecord> = (0..texts.len() as u32)
-            .map(|row| OwnedRecord {
-                payload: smeltr::plan::config::Payload::Record,
-                columns: Some(Columns {
-                    chunk: chunk.clone(),
-                    row,
-                }),
-                ..OwnedRecord::default()
-            })
-            .collect();
+        let rows = handed(plan, tags, batch);
+        d.prepare(&rows).expect("opened");
         let refused = d.send(batch.id, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch.id);
@@ -692,6 +675,24 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
         waiting.is_empty().then_some(())
     })
     .unwrap_or_else(|late| panic!("{late}: batches {waiting:?} have not"));
+}
+
+/// `batch`'s rows as egress hands them over, each of the one route's record type.
+fn handed(plan: &smeltr::plan::compile::Plan, tags: bool, batch: &Batch) -> Vec<OwnedRecord> {
+    let texts: Vec<String> = batch.rows.iter().map(|r| row_json(r, tags)).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let chunk = harness::cut(plan, &texts);
+    (0..texts.len() as u32)
+        .map(|row| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..OwnedRecord::default()
+        })
+        .collect()
 }
 
 /// The value at `path` of `row` in a Parquet file's batch. A column the file has not is null.

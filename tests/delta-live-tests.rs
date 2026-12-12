@@ -41,8 +41,9 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
+/// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
+    d.prepare(&rows).expect("opened");
     let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
@@ -151,6 +152,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
                     chunk: chunk.clone(),
                     row,
                 }),
+                record_of: Some(smeltr::io::RecordOf::Route(0)),
                 ..OwnedRecord::default()
             })
             .collect::<Vec<_>>()
@@ -345,6 +347,7 @@ fn write_through_unity(location: String, endpoint: &str, vended: serde_json::Val
     let rows = vec![OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
         columns: Some(Columns { chunk, row: 0 }),
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         ..OwnedRecord::default()
     }];
     deliver(d.as_mut(), 1, rows);
@@ -495,6 +498,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
                 row,
             }),
             placement: table.map(str::to_string),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
             ..OwnedRecord::default()
         })
         .collect();
