@@ -772,7 +772,7 @@ mod tests {
             (
                 iceberg,
                 r#"["bucket(4, a) as a"]"#,
-                Some("`partition by` term \"bucket(4, a) as a\": a is a column of the record"),
+                Some("`partition by` term \"bucket(4, a) as a\": a column of the record is already named a"),
             ),
             (delta, r#"["a"]"#, None),
             (

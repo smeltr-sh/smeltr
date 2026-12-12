@@ -469,7 +469,8 @@ fn spec_of(terms: &[String], schema: &Schema) -> Result<PartitionSpec, String> {
             let named: Vec<String> = name.split('.').map(str::to_string).collect();
             if column_id(&schema.fields, &named).is_some_and(|id| id != source || transform != Transform::Identity) {
                 return Err(format!(
-                    "`partition by` term {term:?}: {name} is a column of the record; give the partition field another name with `as`"
+                    "`partition by` term {term:?}: a column of the record is already named {name}; give the partition field \
+                     another name with `as`"
                 ));
             }
             Ok(PartitionField {
