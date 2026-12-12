@@ -591,21 +591,19 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
-    // Received and not deleted, it would still count, hidden.
-    let attributes = sqs(
-        &endpoint,
-        "GetQueueAttributes",
-        serde_json::json!({ "QueueUrl": queue, "AttributeNames": ["All"] }),
-    );
-    let count = |name: &str| attributes["Attributes"][name].as_str().unwrap_or("?").to_string();
-    assert_eq!(
-        (
-            count("ApproximateNumberOfMessages"),
-            count("ApproximateNumberOfMessagesNotVisible")
-        ),
-        ("0".to_string(), "0".to_string()),
-        "the message was deleted: {attributes}"
-    );
+    // The commit starts the delete, which runs on a thread of its own. Received and not deleted, the message would
+    // still count, hidden.
+    let mut attributes = serde_json::Value::Null;
+    harness::wait_for("the message to be deleted", Duration::from_secs(10), || {
+        attributes = sqs(
+            &endpoint,
+            "GetQueueAttributes",
+            serde_json::json!({ "QueueUrl": queue, "AttributeNames": ["All"] }),
+        );
+        let zero = |name: &str| attributes["Attributes"][name].as_str() == Some("0");
+        (zero("ApproximateNumberOfMessages") && zero("ApproximateNumberOfMessagesNotVisible")).then_some(())
+    })
+    .unwrap_or_else(|late| panic!("{late}: {attributes}"));
 }
 
 /// A bucket's listing as the queue: the object under the prefix is read, its progress names it, and once committed it
