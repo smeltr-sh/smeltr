@@ -97,17 +97,17 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
         continue;
       }
       if (scrolledX || scrolledY) continue;
-      const hit = document.elementFromPoint(x, y);
-      if (!hit || e === hit || e.contains(hit)) continue;
       const labels = (e as HTMLInputElement).labels;
-      if (labels && [...labels].some((l) => l.contains(hit))) continue;
-      // Scrolled under the page's own pinned header or footer, where a person scrolls to reach it.
-      let pinned = false;
-      for (let a: Element | null = hit; a; a = a.parentElement) {
-        const p = getComputedStyle(a).position;
-        if ((p === 'fixed' || p === 'sticky') && !a.contains(e)) pinned = true;
-      }
-      if (pinned && !layer) continue;
+      const reaches = (hit: Element) =>
+        e === hit || e.contains(hit) || [...(labels ?? [])].some((l) => l.contains(hit));
+      let hit = document.elementFromPoint(x, y);
+      if (!hit || reaches(hit)) continue;
+      // Scrolled under something pinned -- a header, a footer, a dialog's actions -- a person scrolls to it first.
+      e.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const moved = [...e.getClientRects()].find((b) => b.width >= 2 && b.height >= 2);
+      if (moved)
+        hit = document.elementFromPoint(moved.left + moved.width / 2, moved.top + moved.height / 2);
+      if (!hit || reaches(hit)) continue;
       // Under a menu the person opened, which floats over the page until they close it.
       if (menuOpen) {
         let floating = false;

@@ -18,6 +18,7 @@ import {
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
 import { REPO } from '../demo';
+import { onScreen } from '../onscreen';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -5335,4 +5336,16 @@ test("a grok capture is stored at the pipeline's type, and a schema's warning wr
       { name: 'took', type: 'f64' },
       { name: 'at', type: { type: 'datetime', format: '%d/%b/%Y:%H:%M:%S %z' } },
     ]);
+});
+
+// A form longer than its dialog scrolls under the dialog's actions, and a person scrolls to what is there.
+test("a field under a dialog's actions is one a person scrolls to", async ({ admin, leader }) => {
+  await admin.setViewportSize({ width: 1440, height: 900 });
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByText('Advanced', { exact: true }).click();
+  await expect(dialog.getByText('stall after (seconds)')).toBeAttached();
+  expect(await onScreen(admin, false)).toEqual([]);
 });
