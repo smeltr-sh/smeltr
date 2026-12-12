@@ -1,6 +1,15 @@
 // Change and deploy (W1-W11) and reading the history (S4): editing on a branch, opening a change, reviewing
 // it, bringing it current, deploying it, closing it, rolling back, and the branch list.
-import { test, expect, addAccount, goto, type Api, type Leader } from '../fleet';
+import {
+  test,
+  expect,
+  addAccount,
+  goto,
+  signedIn,
+  signInThroughGui,
+  type Api,
+  type Leader,
+} from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import type { Page } from '@playwright/test';
 import { historyRow } from '../moves/change';
@@ -122,6 +131,42 @@ test('the branch bar opens a change from a form filled from what changed', async
   await admin.getByLabel('change title').fill('Add colors for enrichment');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByRole('heading', { name: 'Add colors for enrichment' })).toBeVisible();
+});
+
+// The leader starts a branch only for an editor somewhere, so only one is offered the form.
+test('a branch is offered to start only to an editor somewhere', async ({
+  api,
+  leader,
+  browser,
+}) => {
+  for (const [role, level] of [
+    ['readers', 'viewer'],
+    ['writers', 'editor'],
+  ])
+    await api.put(`/api/roles/${role}`, { areas: { default: level } });
+  for (const [username, role, offered] of [
+    ['vera', 'readers', 0],
+    ['eddie', 'writers', 1],
+  ] as const) {
+    const made = await api.post('/api/accounts', {
+      authSource: 'local',
+      username,
+      displayName: username,
+      roles: [role],
+    });
+    const first = await signedIn(leader, username, made.temporaryPassword);
+    await first.put('/api/auth/password', { username, newPassword: `${username}-chosen-password` });
+    await first.ctx.dispose();
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    await page.goto(leader.url);
+    await signInThroughGui(page, username, `${username}-chosen-password`);
+    await goto(page, leader, '#/changes');
+    await expect(page.getByRole('heading', { name: 'Branches' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Start a branch' })).toHaveCount(offered);
+    await expect(page.getByPlaceholder('a name for new work')).toHaveCount(offered);
+    await context.close();
+  }
 });
 
 test('a reviewer sees the diff, comments, requests changes and approves', async ({
