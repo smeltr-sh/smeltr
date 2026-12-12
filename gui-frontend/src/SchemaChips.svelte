@@ -1,5 +1,5 @@
 <!--
-  The schemas a pipeline produces or a destination accepts, listed by id as chips that link to the Schemas page, with
+  The schemas a pipeline produces, listed by id as chips that link to the Schemas page, with
   a choice of the other schemas to add. New schema makes one there and then, saves it with the scope's schemas at
   once, and names it in the list.
 -->

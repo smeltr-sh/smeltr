@@ -130,8 +130,6 @@ pub struct LoadedSystem {
     pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
-    /// The schemas each destination accepts, for the destinations that name any.
-    accepts: HashMap<DestId, Vec<Arc<crate::schema::Schema>>>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
 }
@@ -295,9 +293,8 @@ impl LoadedSystem {
             .cloned()
     }
 
-    /// Where a pipeline's rows break the schemas it produces, and where it delivers to a destination that accepts
-    /// none of them, over every route `compiled` runs it on; and the recommended fields its rows lack, which break
-    /// nothing. A finding never refuses the system.
+    /// Where a pipeline's rows break the schemas it produces, over every route `compiled` runs it on; and the
+    /// recommended fields its rows lack, which break nothing. A finding never refuses the system.
     pub(crate) fn schema_findings(&self, compiled: &CompiledTopology) -> Vec<SchemaFinding> {
         self.schema_findings_beyond(compiled, &[])
     }
@@ -375,48 +372,6 @@ impl LoadedSystem {
                         recommended: told.recommended,
                     });
                 }
-            }
-            let produces: Vec<&str> = produces.iter().map(|s| s.id.as_str()).collect();
-            for f in self.refused_by_destinations(&pipeline, &produces) {
-                push(f);
-            }
-        }
-        out
-    }
-
-    /// A finding for each destination the routes of pipeline `id` deliver to that accepts none of `produces`, the ids
-    /// of the schemas it produces. Review tells these with the pipeline's own; the pipeline editor's preview with the
-    /// ones it is editing, against the branch's routes.
-    pub fn refused_by_destinations(&self, id: &str, produces: &[&str]) -> Vec<SchemaFinding> {
-        let Some(pipeline) = self.pipeline_ids.iter().position(|p| p == id) else {
-            return Vec::new();
-        };
-        let named = (self.pipelines.iter().find(|p| p.id == pipeline)).map_or(id, |p| p.name.as_str());
-        let mut out: Vec<SchemaFinding> = Vec::new();
-        let delivered = (self.topology.routes.iter())
-            .filter(|route| route.pipeline == pipeline)
-            .flat_map(|route| route.deliver.iter().flat_map(|rule| &rule.to));
-        for dest in delivered {
-            let Some(accepts) = self.accepts.get(dest) else {
-                continue;
-            };
-            if accepts.iter().any(|a| produces.contains(&a.id.as_str())) {
-                continue;
-            }
-            let name = (self.topology.destinations.iter().find(|d| d.id == *dest)).map_or("", |d| d.name.as_str());
-            let titles: Vec<&str> = accepts.iter().map(|a| a.title.as_str()).collect();
-            let found = SchemaFinding {
-                pipeline: id.to_string(),
-                step: None,
-                message: format!(
-                    "Pipeline {named} produces no schema that destination {name} accepts ({}).",
-                    titles.join(", ")
-                ),
-                breaks: true,
-                recommended: None,
-            };
-            if !out.contains(&found) {
-                out.push(found);
             }
         }
         out
@@ -685,18 +640,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pipelines_schema_findings_are_at_its_steps_and_its_destinations() {
+    fn a_pipelines_schema_findings_are_at_its_steps() {
         let json = r#"{
           "version": 1,
           "sources": [{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }],
           "schemas": [
             { "id": "stamped", "title": "Stamped", "fields": [{ "field": "@timestamp", "type": "datetime" },
                                                                { "field": "message", "type": "str",
-                                                                 "requirement": "recommended" }] },
-            { "id": "login", "title": "Login" }
+                                                                 "requirement": "recommended" }] }
           ],
-          "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
-                             "accepts": ["login"] }],
+          "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" }],
           "pipelines": [{ "id": "p", "name": "p", "produces": ["stamped"],
                           "steps": [{ "id": "s", "type": "code", "body": "$[\"@timestamp\"] = \"now\";" }] }],
           "routes": [{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{ "to": ["out"] }] }]
@@ -720,12 +673,6 @@ mod tests {
                     None,
                     "Stamped recommends `message`; the rows lack it.".to_string(),
                     false
-                ),
-                (
-                    "p".to_string(),
-                    None,
-                    "Pipeline p produces no schema that destination out accepts (Login).".to_string(),
-                    true
                 ),
             ]
         );

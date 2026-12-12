@@ -218,7 +218,7 @@ pub(crate) fn from_file_config_at(
             .at("pattern")
             .push(e.to_string());
     }
-    let (produces, accepts) = resolve_schemas(&file, &mut attributed_errors);
+    let produces = resolve_schemas(&file, &mut attributed_errors);
 
     // References resolved against a map built from duplicate ids would only add secondary errors on top of the real
     // one.
@@ -283,13 +283,6 @@ pub(crate) fn from_file_config_at(
         pipelines,
         pipeline_ids: file.pipelines.iter().map(|p| p.id.clone()).collect(),
         produces,
-        accepts: file
-            .destinations
-            .iter()
-            .zip(accepts)
-            .map(|(d, a)| (maps.destinations[&d.id], a))
-            .filter(|(_, a)| !a.is_empty())
-            .collect(),
         compiled: None,
     };
     // Only once every answer resolves.
@@ -328,13 +321,10 @@ fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
     errors
 }
 
-/// Each object's schemas, in the file's order.
-type SchemasOf = Vec<Vec<Arc<Schema>>>;
-
-/// The schemas each pipeline produces and each destination accepts, in the file's order, each id resolved against
-/// the ones the bundle declares. A declared schema that does not read, or whose id is another's, and an id that names
-/// no schema, are errors on the item that has it.
-fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> (SchemasOf, SchemasOf) {
+/// The schemas each pipeline produces, in the file's order, each id resolved against the ones the bundle declares. A
+/// declared schema that does not read, or whose id is another's, and an id that names no schema, are errors on the
+/// item that has it.
+fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> Vec<Vec<Arc<Schema>>> {
     let mut declared: HashMap<&str, Arc<Schema>> = HashMap::new();
     let mut seen = HashSet::new();
     for dto in &file.schemas {
@@ -350,34 +340,23 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
             Err(e) => errors.at("fields").push(format!("schema {}'s fields: {e}", dto.id)),
         }
     }
-    // `names` is what the object does with a schema: "produces" or "accepts".
-    let mut resolve =
-        |section: &'static str, id: &str, field: &'static str, names: &str, ids: &[String]| -> Vec<Arc<Schema>> {
-            let mut errors = ItemErrors::new(attributed, section, id);
-            ids.iter()
+    (file.pipelines.iter())
+        .map(|p| {
+            let mut errors = ItemErrors::new(attributed, "pipelines", &p.id);
+            (p.produces.iter())
                 .filter_map(|s| {
                     let found = declared.get(s.as_str()).cloned();
                     if found.is_none() {
-                        errors.at(field).push(format!(
-                            "{} {id:?} {names} schema {s:?}, which does not exist",
-                            &section[..section.len() - 1]
+                        (errors.at("produces")).push(format!(
+                            "pipeline {:?} produces schema {s:?}, which does not exist",
+                            p.id
                         ));
                     }
                     found
                 })
                 .collect()
-        };
-    let produces = file
-        .pipelines
-        .iter()
-        .map(|p| resolve("pipelines", &p.id, "produces", "produces", &p.produces))
-        .collect();
-    let accepts = file
-        .destinations
-        .iter()
-        .map(|d| resolve("destinations", &d.id, "accepts", "accepts", &d.accepts))
-        .collect();
-    (produces, accepts)
+        })
+        .collect()
 }
 
 /// Every credential and every certificate the bundle's connectors name, from the file's own walks: the ones the
@@ -1731,14 +1710,12 @@ mod tests {
 
     // -- schemas ------------------------------------------------------------
 
-    /// A pipeline producing `produces` and a destination accepting `accepts`, with `schemas` as the bundle's own.
-    fn with_schemas(schemas: &str, produces: &str, accepts: &str) -> FileConfig {
+    /// A pipeline producing `produces`, with `schemas` as the bundle's own.
+    fn with_schemas(schemas: &str, produces: &str) -> FileConfig {
         serde_json::from_str(&format!(
             r#"{{
               "version": 1,
               "schemas": {schemas},
-              "destinations": [{{ "id": "d", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
-                                  "accepts": {accepts} }}],
               "pipelines": [{{ "id": "p", "name": "p", "produces": {produces}, "steps": [] }}]
             }}"#
         ))
@@ -1751,18 +1728,31 @@ mod tests {
     ]"#;
 
     #[test]
-    fn a_pipeline_and_a_destination_name_declared_schemas() {
+    fn a_pipeline_names_declared_schemas() {
         let system = from_file_config_at(
-            with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#, r#"["acme-login"]"#),
+            with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#),
             &DeclaredAt::new(),
         )
         .unwrap();
         let ids = |s: &[Arc<Schema>]| s.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(system.produced_by(0)), ["acme-audit", "acme-login"]);
-        assert_eq!(
-            system.accepts.values().map(|a| ids(a)).collect::<Vec<_>>(),
-            [["acme-login"]]
-        );
+    }
+
+    /// 1.4.0 saved the schemas a destination accepted. Such a file still loads, whatever it named, and is saved
+    /// without them.
+    #[test]
+    fn a_destinations_accepts_from_1_4_0_is_read_and_dropped() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+              "version": 1,
+              "destinations": [{ "id": "d", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
+                                 "accepts": ["nothing"] }]
+            }"#,
+        )
+        .unwrap();
+        assert!(validation_errors(file.clone()).is_empty());
+        let saved = serde_json::to_value(&file).unwrap();
+        assert_eq!(saved["destinations"][0].get("accepts"), None, "{saved}");
     }
 
     /// The one error `file` has, on the item and setting it names.
@@ -1774,27 +1764,25 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_id_that_names_no_schema_is_refused_on_what_names_it() {
-        let (section, id, field, message) = the_error(with_schemas("[]", r#"["acme-login"]"#, "[]"));
+    fn a_schema_id_that_names_no_schema_is_refused_on_the_pipeline() {
+        let (section, id, field, message) = the_error(with_schemas("[]", r#"["acme-login"]"#));
         assert_eq!(
             (section.as_str(), id.as_str(), field),
             ("pipelines", "p", Some("produces"))
         );
         assert!(message.contains("\"acme-login\""), "{message}");
-        let (section, _, field, _) = the_error(with_schemas("[]", "[]", r#"["nothing"]"#));
-        assert_eq!((section.as_str(), field), ("destinations", Some("accepts")));
     }
 
     #[test]
     fn a_declared_schema_that_does_not_read_or_whose_id_is_taken_is_refused_on_its_item() {
         let broken = r#"[{ "id": "mine", "fields": [{ "field": "a", "type": "string" }] }]"#;
-        let (section, id, field, _) = the_error(with_schemas(broken, "[]", "[]"));
+        let (section, id, field, _) = the_error(with_schemas(broken, "[]"));
         assert_eq!(
             (section.as_str(), id.as_str(), field),
             ("schemas", "mine", Some("fields"))
         );
         let twice = r#"[{ "id": "mine" }, { "id": "mine" }]"#;
-        let (_, _, _, message) = the_error(with_schemas(twice, "[]", "[]"));
+        let (_, _, _, message) = the_error(with_schemas(twice, "[]"));
         assert!(message.contains("duplicate schema id"), "{message}");
     }
 
