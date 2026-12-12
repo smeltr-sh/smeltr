@@ -586,8 +586,11 @@
                 >{/if}</span
             >
           {/each}
-          <button type="button" class="chip add" onclick={() => pick(view.metrics.length)}
-            >+ Metric</button
+          <button
+            type="button"
+            class="chip add"
+            aria-expanded={picking && pickingFor === view.metrics.length}
+            onclick={() => pick(view.metrics.length)}>+ Metric</button
           >
           {#if picking}
             <div class="pop">
