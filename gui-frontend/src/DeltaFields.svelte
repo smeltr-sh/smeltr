@@ -6,7 +6,9 @@
   page's Save commits.
 -->
 <script lang="ts">
-  import TableSettings from './TableSettings.svelte';
+  import Advanced from './Advanced.svelte';
+  import TableSettings, { tableModified } from './TableSettings.svelte';
+  import TableDelivery, { tableDeliveryModified } from './TableDelivery.svelte';
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
@@ -130,61 +132,59 @@
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
 <TlsFields value={d} farEnd="destination" />
-<TableSettings
-  value={d}
-  partitionError={partitionRefusal(d.partitionBy ?? []) !== undefined}
-  storageModified={storageModified(d)}
-  storageErrors={endpointRefusal(d) ? 1 : 0}
-  calls="the store"
-  commit="a version to the table's log"
+<Advanced
+  modified={tableModified(d) || storageModified(d) || tableDeliveryModified(d)}
+  errors={(partitionRefusal(d.partitionBy ?? []) !== undefined ? 1 : 0) +
+    (endpointRefusal(d) ? 1 : 0)}
 >
-  <Field
-    optional
-    field="partitionBy"
-    label="partition by"
-    group
-    error={partitionRefusal(d.partitionBy ?? []) ?? null}
-  >
-    {#snippet help()}
-      The columns a table it creates is partitioned by, each a top-level column of the record. A
-      table that exists keeps its own. Default none: an unpartitioned table.
-    {/snippet}
-    <TokenListInput
-      bind:values={
-        () => d.partitionBy ?? [],
-        (columns) => {
-          if (columns.length > 0) d.partitionBy = columns;
-          else delete d.partitionBy;
+  <TableSettings value={d}>
+    <Field
+      optional
+      field="partitionBy"
+      label="partition by"
+      group
+      error={partitionRefusal(d.partitionBy ?? []) ?? null}
+    >
+      {#snippet help()}
+        The columns a table it creates is partitioned by, each a top-level column of the record. A
+        table that exists keeps its own. Default none: an unpartitioned table.
+      {/snippet}
+      <TokenListInput
+        bind:values={
+          () => d.partitionBy ?? [],
+          (columns) => {
+            if (columns.length > 0) d.partitionBy = columns;
+            else delete d.partitionBy;
+          }
         }
-      }
-      placeholder="host"
-    />
-  </Field>
-  {#snippet storage()}
-    {#if naming === 'unityCatalog'}
-      <UrlField
-        field="endpoint"
-        label="endpoint"
-        bind:value={d.endpoint}
-        sends
-        optional
-        error={endpointRefusal(d) ?? null}
-        placeholder="https://s3.amazonaws.com"
-      >
-        {#snippet help()}
-          An S3-compatible service's address. Left empty, AWS.
-        {/snippet}
-      </UrlField>
-    {:else}
-      <ConnectorAccess
-        store="s3"
-        value={d}
-        show="advanced"
-        errors={{ endpoint: endpointRefusal(d) }}
+        placeholder="host"
       />
-    {/if}
-  {/snippet}
-</TableSettings>
+    </Field>
+  </TableSettings>
+  {#if naming === 'unityCatalog'}
+    <UrlField
+      field="endpoint"
+      label="endpoint"
+      bind:value={d.endpoint}
+      sends
+      optional
+      error={endpointRefusal(d) ?? null}
+      placeholder="https://s3.amazonaws.com"
+    >
+      {#snippet help()}
+        An S3-compatible service's address. Left empty, AWS.
+      {/snippet}
+    </UrlField>
+  {:else}
+    <ConnectorAccess
+      store="s3"
+      value={d}
+      show="advanced"
+      errors={{ endpoint: endpointRefusal(d) }}
+    />
+  {/if}
+  <TableDelivery value={d} calls="the store" commit="a version to the table's log" />
+</Advanced>
 
 <style>
   input,
