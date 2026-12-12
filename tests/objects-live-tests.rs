@@ -600,8 +600,8 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
             "GetQueueAttributes",
             serde_json::json!({ "QueueUrl": queue, "AttributeNames": ["All"] }),
         );
-        let count = |name: &str| attributes["Attributes"][name].as_str() == Some("0");
-        (count("ApproximateNumberOfMessages") && count("ApproximateNumberOfMessagesNotVisible")).then_some(())
+        let zero = |name: &str| attributes["Attributes"][name].as_str() == Some("0");
+        (zero("ApproximateNumberOfMessages") && zero("ApproximateNumberOfMessagesNotVisible")).then_some(())
     })
     .unwrap_or_else(|late| panic!("{late}: {attributes}"));
 }
