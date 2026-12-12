@@ -961,6 +961,12 @@ impl Transform {
                     .topology
                     .plan_for(lane.source_id, pipeline_id)
                     .expect("compile_topology validated every route's pipeline id");
+                // Every line the pipeline logs while it runs, a panic's included, names the pipeline.
+                let pipeline = self
+                    .streams
+                    .as_ref()
+                    .map_or(plan.id_label.as_str(), |s| s.pipeline_id(plan));
+                let _about = tracing::trace_span!(target: "pipelines", "a route", pipeline).entered();
                 let taps = Self::route_taps(
                     &mut self.capture_filters,
                     self.captures.as_deref(),
