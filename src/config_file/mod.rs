@@ -128,6 +128,8 @@ pub struct LoadedSystem {
     /// `PipelineConfig::id` (a compiler-local index) back to the DTO's string id, so a `CompileError::pipeline`
     /// can be reported the way the file that declared it names it.
     pub(crate) pipeline_ids: Vec<String>,
+    /// The schemas the bundle declares, by id.
+    schemas: HashMap<String, Arc<crate::schema::Schema>>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
     /// The schemas each destination accepts, for the destinations that name any.
@@ -385,7 +387,7 @@ impl LoadedSystem {
     }
 
     /// A finding for each destination the routes of pipeline `id` deliver to that accepts none of `produces`, the ids
-    /// of the schemas it produces. Review tells these with the pipeline's own; the pipeline editor's preview with the
+    /// of the schemas it produces: none is accepted or covers an accepted one (`Schema::covers`). Review tells these with the pipeline's own; the pipeline editor's preview with the
     /// ones it is editing, against the branch's routes.
     pub fn refused_by_destinations(&self, id: &str, produces: &[&str]) -> Vec<SchemaFinding> {
         let Some(pipeline) = self.pipeline_ids.iter().position(|p| p == id) else {
@@ -400,7 +402,10 @@ impl LoadedSystem {
             let Some(accepts) = self.accepts.get(dest) else {
                 continue;
             };
-            if accepts.iter().any(|a| produces.contains(&a.id.as_str())) {
+            let covers = |a: &crate::schema::Schema| {
+                produces.iter().any(|&p| p == a.id || self.schemas.get(p).is_some_and(|p| p.covers(a)))
+            };
+            if accepts.iter().any(|a| covers(a)) {
                 continue;
             }
             let name = (self.topology.destinations.iter().find(|d| d.id == *dest)).map_or("", |d| d.name.as_str());
@@ -729,6 +734,40 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A destination accepting a schema takes a pipeline producing it, or one producing a schema that covers it; a
+    /// schema that requires nothing only by its own id.
+    #[test]
+    fn a_destination_takes_a_pipeline_whose_schema_covers_one_it_accepts() {
+        let refused = |produces: &str, accepts: &str| {
+            let system = load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "schemas": [
+                    {{ "id": "base", "fields": [{{ "field": "class_uid", "type": "i64", "requirement": "required" }},
+                                                {{ "field": "message", "type": "str" }}] }},
+                    {{ "id": "login", "fields": [{{ "field": "class_uid", "type": "i64", "requirement": "required" }},
+                                                 {{ "field": "user", "type": "str", "requirement": "required" }}] }},
+                    {{ "id": "other", "fields": [{{ "field": "class_uid", "type": "str", "requirement": "required" }}] }},
+                    {{ "id": "loose", "fields": [{{ "field": "class_uid", "type": "i64" }}] }}
+                  ],
+                  "destinations": [{{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
+                                     "accepts": ["{accepts}"] }}],
+                  "pipelines": [{{ "id": "p", "name": "p", "produces": ["{produces}"], "steps": [] }}],
+                  "routes": [{{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{{ "to": ["out"] }}] }}]
+                }}"#
+            ))
+            .unwrap();
+            !system.refused_by_destinations("p", &[produces]).is_empty()
+        };
+        assert!(!refused("base", "base"));
+        assert!(!refused("login", "base"));
+        assert!(refused("base", "login"), "base lacks the user login requires");
+        assert!(refused("other", "base"), "other's class_uid is another type");
+        assert!(!refused("loose", "loose"));
+        assert!(refused("login", "loose"), "loose requires nothing");
     }
 
     /// A table has one schema: a save is refused when the routes writing one write different records, and

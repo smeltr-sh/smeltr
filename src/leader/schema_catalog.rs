@@ -398,6 +398,43 @@ mod tests {
         );
     }
 
+    /// A destination accepting OCSF's Base Event takes every class read from the same release, and not ECS. OCSF 1.3.0
+    /// makes Base Event's required `activity_id` optional in its email classes, so a record of one may lack it.
+    #[test]
+    fn each_ocsf_class_covers_base_event_and_ecs_does_not() {
+        let schema = |format, release: &str, class: &str| {
+            let req = ReadRequest {
+                id: class.to_string(),
+                format,
+                text: String::new(),
+                built_in: true,
+                release: release.to_string(),
+                requirements: Default::default(),
+                class: class.to_string(),
+                cut: Default::default(),
+                signal: Default::default(),
+                columns: None,
+                types: Default::default(),
+                preview: false,
+            };
+            crate::schema::read(&read(&req).unwrap().schema).unwrap()
+        };
+        for release in &standards().ocsf {
+            let version = &release.version;
+            let base = schema(ReadFormat::Ocsf, version, "base_event");
+            let uncovered: Vec<&str> = (release.classes.iter())
+                .filter(|c| !schema(ReadFormat::Ocsf, version, &c.name).covers(&base))
+                .map(|c| c.name.as_str())
+                .collect();
+            let lacking_activity: &[&str] = match version.as_str() {
+                "1.3.0" => &["email_activity", "email_file_activity", "email_url_activity"],
+                _ => &[],
+            };
+            assert_eq!(uncovered, lacking_activity, "{version}");
+            assert!(!schema(ReadFormat::Ecs, "", "").covers(&base));
+        }
+    }
+
     #[test]
     fn a_file_reads_in_the_format_it_is_named_as_and_is_checked_as_a_bundles_schema() {
         let req = |format, text: &str| ReadRequest {

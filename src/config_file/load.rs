@@ -218,7 +218,7 @@ pub(crate) fn from_file_config_at(
             .at("pattern")
             .push(e.to_string());
     }
-    let (produces, accepts) = resolve_schemas(&file, &mut attributed_errors);
+    let (schemas, produces, accepts) = resolve_schemas(&file, &mut attributed_errors);
 
     // References resolved against a map built from duplicate ids would only add secondary errors on top of the real
     // one.
@@ -282,6 +282,7 @@ pub(crate) fn from_file_config_at(
         },
         pipelines,
         pipeline_ids: file.pipelines.iter().map(|p| p.id.clone()).collect(),
+        schemas,
         produces,
         accepts: file
             .destinations
@@ -331,11 +332,14 @@ fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
 /// Each object's schemas, in the file's order.
 type SchemasOf = Vec<Vec<Arc<Schema>>>;
 
-/// The schemas each pipeline produces and each destination accepts, in the file's order, each id resolved against
-/// the ones the bundle declares. A declared schema that does not read, or whose id is another's, and an id that names
+/// The schemas the bundle declares, and those each pipeline produces and each destination accepts, in the file's
+/// order, each id resolved against the declared ones. A declared schema that does not read, or whose id is another's, and an id that names
 /// no schema, are errors on the item that has it.
-fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> (SchemasOf, SchemasOf) {
-    let mut declared: HashMap<&str, Arc<Schema>> = HashMap::new();
+fn resolve_schemas(
+    file: &FileConfig,
+    attributed: &mut Vec<ValidationError>,
+) -> (HashMap<String, Arc<Schema>>, SchemasOf, SchemasOf) {
+    let mut declared: HashMap<String, Arc<Schema>> = HashMap::new();
     let mut seen = HashSet::new();
     for dto in &file.schemas {
         let errors = &mut ItemErrors::new(attributed, "schemas", &dto.id);
@@ -345,7 +349,7 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
         }
         match crate::schema::read(dto) {
             Ok(schema) => {
-                declared.insert(&dto.id, Arc::new(schema));
+                declared.insert(dto.id.clone(), Arc::new(schema));
             }
             Err(e) => errors.at("fields").push(format!("schema {}'s fields: {e}", dto.id)),
         }
@@ -377,7 +381,7 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
         .iter()
         .map(|d| resolve("destinations", &d.id, "accepts", "accepts", &d.accepts))
         .collect();
-    (produces, accepts)
+    (declared, produces, accepts)
 }
 
 /// Every credential and every certificate the bundle's connectors name, from the file's own walks: the ones the

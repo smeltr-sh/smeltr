@@ -415,6 +415,17 @@ impl Schema {
         out
     }
 
+    /// Whether `other` requires fields and each is a field of this schema, of the same type: a record of this
+    /// schema holds what `other` asks of it, as an OCSF class holds Base Event's. A schema that requires nothing
+    /// is covered by none, since every schema would cover it.
+    pub(crate) fn covers(&self, other: &Schema) -> bool {
+        let required: Vec<&Field> = (other.fields.iter())
+            .filter(|f| f.requirement == Requirement::Required)
+            .collect();
+        !required.is_empty()
+            && (required.iter()).all(|f| self.fields.iter().any(|g| g.path == f.path && g.ty == f.ty))
+    }
+
     /// The field at `keys`, a record's keys from its root, where the schema names one.
     fn field(&self, keys: &[String]) -> Option<&Field> {
         let path = keys.join(".");
