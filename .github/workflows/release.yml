@@ -72,7 +72,7 @@ jobs:
           fetch-depth: 0
           # The Dockerfile copies `.git` into its builder, which must not carry the token.
           persist-credentials: false
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: just,cargo-nextest@0.9.146
       - run: just dist
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           # cargo-auditable: the same crate record the Dockerfile writes into the Linux binary.
           tool: just,cargo-auditable@0.7.8
@@ -147,7 +147,7 @@ jobs:
           persist-credentials: false
           path: repo
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: just
       - name: List the Windows binary's crates as an SBOM, and their known vulnerabilities
