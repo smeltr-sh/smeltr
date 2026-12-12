@@ -313,7 +313,7 @@
                   class="dim"
                   title="cut to {messageLimit} characters on delivery">…</span
                 >{/if}
-              {#each detail.filter((d) => d.name === 'error') as e (e.name)}
+              {#each detail.filter((d) => d.name === 'error') as e, at (at)}
                 <div class="mono error-field"><span class="dim">error:</span> {e.value}</div>
               {/each}
               {#if detail.length > 0}
