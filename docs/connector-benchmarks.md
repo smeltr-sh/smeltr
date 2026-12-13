@@ -60,22 +60,27 @@ rather than measuring a perfect network.
 - **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
   records' bytes as the harness sent or received them.
 - **records/core-s** is the records moved for each second of each core the worker runs on; time the worker spends
-  waiting lowers it. **Of fewest threads** is that as a share of the mean, over both rounds, at the same connector's
+  waiting lowers it. **vs fewest threads** is that as a share of the mean, over both rounds, at the same connector's
   fewest threads on the same link.
-- **Bound by** names what saturated, at nine tenths busy. `transform` is the transform threads, on average; another
-  thread's name is the worker's busiest other thread; and `peer` is the busiest thread in the service's
-  containers. Each of those is measured against one core. Failing those it says `host` when the
-  harness's cores were busy, and `cores` when the cores the worker runs on were. `waits` means none was: the row
-  waited on round trips, polls or acknowledgements, which a slower link lengthens.
+- **Service cores** is the CPU seconds the service's containers used for each second of the row, so 2.0 means two
+  cores busy. It counts every process they ran, including those that ended during the row.
+- **Bound by** names the resource that saturated, at nine tenths busy. `smeltr` in a label is the worker.
+  `smeltr transform` is the worker's transform threads, on average; `smeltr <thread>` is the worker's busiest other
+  thread; and `<service> thread`, such as `postgres thread`, is the busiest thread in the service's containers. Each
+  of those is measured against one core. Failing those it says `harness cores` when the cores the harness and the
+  services share were busy, and `smeltr cores` when the cores the worker runs on were. `nothing saturated` means no
+  resource did: the row waited on round trips, polls or acknowledgements, which a slower link lengthens. A service
+  that spreads its work over many threads or processes saturates none of them. Its **Service cores** then shows how
+  busy the service was: a value near the cores it can use means the service was the slow side.
 - **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
   after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
-  so a `peer` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and Iceberg rows use
-  SeaweedFS, which uses every core.
+  so a `<service> thread` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and
+  Iceberg rows use SeaweedFS, which uses every core.
 
 ## Scaling
 
-With more than one count in `CONNECTOR_THREADS`, a row fails when its **Of fewest threads** is more than 20% from
+With more than one count in `CONNECTOR_THREADS`, a row fails when its **vs fewest threads** is more than 20% from
 100%. A worker that scales moves the same number of records for each second of each core, within 20%, at any thread
 count. The check stops at the first count at which the peer or the harness's cores saturate, because from there the
 service or the harness sets the speed. `just connector-scaling` runs 1, 2, 4 and 8 threads.
