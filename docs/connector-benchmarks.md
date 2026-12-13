@@ -59,6 +59,8 @@ rather than measuring a perfect network.
 
 - **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
   records' bytes as the harness sent or received them.
+- **records/CPU-s** is records moved for each second of CPU every thread of the worker used. **Of fewest threads** is
+  that as a share of the mean, over both rounds, at the same connector's fewest threads on the same link.
 - **Bound by** names what saturated, at nine tenths busy. `transform` is the transform threads, on average; another
   thread's name is the worker's busiest other thread; and `peer` is the service's containers, as their cgroups count
   them, health checks included. Each of those is measured against one core. Failing those it says `host` when the
@@ -70,6 +72,13 @@ rather than measuring a perfect network.
   so a `peer` row says how fast the fixture goes, not how fast the connector can. LocalStack serves S3 from about
   one core (its S3 rows peaked near 130% of one on a 12-core host), so `s3 list source on seaweedfs` reads the same
   files from SeaweedFS, which serves S3 on every core.
+
+## Scaling
+
+With more than one count in `CONNECTOR_THREADS`, a row fails when its **Of fewest threads** is more than 20% from
+100%. A worker that scales spends the same CPU on each record however many threads it runs. The check stops at the
+first count at which the peer or the harness's cores saturate, because from there the service or the harness sets
+the speed. `just connector-scaling` runs 1, 2, 4 and 8 threads.
 
 ## Not covered
 

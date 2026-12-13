@@ -20,7 +20,8 @@
 //! left idle, and one transform thread. The harness and the services share the cores that remain.
 //! `CONNECTOR_THREADS=1,2,4` runs each row on each count of cores, a transform thread for each, so a row that stops
 //! gaining shows what keeps the worker from its cores; the cores left to everything else are those the largest count
-//! leaves.
+//! leaves. With more than one thread count, each row's records per CPU-second must stay within `SCALING_WITHIN` of the
+//! same connector's at its fewest threads, until something outside the worker saturates ([`unscaled`]).
 #![cfg(target_os = "linux")]
 
 mod certs;
@@ -298,6 +299,52 @@ fn speed() {
     println!("\n{}", markdown(&table));
     let failed = table.iter().filter(|(_, _, r)| matches!(r, Row::Failed(..))).count();
     assert_eq!(failed, 0, "{failed} rows failed; the table says which and why");
+    let unscaled = unscaled(&table);
+    assert!(unscaled.is_empty(), "rows that did not scale:\n{}", unscaled.join("\n"));
+}
+
+/// How far a row's records per CPU-second may differ, up or down, from the same connector's at its fewest threads while
+/// only the worker saturates.
+const SCALING_WITHIN: f64 = 0.2;
+
+fn measured<'a>(table: &'a [(&str, Link, Row)], name: &str, link: Link) -> impl Iterator<Item = &'a Measured> {
+    (table.iter()).filter_map(move |(n, l, row)| match row {
+        Row::Measured(m) if *n == name && *l == link => Some(m),
+        _ => None,
+    })
+}
+
+/// Returns `m`'s records per CPU-second as a share of the mean over the rounds at the fewest threads of `name` on
+/// `link`.
+fn of_fewest(table: &[(&str, Link, Row)], name: &str, link: Link, m: &Measured) -> f64 {
+    let fewest = measured(table, name, link).map(|b| b.threads).min();
+    let base: Vec<f64> = (measured(table, name, link))
+        .filter(|b| Some(b.threads) == fewest)
+        .map(Measured::records_per_cpu_sec)
+        .collect();
+    m.records_per_cpu_sec() / (base.iter().sum::<f64>() / base.len() as f64)
+}
+
+/// Returns the rows that have more threads than the same connector's fewest and whose records per CPU-second differ by
+/// more than `SCALING_WITHIN` from the connector's at its fewest threads, unless the peer or the harness's cores
+/// saturated at the row's thread count or at a lower one.
+fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
+    (table.iter())
+        .filter_map(|&(name, link, ref row)| {
+            let Row::Measured(m) = row else { return None };
+            let share = of_fewest(table, name, link, m);
+            let above = measured(table, name, link).any(|o| o.threads < m.threads);
+            let outside = measured(table, name, link).any(|o| o.threads <= m.threads && o.outside());
+            (above && (share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
+                format!(
+                    "{name} {}: {} threads give {:.0}% of the records per CPU-second of its fewest threads",
+                    link.label(),
+                    m.threads,
+                    share * 100.0
+                )
+            })
+        })
+        .collect()
 }
 
 /// One row of the table.
@@ -385,6 +432,8 @@ struct Measured {
     threads: usize,
     /// CPU seconds of the transform threads, together.
     transform: f64,
+    /// Total CPU seconds the worker process used, including those of threads that have exited.
+    cpu: f64,
     /// The worker's busiest other thread, and its CPU seconds.
     busiest: (String, f64),
     /// CPU seconds of the peer's processes.
@@ -399,6 +448,15 @@ struct Measured {
 impl Measured {
     fn rows_per_sec(&self) -> f64 {
         self.rows as f64 / self.wall.as_secs_f64()
+    }
+
+    fn records_per_cpu_sec(&self) -> f64 {
+        self.rows as f64 / self.cpu
+    }
+
+    /// True when the peer or the harness's cores saturated, whether or not the worker did too.
+    fn outside(&self) -> bool {
+        self.shares().2 >= 0.9 || self.rest >= 0.9
     }
 
     fn mb_per_sec(&self) -> f64 {
@@ -437,9 +495,10 @@ impl Measured {
 
     fn row(&self) -> String {
         format!(
-            "{:>9.0} rows/s {:>7.1} MB/s  bound: {}",
+            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/CPU-s  bound: {}",
             self.rows_per_sec(),
             self.mb_per_sec(),
+            self.records_per_cpu_sec(),
             self.bound()
         )
     }
@@ -447,23 +506,28 @@ impl Measured {
 
 fn markdown(table: &[(&str, Link, Row)]) -> String {
     let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | MB/s | Bound by |\n\
-         |---|---|---:|---:|---:|---|\n",
+        "| Connector | Link | Threads | rows/s | MB/s | records/CPU-s | Of fewest threads | Bound by |\n\
+         |---|---|---:|---:|---:|---:|---:|---|\n",
     );
     for (name, link, row) in table {
         match row {
             Row::Measured(m) => out.push_str(&format!(
-                "| {name} | {} | {} | {:.0} | {:.1} | {} |\n",
+                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {} |\n",
                 link.label(),
                 m.threads,
                 m.rows_per_sec(),
                 m.mb_per_sec(),
+                m.records_per_cpu_sec(),
+                of_fewest(table, name, *link, m) * 100.0,
                 m.bound()
             )),
-            Row::Skipped => out.push_str(&format!("| {name} | {} | | skipped: no service | | |\n", link.label())),
+            Row::Skipped => out.push_str(&format!(
+                "| {name} | {} | | skipped: no service | | | | |\n",
+                link.label()
+            )),
             // One line, so a reason with a pipe or a newline keeps the table's shape.
             Row::Failed(threads, reason) => out.push_str(&format!(
-                "| {name} | {} | {threads} | failed: {} | | |\n",
+                "| {name} | {} | {threads} | failed: {} | | | | |\n",
                 link.label(),
                 reason.replace('|', "/").replace('\n', " ")
             )),
@@ -701,6 +765,7 @@ const TRANSFORM_THREAD: &str = "smeltr-transfor";
 struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
+    cpu: f64,
     peer: f64,
     /// Seconds the cores everything but the transform shares have been idle, together.
     rest_idle: f64,
@@ -715,6 +780,7 @@ impl Usage {
         Usage {
             at: Instant::now(),
             threads: worker.runtime().map(threads).unwrap_or_default(),
+            cpu: worker.runtime().map_or(0.0, |pid| stat_cpu(&pid.to_string())),
             peer: containers_cpu(peer),
             rest_idle: idle(&worker.rest),
             rest_cores: worker.rest.len(),
@@ -745,6 +811,7 @@ impl Usage {
             wall: self.at - before.at,
             threads,
             transform,
+            cpu: self.cpu - before.cpu,
             busiest,
             peer: self.peer - before.peer,
             rest: 1.0
@@ -2485,4 +2552,48 @@ mod receivers {
     pub fn syslog(port: u16) -> Value {
         json!({"id": "in", "type": "socketReceiver", "framing": "syslog", "port": port, "allowFrom": ["0.0.0.0/0"]})
     }
+}
+
+/// A row's records per CPU-second may differ from the same connector's at its fewest threads by up to `SCALING_WITHIN`
+/// while only the worker saturates, and is not checked from the first thread count at which the peer or the
+/// harness's cores saturate.
+#[test]
+fn a_row_scales_while_only_the_worker_saturates() {
+    let at = |threads: usize, cpu: f64, peer: f64| {
+        Row::Measured(Measured {
+            rows: 1_000_000,
+            bytes: 0,
+            wall: Duration::from_secs(10),
+            threads,
+            transform: 0.0,
+            cpu,
+            busiest: (String::new(), 0.0),
+            peer,
+            rest: 0.0,
+            cores: 1.0,
+        })
+    };
+    // `bound` names the transform threads before the peer, and the row is still exempt because the peer saturated.
+    let mut both = at(2, 20.0, 9.0);
+    if let Row::Measured(m) = &mut both {
+        m.transform = 18.0;
+    }
+    let table = [
+        ("a", Link::Bare, at(1, 10.0, 0.0)),
+        ("a", Link::Bare, at(2, 11.0, 0.0)),
+        ("a", Link::Bare, at(4, 13.0, 0.0)),
+        ("a", Link::Bare, at(1, 10.0, 0.0)),
+        ("a", Link::Bare, at(2, 12.0, 0.0)),
+        ("a", Link::Bare, at(4, 12.0, 0.0)),
+        ("b", Link::Bare, at(1, 10.0, 0.0)),
+        ("b", Link::Bare, both),
+        ("b", Link::Bare, at(4, 40.0, 0.0)),
+        ("b", Link::Shaped, Row::Skipped),
+        ("c", Link::Bare, at(1, 10.0, 0.0)),
+        ("c", Link::Bare, at(1, 20.0, 0.0)),
+    ];
+    assert_eq!(
+        unscaled(&table),
+        ["a bare: 4 threads give 77% of the records per CPU-second of its fewest threads"]
+    );
 }
