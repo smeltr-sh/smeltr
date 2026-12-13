@@ -135,6 +135,58 @@ pub struct StoredValue {
     /// Whether the leader's current key opens it. `false` is a credential the fleet cannot obtain -- the same fact
     /// as an unset environment variable, and it takes the same path.
     pub(crate) usable: bool,
+    /// What the value is shaped as, read from it as it was stored: listing the catalog opens no value. `None` for one
+    /// stored by a build that did not read it.
+    pub(crate) format: Option<SecretFormat>,
+}
+
+/// What a stored value is shaped as, which decides the fields it can fill: a field that takes a password or a token
+/// takes text, and one that takes a key takes that key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SecretFormat {
+    /// Anything that is neither of the others: a password, a token, a client secret, an access key.
+    Text,
+    /// A PEM or OpenSSH private key.
+    PrivateKey,
+    /// A Google Cloud service account's JSON key.
+    ServiceAccountKey,
+}
+
+impl SecretFormat {
+    /// The shape of `value`.
+    pub(crate) fn of(value: &str) -> SecretFormat {
+        let value = value.trim();
+        if value.starts_with("-----BEGIN ") && value.lines().next().is_some_and(|l| l.ends_with("PRIVATE KEY-----")) {
+            return SecretFormat::PrivateKey;
+        }
+        let account = serde_json::from_str::<serde_json::Value>(value)
+            .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("service_account"));
+        if account {
+            SecretFormat::ServiceAccountKey
+        } else {
+            SecretFormat::Text
+        }
+    }
+
+    /// The spelling used in the database and the API.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SecretFormat::Text => "text",
+            SecretFormat::PrivateKey => "private-key",
+            SecretFormat::ServiceAccountKey => "service-account-key",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<SecretFormat> {
+        [
+            SecretFormat::Text,
+            SecretFormat::PrivateKey,
+            SecretFormat::ServiceAccountKey,
+        ]
+        .into_iter()
+        .find(|f| f.as_str() == s)
+    }
 }
 
 impl SecretRecord {
@@ -774,6 +826,49 @@ pub(crate) struct AlertTold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value is a private key by its PEM or OpenSSH armour, a service account key by its JSON's type, and text
+    /// otherwise: a public key, a certificate or other JSON is text.
+    #[test]
+    fn a_value_s_shape_is_read_from_it() {
+        let cases = [
+            ("hunter2", SecretFormat::Text),
+            (
+                "  -----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n",
+                SecretFormat::PrivateKey,
+            ),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Bl\n-----END OPENSSH PRIVATE KEY-----",
+                SecretFormat::PrivateKey,
+            ),
+            (
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIF\n-----END ENCRYPTED PRIVATE KEY-----",
+                SecretFormat::PrivateKey,
+            ),
+            (
+                "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+                SecretFormat::Text,
+            ),
+            (
+                "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----",
+                SecretFormat::Text,
+            ),
+            (
+                r#"{"type": "service_account", "private_key": "x"}"#,
+                SecretFormat::ServiceAccountKey,
+            ),
+            (r#"{"type": "authorized_user"}"#, SecretFormat::Text),
+        ];
+        for (value, format) in cases {
+            assert_eq!(SecretFormat::of(value), format, "{value}");
+            assert_eq!(SecretFormat::parse(format.as_str()), Some(format));
+            assert_eq!(
+                serde_json::to_value(format).unwrap(),
+                format.as_str(),
+                "the API spells it as the store does"
+            );
+        }
+    }
 
     #[test]
     fn a_save_holds_and_changes_what_it_says() {
