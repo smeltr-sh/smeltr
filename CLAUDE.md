@@ -126,7 +126,8 @@ from `tests/live`, so it skips without one, and it gets its own line in `just ch
 
 The GUI has three fuzzers, seeded the same way (`tests/gui/fuzz.ts` ports `src/fuzz.rs`), and each checks after every
 step that what is on screen works (`tests/gui/onscreen.ts`). `tests/gui/specs/gui-fuzz.spec.ts` walks the GUI as
-each kind of person, by what is on screen. `tests/gui/specs/journey-fuzz.spec.ts` takes an administrator from a
+each kind of person: it takes a census of every control each page offers that person (`tests/gui/census.ts`), aims
+its walk at the ones it has not used yet, and its coverage test fails on any control it saw and never used. `tests/gui/specs/journey-fuzz.spec.ts` takes an administrator from a
 fresh install to records flowing and on, by moves (`tests/gui/moves/journey.ts`) each checked against the leader's API,
 the workers and the records that arrive. A new thing an administrator does is a new move.
 `tests/gui/specs/pipeline-fuzz.spec.ts` edits one pipeline's steps for many moves in a row

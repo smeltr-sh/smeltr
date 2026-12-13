@@ -16,6 +16,8 @@ test('the gui fuzzer reached every option', () => {
     ...THEMES.map((t) => `theme:${t}`),
     ...Object.keys(VIEWPORTS).map((v) => `viewport:${v}`),
     ...ACTIONS.map((a) => `action:${a}`),
+    // Every control a seed's person was shown.
+    ...new Set(reached('fuzz-seen').flat()),
   ]);
   for (const run of runs) for (const option of run) coverage.reach(option);
   expect(coverage.missed()).toEqual([]);

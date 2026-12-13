@@ -56,8 +56,9 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
       return `<${el.tagName.toLowerCase()}${el.className ? ` class="${el.className}"` : ''}> "${text}"`;
     };
     const layer =
-      document.querySelector('dialog[open]') ??
-      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open'));
+      // A popover opens above everything, a dialog too, so it is the layer while it is open.
+      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
+      document.querySelector('dialog[open]');
     const menuOpen = document.querySelector('[aria-expanded="true"]') !== null;
     const found: string[] = [];
     for (const el of document.querySelectorAll(selector)) {
