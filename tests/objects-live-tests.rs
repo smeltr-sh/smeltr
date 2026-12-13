@@ -138,13 +138,6 @@ fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
     assert!(done.rejections.is_empty(), "{:?}", done.rejections);
 }
 
-/// Makes `bucket`. The emulator takes any signature, so this one needs none.
-fn make_bucket(endpoint: &str, bucket: &str) {
-    ureq::put(format!("{endpoint}/{bucket}"))
-        .send_empty()
-        .expect("bucket made");
-}
-
 /// Every key in `bucket`, with its body, unzipped.
 fn objects(endpoint: &str, bucket: &str) -> Vec<(String, String)> {
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
@@ -181,7 +174,7 @@ fn live_rows_land_as_one_object_per_prefix() {
         return;
     };
     let bucket = unique("smeltr");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let mut d = open(config(&endpoint, &bucket));
 
     deliver(
@@ -214,7 +207,7 @@ fn live_a_parquet_object_lands() {
         return;
     };
     let bucket = unique("smeltr");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#]);
     let record = harness::record(&plan);
@@ -280,7 +273,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
         return;
     };
     let bucket = unique("smeltr-avro");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let record = harness::record(&plan);
     let mut d = writing(
@@ -367,7 +360,7 @@ fn live_an_assumed_role_writes() {
         return;
     };
     let bucket = unique("smeltr-role");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let mut c = config(&endpoint, &bucket);
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
     s3.access.sign_in = AwsSignIn::Role(AssumedRole {
@@ -518,7 +511,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         return;
     };
     let bucket = unique("smeltr-source");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let key = "in/a b.log";
     ureq::put(format!("{endpoint}/{bucket}/in/a%20b.log"))
         .send("one\r\ntwo\nthree")
@@ -614,7 +607,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         return;
     };
     let bucket = unique("smeltr-listing");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     ureq::put(format!("{endpoint}/{bucket}/in/2024-01.log"))
         .send("one\ntwo")
         .expect("object put");
