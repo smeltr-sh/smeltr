@@ -273,6 +273,9 @@ fn speed() {
                             Some(time_receiver(&run, declare, sending, rows, link, &at))
                         }
                     }));
+                    if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
+                        println!("{run}: could not remove what the row made: {}", panic_message(&panic));
+                    }
                     let row = match timed {
                         Ok(Some(m)) => Row::Measured(m),
                         Ok(None) => Row::Skipped,
@@ -1865,6 +1868,102 @@ fn syslog_line(i: u64) -> String {
     )
 }
 
+/// Deletes what the row `run` left in `services`, however the row ended. Each service names what it makes for `run`.
+fn remove(services: &[&str], run: &str) {
+    let name = named(run);
+    let table = underscored(run);
+    for service in services {
+        match *service {
+            "kafka" => exec(
+                "kafka",
+                &[
+                    "/opt/kafka/bin/kafka-topics.sh",
+                    "--bootstrap-server",
+                    "localhost:19092",
+                    "--delete",
+                    "--if-exists",
+                    "--topic",
+                    run,
+                ],
+                b"",
+            ),
+            "seaweedfs" => {
+                if let Some(at) = live::seaweedfs(&name) {
+                    call("DELETE", &format!("{at}/{run}"), &[], "");
+                }
+            }
+            "iceberg-rest" => {
+                if let Some(catalog) = live::iceberg(&name) {
+                    let url = format!("{catalog}/v1/namespaces/connector_speed/tables/{table}?purgeRequested=true");
+                    call("DELETE", &url, &[], "");
+                }
+            }
+            "fake-gcs" => {
+                if let Some(at) = live::gcs(&name) {
+                    gcs::remove(&at, run);
+                }
+            }
+            "pubsub" => {
+                if let Some(pubsub) = live::pubsub(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{pubsub}/v1/projects/smeltr/subscriptions/{run}"),
+                        &[],
+                        "",
+                    );
+                    call("DELETE", &format!("{pubsub}/v1/projects/smeltr/topics/{run}"), &[], "");
+                }
+            }
+            "azurite" => {
+                if let Some(at) = live::azure(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{at}/{run}?restype=container&{}", azure::SAS),
+                        &[],
+                        "",
+                    );
+                }
+                if let Some(queues) = live::azure_queue(&name) {
+                    call("DELETE", &format!("{queues}/{run}?{}", azure::SAS), &[], "");
+                }
+            }
+            "sftp" => exec("sftp", &["rm", "-rf", &format!("/home/smeltr/upload/{run}")], b""),
+            "postgres" => exec(
+                "postgres",
+                &[
+                    "psql",
+                    "-q",
+                    "-U",
+                    "smeltr",
+                    "-d",
+                    "smeltr",
+                    "-c",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            client @ ("mysql" | "mariadb") => exec(
+                client,
+                &[
+                    client,
+                    "-usmeltr",
+                    "-psmeltr-live-1",
+                    "smeltr",
+                    "-e",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            "elasticsearch" => {
+                if let Some(url) = live::elastic(&name) {
+                    call("DELETE", &format!("{url}/{run}"), &[], "");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The test's own name for a skip message.
 fn named(run: &str) -> String {
     format!("connector-speed {run}")
@@ -2054,9 +2153,9 @@ mod s3 {
 
     pub fn delta(run: &str) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        live::bucket(&at, "delta-live");
+        live::bucket(&at, run);
         Some(with_keys(
-            json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),
+            json!({"id": "out", "type": "delta", "location": format!("s3://{run}/table"),
                    "fileIntervalSecs": FILE_SECS}),
             &at,
         ))
@@ -2075,6 +2174,27 @@ mod gcs {
             &[("content-type", "application/json")],
             json!({"name": bucket}).to_string(),
         );
+    }
+
+    /// Deletes the objects in `bucket`, then `bucket`, because the emulator deletes only an empty bucket.
+    pub fn remove(at: &str, bucket: &str) {
+        loop {
+            let (_, listed) = call("GET", &format!("{at}/storage/v1/b/{bucket}/o"), &[], "");
+            let listed: Value = serde_json::from_str(&listed).unwrap_or_default();
+            let Some(objects) = listed["items"].as_array().filter(|o| !o.is_empty()) else {
+                break;
+            };
+            for object in objects {
+                let key = object["name"].as_str().expect("an object's name");
+                ok(
+                    "DELETE",
+                    &format!("{at}/storage/v1/b/{bucket}/o/{}", key.replace('/', "%2F")),
+                    &[],
+                    "",
+                );
+            }
+        }
+        call("DELETE", &format!("{at}/storage/v1/b/{bucket}"), &[], "");
     }
 
     fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
