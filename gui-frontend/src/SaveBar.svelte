@@ -56,8 +56,6 @@
 
 <!-- Never where the scope is not the person's to change: the leader would refuse the save. -->
 {#if dirty && editable()}
-  <!-- As tall as the bar, at the page's foot, so what the page ends with scrolls out from under it. -->
-  <div class="room" aria-hidden="true"></div>
   <div class="save-bar" {@attach keepClear('bottom')}>
     {#if added.length > 0}
       <div class="save-bar-row refusals" role="alert">
@@ -90,10 +88,6 @@
 {/if}
 
 <style>
-  .room {
-    height: var(--clear-bottom, 0px);
-  }
-
   .save-bar {
     position: fixed;
     left: 0;

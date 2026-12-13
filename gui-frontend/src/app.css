@@ -3,8 +3,16 @@
   box-sizing: border-box;
 }
 
+/* What is held over the page at its edges -- the agent panel and a bar below, a bar above -- publishes its height.
+   The page scrolls its end out from under them, and stops what it brings into view short of them. */
+html {
+  scroll-padding-top: var(--clear-top, 0px);
+  scroll-padding-bottom: calc(var(--agent-panel, 0px) + var(--clear-bottom, 0px));
+}
+
 body {
   margin: 0;
+  padding-bottom: calc(var(--agent-panel, 0px) + var(--clear-bottom, 0px));
 }
 
 /* Width scale. Every row of the app -- the nav, the trail, the page -- is

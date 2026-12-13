@@ -711,6 +711,29 @@ async function agentsOn(api: Api, model?: FakeModel) {
   }
 }
 
+test('a field a person tabs to stops above the Save bar riding on the agent panel', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await agentsOn(api);
+  await goto(admin, leader, '#/build/routes');
+  await admin.reload();
+  await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+  await expect(admin.getByRole('complementary', { name: 'Agent' })).toBeVisible();
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await admin.getByRole('button', { name: '+ Add route' }).click();
+  await expect(admin.getByText('a route names no source')).toBeVisible();
+  await admin.evaluate(() => window.scrollTo(0, 0));
+  const exceptions = admin.getByRole('button', { name: /^Exceptions/ });
+  // Brought only as far into view as it takes, as a person tabbing down the page brings it.
+  await exceptions.evaluate((e) => e.scrollIntoView({ block: 'nearest' }));
+  // The bar is held over the panel, so the field stops above both.
+  const field = (await exceptions.boundingBox())!;
+  const bar = (await admin.locator('.save-bar').boundingBox())!;
+  expect(field.y + field.height).toBeLessThanOrEqual(bar.y);
+});
+
 test('AI agents turned on under System offer the agent screens', async ({ admin }) => {
   // S12
   const model = await FakeModel.start();

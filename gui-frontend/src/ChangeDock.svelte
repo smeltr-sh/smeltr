@@ -10,6 +10,7 @@
   import Locked from './Locked.svelte';
   import type { Reviews, TestsTally } from './review';
   import { count } from './time';
+  import { keepClear } from './keepClear';
 
   let {
     reviews,
@@ -26,7 +27,6 @@
     deployDisabledReason,
     ondeploy,
     held = false,
-    height = $bindable(0),
   }: {
     reviews: Reviews;
     tests: TestsTally;
@@ -49,8 +49,6 @@
     ondeploy: () => void;
     /** A rollback holds the fleet, so approving merges without deploying. */
     held?: boolean;
-    /** The dock's own height, so the page can leave that much room below its content. */
-    height?: number;
   } = $props();
 
   const MERGED_ON_REMOTE = 'This leader follows a git remote, so changes are merged there.';
@@ -60,7 +58,7 @@
   <button type="button" class="link" onclick={() => onopen(tab)}>{text}</button>
 {/snippet}
 
-<div class="dock" bind:clientHeight={height}>
+<div class="dock" {@attach keepClear('bottom')}>
   <div class="dock-row">
     <span class="item">
       {#if reviews.state === 'changes-requested'}
