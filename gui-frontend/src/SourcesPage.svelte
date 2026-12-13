@@ -105,8 +105,8 @@
   void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
 
   const measured = new Polled(getMapMeasurements, {
-    // As the map does: once per bucket the leader reports (`bucketMillis`).
-    every: (): number => measured.value?.bucketMillis ?? 10_000,
+    // As the map does: once per bucket the leader reports (`bucketMillis`). A refused answer's is 0.
+    every: (): number => (measured.value?.ok ? measured.value.bucketMillis : 10_000),
   });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
    * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
