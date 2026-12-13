@@ -38,7 +38,8 @@ flowchart LR
   metric records. Destinations that write files close one every 5 seconds, the
   least they allow.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
-  directory, table or index that the row made.
+  directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
+  seed it again.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
 - **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
   in a row agree on its speed, then is timed in slices. A row fails when its slices differ by more than the limit in
