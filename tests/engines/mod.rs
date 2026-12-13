@@ -1255,7 +1255,8 @@ impl Broker {
         use rdkafka::types::RDKafkaErrorCode::TopicAlreadyExists;
         let admin = self.admin();
         let made = self.runtime.block_on(admin.create_topics(
-            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1))],
+            // A topic outlives a run on brokers it shares with others, and `holds` counts records from offset 0.
+            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1)).set("retention.ms", "-1")],
             &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
         ));
         for result in made.expect("the broker answers") {

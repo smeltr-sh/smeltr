@@ -201,6 +201,8 @@ pub(crate) fn clock<S>(
             std::thread::sleep(Duration::from_millis(100));
             each();
         }
+        // A disk filling up would slow the run, not the engine.
+        crate::enough_disk(run);
         (count() - from) as f64 / gauge.kept / at.elapsed().as_secs_f64()
     };
     let (mut reached, mut before) = (0.0_f64, None);

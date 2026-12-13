@@ -952,19 +952,24 @@ fn free_disk() -> u64 {
         .map_or(target, |d| d.min(target))
 }
 
+/// Fails, naming `what`, when the disk is nearly full.
+fn enough_disk(what: &str) {
+    let free = free_disk();
+    assert!(
+        free >= LEAST_FREE_DISK,
+        "{what}: only {:.1} GB of disk free, under the {} GB a run needs",
+        free as f64 / 1e9,
+        LEAST_FREE_DISK / 1_000_000_000
+    );
+}
+
 /// Waits until `count` reaches `want`, failing once it has not moved for `PATIENCE` or the disk is nearly full.
 fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut()) {
     let (mut last, mut moved) = (count(), Instant::now());
     let mut checked = Instant::now() - Duration::from_secs(1);
     loop {
         if checked.elapsed() >= Duration::from_secs(1) {
-            let free = free_disk();
-            assert!(
-                free >= LEAST_FREE_DISK,
-                "{what}: only {:.1} GB of disk free, under the {} GB a run needs",
-                free as f64 / 1e9,
-                LEAST_FREE_DISK / 1_000_000_000
-            );
+            enough_disk(what);
             checked = Instant::now();
         }
         let n = count();
@@ -1017,14 +1022,15 @@ fn timed(
     let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
         (Usage::now(worker, peer), bytes())
     });
-    if let Some(swung) = &c.swung {
-        panic!("{}", swung.why(run));
-    }
     if c.ran_out {
         return Ran::RanOut {
             reached: ran_out_at(c.reached, count() as f64, c.began.elapsed()),
         };
     }
+    if let Some(swung) = &c.swung {
+        panic!("{}", swung.why(run));
+    }
+    assert!(c.records > 0, "{run} timed no records");
     Ran::Timed(c.to.0.since(&c.from.0, c.records, c.to.1 - c.from.1, c.warm))
 }
 
