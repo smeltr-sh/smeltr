@@ -1196,7 +1196,9 @@ impl Smeltr {
             .spawn()
             .expect("spawn smeltr");
         let ca = data_dir.join("tls").join("ca.pem");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // A fresh leader starts in under a second. On eqdesktop one took 33 seconds to open its stores, so the
+        // deadline is 120 seconds.
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !ca.exists() {
             assert!(Instant::now() < deadline, "{run}: the leader never started");
             std::thread::sleep(Duration::from_millis(100));
