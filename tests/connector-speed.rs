@@ -1959,7 +1959,7 @@ fn remove(services: &[&str], run: &str) {
                     call("DELETE", &format!("{url}/{run}"), &[], "");
                 }
             }
-            _ => {}
+            other => panic!("no cleanup for {other}: add an arm to `remove`"),
         }
     }
 }
@@ -2188,7 +2188,16 @@ mod gcs {
                 let key = object["name"].as_str().expect("an object's name");
                 ok(
                     "DELETE",
-                    &format!("{at}/storage/v1/b/{bucket}/o/{}", key.replace('/', "%2F")),
+                    &format!(
+                        "{at}/storage/v1/b/{bucket}/o/{}",
+                        key.bytes()
+                            .map(|b| match b {
+                                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+                                    (b as char).to_string(),
+                                _ => format!("%{b:02X}"),
+                            })
+                            .collect::<String>()
+                    ),
                     &[],
                     "",
                 );
