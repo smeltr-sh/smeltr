@@ -1959,6 +1959,12 @@ fn remove(services: &[&str], run: &str) {
                     call("DELETE", &format!("{url}/{run}"), &[], "");
                 }
             }
+            "splunk" => {
+                if let Some(splunk) = live::splunk(&name) {
+                    let url = format!("{}/services/data/indexes/{run}", splunk.api);
+                    call("DELETE", &url, &[("authorization", &splunk::admin(&splunk))], "");
+                }
+            }
             other => panic!("no cleanup for {other}: add an arm to `remove`"),
         }
     }
@@ -2511,19 +2517,45 @@ mod splunk {
     /// `TOKEN` as the HTTP destination presents it.
     pub const AUTHORIZATION: &str = "Splunk 00000000-0000-0000-0000-000000000001";
 
+    /// Returns the `Authorization` header value for Splunk's management API.
+    pub fn admin(splunk: &live::Splunk) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(&splunk.auth)
+        )
+    }
+
+    /// Makes the index named `run`, which the row writes to and `remove` deletes. Panics if the management API refuses.
+    fn index(splunk: &live::Splunk, run: &str) {
+        let admin = admin(splunk);
+        let headers = [
+            ("authorization", admin.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        ok(
+            "POST",
+            &format!("{}/services/data/indexes", splunk.api),
+            &headers,
+            format!("name={run}"),
+        );
+    }
+
     pub fn hec(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(
             json!({"id": "out", "type": "splunkHec", "url": splunk.hec, "token": "SM_HEC_TOKEN",
-                    "acknowledgement": "receipt", "index": "main"}),
+                    "acknowledgement": "receipt", "index": run}),
         )
     }
 
     /// The HTTP destination, posting lines to HEC's raw endpoint.
     pub fn http(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(json!({"id": "out", "type": "http",
-                    "url": format!("{}/services/collector/raw?index=main&sourcetype=connector:speed", splunk.hec),
+                    "url": format!("{}/services/collector/raw?index={run}&sourcetype=connector:speed", splunk.hec),
                     "credentials": {"Authorization": "SM_HEC_AUTH"}}))
     }
 }
