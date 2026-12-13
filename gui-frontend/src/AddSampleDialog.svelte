@@ -19,6 +19,8 @@
   import CaptureFlow from './CaptureFlow.svelte';
   import type { ComponentProps } from 'svelte';
   import Field from './Field.svelte';
+  import PickOrNew from './PickOrNew.svelte';
+  import NewSource from './NewSource.svelte';
   import InlineError from './InlineError.svelte';
   import { STEP_GLYPHS, type Glyph } from './stepGlyphs';
   import { SYSTEM_GLYPHS } from './systemGlyphs';
@@ -28,15 +30,19 @@
   import {
     errorText,
     holdPaste,
+    kafkaFacts,
+    NO_KAFKA_FACTS,
     putSample,
+    putSources,
     recordsFromText,
-    sourceIdsInScope,
+    sourcesInScope,
     saveCapture,
     type CaptureStatus,
     type CaptureBatchDto,
+    type SourceDto,
   } from './api';
   import { heldCount, pastedTable } from './capture';
-  import { NOT_IN_DEMO, mayCapture } from './access';
+  import { NOT_IN_DEMO, canEdit, mayCapture } from './access';
 
   let {
     open,
@@ -105,6 +111,12 @@
   let source = $state('');
   /** The sources the sample may stand for. */
   let sources = $state<string[]>([]);
+  /** This scope's own sources and the commit they were read at, which a source added here is saved with. */
+  let own: SourceDto[] = [];
+  let readAt = $state<string | null>(null);
+  /** A source is being added for the sample to stand for (`NewSource`). */
+  let addingSource = $state(false);
+  let kafka = $state(NO_KAFKA_FACTS);
   let text = $state('');
   /** The records `output` returned, for the `output` `SampleWay`. */
   let taken = $state<CaptureBatchDto | null>(null);
@@ -155,12 +167,33 @@
       sources.length === 0
     ) {
       const at = opening;
-      sourceIdsInScope().then(
-        (ids) => at === opening && (sources = ids),
+      sourcesInScope().then(
+        (read) => {
+          if (at !== opening) return;
+          ({ ids: sources, own, readAt } = read);
+        },
         // If the list cannot be read, it offers no source, and the records are used or saved standing for none.
         () => {},
       );
     }
+  }
+
+  function startSource() {
+    addingSource = true;
+    void kafkaFacts().then((k) => (kafka = k));
+  }
+
+  /** A source made for the sample, saved with this scope's own as the Sources page would, and picked. A refusal is
+   * the source dialog's error bar's to say, and the dialog stays open. */
+  async function addSource(made: SourceDto) {
+    const all = [...own, made];
+    const res = await putSources(all, readAt);
+    if (!res.ok) return;
+    own = all;
+    readAt = res.commit ?? null;
+    sources = [...sources, made.id];
+    source = made.id;
+    addingSource = false;
   }
 
   async function pickFile(e: Event) {
@@ -229,10 +262,16 @@
     label="Source it stands for"
     help="A route selects on a source, so a sample with none runs through a pipeline but not through a route."
   >
-    <select bind:value={source} class="mono">
-      <option value=""></option>
-      {#each sources as s (s)}<option value={s}>{s}</option>{/each}
-    </select>
+    <PickOrNew
+      class="mono"
+      value={source}
+      choices={sources}
+      none=""
+      newLabel="+ New source…"
+      onnew={canEdit() ? startSource : undefined}
+      onpick={(s) => (source = s)}
+      empty="no source to stand for"
+    />
   </Field>
 {/snippet}
 
@@ -314,6 +353,16 @@
   {/snippet}
 </Dialog>
 
+<NewSource
+  open={addingSource}
+  unavailable={sources}
+  {kafka}
+  {readAt}
+  onsaved={(commit) => (readAt = commit)}
+  onadd={addSource}
+  oncancel={() => (addingSource = false)}
+/>
+
 {#if open && way === 'capture'}
   <CaptureFlow
     {target}
@@ -331,7 +380,7 @@
     gap: 0.7rem;
   }
   input,
-  select,
+  .form-body :global(select),
   textarea {
     width: 100%;
     box-sizing: border-box;

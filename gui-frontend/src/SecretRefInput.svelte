@@ -3,45 +3,70 @@
   a secret the leader holds. Never the value itself -- this control writes
   a reference into the bundle, and the bundle is committed.
 
-  Which is which was decided once, when the secret was declared on Admin's
-  Secrets page: this picks a name from that catalog, not a custody. A
+  Which is which was decided once, when the secret was declared, on Admin's
+  Secrets page or from this picker's last choice, which an administrator is
+  offered: this picks a name from that catalog, not a custody. It offers the
+  secrets whose value has the shape the field takes. A
   leader-stored pick quotes the version it is at now -- that number is what
   says which value the deployment was built for; bumping it later is what
   redeploys the connections using it. A worker-local pick names nothing
   more than a variable the leader knows of.
 -->
 <script lang="ts">
-  import { currentVersion, isLeaderStored, type SecretDto, type SecretRef } from './api';
+  import { isAdministrator } from './access';
+  import {
+    currentVersion,
+    isLeaderStored,
+    type SecretDto,
+    type SecretFormat,
+    type SecretRef,
+  } from './api';
+  import NewSecret from './NewSecret.svelte';
+  import PickOrNew from './PickOrNew.svelte';
+  import { readSecrets, secretCatalog, showingSecrets } from './secretCatalog.svelte';
 
   let {
     value,
-    secrets,
     onchange,
     label = 'credential',
+    accepts = 'text',
   }: {
     value: SecretRef | undefined;
-    /** The full catalog -- every declared secret, either custody. */
-    secrets: SecretDto[];
     onchange: (v: SecretRef | undefined) => void;
     label?: string;
+    /** The shape of value the field can use. A secret whose shape is not known is offered to every field. */
+    accepts?: SecretFormat;
   } = $props();
+
+  $effect(showingSecrets);
 
   /** The name this reference names, regardless of its shape. A blank name,
    * which a new connection starts with, names nothing. */
   const nameOf = (r: SecretRef | undefined): string | undefined =>
     r === undefined || r === '' ? undefined : isLeaderStored(r) ? r.secret : r;
 
-  /** The select's own value. A reference naming a secret no longer in the
-   * catalog still shows its name, so editing another field cannot
-   * silently drop it. */
-  let choice = $derived(nameOf(value) ?? '');
+  const fits = (s: SecretDto): boolean => {
+    const format = currentVersion(s)?.format;
+    return format === undefined || format === accepts;
+  };
+
+  let catalog = $derived(secretCatalog());
+  /** What the field offers. A reference naming a secret it would not offer still shows its name, so editing
+   * another field cannot silently drop it. */
+  let choices = $derived.by(() => {
+    const offered = catalog.filter(fits).map((s) => s.name);
+    const named = nameOf(value);
+    return named === undefined || offered.includes(named) ? offered : [...offered, named];
+  });
+  const choiceLabel = (name: string): string =>
+    catalog.some((s) => s.name === name) ? name : `${name} (not listed)`;
 
   function choose(name: string) {
     if (name === '') {
       onchange(undefined);
       return;
     }
-    const picked = secrets.find((s) => s.name === name);
+    const picked = catalog.find((s) => s.name === name);
     if (!picked) return; // re-selecting the "not listed" fallback: nothing changes
     if (picked.custody === 'worker-local') {
       onchange(name);
@@ -51,26 +76,39 @@
     // value, and moving it later is what deploys a rotation.
     onchange({ secret: name, version: currentVersion(picked)?.version ?? 1 });
   }
+
+  let adding = $state(false);
+
+  /** A new secret is picked as it is added: a leader-stored one starts at its first version. */
+  async function added(name: string, custody: SecretDto['custody']) {
+    await readSecrets();
+    adding = false;
+    onchange(custody === 'worker-local' ? name : { secret: name, version: 1 });
+  }
 </script>
 
 <div class="ref">
-  <select
-    value={choice}
-    onchange={(e) => choose(e.currentTarget.value)}
-    aria-label="{label} source"
-  >
-    <option value="">none</option>
-    {#each secrets as s (s.name)}
-      <option value={s.name}>{s.name}</option>
-    {/each}
-    {#if nameOf(value) !== undefined && !secrets.some((s) => s.name === nameOf(value))}
-      <option value={nameOf(value)}>{nameOf(value)} (not listed)</option>
-    {/if}
-  </select>
+  <PickOrNew
+    value={nameOf(value) ?? ''}
+    {choices}
+    {choiceLabel}
+    none="none"
+    newLabel="+ New secret…"
+    onnew={isAdministrator() ? () => (adding = true) : undefined}
+    onpick={choose}
+    label="{label} source"
+    empty="no secrets yet: an administrator adds them"
+  />
   {#if isLeaderStored(value)}
     <span class="at mono">v{value.version}</span>
   {/if}
 </div>
+<NewSecret
+  open={adding}
+  taken={catalog.map((s) => s.name)}
+  onadded={added}
+  oncancel={() => (adding = false)}
+/>
 
 <style>
   .ref {

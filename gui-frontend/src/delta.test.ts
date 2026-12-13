@@ -68,8 +68,7 @@ describe('a Delta destination', () => {
   });
 
   it("shows the location's refusal, and the credential its config names", () => {
-    const shown = (d: DeltaDestination) =>
-      render(DeltaFields, { props: { value: d, secrets: [] } }).body;
+    const shown = (d: DeltaDestination) => render(DeltaFields, { props: { value: d } }).body;
     const host = shown(delta());
     expect(host).toContain('location');
     expect(host).not.toContain('access key ID');
@@ -173,8 +172,7 @@ describe('a Unity Catalog Delta destination', () => {
   });
 
   it("shows the catalog's fields and the region, and no storage credential", () => {
-    const shown = (d: DeltaDestination) =>
-      render(DeltaFields, { props: { value: d, secrets: [] } }).body;
+    const shown = (d: DeltaDestination) => render(DeltaFields, { props: { value: d } }).body;
     const body = shown(catalogued());
     for (const label of ['workspace', 'client id', 'client secret', 'region'])
       expect(body).toContain(label);

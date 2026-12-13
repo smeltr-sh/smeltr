@@ -27,18 +27,16 @@
   import KeyedRows, { shadowed } from './KeyedRows.svelte';
   import { untrack, type Snippet } from 'svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { SecretDto, SecretRef } from './api';
+  import type { SecretRef } from './api';
 
   // `value` is a plain prop: this mutates the `$state` element it is handed
-  // and never reassigns it. `secrets` is the catalog, for pointing a
-  // credential at one the leader holds.
+  // and never reassigns it.
   let {
     value,
     literalKey,
     labels,
     literalHelp,
     credentialsHelp,
-    secrets = [],
     hidden = () => false,
     refusal,
   }: {
@@ -48,7 +46,6 @@
     labels: PropsLabels;
     literalHelp: Snippet;
     credentialsHelp: Snippet;
-    secrets?: SecretDto[];
     /** Entries another part of the form owns: neither shown nor dropped here. */
     hidden?: (key: string) => boolean;
     /** Why a row cannot be saved, or nothing. `val` is a committed row's value; a credential row has none. */
@@ -140,7 +137,6 @@
     {#snippet cells(row)}
       <SecretRefInput
         value={row.ref}
-        {secrets}
         onchange={(v) => {
           row.ref = v;
           sync();

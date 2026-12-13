@@ -15,7 +15,6 @@
   import ConnectorAccess from './ConnectorAccess.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import TokenListInput from './TokenListInput.svelte';
-  import type { SecretDto } from './api';
   import {
     TABLE_NAMINGS,
     catalogTableRefusal,
@@ -31,7 +30,7 @@
     type TableNaming,
   } from './delta';
 
-  let { value: d, secrets }: { value: DeltaDestination; secrets: SecretDto[] } = $props();
+  let { value: d }: { value: DeltaDestination } = $props();
 
   const naming = $derived(namingOf(d));
 
@@ -105,7 +104,6 @@
       {/snippet}
       <SecretRefInput
         value={d.unityCatalog.clientSecret}
-        {secrets}
         label="client secret"
         onchange={(v) => {
           if (d.unityCatalog) d.unityCatalog.clientSecret = v ?? '';
@@ -128,7 +126,7 @@
   {/if}
 </Nested>
 {#if naming === 'location'}
-  <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
+  <ConnectorAccess store="s3" value={d} show="credential" />
 {/if}
 <TlsFields value={d} farEnd="destination" />
 <Advanced

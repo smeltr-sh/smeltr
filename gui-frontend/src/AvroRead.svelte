@@ -69,19 +69,16 @@
   import CrossButton from './CrossButton.svelte';
   import SchemaRegistryFields from './SchemaRegistryFields.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
-  import { FIELD_TYPES, type SecretDto, type SourceDto } from './api';
+  import { FIELD_TYPES, type SourceDto } from './api';
 
   let {
     value,
     stream,
-    secrets,
   }: {
     /** The source itself, as the page edits it. */
     value: Read;
     /** Whether it is a Kafka or Event Hubs source, whose Avro messages name a schema registry. */
     stream: boolean;
-    /** The secret catalog, for the registry's password. */
-    secrets: SecretDto[];
   } = $props();
 
   // A fill is a capture of the source as it stands on the page: the worker answers with the fields of the schema its
@@ -125,7 +122,7 @@
 
 {#if value.format === 'avro'}
   {#if stream && value.schemaRegistry}
-    <SchemaRegistryFields registry={value.schemaRegistry} {secrets} />
+    <SchemaRegistryFields registry={value.schemaRegistry} />
   {/if}
 
   <Field optional field="fields" label="Avro fields, as fields of the record" group>

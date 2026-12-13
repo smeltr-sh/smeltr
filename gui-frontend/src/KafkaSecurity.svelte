@@ -23,18 +23,16 @@
     TLS_PROTOCOLS,
     type Protocol,
   } from './kafka';
-  import type { KafkaProps, SecretDto, SecretRef } from './api';
+  import type { KafkaProps, SecretRef } from './api';
 
   let {
     value,
-    secrets = [],
     mechanisms = [],
     hasTls = false,
   }: {
     /** Mutated in place, as `KafkaPropsEditor` mutates it: this writes the
      * connector's own property maps, and the page's Save is what commits. */
     value: KafkaProps;
-    secrets?: SecretDto[];
     /** What this leader's build can select, from `GET /api/system`.
      * Empty is that answer not arrived, or a leader older than the field;
      * the section then shows what the file says and offers no menu, rather
@@ -137,7 +135,6 @@
         {#if f.secret}
           <SecretRefInput
             value={credential(f.prop)}
-            {secrets}
             label={f.label}
             onchange={(v) => setCredential(value, f.prop, v)}
           />

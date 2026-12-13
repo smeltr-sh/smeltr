@@ -39,7 +39,6 @@
     LIMITS,
     type SourceDto,
     type KafkaFacts,
-    type SecretDto,
     type OtlpSignal,
     type ListStart,
     type Framing,
@@ -71,15 +70,12 @@
 
   let {
     source,
-    secrets,
     kafka,
     startMoves = () => false,
     readAt,
     onsaved,
   }: {
     source: SourceDto;
-    /** The secret catalog, so a credential can be pointed at one the leader holds. */
-    secrets: SecretDto[];
     /** What this leader's build can do with a Kafka client. */
     kafka: KafkaFacts;
     /** Whether a stream source's start differs from the saved one, so deploying it moves the source. */
@@ -441,7 +437,7 @@
       <input type="text" bind:value={source.container} />
     </Field>
   {:else if source.type === 'sftp'}
-    <ConnectorAccess {store} value={source} show="credential" {secrets} />
+    <ConnectorAccess {store} value={source} show="credential" />
     <Field optional field="directory" label="directory">
       {#snippet help()}
         The directory it reads: absolute, or under the user's home directory. Empty is the home
@@ -465,7 +461,7 @@
     </Field>
   {/if}
   {#if source.type !== 'sftp'}
-    <ConnectorAccess {store} value={source} show="credential" {secrets} />
+    <ConnectorAccess {store} value={source} show="credential" />
   {/if}
   <ListingFields
     value={source}
@@ -474,7 +470,7 @@
     readWhen={listed.readWhen}
     show="main"
   />
-  <AvroRead value={source} stream={false} {secrets} />
+  <AvroRead value={source} stream={false} />
   {#if source.type !== 'sftp'}
     <TlsFields value={source} farEnd="source" />
   {/if}
@@ -587,7 +583,6 @@
       literalValue: 'application/json',
       credentialName: 'Authorization',
     }}
-    {secrets}
     refusal={(key, _credential, val) =>
       headerRefusal(key, source) ?? (val === undefined ? undefined : headerValueRefusal(val))}
   >
@@ -722,7 +717,6 @@
           {/snippet}
           <SecretRefInput
             value={source.clientSecret}
-            {secrets}
             label="client secret"
             onchange={(v) => {
               if (source.type === 'httpApi') source.clientSecret = v ?? '';
@@ -737,8 +731,8 @@
           {/snippet}
           <SecretRefInput
             value={source.privateKey}
-            {secrets}
             label="private key"
+            accepts="private-key"
             onchange={(v) => {
               if (source.type === 'httpApi') source.privateKey = v ?? '';
             }}
@@ -842,8 +836,8 @@
         {/snippet}
         <SecretRefInput
           value={source.privateKey}
-          {secrets}
           label="private key"
+          accepts="private-key"
           onchange={(v) => {
             if (source.type === 'oktaLogs') source.privateKey = v ?? '';
           }}
@@ -856,7 +850,6 @@
         {/snippet}
         <SecretRefInput
           value={source.token}
-          {secrets}
           label="token"
           onchange={(v) => {
             if (source.type === 'oktaLogs') source.token = v ?? '';
@@ -929,7 +922,6 @@
     store="eventHubs"
     value={source}
     show="credential"
-    {secrets}
     help={{
       connectionString:
         "Where the namespace's connection string lives, with the Listen right. Use the namespace's, not one that ends in EntityPath=.",
@@ -983,7 +975,7 @@
 
   <div class="section">
     <div class="section-head uppercase-label">security</div>
-    <KafkaSecurity value={source} {secrets} mechanisms={kafka.mechanisms} hasTls={tlsSet(source)} />
+    <KafkaSecurity value={source} mechanisms={kafka.mechanisms} hasTls={tlsSet(source)} />
   </div>
 {/snippet}
 
@@ -1103,7 +1095,7 @@
       />
     </Field>
   {:else}
-    <ReceiverTokens value={source} acknowledges={source.type === 'hecReceiver'} {secrets}>
+    <ReceiverTokens value={source} acknowledges={source.type === 'hecReceiver'}>
       {#snippet help()}
         {#if source.type === 'hecReceiver'}
           Each token a sender may present as <code>Authorization: Splunk &lt;token&gt;</code>, by
@@ -1276,7 +1268,7 @@
       {@render eventHubsFields(source)}
     {/if}
     {@render positions(source)}
-    <AvroRead value={source} stream {secrets} />
+    <AvroRead value={source} stream />
     {#if source.type === 'kafka'}
       {@render kafkaSecurity(source)}
     {/if}
@@ -1296,7 +1288,7 @@
       {/if}
       {@render encodingField(source)}
       {#if source.type === 'kafka'}
-        <KafkaPropsEditor value={source} {secrets} {kafka} hasTls={tlsSet(source)} />
+        <KafkaPropsEditor value={source} {kafka} hasTls={tlsSet(source)} />
       {/if}
     </Advanced>
   {:else if isObjectSource(source)}
@@ -1342,8 +1334,8 @@
         <input type="text" bind:value={source.account} />
       </Field>
     {/if}
-    <ConnectorAccess {store} value={source} show="credential" {secrets} />
-    <AvroRead value={source} stream={false} {secrets} />
+    <ConnectorAccess {store} value={source} show="credential" />
+    <AvroRead value={source} stream={false} />
     <TlsFields value={source} farEnd="source" />
     <Advanced label="Advanced" modified={objectsModified(source)}>
       {#if source.type === 'gcsPubSub'}
@@ -1400,7 +1392,7 @@
   {:else if source.type === 'oktaLogs'}
     {@render oktaFields(source)}
   {:else if isSql(source)}
-    <SqlSourceFields {source} {secrets} {readAt} {onsaved} />
+    <SqlSourceFields {source} {readAt} {onsaved} />
   {:else if isReceiver(source)}
     {@render receiverFields(source)}
   {:else if source.type === 'metrics'}

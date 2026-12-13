@@ -1684,14 +1684,24 @@ export async function sharedConfig(): Promise<FileConfigDto | null> {
   return (await configAt(currentBranch(), SHARED_SCOPE)).config;
 }
 
-/** The sources a sample of this scope may stand for: its own, then those of `shared/`. */
-export async function sourceIdsInScope(): Promise<string[]> {
+/** The sources a sample of this scope may stand for, by id: its own, then those of `shared/`. With them, this scope's
+ * own and the commit they were read at, which a source added beside them is saved with. */
+export async function sourcesInScope(): Promise<{
+  ids: string[];
+  own: SourceDto[];
+  readAt: string | null;
+}> {
   // Read as `configAt` reads, so the base commit a save is checked against stays where the page read it.
-  const [own, shared] = await Promise.all([
+  const [mine, shared] = await Promise.all([
     configAt(currentBranch(), currentScope()),
     sharedConfig(),
   ]);
-  return [...(own.config?.sources ?? []), ...(shared?.sources ?? [])].map((s) => s.id);
+  const own = mine.config?.sources ?? [];
+  return {
+    ids: [...own, ...(shared?.sources ?? [])].map((s) => s.id),
+    own,
+    readAt: mine.commit ?? null,
+  };
 }
 
 /** A section of a bundle, by its key in `FileConfigDto`. */
@@ -4039,7 +4049,13 @@ export type SecretVersionDto = {
    * the fleet cannot obtain, which refuses a deploy the way an unset
    * variable does. */
   usable: boolean;
+  /** What the value is shaped as, read from it when stored (`store::SecretFormat`). Missing for one stored before
+   * the leader read it. */
+  format?: SecretFormat;
 };
+
+/** What a stored value is shaped as, which decides the fields it can fill. */
+export type SecretFormat = 'text' | 'private-key' | 'service-account-key';
 
 /** One catalog row. */
 export type SecretDto = {
@@ -5724,24 +5740,17 @@ export interface KafkaFacts {
   tlsProps: Set<string>;
 }
 
-/** What a source's or destination's form picks from: the secret catalog when `withSecrets`, so a credential can be
- * pointed at one the leader holds, and what this leader's build can do with a Kafka client. A failure offers none
- * rather than failing the form: a variable can still be named, no mechanism is offered that the save would refuse,
- * and a property the form lets through is still refused by the save. */
-export async function fieldCatalogs(
-  withSecrets: boolean,
-): Promise<{ secrets: SecretDto[]; kafka: KafkaFacts }> {
-  const [secrets, kafka] = await Promise.all([
-    withSecrets ? listSecrets('quiet').catch((): SecretDto[] => []) : [],
-    getSystemInfo()
-      .then((info) => ({
-        mechanisms: info.saslMechanisms ?? [],
-        reserved: new Map(Object.entries(info.kafkaReserved ?? {})),
-        tlsProps: new Set(info.kafkaTlsProps ?? []),
-      }))
-      .catch(() => NO_KAFKA_FACTS),
-  ]);
-  return { secrets, kafka };
+/** What this leader's build can do with a Kafka client, for a source's or destination's form. A failure offers none
+ * rather than failing the form: no mechanism is offered that the save would refuse, and a property the form lets
+ * through is still refused by the save. */
+export function kafkaFacts(): Promise<KafkaFacts> {
+  return getSystemInfo()
+    .then((info) => ({
+      mechanisms: info.saslMechanisms ?? [],
+      reserved: new Map(Object.entries(info.kafkaReserved ?? {})),
+      tlsProps: new Set(info.kafkaTlsProps ?? []),
+    }))
+    .catch(() => NO_KAFKA_FACTS);
 }
 
 /** What a form knows of Kafka before the leader has answered, or when it cannot. */

@@ -119,6 +119,35 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
   await expect(admin.getByRole('row', { name: /orders, an ordinary hour/ })).toBeVisible();
 });
 
+// A1, a sample stands for a source made there and then, and the sample's own form keeps what was typed.
+test('A1: a sample stands for a source made from its picker', async ({ admin, leader, api }) => {
+  await goto(admin, leader, '#/build');
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'paste a sample' });
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  await dialog.getByLabel('Name').fill('metrics, an ordinary minute');
+  await dialog.getByLabel(/^Records/).fill('{"cpu":0.5}\n');
+  await dialog.getByLabel(/^Source it stands for/).selectOption({ label: '+ New source\u2026' });
+  const made = admin.getByRole('dialog', { name: 'add source' });
+  await made.getByRole('button', { name: /^Local, each worker/ }).click();
+  await made.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new smeltr metrics source/ });
+  await form.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(form).toBeHidden();
+  await expect(dialog.getByLabel(/^Source it stands for/)).toHaveValue('metrics-1');
+  await expect(dialog.getByLabel('Name')).toHaveValue('metrics, an ordinary minute');
+  // Saved there and then, as one made from a route's card is.
+  const config = await api.get(`/api/areas/shared${ON}`);
+  expect(config.config.sources).toContainEqual(
+    expect.objectContaining({ id: 'metrics-1', type: 'metrics' }),
+  );
+  await dialog.getByRole('button', { name: 'Save sample' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(admin.getByRole('row', { name: /metrics, an ordinary minute/ })).toContainText(
+    'metrics-1',
+  );
+});
+
 // A1, records taken away to look at elsewhere.
 test("A1: a sample, and a pipeline's input and output, download as files of one record per line", async ({
   admin,
@@ -4030,6 +4059,47 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   await admin.reload();
   await expect(admin.getByRole('button', { name: /^drop-box\b/ })).toContainText(
     'sftp.example.com',
+  );
+});
+
+// A10, a secret a form needs is made from its picker, and each picker offers only the secrets that fit it: a
+// password is not offered a private key, nor a private key a password.
+test('A10: an SFTP password is added from its picker, which offers no private key', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'drop-key',
+    custody: 'leader-stored',
+    description: '',
+    value:
+      '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n',
+  });
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog').first();
+  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
+  const password = dialog.getByRole('combobox', { name: 'password source' });
+  await expect(password.getByRole('option')).toHaveText(['none', '+ New secret\u2026']);
+
+  await password.selectOption({ label: '+ New secret\u2026' });
+  const add = admin.getByRole('dialog', { name: 'new secret' });
+  await add.getByRole('textbox', { name: /^Name\b/ }).fill('drop-password');
+  await add.getByLabel('value', { exact: true }).fill('drop-box-password');
+  await add.getByRole('button', { name: 'Add' }).click();
+  await expect(add).toBeHidden();
+  await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
+  await expect(password).toHaveValue('drop-password');
+
+  await dialog.getByRole('combobox', { name: /^credential/ }).selectOption('privateKey');
+  await expect(
+    dialog.getByRole('combobox', { name: 'private key source' }).getByRole('option'),
+  ).toHaveText(['none', 'drop-key', '+ New secret\u2026']);
+  const secrets = (await api.get('/api/secrets')).secrets;
+  expect(secrets.find((s: { name: string }) => s.name === 'drop-password').versions[0].format).toBe(
+    'text',
   );
 });
 
