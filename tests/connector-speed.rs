@@ -325,15 +325,17 @@ fn of_fewest(table: &[(&str, Link, Row)], name: &str, link: Link, m: &Measured) 
     m.records_per_cpu_sec() / (base.iter().sum::<f64>() / base.len() as f64)
 }
 
-/// Returns the rows whose records per CPU-second differ by more than `SCALING_WITHIN` from the same connector's at its
-/// fewest threads, unless the peer or the harness's cores saturated at the row's thread count or at a lower one.
+/// Returns the rows that have more threads than the same connector's fewest and whose records per CPU-second differ by
+/// more than `SCALING_WITHIN` from the connector's at its fewest threads, unless the peer or the harness's cores
+/// saturated at the row's thread count or at a lower one.
 fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
     (table.iter())
         .filter_map(|&(name, link, ref row)| {
             let Row::Measured(m) = row else { return None };
             let share = of_fewest(table, name, link, m);
+            let above = measured(table, name, link).any(|o| o.threads < m.threads);
             let outside = measured(table, name, link).any(|o| o.threads <= m.threads && o.outside());
-            ((share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
+            (above && (share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
                 format!(
                     "{name} {}: {} threads give {:.0}% of the records per CPU-second of its fewest threads",
                     link.label(),
@@ -430,7 +432,7 @@ struct Measured {
     threads: usize,
     /// CPU seconds of the transform threads, together.
     transform: f64,
-    /// Total CPU seconds of all the worker's threads.
+    /// Total CPU seconds the worker process used, including those of threads that have exited.
     cpu: f64,
     /// The worker's busiest other thread, and its CPU seconds.
     busiest: (String, f64),
@@ -763,6 +765,7 @@ const TRANSFORM_THREAD: &str = "smeltr-transfor";
 struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
+    cpu: f64,
     peer: f64,
     /// Seconds the cores everything but the transform shares have been idle, together.
     rest_idle: f64,
@@ -777,6 +780,7 @@ impl Usage {
         Usage {
             at: Instant::now(),
             threads: worker.runtime().map(threads).unwrap_or_default(),
+            cpu: worker.runtime().map_or(0.0, |pid| stat_cpu(&pid.to_string())),
             peer: containers_cpu(peer),
             rest_idle: idle(&worker.rest),
             rest_cores: worker.rest.len(),
@@ -807,7 +811,7 @@ impl Usage {
             wall: self.at - before.at,
             threads,
             transform,
-            cpu: self.threads.iter().map(|t| used(t.0, t.2)).sum(),
+            cpu: self.cpu - before.cpu,
             busiest,
             peer: self.peer - before.peer,
             rest: 1.0
@@ -2585,6 +2589,8 @@ fn a_row_scales_while_only_the_worker_saturates() {
         ("b", Link::Bare, both),
         ("b", Link::Bare, at(4, 40.0, 0.0)),
         ("b", Link::Shaped, Row::Skipped),
+        ("c", Link::Bare, at(1, 10.0, 0.0)),
+        ("c", Link::Bare, at(1, 20.0, 0.0)),
     ];
     assert_eq!(
         unscaled(&table),
