@@ -1,5 +1,5 @@
 //! Generated cases against the Iceberg destination, through Apache Iceberg's own REST fixture keeping its tables in
-//! LocalStack's S3, as `just live-up` runs them.
+//! SeaweedFS's S3, as `just live-up` runs SeaweedFS.
 //!
 //! Each seed draws a record, a partitioning, a namespace and table name, the file settings and the batches, and maybe
 //! a table an earlier record made. One or two destinations write the batches at once, so their commits race at the
@@ -11,8 +11,8 @@
 //! - every live data file in the bucket, and every data file in the bucket live;
 //! - a current snapshot whose summary counts every row.
 //!
-//! Point it at `ICEBERG_TEST_CATALOG` and `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
-//! rather than skips.
+//! Point it at `ICEBERG_TEST_CATALOG` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! fails rather than skips.
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -425,11 +425,15 @@ fn live_generated_tables_hold_every_row_once() {
     let Some(catalog) = live::iceberg(name) else {
         return;
     };
-    let Some(s3) = live::s3(name) else {
+    let Some(s3) = live::seaweedfs(name) else {
         return;
     };
-    // The fixture keeps its warehouse in a bucket it does not make. LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    // The fixture does not make its warehouse bucket, so the test makes it, and takes a conflict as the bucket being
+    // there already.
+    match ureq::put(format!("{s3}/{BUCKET}")).send_empty() {
+        Ok(_) | Err(ureq::Error::StatusCode(409)) => {}
+        Err(e) => panic!("could not make bucket {BUCKET}: {e}"),
+    }
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
@@ -527,7 +531,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         namespace: namespace.clone(),
         table: case.table.clone(),
         partition_by: case.partition_by.clone(),
-        // The fixture vends LocalStack's address on its own network.
+        // The fixture gives clients SeaweedFS's address as seen from the fixture's own network.
         storage: Some(S3Access {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
@@ -841,7 +845,8 @@ fn verify(
     seen
 }
 
-/// `key`'s URL. Every byte past the unreserved is escaped: LocalStack reads a `+` in a path as a space.
+/// `key`'s URL. Every byte outside the unreserved set is escaped, because an S3 server may read a `+` in a path as a
+/// space.
 fn object_url(s3: &str, key: &str) -> String {
     format!("{s3}/{BUCKET}/{}", escaped(key, b"/"))
 }

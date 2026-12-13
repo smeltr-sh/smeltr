@@ -193,7 +193,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "iceberg destination",
-        services: &["iceberg-rest-seaweedfs", "seaweedfs"],
+        services: &["iceberg-rest", "seaweedfs"],
         leg: Leg::Destination(s3::iceberg),
     },
     Case {
@@ -1960,18 +1960,9 @@ mod s3 {
         }
     }
 
-    /// SeaweedFS's S3 endpoint, which uses every core.
-    fn seaweedfs(run: &str) -> Option<String> {
-        live::service(
-            &named(run),
-            "SEAWEEDFS_TEST_ENDPOINT",
-            "SeaweedFS's S3 (`just live-up`)",
-        )
-    }
-
     /// An `s3List` source reading a bucket that holds the corpus.
     pub fn list_source(run: &str, rows: u64) -> Option<Value> {
-        let at = seaweedfs(run)?;
+        let at = live::seaweedfs(&named(run))?;
         bucket(&at, run);
         put(&at, run, &files(rows));
         Some(with_keys(
@@ -1981,7 +1972,7 @@ mod s3 {
     }
 
     pub fn destination(run: &str) -> Option<Value> {
-        let at = seaweedfs(run)?;
+        let at = live::seaweedfs(&named(run))?;
         bucket(&at, run);
         Some(with_keys(
             json!({"id": "out", "type": "s3", "bucket": run, "fileIntervalSecs": FILE_SECS}),
@@ -1990,12 +1981,8 @@ mod s3 {
     }
 
     pub fn iceberg(run: &str) -> Option<Value> {
-        let catalog = live::service(
-            &named(run),
-            "ICEBERG_SEAWEEDFS_TEST_CATALOG",
-            "an Iceberg REST catalog on SeaweedFS (`just live-up`)",
-        )?;
-        let at = seaweedfs(run)?;
+        let catalog = live::iceberg(&named(run))?;
+        let at = live::seaweedfs(&named(run))?;
         // The catalog's warehouse, as tests/live/compose.live.yaml gives it.
         bucket(&at, "iceberg-live");
         let (status, text) = call(
@@ -2013,7 +2000,7 @@ mod s3 {
     }
 
     pub fn delta(run: &str) -> Option<Value> {
-        let at = seaweedfs(run)?;
+        let at = live::seaweedfs(&named(run))?;
         bucket(&at, "delta-live");
         Some(with_keys(
             json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),

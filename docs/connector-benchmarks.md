@@ -71,8 +71,7 @@ rather than measuring a perfect network.
   after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
   so a `peer` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and Iceberg rows use
-  SeaweedFS, which serves S3 on every core. LocalStack, which the live tests use, peaked near 130% of one core
-  serving S3 on a 12-core host.
+  SeaweedFS, which uses every core.
 
 ## Scaling
 
