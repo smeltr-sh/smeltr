@@ -510,8 +510,7 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
     let Some(s3) = live::s3("live_generated_tables_hold_every_row_once_in_a_consistent_log") else {
         return;
     };
-    // LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let mut coverage = Coverage::new(
         [
             "type bool",

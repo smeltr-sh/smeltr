@@ -96,8 +96,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let Some(s3) = live::s3("live_rows_are_committed_to_a_delta_log_it_creates") else {
         return;
     };
-    // LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let root = unique("access");
 
     let plan = harness::compile_ok(vec![harness::code(
@@ -368,7 +367,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let Some(s3) = live::s3("live_a_unity_catalog_table_is_written_with_the_credentials_it_vends") else {
         return;
     };
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let root = unique("unity");
     write_through_unity(format!("s3://{BUCKET}/{root}"), &s3, localstack_keys());
 
@@ -443,7 +442,7 @@ fn live_rows_naming_unity_catalog_tables_are_each_written_to_their_own() {
     let Some(s3) = live::s3("live_rows_naming_unity_catalog_tables_are_each_written_to_their_own") else {
         return;
     };
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let root = unique("tables");
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
     let record = harness::record(&plan);
