@@ -1969,13 +1969,21 @@ mod event_hubs {
 
 /// The OTLP destination, sending logs to an OpenTelemetry Collector that discards them.
 fn otlp(run: &str) -> Option<Value> {
-    let collector = live::otel_collector_endpoint(&named(run))?;
+    let collector = live::service(
+        &named(run),
+        "OTEL_COLLECTOR_TEST_ENDPOINT",
+        "an OpenTelemetry Collector (`just live-up`)",
+    )?;
     Some(json!({"id": "out", "type": "otlp", "url": collector}))
 }
 
 /// The remote write destination, sending to Prometheus.
 fn remote_write(run: &str) -> Option<Value> {
-    let url = live::remote_write(&named(run))?;
+    let url = live::service(
+        &named(run),
+        "REMOTE_WRITE_TEST_URL",
+        "a Prometheus taking remote write (`just live-up`)",
+    )?;
     Some(json!({"id": "out", "type": "prometheus", "url": url}))
 }
 

@@ -24,10 +24,6 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
 use smeltr::io::{OutgoingRecord, OwnedRecord, Source};
 
-/// The emulator's published connection string, the same on every install.
-const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
-SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
-
 /// The emulator's fixed hubs and the consumer group this fuzzer reads them under
 /// (`tests/fixtures/event-hubs-emulator.json`).
 const HUBS: [&str; 2] = ["smeltr-live", "smeltr-live-routed"];
@@ -303,7 +299,11 @@ fn live_generated_rows_reach_their_event_hub_once_or_are_refused() {
         return;
     };
     let mut secrets = HeldSecrets::default();
-    secrets.set_stored([("event-hubs".to_string(), 1, CONNECTION_STRING.to_string())]);
+    secrets.set_stored([(
+        "event-hubs".to_string(),
+        1,
+        live::EVENT_HUBS_CONNECTION_STRING.to_string(),
+    )]);
     let mut source = reader(&namespace, &secrets);
     let mut coverage = Coverage::new([
         "namespace",
