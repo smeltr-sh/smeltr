@@ -148,6 +148,26 @@ test('A1: a sample stands for a source made from its picker', async ({ admin, le
   );
 });
 
+// A1, a new source is saved with the scope's others, which the dialog must have read first: saved without them, the
+// scope would keep only the new one.
+test('A1: a sample whose sources could not be read offers no new source', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'orders-west', type: 'logs' }]);
+  await goto(admin, leader, '#/build');
+  await expect(admin.getByRole('heading', { name: 'Samples' })).toBeVisible();
+  await admin.route(/\/api\/areas\/shared\?branch=/, (route) =>
+    route.fulfill({ status: 500, body: 'unavailable' }),
+  );
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  const standsFor = admin.getByRole('dialog').getByLabel(/^Source it stands for/);
+  await expect(standsFor).toBeDisabled();
+  await expect(standsFor.getByRole('option', { name: '+ New source\u2026' })).toHaveCount(0);
+});
+
 // A1, records taken away to look at elsewhere.
 test("A1: a sample, and a pipeline's input and output, download as files of one record per line", async ({
   admin,

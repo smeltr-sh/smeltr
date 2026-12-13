@@ -14,10 +14,14 @@ let reads = 0;
 
 export const secretCatalog = (): SecretDto[] => listed;
 
-/** Reads the catalog again. A failure keeps the one shown: a variable can still be named. */
+/** Reads the catalog again. A failure keeps the one shown: a variable can still be named. Someone who may not list it
+ * is shown none, whoever was signed in before them in this tab. */
 export async function readSecrets(): Promise<void> {
-  if (!holdsSomewhere('editor')) return;
   const read = ++reads;
+  if (!holdsSomewhere('editor')) {
+    listed = [];
+    return;
+  }
   const fresh = await listSecrets('quiet').catch(() => undefined);
   if (fresh && read === reads) listed = fresh;
 }

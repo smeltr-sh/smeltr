@@ -5,10 +5,11 @@ import SecretRefInput from './SecretRefInput.svelte';
 import type { SecretFormat } from './api';
 
 let administrator = false;
-// Signed in as someone who may list secrets, and an administrator where a test says so.
+let mayList = true;
+// Signed in as someone who may list secrets unless a test says not, and an administrator where one says so.
 vi.mock('./access', async (actual) => ({
   ...(await actual<object>()),
-  holdsSomewhere: () => true,
+  holdsSomewhere: () => mayList,
   isAdministrator: () => administrator,
 }));
 
@@ -33,6 +34,7 @@ afterEach(() => {
   if (picker) unmount(picker);
   picker = undefined;
   administrator = false;
+  mayList = true;
   document.body.innerHTML = '';
   vi.unstubAllGlobals();
 });
@@ -74,7 +76,6 @@ it('offers the secrets whose value fits the field', async () => {
     'older',
     'HOST_VAR',
   ]);
-  picker = undefined;
 });
 
 // Picked before, a secret the field would not offer stays picked, so editing another field cannot drop it.
@@ -91,4 +92,21 @@ it('keeps the secret a field names', async () => {
 it('offers a new secret to an administrator alone', async () => {
   administrator = true;
   expect(await options(['text'])).toContain('+ New secret…');
+});
+
+// A tab signed out and in again as someone who may not list secrets shows them none of the last person's.
+it('offers none of the catalog to someone who may not list it', async () => {
+  await options(['text']);
+  unmount(picker!);
+  picker = undefined;
+  mayList = false;
+  picker = mount(SecretRefInput, {
+    target: document.body,
+    props: { value: undefined, accepts: ['text'], onchange: () => {} },
+  });
+  await vi.waitFor(() =>
+    expect([...document.querySelectorAll('option')].map((o) => o.textContent!.trim())).toEqual([
+      'no secrets yet: an administrator adds them',
+    ]),
+  );
 });

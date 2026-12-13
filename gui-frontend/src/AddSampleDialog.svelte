@@ -111,8 +111,9 @@
   let source = $state('');
   /** The sources the sample may stand for. */
   let sources = $state<string[]>([]);
-  /** This scope's own sources and the commit they were read at, which a source added here is saved with. */
-  let own: SourceDto[] = [];
+  /** This scope's own sources and the commit they were read at, which a source added here is saved with. Null until
+   * read: a save replaces the whole list, so none is offered before it is known. */
+  let own = $state.raw<SourceDto[] | null>(null);
   let readAt = $state<string | null>(null);
   /** A source is being added for the sample to stand for (`NewSource`). */
   let addingSource = $state(false);
@@ -137,6 +138,7 @@
       source = '';
       text = '';
       sources = [];
+      own = null;
       taken = null;
       error = '';
       loading = false;
@@ -186,6 +188,7 @@
   /** A source made for the sample, saved with this scope's own as the Sources page would, and picked. A refusal is
    * the source dialog's error bar's to say, and the dialog stays open. */
   async function addSource(made: SourceDto) {
+    if (own === null) return;
     const all = [...own, made];
     const res = await putSources(all, readAt);
     if (!res.ok) return;
@@ -268,7 +271,7 @@
       choices={sources}
       none=""
       newLabel="+ New source…"
-      onnew={canEdit() ? startSource : undefined}
+      onnew={canEdit() && own !== null ? startSource : undefined}
       onpick={(s) => (source = s)}
       empty="no source to stand for"
     />
