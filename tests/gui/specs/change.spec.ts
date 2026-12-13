@@ -855,3 +855,25 @@ test('a review and History name the first three objects a change touches, and a 
   await expect(rest).toHaveCount(0);
   await expect(files).toContainText('schemas');
 });
+
+/** Long enough for a page's loads to answer after a move, to show none of them throws. */
+const SETTLED_MS = 2_000;
+
+test('a session that ends on a branch sends the person to sign in, and nothing on the page throws', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await putTables(api, 'mine', [table('colors')]);
+  await goto(admin, leader, '#/build/lookups');
+  await switchBranch(admin, 'mine');
+  await expect(admin.getByText('1 save, not open for review yet')).toBeVisible();
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+
+  await admin.context().clearCookies();
+  await admin.evaluate(() => (location.hash = '#/admin'));
+  await expect(admin.getByRole('heading', { name: 'Sign in to smeltr' })).toBeVisible();
+  await admin.waitForTimeout(SETTLED_MS);
+  expect(threw).toEqual([]);
+});
