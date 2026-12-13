@@ -1,0 +1,13 @@
+# An OpenTelemetry Collector for `just connector-speed`: it takes logs over OTLP/HTTP and discards them.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  nop:
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [nop]

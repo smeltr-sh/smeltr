@@ -243,6 +243,10 @@ pub fn required() -> bool {
     std::env::var("SMELTR_LIVE_TESTS").is_ok_and(|v| v == "required")
 }
 
+/// The Event Hubs emulator's published connection string, the same on every install.
+pub const EVENT_HUBS_CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
+SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
+
 /// The Kafka endpoint of a live Event Hubs emulator, or `None` to skip this test.
 pub fn event_hubs(test_name: &str) -> Option<String> {
     service(

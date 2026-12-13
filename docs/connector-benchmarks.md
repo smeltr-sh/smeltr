@@ -33,7 +33,8 @@ flowchart LR
   delivers to a sink on that machine. On the shaped link the relay's link is shaped, so each request and its answer
   cross the link once.
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has
-  its records, and writes to the destination's service. Destinations that write files close one every 5 seconds, the
+  its records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
+  metric records. Destinations that write files close one every 5 seconds, the
   least they allow.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made.
@@ -94,7 +95,7 @@ service or the harness sets the speed. `just connector-scaling` runs 1, 2, 4 and
 - **The S3 SQS source.** It takes S3 and SQS at one endpoint, and SeaweedFS has no SQS. The S3 list source's row
   times how it fetches objects.
 - **The HTTP GET and Okta sources.** They read one page per poll, so a rate measures the poll interval.
-- **The Prometheus remote write destination.** It takes metric records, not log lines.
+- **The Log Analytics destination.** It has no emulator.
 - **The metrics and logs sources.** They cross no network.
 
 ## Results
