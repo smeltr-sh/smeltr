@@ -59,6 +59,8 @@ enum Leg {
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
     /// configured.
     Destination(fn(run: &str) -> Option<Value>),
+    /// A `Destination` of metric records, which the Prometheus receiver feeds.
+    MetricsDestination(fn(run: &str) -> Option<Value>),
     /// A receiver on this host, and how the harness sends it the corpus across the link.
     Receiver(Receiver, Sending),
 }
@@ -201,6 +203,26 @@ const CASES: &[Case] = &[
         services: &["seaweedfs"],
         leg: Leg::Destination(s3::delta),
     },
+    Case {
+        name: "otlp destination",
+        services: &["otel-collector"],
+        leg: Leg::Destination(otlp),
+    },
+    Case {
+        name: "remote write destination",
+        services: &["prometheus"],
+        leg: Leg::MetricsDestination(remote_write),
+    },
+    Case {
+        name: "event hubs source",
+        services: &["event-hubs"],
+        leg: Leg::Source(event_hubs::source),
+    },
+    Case {
+        name: "event hubs destination",
+        services: &["event-hubs"],
+        leg: Leg::Destination(event_hubs::destination),
+    },
 ];
 
 /// Records each row moves, from `CONNECTOR_ROWS`.
@@ -266,9 +288,13 @@ fn speed() {
                     // A row that fails is a row of the table, and the rows after it still run.
                     let timed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match case.leg {
                         Leg::Source(seed) => seed(&run, rows).map(|decl| time_source(&run, decl, rows, case, &at)),
-                        Leg::Destination(declare) => {
-                            declare(&run).map(|decl| time_destination(&run, decl, rows, case, &at))
-                        }
+                        Leg::Destination(declare) => declare(&run).map(|decl| {
+                            time_destination(&run, decl, (receivers::http, &receivers::HTTP), rows, case, &at)
+                        }),
+                        Leg::MetricsDestination(declare) => declare(&run).map(|decl| {
+                            let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
+                            time_destination(&run, decl, feed, rows, case, &at)
+                        }),
                         Leg::Receiver(declare, ref sending) => {
                             Some(time_receiver(&run, declare, sending, rows, link, &at))
                         }
@@ -924,20 +950,28 @@ const TIMED_COMMITS: usize = 4;
 /// only when it commits the file.
 const FILE_SENDERS: usize = 1024;
 
-/// Sends the corpus to a receiver on this host and writes it to `decl`, timed once the warm-up is answered. A
+/// Sends the corpus to `feed`, a receiver on this machine, and writes it to `decl`, timed once the warm-up is answered. A
 /// destination that answers rows only when it commits its files is sent the corpus over and over and timed from the
 /// start of one commit to the start of a later one, so the clock spans whole intervals: timed from a request, it
 /// would count the wait for a commit.
-fn time_destination(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) -> Measured {
+fn time_destination(
+    run: &str,
+    decl: Value,
+    feed: (Receiver, &Push),
+    rows: u64,
+    case: &Case,
+    cores: &Cores,
+) -> Measured {
+    let (receiver, push) = feed;
     let files = decl.get("fileIntervalSecs").is_some();
     let port = free_port();
     let worker = Smeltr::start(run, cores);
-    worker.deploy(receivers::http(port), decl);
+    worker.deploy(receiver(port), decl);
     worker.wait_for_receiver(run, port);
     let peer = containers(case.services);
-    let url = format!("http://127.0.0.1:{port}/");
-    let bodies = bodies(&receivers::HTTP, line);
-    let send = |senders, from, to| Sender::start(&url, &receivers::HTTP, line, &bodies, senders, from, to);
+    let url = format!("http://127.0.0.1:{port}{}", push.path);
+    let bodies = bodies(push, line);
+    let send = |senders, from, to| Sender::start(&url, push, line, &bodies, senders, from, to);
     if files {
         let sender = send(FILE_SENDERS, 0, u64::MAX);
         worker.warm_up(run, rows, || sender.acked());
@@ -1135,6 +1169,7 @@ pub const SECRETS: &[(&str, &str)] = &[
     ("SM_HEC_TOKEN", splunk::TOKEN),
     ("SM_HEC_AUTH", splunk::AUTHORIZATION),
     ("SM_ENTRA_SECRET", engines::entra::SECRET),
+    ("SM_EH_CONNECTION", event_hubs::CONNECTION_STRING),
 ];
 
 /// What the sender presents to the receiver.
@@ -1860,14 +1895,16 @@ mod kafka {
         {
             made.expect("the topic is made");
         }
-        let producer: BaseProducer = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .set("linger.ms", "20")
-            .create()
-            .expect("a Kafka producer");
+        produce(ClientConfig::new().set("bootstrap.servers", &brokers), run, rows);
+        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [run], "groupId": run}))
+    }
+
+    /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
+    pub fn produce(config: &mut ClientConfig, topic: &str, rows: u64) {
+        let producer: BaseProducer = config.set("linger.ms", "20").create().expect("a Kafka producer");
         for i in 0..rows {
             let line = line(i);
-            let mut record = BaseRecord::<(), String>::to(run).payload(&line);
+            let mut record = BaseRecord::<(), String>::to(topic).payload(&line);
             loop {
                 match producer.send(record) {
                     Ok(()) => break,
@@ -1882,13 +1919,68 @@ mod kafka {
         producer
             .flush(Duration::from_secs(60))
             .expect("the corpus reaches the broker");
-        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [run], "groupId": run}))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
         Some(json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": run}))
     }
+}
+
+/// The Event Hubs source and destination, against the emulator's Kafka endpoint.
+mod event_hubs {
+    use super::*;
+    use rdkafka::ClientConfig;
+
+    /// The emulator's published connection string, the same on every install.
+    pub const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
+SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
+
+    /// The hub every run uses, and the consumer group that reads it (`tests/fixtures/event-hubs-emulator.json`). The
+    /// emulator creates only the hubs in that file.
+    const HUB: &str = "smeltr-speed";
+
+    /// Seeds the hub and reads it from the time seeding began, so a run reads only its own records.
+    pub fn source(run: &str, rows: u64) -> Option<Value> {
+        let namespace = live::event_hubs(&named(run))?;
+        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let began = u64::try_from(since_epoch.expect("after 1970").as_millis()).expect("milliseconds fit in 64 bits");
+        kafka::produce(
+            ClientConfig::new()
+                .set("bootstrap.servers", &namespace)
+                .set("security.protocol", "SASL_PLAINTEXT")
+                .set("sasl.mechanism", "PLAIN")
+                .set("sasl.username", "$ConnectionString")
+                .set("sasl.password", CONNECTION_STRING),
+            HUB,
+            rows,
+        );
+        Some(
+            json!({"id": "in", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
+                    "consumerGroup": HUB, "connectionString": "SM_EH_CONNECTION",
+                    "start": {"type": "timestamp", "millis": began}}),
+        )
+    }
+
+    pub fn destination(run: &str) -> Option<Value> {
+        let namespace = live::event_hubs(&named(run))?;
+        Some(
+            json!({"id": "out", "type": "eventHubs", "namespace": namespace, "defaultEventHub": HUB,
+                    "connectionString": "SM_EH_CONNECTION"}),
+        )
+    }
+}
+
+/// The OTLP destination, sending logs to an OpenTelemetry Collector that discards them.
+fn otlp(run: &str) -> Option<Value> {
+    let collector = live::collector(&named(run))?;
+    Some(json!({"id": "out", "type": "otlp", "url": collector}))
+}
+
+/// The remote write destination, sending to Prometheus.
+fn remote_write(run: &str) -> Option<Value> {
+    let url = live::remote_write(&named(run))?;
+    Some(json!({"id": "out", "type": "prometheus", "url": url}))
 }
 
 /// How long a destination that writes files keeps one open: the least it may. A destination answers a file's rows
@@ -2588,4 +2680,16 @@ fn the_peer_is_its_busiest_thread_since_the_row_began() {
     let before = [(1, 5.0), (2, 1.0)];
     assert_eq!(busiest_since(&before, &[(1, 6.0), (2, 3.0), (3, 1.5)]), 2.0);
     assert_eq!(busiest_since(&before, &[(1, 6.0), (3, 2.5)]), 2.5);
+}
+
+/// A row's peer is the CPU of the services it names, so each must be a service `just live-up` runs.
+#[test]
+fn every_row_names_services_live_up_runs() {
+    let compose = std::fs::read_to_string(repo().join("tests/live/compose.live.yaml")).expect("the compose file");
+    let compose = &yaml_rust2::YamlLoader::load_from_str(&compose).expect("YAML")[0]["services"];
+    for case in CASES {
+        for service in case.services {
+            assert!(!compose[*service].is_badvalue(), "{}: no service {service}", case.name);
+        }
+    }
 }

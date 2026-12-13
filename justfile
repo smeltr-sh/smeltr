@@ -781,6 +781,9 @@ bench-log:
 [env("POSTGRES_TEST_HOST", "127.0.0.1:15432")]
 [env("MYSQL_TEST_HOST", "127.0.0.1:13306")]
 [env("MARIADB_TEST_HOST", "127.0.0.1:13307")]
+[env("EVENT_HUBS_TEST_BROKERS", "localhost:9092")]
+[env("OTEL_COLLECTOR_TEST_ENDPOINT", "http://localhost:4318")]
+[env("REMOTE_WRITE_TEST_URL", "http://localhost:9090/api/v1/write")]
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
 connector-speed: live-up

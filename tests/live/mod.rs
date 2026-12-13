@@ -147,6 +147,24 @@ pub fn splunk(test_name: &str) -> Option<Splunk> {
     })
 }
 
+/// The OTLP/HTTP address of a running OpenTelemetry Collector (`just live-up`), or `None` to skip this test.
+pub fn collector(test_name: &str) -> Option<String> {
+    service(
+        test_name,
+        "OTEL_COLLECTOR_TEST_ENDPOINT",
+        "an OpenTelemetry Collector (`just live-up`)",
+    )
+}
+
+/// The remote write address of a running Prometheus (`just live-up`), or `None` to skip this test.
+pub fn remote_write(test_name: &str) -> Option<String> {
+    service(
+        test_name,
+        "REMOTE_WRITE_TEST_URL",
+        "a Prometheus taking remote write (`just live-up`)",
+    )
+}
+
 /// The image of an OpenTelemetry Collector the test runs itself, on the host's network, or `None` to skip this test.
 pub fn otel_collector(test_name: &str) -> Option<String> {
     service(

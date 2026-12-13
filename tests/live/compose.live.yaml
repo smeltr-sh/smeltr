@@ -190,6 +190,26 @@ services:
       timeout: 5s
       retries: 30
 
+  # An OpenTelemetry Collector for the OTLP destination of `just connector-speed`, the same image as `just live-tests`
+  # uses.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.135.0
+    command: ["--config=/etc/otelcol/speed.yaml"]
+    volumes:
+      - ../fixtures/otel-collector-speed.yaml:/etc/otelcol/speed.yaml:ro
+    ports:
+      - "4318:4318"
+
+  # Prometheus with remote write enabled, for the remote write destination of `just connector-speed`, the same image as
+  # `just live-tests` uses.
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/etc/prometheus/speed.yml", "--web.enable-remote-write-receiver"]
+    volumes:
+      - ../fixtures/prometheus-speed.yml:/etc/prometheus/speed.yml:ro
+    ports:
+      - "9090:9090"
+
   # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in SeaweedFS's S3 under the bucket
   # iceberg-live, which the test makes. Its catalog is a SQLite file in the container, so a new container starts
   # empty. In memory, each connection the catalog reopens after a failed commit would see an empty database. Its

@@ -1,0 +1,5 @@
+# Prometheus for `just connector-speed`. It scrapes nothing. Each row sends the same samples at the same times as the
+# row before, so Prometheus has to accept a sample older than the newest in its series: `out_of_order_time_window`.
+storage:
+  tsdb:
+    out_of_order_time_window: 1y
