@@ -434,8 +434,11 @@ struct Measured {
     transform: f64,
     /// The worker's busiest other thread, and its CPU seconds.
     busiest: (String, f64),
-    /// CPU seconds of the peer's busiest thread.
-    peer: f64,
+    /// The service the peer's busiest thread runs in, and its CPU seconds.
+    peer: (&'static str, f64),
+    /// CPU seconds of the peer's containers together, processes that came and went included: a peer that spreads its
+    /// work over many short-lived processes saturates no one thread.
+    service: f64,
     /// How busy the cores everything but the transform shares were, the harness's own work included: near 100%, the
     /// host, not the worker, set the row's speed.
     rest: f64,
@@ -459,6 +462,11 @@ impl Measured {
         self.shares().2 >= 0.9 || self.rest >= 0.9
     }
 
+    /// Cores' worth of CPU the peer used.
+    fn service_cores(&self) -> f64 {
+        self.service / self.wall.as_secs_f64()
+    }
+
     fn mb_per_sec(&self) -> f64 {
         self.bytes as f64 / self.wall.as_secs_f64() / 1e6
     }
@@ -469,7 +477,7 @@ impl Measured {
         (
             self.transform / w / self.threads as f64,
             self.busiest.1 / w,
-            self.peer / w,
+            self.peer.1 / w,
         )
     }
 
@@ -479,26 +487,27 @@ impl Measured {
     fn bound(&self) -> String {
         let (t, b, p) = self.shares();
         if t >= 0.9 {
-            "transform".into()
+            "smeltr transform".into()
         } else if b >= 0.9 {
-            self.busiest.0.clone()
+            format!("smeltr {}", self.busiest.0.trim_start_matches("smeltr-"))
         } else if p >= 0.9 {
-            "peer".into()
+            format!("{} thread", self.peer.0)
         } else if self.rest >= 0.9 {
-            "host".into()
+            "harness cores".into()
         } else if self.cores >= 0.9 {
-            "cores".into()
+            "smeltr cores".into()
         } else {
-            "waits".into()
+            "nothing saturated".into()
         }
     }
 
     fn row(&self) -> String {
         format!(
-            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/core-s  bound: {}",
+            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/core-s {:>5.1} service cores  bound: {}",
             self.rows_per_sec(),
             self.mb_per_sec(),
             self.records_per_core_sec(),
+            self.service_cores(),
             self.bound()
         )
     }
@@ -506,28 +515,29 @@ impl Measured {
 
 fn markdown(table: &[(&str, Link, Row)]) -> String {
     let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | MB/s | records/core-s | Of fewest threads | Bound by |\n\
-         |---|---|---:|---:|---:|---:|---:|---|\n",
+        "| Connector | Link | Threads | rows/s | MB/s | records/core-s | vs fewest threads | Service cores | Bound by |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|---|\n",
     );
     for (name, link, row) in table {
         match row {
             Row::Measured(m) => out.push_str(&format!(
-                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {} |\n",
+                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {:.1} | {} |\n",
                 link.label(),
                 m.threads,
                 m.rows_per_sec(),
                 m.mb_per_sec(),
                 m.records_per_core_sec(),
                 of_fewest(table, name, *link, m) * 100.0,
+                m.service_cores(),
                 m.bound()
             )),
             Row::Skipped => out.push_str(&format!(
-                "| {name} | {} | | skipped: no service | | | | |\n",
+                "| {name} | {} | | skipped: no service | | | | | |\n",
                 link.label()
             )),
             // One line, so a reason with a pipe or a newline keeps the table's shape.
             Row::Failed(threads, reason) => out.push_str(&format!(
-                "| {name} | {} | {threads} | failed: {} | | | | |\n",
+                "| {name} | {} | {threads} | failed: {} | | | | | |\n",
                 link.label(),
                 reason.replace('|', "/").replace('\n', " ")
             )),
@@ -582,12 +592,23 @@ fn compose(args: &[&str]) -> String {
 }
 
 /// The containers of `services`.
-fn containers(services: &[&str]) -> Vec<String> {
+/// A container of the peer, and the service it runs.
+struct Container {
+    service: &'static str,
+    id: String,
+}
+
+fn containers(services: &[&'static str]) -> Vec<Container> {
     services
         .iter()
-        .flat_map(|s| {
-            let ids: Vec<String> = compose(&["ps", "-q", s]).split_whitespace().map(String::from).collect();
-            assert!(!ids.is_empty(), "{s} is not running: `just live-up` starts it");
+        .flat_map(|&service| {
+            let ids: Vec<Container> = (compose(&["ps", "-q", service]).split_whitespace())
+                .map(|id| Container {
+                    service,
+                    id: id.to_string(),
+                })
+                .collect();
+            assert!(!ids.is_empty(), "{service} is not running: `just live-up` starts it");
             ids
         })
         .collect()
@@ -624,27 +645,31 @@ fn containers_cpu(ids: &[String]) -> f64 {
         .sum()
 }
 
-/// Returns every thread in the service's containers, each with the CPU seconds it has used.
-fn containers_threads(ids: &[String]) -> Vec<(i32, f64)> {
+/// Returns every thread in the peer's containers, each with its service and the CPU seconds it has used.
+fn containers_threads(containers: &[Container]) -> Vec<(i32, &'static str, f64)> {
     // The cgroups `containers_cpu` reads: v2 under systemd, and v1 when there is no v2.
     let tids = |id: &String| {
         std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/docker-{id}.scope/cgroup.threads"))
             .or_else(|_| std::fs::read_to_string(format!("/sys/fs/cgroup/cpuacct/docker/{id}/tasks")))
             .unwrap_or_else(|_| panic!("no cgroup for container {id}: run Docker Engine on this machine"))
     };
-    (ids.iter())
-        .flat_map(|id| tids(id).lines().filter_map(|t| t.parse().ok()).collect::<Vec<i32>>())
+    (containers.iter())
+        .flat_map(|c| {
+            (tids(&c.id).lines().filter_map(|t| t.parse().ok()))
+                .map(|tid: i32| (tid, c.service))
+                .collect::<Vec<_>>()
+        })
         // `/proc/{tid}/stat` would give the whole process's CPU for the thread that leads it.
-        .map(|tid| (tid, stat_cpu(&format!("{tid}/task/{tid}"))))
+        .map(|(tid, service)| (tid, service, stat_cpu(&format!("{tid}/task/{tid}"))))
         .collect()
 }
 
-/// Returns the most CPU seconds any thread in `now` used since `before`, or 0 when `now` is empty; a thread missing
-/// from `before` counts all the CPU seconds it has used.
-fn busiest_since(before: &[(i32, f64)], now: &[(i32, f64)]) -> f64 {
+/// Returns the thread in `now` that used the most CPU seconds since `before`, as its service and those seconds, or
+/// `("", 0.0)` when `now` is empty; a thread missing from `before` counts all the CPU seconds it has used.
+fn busiest_since(before: &[(i32, &'static str, f64)], now: &[(i32, &'static str, f64)]) -> (&'static str, f64) {
     (now.iter())
-        .map(|&(tid, cpu)| cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.1))
-        .fold(0.0, f64::max)
+        .map(|&(tid, service, cpu)| (service, cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2)))
+        .fold(("", 0.0), |most, t| if t.1 > most.1 { t } else { most })
 }
 
 /// Transform threads each row runs at, from `CONNECTOR_THREADS`.
@@ -788,7 +813,8 @@ const TRANSFORM_THREAD: &str = "smeltr-transfor";
 struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
-    peer: Vec<(i32, f64)>,
+    peer: Vec<(i32, &'static str, f64)>,
+    service: f64,
     /// Seconds the cores everything but the transform shares have been idle, together.
     rest_idle: f64,
     rest_cores: usize,
@@ -798,11 +824,12 @@ struct Usage {
 }
 
 impl Usage {
-    fn now(worker: &Smeltr, peer: &[String]) -> Usage {
+    fn now(worker: &Smeltr, peer: &[Container]) -> Usage {
         Usage {
             at: Instant::now(),
             threads: worker.runtime().map(threads).unwrap_or_default(),
             peer: containers_threads(peer),
+            service: containers_cpu(&peer.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
             rest_idle: idle(&worker.rest),
             rest_cores: worker.rest.len(),
             transform_idle: idle(&worker.transform),
@@ -834,6 +861,7 @@ impl Usage {
             transform,
             busiest,
             peer: busiest_since(&before.peer, &self.peer),
+            service: self.service - before.service,
             rest: 1.0
                 - (self.rest_idle - before.rest_idle) / (self.at - before.at).as_secs_f64() / self.rest_cores as f64,
             cores: 1.0
@@ -964,7 +992,7 @@ fn time_destination(run: &str, decl: Value, rows: u64, case: &Case, cores: &Core
 
 /// Times `TIMED_COMMITS` commits of what `sender` keeps in flight to a file destination. A destination that commits
 /// so often its answers never pause is timed across the same span, in whole intervals.
-fn time_commits(run: &str, worker: &Smeltr, peer: &[String], sender: &Sender) -> Measured {
+fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender) -> Measured {
     let interval = Duration::from_secs(FILE_SECS);
     // A commit answers its requests together; the answers of two are an interval apart.
     let quiet = interval / 5;
@@ -1007,7 +1035,10 @@ fn time_receiver(run: &str, declare: Receiver, sending: &Sending, rows: u64, lin
     );
     worker.wait_for_receiver(run, port);
     let relay = Relay::start(port, link, cores);
-    let peer = vec![relay.id.clone()];
+    let peer = vec![Container {
+        service: "relay",
+        id: relay.id.clone(),
+    }];
     let _sender = match sending {
         Sending::Requests(push) => Some(Sender::start(
             &format!("http://127.0.0.1:{}{}", relay.port, push.path),
@@ -2589,7 +2620,8 @@ fn a_row_scales_while_only_the_worker_saturates() {
             threads,
             transform: 0.0,
             busiest: (String::new(), 0.0),
-            peer,
+            peer: ("peer", peer),
+            service: peer,
             rest: 0.0,
             cores: 1.0,
         })
@@ -2622,7 +2654,39 @@ fn a_row_scales_while_only_the_worker_saturates() {
 /// The peer saturates when its busiest thread does, not when its threads together reach one core.
 #[test]
 fn the_peer_is_its_busiest_thread_since_the_row_began() {
-    let before = [(1, 5.0), (2, 1.0)];
-    assert_eq!(busiest_since(&before, &[(1, 6.0), (2, 3.0), (3, 1.5)]), 2.0);
-    assert_eq!(busiest_since(&before, &[(1, 6.0), (3, 2.5)]), 2.5);
+    let before = [(1, "a", 5.0), (2, "b", 1.0)];
+    assert_eq!(
+        busiest_since(&before, &[(1, "a", 6.0), (2, "b", 3.0), (3, "a", 1.5)]),
+        ("b", 2.0)
+    );
+    assert_eq!(busiest_since(&before, &[(1, "a", 6.0), (3, "a", 2.5)]), ("a", 2.5));
+}
+
+/// Bound by names whose resource ran out, at nine tenths of a core or of the cores, in the order `bound` checks them;
+/// Service cores counts every process the peer ran, those that exited included.
+#[test]
+fn a_row_names_whose_resource_ran_out() {
+    let at = |transform: f64, busiest: f64, peer: f64, rest: f64, cores: f64| Measured {
+        rows: 1_000_000,
+        bytes: 0,
+        wall: Duration::from_secs(10),
+        threads: 1,
+        transform,
+        busiest: ("smeltr-kafka-re".into(), busiest),
+        peer: ("postgres", peer),
+        service: 15.0,
+        rest,
+        cores,
+    };
+    assert_eq!(at(9.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr transform");
+    assert_eq!(at(0.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr kafka-re");
+    assert_eq!(at(0.0, 0.0, 9.0, 1.0, 1.0).bound(), "postgres thread");
+    assert_eq!(at(0.0, 0.0, 0.0, 0.9, 1.0).bound(), "harness cores");
+    assert_eq!(at(0.0, 0.0, 0.0, 0.0, 0.9).bound(), "smeltr cores");
+    let waited = at(0.0, 0.0, 8.9, 0.0, 0.0);
+    assert_eq!(waited.bound(), "nothing saturated");
+    assert!(
+        markdown(&[("postgres source", Link::Bare, Row::Measured(waited))]).contains("| 1.5 | nothing saturated |"),
+        "a row shows the cores the service used"
+    );
 }
