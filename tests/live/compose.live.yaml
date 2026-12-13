@@ -205,10 +205,10 @@ services:
       - "4318:4318"
 
   # Prometheus with remote write enabled, for the remote write destination of `just connector-speed`, the same image as
-  # `just live-tests` uses.
+  # `just live-tests` uses. `--web.enable-admin-api` lets each row delete the series it wrote.
   prometheus:
     image: prom/prometheus:v3.5.0
-    command: ["--config.file=/etc/prometheus/speed.yml", "--web.enable-remote-write-receiver"]
+    command: ["--config.file=/etc/prometheus/speed.yml", "--web.enable-remote-write-receiver", "--web.enable-admin-api"]
     volumes:
       - ../fixtures/prometheus-speed.yml:/etc/prometheus/speed.yml:ro
     ports:
