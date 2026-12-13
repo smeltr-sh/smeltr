@@ -274,14 +274,21 @@ fn speed() {
                         }
                     }));
                     let row = match timed {
-                        Ok(Some(m)) => {
-                            println!("{:<24} {:<6} {n}t {}", case.name, link.label(), m.row());
-                            Row::Measured(m)
-                        }
+                        Ok(Some(m)) => Row::Measured(m),
                         Ok(None) => Row::Skipped,
                         Err(panic) => Row::Failed(n, panic_message(&panic)),
                     };
                     table.push((case.name, link, row));
+                    if let Some((_, _, Row::Measured(m))) = table.last() {
+                        let share = of_fewest(&table, case.name, link, m);
+                        println!(
+                            "{:<24} {:<6} {n}t {:>4.0}% {}",
+                            case.name,
+                            link.label(),
+                            share * 100.0,
+                            m.row()
+                        );
+                    }
                 }
             }
         }
