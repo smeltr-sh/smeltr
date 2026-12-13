@@ -1948,12 +1948,6 @@ mod s3 {
         decl
     }
 
-    /// Makes `bucket`, or finds it made.
-    fn bucket(at: &str, bucket: &str) {
-        let (status, text) = call("PUT", &format!("{at}/{bucket}"), &[], Vec::new());
-        assert!(status < 300 || status == 409, "bucket {bucket}: {status} {text}");
-    }
-
     fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
         for (key, body) in files {
             ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body.as_slice());
@@ -1963,7 +1957,7 @@ mod s3 {
     /// An `s3List` source reading a bucket that holds the corpus.
     pub fn list_source(run: &str, rows: u64) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        bucket(&at, run);
+        live::bucket(&at, run);
         put(&at, run, &files(rows));
         Some(with_keys(
             json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1}),
@@ -1973,7 +1967,7 @@ mod s3 {
 
     pub fn destination(run: &str) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        bucket(&at, run);
+        live::bucket(&at, run);
         Some(with_keys(
             json!({"id": "out", "type": "s3", "bucket": run, "fileIntervalSecs": FILE_SECS}),
             &at,
@@ -1984,7 +1978,7 @@ mod s3 {
         let catalog = live::iceberg(&named(run))?;
         let at = live::seaweedfs(&named(run))?;
         // The catalog's warehouse, as tests/live/compose.live.yaml gives it.
-        bucket(&at, "iceberg-live");
+        live::bucket(&at, "iceberg-live");
         let (status, text) = call(
             "POST",
             &format!("{catalog}/v1/namespaces"),
@@ -2001,7 +1995,7 @@ mod s3 {
 
     pub fn delta(run: &str) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        bucket(&at, "delta-live");
+        live::bucket(&at, "delta-live");
         Some(with_keys(
             json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),
                    "fileIntervalSecs": FILE_SECS}),

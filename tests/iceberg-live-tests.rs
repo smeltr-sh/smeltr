@@ -121,12 +121,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let Some(s3) = live::seaweedfs("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
         return;
     };
-    // The fixture does not make its warehouse bucket, so the test makes it, and takes a conflict as the bucket being
-    // there already.
-    match ureq::put(format!("{s3}/{BUCKET}")).send_empty() {
-        Ok(_) | Err(ureq::Error::StatusCode(409)) => {}
-        Err(e) => panic!("could not make bucket {BUCKET}: {e}"),
-    }
+    // The fixture does not make its warehouse bucket.
+    live::bucket(&s3, BUCKET);
     let namespace = unique("smeltr");
     ureq::post(format!("{catalog}/v1/namespaces"))
         .send_json(serde_json::json!({ "namespace": [namespace] }))
@@ -268,7 +264,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let Some(s3) = live::seaweedfs(name) else {
         return;
     };
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let namespace = unique("smeltr");
     ureq::post(format!("{catalog}/v1/namespaces"))
         .send_json(serde_json::json!({ "namespace": [namespace] }))

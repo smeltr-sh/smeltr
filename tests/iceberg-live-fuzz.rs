@@ -428,12 +428,8 @@ fn live_generated_tables_hold_every_row_once() {
     let Some(s3) = live::seaweedfs(name) else {
         return;
     };
-    // The fixture does not make its warehouse bucket, so the test makes it, and takes a conflict as the bucket being
-    // there already.
-    match ureq::put(format!("{s3}/{BUCKET}")).send_empty() {
-        Ok(_) | Err(ureq::Error::StatusCode(409)) => {}
-        Err(e) => panic!("could not make bucket {BUCKET}: {e}"),
-    }
+    // The fixture does not make its warehouse bucket.
+    live::bucket(&s3, BUCKET);
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
