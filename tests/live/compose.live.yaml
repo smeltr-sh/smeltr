@@ -167,7 +167,7 @@ services:
       timeout: 5s
       retries: 30
 
-  # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in LocalStack's S3 under the bucket
+  # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in SeaweedFS's S3 under the bucket
   # iceberg-live, which the test makes. Its catalog is a SQLite file in the container, so a new container starts
   # empty. In memory, each connection the catalog reopens after a failed commit would see an empty database. Its
   # journal is WAL, so writers committing at once are not refused as busy.
@@ -179,12 +179,12 @@ services:
       CATALOG_URI: jdbc:sqlite:file:/tmp/iceberg-catalog.db?journal_mode=WAL
       CATALOG_WAREHOUSE: s3://iceberg-live/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
-      CATALOG_S3_ENDPOINT: http://localstack:4566
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
-    depends_on: [localstack]
+    depends_on: [seaweedfs]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config || exit 1"]
       interval: 2s

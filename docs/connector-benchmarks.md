@@ -70,9 +70,8 @@ rather than measuring a perfect network.
 - **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
   after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
-  so a `peer` row says how fast the fixture goes, not how fast the connector can. LocalStack serves S3 from about
-  one core (its S3 rows peaked near 130% of one on a 12-core host), so `s3 list source on seaweedfs` reads the same
-  files from SeaweedFS, which serves S3 on every core.
+  so a `peer` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and Iceberg rows use
+  SeaweedFS, which uses every core.
 
 ## Scaling
 
@@ -85,6 +84,8 @@ service or the harness sets the speed. `just connector-scaling` runs 1, 2, 4 and
 
 - **The S2S receiver.** Only a universal forwarder speaks S2S, and the one in `tests/live/compose.live.yaml` clones to three test
   receivers.
+- **The S3 SQS source.** It takes S3 and SQS at one endpoint, and SeaweedFS has no SQS. The S3 list source's row
+  times how it fetches objects.
 - **The HTTP GET and Okta sources.** They read one page per poll, so a rate measures the poll interval.
 - **The Prometheus remote write destination.** It takes metric records, not log lines.
 - **The metrics and logs sources.** They cross no network.
