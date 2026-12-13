@@ -575,6 +575,7 @@
   <PropsEditor
     value={source}
     literalKey="headers"
+    accepts={['text']}
     labels={{
       literal: 'headers',
       credentials: 'credentials',
@@ -716,6 +717,7 @@
             Where the OAuth client's secret lives. The value never reaches git.
           {/snippet}
           <SecretRefInput
+            accepts={['text']}
             value={source.clientSecret}
             label="client secret"
             onchange={(v) => {
@@ -732,7 +734,7 @@
           <SecretRefInput
             value={source.privateKey}
             label="private key"
-            accepts="private-key"
+            accepts={['private-key']}
             onchange={(v) => {
               if (source.type === 'httpApi') source.privateKey = v ?? '';
             }}
@@ -837,7 +839,7 @@
         <SecretRefInput
           value={source.privateKey}
           label="private key"
-          accepts="private-key"
+          accepts={['private-key']}
           onchange={(v) => {
             if (source.type === 'oktaLogs') source.privateKey = v ?? '';
           }}
@@ -849,6 +851,7 @@
           Where an API token lives, created by an admin who can read the System Log.
         {/snippet}
         <SecretRefInput
+          accepts={['text']}
           value={source.token}
           label="token"
           onchange={(v) => {

@@ -320,6 +320,7 @@
 </div>
 <Field optional field="password" label="password" group>
   <SecretRefInput
+    accepts={['text']}
     value={source.password}
     label="password"
     onchange={(v) => (source.password = v === '' ? undefined : v)}

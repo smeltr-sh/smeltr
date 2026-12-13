@@ -79,6 +79,7 @@
 >
   {#snippet cells(row)}
     <SecretRefInput
+      accepts={['text']}
       value={row.ref}
       label="token"
       onchange={(v) => {

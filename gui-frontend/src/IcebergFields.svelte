@@ -95,7 +95,12 @@
         {#snippet help()}
           The secret holding a bearer token for the catalog.
         {/snippet}
-        <SecretRefInput value={d.token} label="token" onchange={(v) => (d.token = v ?? '')} />
+        <SecretRefInput
+          accepts={['text']}
+          value={d.token}
+          label="token"
+          onchange={(v) => (d.token = v ?? '')}
+        />
       </Field>
     {:else if signIn === 'client'}
       <Field required field="clientId" label="client id">
@@ -109,6 +114,7 @@
           The secret holding the OAuth client's secret.
         {/snippet}
         <SecretRefInput
+          accepts={['text']}
           value={d.clientSecret}
           label="client secret"
           onchange={(v) => (d.clientSecret = v ?? '')}

@@ -103,6 +103,7 @@
         The secret holding the service principal's OAuth secret.
       {/snippet}
       <SecretRefInput
+        accepts={['text']}
         value={d.unityCatalog.clientSecret}
         label="client secret"
         onchange={(v) => {

@@ -37,7 +37,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function options(accepts?: SecretFormat, value?: string): Promise<string[]> {
+async function options(accepts: SecretFormat[], value?: string): Promise<string[]> {
   vi.stubGlobal(
     'fetch',
     vi.fn(
@@ -60,17 +60,26 @@ async function options(accepts?: SecretFormat, value?: string): Promise<string[]
 // A field that takes text is not offered a key, and a key field is not offered a password. A value whose shape the
 // leader never read, and a variable on the worker's host, could be either, so every field offers them.
 it('offers the secrets whose value fits the field', async () => {
-  expect(await options()).toEqual(['none', 'token', 'older', 'HOST_VAR']);
+  expect(await options(['text'])).toEqual(['none', 'token', 'older', 'HOST_VAR']);
   unmount(picker!);
-  expect(await options('private-key')).toEqual(['none', 'sftp-key', 'older', 'HOST_VAR']);
+  expect(await options(['private-key'])).toEqual(['none', 'sftp-key', 'older', 'HOST_VAR']);
   unmount(picker!);
-  expect(await options('service-account-key')).toEqual(['none', 'gcs', 'older', 'HOST_VAR']);
+  expect(await options(['service-account-key'])).toEqual(['none', 'gcs', 'older', 'HOST_VAR']);
+  unmount(picker!);
+  // A Kafka property may be a password or a PEM key.
+  expect(await options(['text', 'private-key'])).toEqual([
+    'none',
+    'token',
+    'sftp-key',
+    'older',
+    'HOST_VAR',
+  ]);
   picker = undefined;
 });
 
 // Picked before, a secret the field would not offer stays picked, so editing another field cannot drop it.
 it('keeps the secret a field names', async () => {
-  expect(await options('text', 'sftp-key')).toEqual([
+  expect(await options(['text'], 'sftp-key')).toEqual([
     'none',
     'token',
     'older',
@@ -81,5 +90,5 @@ it('keeps the secret a field names', async () => {
 
 it('offers a new secret to an administrator alone', async () => {
   administrator = true;
-  expect(await options()).toContain('+ New secret…');
+  expect(await options(['text'])).toContain('+ New secret…');
 });

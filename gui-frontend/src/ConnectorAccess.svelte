@@ -59,17 +59,23 @@
   export type CredentialField = {
     key: string;
     name: string;
-    /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
-    kind?: 'secret' | 'certificate';
-    /** The shape of value a secret field takes (`SecretRefInput`). */
-    accepts?: SecretFormat;
     placeholder?: string;
     help?: string;
     /** A link to the cloud's own page on the field, AWS's or Azure's: `text` is the link's words, shown after the
      * field's help. */
     docs?: { href: string; text: string };
     optional?: boolean;
-  };
+  } & (
+    | {
+        /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
+        kind?: 'certificate';
+      }
+    | {
+        kind: 'secret';
+        /** The shapes of value it takes (`SecretRefInput`). */
+        accepts: SecretFormat[];
+      }
+  );
 
   type Credential = { label: string; fields: CredentialField[] };
 
@@ -90,7 +96,7 @@
     fields: [
       { key: 'tenantId', name: 'tenant id' },
       { key: 'clientId', name: 'client id' },
-      { key: 'clientSecret', name: 'client secret', kind: 'secret' },
+      { key: 'clientSecret', name: 'client secret', kind: 'secret', accepts: ['text'] },
     ],
   };
   /** An AWS role to assume, and the external ID its trust policy may require. */
@@ -106,8 +112,8 @@
   const AWS_ACCESS_KEY: Credential = {
     label: 'an access key',
     fields: [
-      { key: 'accessKeyId', name: 'access key ID', kind: 'secret' },
-      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret' },
+      { key: 'accessKeyId', name: 'access key ID', kind: 'secret', accepts: ['text'] },
+      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret', accepts: ['text'] },
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
@@ -193,7 +199,7 @@
             key: 'serviceAccountKey',
             name: 'service account key',
             kind: 'secret',
-            accepts: 'service-account-key',
+            accepts: ['service-account-key'],
           },
         ],
       },
@@ -203,23 +209,23 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       accessKey: {
         label: 'an account access key',
-        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret' }],
+        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret', accepts: ['text'] }],
       },
       sasToken: {
         label: 'a SAS token',
-        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret' }],
+        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret', accepts: ['text'] }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
     sftp: {
       password: {
         label: 'a password',
-        fields: [{ key: 'password', name: 'password', kind: 'secret' }],
+        fields: [{ key: 'password', name: 'password', kind: 'secret', accepts: ['text'] }],
       },
       privateKey: {
         label: 'a private key',
         fields: [
-          { key: 'privateKey', name: 'private key', kind: 'secret', accepts: 'private-key' },
+          { key: 'privateKey', name: 'private key', kind: 'secret', accepts: ['private-key'] },
         ],
       },
     },
@@ -227,13 +233,13 @@
       none: { label: 'none', fields: [] },
       apiKey: {
         label: 'an API key',
-        fields: [{ key: 'auth', name: 'API key', kind: 'secret' }],
+        fields: [{ key: 'auth', name: 'API key', kind: 'secret', accepts: ['text'] }],
       },
       basic: {
         label: 'a username and password',
         fields: [
           { key: 'username', name: 'username' },
-          { key: 'password', name: 'password', kind: 'secret' },
+          { key: 'password', name: 'password', kind: 'secret', accepts: ['text'] },
         ],
       },
     },
@@ -242,7 +248,9 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       connectionString: {
         label: 'a connection string',
-        fields: [{ key: 'connectionString', name: 'connection string', kind: 'secret' }],
+        fields: [
+          { key: 'connectionString', name: 'connection string', kind: 'secret', accepts: ['text'] },
+        ],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },

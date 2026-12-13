@@ -39,6 +39,7 @@
 {#if registry.username !== undefined}
   <Field optional field="schemaRegistry.password" label="registry password">
     <SecretRefInput
+      accepts={['text']}
       value={registry.password}
       label="registry password"
       onchange={(v) => (registry.password = v === '' ? undefined : v)}

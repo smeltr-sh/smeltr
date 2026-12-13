@@ -24,6 +24,7 @@
 <PropsEditor
   {value}
   literalKey="properties"
+  accepts={['text', 'private-key']}
   labels={{
     literal: 'properties',
     credentials: 'credentials',

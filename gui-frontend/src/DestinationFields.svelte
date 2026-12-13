@@ -471,6 +471,7 @@
         The secret holding the HEC token.
       {/snippet}
       <SecretRefInput
+        accepts={['text']}
         value={destination.token}
         label="token"
         onchange={(v) => {
@@ -681,6 +682,7 @@
     <PropsEditor
       value={h}
       literalKey="headers"
+      accepts={['text']}
       labels={{
         literal: 'headers',
         credentials: 'credentials',

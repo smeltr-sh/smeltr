@@ -29,13 +29,13 @@
     value,
     onchange,
     label = 'credential',
-    accepts = 'text',
+    accepts,
   }: {
     value: SecretRef | undefined;
     onchange: (v: SecretRef | undefined) => void;
     label?: string;
-    /** The shape of value the field can use. A secret whose shape is not known is offered to every field. */
-    accepts?: SecretFormat;
+    /** The shapes of value the field can use. A secret whose shape is not known is offered to every field. */
+    accepts: SecretFormat[];
   } = $props();
 
   $effect(showingSecrets);
@@ -47,7 +47,7 @@
 
   const fits = (s: SecretDto): boolean => {
     const format = currentVersion(s)?.format;
-    return format === undefined || format === accepts;
+    return format === undefined || accepts.includes(format);
   };
 
   let catalog = $derived(secretCatalog());

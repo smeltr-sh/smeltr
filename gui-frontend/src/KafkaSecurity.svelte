@@ -134,6 +134,7 @@
         {/snippet}
         {#if f.secret}
           <SecretRefInput
+            accepts={['text']}
             value={credential(f.prop)}
             label={f.label}
             onchange={(v) => setCredential(value, f.prop, v)}
