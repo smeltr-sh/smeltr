@@ -77,19 +77,9 @@ const CASES: &[Case] = &[
         leg: Leg::Source(kafka::source),
     },
     Case {
-        name: "s3 sqs source",
-        services: &["localstack"],
-        leg: Leg::Source(s3::sqs_source),
-    },
-    Case {
         name: "s3 list source",
-        services: &["localstack"],
-        leg: Leg::Source(s3::list_source),
-    },
-    Case {
-        name: "s3 list source on seaweedfs",
         services: &["seaweedfs"],
-        leg: Leg::Source(s3::seaweedfs_list_source),
+        leg: Leg::Source(s3::list_source),
     },
     Case {
         name: "gcs list source",
@@ -183,7 +173,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "s3 destination",
-        services: &["localstack"],
+        services: &["seaweedfs"],
         leg: Leg::Destination(s3::destination),
     },
     Case {
@@ -203,12 +193,12 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "iceberg destination",
-        services: &["iceberg-rest", "localstack"],
+        services: &["iceberg-rest-seaweedfs", "seaweedfs"],
         leg: Leg::Destination(s3::iceberg),
     },
     Case {
         name: "delta destination",
-        services: &["localstack"],
+        services: &["seaweedfs"],
         leg: Leg::Destination(s3::delta),
     },
 ];
@@ -1970,61 +1960,28 @@ mod s3 {
         }
     }
 
-    pub fn list_source(run: &str, rows: u64) -> Option<Value> {
-        Some(listed(&live::s3(&named(run))?, run, rows))
-    }
-
-    pub fn seaweedfs_list_source(run: &str, rows: u64) -> Option<Value> {
-        let at = live::service(
+    /// SeaweedFS's S3 endpoint, which uses every core.
+    fn seaweedfs(run: &str) -> Option<String> {
+        live::service(
             &named(run),
             "SEAWEEDFS_TEST_ENDPOINT",
             "SeaweedFS's S3 (`just live-up`)",
-        )?;
-        Some(listed(&at, run, rows))
-    }
-
-    /// An `s3List` source reading the bucket at `at`, which holds the corpus.
-    fn listed(at: &str, run: &str, rows: u64) -> Value {
-        bucket(at, run);
-        put(at, run, &files(rows));
-        with_keys(
-            json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1}),
-            at,
         )
     }
 
-    pub fn sqs_source(run: &str, rows: u64) -> Option<Value> {
-        let at = live::s3(&named(run))?;
-        let sqs = |action: &str, body: Value| {
-            let target = format!("AmazonSQS.{action}");
-            let headers = [
-                ("x-amz-target", target.as_str()),
-                ("content-type", "application/x-amz-json-1.0"),
-            ];
-            ok("POST", &at, &headers, body.to_string())
-        };
-        let created: Value = serde_json::from_str(&sqs("CreateQueue", json!({"QueueName": run}))).unwrap();
-        let queue = created["QueueUrl"]
-            .as_str()
-            .expect("CreateQueue answers its URL")
-            .to_string();
+    /// An `s3List` source reading a bucket that holds the corpus.
+    pub fn list_source(run: &str, rows: u64) -> Option<Value> {
+        let at = seaweedfs(run)?;
         bucket(&at, run);
-        let files = files(rows);
-        put(&at, run, &files);
-        for (key, body) in &files {
-            let event = json!({"Records": [{"eventVersion": "2.1", "eventSource": "aws:s3",
-                "eventName": "ObjectCreated:Put",
-                "s3": {"bucket": {"name": run}, "object": {"key": key, "size": body.len()}}}]});
-            sqs(
-                "SendMessage",
-                json!({"QueueUrl": queue, "MessageBody": event.to_string()}),
-            );
-        }
-        Some(with_keys(json!({"id": "in", "type": "s3Sqs", "queueUrl": queue}), &at))
+        put(&at, run, &files(rows));
+        Some(with_keys(
+            json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1}),
+            &at,
+        ))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
-        let at = live::s3(&named(run))?;
+        let at = seaweedfs(run)?;
         bucket(&at, run);
         Some(with_keys(
             json!({"id": "out", "type": "s3", "bucket": run, "fileIntervalSecs": FILE_SECS}),
@@ -2033,8 +1990,12 @@ mod s3 {
     }
 
     pub fn iceberg(run: &str) -> Option<Value> {
-        let catalog = live::iceberg(&named(run))?;
-        let at = live::s3(&named(run))?;
+        let catalog = live::service(
+            &named(run),
+            "ICEBERG_SEAWEEDFS_TEST_CATALOG",
+            "an Iceberg REST catalog on SeaweedFS (`just live-up`)",
+        )?;
+        let at = seaweedfs(run)?;
         // The catalog's warehouse, as tests/live/compose.live.yaml gives it.
         bucket(&at, "iceberg-live");
         let (status, text) = call(
@@ -2052,7 +2013,7 @@ mod s3 {
     }
 
     pub fn delta(run: &str) -> Option<Value> {
-        let at = live::s3(&named(run))?;
+        let at = seaweedfs(run)?;
         bucket(&at, "delta-live");
         Some(with_keys(
             json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),

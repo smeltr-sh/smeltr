@@ -191,6 +191,27 @@ services:
       timeout: 5s
       retries: 60
 
+  # A second `iceberg-rest` catalog for `just connector-speed`, keeping its tables in SeaweedFS's S3.
+  iceberg-rest-seaweedfs:
+    image: apache/iceberg-rest-fixture:1.9.2
+    ports:
+      - "8182:8181"
+    environment:
+      CATALOG_URI: jdbc:sqlite:file:/tmp/iceberg-catalog.db?journal_mode=WAL
+      CATALOG_WAREHOUSE: s3://iceberg-live/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_REGION: us-east-1
+    depends_on: [seaweedfs]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
   # A schema registry, for Kafka's Avro: Apicurio, kept in memory, answering Confluent's API under
   # /apis/ccompat/v7. A new container starts empty.
   schema-registry:
