@@ -1371,9 +1371,7 @@ fn live_s3_fuzz() {
         &endpoint,
         |d| {
             let bucket = unique("smeltr-fuzz");
-            ureq::put(format!("{endpoint}/{bucket}"))
-                .send_empty()
-                .expect("bucket made");
+            live::bucket(&endpoint, &bucket);
             d.insert("bucket".into(), json!(bucket));
         },
         |d| {

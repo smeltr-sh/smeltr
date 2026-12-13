@@ -27,7 +27,21 @@ pub fn s3(test_name: &str) -> Option<String> {
     service(test_name, "S3_TEST_ENDPOINT", "an S3 emulator (`just live-up`)")
 }
 
-/// The base URL of a live Iceberg REST catalog keeping its tables in the S3 emulator, or `None` to skip this test.
+/// The address of SeaweedFS's S3 endpoint, which uses every core, or `None` to skip this test.
+pub fn seaweedfs(test_name: &str) -> Option<String> {
+    service(test_name, "SEAWEEDFS_TEST_ENDPOINT", "SeaweedFS's S3 (`just live-up`)")
+}
+
+/// Makes `bucket` at the S3 endpoint `s3`. A conflict, which means the bucket exists already, counts as success; any
+/// other failure panics.
+pub fn bucket(s3: &str, bucket: &str) {
+    match ureq::put(format!("{s3}/{bucket}")).send_empty() {
+        Ok(_) | Err(ureq::Error::StatusCode(409)) => {}
+        Err(e) => panic!("could not make bucket {bucket}: {e}"),
+    }
+}
+
+/// The base URL of a live Iceberg REST catalog keeping its tables in SeaweedFS, or `None` to skip this test.
 pub fn iceberg(test_name: &str) -> Option<String> {
     service(
         test_name,

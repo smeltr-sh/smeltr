@@ -5,12 +5,15 @@
 name: smeltr
 
 services:
+  # Two brokers, so a source reads its partitions from more than one. They share one network namespace, so each
+  # reaches the other, and the controller, over loopback at the address it gives clients.
   kafka:
     # KRaft: no ZooKeeper.
     image: apache/kafka:3.9.0
     ports:
       - "19092:19092"
-    environment:
+      - "19093:19093"
+    environment: &kafka
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093
@@ -34,6 +37,26 @@ services:
       # the first commit is refused with NOT_COORDINATOR.
       test:
         ["CMD-SHELL", "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:19092 --describe --group smeltr-ready 2>&1 | grep -q 'does not exist'"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-2:
+    image: apache/kafka:3.9.0
+    network_mode: "service:kafka"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      <<: *kafka
+      KAFKA_NODE_ID: 2
+      KAFKA_PROCESS_ROLES: broker
+      KAFKA_LISTENERS: PLAINTEXT://:19093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:19093
+    healthcheck:
+      # Ready once the controller has it among the brokers it places partitions on.
+      test:
+        ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 | grep -q 'localhost:19093 (id: 2'"]
       interval: 5s
       timeout: 10s
       retries: 20
@@ -167,7 +190,7 @@ services:
       timeout: 5s
       retries: 30
 
-  # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in LocalStack's S3 under the bucket
+  # An Iceberg REST catalog: Apache Iceberg's own test fixture, keeping its tables in SeaweedFS's S3 under the bucket
   # iceberg-live, which the test makes. Its catalog is a SQLite file in the container, so a new container starts
   # empty. In memory, each connection the catalog reopens after a failed commit would see an empty database. Its
   # journal is WAL, so writers committing at once are not refused as busy.
@@ -179,12 +202,12 @@ services:
       CATALOG_URI: jdbc:sqlite:file:/tmp/iceberg-catalog.db?journal_mode=WAL
       CATALOG_WAREHOUSE: s3://iceberg-live/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
-      CATALOG_S3_ENDPOINT: http://localstack:4566
+      CATALOG_S3_ENDPOINT: http://seaweedfs:8333
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
-    depends_on: [localstack]
+    depends_on: [seaweedfs]
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config || exit 1"]
       interval: 2s
