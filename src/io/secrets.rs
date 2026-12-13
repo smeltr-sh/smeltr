@@ -6,7 +6,7 @@ use crate::io::settings::{SecretRef, Tls};
 #[derive(Clone, Debug)]
 pub struct NamedSecret {
     pub reference: SecretRef,
-    /// The connector that names it, e.g. `destination "out"`.
+    /// The connector that names the secret, e.g. `destination "out"`.
     pub owner: String,
     /// What to say when it is missing, e.g. `source "in": credentials`.
     pub what: String,
@@ -21,9 +21,9 @@ pub struct NamedCertificate {
     pub(crate) what: String,
 }
 
-/// The value without the whitespace around it, which a pasted credential brings and no service takes. One that is
-/// empty then counts as unset, matching `startup_config`: that is what an unset docker-compose variable expands to,
-/// and an empty credential authenticates as nobody.
+/// Returns `read` without the whitespace around it, which a pasted credential brings, or `None` when `read` is `None`
+/// or is then empty. An empty value counts as unset, matching `startup_config`: an unset docker-compose variable
+/// expands to it, and an empty credential authenticates as nobody.
 fn usable(read: Option<&str>) -> Option<String> {
     read.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
 }
@@ -145,8 +145,9 @@ impl HeldSecrets {
         self.stored.keys().cloned().chain(certificates).collect()
     }
 
-    /// The value, trimmed, or `None` when this worker cannot obtain it. A leader-stored reference matches one version
-    /// and no other: a bundle quoting version 7 runs on version 7, never on whatever arrived since.
+    /// The value without the whitespace around it, or `None` when this worker cannot obtain it. A leader-stored
+    /// reference matches one version and no other: a bundle quoting version 7 runs on version 7, never on whatever
+    /// arrived since.
     pub fn value(&self, reference: &SecretRef) -> Option<String> {
         match reference {
             SecretRef::WorkerLocal(var) => usable(std::env::var(var).ok().as_deref()),

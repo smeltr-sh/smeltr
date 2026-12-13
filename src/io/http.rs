@@ -1371,8 +1371,8 @@ mod tests {
         assert_eq!(*seen.lock(), ["token-1", "token-2", "token-1", "token-2"]);
     }
 
-    /// A refused sign-in refuses every row its request carried, each as a refused sign-in, so egress names the
-    /// credentials beside each.
+    /// A request whose sign-in was refused rejects each of its rows as `SignInRefused`, so egress names the credentials
+    /// beside each.
     #[test]
     fn a_refused_sign_in_refuses_each_row_as_one() {
         let mut round = Round::new(Duration::from_secs(1), Arc::from("out"), Arc::default());

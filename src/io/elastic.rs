@@ -334,8 +334,9 @@ impl Protocol for Elastic {
 }
 
 /// The `Authorization` header value the destination's credential stands for: the credential as it is when it names
-/// its scheme (`ApiKey <base64>`, `Basic <base64>`), and `ApiKey <credential>` when it is the bare key Elasticsearch
-/// hands out, encoded first when it is that key's `id:api_key`, which an encoded key never holds a colon of.
+/// its scheme (`ApiKey <base64>`, `Basic <base64>`), and `ApiKey <credential>` when it is the encoded key Elasticsearch
+/// hands out. A credential holding a colon is the key's `id:api_key` pair, which is encoded first: an encoded key never
+/// holds a colon.
 fn authorization(credential: String) -> String {
     if credential.contains(' ') {
         credential
@@ -430,7 +431,7 @@ mod tests {
         assert_eq!(
             authorization("VuaCfGcBCdbkQm-e5aOx:ui2lp2axTNmsyakw9tvNnw".into()),
             "ApiKey VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw==",
-            "the id and key apart are the encoded key"
+            "an `id:api_key` pair is sent as its encoded key"
         );
         assert_eq!(authorization("ApiKey abc".into()), "ApiKey abc");
         assert_eq!(authorization("Basic dXNlcjpwYXNz".into()), "Basic dXNlcjpwYXNz");

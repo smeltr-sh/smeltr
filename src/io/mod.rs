@@ -262,8 +262,8 @@ enum IoErrorKind {
     /// The destination examined this record and refused it. Never retried; the destination's answer to `Refused`
     /// decides.
     Rejected,
-    /// The service refused the credentials the request was sent with: a rejection, since it answers alike until they
-    /// change, which egress tells with the secrets the destination signs in with.
+    /// The service refused the credentials the request was sent with. It is a rejection, because the service gives the
+    /// same answer until the credentials change, and egress names the secrets the destination signs in with.
     SignInRefused,
     /// The answer was larger than the worker holds. The same request draws the same answer, so it is never sent again
     /// whole: a batch is split, and one record is refused.
@@ -384,7 +384,7 @@ fn held(
 ) -> Result<String, IoError> {
     secrets.value(reference).ok_or_else(|| {
         IoError::transient(format!(
-            "{what} takes its `{name}` from {}, which this worker does not have",
+            "{what} takes its `{name}` from {}, which this worker does not have, or whose value is blank",
             reference.describe()
         ))
     })
@@ -1008,8 +1008,8 @@ pub enum RejectionKind {
     /// The destination refused it: its group's `Refused` answer takes it.
     #[default]
     Refused,
-    /// The destination refused the credentials it was sent with, so it refused every record of the request: its
-    /// group's `Refused` answer takes it.
+    /// The destination refused the credentials it was sent with, so every record of the request was refused: its group's
+    /// `Refused` answer takes it.
     SignInRefused,
     /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
     TooLarge,

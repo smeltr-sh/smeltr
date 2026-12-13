@@ -658,7 +658,7 @@ impl TopologyConfig {
             .filter(|s| held.value(&s.reference).is_none())
             .map(|s| {
                 format!(
-                    "{} names {}, which this worker does not have",
+                    "{} names {}, which this worker does not have, or whose value is blank",
                     s.what,
                     s.reference.describe()
                 )

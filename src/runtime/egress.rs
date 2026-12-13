@@ -183,17 +183,22 @@ struct Queue {
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
     refusals: OnceLock<Arc<RefusalRing>>,
-    /// The credentials the destination signs in with. See [`Egress::signing_in_with`].
+    /// The credentials the destination signs in with. Empty when the destination names none. See
+    /// [`Egress::signing_in_with`].
     signs_in: OnceLock<String>,
     /// The deployment is stopping. See [`Egress::finish`].
     finishing: AtomicBool,
 }
 
 impl Queue {
-    /// `why`, and where the service refused the credentials, which ones it was sent.
+    /// Returns `why`, followed by the credentials the destination signed in with when `sign_in_refused` and it names
+    /// any.
     fn told(&self, why: &str, sign_in_refused: bool) -> String {
         match self.signs_in.get().filter(|c| sign_in_refused && !c.is_empty()) {
-            Some(credentials) => format!("{why}. It signed in with {credentials}"),
+            Some(credentials) => format!(
+                "{}. The destination signed in with {credentials}",
+                why.trim_end_matches('.')
+            ),
             None => why.to_string(),
         }
     }
@@ -389,8 +394,9 @@ impl Egress {
         self
     }
 
-    /// Name `credentials` in what the destination says when its service refuses them: which secret, at which version,
-    /// it signed in with, which the service's own answer cannot say.
+    /// Sets the credentials named in the stall log line and in the reason of a record refused when the service refuses
+    /// the sign-in: the secrets and versions the destination signed in with, which the service's answer cannot say. A
+    /// second call changes nothing.
     pub(crate) fn signing_in_with(self, credentials: String) -> Egress {
         let _ = self.queue.signs_in.set(credentials);
         self
@@ -1425,7 +1431,7 @@ mod tests {
         assert_eq!(bank.borrowed(), 16, "the unit took what the sender left");
     }
 
-    /// Only a refusal of the credentials names them, and only where the destination signs in with any.
+    /// Only a refusal of the credentials names them, and only when the destination signs in with any.
     #[test]
     fn a_refused_sign_in_names_the_secrets_it_was_sent() {
         let bank = MemoryBank::new(100);
@@ -1436,7 +1442,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             q.told("HTTP 401", true),
-            "HTTP 401. It signed in with the stored secret \"es-auth\" at version 3"
+            "HTTP 401. The destination signed in with the stored secret \"es-auth\" at version 3"
+        );
+        assert_eq!(
+            q.told("denied.", true),
+            "denied. The destination signed in with the stored secret \"es-auth\" at version 3",
+            "one period between them"
         );
         assert_eq!(q.told("HTTP 400", false), "HTTP 400");
         let unsigned = queue(100, &bank, 0);
