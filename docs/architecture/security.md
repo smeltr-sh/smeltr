@@ -342,7 +342,11 @@ sealed in the leader's store and the bundle holds a name and a version. The
 version is exact: a deployment runs the version its bundle quotes or does not
 run, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
-back; an admin may ask whether a candidate matches, bounded and logged. The
+back; an admin may ask whether a candidate matches, bounded and logged. Each
+version keeps its format beside it -- text, a private key or a service
+account's key -- read from the value as it is stored, so a field offers only
+the secrets that fit it and listing them opens nothing. A value stored before
+its format was read fits every field. The
 secrets encryption key's default place is outside the data directory, so one
 backup cannot carry both. A key given another place belongs outside the data
 directory too; the leader does not check.
