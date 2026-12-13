@@ -1845,10 +1845,33 @@ fn named(run: &str) -> String {
 mod kafka {
     use super::*;
     use rdkafka::ClientConfig;
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::client::DefaultClientContext;
     use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+
+    /// The partitions of the topic a source reads: a source fills from each partition on one thread at a time, so
+    /// fewer partitions than threads leaves threads waiting.
+    fn partitions() -> i32 {
+        std::env::var("KAFKA_PARTITIONS").map_or(1, |p| p.parse().expect("KAFKA_PARTITIONS is a number"))
+    }
 
     pub fn source(run: &str, rows: u64) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .create()
+            .expect("a Kafka admin client");
+        let topic = NewTopic::new(run, partitions(), TopicReplication::Fixed(1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for made in runtime
+            .block_on(admin.create_topics([&topic], &AdminOptions::new()))
+            .expect("the broker answers")
+        {
+            made.expect("the topic is made");
+        }
         let producer: BaseProducer = ClientConfig::new()
             .set("bootstrap.servers", &brokers)
             .set("linger.ms", "20")
