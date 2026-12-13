@@ -335,3 +335,23 @@ test('a move the leader cannot preview says why in place of its rows', async ({
   await expect(dialog.locator('.exception')).toHaveCount(1);
   await expect(dialog.getByText('Loading…')).toBeHidden();
 });
+
+/** Long enough for a poll that waits as it should to read once, and one that does not to read many times. */
+const POLL_WATCHED_MS = 3_000;
+
+test('a page whose readings are refused asks again no sooner than a fresh one would', async ({
+  admin,
+  leader,
+}) => {
+  // A name git refuses, so every read on it is refused.
+  await admin.evaluate(() => localStorage.setItem('smeltr-branch', 'Hello world'));
+  let reads = 0;
+  admin.on('request', (r) => {
+    if (r.url().includes('/api/map/measurements')) reads++;
+  });
+  await goto(admin, leader, '#/build/sources');
+  await admin.reload();
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  await admin.waitForTimeout(POLL_WATCHED_MS);
+  expect(reads).toBeLessThanOrEqual(2);
+});
