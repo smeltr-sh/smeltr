@@ -19,6 +19,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { float } from './float';
+  import { reported } from './errors.svelte';
 
   let {
     open = $bindable(false),
@@ -42,8 +43,8 @@
     compact?: boolean;
     title?: string;
     ariaLabel?: string;
-    /** Run when the panel opens, for a caller that reads its choices fresh. */
-    onopen?: () => void;
+    /** Run when the panel opens, for a caller that reads its choices fresh. A failed read is reported. */
+    onopen?: () => unknown;
     face: Snippet;
     children: Snippet;
   } = $props();
@@ -54,7 +55,7 @@
 
   function toggle() {
     open = !open;
-    if (open) onopen?.();
+    if (open) void Promise.resolve(onopen?.()).catch(reported);
   }
 
   $effect(() => {

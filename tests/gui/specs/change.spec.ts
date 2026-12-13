@@ -877,3 +877,22 @@ test('a session that ends on a branch sends the person to sign in, and nothing o
   await admin.waitForTimeout(SETTLED_MS);
   expect(threw).toEqual([]);
 });
+
+test('a session that ends before the branch list opens sends the person to sign in, and nothing on the page throws', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/lookups');
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+
+  // The session ends as the list is asked for, so no other read notices it first.
+  await admin.route('**/api/branches', async (route) => {
+    await admin.context().clearCookies();
+    await route.continue({ headers: { ...route.request().headers(), cookie: '' } });
+  });
+  await admin.getByRole('button', { name: /^Branch: / }).click();
+  await expect(admin.getByRole('heading', { name: 'Sign in to smeltr' })).toBeVisible();
+  await admin.waitForTimeout(SETTLED_MS);
+  expect(threw).toEqual([]);
+});
