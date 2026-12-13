@@ -20,8 +20,7 @@
 //! left idle, and one transform thread. The harness and the services share the cores that remain.
 //! `CONNECTOR_THREADS=1,2,4` runs each row on each count of cores, a transform thread for each, so a row that stops
 //! gaining shows what keeps the worker from its cores; the cores left to everything else are those the largest count
-//! leaves. `CONNECTOR_PIN=thread` keeps each transform thread alone on its core and runs the worker's other threads
-//! with the harness. `CONNECTOR_PIN=off` pins nothing: every thread and service shares every core.
+//! leaves.
 #![cfg(target_os = "linux")]
 
 mod certs;
@@ -244,16 +243,17 @@ fn speed() {
         .filter(|c| only.as_deref().is_none_or(|o| c.name.contains(o)))
         .collect();
     let passes: &[Link] = match std::env::var("CONNECTOR_LINK").as_deref() {
-        Ok("bare") => &[Link::Bare],
-        Ok(other) if other != "both" => panic!("CONNECTOR_LINK is bare or both, not {other}"),
-        _ => &[Link::Shaped, Link::Bare],
+        Err(_) | Ok("bare") => &[Link::Bare],
+        Ok("shaped") => &[Link::Shaped],
+        Ok("both") => &[Link::Shaped, Link::Bare],
+        Ok(other) => panic!("CONNECTOR_LINK is bare, shaped or both, not {other}"),
     };
     // Bare again however the run ends: the live tests share these services.
     let _bare = BareAfter;
     let _pinned = Pinned::off(&cores);
     let rows = rows();
     let mut table: Vec<(&str, Link, Row)> = Vec::new();
-    // Each order once, so a host that slows as it warms costs both links alike.
+    // Each order once, so a host that slows as it warms costs each link and thread count alike.
     let forward: Vec<Link> = passes.to_vec();
     let backward: Vec<Link> = passes.iter().rev().copied().collect();
     for (round, order) in [forward, backward].into_iter().enumerate() {
@@ -307,15 +307,6 @@ enum Row {
     Skipped,
     /// At this many transform threads, and why.
     Failed(usize, String),
-}
-
-impl Row {
-    fn measured(&self) -> Option<&Measured> {
-        match self {
-            Row::Measured(m) => Some(m),
-            _ => None,
-        }
-    }
 }
 
 /// What a panic said, as `panic!` formats it.
@@ -445,17 +436,10 @@ impl Measured {
     }
 
     fn row(&self) -> String {
-        let (t, b, p) = self.shares();
         format!(
-            "{:>9.0} rows/s {:>7.1} MB/s  transform {:>4.0}%  {} {:>4.0}%  peer {:>4.0}%  rest {:>4.0}%  cores {:>4.0}%  bound: {}",
+            "{:>9.0} rows/s {:>7.1} MB/s  bound: {}",
             self.rows_per_sec(),
             self.mb_per_sec(),
-            t * 100.0,
-            self.busiest.0,
-            b * 100.0,
-            p * 100.0,
-            self.rest * 100.0,
-            self.cores * 100.0,
             self.bound()
         )
     }
@@ -463,56 +447,23 @@ impl Measured {
 
 fn markdown(table: &[(&str, Link, Row)]) -> String {
     let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | Per thread | MB/s | Transform | Busiest other thread | Peer | Rest | Cores | Bound by |\n\
-         |---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|\n",
+        "| Connector | Link | Threads | rows/s | MB/s | Bound by |\n\
+         |---|---|---:|---:|---:|---|\n",
     );
-    // A row's speed per thread against its fewest threads', on the same link, both rounds averaged: 100% is a
-    // worker that gains all of each core it is given.
-    let mean = |name: &str, link: Link, threads: usize| {
-        let speeds: Vec<f64> = table
-            .iter()
-            .filter_map(|(n, l, r)| {
-                r.measured()
-                    .filter(|m| *n == name && *l == link && m.threads == threads)
-            })
-            .map(Measured::rows_per_sec)
-            .collect();
-        speeds.iter().sum::<f64>() / speeds.len() as f64
-    };
     for (name, link, row) in table {
         match row {
-            Row::Measured(m) => {
-                let (t, b, p) = m.shares();
-                let fewest = table
-                    .iter()
-                    .filter_map(|(n, l, r)| r.measured().filter(|_| n == name && l == link))
-                    .map(|m| m.threads)
-                    .min()
-                    .unwrap();
-                let per_thread = m.rows_per_sec() / m.threads as f64 / (mean(name, *link, fewest) / fewest as f64);
-                out.push_str(&format!(
-                    "| {name} | {} | {} | {:.0} | {:.0}% | {:.1} | {:.0}% | {} {:.0}% | {:.0}% | {:.0}% | {:.0}% | {} |\n",
-                    link.label(),
-                    m.threads,
-                    m.rows_per_sec(),
-                    per_thread * 100.0,
-                    m.mb_per_sec(),
-                    t * 100.0,
-                    m.busiest.0,
-                    b * 100.0,
-                    p * 100.0,
-                    m.rest * 100.0,
-                    m.cores * 100.0,
-                    m.bound()
-                ));
-            }
-            Row::Skipped => out.push_str(&format!(
-                "| {name} | {} | | skipped: no service | | | | | | | | |\n",
-                link.label()
+            Row::Measured(m) => out.push_str(&format!(
+                "| {name} | {} | {} | {:.0} | {:.1} | {} |\n",
+                link.label(),
+                m.threads,
+                m.rows_per_sec(),
+                m.mb_per_sec(),
+                m.bound()
             )),
+            Row::Skipped => out.push_str(&format!("| {name} | {} | | skipped: no service | | |\n", link.label())),
             // One line, so a reason with a pipe or a newline keeps the table's shape.
             Row::Failed(threads, reason) => out.push_str(&format!(
-                "| {name} | {} | {threads} | failed: {} | | | | | | | | |\n",
+                "| {name} | {} | {threads} | failed: {} | | |\n",
                 link.label(),
                 reason.replace('|', "/").replace('\n', " ")
             )),
@@ -621,38 +572,16 @@ fn thread_counts() -> Vec<usize> {
 /// The worker's cores, and the cores the harness and the services share.
 #[derive(Clone)]
 struct Cores {
-    /// One for each transform thread, siblings left idle. The whole worker runs on them, as on a host of that many,
-    /// unless `pin` says how else.
+    /// One core for each transform thread, with its hyperthread sibling left idle. The whole worker runs on these
+    /// cores, as on a host with that many.
     transform: Vec<usize>,
     rest: Vec<usize>,
-    pin: Pin,
-}
-
-/// How `CONNECTOR_PIN` places the worker.
-#[derive(Clone, Copy, PartialEq)]
-enum Pin {
-    /// The whole worker on the transform cores, its threads sharing them as on a host of that many: unset.
-    Worker,
-    /// Each transform thread alone on its core, and the worker's other threads with the harness: `thread`.
-    Thread,
-    /// Nothing pinned: every thread and service shares every core: `off`.
-    Off,
 }
 
 impl Cores {
     /// `threads` transform cores, the first that are online.
     fn of_this_host(threads: usize) -> Cores {
         let mut rest = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
-        let pin = match std::env::var("CONNECTOR_PIN").as_deref() {
-            Err(_) => Pin::Worker,
-            Ok("thread") => Pin::Thread,
-            Ok("off") => Pin::Off,
-            Ok(other) => panic!("CONNECTOR_PIN is thread or off, not {other}"),
-        };
-        if pin == Pin::Off {
-            let transform = (0..threads).collect();
-            return Cores { transform, rest, pin };
-        }
         let mut transform = Vec::new();
         while transform.len() < threads && !rest.is_empty() {
             let core = rest[0];
@@ -666,7 +595,7 @@ impl Cores {
         }
         assert_eq!(transform.len(), threads, "this host has fewer than {threads} cores");
         assert!(!rest.is_empty(), "{threads} transform cores leave nothing for the rest");
-        Cores { transform, rest, pin }
+        Cores { transform, rest }
     }
 
     /// The first `threads` of the transform cores, the rest as they are.
@@ -674,7 +603,6 @@ impl Cores {
         Cores {
             transform: self.transform[..threads].to_vec(),
             rest: self.rest.clone(),
-            pin: self.pin,
         }
     }
 
@@ -905,7 +833,7 @@ fn time_source(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) ->
         json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
     );
     let peer = containers(case.services);
-    worker.warm_up(run, rows, cores, || sink.rows());
+    worker.warm_up(run, rows, || sink.rows());
     let (before, b_rows, b_bytes) = (Usage::now(&worker, &peer), sink.rows(), sink.bytes());
     wait_for(run, rows, || sink.rows(), || {});
     let after = Usage::now(&worker, &peer);
@@ -935,11 +863,11 @@ fn time_destination(run: &str, decl: Value, rows: u64, case: &Case, cores: &Core
     let send = |senders, from, to| Sender::start(&url, &receivers::HTTP, line, &bodies, senders, from, to);
     if files {
         let sender = send(FILE_SENDERS, 0, u64::MAX);
-        worker.warm_up(run, rows, cores, || sender.acked());
+        worker.warm_up(run, rows, || sender.acked());
         return time_commits(run, &worker, &peer, &sender);
     }
     let warm_up = send(SENDERS, 0, warm(rows));
-    worker.warm_up(run, rows, cores, || warm_up.acked());
+    worker.warm_up(run, rows, || warm_up.acked());
     let before = Usage::now(&worker, &peer);
     let sender = send(SENDERS, warm(rows), rows);
     wait_for(run, rows - warm(rows), || sender.acked(), || {});
@@ -1008,7 +936,7 @@ fn time_receiver(run: &str, declare: Receiver, sending: &Sending, rows: u64, lin
             None
         }
     };
-    worker.warm_up(run, rows, cores, || sink.rows());
+    worker.warm_up(run, rows, || sink.rows());
     let (before, b_rows, b_bytes) = (Usage::now(&worker, &peer), sink.rows(), sink.bytes());
     wait_for(run, rows, || sink.rows(), || {});
     let after = Usage::now(&worker, &peer);
@@ -1152,16 +1080,14 @@ impl Smeltr {
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
-        if cores.pin == Pin::Worker {
-            let worker = cores.transform.clone();
-            // SAFETY: between fork and exec it makes one system call, on memory made before the fork.
-            unsafe {
-                command.pre_exec(move || {
-                    set_affinity(0, &worker);
-                    Ok(())
-                })
-            };
-        }
+        let worker = cores.transform.clone();
+        // SAFETY: between fork and exec it makes one system call, on memory made before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                set_affinity(0, &worker);
+                Ok(())
+            })
+        };
         let process = command
             .env("SMELTR_LEADER_ENABLED", "1")
             .env("SMELTR_WORKER_ENABLED", "1")
@@ -1189,13 +1115,7 @@ impl Smeltr {
             process,
             data_dir,
             rest: cores.rest.clone(),
-            // Unpinned, the worker may run on any core, so the Cores column samples all of them.
-            transform: if cores.pin == Pin::Off {
-                &cores.rest
-            } else {
-                &cores.transform
-            }
-            .clone(),
+            transform: cores.transform.clone(),
         }
     }
 
@@ -1206,12 +1126,9 @@ impl Smeltr {
 
     /// Waits until the receiver on `port` takes connections. Its supervisor binds the port before the runtime serves
     /// it, so a sender's first requests may wait in the kernel's queue or be answered busy: both are retried.
-    /// Waits until `count` reaches the warm-up, checking the worker is up and pinning its threads as they start.
-    fn warm_up(&self, run: &str, rows: u64, cores: &Cores, count: impl Fn() -> u64) {
-        wait_for(&format!("{run} warming"), warm(rows), count, || {
-            self.check(run);
-            self.pin(cores)
-        });
+    /// Waits until `count` reaches the warm-up, and fails when the worker refuses the deployment.
+    fn warm_up(&self, run: &str, rows: u64, count: impl Fn() -> u64) {
+        wait_for(&format!("{run} warming"), warm(rows), count, || self.check(run));
     }
 
     fn wait_for_receiver(&self, run: &str, port: u16) {
@@ -1237,17 +1154,6 @@ impl Smeltr {
             std::fs::read(format!("/proc/{child}/environ"))
                 .is_ok_and(|env| env.split(|b| *b == 0).any(|e| e == b"SMELTR_RUNTIME_CHILD=1"))
         })
-    }
-
-    /// Puts each transform thread alone on a core of its own, once they run.
-    fn pin(&self, cores: &Cores) {
-        let Some(pid) = self.runtime().filter(|_| cores.pin == Pin::Thread) else {
-            return;
-        };
-        let transform = threads(pid).into_iter().filter(|t| t.1 == TRANSFORM_THREAD);
-        for ((tid, _, _), &core) in transform.zip(&cores.transform) {
-            set_affinity(tid, &[core]);
-        }
     }
 }
 
@@ -1893,20 +1799,14 @@ const FILE_SECS: u64 = 5;
 /// Records in each file an object source reads: a log file's worth.
 const FILE_ROWS: u64 = 5_000;
 
-/// The corpus as files of lines, each named for its place in it, and gzipped when `CONNECTOR_GZIP` is set.
+/// The corpus as files of lines, each named by its position in the corpus.
 fn files(rows: u64) -> Vec<(String, Vec<u8>)> {
-    let gzip = std::env::var_os("CONNECTOR_GZIP").is_some();
     (0..rows.div_ceil(FILE_ROWS))
         .map(|f| {
             let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
                 .map(|i| line(i) + "\n")
                 .collect();
-            if !gzip {
-                return (format!("{f:06}.ndjson"), lines.into_bytes());
-            }
-            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-            (format!("{f:06}.ndjson.gz"), gz.finish().unwrap())
+            (format!("{f:06}.ndjson"), lines.into_bytes())
         })
         .collect()
 }
