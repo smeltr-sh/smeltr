@@ -58,7 +58,7 @@
 
   /** `undefined` until the list arrives, so a name it does not hold is not offered as missing before then. */
   let certificates: CertificateDto[] | undefined = $state();
-  if (holdsSomewhere('editor'))
+  if (holdsSomewhere('viewer'))
     listCertificates()
       .then((listed) => (certificates = listed))
       .catch(reported);
