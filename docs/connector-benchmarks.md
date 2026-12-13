@@ -77,7 +77,7 @@ rather than measuring a perfect network.
 
 With more than one count in `CONNECTOR_THREADS`, a row fails when its **Of fewest threads** is more than 20% from
 100%. A worker that scales spends the same CPU on each record however many threads it runs. The check stops at the
-first count at which the connector is bound by `peer` or `host`, because from there the service or the harness sets
+first count at which the peer or the harness's cores saturate, because from there the service or the harness sets
 the speed. `just connector-scaling` runs 1, 2, 4 and 8 threads.
 
 ## Not covered

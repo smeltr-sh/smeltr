@@ -332,8 +332,7 @@ fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
         .filter_map(|&(name, link, ref row)| {
             let Row::Measured(m) = row else { return None };
             let share = of_fewest(table, name, link, m);
-            let outside = measured(table, name, link)
-                .any(|o| o.threads <= m.threads && matches!(o.bound().as_str(), "peer" | "host"));
+            let outside = measured(table, name, link).any(|o| o.threads <= m.threads && o.outside());
             ((share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
                 format!(
                     "{name} {}: {} threads give {:.0}% of the records per CPU-second of its fewest threads",
@@ -451,6 +450,11 @@ impl Measured {
 
     fn records_per_cpu_sec(&self) -> f64 {
         self.rows as f64 / self.cpu
+    }
+
+    /// True when the peer or the harness's cores saturated, whether or not the worker did too.
+    fn outside(&self) -> bool {
+        self.shares().2 >= 0.9 || self.rest >= 0.9
     }
 
     fn mb_per_sec(&self) -> f64 {
@@ -2565,6 +2569,11 @@ fn a_row_scales_while_only_the_worker_saturates() {
             cores: 1.0,
         })
     };
+    // `bound` names the transform threads before the peer, and the row is still exempt because the peer saturated.
+    let mut both = at(2, 20.0, 9.0);
+    if let Row::Measured(m) = &mut both {
+        m.transform = 18.0;
+    }
     let table = [
         ("a", Link::Bare, at(1, 10.0, 0.0)),
         ("a", Link::Bare, at(2, 11.0, 0.0)),
@@ -2573,7 +2582,7 @@ fn a_row_scales_while_only_the_worker_saturates() {
         ("a", Link::Bare, at(2, 12.0, 0.0)),
         ("a", Link::Bare, at(4, 12.0, 0.0)),
         ("b", Link::Bare, at(1, 10.0, 0.0)),
-        ("b", Link::Bare, at(2, 20.0, 9.0)),
+        ("b", Link::Bare, both),
         ("b", Link::Bare, at(4, 40.0, 0.0)),
         ("b", Link::Shaped, Row::Skipped),
     ];
