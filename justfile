@@ -619,6 +619,7 @@ check-live: check-all live-tests
 [env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:d0a9e379c0c588befb0e427db17ca9731751d281f32c6cb1a90a1277b680bdad")]
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
 [env("SMELTR_LIVE_TESTS", "required")]
+[env("SMELTR_NO_GUI", "1")]
 live-tests: live-up
     #!/usr/bin/env bash
     # Every line runs, whichever failed before it, so one failure hides no other; the recipe fails at the end.
