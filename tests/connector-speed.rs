@@ -253,7 +253,7 @@ fn speed() {
     let _pinned = Pinned::off(&cores);
     let rows = rows();
     let mut table: Vec<(&str, Link, Row)> = Vec::new();
-    // Each order once, so a host that slows as it warms costs both links alike.
+    // Each order once, so a host that slows as it warms costs each link and thread count alike.
     let forward: Vec<Link> = passes.to_vec();
     let backward: Vec<Link> = passes.iter().rev().copied().collect();
     for (round, order) in [forward, backward].into_iter().enumerate() {
