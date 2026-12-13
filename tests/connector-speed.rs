@@ -273,6 +273,9 @@ fn speed() {
                             Some(time_receiver(&run, declare, sending, rows, link, &at))
                         }
                     }));
+                    if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
+                        println!("{run}: could not remove what the row made: {}", panic_message(&panic));
+                    }
                     let row = match timed {
                         Ok(Some(m)) => Row::Measured(m),
                         Ok(None) => Row::Skipped,
@@ -1865,6 +1868,108 @@ fn syslog_line(i: u64) -> String {
     )
 }
 
+/// Deletes what the row `run` left in `services`, however the row ended. Each service names what it makes for `run`.
+fn remove(services: &[&str], run: &str) {
+    let name = named(run);
+    let table = underscored(run);
+    for service in services {
+        match *service {
+            "kafka" => exec(
+                "kafka",
+                &[
+                    "/opt/kafka/bin/kafka-topics.sh",
+                    "--bootstrap-server",
+                    "localhost:19092",
+                    "--delete",
+                    "--if-exists",
+                    "--topic",
+                    run,
+                ],
+                b"",
+            ),
+            "seaweedfs" => {
+                if let Some(at) = live::seaweedfs(&name) {
+                    call("DELETE", &format!("{at}/{run}"), &[], "");
+                }
+            }
+            "iceberg-rest" => {
+                if let Some(catalog) = live::iceberg(&name) {
+                    let url = format!("{catalog}/v1/namespaces/connector_speed/tables/{table}?purgeRequested=true");
+                    call("DELETE", &url, &[], "");
+                }
+            }
+            "fake-gcs" => {
+                if let Some(at) = live::gcs(&name) {
+                    gcs::remove(&at, run);
+                }
+            }
+            "pubsub" => {
+                if let Some(pubsub) = live::pubsub(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{pubsub}/v1/projects/smeltr/subscriptions/{run}"),
+                        &[],
+                        "",
+                    );
+                    call("DELETE", &format!("{pubsub}/v1/projects/smeltr/topics/{run}"), &[], "");
+                }
+            }
+            "azurite" => {
+                if let Some(at) = live::azure(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{at}/{run}?restype=container&{}", azure::SAS),
+                        &[],
+                        "",
+                    );
+                }
+                if let Some(queues) = live::azure_queue(&name) {
+                    call("DELETE", &format!("{queues}/{run}?{}", azure::SAS), &[], "");
+                }
+            }
+            "sftp" => exec("sftp", &["rm", "-rf", &format!("/home/smeltr/upload/{run}")], b""),
+            "postgres" => exec(
+                "postgres",
+                &[
+                    "psql",
+                    "-q",
+                    "-U",
+                    "smeltr",
+                    "-d",
+                    "smeltr",
+                    "-c",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            client @ ("mysql" | "mariadb") => exec(
+                client,
+                &[
+                    client,
+                    "-usmeltr",
+                    "-psmeltr-live-1",
+                    "smeltr",
+                    "-e",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            "elasticsearch" => {
+                if let Some(url) = live::elastic(&name) {
+                    call("DELETE", &format!("{url}/{run}"), &[], "");
+                }
+            }
+            "splunk" => {
+                if let Some(splunk) = live::splunk(&name) {
+                    let url = format!("{}/services/data/indexes/{run}", splunk.api);
+                    call("DELETE", &url, &[("authorization", &splunk::admin(&splunk))], "");
+                }
+            }
+            other => panic!("no cleanup for {other}: add an arm to `remove`"),
+        }
+    }
+}
+
 /// The test's own name for a skip message.
 fn named(run: &str) -> String {
     format!("connector-speed {run}")
@@ -2054,9 +2159,9 @@ mod s3 {
 
     pub fn delta(run: &str) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        live::bucket(&at, "delta-live");
+        live::bucket(&at, run);
         Some(with_keys(
-            json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),
+            json!({"id": "out", "type": "delta", "location": format!("s3://{run}/table"),
                    "fileIntervalSecs": FILE_SECS}),
             &at,
         ))
@@ -2075,6 +2180,27 @@ mod gcs {
             &[("content-type", "application/json")],
             json!({"name": bucket}).to_string(),
         );
+    }
+
+    /// Deletes the objects in `bucket`, then `bucket`, because the emulator deletes only an empty bucket.
+    pub fn remove(at: &str, bucket: &str) {
+        loop {
+            let (_, listed) = call("GET", &format!("{at}/storage/v1/b/{bucket}/o"), &[], "");
+            let listed: Value = serde_json::from_str(&listed).unwrap_or_default();
+            let Some(objects) = listed["items"].as_array().filter(|o| !o.is_empty()) else {
+                break;
+            };
+            for object in objects {
+                let key = object["name"].as_str().expect("an object's name");
+                ok(
+                    "DELETE",
+                    &format!("{at}/storage/v1/b/{bucket}/o/{}", smeltr::io::http::percent_encode(key)),
+                    &[],
+                    "",
+                );
+            }
+        }
+        call("DELETE", &format!("{at}/storage/v1/b/{bucket}"), &[], "");
     }
 
     fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
@@ -2391,19 +2517,45 @@ mod splunk {
     /// `TOKEN` as the HTTP destination presents it.
     pub const AUTHORIZATION: &str = "Splunk 00000000-0000-0000-0000-000000000001";
 
+    /// Returns the `Authorization` header value for Splunk's management API.
+    pub fn admin(splunk: &live::Splunk) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(&splunk.auth)
+        )
+    }
+
+    /// Makes the index named `run`, which the row writes to and `remove` deletes. Panics if the management API refuses.
+    fn index(splunk: &live::Splunk, run: &str) {
+        let admin = admin(splunk);
+        let headers = [
+            ("authorization", admin.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        ok(
+            "POST",
+            &format!("{}/services/data/indexes", splunk.api),
+            &headers,
+            format!("name={run}"),
+        );
+    }
+
     pub fn hec(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(
             json!({"id": "out", "type": "splunkHec", "url": splunk.hec, "token": "SM_HEC_TOKEN",
-                    "acknowledgement": "receipt", "index": "main"}),
+                    "acknowledgement": "receipt", "index": run}),
         )
     }
 
     /// The HTTP destination, posting lines to HEC's raw endpoint.
     pub fn http(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(json!({"id": "out", "type": "http",
-                    "url": format!("{}/services/collector/raw?index=main&sourcetype=connector:speed", splunk.hec),
+                    "url": format!("{}/services/collector/raw?index={run}&sourcetype=connector:speed", splunk.hec),
                     "credentials": {"Authorization": "SM_HEC_AUTH"}}))
     }
 }
