@@ -17,6 +17,10 @@
           {
             "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
             "prs": [1495]
+          },
+          {
+            "text": "Credentials that start or end with a space or a line break: 1.4.1 sends them without those, so the service refuses the sign-in. Change the credential.",
+            "prs": [1532]
           }
         ]
       },
@@ -34,6 +38,18 @@
           {
             "text": "A table an Iceberg destination creates names its partition fields without the characters a folder name would percent-encode: `day(@timestamp)` writes to `timestamp_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`. A table that exists keeps its partition field names. To name them yourself, leave `partition by` empty and add the partition fields to the table with your query engine.",
             "prs": [1494]
+          },
+          {
+            "text": "A source's or destination's credential is now used without the spaces and line breaks at its start and end, passwords included. A value pasted with its file's last line break now works. A value that is only spaces counts as missing, and the deploy is refused naming it. Before, only a receiver's tokens were trimmed.",
+            "prs": [1532]
+          },
+          {
+            "text": "An Elasticsearch destination's API key can now be the `id:api_key` pair as well as the encoded key. A Splunk destination's HEC token can now start with `Splunk `.",
+            "prs": [1532]
+          },
+          {
+            "text": "When a destination's service refuses its credentials, the error and each refused record now name the secret and version the destination signed in with.",
+            "prs": [1532]
           }
         ]
       },
