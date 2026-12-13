@@ -1169,7 +1169,7 @@ pub const SECRETS: &[(&str, &str)] = &[
     ("SM_HEC_TOKEN", splunk::TOKEN),
     ("SM_HEC_AUTH", splunk::AUTHORIZATION),
     ("SM_ENTRA_SECRET", engines::entra::SECRET),
-    ("SM_EH_CONNECTION", event_hubs::CONNECTION_STRING),
+    ("SM_EH_CONNECTION", live::EVENT_HUBS_CONNECTION_STRING),
 ];
 
 /// What the sender presents to the receiver.
@@ -1932,10 +1932,6 @@ mod event_hubs {
     use super::*;
     use rdkafka::ClientConfig;
 
-    /// The emulator's published connection string, the same on every install.
-    pub const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
-SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
-
     /// The hub every run uses, and the consumer group that reads it (`tests/fixtures/event-hubs-emulator.json`). The
     /// emulator creates only the hubs in that file.
     const HUB: &str = "smeltr-speed";
@@ -1951,7 +1947,7 @@ SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
                 .set("security.protocol", "SASL_PLAINTEXT")
                 .set("sasl.mechanism", "PLAIN")
                 .set("sasl.username", "$ConnectionString")
-                .set("sasl.password", CONNECTION_STRING),
+                .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING),
             HUB,
             rows,
         );
@@ -1973,7 +1969,7 @@ SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
 
 /// The OTLP destination, sending logs to an OpenTelemetry Collector that discards them.
 fn otlp(run: &str) -> Option<Value> {
-    let collector = live::collector(&named(run))?;
+    let collector = live::otel_collector_endpoint(&named(run))?;
     Some(json!({"id": "out", "type": "otlp", "url": collector}))
 }
 

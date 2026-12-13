@@ -148,7 +148,7 @@ pub fn splunk(test_name: &str) -> Option<Splunk> {
 }
 
 /// The OTLP/HTTP address of a running OpenTelemetry Collector (`just live-up`), or `None` to skip this test.
-pub fn collector(test_name: &str) -> Option<String> {
+pub fn otel_collector_endpoint(test_name: &str) -> Option<String> {
     service(
         test_name,
         "OTEL_COLLECTOR_TEST_ENDPOINT",
@@ -260,6 +260,10 @@ pub fn service(test_name: &str, name: &str, what: &str) -> Option<String> {
 pub fn required() -> bool {
     std::env::var("SMELTR_LIVE_TESTS").is_ok_and(|v| v == "required")
 }
+
+/// The Event Hubs emulator's published connection string, the same on every install.
+pub const EVENT_HUBS_CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
+SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
 
 /// The Kafka endpoint of a live Event Hubs emulator, or `None` to skip this test.
 pub fn event_hubs(test_name: &str) -> Option<String> {
