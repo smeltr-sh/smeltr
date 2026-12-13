@@ -436,7 +436,7 @@ struct Measured {
     cpu: f64,
     /// The worker's busiest other thread, and its CPU seconds.
     busiest: (String, f64),
-    /// CPU seconds of the peer's processes.
+    /// CPU seconds of the peer's busiest thread.
     peer: f64,
     /// How busy the cores everything but the transform shares were, the harness's own work included: near 100%, the
     /// host, not the worker, set the row's speed.
@@ -624,6 +624,29 @@ fn containers_cpu(ids: &[String]) -> f64 {
         .sum()
 }
 
+/// Returns every thread in the service's containers, each with the CPU seconds it has used.
+fn containers_threads(ids: &[String]) -> Vec<(i32, f64)> {
+    // The cgroups `containers_cpu` reads: v2 under systemd, and v1 when there is no v2.
+    let tids = |id: &String| {
+        std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/docker-{id}.scope/cgroup.threads"))
+            .or_else(|_| std::fs::read_to_string(format!("/sys/fs/cgroup/cpuacct/docker/{id}/tasks")))
+            .unwrap_or_else(|_| panic!("no cgroup for container {id}: run Docker Engine on this machine"))
+    };
+    (ids.iter())
+        .flat_map(|id| tids(id).lines().filter_map(|t| t.parse().ok()).collect::<Vec<i32>>())
+        // `/proc/{tid}/stat` would give the whole process's CPU for the thread that leads it.
+        .map(|tid| (tid, stat_cpu(&format!("{tid}/task/{tid}"))))
+        .collect()
+}
+
+/// Returns the most CPU seconds any thread in `now` used since `before`, or 0 when `now` is empty; a thread missing
+/// from `before` counts all the CPU seconds it has used.
+fn busiest_since(before: &[(i32, f64)], now: &[(i32, f64)]) -> f64 {
+    (now.iter())
+        .map(|&(tid, cpu)| cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.1))
+        .fold(0.0, f64::max)
+}
+
 /// Transform threads each row runs at, from `CONNECTOR_THREADS`.
 fn thread_counts() -> Vec<usize> {
     std::env::var("CONNECTOR_THREADS").map_or(vec![1], |t| {
@@ -766,7 +789,7 @@ struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
     cpu: f64,
-    peer: f64,
+    peer: Vec<(i32, f64)>,
     /// Seconds the cores everything but the transform shares have been idle, together.
     rest_idle: f64,
     rest_cores: usize,
@@ -781,7 +804,7 @@ impl Usage {
             at: Instant::now(),
             threads: worker.runtime().map(threads).unwrap_or_default(),
             cpu: worker.runtime().map_or(0.0, |pid| stat_cpu(&pid.to_string())),
-            peer: containers_cpu(peer),
+            peer: containers_threads(peer),
             rest_idle: idle(&worker.rest),
             rest_cores: worker.rest.len(),
             transform_idle: idle(&worker.transform),
@@ -813,7 +836,7 @@ impl Usage {
             transform,
             cpu: self.cpu - before.cpu,
             busiest,
-            peer: self.peer - before.peer,
+            peer: busiest_since(&before.peer, &self.peer),
             rest: 1.0
                 - (self.rest_idle - before.rest_idle) / (self.at - before.at).as_secs_f64() / self.rest_cores as f64,
             cores: 1.0
@@ -2596,4 +2619,12 @@ fn a_row_scales_while_only_the_worker_saturates() {
         unscaled(&table),
         ["a bare: 4 threads give 77% of the records per CPU-second of its fewest threads"]
     );
+}
+
+/// The peer saturates when its busiest thread does, not when its threads together reach one core.
+#[test]
+fn the_peer_is_its_busiest_thread_since_the_row_began() {
+    let before = [(1, 5.0), (2, 1.0)];
+    assert_eq!(busiest_since(&before, &[(1, 6.0), (2, 3.0), (3, 1.5)]), 2.0);
+    assert_eq!(busiest_since(&before, &[(1, 6.0), (3, 2.5)]), 2.5);
 }

@@ -62,8 +62,8 @@ rather than measuring a perfect network.
 - **records/CPU-s** is records moved for each second of CPU every thread of the worker used. **Of fewest threads** is
   that as a share of the mean, over both rounds, at the same connector's fewest threads on the same link.
 - **Bound by** names what saturated, at nine tenths busy. `transform` is the transform threads, on average; another
-  thread's name is the worker's busiest other thread; and `peer` is the service's containers, as their cgroups count
-  them, health checks included. Each of those is measured against one core. Failing those it says `host` when the
+  thread's name is the worker's busiest other thread; and `peer` is the busiest thread in the service's
+  containers. Each of those is measured against one core. Failing those it says `host` when the
   harness's cores were busy, and `cores` when the cores the worker runs on were. `waits` means none was: the row
   waited on round trips, polls or acknowledgements, which a slower link lengthens.
 - **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
