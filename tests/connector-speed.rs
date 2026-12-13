@@ -1849,11 +1849,9 @@ mod kafka {
     use rdkafka::client::DefaultClientContext;
     use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
-    /// The partitions of the topic a source reads: a source fills from each partition on one thread at a time, so
-    /// fewer partitions than threads leaves threads waiting.
-    fn partitions() -> i32 {
-        std::env::var("KAFKA_PARTITIONS").map_or(1, |p| p.parse().expect("KAFKA_PARTITIONS is a number"))
-    }
+    /// The partitions of the topic a source reads: a source fills from each partition on one thread at a time, so it
+    /// needs more partitions than the most threads a row gives it.
+    const PARTITIONS: i32 = 16;
 
     pub fn source(run: &str, rows: u64) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
@@ -1861,7 +1859,7 @@ mod kafka {
             .set("bootstrap.servers", &brokers)
             .create()
             .expect("a Kafka admin client");
-        let topic = NewTopic::new(run, partitions(), TopicReplication::Fixed(1));
+        let topic = NewTopic::new(run, PARTITIONS, TopicReplication::Fixed(1));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
