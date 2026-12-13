@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
-use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
@@ -495,7 +495,14 @@ impl Round {
         }
         // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
         for doc in group.sent_index.drain(..) {
-            self.rejections.push(Rejection::of(&[], doc, e.message.clone()));
+            self.rejections.push(Rejection {
+                kind: if e.sign_in_refused() {
+                    RejectionKind::SignInRefused
+                } else {
+                    RejectionKind::Refused
+                },
+                ..Rejection::of(&[], doc, e.message.clone())
+            });
         }
         group.pending.clear();
         Ok(())
@@ -1024,7 +1031,8 @@ pub(crate) fn credential(
     secrets: &HeldSecrets,
 ) -> Result<String, IoError> {
     let value = super::held(secrets, reference, what, name)?;
-    // A secret pasted with its trailing newline would fail every request, as no header value.
+    // A header value cannot hold a line break, so one inside the value would fail every request, and only here can
+    // the failure name the secret rather than the request.
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(IoError::transient(format!(
             "{what}'s {name} takes {}, whose value holds a line break or control character",
@@ -1361,5 +1369,28 @@ mod tests {
         assert_eq!(b.post("/x", b"[]", Duration::from_secs(5)).unwrap().status, 204);
         assert_eq!(*refusals.lock(), 1, "only the first refusal replaced the token");
         assert_eq!(*seen.lock(), ["token-1", "token-2", "token-1", "token-2"]);
+    }
+
+    /// A refused sign-in refuses every row its request carried, each as a refused sign-in, so egress names the
+    /// credentials beside each.
+    #[test]
+    fn a_refused_sign_in_refuses_each_row_as_one() {
+        let mut round = Round::new(Duration::from_secs(1), Arc::from("out"), Arc::default());
+        let mut group = Group {
+            route: String::new(),
+            part: 0,
+            pending: vec![(), ()],
+            sent_index: vec![3, 5],
+            bytes: 0,
+        };
+        round
+            .failed("the cluster", &mut group, IoError::of_status(401, "HTTP 401".into()))
+            .unwrap();
+        let refused: Vec<_> = round.rejections.iter().map(|r| (r.doc, r.kind)).collect();
+        assert_eq!(
+            refused,
+            [(3, RejectionKind::SignInRefused), (5, RejectionKind::SignInRefused)]
+        );
+        assert!(group.pending.is_empty());
     }
 }

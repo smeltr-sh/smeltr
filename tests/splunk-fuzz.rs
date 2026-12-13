@@ -69,6 +69,8 @@ const OPTIONS: &[&str] = &[
     "token.leaderStored",
     "token.workerLocal",
     "token.lineBreak",
+    "token.pastedNewline",
+    "token.pastedScheme",
     "index",
     "sourcetype",
     "source",
@@ -1705,10 +1707,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     };
     let c = splunk(&config);
 
-    // A token holding a line break would split the Authorization header: the build refuses it, naming the reference
+    // A token holding a line break inside it would split the Authorization header: the build refuses it, naming the reference
     // and never the value.
     if !names_unheld_token(&draw) && rng.chance(12) {
-        let broken = format!("{TOKEN}\n");
+        let broken = format!("{TOKEN}\n{TOKEN}");
         let (secrets, _) = held(&draw, &broken);
         reached.keep_only(&[]);
         return match build(&config, &secrets) {
@@ -1720,7 +1722,20 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
             Ok(_) => Err(format!("built with a token holding a line break\n{json}")),
         };
     }
-    let (secrets, names_unheld) = held(&draw, TOKEN);
+    // A token pasted with its file's trailing newline, or after the scheme Splunk's examples show it with, is sent as
+    // the token alone.
+    let pasted = match rng.below(12) {
+        0 => {
+            reached.reach("token.pastedNewline");
+            format!("{TOKEN}\n")
+        }
+        1 => {
+            reached.reach("token.pastedScheme");
+            format!("Splunk {TOKEN}")
+        }
+        _ => TOKEN.to_string(),
+    };
+    let (secrets, names_unheld) = held(&draw, &pasted);
     let mut d = match (build(&config, &secrets), names_unheld) {
         (Ok(d), false) => d,
         (Err(e), true) if e.contains(UNSET_VARIABLE) => {
@@ -1833,6 +1848,8 @@ fn live_options() -> Vec<&'static str> {
                     "url.basePath",
                     "token.workerLocal",
                     "token.lineBreak",
+                    "token.pastedNewline",
+                    "token.pastedScheme",
                     "row.placementRefused",
                     "row.filedOther",
                     "row.textLossy",

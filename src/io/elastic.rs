@@ -8,6 +8,7 @@ use super::elastic_nodes::{Nodes, Sniffing};
 use super::http::{self, HttpTransport, Outcome, Protocol, Response, Sent, Transport, Unwritten, push_json_string};
 use super::{Destination, IoError};
 
+use crate::format::bytes_text::BytesForm;
 use crate::format::json::json_string_len;
 use crate::format::json_scan::{Malformed, Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -334,10 +335,12 @@ impl Protocol for Elastic {
 
 /// The `Authorization` header value the destination's credential stands for: the credential as it is when it names
 /// its scheme (`ApiKey <base64>`, `Basic <base64>`), and `ApiKey <credential>` when it is the bare key Elasticsearch
-/// hands out.
+/// hands out, encoded first when it is that key's `id:api_key`, which an encoded key never holds a colon of.
 fn authorization(credential: String) -> String {
     if credential.contains(' ') {
         credential
+    } else if credential.contains(':') {
+        format!("ApiKey {}", BytesForm::Base64.text(credential.as_bytes()))
     } else {
         format!("ApiKey {credential}")
     }
@@ -419,10 +422,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bare_key_is_sent_as_an_api_key_and_a_named_scheme_as_it_is() {
+    fn a_bare_key_or_its_id_and_key_is_sent_as_an_api_key_and_a_named_scheme_as_it_is() {
         assert_eq!(
             authorization("VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw==".into()),
             "ApiKey VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw=="
+        );
+        assert_eq!(
+            authorization("VuaCfGcBCdbkQm-e5aOx:ui2lp2axTNmsyakw9tvNnw".into()),
+            "ApiKey VnVhQ2ZHY0JDZGJrUW0tZTVhT3g6dWkybHAyYXhUTm1zeWFrdzl0dk5udw==",
+            "the id and key apart are the encoded key"
         );
         assert_eq!(authorization("ApiKey abc".into()), "ApiKey abc");
         assert_eq!(authorization("Basic dXNlcjpwYXNz".into()), "Basic dXNlcjpwYXNz");

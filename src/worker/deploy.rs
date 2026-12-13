@@ -433,6 +433,13 @@ fn spawn_reader(
 ///
 /// `topology` arrives compiled because compiling is the one failure the caller must find before it tears the running
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
+/// The credentials destination `d` signs in with, as a refusal of them names them.
+fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -> String {
+    let owner = format!("destination {:?}", d.name);
+    let named = system.topology.named_secrets.iter().filter(|s| s.owner == owner);
+    named.map(|s| s.reference.describe()).collect::<Vec<_>>().join(" and ")
+}
+
 pub(crate) fn deploy(
     system: &LoadedSystem,
     topology: Arc<crate::topology::CompiledTopology>,
@@ -513,7 +520,8 @@ pub(crate) fn deploy(
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone());
+            .with_refusals(refusals.clone())
+            .signing_in_with(signs_in(system, d));
         // Every destination but one that writes files is paced, up to its share of the egress bank. A file destination
         // acknowledges a batch only once its file commits, so what it holds is the file it is building, not what is on
         // the wire.
@@ -1008,5 +1016,23 @@ mod tests {
             took < DRAIN_TIMEOUT + Duration::from_secs(5),
             "the stop took {took:?}, more than one drain"
         );
+    }
+
+    /// A refusal of a destination's credentials names those of that destination alone, and a destination that names
+    /// none is told nothing more.
+    #[test]
+    fn a_destination_signs_in_with_the_secrets_it_names() {
+        let json = crate::config_file::test_fixtures::example_json().replacen(
+            r#""defaultTopic": "logs-out""#,
+            r#""defaultTopic": "logs-out", "credentials": {"sasl.password": {"secret": "kafka-pw", "version": 2}}"#,
+            1,
+        );
+        let system = crate::config_file::load_str(&json).unwrap();
+        let named = |name: &str| {
+            let d = (system.topology.destinations.iter()).find(|d| d.name == name).unwrap();
+            signs_in(&system, d)
+        };
+        assert_eq!(named("kafka-out"), r#"the stored secret "kafka-pw" at version 2"#);
+        assert_eq!(named("kafka-dlq"), "");
     }
 }

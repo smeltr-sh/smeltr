@@ -376,6 +376,7 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
+                owner: owner.clone(),
                 what: format!("{owner}: {field}"),
             });
         }

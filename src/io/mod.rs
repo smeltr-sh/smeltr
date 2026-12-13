@@ -262,6 +262,9 @@ enum IoErrorKind {
     /// The destination examined this record and refused it. Never retried; the destination's answer to `Refused`
     /// decides.
     Rejected,
+    /// The service refused the credentials the request was sent with: a rejection, since it answers alike until they
+    /// change, which egress tells with the secrets the destination signs in with.
+    SignInRefused,
     /// The answer was larger than the worker holds. The same request draws the same answer, so it is never sent again
     /// whole: a batch is split, and one record is refused.
     Oversized,
@@ -292,13 +295,21 @@ impl IoError {
     pub(crate) fn of_status(status: u16, message: String) -> IoError {
         match status {
             408 | 429 => IoError::transient(message),
+            401 | 403 => IoError {
+                message,
+                kind: IoErrorKind::SignInRefused,
+            },
             400..=499 => IoError::rejected(message),
             _ => IoError::transient(message),
         }
     }
 
     pub fn is_rejection(&self) -> bool {
-        self.kind == IoErrorKind::Rejected
+        matches!(self.kind, IoErrorKind::Rejected | IoErrorKind::SignInRefused)
+    }
+
+    pub(crate) fn sign_in_refused(&self) -> bool {
+        self.kind == IoErrorKind::SignInRefused
     }
 
     /// The same error, its message led by `what`.
@@ -997,6 +1008,9 @@ pub enum RejectionKind {
     /// The destination refused it: its group's `Refused` answer takes it.
     #[default]
     Refused,
+    /// The destination refused the credentials it was sent with, so it refused every record of the request: its
+    /// group's `Refused` answer takes it.
+    SignInRefused,
     /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
     TooLarge,
 }
@@ -1065,5 +1079,17 @@ mod tests {
             entra_authority("https://acme.servicebus.usgovcloudapi.net/.default"),
             "https://login.microsoftonline.us"
         );
+    }
+
+    /// A 401 or 403 refuses what was sent, as any 4xx does, and says it was the credentials, so egress can name them.
+    #[test]
+    fn a_refused_sign_in_is_a_rejection_that_says_so() {
+        for status in [401, 403] {
+            let e = IoError::of_status(status, String::new());
+            assert!(e.is_rejection() && e.sign_in_refused(), "{status}");
+        }
+        for status in [400, 404, 429, 500] {
+            assert!(!IoError::of_status(status, String::new()).sign_in_refused(), "{status}");
+        }
     }
 }

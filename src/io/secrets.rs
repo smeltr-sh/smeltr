@@ -6,6 +6,8 @@ use crate::io::settings::{SecretRef, Tls};
 #[derive(Clone, Debug)]
 pub struct NamedSecret {
     pub reference: SecretRef,
+    /// The connector that names it, e.g. `destination "out"`.
+    pub owner: String,
     /// What to say when it is missing, e.g. `source "in": credentials`.
     pub what: String,
 }
@@ -19,10 +21,11 @@ pub struct NamedCertificate {
     pub(crate) what: String,
 }
 
-/// A variable set to the empty string counts as unset, matching `startup_config`: that is what an unset
-/// docker-compose variable expands to, and an empty credential authenticates as nobody.
-fn usable(read: Option<String>) -> Option<String> {
-    read.filter(|v| !v.is_empty())
+/// The value without the whitespace around it, which a pasted credential brings and no service takes. One that is
+/// empty then counts as unset, matching `startup_config`: that is what an unset docker-compose variable expands to,
+/// and an empty credential authenticates as nobody.
+fn usable(read: Option<&str>) -> Option<String> {
+    read.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
 /// The credentials a worker can obtain: its own environment, plus what the leader has sent it. Secrets are keyed by
@@ -142,12 +145,14 @@ impl HeldSecrets {
         self.stored.keys().cloned().chain(certificates).collect()
     }
 
-    /// The value, or `None` when this worker cannot obtain it. A leader-stored reference matches one version and no
-    /// other: a bundle quoting version 7 runs on version 7, never on whatever arrived since.
+    /// The value, trimmed, or `None` when this worker cannot obtain it. A leader-stored reference matches one version
+    /// and no other: a bundle quoting version 7 runs on version 7, never on whatever arrived since.
     pub fn value(&self, reference: &SecretRef) -> Option<String> {
         match reference {
-            SecretRef::WorkerLocal(var) => usable(std::env::var(var).ok()),
-            SecretRef::LeaderStored { name, version } => self.stored.get(&(name.clone(), *version)).cloned(),
+            SecretRef::WorkerLocal(var) => usable(std::env::var(var).ok().as_deref()),
+            SecretRef::LeaderStored { name, version } => {
+                usable(self.stored.get(&(name.clone(), *version)).map(String::as_str))
+            }
         }
     }
 
@@ -313,9 +318,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_variable_set_to_nothing_is_a_credential_this_worker_does_not_have() {
-        assert_eq!(usable(Some("hunter2".to_string())), Some("hunter2".to_string()));
-        assert_eq!(usable(Some(String::new())), None);
+        assert_eq!(usable(Some("hunter2")), Some("hunter2".to_string()));
+        assert_eq!(usable(Some("")), None);
+        assert_eq!(usable(Some(" \n")), None);
         assert_eq!(usable(None), None);
+    }
+
+    /// A value pasted with the newline that ends its file, or a space either side, is the value without them.
+    #[test]
+    fn a_value_is_held_without_the_whitespace_around_it() {
+        assert_eq!(usable(Some("  hunter2\r\n")), Some("hunter2".to_string()));
+        let h = held(&[("es-auth", 7, "ApiKey abc\n"), ("blank", 1, "\n")]);
+        assert_eq!(h.value(&stored("es-auth", 7)).as_deref(), Some("ApiKey abc"));
+        assert_eq!(h.value(&stored("blank", 1)), None, "only whitespace is no credential");
+        assert!(
+            crate::io::held(&h, &stored("blank", 1), "the receiver", "token \"t\"").is_err(),
+            "a blank receiver token admits nobody, rather than anyone"
+        );
     }
 
     /// The leader answers with what this worker lacks, so an empty delivery has to mean "nothing changed" rather

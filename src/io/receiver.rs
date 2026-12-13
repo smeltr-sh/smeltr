@@ -134,17 +134,10 @@ pub(crate) fn open(
         .tokens
         .iter()
         .map(|(name, reference)| {
-            let value = super::held(secrets, reference, "the receiver", &format!("token {name:?}"))?;
-            // A token pasted with its trailing newline would match no request, since no header value holds one.
-            match value.trim() {
-                "" => Err(IoError::transient(format!(
-                    "receiver token {name:?} is empty, which would admit anyone"
-                ))),
-                token => Ok(Admits {
-                    token: token.as_bytes().to_vec(),
-                    acknowledges: acknowledging(name),
-                }),
-            }
+            Ok(Admits {
+                token: super::held(secrets, reference, "the receiver", &format!("token {name:?}"))?.into_bytes(),
+                acknowledges: acknowledging(name),
+            })
         })
         .collect::<Result<Vec<_>, IoError>>()?;
     let shared = Shared::opened(config, bank);
