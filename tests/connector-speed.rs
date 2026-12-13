@@ -2251,16 +2251,16 @@ mod sftp {
 mod sql {
     use super::*;
 
-    /// The columns every table has: `at` follows from `id`, a millisecond apart from the first of October, so rows
-    /// are long settled and in order.
+    /// The columns every table has: `at` follows from `id`, a millisecond apart from the first of October.
     fn fields() -> Value {
         json!([{"name": "id", "type": "i64"}, {"name": "at", "type": "datetime"}, {"name": "line", "type": "str"}])
     }
 
+    /// Reads by the primary key, so each poll is an index lookup and the source, not the database, sets the row's speed.
     fn decl(kind: &str, host: String, port: u16, table: &str) -> Value {
         json!({"id": "in", "type": kind, "host": host, "port": port, "database": "smeltr", "user": "smeltr_reader",
                "password": "SM_SQL_PW", "tls": "disable", "query": format!("SELECT id, at, line FROM {table}"),
-               "mode": {"type": "incrementing", "position": ["at", "id"], "settleSecs": 1, "start": "beginning"},
+               "mode": {"type": "incrementing", "position": ["id"], "start": "beginning"},
                "fields": fields(), "pollIntervalSecs": 1})
     }
 
