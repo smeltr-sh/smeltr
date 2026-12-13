@@ -99,7 +99,6 @@
   /** Which part of the change the left column shows. */
   const TABS = ['conversation', 'saves', 'tests', 'schemas'] as const;
   let tab = $state<(typeof TABS)[number]>('conversation');
-  let dockHeight = $state(0);
   let subtabs = $state<HTMLElement>();
 
   /** Opens a tab from the dock, bringing its row into view: the dock stays put while the page scrolls. */
@@ -623,7 +622,6 @@
           />
         </div>
       </div>
-      <div class="dock-room" style:height="{dockHeight}px"></div>
       <ChangeDock
         reviews={reviewState}
         tests={tally}
@@ -639,7 +637,6 @@
         {deployDisabledReason}
         ondeploy={confirmDeploy}
         held={heldAt !== null}
-        bind:height={dockHeight}
       />
     {/if}
   {/if}

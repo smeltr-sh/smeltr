@@ -5353,3 +5353,22 @@ test("a field under a dialog's actions is one a person scrolls to", async ({ adm
   await expect(dialog.getByText('stall after (seconds)')).toBeAttached();
   expect(await onScreen(admin, false)).toEqual([]);
 });
+
+test('the end of a page is one a person scrolls out from under the Save bar', async ({
+  admin,
+  leader,
+}) => {
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: '+ Add route' }).click();
+  // Refused, the bar grows a line.
+  await expect(admin.getByText('a route names no source')).toBeVisible();
+  await admin.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  // What the page ends with, the route's Exceptions, is wholly above the bar.
+  const exceptions = admin.getByRole('button', { name: /^Exceptions/ });
+  const last = (await exceptions
+    .locator('xpath=ancestor::div[contains(@class,"collapsible")][1]')
+    .boundingBox())!;
+  const bar = (await admin.locator('.save-bar').boundingBox())!;
+  expect(last.y + last.height).toBeLessThanOrEqual(bar.y);
+});
