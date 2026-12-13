@@ -28,7 +28,8 @@ flowchart LR
   container share the remaining cores. `CONNECTOR_THREADS=1,2,4` gives the worker that many cores, and a transform
   thread for each.
 - **A source row** seeds its service before the worker starts, then reads it into a sink on this host. Object
-  sources read files of 5,000 lines.
+  sources read files of 5,000 lines. The Kafka source reads the end of one topic that all its rows share; the topic
+  grows to the largest input any row reads.
 - **A receiver row** sends from the machine running the test through a relay container to the worker, which
   delivers to a sink on that machine. On the shaped link the relay's link is shaped, so each request and its answer
   cross the link once.
@@ -39,8 +40,10 @@ flowchart LR
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
-- **The clock.** The first tenth of a row's records is the warm-up and is not timed. A row moves 1,000,000 records
-  unless `CONNECTOR_ROWS` says otherwise.
+- **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
+  in a row agree on its speed, then is timed in slices. A row fails when its slices differ by more than the limit in
+  `tests/clock.rs`. A source's input is sized from the speed of the row before it, and a row whose input runs out
+  before its clock stops runs again on a larger input.
 - **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
   costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
   each row on each link in every round.
