@@ -25,6 +25,7 @@
 #![cfg(target_os = "linux")]
 
 mod certs;
+mod clock;
 mod engines;
 #[allow(dead_code)]
 mod harness;
@@ -43,6 +44,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use clock::{Gauge, Ran, Speed, foretold, ran_out_at};
 
 /// One source or destination, as a row of the table.
 struct Case {
@@ -225,11 +228,6 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Records each row moves, from `CONNECTOR_ROWS`.
-fn rows() -> u64 {
-    std::env::var("CONNECTOR_ROWS").map_or(1_000_000, |r| r.parse().expect("CONNECTOR_ROWS is a number"))
-}
-
 /// The records a row moves before its clock starts: the worker's start, its first connection and its heap's growth
 /// are not what it sustains.
 fn warm(rows: u64) -> u64 {
@@ -264,8 +262,9 @@ fn speed() {
     // Bare again however the run ends: the live tests share these services.
     let _bare = BareAfter;
     let _pinned = Pinned::off(&cores);
-    let rows = rows();
     let mut table: Vec<(&str, Link, Row)> = Vec::new();
+    // Each row's input is sized from the speed of the last row of its connector and link.
+    let mut speeds: Vec<(&str, Link, usize, Speed)> = Vec::new();
     // Each order once, so a host that slows as it warms costs each link and thread count alike.
     let forward: Vec<Link> = passes.to_vec();
     let backward: Vec<Link> = passes.iter().rev().copied().collect();
@@ -278,34 +277,49 @@ fn speed() {
             for &link in &order {
                 link.apply();
                 for &n in &threads {
-                    let run = format!(
+                    let named = format!(
                         "cs-{}-{}-{n}t-{round}-{}",
                         case.name.replace(' ', "-"),
                         link.label(),
                         std::process::id()
                     );
-                    let at = cores.with(n);
-                    // A row that fails is a row of the table, and the rows after it still run.
-                    let timed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match case.leg {
-                        Leg::Source(seed) => seed(&run, rows).map(|decl| time_source(&run, decl, rows, case, &at)),
-                        Leg::Destination(declare) => declare(&run).map(|decl| {
-                            time_destination(&run, decl, (receivers::http, &receivers::HTTP), rows, case, &at)
-                        }),
-                        Leg::MetricsDestination(declare) => declare(&run).map(|decl| {
-                            let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
-                            time_destination(&run, decl, feed, rows, case, &at)
-                        }),
-                        Leg::Receiver(declare, ref sending) => {
-                            Some(time_receiver(&run, declare, sending, rows, link, &at))
+                    let last = (speeds.iter().rev())
+                        .find(|s| s.0 == case.name && s.1 == link)
+                        .map(|s| (s.3, s.2));
+                    let mut rows = foretold(last, n);
+                    let mut tries = 0;
+                    let row = loop {
+                        // A rerun is a run of its own, with its own topic, table or bucket and its own group.
+                        let run = match tries {
+                            0 => named.clone(),
+                            _ => format!("{named}-{tries}"),
+                        };
+                        tries += 1;
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            time_row(case, &run, rows, link, &cores.with(n))
+                        }));
+                        if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
+                            println!("{run}: could not remove what the row made: {}", panic_message(&panic));
                         }
-                    }));
-                    if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
-                        println!("{run}: could not remove what the row made: {}", panic_message(&panic));
-                    }
-                    let row = match timed {
-                        Ok(Some(m)) => Row::Measured(m),
-                        Ok(None) => Row::Skipped,
-                        Err(panic) => Row::Failed(n, panic_message(&panic)),
+                        // A row that fails is a row of the table, and the rows after it still run.
+                        let reached = match ran {
+                            Ok(Some(Ran::Timed(m))) => {
+                                let (rate, warm) = (m.rows_per_sec(), m.warm);
+                                speeds.push((case.name, link, n, Speed::Timed { rate, warm }));
+                                break Row::Measured(m);
+                            }
+                            Ok(Some(Ran::RanOut { reached })) => reached,
+                            Ok(None) => break Row::Skipped,
+                            Err(panic) => break Row::Failed(n, panic_message(&panic)),
+                        };
+                        speeds.push((case.name, link, n, Speed::RanOut { reached }));
+                        match clock::again(&run, tries, reached, rows, |more| more) {
+                            Ok(more) => {
+                                println!("{run}: ran out of {rows} records, again on {more}");
+                                rows = more;
+                            }
+                            Err(why) => break Row::Failed(n, why),
+                        }
                     };
                     table.push((case.name, link, row));
                     if let Some((_, _, Row::Measured(m))) = table.last() {
@@ -449,9 +463,11 @@ impl Drop for BareAfter {
     }
 }
 
-/// What a row cost, between the end of its warm-up and its last record.
+/// What a row cost while it was timed.
 struct Measured {
     rows: u64,
+    /// From the start of its warm-up to the start of its timing.
+    warm: Duration,
     bytes: u64,
     wall: Duration,
     /// Transform threads the worker ran.
@@ -863,7 +879,8 @@ impl Usage {
         }
     }
 
-    fn since(&self, before: &Usage, rows: u64, bytes: u64) -> Measured {
+    /// What was used from `before` to now, while `rows` records of `bytes` moved, after a warm-up of `warm`.
+    fn since(&self, before: &Usage, rows: u64, bytes: u64, warm: Duration) -> Measured {
         let used = |tid: i32, now: f64| now - before.threads.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2);
         let transform = self
             .threads
@@ -881,6 +898,7 @@ impl Usage {
             .unwrap_or_default();
         Measured {
             rows,
+            warm,
             bytes,
             wall: self.at - before.at,
             threads,
@@ -965,8 +983,53 @@ fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut
     }
 }
 
+/// Times `case` as `run` on `cores`, a finite input holding `rows` records; none when its service is not running.
+fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Option<Ran<Measured>> {
+    match case.leg {
+        Leg::Source(seed) => seed(run, rows).map(|decl| time_source(run, decl, rows, case, cores)),
+        Leg::Destination(declare) => {
+            declare(run).map(|decl| time_destination(run, decl, (receivers::http, &receivers::HTTP), rows, case, cores))
+        }
+        Leg::MetricsDestination(declare) => declare(run).map(|decl| {
+            let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
+            time_destination(run, decl, feed, rows, case, cores)
+        }),
+        Leg::Receiver(declare, ref sending) => Some(time_receiver(run, declare, sending, rows, link, cores)),
+    }
+}
+
+/// Times `run` on the one clock ([`clock::clock`]) by `count`, the records delivered so far, and `bytes`, theirs:
+/// a finite input has run out once `most` are delivered.
+fn timed(
+    run: &str,
+    worker: &Smeltr,
+    peer: &[Container],
+    rows: u64,
+    most: u64,
+    (count, bytes): (&dyn Fn() -> u64, &dyn Fn() -> u64),
+) -> Ran<Measured> {
+    let gauge = Gauge {
+        count,
+        kept: 1.0,
+        most,
+        stepped: false,
+    };
+    let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
+        (Usage::now(worker, peer), bytes())
+    });
+    if let Some(swung) = &c.swung {
+        panic!("{}", swung.why(run));
+    }
+    if c.ran_out {
+        return Ran::RanOut {
+            reached: ran_out_at(c.reached, count() as f64, c.began.elapsed()),
+        };
+    }
+    Ran::Timed(c.to.0.since(&c.from.0, c.records, c.to.1 - c.from.1, c.warm))
+}
+
 /// Reads what `decl` seeded and delivers it to a sink on this host.
-fn time_source(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) -> Measured {
+fn time_source(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) -> Ran<Measured> {
     let sink = Sink::start();
     let worker = Smeltr::start(run, cores);
     worker.deploy(
@@ -974,11 +1037,7 @@ fn time_source(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) ->
         json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
     );
     let peer = containers(case.services);
-    worker.warm_up(run, rows, || sink.rows());
-    let (before, b_rows, b_bytes) = (Usage::now(&worker, &peer), sink.rows(), sink.bytes());
-    wait_for(run, rows, || sink.rows(), || {});
-    let after = Usage::now(&worker, &peer);
-    after.since(&before, sink.rows() - b_rows, sink.bytes() - b_bytes)
+    timed(run, &worker, &peer, rows, rows, (&|| sink.rows(), &|| sink.bytes()))
 }
 
 /// Commits a file destination is timed across, after its warm-up.
@@ -999,7 +1058,7 @@ fn time_destination(
     rows: u64,
     case: &Case,
     cores: &Cores,
-) -> Measured {
+) -> Ran<Measured> {
     let (receiver, push) = feed;
     let files = decl.get("fileIntervalSecs").is_some();
     let port = free_port();
@@ -1011,22 +1070,32 @@ fn time_destination(
     let bodies = bodies(push, line);
     let send = |senders, from, to| Sender::start(&url, push, line, &bodies, senders, from, to);
     if files {
+        let began = Instant::now();
         let sender = send(FILE_SENDERS, 0, u64::MAX);
-        worker.warm_up(run, rows, || sender.acked());
-        return time_commits(run, &worker, &peer, &sender);
+        wait_for(
+            &format!("{run} warming"),
+            warm(rows),
+            || sender.acked(),
+            || worker.check(run),
+        );
+        return Ran::Timed(time_commits(run, &worker, &peer, &sender, began));
     }
-    let warm_up = send(SENDERS, 0, warm(rows));
-    worker.warm_up(run, rows, || warm_up.acked());
-    let before = Usage::now(&worker, &peer);
-    let sender = send(SENDERS, warm(rows), rows);
-    wait_for(run, rows - warm(rows), || sender.acked(), || {});
-    let after = Usage::now(&worker, &peer);
-    after.since(&before, sender.acked(), sender.bytes())
+    // Pushed, the input never runs out.
+    let sender = send(SENDERS, 0, u64::MAX / 2);
+    timed(
+        run,
+        &worker,
+        &peer,
+        rows,
+        u64::MAX,
+        (&|| sender.acked(), &|| sender.bytes()),
+    )
 }
 
 /// Times `TIMED_COMMITS` commits of what `sender` keeps in flight to a file destination. A destination that commits
 /// so often its answers never pause is timed across the same span, in whole intervals.
-fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender) -> Measured {
+/// `began` is when the row began warming.
+fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender, began: Instant) -> Measured {
     let interval = Duration::from_secs(FILE_SECS);
     // A commit answers its requests together; the answers of two are an interval apart.
     let quiet = interval / 5;
@@ -1055,11 +1124,19 @@ fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender)
         "{run}: the receiver took every request, so {FILE_SENDERS} in flight set its speed"
     );
     let (first, last) = (&commits[0], &commits[TIMED_COMMITS]);
-    last.0.since(&first.0, last.1 - first.1, last.2 - first.2)
+    last.0
+        .since(&first.0, last.1 - first.1, last.2 - first.2, first.0.at - began)
 }
 
 /// Sends the corpus through a relay to a receiver on this host and delivers it to a sink on this host.
-fn time_receiver(run: &str, declare: Receiver, sending: &Sending, rows: u64, link: Link, cores: &Cores) -> Measured {
+fn time_receiver(
+    run: &str,
+    declare: Receiver,
+    sending: &Sending,
+    rows: u64,
+    link: Link,
+    cores: &Cores,
+) -> Ran<Measured> {
     let sink = Sink::start();
     let port = free_port();
     let worker = Smeltr::start(run, cores);
@@ -1073,26 +1150,26 @@ fn time_receiver(run: &str, declare: Receiver, sending: &Sending, rows: u64, lin
         service: "relay",
         id: relay.id.clone(),
     }];
-    let _sender = match sending {
-        Sending::Requests(push) => Some(Sender::start(
-            &format!("http://127.0.0.1:{}{}", relay.port, push.path),
-            push,
-            line,
-            &bodies(push, line),
-            SENDERS,
-            0,
-            rows,
-        )),
+    // Requests are pushed and never run out; a stream of lines holds `rows`.
+    let (_sender, most) = match sending {
+        Sending::Requests(push) => (
+            Some(Sender::start(
+                &format!("http://127.0.0.1:{}{}", relay.port, push.path),
+                push,
+                line,
+                &bodies(push, line),
+                SENDERS,
+                0,
+                u64::MAX / 2,
+            )),
+            u64::MAX,
+        ),
         Sending::Syslog => {
             stream_syslog(relay.port, 0, rows);
-            None
+            (None, rows)
         }
     };
-    worker.warm_up(run, rows, || sink.rows());
-    let (before, b_rows, b_bytes) = (Usage::now(&worker, &peer), sink.rows(), sink.bytes());
-    wait_for(run, rows, || sink.rows(), || {});
-    let after = Usage::now(&worker, &peer);
-    after.since(&before, sink.rows() - b_rows, sink.bytes() - b_bytes)
+    timed(run, &worker, &peer, rows, most, (&|| sink.rows(), &|| sink.bytes()))
 }
 
 /// A container that relays connections from a port on this host to a receiver on this host, so a sender here
@@ -1281,11 +1358,6 @@ impl Smeltr {
 
     /// Waits until the receiver on `port` takes connections. Its supervisor binds the port before the runtime serves
     /// it, so a sender's first requests may wait in the kernel's queue or be answered busy: both are retried.
-    /// Waits until `count` reaches the warm-up, and fails when the worker refuses the deployment.
-    fn warm_up(&self, run: &str, rows: u64, count: impl Fn() -> u64) {
-        wait_for(&format!("{run} warming"), warm(rows), count, || self.check(run));
-    }
-
     fn wait_for_receiver(&self, run: &str, port: u16) {
         let deadline = Instant::now() + PATIENCE;
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -2028,33 +2100,17 @@ fn named(run: &str) -> String {
 mod kafka {
     use super::*;
     use rdkafka::ClientConfig;
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-    use rdkafka::client::DefaultClientContext;
     use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
-    /// The partitions of the topic a source reads: a source fills from each partition on one thread at a time, so it
-    /// needs more partitions than the most threads a row gives it.
-    const PARTITIONS: i32 = 16;
-
+    /// Has the source read the last `rows` records of the one corpus topic, which grows to the most any row reads, so
+    /// records are seeded once rather than for each row.
     pub fn source(run: &str, rows: u64) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
-        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .create()
-            .expect("a Kafka admin client");
-        let topic = NewTopic::new(run, PARTITIONS, TopicReplication::Fixed(1));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for made in runtime
-            .block_on(admin.create_topics([&topic], &AdminOptions::new()))
-            .expect("the broker answers")
-        {
-            made.expect("the topic is made");
-        }
-        produce(ClientConfig::new().set("bootstrap.servers", &brokers), run, rows);
-        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [run], "groupId": run}))
+        let broker = engines::Broker::attach(&brokers);
+        let topic = engines::Corpus::Input(rows).topic(engines::APP_LOG);
+        broker.create(&topic);
+        broker.tail(&topic, run, rows, engines::APP_LOG);
+        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}))
     }
 
     /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
@@ -2854,6 +2910,7 @@ fn a_row_scales_while_only_the_worker_saturates() {
     let at = |threads: usize, rows: u64, peer: f64| {
         Row::Measured(Measured {
             rows,
+            warm: Duration::ZERO,
             bytes: 0,
             wall: Duration::from_secs(10),
             threads,
@@ -2907,6 +2964,7 @@ fn the_peer_is_its_busiest_thread_since_the_row_began() {
 fn a_row_names_whose_resource_ran_out() {
     let at = |transform: f64, busiest: f64, peer: f64, rest: f64, cores: f64| Measured {
         rows: 1_000_000,
+        warm: Duration::ZERO,
         bytes: 0,
         wall: Duration::from_secs(10),
         threads: 1,
