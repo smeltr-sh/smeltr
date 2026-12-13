@@ -786,10 +786,10 @@ bench-log:
 connector-speed: live-up
     cargo test --profile optimized --test connector-speed -- --ignored --exact speed --nocapture
 
-# `just connector-speed` at 1, 2, 4 and 8 transform threads. A row fails when its records per CPU-second differ by more
+# `just connector-speed` at 1, 2, 4 and 8 transform threads. A row fails when its records per core-second differ by more
 # than 20% from the same connector's at its fewest threads, before the peer or the harness's cores saturate. 8 threads
 # need 9 cores.
-[doc("Each source and destination checked to keep its records per CPU-second as its threads grow.")]
+[doc("Each source and destination checked to keep its records per core-second as its threads grow.")]
 [group("dev")]
 connector-scaling:
     CONNECTOR_THREADS=1,2,4,8 {{just_executable()}} connector-speed

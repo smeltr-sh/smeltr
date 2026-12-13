@@ -59,8 +59,9 @@ rather than measuring a perfect network.
 
 - **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
   records' bytes as the harness sent or received them.
-- **records/CPU-s** is records moved for each second of CPU every thread of the worker used. **Of fewest threads** is
-  that as a share of the mean, over both rounds, at the same connector's fewest threads on the same link.
+- **records/core-s** is the records moved for each second of each core the worker runs on; time the worker spends
+  waiting lowers it. **Of fewest threads** is that as a share of the mean, over both rounds, at the same connector's
+  fewest threads on the same link.
 - **Bound by** names what saturated, at nine tenths busy. `transform` is the transform threads, on average; another
   thread's name is the worker's busiest other thread; and `peer` is the busiest thread in the service's
   containers. Each of those is measured against one core. Failing those it says `host` when the
@@ -76,9 +77,9 @@ rather than measuring a perfect network.
 ## Scaling
 
 With more than one count in `CONNECTOR_THREADS`, a row fails when its **Of fewest threads** is more than 20% from
-100%. A worker that scales spends the same CPU on each record however many threads it runs. The check stops at the
-first count at which the peer or the harness's cores saturate, because from there the service or the harness sets
-the speed. `just connector-scaling` runs 1, 2, 4 and 8 threads.
+100%. A worker that scales moves the same number of records for each second of each core, within 20%, at any thread
+count. The check stops at the first count at which the peer or the harness's cores saturate, because from there the
+service or the harness sets the speed. `just connector-scaling` runs 1, 2, 4 and 8 threads.
 
 ## Not covered
 
