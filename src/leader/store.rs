@@ -179,13 +179,7 @@ impl SecretFormat {
     }
 
     pub(crate) fn parse(s: &str) -> Option<SecretFormat> {
-        [
-            SecretFormat::Text,
-            SecretFormat::PrivateKey,
-            SecretFormat::ServiceAccountKey,
-        ]
-        .into_iter()
-        .find(|f| f.as_str() == s)
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
     }
 }
 
