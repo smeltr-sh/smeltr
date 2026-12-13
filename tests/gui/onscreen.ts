@@ -55,10 +55,16 @@ export async function onScreen(page: Page, mayLock: boolean): Promise<string[]> 
       const text = (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 40);
       return `<${el.tagName.toLowerCase()}${el.className ? ` class="${el.className}"` : ''}> "${text}"`;
     };
-    const layer =
-      // A popover opens above everything, a dialog too, so it is the layer while it is open.
-      [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
-      document.querySelector('dialog[open]');
+    // What is open lies above the page, the last opened on top: the layer is what is open and not under
+    // something else, a popover before the dialog it may have opened in.
+    const layer = [
+      ...[...document.querySelectorAll('[popover]')].filter((p) => p.matches(':popover-open')),
+      ...document.querySelectorAll('dialog[open]'),
+    ].find((l) => {
+      const r = l.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return hit !== null && l.contains(hit);
+    });
     const menuOpen = document.querySelector('[aria-expanded="true"]') !== null;
     const found: string[] = [];
     for (const el of document.querySelectorAll(selector)) {

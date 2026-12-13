@@ -23,10 +23,16 @@ const SUGGESTION = '[role="listbox"] [role="option"]';
 export async function onScreenControls(page: Page): Promise<Control[]> {
   return page.evaluate(
     ([clickable, typeable, suggestion]) => {
-      const layer =
-        // A popover opens above everything, a dialog too, so it is the layer while it is open.
-        [...document.querySelectorAll('[popover]')].find((p) => p.matches(':popover-open')) ??
-        document.querySelector('dialog[open]');
+      // What is open lies above the page, the last opened on top: the layer is what is open and not under
+      // something else, a popover before the dialog it may have opened in.
+      const layer = [
+        ...[...document.querySelectorAll('[popover]')].filter((p) => p.matches(':popover-open')),
+        ...document.querySelectorAll('dialog[open]'),
+      ].find((l) => {
+        const r = l.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return hit !== null && l.contains(hit);
+      });
       const usable = (el: Element) => {
         const e = el as HTMLElement & { disabled?: boolean; readOnly?: boolean };
         if (layer && !layer.contains(e)) return false;
