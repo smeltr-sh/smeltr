@@ -105,11 +105,12 @@ fn next_hue(taken: &[u16]) -> u16 {
 
 /// The commit `branch` reads from: its own tip, or `main`'s head when the branch does not exist yet. Shared by
 /// `list_groups_in` and the commit the listing hands back for a later write to base itself on.
-fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, String> {
+fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
     if git::branch_exists(repo, branch)? {
-        git::branch_tip(repo, branch).ok_or_else(|| format!("there is no branch {branch:?} to read"))
+        git::branch_tip(repo, branch)
+            .ok_or_else(|| Refusal::not_found(format!("there is no branch {branch:?} to read")))
     } else {
-        git::main_head(repo).ok_or_else(|| format!("{} has no commit", git::MAIN_BRANCH))
+        git::main_head(repo).ok_or_else(|| Refusal::internal(format!("{} has no commit", git::MAIN_BRANCH)))
     }
 }
 
@@ -124,7 +125,9 @@ fn list_groups_in(
         branch: Some(branch.to_string()),
         deployed: false,
     };
-    listed(&repo_at(data_dir)?, &q, store).map(|(groups, _)| groups)
+    listed(&repo_at(data_dir)?, &q, store)
+        .map(|(groups, _)| groups)
+        .map_err(|e| e.message())
 }
 
 /// The groups `q` asks for, and the commit they were read at: the deployed commit's, or the branch's. With nothing
@@ -133,7 +136,7 @@ fn listed(
     repo: &Path,
     q: &WorkerGroupQuery,
     store: &smeltr::leader::store::Store,
-) -> Result<(Vec<WorkerGroupOut>, Option<String>), String> {
+) -> Result<(Vec<WorkerGroupOut>, Option<String>), Refusal> {
     let deployed = git::deployed(repo);
     let commit = if q.deployed {
         deployed.clone()
@@ -142,7 +145,7 @@ fn listed(
     };
     match commit {
         Some(commit) => Ok((
-            list_branch_groups_at(repo, deployed.as_deref(), &commit, store)?,
+            list_branch_groups_at(repo, deployed.as_deref(), &commit, store).map_err(Refusal::internal)?,
             Some(commit),
         )),
         None => Ok((Vec::new(), None)),
@@ -200,7 +203,7 @@ pub async fn list_worker_groups(
     let store = state.store.clone();
     let answer = blocking(move || {
         let repo = repo_at(&leader_data_dir()).map_err(Refusal::internal)?;
-        let (groups, commit) = listed(&repo, &q, store.as_ref()).map_err(Refusal::internal)?;
+        let (groups, commit) = listed(&repo, &q, store.as_ref())?;
         // Best-effort: `shared`'s hue is a courtesy on top of the listing, and a store hiccup here should not
         // fail a request the groups half of which already succeeded.
         let shared_hue = store
@@ -1277,5 +1280,14 @@ mod tests {
         let repo = repo_at(&data).unwrap();
         let tip = git::branch_tip(&repo, "work").unwrap();
         assert_eq!(resolve_branch_commit(&repo, "work").unwrap(), tip);
+    }
+
+    /// A name git refuses is the asker's to correct, not the leader failing.
+    #[test]
+    fn a_branch_name_git_refuses_is_refused_as_invalid() {
+        let data = temp_dir("resolve-commit-bad-name");
+        let repo = repo_at(&data).unwrap();
+        let refused = resolve_branch_commit(&repo, "ünïcødé x").unwrap_err();
+        assert_eq!(refused.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
