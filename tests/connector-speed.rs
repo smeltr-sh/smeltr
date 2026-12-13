@@ -2000,6 +2000,21 @@ fn remove(services: &[&str], run: &str) {
                     call("DELETE", &url, &[("authorization", &splunk::admin(&splunk))], "");
                 }
             }
+            "prometheus" => {
+                if let Some(url) = remote_write_url(run) {
+                    let api = url.trim_end_matches("/write");
+                    ok(
+                        "POST",
+                        &format!("{api}/admin/tsdb/delete_series?match%5B%5D=connector_speed_requests_total"),
+                        &[],
+                        "",
+                    );
+                    ok("POST", &format!("{api}/admin/tsdb/clean_tombstones"), &[], "");
+                }
+            }
+            // The Collector keeps nothing. The Event Hubs emulator cannot delete events: it keeps them for its
+            // retention, which Microsoft documents as at least an hour.
+            "otel-collector" | "event-hubs" => {}
             other => panic!("no cleanup for {other}: add an arm to `remove`"),
         }
     }
@@ -2120,13 +2135,19 @@ fn otlp(run: &str) -> Option<Value> {
     Some(json!({"id": "out", "type": "otlp", "url": collector}))
 }
 
-/// The remote write destination, sending to Prometheus.
-fn remote_write(run: &str) -> Option<Value> {
-    let url = live::service(
+/// Returns Prometheus's remote write URL, the same for every row, or `None` when no Prometheus runs, which skips the
+/// row.
+fn remote_write_url(run: &str) -> Option<String> {
+    live::service(
         &named(run),
         "REMOTE_WRITE_TEST_URL",
         "a Prometheus taking remote write (`just live-up`)",
-    )?;
+    )
+}
+
+/// The remote write destination, sending to Prometheus.
+fn remote_write(run: &str) -> Option<Value> {
+    let url = remote_write_url(run)?;
     Some(json!({"id": "out", "type": "prometheus", "url": url}))
 }
 
