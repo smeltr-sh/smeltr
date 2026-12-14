@@ -245,7 +245,9 @@ fn line(i: u64) -> String {
 #[test]
 #[ignore = "run by `just connector-speed`"]
 fn speed() {
-    stop_dead_harnesses();
+    stop_harnesses(|harness| !std::path::Path::new("/proc").join(harness).exists());
+    let me = std::process::id().to_string();
+    let _stopping = on_stop(move || stop_harnesses(|harness| harness == me));
     let counts = thread_counts();
     let cores = Cores::of_this_host(*counts.iter().max().unwrap());
     cores.confine(0);
@@ -296,9 +298,14 @@ fn speed() {
                             _ => format!("{named}-{tries}"),
                         };
                         tries += 1;
+                        let removing = on_stop({
+                            let (services, run) = (case.services, run.clone());
+                            move || remove(services, &run)
+                        });
                         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             time_row(case, &run, rows, link, &cores.with(n))
                         }));
+                        drop(removing);
                         if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
                             println!("{run}: could not remove what the row made: {}", panic_message(&panic));
                         }
@@ -1464,9 +1471,10 @@ fn deploy(
 /// Names, in the environment of each smeltr a harness starts and of the runtime it starts in turn, the harness's process.
 const HARNESS_ENV: &str = "SMELTR_SPEED_HARNESS";
 
-/// Stops every smeltr whose harness is no longer alive. A harness stopped by a signal never drops its workers, and a
-/// runtime outlives its leader: one left running takes cores from the next run's measurements.
-fn stop_dead_harnesses() {
+/// Stops every smeltr whose harness `gone` names, leaders and the runtimes they started. A harness stopped by a signal
+/// never drops its workers, and a runtime outlives its leader: one left running takes cores from the next run's
+/// measurements.
+fn stop_harnesses(gone: impl Fn(&str) -> bool) {
     let tag = format!("{HARNESS_ENV}=");
     let harness = |pid: u32| {
         let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
@@ -1474,11 +1482,47 @@ fn stop_dead_harnesses() {
         Some(String::from_utf8_lossy(named).into_owned())
     };
     for pid in processes() {
-        if harness(pid).is_some_and(|h| !std::path::Path::new("/proc").join(h).exists()) {
-            // SAFETY: signals one process that carries a dead harness's name, so a smeltr this harness started.
+        if harness(pid).is_some_and(|h| gone(&h)) {
+            // SAFETY: signals one process that carries the name of a harness `gone` names, so a smeltr it started.
             // A pid is at most `pid_max`, 2^22, so it fits.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
+    }
+}
+
+/// What a harness has made that outlives it, undone when a signal stops the harness, which drops nothing it holds. A
+/// panic while the list is held leaves it whole, so a poisoned lock still guards good data.
+type Undo = Box<dyn Fn() + Send>;
+static ON_STOP: std::sync::Mutex<Vec<(u64, Undo)>> = std::sync::Mutex::new(Vec::new());
+
+/// Has `undo` run if a signal stops the harness before the returned guard is dropped.
+fn on_stop(undo: impl Fn() + Send + 'static) -> OnStop {
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    HANDLER.call_once(|| {
+        ctrlc::set_handler(|| {
+            let undos = ON_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, undo) in undos.iter().rev() {
+                undo();
+            }
+            // 128 plus SIGINT's number, as a shell reports a program it interrupted.
+            std::process::exit(130);
+        })
+        .expect("no other signal handler in the harness");
+    });
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut undos = ON_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    undos.push((id, Box::new(undo)));
+    OnStop(id)
+}
+
+/// An entry of `on_stop`'s list, taken out when dropped.
+struct OnStop(u64);
+
+impl Drop for OnStop {
+    fn drop(&mut self) {
+        let mut undos = ON_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        undos.retain(|(id, _)| *id != self.0);
     }
 }
 
@@ -3040,7 +3084,7 @@ fn a_run_stops_what_dead_harnesses_left_running() {
             .unwrap()
     };
     let (mut orphan, mut live) = (start(gone.id()), start(std::process::id()));
-    stop_dead_harnesses();
+    stop_harnesses(|harness| harness == gone.id().to_string());
     let deadline = Instant::now() + Duration::from_secs(5);
     while orphan.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline, "the dead harness's process still runs");
@@ -3052,4 +3096,15 @@ fn a_run_stops_what_dead_harnesses_left_running() {
     );
     live.kill().unwrap();
     live.wait().unwrap();
+}
+
+/// What `on_stop` is given stays listed until its guard is dropped.
+#[test]
+fn an_undo_is_listed_until_its_guard_is_dropped() {
+    let listed = || ON_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+    let before = listed();
+    let guard = on_stop(|| {});
+    assert_eq!(listed(), before + 1);
+    drop(guard);
+    assert_eq!(listed(), before);
 }
