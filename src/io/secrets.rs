@@ -11,7 +11,8 @@ pub struct NamedSecret {
     pub what: String,
 }
 
-/// The connector that names a secret, by the name its author gave it.
+/// The connector that names a secret, by the name its author gave it. It displays as `source "in"` or
+/// `destination "out"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owner {
     Source(String),
