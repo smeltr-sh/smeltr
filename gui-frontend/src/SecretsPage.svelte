@@ -11,16 +11,14 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
-  import Button, { BUSY, INCOMPLETE } from './Button.svelte';
+  import Button, { BUSY } from './Button.svelte';
   import { untrack } from 'svelte';
   import { reported } from './errors.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
-  import Field from './Field.svelte';
-  import Nested from './Nested.svelte';
   import PasswordField from './PasswordField.svelte';
-  import Dialog from './Dialog.svelte';
+  import NewSecret from './NewSecret.svelte';
   import { ask } from './Confirm.svelte';
   import SortButton from './SortButton.svelte';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -30,7 +28,6 @@
   import {
     errorText,
     listSecrets,
-    createSecret,
     storeSecretValue,
     deleteSecret,
     verifySecret,
@@ -86,53 +83,6 @@
   };
 
   let adding = $state(false);
-  let newName = $state('');
-  let newCustody: SecretDto['custody'] = $state('leader-stored');
-  let newDescription = $state('');
-  let newValue = $state('');
-  const saving = new Busy();
-
-  function startAdding() {
-    adding = true;
-    newName = '';
-    newCustody = 'leader-stored';
-    newDescription = '';
-    newValue = '';
-  }
-
-  /** Why the new name cannot be added, if it cannot. An empty one only disables Add: it is where
-   * every new secret starts. */
-  const nameProblem = (name: string): string | null =>
-    secrets.some((s) => s.name === name.trim()) ? `${name.trim()} is taken` : null;
-
-  const canAdd = $derived(
-    !saving.on &&
-      newName.trim() !== '' &&
-      nameProblem(newName) === null &&
-      (newCustody !== 'leader-stored' || newValue.length > 0),
-  );
-
-  /** Refused while the create is in flight: closing then would hide whether it landed. */
-  function cancelAdding() {
-    if (!saving.on) adding = false;
-  }
-
-  async function add() {
-    if (!canAdd) return;
-    await saving.run(async () => {
-      const res = await createSecret(
-        newName.trim(),
-        newCustody,
-        newDescription.trim(),
-        newCustody === 'leader-stored' ? newValue : undefined,
-      );
-      if (res.ok) {
-        adding = false;
-        newValue = '';
-        await load();
-      }
-    });
-  }
 
   // One row at a time is open, so each of these holds the name rather than a
   // flag: two rows cannot both be mid-edit.
@@ -252,56 +202,25 @@
     {/if}
 
     <div class="toolbar">
-      <Button type="button" class="primary" onclick={startAdding} disabled={adding ? BUSY : ''}>
+      <Button
+        type="button"
+        class="primary"
+        onclick={() => (adding = true)}
+        disabled={adding ? BUSY : ''}
+      >
         + Add secret
       </Button>
     </div>
 
-    <Dialog open={adding} title="new secret" oncancel={cancelAdding} onsubmit={add}>
-      <div class="form-body">
-        <Field required label="Name" error={nameProblem(newName)}>
-          {#snippet help()}The name a source or destination picks it by. Letters, digits, - _ and .{/snippet}
-          <input bind:value={newName} placeholder="kafka-west-sasl" class="mono" />
-        </Field>
-        <Field label="Value lives on">
-          {#snippet help()}
-            <strong>The leader</strong>: stored here, encrypted, and sent to the workers whose group
-            needs it. <strong>The worker host</strong>: an environment variable on each worker host;
-            the leader learns only its name. Fixed once the secret exists.
-          {/snippet}
-          <select bind:value={newCustody}>
-            <option value="leader-stored">The leader</option>
-            <option value="worker-local">The worker host</option>
-          </select>
-        </Field>
-        {#if newCustody === 'leader-stored'}
-          <Nested>
-            <Field required label="Value">
-              {#snippet help()}Stored encrypted and never shown again.{/snippet}
-              <PasswordField bind:value={newValue} ariaLabel="value" />
-            </Field>
-          </Nested>
-        {/if}
-        <Field
-          optional
-          label="Description"
-          help="A note shown under the secret's name in the list, to say what it is for."
-        >
-          <input bind:value={newDescription} placeholder="the west broker's SCRAM password" />
-        </Field>
-      </div>
-      {#snippet actions()}
-        <Button type="button" onclick={cancelAdding} disabled={saving.on ? BUSY : ''}>Cancel</Button
-        >
-        <Button
-          type="submit"
-          class="primary"
-          disabled={saving.on ? BUSY : !canAdd ? INCOMPLETE : ''}
-        >
-          {saving.on ? 'Adding…' : 'Add'}
-        </Button>
-      {/snippet}
-    </Dialog>
+    <NewSecret
+      open={adding}
+      taken={secrets.map((s) => s.name)}
+      onadded={async () => {
+        adding = false;
+        await load();
+      }}
+      oncancel={() => (adding = false)}
+    />
 
     {#if rowNote}<p class="note-line">{rowNote}</p>{/if}
 
@@ -463,16 +382,6 @@
     gap: 0.6rem;
     align-items: center;
     margin: 1.2rem 0;
-  }
-
-  .form-body {
-    display: grid;
-    gap: 0.7rem;
-  }
-
-  .form-body input,
-  .form-body select {
-    width: 100%;
   }
 
   tbody tr:last-child td {

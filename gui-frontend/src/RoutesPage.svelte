@@ -40,7 +40,7 @@
   import RoutePreview from './RoutePreview.svelte';
   import ExceptionMatrix from './ExceptionMatrix.svelte';
   import Locked from './Locked.svelte';
-  import { editable, holdsSomewhere } from './access';
+  import { editable } from './access';
   import NewDestination from './NewDestination.svelte';
   import NewSource from './NewSource.svelte';
   import ExceptionsFold from './ExceptionsFold.svelte';
@@ -63,14 +63,13 @@
     putManifest,
     putDestinations,
     putSources,
-    fieldCatalogs,
+    kafkaFacts,
     NO_KAFKA_FACTS,
     type KafkaFacts,
     type RouteDto,
     type DestinationDto,
     type SourceDto,
     type MutationResult,
-    type SecretDto,
     type FileConfigDto,
     type AskAt,
     afterDot,
@@ -149,7 +148,6 @@
   /** Makes a source being made from a route card that card's (`RouteFlow`). */
   let sourcing = $state<((source: string) => void) | null>(null);
   /** What a destination made here may name: the catalogs. */
-  let secrets: SecretDto[] = $state([]);
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
   const GROUP_ROWS = CATEGORIES.flatMap((c) => [c, ...kindsOf(c)]);
   // Of the delivery kinds a route answers only `Unmatched`, for the rows its delivery rules decline.
@@ -258,7 +256,7 @@
     manifestEditor.loading = false;
   }
   void load().then(arrive);
-  void fieldCatalogs(holdsSomewhere('viewer')).then((c) => ({ secrets, kafka } = c));
+  void kafkaFacts().then((k) => (kafka = k));
 
   /** A new route starts on a source no route reads yet, so it opens a card of its own; once every source has one, it
    * starts with no source. */
@@ -688,7 +686,6 @@
     <NewDestination
       open={placing !== null}
       unavailable={destinationIds}
-      {secrets}
       {kafka}
       onadd={addDestination}
       oncancel={() => (placing = null)}
@@ -696,7 +693,6 @@
     <NewSource
       open={sourcing !== null}
       unavailable={sourceIds}
-      {secrets}
       {kafka}
       readAt={routesEditor.readAtCommit}
       onsaved={(commit) => (routesEditor.readAtCommit = manifestEditor.readAtCommit = commit)}

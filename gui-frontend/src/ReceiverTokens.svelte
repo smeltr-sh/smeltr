@@ -35,19 +35,16 @@
   import KeyedRows from './KeyedRows.svelte';
   import { untrack, type Snippet } from 'svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { SecretDto } from './api';
 
   // `value` is a plain prop: this mutates the `$state` source it is handed and never reassigns it.
   let {
     value,
     acknowledges = false,
-    secrets = [],
     help,
   }: {
     value: { tokens?: Record<string, SecretRef> | Record<string, HecToken> };
     /** Whether each token carries `acknowledgement`, as a HEC receiver's does. */
     acknowledges?: boolean;
-    secrets?: SecretDto[];
     help: Snippet;
   } = $props();
 
@@ -82,8 +79,8 @@
 >
   {#snippet cells(row)}
     <SecretRefInput
+      accepts={['text']}
       value={row.ref}
-      {secrets}
       label="token"
       onchange={(v) => {
         row.ref = v;

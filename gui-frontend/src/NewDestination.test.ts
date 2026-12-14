@@ -35,7 +35,6 @@ it('opens a duplicate on its fields, every one as the original but a free id, an
       open: true,
       from,
       unavailable: ['alerts', 'alerts-2'],
-      secrets: [],
       kafka: NO_KAFKA_FACTS,
       onadd,
       oncancel: () => {},

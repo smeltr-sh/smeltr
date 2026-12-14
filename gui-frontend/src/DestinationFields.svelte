@@ -38,7 +38,6 @@
   import {
     LIMITS,
     type DestinationDto,
-    type SecretDto,
     type BulkAction,
     type Compression,
     type OtlpSignal,
@@ -67,12 +66,9 @@
 
   let {
     destination,
-    secrets,
     kafka,
   }: {
     destination: DestinationDto;
-    /** The secret catalog, so a credential can be pointed at one the leader holds. */
-    secrets: SecretDto[];
     /** What this leader's build can do with a Kafka client. */
     kafka: KafkaFacts;
   } = $props();
@@ -166,7 +162,6 @@
       <div class="section-head uppercase-label">security</div>
       <KafkaSecurity
         value={destination}
-        {secrets}
         mechanisms={kafka.mechanisms}
         hasTls={tlsSet(destination)}
       />
@@ -247,7 +242,7 @@
           onchange={(n) => destination.type === 'kafka' && (destination.stallAfterSecs = n)}
         />
       </Field>
-      <KafkaPropsEditor value={destination} {secrets} {kafka} hasTls={tlsSet(destination)} />
+      <KafkaPropsEditor value={destination} {kafka} hasTls={tlsSet(destination)} />
     </Advanced>
   {:else if destination.type === 'eventHubs'}
     <Field required field="namespace" label="namespace">
@@ -269,7 +264,6 @@
       store="eventHubs"
       value={destination}
       show="credential"
-      {secrets}
       help={{
         connectionString: "Where the namespace's connection string lives, with the Send right.",
       }}
@@ -337,7 +331,7 @@
       {/snippet}
       <input type="text" bind:value={l.stream} placeholder="Custom-Events_CL" />
     </Field>
-    <ConnectorAccess store="logAnalytics" value={l} show="credential" {secrets} />
+    <ConnectorAccess store="logAnalytics" value={l} show="credential" />
     <Advanced label="Advanced" modified={logAnalyticsModified(l)}>
       <TlsFields value={l} farEnd="destination" />
       <ConnectorAccess store="logAnalytics" value={l} show="advanced" />
@@ -362,7 +356,7 @@
       <input type="text" bind:value={destination.defaultIndex} />
     </Field>
     <TlsFields value={destination} farEnd="destination" />
-    <ConnectorAccess store="elasticsearch" value={destination} show="credential" {secrets} />
+    <ConnectorAccess store="elasticsearch" value={destination} show="credential" />
     <Field field="action" label="bulk action">
       {#snippet help()}
         What happens when a document arrives with an id already in the index.
@@ -477,8 +471,8 @@
         The secret holding the HEC token.
       {/snippet}
       <SecretRefInput
+        accepts={['text']}
         value={destination.token}
-        {secrets}
         label="token"
         onchange={(v) => {
           if (destination.type === 'splunkHec') destination.token = v ?? '';
@@ -688,6 +682,7 @@
     <PropsEditor
       value={h}
       literalKey="headers"
+      accepts={['text']}
       labels={{
         literal: 'headers',
         credentials: 'credentials',
@@ -696,7 +691,6 @@
         literalValue: 'smeltr',
         credentialName: 'Authorization',
       }}
-      {secrets}
       refusal={(key, _credential, val) =>
         headerRefusal(key, h) ?? (val === undefined ? undefined : headerValueRefusal(val))}
     >
@@ -734,9 +728,9 @@
       />
     </Advanced>
   {:else if destination.type === 'iceberg'}
-    <IcebergFields value={destination} {secrets} />
+    <IcebergFields value={destination} />
   {:else if destination.type === 'delta'}
-    <DeltaFields value={destination} {secrets} />
+    <DeltaFields value={destination} />
   {:else if isObjectStore(destination)}
     {@const o = destination}
     {#if o.type === 'azureBlob'}
@@ -747,7 +741,7 @@
         <input type="text" bind:value={o.container} />
       </Field>
     {:else if o.type === 'sftp'}
-      <ConnectorAccess store={o.type} value={o} show="credential" {secrets} />
+      <ConnectorAccess store={o.type} value={o} show="credential" />
       <Field optional field="directory" label="directory">
         {#snippet help()}
           The directory it writes into: absolute, or under the user's home directory. Empty is the
@@ -768,7 +762,7 @@
       </Field>
     {/if}
     {#if o.type !== 'sftp'}
-      <ConnectorAccess store={o.type} value={o} show="credential" {secrets} />
+      <ConnectorAccess store={o.type} value={o} show="credential" />
     {/if}
     <Field optional field="prefix" label="prefix" overriddenBy="__destination.prefix">
       {#snippet help()}
@@ -985,7 +979,7 @@
   </Field>
   {#if d.format === 'avro' && d.schemaRegistry}
     <Nested>
-      <SchemaRegistryFields registry={d.schemaRegistry} {secrets} />
+      <SchemaRegistryFields registry={d.schemaRegistry} />
       <OtherKeysField value={d} />
     </Nested>
   {:else if d.format === 'avro' || d.format === 'csv'}

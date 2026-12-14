@@ -25,7 +25,7 @@ it('locks acks at all while a Kafka destination is idempotent, and frees it afte
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const acks = () =>
@@ -55,7 +55,7 @@ function pickFormat(destination: DestinationDto, format: string) {
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const select = [...target.querySelectorAll('select')].find((s) =>
@@ -107,7 +107,7 @@ it('marks an SFTP destination’s stall under the least a sign-in takes', () => 
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const stall = target.querySelector<HTMLInputElement>('input[type="number"][min="15"]')!;
@@ -144,7 +144,7 @@ it.each<[string, DestinationDto]>([
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const name = [...target.querySelectorAll('.name')].find(

@@ -16,8 +16,8 @@ use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
     AccountError, AlertTold, ApiKeyRecord, AuthSource, ConversationRecord, Custody, EnrollmentCodeRecord, HeldSource,
     Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode, NewKeyAccount,
-    NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretRecord, SecurityEvent, SourceHold, Spend,
-    StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
+    NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord, SecurityEvent, SourceHold,
+    Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
 };
 use crate::heartbeat::{LedgerEntry, SourceKey};
 use crate::io::Progress;
@@ -514,6 +514,10 @@ pub(crate) const STEPS: &[&str] = &[
       GROUP BY m.section;
      DELETE FROM settings WHERE key IN (SELECT key FROM moved);
      DROP TABLE moved;",
+    // 22 -- what each stored value is shaped as (`store::SecretFormat`), read from it as it is stored, so a picker
+    // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
+    // unknown.
+    "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -828,11 +832,12 @@ impl Store {
         name: &str,
         version: i64,
         sealed: &Sealed,
+        format: SecretFormat,
         chain: Option<&str>,
     ) -> Result<(), StoreError> {
         conn.execute(
-            "INSERT INTO secret_versions (name, version, set_at, key_id, nonce, ciphertext)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO secret_versions (name, version, set_at, key_id, nonce, ciphertext, format)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 name,
                 version,
@@ -840,6 +845,7 @@ impl Store {
                 sealed.key_id(),
                 sealed.nonce(),
                 sealed.ciphertext(),
+                format.as_str(),
             ],
         )?;
         if let Some(chain) = chain {
@@ -868,7 +874,10 @@ impl Store {
         }
         // Sealed before the row is written, so a key that cannot be created leaves no half-made secret behind.
         let sealed = match (custody, value) {
-            (Custody::LeaderStored, Some(value)) => Some(self.key_for_sealing()?.seal(name, value.as_bytes())),
+            (Custody::LeaderStored, Some(value)) => Some((
+                self.key_for_sealing()?.seal(name, value.as_bytes()),
+                SecretFormat::of(value),
+            )),
             (Custody::LeaderStored, None) => {
                 return Err(StoreError::invalid(format!(
                     "secret {name:?} is leader-stored, so it needs a value"
@@ -893,9 +902,9 @@ impl Store {
         if inserted == 0 {
             return Err(StoreError::conflict(format!("secret {name:?} already exists")));
         }
-        if let Some(sealed) = &sealed {
+        if let Some((sealed, format)) = &sealed {
             let version = Self::take_version(&tx, name)?.expect("the row this transaction just inserted");
-            Self::insert_version(&tx, name, version, sealed, chain)?;
+            Self::insert_version(&tx, name, version, sealed, *format, chain)?;
         }
         match kept {
             Some(Kept::Issued(issued)) => {
@@ -930,7 +939,7 @@ impl Store {
         let mut tx = Audited(conn.transaction()?, Vec::new());
         let version = Self::take_version(&tx, name)?
             .ok_or_else(|| StoreError::not_found(format!("no leader-stored secret named {name:?}")))?;
-        Self::insert_version(&tx, name, version, &sealed, chain)?;
+        Self::insert_version(&tx, name, version, &sealed, SecretFormat::of(value), chain)?;
         if let Some(event) = event {
             // The version is the store's to take, so the line names it here.
             let target = format!("{} version {version}", event.target);
@@ -1489,7 +1498,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut held =
-            conn.prepare("SELECT name, version, set_at, key_id FROM secret_versions ORDER BY name, version")?;
+            conn.prepare("SELECT name, version, set_at, key_id, format FROM secret_versions ORDER BY name, version")?;
         let mut by_name: std::collections::HashMap<String, Vec<StoredValue>> = std::collections::HashMap::new();
         for row in held.query_map((), |row| {
             Ok((
@@ -1497,15 +1506,17 @@ impl Store {
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })? {
-            let (name, version, set_at, key_id) = row?;
+            let (name, version, set_at, key_id, format) = row?;
             by_name.entry(name).or_default().push(StoredValue {
                 version,
                 set_at,
                 // Compared rather than opened: which key sealed a row is enough to say whether this leader can
                 // produce it, and listing the catalog has no business decrypting anything.
                 usable: key.as_ref().is_some_and(|k| k.key_id() == key_id),
+                format: format.as_deref().and_then(SecretFormat::parse),
             });
         }
 
@@ -3932,6 +3943,28 @@ mod tests {
         assert_eq!(current.version, 1);
         assert!(current.usable);
         assert!(current.set_at >= before);
+    }
+
+    /// Each version is listed with the shape its value had when stored, read then so that listing opens nothing; one
+    /// stored before the shape was read lists none.
+    #[test]
+    fn each_version_lists_the_shape_of_its_value() {
+        let s = store();
+        let format = |s: &Store, name: &str| record(s, name).current().expect("a stored value").format;
+        leader_stored(&s, "token", "hunter2");
+        assert_eq!(format(&s, "token"), Some(SecretFormat::Text));
+
+        let pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI\n-----END PRIVATE KEY-----\n";
+        s.add_secret_version("token", pem, None).unwrap();
+        assert_eq!(format(&s, "token"), Some(SecretFormat::PrivateKey));
+
+        s.create_certificate("leader", "", "chain", pem, None).unwrap();
+        assert_eq!(format(&s, "leader"), Some(SecretFormat::PrivateKey));
+
+        s.conn()
+            .execute("UPDATE secret_versions SET format = NULL", [])
+            .unwrap();
+        assert_eq!(format(&s, "token"), None);
     }
 
     /// A certificate the leader keeps up to date says how until it is deleted; an uploaded one says nothing.
