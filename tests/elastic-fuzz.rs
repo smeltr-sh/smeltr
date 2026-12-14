@@ -243,12 +243,12 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
                     ("password", "changeme".to_string(), BASIC.to_string())
                 }
             };
-            // A value pasted with its trailing newline, which no header can carry.
+            // A value holding a line break inside it, which no header can carry. One at its ends is trimmed.
             let pasted = !matches!(target, Target::Live(_)) && rng.chance(12);
             if pasted {
                 cov.reach("auth.lineBreak");
             }
-            held = Some(format!("{value}{}", if pasted { "\n" } else { "" }));
+            held = Some(if pasted { format!("{value}\n{value}") } else { value });
             auth = Some(sent);
             d.insert(field.into(), json!({"secret": "es-auth", "version": 1 + rng.below(3)}));
         }
@@ -1333,13 +1333,13 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let metrics = smeltr::metrics::MetricsHandle::new(registry.clone(), "fuzz");
     let built = smeltr::io::build_destination(&config, &crate::harness::queue_account(), metrics, &secrets, None);
-    if let Some(value) = draw.held.as_ref().filter(|v| v.ends_with('\n')) {
+    if let Some(value) = draw.held.as_ref().filter(|v| v.contains('\n')) {
         // Refused where it is built, naming the reference and never the value.
         let why = match built {
             Ok(_) => return Err(format!("built with an `auth` value holding a line break\n{json}")),
             Err(e) => e.to_string(),
         };
-        if !why.contains("line break or control character") || why.contains(value.trim_end()) {
+        if !why.contains("line break or control character") || why.contains(value.as_str()) {
             return Err(format!(
                 "refused an `auth` value holding a line break with: {why}\n{json}"
             ));

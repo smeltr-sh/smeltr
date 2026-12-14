@@ -7,8 +7,8 @@ use crate::io::settings::{SecretRef, Tls};
 pub struct NamedSecret {
     pub reference: SecretRef,
     pub owner: Owner,
-    /// What to say when it is missing, e.g. `source "in": credentials`.
-    pub what: String,
+    /// The owner's field that names it, e.g. `credentials`.
+    pub field: &'static str,
 }
 
 /// The connector that names a secret, by the name its author gave it. It displays as `source "in"` or

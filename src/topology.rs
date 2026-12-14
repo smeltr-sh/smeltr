@@ -658,8 +658,9 @@ impl TopologyConfig {
             .filter(|s| held.value(&s.reference).is_none())
             .map(|s| {
                 format!(
-                    "{} names {}, which this worker does not have, or whose value is blank",
-                    s.what,
+                    "{}: {} names {}, which this worker does not have, or whose value is blank",
+                    s.owner,
+                    s.field,
                     s.reference.describe()
                 )
             });
@@ -1110,13 +1111,13 @@ mod tests {
         masks.into_iter().for_each(|(_, c)| c.reclaim(&mut pool));
     }
 
-    /// A bundle naming `reference` for `what`.
-    fn naming(what: &str, reference: SecretRef) -> TopologyConfig {
+    /// A bundle naming `reference` for destination "prod-es"'s `auth`.
+    fn naming(reference: SecretRef) -> TopologyConfig {
         TopologyConfig {
             named_secrets: vec![NamedSecret {
                 reference,
-                owner: crate::io::secrets::Owner::Source("in".to_string()),
-                what: what.to_string(),
+                owner: crate::io::secrets::Owner::Destination("prod-es".to_string()),
+                field: "auth",
             }],
             ..Default::default()
         }
@@ -1126,14 +1127,13 @@ mod tests {
     /// something, and "a secret is missing" does not say which secret or on whose behalf.
     #[test]
     fn a_missing_secret_is_reported_with_its_credential_and_owner() {
-        let t = naming(
-            r#"destination "prod-es": auth"#,
-            local("SMELTR_TEST_DEFINITELY_UNSET_AUTH"),
-        );
+        let t = naming(local("SMELTR_TEST_DEFINITELY_UNSET_AUTH"));
         let missing = t.missing_secrets(&HeldSecrets::default());
         assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].contains("prod-es"), "{missing:?}");
-        assert!(missing[0].contains("auth"), "{missing:?}");
+        assert!(
+            missing[0].starts_with(r#"destination "prod-es": auth names "#),
+            "{missing:?}"
+        );
         assert!(missing[0].contains("SMELTR_TEST_DEFINITELY_UNSET_AUTH"), "{missing:?}");
     }
 
@@ -1161,7 +1161,7 @@ mod tests {
     /// stands in: storing a value is staging it, and the commit quoting the number is what deploys it.
     #[test]
     fn a_bundle_runs_the_version_it_quotes_and_no_other() {
-        let t = naming(r#"destination "prod-es": auth"#, stored("es-auth", 7));
+        let t = naming(stored("es-auth", 7));
         assert!(t.missing_secrets(&held(&[("es-auth", 7, "ApiKey abc")])).is_empty());
         assert_eq!(
             t.missing_secrets(&held(&[("es-auth", 8, "ApiKey abc")])).len(),
@@ -1178,7 +1178,7 @@ mod tests {
     #[test]
     fn keeping_only_what_a_deployment_names_drops_the_rest() {
         let mut h = held(&[("es-auth", 7, "old"), ("es-auth", 8, "new"), ("gone", 1, "x")]);
-        let t = naming(r#"destination "prod-es": auth"#, stored("es-auth", 8));
+        let t = naming(stored("es-auth", 8));
         h.keep_only(&t.named_secrets, &[]);
         assert_eq!(h.versions(), vec![("es-auth".to_string(), 8)]);
     }

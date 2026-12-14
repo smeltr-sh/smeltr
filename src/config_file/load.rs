@@ -377,7 +377,7 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
                 owner: owner.clone(),
-                what: format!("{owner}: {field}"),
+                field,
             });
         }
         for (_, name) in named_certificates {
@@ -1382,12 +1382,12 @@ mod tests {
                 .unwrap()
         );
         let named = &system.topology.named_secrets;
-        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
+        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
         let key = SecretRef::LeaderStored {
             name: "db".into(),
             version: 2,
         };
-        assert_eq!(named, vec![(&key, r#"source "db": password"#)]);
+        assert_eq!(named, vec![(&key, "password")]);
     }
 
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.
@@ -3644,12 +3644,9 @@ mod tests {
         assert_eq!(uc.client_secret, secret);
         assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())
-            .map(|n| (n.reference.clone(), n.what.as_str()))
+            .map(|n| (n.reference.clone(), n.field))
             .collect();
-        assert_eq!(
-            named,
-            vec![(secret, r#"destination "lake": unityCatalog.clientSecret"#)]
-        );
+        assert_eq!(named, vec![(secret, "unityCatalog.clientSecret")]);
     }
 
     /// Steps nest, and a blank field inside an `if` is as broken as one outside it.
