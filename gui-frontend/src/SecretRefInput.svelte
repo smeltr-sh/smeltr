@@ -21,6 +21,7 @@
     type SecretFormat,
     type SecretRef,
   } from './api';
+  import InlineError from './InlineError.svelte';
   import NewSecret from './NewSecret.svelte';
   import PickOrNew from './PickOrNew.svelte';
   import { secrets } from './catalog.svelte';
@@ -62,6 +63,7 @@
     catalog.some((s) => s.name === name) ? name : `${name} (not listed)`;
 
   function choose(name: string) {
+    misfit = '';
     if (name === '') {
       onchange(undefined);
       return;
@@ -79,11 +81,28 @@
 
   let adding = $state(false);
 
-  /** A new secret is picked as it is added: a leader-stored one starts at its first version. */
+  const SHAPES: Record<SecretFormat, string> = {
+    text: 'text',
+    'private-key': 'a private key',
+    'service-account-key': 'a service account key',
+  };
+  /** Why the secret just added is not picked: its value is not a shape the field takes. */
+  let misfit = $state('');
+
+  /** A new secret is picked as it is added, if the field takes its value: a leader-stored one starts at its first
+   * version. */
   async function added(name: string, custody: SecretDto['custody']) {
     await secrets.read();
     adding = false;
-    onchange(custody === 'worker-local' ? name : { secret: name, version: 1 });
+    const made = catalog.find((s) => s.name === name);
+    const format = made && currentVersion(made)?.format;
+    const takes = accepts.map((f) => SHAPES[f]).join(' or ');
+    // `format` is set wherever `fits` refuses; TypeScript cannot see that.
+    misfit =
+      made && !fits(made) && format
+        ? `\`${name}\` is saved, but this field takes ${takes} and it holds ${SHAPES[format]}. Choose or make a secret that holds ${takes}.`
+        : '';
+    if (!misfit) onchange(custody === 'worker-local' ? name : { secret: name, version: 1 });
   }
 </script>
 
@@ -103,6 +122,7 @@
     <span class="at mono">v{value.version}</span>
   {/if}
 </div>
+<InlineError message={misfit} />
 <NewSecret
   open={adding}
   taken={catalog.map((s) => s.name)}
