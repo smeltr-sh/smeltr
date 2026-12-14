@@ -24,7 +24,7 @@
   import InlineError from './InlineError.svelte';
   import NewSecret from './NewSecret.svelte';
   import PickOrNew from './PickOrNew.svelte';
-  import { readSecrets, secretCatalog, showingSecrets } from './secretCatalog.svelte';
+  import { secrets } from './catalog.svelte';
 
   let {
     value,
@@ -39,7 +39,7 @@
     accepts: SecretFormat[];
   } = $props();
 
-  $effect(showingSecrets);
+  $effect(secrets.showing);
 
   /** The name this reference names, regardless of its shape. A blank name,
    * which a new connection starts with, names nothing. */
@@ -51,7 +51,7 @@
     return format === undefined || accepts.includes(format);
   };
 
-  let catalog = $derived(secretCatalog());
+  let catalog = $derived(secrets.listed() ?? []);
   /** What the field offers. A reference naming a secret it would not offer still shows its name, so editing
    * another field cannot silently drop it. */
   let choices = $derived.by(() => {
@@ -92,7 +92,7 @@
   /** A new secret is picked as it is added, if the field takes its value: a leader-stored one starts at its first
    * version. */
   async function added(name: string, custody: SecretDto['custody']) {
-    await readSecrets();
+    await secrets.read();
     adding = false;
     const made = catalog.find((s) => s.name === name);
     const format = made && currentVersion(made)?.format;
