@@ -2064,7 +2064,7 @@ fn remove(services: &[&str], run: &str) {
             ),
             "seaweedfs" => {
                 if let Some(at) = live::seaweedfs(&name) {
-                    call("DELETE", &format!("{at}/{run}"), &[], "");
+                    remove_bucket(&at, run);
                 }
             }
             "iceberg-rest" => {
@@ -2317,6 +2317,19 @@ fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u
     let body = (response.body_mut().with_config().limit(u64::MAX).read_to_string())
         .unwrap_or_else(|e| panic!("{method} {url}: {status}, and the body could not be read: {e}"));
     (status, body)
+}
+
+/// How long a deleted bucket must stay gone. SeaweedFS recreated 2 of 88 destination buckets half a millisecond after
+/// their delete.
+const STAYS_DELETED: Duration = Duration::from_millis(100);
+
+/// Deletes `bucket`, and deletes it again each time it comes back.
+fn remove_bucket(at: &str, bucket: &str) {
+    harness::wait::wait_until(&format!("{bucket} to stay deleted"), PATIENCE, || {
+        call("DELETE", &format!("{at}/{bucket}"), &[], "");
+        std::thread::sleep(STAYS_DELETED);
+        call("HEAD", &format!("{at}/{bucket}"), &[], "").0 == 404
+    });
 }
 
 /// `call`, which must succeed.
@@ -3139,4 +3152,38 @@ fn a_reply_longer_than_ureqs_default_cap_is_read_whole() {
     let (status, body) = call("GET", &url, &[], "");
     server.join().unwrap();
     assert_eq!((status, body.len()), (200, LONG));
+}
+
+#[test]
+fn a_bucket_that_comes_back_after_its_delete_is_deleted_again() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    // Answers that the bucket is still there until it has been deleted twice, and returns how many deletes it took.
+    let server = std::thread::spawn(move || {
+        let mut deletes = 0;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).unwrap();
+            let status = match &request[..read] {
+                r if r.starts_with(b"DELETE") => {
+                    deletes += 1;
+                    204
+                }
+                _ if deletes < 2 => 200,
+                _ => 404,
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status} -\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+            if status == 404 {
+                return deletes;
+            }
+        }
+    });
+    remove_bucket(&at, "returning");
+    assert_eq!(server.join().unwrap(), 2);
 }
