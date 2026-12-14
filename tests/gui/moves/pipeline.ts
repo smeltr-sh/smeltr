@@ -837,10 +837,10 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
 /** The steps that do not compile, by id, in the editor's order, each with the messages the leader gives it, as far
  * as they tell one error from another:
  * - a Remove or a Rename that names a field nothing before it makes, and no Call in the same if makes, one message
- *   for each field. The fields it can
- *   name are `_raw` and those a Call before it makes, unless a Rename at the top has taken them since (one inside an
- *   if clears them on its rows and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's,
- *   because `pickFields` never names one. A Rename's target then has no type, a message of its own;
+ *   for each field. The fields it can name are `_raw` and those a Call before it makes, unless a Rename at the top
+ *   has taken them since (one inside an if clears them on its rows and keeps them); the model counts none of an
+ *   Eval's, a Rename's or a Lookup's, because `pickFields` never names one. A Rename's target then has no type, a
+ *   message of its own;
  * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
  *   last Unroll of it at the top, which leaves an element there. */
 function stepErrors(model: Model): Map<string, string[]> {
@@ -859,6 +859,7 @@ function stepErrors(model: Model): Map<string, string[]> {
           (c.type === 'unroll' && top.has(c.id)),
       );
       if (!top.has(s.id)) broken.set(s.id, ['an unroll inside an if']);
+      // Not the leader's text: a key that changes with the inputs the leader's message changes with.
       else if (last?.type !== 'call' || !top.has(last.id))
         broken.set(s.id, [`unroll ${s.field} after ${last?.type ?? 'nothing'}`]);
       continue;
