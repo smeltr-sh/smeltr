@@ -16,6 +16,9 @@
 //! must make: a row is only a row when every engine does the same work.
 
 use super::*;
+use crate::clock::{
+    self, Clocked, FIRST_ROWS, Gauge, MOST_WARM, Ran, Speed, Swung, foretold, ran_out_at, seeded, swung,
+};
 
 /// What `just engine-speed` compares. Each runs the image named here, pinned so a rerun runs the same.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -386,7 +389,7 @@ type Documents = fn(line: &str) -> u64;
 
 /// A corpus: the records a workload's input is made of, record `i` as `line` makes it.
 #[derive(Clone, Copy)]
-struct Records {
+pub(crate) struct Records {
     /// Names its topics.
     name: &'static str,
     line: Line,
@@ -403,7 +406,7 @@ impl Records {
 }
 
 /// A service's JSON log, as `tests/reference/json_app.rs` makes it.
-const APP_LOG: Records = Records {
+pub(crate) const APP_LOG: Records = Records {
     name: "app",
     line,
     json: true,
@@ -805,49 +808,15 @@ fn rows() -> u64 {
     env_or("ENGINE_ROWS", 4_000_000)
 }
 
-/// How long a run is timed, from the end of its warm-up.
-const TIMED: Duration = Duration::from_secs(30);
-
-/// Records a finite input holds for the first run of a case and an engine, with no run before it to foretell its speed.
-/// An engine fast enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
-const FIRST_ROWS: u64 = 100_000;
-
-/// The records a finite input holds for a run on `cores`: what [`seeded`] gives at the speed of the engine's last run
-/// of the case, timed or out of input, scaled to these cores, and `FIRST_ROWS` for its first run. A run from S3 reads
-/// at most `rows()`, all the bucket holds.
+/// The records a finite input holds for a run on `cores`: what [`foretold`] gives from the engine's last run of the
+/// case, timed or out of input. A run from S3 reads at most `rows()`.
 fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
-    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine).map(|s| {
-        let scaled = |speed: f64| speed * cores as f64 / s.2 as f64;
-        match s.3 {
-            Speed::Timed { rate, warm } => seeded(scaled(rate), warm),
-            Speed::RanOut { reached } => seeded(scaled(reached), MOST_WARM),
-        }
-    });
-    sized(case, last.unwrap_or(FIRST_ROWS))
-}
-
-/// What a run gives the next run of its case and engine to size its input by.
-#[derive(Clone, Copy)]
-enum Speed {
-    /// It was timed at `rate` input records a second, after a warm-up of `warm`.
-    Timed { rate: f64, warm: Duration },
-    /// Its input ran out before its clock stopped, at the fastest speed it `reached`, whose warm-up is not known.
-    RanOut { reached: f64 },
+    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine);
+    sized(case, foretold(last.map(|s| (s.3, s.2)), cores))
 }
 
 /// A case's run of an engine on a given number of cores, and its [`Speed`].
 type Paced<'a> = (Case<'a>, Engine, usize, Speed);
-
-/// The records an engine reads at `speed` input records a second over a warm-up of `warm` plus one `STEADY` window and
-/// `TIMED`, with `SEEDED_MARGIN` more, so that its finite input lasts until its clock stops.
-fn seeded(speed: f64, warm: Duration) -> u64 {
-    (speed * SEEDED_MARGIN * (warm + STEADY + TIMED).as_secs_f64()) as u64
-}
-
-/// The extra share of records a finite input holds beyond what its speed gives over its run, since a run can outlast
-/// or outpace that: each slice ends on the first poll after `SLICE`, and a run on fewer cores than the run it was
-/// scaled from does more on each core than scaling by cores gives.
-const SEEDED_MARGIN: f64 = 1.25;
 
 /// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 never more than the
 /// bucket holds.
@@ -865,49 +834,17 @@ fn sized(case: Case, rows: u64) -> u64 {
 fn counted(run: &str, r: Timed) -> Result<Timed, String> {
     match (r.documents, &r.swung) {
         (0, _) => Err(format!("{run} timed no records")),
-        (_, Some(s)) => Err(format!(
-            "{run} is invalid: its timed slice {} ran at {:.0} records/s, {:.0}% of the median slice's {:.0} records/s",
-            s.slice,
-            s.speed,
-            s.speed / s.median * 100.0,
-            s.median
-        )),
+        (_, Some(s)) => Err(s.why(run)),
         _ => Ok(r),
     }
 }
 
-/// The records `run` runs again on, once, after its finite input of `rows` ran out before its clock stopped on try
-/// `tries`: what [`seeded`] gives at the fastest speed it `reached` over the longest warm-up, `MOST_WARM`. It fails on a
-/// second try, or when that many records are no more than `rows`, as from a full S3 bucket.
+/// What [`clock::again`] gives `run` of `case`, whose input from S3 holds at most what the bucket does.
 fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
-    let more = sized(case, seeded(reached, MOST_WARM));
-    match tries {
-        1 if more > rows => Ok(more),
-        1 => Err(format!(
-            "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
-             {reached:.0} records/s, would not hold more records; from S3, raise ENGINE_ROWS"
-        )),
-        _ => Err(format!(
-            "{run}'s input of {rows} records ran out again before its clock stopped"
-        )),
-    }
-}
-
-/// The speed a run whose input ran out reports: its fastest window (`reached`), or if more, the records it delivered
-/// per second over the whole run (`records` over `took`). An input can run out before its first window starts, as when
-/// one stored object holds it all.
-fn ran_out_at(reached: f64, records: f64, took: Duration) -> f64 {
-    reached.max(records / took.as_secs_f64())
-}
-
-/// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
-enum Ran {
-    Timed(Timed),
-    /// What [`ran_out_at`] gives: the speed of the fastest window, or of the whole run if that is faster, in input
-    /// records a second.
-    RanOut {
-        reached: f64,
-    },
+    clock::again(run, tries, reached, rows, |n| sized(case, n)).map_err(|why| match case.1.from {
+        In::S3Sqs => format!("{why}; from S3, raise ENGINE_ROWS"),
+        _ => why,
+    })
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -926,54 +863,6 @@ fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
 /// second, which never runs out, what [`seeded`] gives for that speed and the longest warm-up, if that is more.
 fn grows_to(rows: u64, ceiling: Option<f64>) -> u64 {
     ceiling.map_or(rows, |c| rows.max(seeded(c, MOST_WARM)))
-}
-
-/// Each engine warms for at least this long, and for a tenth of its records if that takes longer: the JVM engines compile
-/// their hot paths as they run.
-const WARM: Duration = Duration::from_secs(20);
-
-/// After `WARM`, an engine warms on until a `STEADY` window delivers within `STEADY_WITHIN` of the window before, or
-/// for `MOST_WARM` in all: a JVM engine on few cores compiles while it competes for them. A plateau the engine leaves
-/// while it is timed makes its run invalid (`SLICE_WITHIN`).
-const STEADY: Duration = Duration::from_secs(5);
-const STEADY_WITHIN: f64 = 0.05;
-const MOST_WARM: Duration = Duration::from_secs(120);
-
-/// Whether `now`, the speed of one `STEADY` window, is within `STEADY_WITHIN` of `before`, the window before it.
-fn steady(before: f64, now: f64) -> bool {
-    before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
-}
-
-/// A run is timed in slices this long, and is invalid when one is more than `SLICE_WITHIN` above or below the median
-/// slice: a stall or a swing would otherwise only lower the run's average.
-const SLICE: Duration = Duration::from_secs(10);
-const SLICE_WITHIN: f64 = 0.2;
-
-/// A timed slice past `SLICE_WITHIN` of the median slice.
-#[derive(Clone, Debug, PartialEq)]
-struct Swung {
-    /// Which slice of the timed run, from 1.
-    slice: usize,
-    /// Its speed and the median slice's, in input records a second.
-    speed: f64,
-    median: f64,
-}
-
-/// The slice of `slices`, each a timed slice's speed, furthest from their median, if it is past `SLICE_WITHIN` of it.
-fn swung(slices: &[f64]) -> Option<Swung> {
-    let mut sorted = slices.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let median = *sorted.get(sorted.len() / 2)?;
-    let off = |s: f64| (s - median).abs() / median;
-    let (i, &speed) = slices
-        .iter()
-        .enumerate()
-        .max_by(|a, b| off(*a.1).total_cmp(&off(*b.1)))?;
-    (median > 0.0 && off(speed) > SLICE_WITHIN).then_some(Swung {
-        slice: i + 1,
-        speed,
-        median,
-    })
 }
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
@@ -1007,16 +896,21 @@ const PASSWORD: &str = RECEIVER_TOKEN;
 /// `bench:connector-speed`, as basic authentication sends it.
 const BASIC: &str = "Basic YmVuY2g6Y29ubmVjdG9yLXNwZWVk";
 
-/// A container the harness started. Removed, with its volumes, when dropped: NiFi's image keeps its repositories in
-/// volumes of their own.
+/// A container. One the harness started is removed, with its volumes, when dropped: NiFi's image keeps its repositories
+/// in volumes of their own.
 struct Container {
     id: String,
     /// The Docker it runs on: another host's (`engine_host`), or this one's.
     host: Option<String>,
+    /// The harness started it, rather than `just live-up`.
+    started: bool,
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
         let _ = docker(self.host.as_deref())
             .args(["rm", "-f", "-v", &self.id])
             .stdout(Stdio::null())
@@ -1037,6 +931,7 @@ impl Container {
         Container {
             id: String::from_utf8(out.stdout).unwrap().trim().to_string(),
             host: host.map(str::to_string),
+            started: true,
         }
     }
 
@@ -1215,7 +1110,7 @@ fn remove_dead_harnesses() {
 /// The Kafka cluster every Kafka row shares, on the harness's cores: `ENGINE_BROKERS` brokers (1 unless set), the
 /// first also its controller. Their logs are in memory, so a row measures the engine, not the disk, and their CPU is
 /// reported beside each row's.
-struct Broker {
+pub(crate) struct Broker {
     containers: Vec<Container>,
     brokers: String,
     runtime: tokio::runtime::Runtime,
@@ -1328,6 +1223,23 @@ impl Broker {
         broker
     }
 
+    /// The cluster at `brokers`, which the live tests' containers `ids` run: they are left running.
+    pub(crate) fn attach(brokers: &str, ids: &[String]) -> Broker {
+        let kept = |id: &String| Container {
+            id: id.clone(),
+            host: None,
+            started: false,
+        };
+        Broker {
+            containers: ids.iter().map(kept).collect(),
+            brokers: brokers.to_string(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+
     /// Panics with a broker's log once it has stopped.
     fn check(&self, what: &str) {
         for container in &self.containers {
@@ -1347,22 +1259,28 @@ impl Broker {
             .expect("a Kafka admin client")
     }
 
-    fn create(&self, topic: &str) {
+    /// Creates `topic`, unless it is already there.
+    pub(crate) fn create(&self, topic: &str) {
         use rdkafka::admin::{AdminOptions, NewTopic, TopicReplication};
+        use rdkafka::types::RDKafkaErrorCode::TopicAlreadyExists;
         let admin = self.admin();
         let made = self.runtime.block_on(admin.create_topics(
-            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1))],
+            // A topic outlives a run on brokers it shares with others, and `holds` counts records from offset 0.
+            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1)).set("retention.ms", "-1")],
             &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
         ));
         for result in made.expect("the broker answers") {
-            result.unwrap_or_else(|(t, e)| panic!("topic {t}: {e}"));
+            match result {
+                Ok(_) | Err((_, TopicAlreadyExists)) => {}
+                Err((t, e)) => panic!("topic {t}: {e}"),
+            }
         }
     }
 
     /// Panics, naming `run`, unless its topics fit the brokers' in-memory logs: `adds` times its `rows` of `records`,
     /// each taking as much of the logs as a record of the corpus's shared topic does. A broker whose log is full stops,
     /// and every run after it fails.
-    fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
+    pub(crate) fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
         let holds = self.holds(&shared);
@@ -1446,7 +1364,7 @@ impl Broker {
     /// Has `group` start at the last `rows` records of `topic`, which holds `records` from record 0, and returns the
     /// number of the first of them. The records the topic lacks are added first. Each partition's offset is committed
     /// for `group`, so an engine in `group` reads from there to the topic's end.
-    fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
+    pub(crate) fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
         use rdkafka::consumer::{CommitMode, Consumer};
         use rdkafka::types::RDKafkaErrorCode::{CoordinatorLoadInProgress, CoordinatorNotAvailable, NotCoordinator};
         let holds = self.holds(topic);
@@ -1502,7 +1420,7 @@ impl Broker {
 
     /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
     /// count short of what the topic holds would give new records numbers already used.
-    fn holds(&self, topic: &str) -> u64 {
+    pub(crate) fn holds(&self, topic: &str) -> u64 {
         use rdkafka::consumer::Consumer;
         let consumer = self.consumer();
         (0..partitions())
@@ -2229,14 +2147,14 @@ fn made(
 
 /// What a run that pulls reads: the first `CHECK_ROWS` records to be checked, or the records a finite input holds.
 #[derive(Clone, Copy)]
-enum Corpus {
+pub(crate) enum Corpus {
     Check,
     Input(u64),
 }
 
 impl Corpus {
     /// The topic that holds it of `records`.
-    fn topic(self, records: Records) -> String {
+    pub(crate) fn topic(self, records: Records) -> String {
         match self {
             Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
             Corpus::Input(_) => format!("{INPUT_TOPIC}-{}", records.name),
@@ -2523,7 +2441,7 @@ fn time(
     rest: &[usize],
     services: &Services,
     rows: u64,
-) -> Ran {
+) -> Ran<Timed> {
     let broker = services.broker.as_ref();
     // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
     // records are seeded once rather than for each run.
@@ -2575,72 +2493,42 @@ fn time(
         }
         std::thread::sleep(delivered.pause());
     };
-    wait_for(
-        &format!("{run} warming"),
-        (warm(rows) as f64 * kept) as u64,
-        count,
-        &mut each,
-    );
-    // A finite input has run out once the engine has delivered all it holds.
-    let left = || count() < most;
-    // The speed `count` grew at over `during`, in input records a second, ending early once the input ran out.
-    let mut speed = |during: Duration| {
-        let (from, at) = (count(), Instant::now());
-        while at.elapsed() < during && left() {
-            std::thread::sleep(Duration::from_millis(100));
-            each();
-        }
-        (count() - from) as f64 / kept / at.elapsed().as_secs_f64()
-    };
-    // An object destination's count moves a whole object at a time, every `STORE_SECS`, and is read once a second, so a
-    // window or a slice of it is no speed to compare: its run warms without the steady check and is timed
-    // without the slice check.
-    let stepped = matches!(ends.give, Give::Store(_));
-    let (mut reached, mut before) = (0.0_f64, None);
-    let mut ran_out = loop {
-        let now = speed(STEADY);
-        reached = reached.max(now);
-        if !left() {
-            break true;
-        }
-        let warmed = began.elapsed() >= WARM && (stepped || before.is_some_and(|b| steady(b, now)));
-        if warmed || began.elapsed() >= MOST_WARM {
-            break false;
-        }
-        before = Some(now);
-    };
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
         (_, Give::Store(store)) => store.container.usage().0,
         (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().container.usage().0,
         _ => b.map_or(0.0, Broker::cpu),
     };
-    let (at, docs, (cpu, _), b_cpu, idle_before) = (
-        Instant::now(),
-        count(),
-        running.container.usage(),
-        peer(broker),
-        idle(rest),
-    );
-    let mut slices: Vec<f64> = Vec::new();
-    while !ran_out && at.elapsed() < TIMED {
-        let now = speed(SLICE);
-        reached = reached.max(now);
-        ran_out = !left();
-        slices.push(now);
-    }
-    let wall = at.elapsed().as_secs_f64();
-    let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
+    let gauge = Gauge {
+        count: &count,
+        kept,
+        most,
+        stepped: matches!(ends.give, Give::Store(_)).then_some(Duration::from_secs(STORE_SECS)),
+    };
+    let Clocked {
+        warm: warmed,
+        records: docs,
+        wall,
+        swung,
+        ran_out,
+        reached,
+        from: ((cpu, _), b_cpu, idle_before),
+        to: ((cpu_after, peak), b_after, idle_after),
+        ..
+    } = clock::clock(run, warm(rows), &gauge, &mut each, || {
+        (running.container.usage(), peer(broker), idle(rest))
+    });
+    let wall = wall.as_secs_f64();
     let timed = Timed {
         rows_per_sec: docs as f64 / kept / wall,
         cpu: (cpu_after - cpu) / wall,
         peak,
-        broker: (peer(broker) - b_cpu) / wall,
-        harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
+        broker: (b_after - b_cpu) / wall,
+        harness: 1.0 - (idle_after - idle_before) / wall / rest.len() as f64,
         documents: docs,
         seconds: wall,
-        warm: at - began,
-        swung: if stepped { None } else { swung(&slices) },
+        warm: warmed,
+        swung,
         delivered: 0,
         compression: None,
     };
@@ -4018,22 +3906,9 @@ mod tests {
         assert_eq!(grows_to(10_000_000, Some(10_000.0)), 10_000_000);
     }
 
-    /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
-    /// jumped; such a run is invalid.
+    /// A run whose timed slices swung ([`swung`]) is invalid.
     #[test]
-    fn a_run_with_a_slice_past_slice_within_of_the_median_is_invalid() {
-        assert_eq!(swung(&[1_000.0, 1_100.0, 900.0, 1_050.0]), None);
-        assert_eq!(
-            swung(&[1_000.0, 30.0, 1_020.0]),
-            Some(Swung {
-                slice: 2,
-                speed: 30.0,
-                median: 1_000.0
-            })
-        );
-        assert_eq!(swung(&[900.0, 1_000.0, 1_280.0]).map(|s| s.slice), Some(3));
-        assert_eq!(swung(&[]), None);
-        assert_eq!(swung(&[0.0, 0.0, 0.0]), None);
+    fn a_run_whose_slices_swung_is_invalid() {
         let run = Timed {
             rows_per_sec: 1_000.0,
             documents: 30_000,
@@ -4046,16 +3921,6 @@ mod tests {
             why.contains("r is invalid: its timed slice 2 ran at 30 records/s"),
             "{why}"
         );
-    }
-
-    /// A window's speed is steady when it is within `STEADY_WITHIN` of the window's before it, and never after a window
-    /// that delivered nothing.
-    #[test]
-    fn an_engine_is_warm_once_a_window_delivers_within_steady_within_of_the_window_before() {
-        assert!(steady(10_000.0, 10_400.0));
-        assert!(steady(10_000.0, 9_600.0));
-        assert!(!steady(10_000.0, 10_600.0));
-        assert!(!steady(0.0, 0.0));
     }
 
     /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the

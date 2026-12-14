@@ -28,7 +28,8 @@ flowchart LR
   container share the remaining cores. `CONNECTOR_THREADS=1,2,4` gives the worker that many cores, and a transform
   thread for each.
 - **A source row** seeds its service before the worker starts, then reads it into a sink on this host. Object
-  sources read files of 5,000 lines.
+  sources read files of 5,000 lines. The Kafka source reads the end of one topic that all its rows share; the topic
+  grows to the largest input any row reads.
 - **A receiver row** sends from the machine running the test through a relay container to the worker, which
   delivers to a sink on that machine. On the shaped link the relay's link is shaped, so each request and its answer
   cross the link once.
@@ -37,10 +38,14 @@ flowchart LR
   metric records. Destinations that write files close one every 5 seconds, the
   least they allow.
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
-  directory, table or index that the row made.
+  directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
+  seed it again.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
-- **The clock.** The first tenth of a row's records is the warm-up and is not timed. A row moves 1,000,000 records
-  unless `CONNECTOR_ROWS` says otherwise.
+- **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
+  in a row agree on its speed, then is timed in slices. A row fails when its slices differ by more than the limit in
+  `tests/clock.rs`. A source's input is sized from the speed of the row before it, and a row whose input runs out
+  before its clock stops runs again on a larger input. A destination that writes files is timed from one commit to a
+  later commit, not in slices, so each timed span covers whole file intervals.
 - **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
   costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
   each row on each link in every round.
@@ -75,8 +80,6 @@ rather than measuring a perfect network.
   resource did: the row waited on round trips, polls or acknowledgements, which a slower link lengthens. A service
   that spreads its work over many threads or processes saturates none of them. Its **Service cores** then shows how
   busy the service was: a value near the cores it can use means the service was the slow side.
-- **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
-  after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
   so a `<service> thread` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and
   Iceberg rows use SeaweedFS, which uses every core.

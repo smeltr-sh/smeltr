@@ -32,6 +32,14 @@ services:
       # Pinned rather than left to the image default, which the tests would
       # otherwise silently depend on.
       KAFKA_NUM_PARTITIONS: 1
+      # Kafka's own 100 KiB receive buffer caps each connection, at about half a LAN producer's rate and a tenth of it
+      # 80 ms away; -1 lets the OS size both buffers to the path.
+      KAFKA_SOCKET_RECEIVE_BUFFER_BYTES: -1
+      KAFKA_SOCKET_SEND_BUFFER_BYTES: -1
+      # In memory, so a benchmark measures the engine, not the disk.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    tmpfs:
+      - /var/lib/kafka/data:uid=1000
     healthcheck:
       # Ready once its group coordinator answers: asking for a group makes `__consumer_offsets`, and until it is loaded
       # the first commit is refused with NOT_COORDINATOR.
@@ -47,6 +55,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    tmpfs:
+      - /var/lib/kafka/data:uid=1000
     environment:
       <<: *kafka
       KAFKA_NODE_ID: 2
