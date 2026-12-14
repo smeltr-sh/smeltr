@@ -111,13 +111,15 @@ async function signIn(walk: Walk) {
   const { page, who, leader } = walk;
   const on = await screen(page);
   if (on === 'choose-password') {
-    const chosen = `fuzz-chosen-${walk.seed}`;
+    const chosen = `fuzz-chosen-password-${walk.seed}`;
     for (const label of ['New password', 'Confirm new password']) {
       const field = page.getByLabel(label, { exact: true });
       await field.click();
       await field.fill(chosen);
     }
     await page.getByRole('button', { name: 'Change password' }).click();
+    // A refusal here is the fuzzer's own password, and would keep the walk on this screen.
+    await expect(page.getByLabel('New password', { exact: true })).toBeHidden();
     walk.password = chosen;
     return;
   }
