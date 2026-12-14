@@ -216,8 +216,8 @@ drops each. A name is bound at the top level. A first write inside an `if`
 or a loop binds the name there, typed by every write to it in that
 construct, and null on a record no arm ran: `if (c) x = 1; else x = "1";` makes
 `x` a variant, and a lone `if (c) x = 1;` an `i64`. The name is declared
-ahead of the construct, so a branch that reads it before writing it reads
-null there, which compiles with a warning. A declaration inside the
+ahead of the construct, so a read inside it that no write there comes before
+reads null, which compiles with a warning. A declaration inside the
 construct states that type instead, once, and the construct's other writes
 keep it; a declaration there of a name bound outside is a compile error, and
 `let` binds the body's own names. Where the record may hold a key of the

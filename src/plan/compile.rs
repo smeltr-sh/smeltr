@@ -2499,9 +2499,16 @@ impl Compiler<'_> {
     /// again.
     fn resolve_writes(&mut self, target: &str, value: &Expr, id: FunctionId) -> Option<Vec<(Place, Resolved)>> {
         // A copy shares the slot it reads, so no expression reads it.
-        if let ExprKind::Field(name) = &value.kind {
-            self.syms.note_read(name);
+        fn copied<'e>(value: &'e Expr, out: &mut Vec<&'e str>) {
+            match &value.kind {
+                ExprKind::Field(name) => out.push(name),
+                ExprKind::Object(entries) => entries.iter().for_each(|(_, v)| copied(v, out)),
+                _ => {}
+            }
         }
+        let mut names = Vec::new();
+        copied(value, &mut names);
+        names.into_iter().for_each(|n| self.syms.note_read(n));
         let writes = match binding::writes(target, value, &self.syms) {
             Ok(writes) => writes,
             Err(message) => {
@@ -3989,6 +3996,8 @@ impl Compiler<'_> {
         };
         self.restore(saved);
         let mut names = Vec::new();
+        // The names declared null ahead of the construct, which a read reaches until a write there takes it off.
+        let mut null_ahead = Vec::new();
         for (name, first) in found {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
             // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant.
@@ -4025,10 +4034,15 @@ impl Compiler<'_> {
                 },
             );
             self.assign(&name, &decl, false, true, here);
+            if !keyed {
+                null_ahead.push(name.clone());
+            }
             names.push(name);
         }
         self.pass = Pass::Compiling(names);
+        self.syms.unwritten = Some(null_ahead);
         f(self);
+        self.syms.unwritten = None;
         self.pass = Pass::Outside;
     }
 
@@ -4434,16 +4448,7 @@ impl Compiler<'_> {
         }
         // Each arm starts from what the `if` declared ahead and is not written yet, as the rows it takes do. After the
         // `if`, a name some arm wrote holds a value on some rows.
-        let unwritten = self.syms.unwritten.clone();
-        let start = unwritten.clone().or_else(|| match &self.pass {
-            Pass::Compiling(names) => Some(
-                (names.iter())
-                    .filter(|n| self.record_key(n, Span::default()).is_none())
-                    .cloned()
-                    .collect(),
-            ),
-            _ => None,
-        });
+        let start = self.syms.unwritten.clone();
         let mut left = start.clone();
         for (arm, cond) in [(0, cond.clone()), (1, negate(cond))] {
             if arms[arm] {
@@ -4457,16 +4462,13 @@ impl Compiler<'_> {
                 }
             }
         }
-        self.syms.unwritten = unwritten.and(left);
+        self.syms.unwritten = left;
     }
 
     /// Warns of each name the steps of `id` read before their branch of an `if` wrote it.
     fn note_unwritten_reads(&mut self, id: FunctionId) {
         for name in std::mem::take(&mut self.syms.read_unwritten) {
-            self.warn(
-                id,
-                format!("`{name}` is read before this branch of the `if` writes it, so it is null here"),
-            );
+            self.warn(id, format!("`{name}` is read here before it is written, so it is null"));
         }
     }
 
@@ -5247,7 +5249,7 @@ mod tests {
     /// An `if` declares what it writes ahead of itself, so a branch that reads a name before it writes it reads null.
     #[test]
     fn a_read_before_its_branch_writes_the_name_is_a_warning() {
-        let early = ["`x` is read before this branch of the `if` writes it, so it is null here"];
+        let early = ["`x` is read here before it is written, so it is null"];
         assert_eq!(closed_warnings(r#"if (_raw == "a") { y = x; x = 1 }"#), early);
         // The other branch's write is not on this branch's rows.
         assert_eq!(closed_warnings(r#"if (_raw == "a") { x = 1 } else { y = x }"#), early);
@@ -5264,6 +5266,13 @@ mod tests {
             closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { x = 1 } y = x }"#),
             Vec::<String>::new()
         );
+        // A write before the `if`, in the construct that holds it, is on every row the `if` takes.
+        assert_eq!(
+            closed_warnings(r#"try { x = 1; if (_raw == "a") { y = x } } catch (e) {}"#),
+            Vec::<String>::new()
+        );
+        // An object literal copies what it names.
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = {a: x}; x = 1 }"#), early);
         // A loop reads what its last trip wrote.
         assert_eq!(
             closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { y = x; x = 1; i = i + 1 } }"#),

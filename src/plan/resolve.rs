@@ -90,8 +90,8 @@ pub struct SymbolTable {
     under: Object,
     /// Nothing may be bound here (`over_plan_output`), so a variant takes a type with `as`, never a declaration.
     reads_only: bool,
-    /// Inside an `if`'s branch, the names the `if` declared ahead of itself that the branch has not written yet: a
-    /// read of one is null on every row the branch takes.
+    /// Inside an `if`, a loop or a `try`, the names it declared null ahead of itself that nothing on the way here has
+    /// written: a read of one is null on every row that reaches it.
     pub(crate) unwritten: Option<Vec<String>>,
     /// The names of `unwritten` read since the compiler last took them.
     pub(crate) read_unwritten: Vec<String>,

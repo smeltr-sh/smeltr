@@ -1709,7 +1709,7 @@ mod tests {
             warnings_of(config, &[]),
             [(
                 Some("ren".to_string()),
-                "`w` is read before this branch of the `if` writes it, so it is null here".to_string()
+                "`w` is read here before it is written, so it is null".to_string()
             )]
         );
     }
