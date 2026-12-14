@@ -1,12 +1,12 @@
-//! The Delta destination against LocalStack's S3, and through Unity Catalog against the GCS and Azure emulators, as
-//! `just live-up` runs them.
+//! The Delta destination against LocalStack's and SeaweedFS's S3, and through Unity Catalog against LocalStack and the
+//! GCS and Azure emulators, as `just live-up` runs them.
 //!
 //! `io::delta`'s unit tests cover the log, its commits and its checkpoints against an in-memory store. This file is
 //! the contract with a real S3 API: a commit is written only where none is, two destinations on one table take turns
 //! in its log, and the log's adds name exactly the data files in the bucket.
 //!
-//! Point it at `S3_TEST_ENDPOINT`, `GCS_TEST_ENDPOINT` and `AZURE_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a
-//! missing one fails rather than skips.
+//! Point it at `S3_TEST_ENDPOINT`, `SEAWEEDFS_TEST_ENDPOINT`, `GCS_TEST_ENDPOINT` and `AZURE_TEST_ENDPOINT`. Under
+//! `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
 use crate::harness;
 use crate::live;
@@ -93,137 +93,136 @@ fn commit(s3: &str, root: &str, version: u64) -> Vec<serde_json::Value> {
 /// turn in the same log, and the commit that reaches the checkpoint interval is checkpointed before the next.
 #[test]
 fn live_rows_are_committed_to_a_delta_log_it_creates() {
-    let Some(s3) = live::s3("live_rows_are_committed_to_a_delta_log_it_creates") else {
-        return;
-    };
-    live::bucket(&s3, BUCKET);
-    let root = unique("access");
+    live::each_s3("live_rows_are_committed_to_a_delta_log_it_creates", |s3| {
+        live::bucket(s3, BUCKET);
+        let root = unique("access");
 
-    let plan = harness::compile_ok(vec![harness::code(
-        0,
-        "host: str; n: i64; Object.assign($, json(_raw));",
-    )]);
-    let record = harness::record(&plan);
-    let config = DeltaDestinationConfig {
-        other_keys: Default::default(),
-        changes: TableChanges::ALL,
-        location: format!("s3://{BUCKET}/{root}"),
-        unity_catalog: None,
-        partition_by: vec!["host".to_string()],
-        storage: S3Access {
-            region: Some("us-east-1".to_string()),
-            endpoint: Some(s3.clone()),
-            auth_endpoint: None,
-            sign_in: AwsSignIn::Key(AccessKey {
-                id: stored("key-id"),
-                secret: stored("key"),
-            }),
-        },
-        compression: Compression::Zstd(3),
-        in_flight: 2,
-        max_object_bytes: 1024 * 1024,
-        file_interval: Duration::from_secs(60),
-    };
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("key-id".to_string(), 1, "test".to_string()),
-        ("key".to_string(), 1, "test".to_string()),
-    ]);
-    let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-    let build = || {
-        smeltr::io::build_destination(
-            &crate::harness::destination(DestinationKind::Delta(config.clone())),
-            &crate::harness::queue_account(),
-            metrics.clone(),
-            &secrets,
-            Some(&records),
-        )
-        .expect("built")
-    };
-    let mut d = build();
-    let rows = |texts: &[&str]| {
-        let chunk = harness::cut(&plan, texts);
-        (0..texts.len() as u32)
-            .map(|row| OwnedRecord {
-                payload: smeltr::plan::config::Payload::Record,
-                columns: Some(Columns {
-                    chunk: chunk.clone(),
-                    row,
+        let plan = harness::compile_ok(vec![harness::code(
+            0,
+            "host: str; n: i64; Object.assign($, json(_raw));",
+        )]);
+        let record = harness::record(&plan);
+        let config = DeltaDestinationConfig {
+            other_keys: Default::default(),
+            changes: TableChanges::ALL,
+            location: format!("s3://{BUCKET}/{root}"),
+            unity_catalog: None,
+            partition_by: vec!["host".to_string()],
+            storage: S3Access {
+                region: Some("us-east-1".to_string()),
+                endpoint: Some(s3.to_string()),
+                auth_endpoint: None,
+                sign_in: AwsSignIn::Key(AccessKey {
+                    id: stored("key-id"),
+                    secret: stored("key"),
                 }),
-                record_of: Some(smeltr::io::RecordOf::Route(0)),
-                ..OwnedRecord::default()
-            })
-            .collect::<Vec<_>>()
-    };
-    deliver(
-        d.as_mut(),
-        1,
-        rows(&[
-            r#"{"host":"a","n":1}"#,
-            r#"{"host":"b","n":2}"#,
-            r#"{"host":"a","n":3}"#,
-        ]),
-    );
+            },
+            compression: Compression::Zstd(3),
+            in_flight: 2,
+            max_object_bytes: 1024 * 1024,
+            file_interval: Duration::from_secs(60),
+        };
+        let mut secrets = HeldSecrets::default();
+        secrets.set_stored([
+            ("key-id".to_string(), 1, "test".to_string()),
+            ("key".to_string(), 1, "test".to_string()),
+        ]);
+        let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
+        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
+        let build = || {
+            smeltr::io::build_destination(
+                &crate::harness::destination(DestinationKind::Delta(config.clone())),
+                &crate::harness::queue_account(),
+                metrics.clone(),
+                &secrets,
+                Some(&records),
+            )
+            .expect("built")
+        };
+        let mut d = build();
+        let rows = |texts: &[&str]| {
+            let chunk = harness::cut(&plan, texts);
+            (0..texts.len() as u32)
+                .map(|row| OwnedRecord {
+                    payload: smeltr::plan::config::Payload::Record,
+                    columns: Some(Columns {
+                        chunk: chunk.clone(),
+                        row,
+                    }),
+                    record_of: Some(smeltr::io::RecordOf::Route(0)),
+                    ..OwnedRecord::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        deliver(
+            d.as_mut(),
+            1,
+            rows(&[
+                r#"{"host":"a","n":1}"#,
+                r#"{"host":"b","n":2}"#,
+                r#"{"host":"a","n":3}"#,
+            ]),
+        );
 
-    let created = commit(&s3, &root, 0);
-    let protocol = &created.iter().find(|a| a.get("protocol").is_some()).unwrap()["protocol"];
-    assert_eq!(
-        *protocol,
-        serde_json::json!({"minReaderVersion": 1, "minWriterVersion": 2})
-    );
-    let metadata = &created.iter().find(|a| a.get("metaData").is_some()).unwrap()["metaData"];
-    assert_eq!(metadata["partitionColumns"], serde_json::json!(["host"]));
-    let first = commit(&s3, &root, 1);
-    let adds: Vec<&serde_json::Value> = first.iter().filter_map(|a| a.get("add")).collect();
-    assert_eq!(adds.len(), 2, "one file per host: {first:?}");
-    assert!(
-        adds.iter().all(|a| a["path"].as_str().unwrap().starts_with("host=")),
-        "{adds:?}"
-    );
-    let stats: serde_json::Value = serde_json::from_str(adds[0]["stats"].as_str().unwrap()).unwrap();
-    assert!(stats["numRecords"].as_u64().unwrap() >= 1, "{stats}");
-    let txn = &first.iter().find(|a| a.get("txn").is_some()).unwrap()["txn"];
-    assert_eq!(txn["version"], 1, "{txn}");
+        let created = commit(s3, &root, 0);
+        let protocol = &created.iter().find(|a| a.get("protocol").is_some()).unwrap()["protocol"];
+        assert_eq!(
+            *protocol,
+            serde_json::json!({"minReaderVersion": 1, "minWriterVersion": 2})
+        );
+        let metadata = &created.iter().find(|a| a.get("metaData").is_some()).unwrap()["metaData"];
+        assert_eq!(metadata["partitionColumns"], serde_json::json!(["host"]));
+        let first = commit(s3, &root, 1);
+        let adds: Vec<&serde_json::Value> = first.iter().filter_map(|a| a.get("add")).collect();
+        assert_eq!(adds.len(), 2, "one file per host: {first:?}");
+        assert!(
+            adds.iter().all(|a| a["path"].as_str().unwrap().starts_with("host=")),
+            "{adds:?}"
+        );
+        let stats: serde_json::Value = serde_json::from_str(adds[0]["stats"].as_str().unwrap()).unwrap();
+        assert!(stats["numRecords"].as_u64().unwrap() >= 1, "{stats}");
+        let txn = &first.iter().find(|a| a.get("txn").is_some()).unwrap()["txn"];
+        assert_eq!(txn["version"], 1, "{txn}");
 
-    // A second destination on the table: each commit lands on the other's, in one log with no gap.
-    let mut other = build();
-    for batch in 2..12 {
-        let d = if batch % 2 == 0 { d.as_mut() } else { other.as_mut() };
-        let host = if batch % 2 == 0 { "c" } else { "d" };
-        deliver(d, batch, rows(&[&format!(r#"{{"host":"{host}","n":{batch}}}"#)]));
-    }
-    let log = keys(&s3, &format!("{root}/_delta_log/"));
-    let commits: Vec<&String> = log
-        .iter()
-        .filter(|k| k.ends_with(".json") && !k.contains(".checkpoint."))
-        .collect();
-    assert_eq!(commits.len(), 12, "commit 0 and eleven of rows: {log:?}");
-    // Version 10 reached the checkpoint interval: its writer checkpoints it before its next commit.
-    deliver(d.as_mut(), 12, rows(&[r#"{"host":"c","n":12}"#]));
-    deliver(other.as_mut(), 13, rows(&[r#"{"host":"d","n":13}"#]));
-    let log = keys(&s3, &format!("{root}/_delta_log/"));
-    let checkpoint = format!("{root}/_delta_log/00000000000000000010.checkpoint.parquet");
-    assert!(log.contains(&checkpoint), "{log:?}");
-    let last: serde_json::Value =
-        serde_json::from_str(&read(&s3, &format!("{root}/_delta_log/_last_checkpoint"))).unwrap();
-    assert_eq!(last["version"], 10, "{last}");
+        // A second destination on the table: each commit lands on the other's, in one log with no gap.
+        let mut other = build();
+        for batch in 2..12 {
+            let d = if batch % 2 == 0 { d.as_mut() } else { other.as_mut() };
+            let host = if batch % 2 == 0 { "c" } else { "d" };
+            deliver(d, batch, rows(&[&format!(r#"{{"host":"{host}","n":{batch}}}"#)]));
+        }
+        let log = keys(s3, &format!("{root}/_delta_log/"));
+        let commits: Vec<&String> = log
+            .iter()
+            .filter(|k| k.ends_with(".json") && !k.contains(".checkpoint."))
+            .collect();
+        assert_eq!(commits.len(), 12, "commit 0 and eleven of rows: {log:?}");
+        // Version 10 reached the checkpoint interval: its writer checkpoints it before its next commit.
+        deliver(d.as_mut(), 12, rows(&[r#"{"host":"c","n":12}"#]));
+        deliver(other.as_mut(), 13, rows(&[r#"{"host":"d","n":13}"#]));
+        let log = keys(s3, &format!("{root}/_delta_log/"));
+        let checkpoint = format!("{root}/_delta_log/00000000000000000010.checkpoint.parquet");
+        assert!(log.contains(&checkpoint), "{log:?}");
+        let last: serde_json::Value =
+            serde_json::from_str(&read(s3, &format!("{root}/_delta_log/_last_checkpoint"))).unwrap();
+        assert_eq!(last["version"], 10, "{last}");
 
-    // The log's adds are the data files in the bucket.
-    let mut named = Vec::new();
-    for version in 1..=13 {
-        for action in commit(&s3, &root, version) {
-            if let Some(path) = action["add"]["path"].as_str() {
-                named.push(format!("{root}/{path}"));
+        // The log's adds are the data files in the bucket.
+        let mut named = Vec::new();
+        for version in 1..=13 {
+            for action in commit(s3, &root, version) {
+                if let Some(path) = action["add"]["path"].as_str() {
+                    named.push(format!("{root}/{path}"));
+                }
             }
         }
-    }
-    named.sort();
-    let files: Vec<String> = keys(&s3, &format!("{root}/"))
-        .into_iter()
-        .filter(|k| !k.contains("/_delta_log/"))
-        .collect();
-    assert_eq!(named, files);
+        named.sort();
+        let files: Vec<String> = keys(s3, &format!("{root}/"))
+            .into_iter()
+            .filter(|k| !k.contains("/_delta_log/"))
+            .collect();
+        assert_eq!(named, files);
+    });
 }
 
 /// A Databricks workspace on 127.0.0.1 whose Unity Catalog places `catalog.web.access` at `location`, any other

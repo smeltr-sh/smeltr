@@ -1301,8 +1301,8 @@ fn a_bundle_names_its_sources_credentials_then_its_destinations() {
       "routes": [{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["es"]}]}]
     }"#;
     let system = load_str(json).expect("must load");
-    let named: Vec<(&str, &smeltr::io::settings::SecretRef)> = (system.topology.named_secrets.iter())
-        .map(|n| (n.what.as_str(), &n.reference))
+    let named: Vec<(String, &smeltr::io::settings::SecretRef)> = (system.topology.named_secrets.iter())
+        .map(|n| (format!("{}: {}", n.owner, n.field), &n.reference))
         .collect();
     let stored = |name: &str, version| smeltr::io::settings::SecretRef::LeaderStored {
         name: name.into(),
@@ -1311,8 +1311,8 @@ fn a_bundle_names_its_sources_credentials_then_its_destinations() {
     assert_eq!(
         named,
         [
-            (r#"source "s": credentials"#, &stored("k", 1)),
-            (r#"destination "es": auth"#, &stored("es-auth", 2)),
+            (r#"source "s": credentials"#.to_string(), &stored("k", 1)),
+            (r#"destination "es": auth"#.to_string(), &stored("es-auth", 2)),
         ]
     );
 }
@@ -2350,8 +2350,8 @@ fn a_splunk_hec_token_is_listed_as_a_secret() {
     };
     assert_eq!(splunk(&system).token, token);
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&token, r#"destination "hec": token"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&token, "token")]);
 }
 
 /// `receipt` and the raw endpoint have to be chosen by name, and when they are, they load.
@@ -2454,8 +2454,8 @@ fn an_http_destination_names_its_credential_headers_as_secrets() {
     };
     assert_eq!(h.credentials, vec![("DD-API-KEY".to_string(), key.clone())]);
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&key, r#"destination "intake": credentials"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&key, "credentials")]);
 }
 
 /// One Prometheus destination at `url`, with `extra` spliced into its object.
@@ -2945,7 +2945,7 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
         }
     );
     let named = &system.topology.named_secrets;
-    let named: Vec<&str> = named.iter().map(|n| n.what.as_str()).collect();
+    let named: Vec<String> = named.iter().map(|n| format!("{}: {}", n.owner, n.field)).collect();
     assert_eq!(
         named,
         [
@@ -3218,7 +3218,12 @@ fn gcs_and_azure_destinations_load_with_the_shared_settings() {
     let json = gcs_config(r#","serviceAccountKey":{"secret":"gcs-key","version":1}"#);
     let system = load_str(&json).expect("must load");
     assert!(matches!(&objects(&system).cloud, Cloud::Gcs(g) if g.access.service_account_key.is_some()));
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named: Vec<String> = system
+        .topology
+        .named_secrets
+        .iter()
+        .map(|n| format!("{}: {}", n.owner, n.field))
+        .collect();
     assert_eq!(named, [r#"destination "lake": serviceAccountKey"#]);
 
     let json = azure_config(r#","tenantId":"t","clientId":"c","clientSecret":"AZURE_SECRET""#);
@@ -3346,7 +3351,7 @@ fn an_s3_sqs_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 2, "{named:?}");
 }
 
@@ -3581,7 +3586,7 @@ fn an_s3_list_source_loads_with_every_field() {
         Some("acme")
     );
     assert_eq!(o.framing, Framing::Object);
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 2, "{named:?}");
 
     let system = load_str(&s3_list_config(r#","start":"new""#)).expect("must load");
@@ -3869,7 +3874,7 @@ fn a_gcs_list_source_loads_with_every_field() {
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("gs://acme-logs/app/")
     );
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
@@ -4042,7 +4047,7 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("azure://acme/logs/app/")
     );
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 
     let system = load_str(&azure_list_config(r#","accessKey":"AZURE_KEY","afterCommit":"delete""#)).expect("must load");
@@ -4123,7 +4128,12 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
     assert!(system.topology.sources[0].tls.is_none());
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named: Vec<String> = system
+        .topology
+        .named_secrets
+        .iter()
+        .map(|n| format!("{}: {}", n.owner, n.field))
+        .collect();
     assert_eq!(named, [r#"source "l": password"#]);
     assert_eq!(system.topology.sources[0].meta(), SourceMeta::SFTP);
     assert_eq!(
@@ -4210,7 +4220,12 @@ fn an_sftp_source_loads_with_every_field() {
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("sftp://smeltr@sftp.example.com:2222/srv/export/app/")
     );
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named: Vec<String> = system
+        .topology
+        .named_secrets
+        .iter()
+        .map(|n| format!("{}: {}", n.owner, n.field))
+        .collect();
     assert_eq!(named, [r#"source "l": privateKey"#]);
 }
 
@@ -4296,7 +4311,7 @@ fn an_sftp_destination_loads_as_an_object_store() {
     assert_eq!(sftp.access.host, "sftp.example.com");
     assert!(matches!(&sftp.access.credential, SftpCredential::PrivateKey(r) if r.describe().contains("SFTP_KEY")));
     let named = &system.topology.named_secrets;
-    let named: Vec<&str> = named.iter().map(|n| n.what.as_str()).collect();
+    let named: Vec<String> = named.iter().map(|n| format!("{}: {}", n.owner, n.field)).collect();
     assert_eq!(named, [r#"destination "lake": privateKey"#]);
 }
 
@@ -4395,7 +4410,7 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
@@ -4515,7 +4530,7 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(600));
-    let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
@@ -5122,8 +5137,8 @@ fn an_http_api_source_loads_with_every_field() {
     };
     assert_eq!(h.credentials, vec![("Authorization".to_string(), key.clone())]);
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&key, r#"source "g": credentials"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&key, "credentials")]);
 }
 
 #[test]
@@ -5255,8 +5270,8 @@ fn an_okta_source_loads_with_the_defaults() {
         version: 2,
     };
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&key, r#"source "o": token"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&key, "token")]);
 }
 
 #[test]
@@ -5339,8 +5354,8 @@ fn an_okta_source_signs_in_as_a_service_app() {
         assert_eq!(private_key, &key);
         assert_eq!(key_id.as_deref(), want);
         let named = &system.topology.named_secrets;
-        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-        assert_eq!(named, vec![(&key, r#"source "o": privateKey"#)]);
+        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+        assert_eq!(named, vec![(&key, "privateKey")]);
     }
 }
 
@@ -6410,8 +6425,8 @@ fn a_postgres_source_loads_with_the_defaults() {
         version: 2,
     };
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&key, r#"source "pg": password"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&key, "password")]);
 }
 
 /// A position mode begins now unless told otherwise, at the beginning, or from a value of its first column's type.
@@ -6699,8 +6714,8 @@ fn an_http_api_source_signs_in_as_an_app() {
     assert_eq!(scope.as_deref(), Some("read"));
     assert_eq!(held, &secret);
     let named = &system.topology.named_secrets;
-    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
-    assert_eq!(named, vec![(&secret, r#"source "g": clientSecret"#)]);
+    let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
+    assert_eq!(named, vec![(&secret, "clientSecret")]);
 
     let json = http_api_config(
         "https://api.example/v1/events",

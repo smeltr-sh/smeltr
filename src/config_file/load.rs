@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
-use crate::io::secrets::{NamedCertificate, NamedSecret};
+use crate::io::secrets::{NamedCertificate, NamedSecret, Owner};
 use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
@@ -365,24 +365,25 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
+        .map(|s| (Owner::Source(s.id.clone()), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
+        .map(|d| (Owner::Destination(d.id.clone()), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
     for (owner, secrets, named_certificates) in sources.chain(destinations) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
-                what: format!("{owner}: {field}"),
+                owner: owner.clone(),
+                field,
             });
         }
         for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
-                what: owner.clone(),
+                what: owner.to_string(),
             });
         }
     }
@@ -1381,12 +1382,12 @@ mod tests {
                 .unwrap()
         );
         let named = &system.topology.named_secrets;
-        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
+        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
         let key = SecretRef::LeaderStored {
             name: "db".into(),
             version: 2,
         };
-        assert_eq!(named, vec![(&key, r#"source "db": password"#)]);
+        assert_eq!(named, vec![(&key, "password")]);
     }
 
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.
@@ -3643,12 +3644,9 @@ mod tests {
         assert_eq!(uc.client_secret, secret);
         assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())
-            .map(|n| (n.reference.clone(), n.what.as_str()))
+            .map(|n| (n.reference.clone(), n.field))
             .collect();
-        assert_eq!(
-            named,
-            vec![(secret, r#"destination "lake": unityCatalog.clientSecret"#)]
-        );
+        assert_eq!(named, vec![(secret, "unityCatalog.clientSecret")]);
     }
 
     /// Steps nest, and a blank field inside an `if` is as broken as one outside it.

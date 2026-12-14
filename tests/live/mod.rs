@@ -32,6 +32,18 @@ pub fn seaweedfs(test_name: &str) -> Option<String> {
     service(test_name, "SEAWEEDFS_TEST_ENDPOINT", "SeaweedFS's S3 (`just live-up`)")
 }
 
+/// Runs `test` against each S3 that `just live-up` runs, LocalStack and then SeaweedFS, and passes it that S3's
+/// endpoint. A test that needs only S3 runs on both, so it catches a difference between the two stores. A store whose
+/// variable is unset is skipped, or fails the test, as `service` decides.
+pub fn each_s3(test_name: &str, mut test: impl FnMut(&str)) {
+    for (store, endpoint) in [("LocalStack", s3(test_name)), ("SeaweedFS", seaweedfs(test_name))] {
+        if let Some(endpoint) = endpoint {
+            println!("{test_name} on {store}");
+            test(&endpoint);
+        }
+    }
+}
+
 /// Makes `bucket` at the S3 endpoint `s3`. A conflict, which means the bucket exists already, counts as success; any
 /// other failure panics.
 pub fn bucket(s3: &str, bucket: &str) {

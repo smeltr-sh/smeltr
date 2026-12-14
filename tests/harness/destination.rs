@@ -287,7 +287,7 @@ pub enum Broken {
 /// identity's key is left out, being the identity's rather than the connector's.
 pub fn connector_secrets(topology: &smeltr::topology::TopologyConfig) -> Vec<smeltr::io::settings::SecretRef> {
     (topology.named_secrets.iter())
-        .filter(|n| !n.what.contains(": the identity "))
+        .filter(|n| !n.field.starts_with("the identity "))
         .map(|n| n.reference.clone())
         .collect()
 }

@@ -1,4 +1,4 @@
-//! Generated cases against the Delta destination on LocalStack's S3, as `just live-up` runs it.
+//! Generated cases against the Delta destination on LocalStack's and on SeaweedFS's S3, as `just live-up` runs them.
 //!
 //! Each seed draws a record, the table's partitioning, the file settings and the batches, and one or two destinations
 //! write them at once to a new table, found by its location or through a Unity Catalog workspace. The table is then
@@ -12,7 +12,8 @@
 //!   commit leaves, and in no other row;
 //! - where the table keeps in-commit timestamps, each commit opening with one later than the commit's before it.
 //!
-//! Point it at `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
+//! Point it at `S3_TEST_ENDPOINT` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! fails rather than skips.
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -39,7 +40,7 @@ use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
 
-/// Each seed makes a table and writes a few commits to it; this many run in about a minute against LocalStack.
+/// Each seed makes a table and writes a few commits to it; this many run against each store.
 const SEEDS: std::ops::Range<u64> = 0..24;
 
 /// A multipart upload's part, as the destination cuts them: a file past it goes up in parts.
@@ -507,80 +508,79 @@ struct Seen {
 
 #[test]
 fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
-    let Some(s3) = live::s3("live_generated_tables_hold_every_row_once_in_a_consistent_log") else {
-        return;
-    };
-    live::bucket(&s3, BUCKET);
-    let mut coverage = Coverage::new(
-        [
-            "type bool",
-            "type i64",
-            "type f64",
-            "type str",
-            "type datetime",
-            "type struct",
-            "type open struct",
-            "type array",
-            "type variant",
-            "partition by bool",
-            "partition by i64",
-            "partition by str",
-            "partition by datetime",
-            "partition columns 0",
-            "partition columns 1",
-            "partition columns 2",
-            "rows big",
-            "rows wide",
-            "rows narrow",
-            "unity catalog",
-            "location",
-            "compression none",
-            "compression snappy",
-            "compression gzip",
-            "compression lz4",
-            "compression zstd",
-            "compression level",
-            "checkpoint interval set",
-            "checkpoint interval default",
-            "identity one writer",
-            "identity two writers",
-            "no identity column",
-            "in-commit timestamps",
-            "no in-commit timestamps",
-            "evolve schema on",
-            "evolve schema off",
-            "writers 1",
-            "writers 2",
-            "then Nothing",
-            "then WaitInterval",
-            "checkpoint written",
-            "multipart upload",
-            "file rolled",
-        ]
-        .map(String::from),
-    );
-    fuzz::run(SEEDS, |seed| {
-        let mut rng = Rng::seeded(seed);
-        let case = case(seed, &mut rng, &mut coverage);
-        let seen =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s3, seed, &case))).map_err(|panic| {
-                let why = (panic.downcast_ref::<String>().cloned())
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                format!("{why}\n  case: {}", case.summary())
-            })?;
-        if seen.checkpoints > 0 {
-            coverage.reach("checkpoint written");
-        }
-        if seen.multipart {
-            coverage.reach("multipart upload");
-        }
-        if seen.rolled {
-            coverage.reach("file rolled");
-        }
-        Ok(())
+    live::each_s3("live_generated_tables_hold_every_row_once_in_a_consistent_log", |s3| {
+        live::bucket(s3, BUCKET);
+        let mut coverage = Coverage::new(
+            [
+                "type bool",
+                "type i64",
+                "type f64",
+                "type str",
+                "type datetime",
+                "type struct",
+                "type open struct",
+                "type array",
+                "type variant",
+                "partition by bool",
+                "partition by i64",
+                "partition by str",
+                "partition by datetime",
+                "partition columns 0",
+                "partition columns 1",
+                "partition columns 2",
+                "rows big",
+                "rows wide",
+                "rows narrow",
+                "unity catalog",
+                "location",
+                "compression none",
+                "compression snappy",
+                "compression gzip",
+                "compression lz4",
+                "compression zstd",
+                "compression level",
+                "checkpoint interval set",
+                "checkpoint interval default",
+                "identity one writer",
+                "identity two writers",
+                "no identity column",
+                "in-commit timestamps",
+                "no in-commit timestamps",
+                "evolve schema on",
+                "evolve schema off",
+                "writers 1",
+                "writers 2",
+                "then Nothing",
+                "then WaitInterval",
+                "checkpoint written",
+                "multipart upload",
+                "file rolled",
+            ]
+            .map(String::from),
+        );
+        fuzz::run(SEEDS, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let case = case(seed, &mut rng, &mut coverage);
+            let seen =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, seed, &case))).map_err(|panic| {
+                    let why = (panic.downcast_ref::<String>().cloned())
+                        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    format!("{why}\n  case: {}", case.summary())
+                })?;
+            if seen.checkpoints > 0 {
+                coverage.reach("checkpoint written");
+            }
+            if seen.multipart {
+                coverage.reach("multipart upload");
+            }
+            if seen.rolled {
+                coverage.reach("file rolled");
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
     });
-    coverage.assert_complete();
 }
 
 fn stored(name: &str) -> SecretRef {
