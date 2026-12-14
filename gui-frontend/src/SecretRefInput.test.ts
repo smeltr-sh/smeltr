@@ -110,3 +110,42 @@ it('offers none of the catalog to someone who may not list it', async () => {
     ]),
   );
 });
+
+// A value added from a key field that holds text is stored, but the field is not pointed at it, and says why.
+it('picks a new secret only where the field takes its value', async () => {
+  administrator = true;
+  const listed = [...CATALOG];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') listed.push(stored('pasted', 'text'));
+      return new Response(JSON.stringify({ ok: true, errors: [], secrets: listed }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }),
+  );
+  const picked: unknown[] = [];
+  picker = mount(SecretRefInput, {
+    target: document.body,
+    props: { value: undefined, accepts: ['private-key'], onchange: (v) => picked.push(v) },
+  });
+  await vi.waitFor(() => expect(document.querySelectorAll('option').length).toBeGreaterThan(2));
+  const select = document.querySelector('select')!;
+  select.value = [...select.options].find((o) => o.textContent!.includes('New secret'))!.value;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  const type = (input: HTMLInputElement, text: string) => {
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  type(document.querySelector<HTMLInputElement>('input[placeholder="kafka-west-sasl"]')!, 'pasted');
+  type(document.querySelector<HTMLInputElement>('input[aria-label="value"]')!, 'hunter2');
+  flushSync();
+  document.querySelector<HTMLFormElement>('dialog form, form')!.requestSubmit();
+  await vi.waitFor(() =>
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'This field takes a private key; pasted holds text.',
+    ),
+  );
+  expect(picked).toEqual([]);
+});
