@@ -104,9 +104,10 @@ pub fn need(method: &Method, path: &str) -> Need {
         | (Method::GET | Method::HEAD | Method::DELETE, ["captures", _])
         | (Method::POST, ["captures", _, "stop"])
         | (Method::GET | Method::HEAD, ["captures", _, "records"]) => Need::Somewhere(Level::Viewer),
-        // Names, versions and where each is used, never a value: what a secret picker offers whoever saves a form.
+        // Names, versions and where each is used, never a value: what a form's secret picker shows, which whoever
+        // may read the form may read.
         (Method::GET | Method::HEAD, ["secrets"]) | (Method::GET | Method::HEAD, ["certificates"]) => {
-            Need::Somewhere(Level::Editor)
+            Need::Somewhere(Level::Viewer)
         }
 
         // Branches and changes. Which areas a change touches is in the branch, so reviewing and deploying one, and
@@ -428,9 +429,9 @@ mod tests {
     }
 
     #[test]
-    fn what_a_form_offers_needs_editor_somewhere() {
+    fn what_a_form_offers_needs_viewer_somewhere() {
         for path in ["/api/secrets", "/api/certificates"] {
-            assert_eq!(get(path), Need::Somewhere(Level::Editor), "{path}");
+            assert_eq!(get(path), Need::Somewhere(Level::Viewer), "{path}");
         }
     }
 

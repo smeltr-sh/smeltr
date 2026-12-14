@@ -258,7 +258,7 @@
     manifestEditor.loading = false;
   }
   void load().then(arrive);
-  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
+  void fieldCatalogs(holdsSomewhere('viewer')).then((c) => ({ secrets, kafka } = c));
 
   /** A new route starts on a source no route reads yet, so it opens a card of its own; once every source has one, it
    * starts with no source. */
