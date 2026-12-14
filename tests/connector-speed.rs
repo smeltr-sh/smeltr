@@ -2101,8 +2101,7 @@ mod kafka {
         // size of a record, and the first row's are few.
         let holds = broker.holds(&topic);
         if holds > 0 {
-            let adds = rows.saturating_sub(holds) as f64 / rows as f64;
-            broker.fits(run, engines::APP_LOG, rows, adds);
+            broker.fits(run, engines::APP_LOG, rows.saturating_sub(holds), 1.0);
         }
         broker.tail(&topic, run, rows, engines::APP_LOG);
         Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}))

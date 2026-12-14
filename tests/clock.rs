@@ -219,32 +219,23 @@ pub(crate) fn clock<S>(
         }
         before = Some(now);
     };
+    // A stepped run is timed from a commit, so its clock spans whole intervals.
     if let Some(interval) = gauge.stepped {
         ran_out = ran_out || commit(run, count, interval, &left, &mut *each);
-        let (at, counted, from) = (Instant::now(), count(), snapshot());
-        while !ran_out && at.elapsed() < TIMED {
-            ran_out = commit(run, count, interval, &left, &mut *each);
-        }
-        let (wall, records, to) = (at.elapsed(), count() - counted, snapshot());
-        return Clocked {
-            began,
-            warm: at - began,
-            records,
-            wall,
-            swung: None,
-            ran_out,
-            reached: reached.max(records as f64 / gauge.kept / wall.as_secs_f64()),
-            from,
-            to,
-        };
     }
     let (at, counted, from) = (Instant::now(), count(), snapshot());
+    // A stepped run takes no slices, so none swings.
     let mut slices: Vec<f64> = Vec::new();
     while !ran_out && at.elapsed() < TIMED {
-        let now = speed(SLICE, &mut *each);
-        reached = reached.max(now);
-        ran_out = !left();
-        slices.push(now);
+        match gauge.stepped {
+            Some(interval) => ran_out = commit(run, count, interval, &left, &mut *each),
+            None => {
+                let now = speed(SLICE, &mut *each);
+                reached = reached.max(now);
+                ran_out = !left();
+                slices.push(now);
+            }
+        }
     }
     let (wall, records, to) = (at.elapsed(), count() - counted, snapshot());
     Clocked {
@@ -254,7 +245,7 @@ pub(crate) fn clock<S>(
         wall,
         swung: swung(&slices),
         ran_out,
-        reached,
+        reached: reached.max(records as f64 / gauge.kept / wall.as_secs_f64()),
         from,
         to,
     }
