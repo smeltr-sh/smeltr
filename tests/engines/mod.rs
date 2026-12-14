@@ -3418,6 +3418,8 @@ mod announced {
         containers: Vec<Container>,
         /// Where an engine reaches S3 and SQS.
         pub url: String,
+        /// Gives the services back every core when the run is stopped.
+        _unpinning: crate::OnStop,
     }
 
     const BUCKET: &str = "bench-in";
@@ -3434,11 +3436,14 @@ mod announced {
                 host: None,
                 started: false,
             };
+            let containers: Vec<Container> = crate::containers(&SERVICES).into_iter().map(kept).collect();
+            let ids: Vec<String> = containers.iter().map(|c| c.id.clone()).collect();
+            pin(&ids, cpus);
             let objects = Objects {
-                containers: crate::containers(&SERVICES).into_iter().map(kept).collect(),
+                containers,
                 url: "http://127.0.0.1:8334".into(),
+                _unpinning: crate::on_stop(move || pin(&ids, &every_cpu())),
             };
-            objects.pin(cpus);
             let deadline = Instant::now() + PATIENCE;
             while stores::fetch("PUT", &format!("{}/{BUCKET}", objects.url), &[], Vec::new()).is_none() {
                 objects.check("the objects");
@@ -3559,21 +3564,6 @@ mod announced {
             self.containers.iter().map(|c| c.usage().0).sum()
         }
 
-        /// Keeps the services on `cpus`, as the harness keeps the services it starts.
-        fn pin(&self, cpus: &[usize]) {
-            let list: Vec<String> = cpus.iter().map(|c| c.to_string()).collect();
-            let out = docker(None)
-                .args(["update", "--cpuset-cpus", &list.join(",")])
-                .args(self.containers.iter().map(|c| &c.id))
-                .output()
-                .expect("docker runs");
-            assert!(
-                out.status.success(),
-                "the objects stay on their cores: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
         fn sqs(&self, action: &str, body: Value) -> Value {
             let target = format!("AmazonSQS.{action}");
             let headers = [
@@ -3593,8 +3583,24 @@ mod announced {
     impl Drop for Objects {
         /// Gives the services back every core, as `just live-up` started them.
         fn drop(&mut self) {
-            self.pin(&every_cpu());
+            let ids: Vec<String> = self.containers.iter().map(|c| c.id.clone()).collect();
+            pin(&ids, &every_cpu());
         }
+    }
+
+    /// Keeps the containers `ids` on `cpus`, as the harness keeps the services it starts.
+    fn pin(ids: &[String], cpus: &[usize]) {
+        let list: Vec<String> = cpus.iter().map(|c| c.to_string()).collect();
+        let out = docker(None)
+            .args(["update", "--cpuset-cpus", &list.join(",")])
+            .args(ids)
+            .output()
+            .expect("docker runs");
+        assert!(
+            out.status.success(),
+            "the objects stay on their cores: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn key(f: u64) -> String {
