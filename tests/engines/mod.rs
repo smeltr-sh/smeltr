@@ -1075,6 +1075,12 @@ fn container(host: Option<&str>, run: &str, cpus: &[usize], gb: u64) -> Command 
 /// host and is no longer alive. A harness stopped by a signal never drops its containers, and a broker left running
 /// takes memory and cores from the next run's measurements.
 fn remove_dead_harnesses() {
+    remove_harnesses(|pid| !std::path::Path::new("/proc").join(pid).exists());
+}
+
+/// Removes, with their volumes, the containers on this host's Docker and the engine host's whose harness ran on this
+/// host as the process `gone` names.
+fn remove_harnesses(gone: impl Fn(&str) -> bool) {
     let here = this_host();
     let mut hosts = vec![None, engine_host()];
     hosts.dedup();
@@ -1094,7 +1100,7 @@ fn remove_dead_harnesses() {
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter_map(|(id, harness)| Some((id, harness.strip_prefix(&here)?)))
-            .filter(|(_, pid)| !std::path::Path::new("/proc").join(pid).exists())
+            .filter(|(_, pid)| gone(pid))
             .map(|(id, _)| id)
             .collect();
         if !dead.is_empty() {
@@ -2584,6 +2590,8 @@ fn speed() {
         );
     }
     remove_dead_harnesses();
+    let me = std::process::id().to_string();
+    let _removing = on_stop(move || remove_harnesses(|harness| harness == me));
     let counts = core_counts();
     let cores = engine_cores();
     let most = *counts.iter().max().unwrap();
