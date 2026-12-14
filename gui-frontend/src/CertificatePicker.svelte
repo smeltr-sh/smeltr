@@ -21,9 +21,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Field from './Field.svelte';
-  import { reported } from './errors.svelte';
-  import { listCertificates, type CertificateDto } from './api';
-  import { holdsSomewhere } from './access';
+  import type { CertificateDto } from './api';
+  import { certificates as catalog } from './catalog.svelte';
   import { expiry } from './time';
 
   let {
@@ -56,12 +55,8 @@
     usableAs: Use;
   } = $props();
 
-  /** `undefined` until the list arrives, so a name it does not hold is not offered as missing before then. */
-  let certificates: CertificateDto[] | undefined = $state();
-  if (holdsSomewhere('viewer'))
-    listCertificates()
-      .then((listed) => (certificates = listed))
-      .catch(reported);
+  $effect(catalog.showing);
+  let certificates = $derived(catalog.listed());
 
   const usable = (c: CertificateDto) =>
     ({ server: c.forServers, client: c.forClients, signing: c.forSigning })[usableAs];
