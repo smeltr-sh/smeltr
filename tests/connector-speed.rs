@@ -1303,7 +1303,8 @@ impl Smeltr {
         unsafe {
             command.pre_exec(move || {
                 set_affinity(0, &worker);
-                // The leader dies with the harness, which a signal can stop before it drops the leader.
+                // The leader dies with the harness, which a signal can stop before it drops the leader: with the thread
+                // that starts it, so the thread that holds it starts it.
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             })
@@ -1475,6 +1476,7 @@ fn stop_dead_harnesses() {
     for pid in processes() {
         if harness(pid).is_some_and(|h| !std::path::Path::new("/proc").join(h).exists()) {
             // SAFETY: signals one process that carries a dead harness's name, so a smeltr this harness started.
+            // A pid is at most `pid_max`, 2^22, so it fits.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
     }
@@ -3044,7 +3046,10 @@ fn a_run_stops_what_dead_harnesses_left_running() {
         assert!(Instant::now() < deadline, "the dead harness's process still runs");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(live.try_wait().unwrap().is_none(), "the live harness's process was stopped");
+    assert!(
+        live.try_wait().unwrap().is_none(),
+        "the live harness's process was stopped"
+    );
     live.kill().unwrap();
     live.wait().unwrap();
 }
