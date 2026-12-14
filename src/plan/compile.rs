@@ -4355,10 +4355,11 @@ impl Compiler<'_> {
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
         self.outer.push(std::mem::take(&mut self.instrs));
         self.loop_firsts.push(self.syms.next_slot());
-        // A loop's body reads what its last trip wrote, so a read ahead of a write there is no mistake.
-        let unwritten = self.syms.unwritten.replace(Vec::new());
+        // A loop's body reads what its last trip wrote, so a read ahead of a write there is no mistake; a write there
+        // holds a value after it, on the rows a trip took.
+        let reads = self.syms.read_unwritten.len();
         f(self);
-        self.syms.unwritten = unwritten;
+        self.syms.read_unwritten.truncate(reads);
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
         std::mem::replace(&mut self.instrs, saved)
@@ -5266,6 +5267,10 @@ mod tests {
         // A loop reads what its last trip wrote.
         assert_eq!(
             closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { y = x; x = 1; i = i + 1 } }"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { x = 1; i = i + 1 } y = x }"#),
             Vec::<String>::new()
         );
         assert_eq!(
