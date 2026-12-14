@@ -4183,8 +4183,9 @@ export type CertificateDto = {
   kept?: 'issued' | 'acme';
 };
 
-export async function listCertificates(): Promise<CertificateDto[]> {
-  return (await readJson<{ certificates: CertificateDto[] }>('/api/certificates')).certificates;
+export async function listCertificates(weight: Weight = 'bar'): Promise<CertificateDto[]> {
+  return (await readJson<{ certificates: CertificateDto[] }>('/api/certificates', weight))
+    .certificates;
 }
 
 /** `certificate` is PEM, leaf first, ending with its root for a private authority; `privateKey` is its PEM key. */

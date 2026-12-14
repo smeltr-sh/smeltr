@@ -82,3 +82,22 @@ it('refuses a certificate for signing whose key may not sign', async () => {
   await options('signing', 'encrypts');
   expect(error()).toContain('IAM Roles Anywhere requires');
 });
+
+// A page of several pickers, as the TLS fields are, reads the list once for all of them.
+it('reads the certificates once for every picker on screen', async () => {
+  await options('server');
+  unmount(picker!);
+  picker = undefined;
+  const fetched = vi.mocked(fetch);
+  fetched.mockClear();
+  const read = () =>
+    fetched.mock.calls.filter(([url]) => String(url).includes('/api/certificates'));
+  const pickers = (['server', 'client'] as const).map((usableAs) =>
+    mount(CertificatePicker, { target: document.body, props: { value: undefined, usableAs } }),
+  );
+  flushSync();
+  await vi.waitFor(() => expect(read()).not.toHaveLength(0));
+  await tick();
+  expect(read()).toHaveLength(1);
+  pickers.forEach((p) => unmount(p));
+});
