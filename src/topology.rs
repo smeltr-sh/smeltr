@@ -1115,7 +1115,7 @@ mod tests {
         TopologyConfig {
             named_secrets: vec![NamedSecret {
                 reference,
-                owner: "source \"in\"".to_string(),
+                owner: crate::io::secrets::Owner::Source("in".to_string()),
                 what: what.to_string(),
             }],
             ..Default::default()

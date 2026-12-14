@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
-use crate::io::secrets::{NamedCertificate, NamedSecret};
+use crate::io::secrets::{NamedCertificate, NamedSecret, Owner};
 use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
@@ -365,11 +365,11 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
+        .map(|s| (Owner::Source(s.id.clone()), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
+        .map(|d| (Owner::Destination(d.id.clone()), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
     for (owner, secrets, named_certificates) in sources.chain(destinations) {
@@ -383,7 +383,7 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
         for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
-                what: owner.clone(),
+                what: owner.to_string(),
             });
         }
     }

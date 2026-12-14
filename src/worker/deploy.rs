@@ -428,7 +428,7 @@ fn spawn_reader(
 /// Returns the descriptions of the secrets destination `d` names, joined with " and ", or an empty string when it
 /// names none.
 fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -> String {
-    let owner = format!("destination {:?}", d.name);
+    let owner = crate::io::secrets::Owner::Destination(d.name.clone());
     let named = system.topology.named_secrets.iter().filter(|s| s.owner == owner);
     named.map(|s| s.reference.describe()).collect::<Vec<_>>().join(" and ")
 }

@@ -6,10 +6,25 @@ use crate::io::settings::{SecretRef, Tls};
 #[derive(Clone, Debug)]
 pub struct NamedSecret {
     pub reference: SecretRef,
-    /// The connector that names the secret, e.g. `destination "out"`.
-    pub owner: String,
+    pub owner: Owner,
     /// What to say when it is missing, e.g. `source "in": credentials`.
     pub what: String,
+}
+
+/// The connector that names a secret, by the name its author gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Source(String),
+    Destination(String),
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Owner::Source(name) => write!(f, "source {name:?}"),
+            Owner::Destination(name) => write!(f, "destination {name:?}"),
+        }
+    }
 }
 
 /// One certificate a bundle names but does not carry: the entry of the leader's list, and the connector presenting
