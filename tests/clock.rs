@@ -56,12 +56,21 @@ pub(crate) fn swung(slices: &[f64]) -> Option<Swung> {
     let mut sorted = slices.to_vec();
     sorted.sort_by(f64::total_cmp);
     let median = *sorted.get(sorted.len() / 2)?;
-    let off = |s: f64| (s - median).abs() / median;
+    // A slice that moved while the median slice moved nothing is as far off as a slice can be.
+    let off = |s: f64| {
+        if median > 0.0 {
+            (s - median).abs() / median
+        } else if s > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    };
     let (i, &speed) = slices
         .iter()
         .enumerate()
         .max_by(|a, b| off(*a.1).total_cmp(&off(*b.1)))?;
-    (median > 0.0 && off(speed) > SLICE_WITHIN).then_some(Swung {
+    (off(speed) > SLICE_WITHIN).then_some(Swung {
         slice: i + 1,
         speed,
         median,
@@ -305,6 +314,7 @@ mod tests {
         assert_eq!(swung(&[900.0, 1_000.0, 1_280.0]).map(|s| s.slice), Some(3));
         assert_eq!(swung(&[]), None);
         assert_eq!(swung(&[0.0, 0.0, 0.0]), None);
+        assert_eq!(swung(&[1_000.0, 0.0, 0.0]).map(|s| s.slice), Some(1));
     }
 
     /// A window's speed is steady when it is within `STEADY_WITHIN` of the window's before it, and never after a window
