@@ -2290,16 +2290,15 @@ const FILE_SECS: u64 = 5;
 /// Records in each file an object source reads: a log file's worth.
 const FILE_ROWS: u64 = 5_000;
 
-/// The corpus as files of lines, each named by its position in the corpus.
-fn files(rows: u64) -> Vec<(String, Vec<u8>)> {
-    (0..rows.div_ceil(FILE_ROWS))
-        .map(|f| {
-            let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
-                .map(|i| line(i) + "\n")
-                .collect();
-            (format!("{f:06}.ndjson"), lines.into_bytes())
-        })
-        .collect()
+/// Returns the corpus as files of lines, each named by its position in the corpus. A file is made when it is taken,
+/// because the whole corpus of a row at eight threads is more than this machine's memory holds.
+fn files(rows: u64) -> impl Iterator<Item = (String, Vec<u8>)> {
+    (0..rows.div_ceil(FILE_ROWS)).map(move |f| {
+        let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
+            .map(|i| line(i) + "\n")
+            .collect();
+        (format!("{f:06}.ndjson"), lines.into_bytes())
+    })
 }
 
 /// One request, and its status and body.
@@ -2313,7 +2312,11 @@ fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u
         .run(request.body(body.into()).unwrap())
         .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
     let status = response.status().as_u16();
-    (status, response.body_mut().read_to_string().unwrap_or_default())
+    // A reply is read whole, however long: a bucket's listing outgrows ureq's default cap, and a truncated listing would
+    // hide objects.
+    let body = (response.body_mut().with_config().limit(u64::MAX).read_to_string())
+        .unwrap_or_else(|e| panic!("{method} {url}: {status}, and the body could not be read: {e}"));
+    (status, body)
 }
 
 /// `call`, which must succeed.
@@ -2360,9 +2363,9 @@ mod s3 {
         decl
     }
 
-    fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
+    fn put(at: &str, bucket: &str, files: impl Iterator<Item = (String, Vec<u8>)>) {
         for (key, body) in files {
-            ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body.as_slice());
+            ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body);
         }
     }
 
@@ -2370,7 +2373,7 @@ mod s3 {
     pub fn list_source(run: &str, rows: u64) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
-        put(&at, run, &files(rows));
+        put(&at, run, files(rows));
         Some(with_keys(
             json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1}),
             &at,
@@ -2434,7 +2437,8 @@ mod gcs {
     pub fn remove(at: &str, bucket: &str) {
         loop {
             let (_, listed) = call("GET", &format!("{at}/storage/v1/b/{bucket}/o"), &[], "");
-            let listed: Value = serde_json::from_str(&listed).unwrap_or_default();
+            let listed: Value =
+                serde_json::from_str(&listed).unwrap_or_else(|e| panic!("the listing of {bucket} is not JSON: {e}"));
             let Some(objects) = listed["items"].as_array().filter(|o| !o.is_empty()) else {
                 break;
             };
@@ -2451,21 +2455,25 @@ mod gcs {
         call("DELETE", &format!("{at}/storage/v1/b/{bucket}"), &[], "");
     }
 
-    fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
+    /// Puts each of `files` in `bucket` as it is made, under its name as the key, and returns the keys.
+    fn put(at: &str, bucket: &str, files: impl Iterator<Item = (String, Vec<u8>)>) -> Vec<String> {
+        let mut keys = Vec::new();
         for (key, body) in files {
             ok(
                 "POST",
                 &format!("{at}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={key}"),
                 &[("content-type", "application/x-ndjson")],
-                body.as_slice(),
+                body,
             );
+            keys.push(key);
         }
+        keys
     }
 
     pub fn list_source(run: &str, rows: u64) -> Option<Value> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
-        put(&at, run, &files(rows));
+        put(&at, run, files(rows));
         Some(
             json!({"id": "in", "type": "gcsList", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
                     "pollIntervalSecs": 1}),
@@ -2485,9 +2493,7 @@ mod gcs {
             json!({"topic": format!("projects/smeltr/topics/{run}")}).to_string(),
         );
         bucket(&at, run);
-        let files = files(rows);
-        put(&at, run, &files);
-        for (key, _) in &files {
+        for key in put(&at, run, files(rows)) {
             // `e30=` is `{}`: the notification's attributes carry all it says.
             let message = json!({"data": "e30=", "attributes": {"eventType": "OBJECT_FINALIZE",
                 "payloadFormat": "NONE", "bucketId": run, "objectId": key,
@@ -2535,15 +2541,19 @@ mod azure {
         );
     }
 
-    fn put(at: &str, container: &str, files: &[(String, Vec<u8>)]) {
+    /// Puts each of `files` in `container` as it is made, under its name as the key, and returns the keys.
+    fn put(at: &str, container: &str, files: impl Iterator<Item = (String, Vec<u8>)>) -> Vec<String> {
+        let mut keys = Vec::new();
         for (key, body) in files {
             ok(
                 "PUT",
                 &format!("{at}/{container}/{key}?{SAS}"),
                 &[("x-ms-blob-type", "BlockBlob")],
-                body.as_slice(),
+                body,
             );
+            keys.push(key);
         }
+        keys
     }
 
     fn decl(at: &str, mut fields: Value) -> Value {
@@ -2558,7 +2568,7 @@ mod azure {
     pub fn list_source(run: &str, rows: u64) -> Option<Value> {
         let at = live::azure(&named(run))?;
         container(&at, run);
-        put(&at, run, &files(rows));
+        put(&at, run, files(rows));
         Some(decl(
             &at,
             json!({"id": "in", "type": "azureBlobList", "container": run, "pollIntervalSecs": 1}),
@@ -2571,9 +2581,7 @@ mod azure {
         let queue = format!("{queues}/{run}");
         ok("PUT", &format!("{queue}?{SAS}"), &[], Vec::new());
         container(&at, run);
-        let files = files(rows);
-        put(&at, run, &files);
-        for (key, _) in &files {
+        for key in put(&at, run, files(rows)) {
             let event = json!({"eventType": "Microsoft.Storage.BlobCreated", "subject": "/blobServices/default",
                 "id": key, "data": {"api": "PutBlob", "url": format!("{at}/{run}/{key}"), "blobType": "BlockBlob"}});
             let text = event
@@ -3111,4 +3119,24 @@ fn an_undo_is_listed_until_its_guard_is_dropped() {
     assert_eq!(listed(), before + 1);
     drop(guard);
     assert_eq!(listed(), before);
+}
+
+#[test]
+fn a_reply_longer_than_ureqs_default_cap_is_read_whole() {
+    use std::io::{Read, Write};
+    // A reply larger than the 10 MB that ureq reads by default, as a large bucket's listing is.
+    const LONG: usize = 11 * 1024 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request).unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {LONG}\r\nconnection: close\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&vec![b'x'; LONG]).unwrap();
+    });
+    let (status, body) = call("GET", &url, &[], "");
+    server.join().unwrap();
+    assert_eq!((status, body.len()), (200, LONG));
 }
