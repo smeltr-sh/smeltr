@@ -1715,7 +1715,11 @@ impl Backend<'_> {
             let metas: Vec<_> = store.list(None).try_collect().await.unwrap();
             let mut out = BTreeMap::new();
             for m in metas {
-                let bytes = store.get(&m.location).await.unwrap().bytes().await.unwrap();
+                let bytes = match store.get(&m.location).await {
+                    // The source deletes what it has committed while this lists, so a key listed may be gone.
+                    Err(object_store::Error::NotFound { .. }) => continue,
+                    got => got.unwrap().bytes().await.unwrap(),
+                };
                 out.insert(m.location.to_string(), bytes.to_vec());
             }
             out
