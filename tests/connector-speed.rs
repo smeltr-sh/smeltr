@@ -1502,8 +1502,12 @@ fn on_stop(undo: impl Fn() + Send + 'static) -> OnStop {
     HANDLER.call_once(|| {
         ctrlc::set_handler(|| {
             let undos = ON_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (_, undo) in undos.iter().rev() {
-                undo();
+            // In the order given: a harness stops its processes before a row removes what they write to.
+            for (_, undo) in undos.iter() {
+                // One that fails leaves the rest to run, and the harness still exits.
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(undo)) {
+                    println!("could not undo what the stopped run left: {}", panic_message(&panic));
+                }
             }
             // 128 plus SIGINT's number, as a shell reports a program it interrupted.
             std::process::exit(130);
