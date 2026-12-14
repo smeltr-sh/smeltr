@@ -576,7 +576,10 @@ const save: Move = {
   weight: (m) => (dirty(m) ? 3 : 0),
   run: async (j) => {
     const { page, model } = j;
-    const broken = brokenStep(model);
+    // The leader names what the save breaks: a step that did not compile at the last save is not named again.
+    const before = new Set(brokenSteps({ ...model, editing: model.saved }));
+    const named = brokenSteps(model).filter((id) => !before.has(id));
+    const broken = named[0] ?? null;
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     if (broken) {
       // The save lands, and the leader names what does not compile.
@@ -586,7 +589,7 @@ const save: Move = {
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
-    model.saveNamed = broken ? brokenSteps(model) : null;
+    model.saveNamed = broken ? named : null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
     return broken ? `save, which names ${broken}, which does not compile` : 'save';
   },
