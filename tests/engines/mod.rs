@@ -365,7 +365,7 @@ enum Take {
         topic: String,
         group: String,
     },
-    /// The queue at `queue`, announcing objects in the S3 at `url`, both on LocalStack.
+    /// The queue at `queue`, announcing objects in the S3 at `url`, both at that one endpoint.
     Queue { url: String, queue: String },
 }
 
@@ -2496,7 +2496,7 @@ fn time(
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
         (_, Give::Store(store)) => store.container.usage().0,
-        (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().container.usage().0,
+        (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().cpu(),
         _ => b.map_or(0.0, Broker::cpu),
     };
     let gauge = Gauge {
@@ -2659,7 +2659,7 @@ fn speed() {
                 (cases.iter()).all(|c| c.1.from != In::S3Sqs || c.0.records.name == records.name),
                 "the bucket holds one corpus"
             );
-            announced::Objects::start(&format!("es-objects-{id}"), &rest, records)
+            announced::Objects::start(&rest, records)
         });
     let services = Services { broker, objects };
 
@@ -3400,41 +3400,41 @@ pub mod entra {
     }
 }
 
-/// The corpus as gzipped objects of `FILE_ROWS` lines each in LocalStack's S3, and for each run an SQS queue of its
-/// own announcing them, as a bucket announces what lands in it. LocalStack, since Vector reaches S3 and SQS at one
-/// endpoint.
+/// The corpus as gzipped objects of `FILE_ROWS` lines each in SeaweedFS, and for each run an SQS queue of its own in
+/// ElasticMQ announcing them, as a bucket announces what lands in it. Both behind one endpoint, since Vector reaches S3
+/// and SQS at one.
 mod announced {
     use super::*;
 
     pub struct Objects {
-        pub container: Container,
+        containers: Vec<Container>,
         /// Where an engine reaches S3 and SQS.
         pub url: String,
     }
 
     const BUCKET: &str = "bench-in";
 
+    /// The services `just live-up` runs that serve S3 and SQS at one endpoint, `objects`.
+    const SERVICES: [&str; 3] = ["seaweedfs", "elasticmq", "objects"];
+
     impl Objects {
-        /// Starts LocalStack on `cpus` and puts `records` in its bucket.
-        pub fn start(name: &str, cpus: &[usize], records: Records) -> Objects {
+        /// Pins the S3 and SQS services to `cpus` until dropped, and puts `records` in their bucket.
+        pub fn start(cpus: &[usize], records: Records) -> Objects {
             assert_eq!(CHECK_ROWS % FILE_ROWS, 0, "a check reads whole objects");
-            let port = free_port();
-            let mut docker = container(None, name, cpus, env_or("ENGINE_BROKER_MEMORY_GB", 8));
-            // A temporary file for each upload in flight: Docker's default of 1024 refuses puts.
-            docker
-                .args(["--ulimit", "nofile=16384:16384"])
-                .args(["-e", "SERVICES=s3,sqs", "-e", "SQS_ENDPOINT_STRATEGY=off"])
-                .args(["-e", &format!("GATEWAY_LISTEN=127.0.0.1:{port}")])
-                .args(["-e", &format!("LOCALSTACK_HOST=127.0.0.1:{port}")])
-                .arg("localstack/localstack:4.9");
-            let objects = Objects {
-                container: Container::run(docker, "the objects", None),
-                url: format!("http://127.0.0.1:{port}"),
+            let kept = |c: crate::Container| Container {
+                id: c.id,
+                host: None,
+                started: false,
             };
+            let objects = Objects {
+                containers: crate::containers(&SERVICES).into_iter().map(kept).collect(),
+                url: "http://127.0.0.1:8334".into(),
+            };
+            objects.pin(cpus);
             let deadline = Instant::now() + PATIENCE;
             while stores::fetch("PUT", &format!("{}/{BUCKET}", objects.url), &[], Vec::new()).is_none() {
-                objects.container.check("the objects");
-                assert!(Instant::now() < deadline, "LocalStack never made its bucket");
+                objects.check("the objects");
+                assert!(Instant::now() < deadline, "SeaweedFS never made its bucket");
                 std::thread::sleep(Duration::from_millis(500));
             }
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
@@ -3453,7 +3453,7 @@ mod announced {
                             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                             std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
                             let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
-                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
+                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("SeaweedFS takes the corpus");
                         }
                     });
                 }
@@ -3492,7 +3492,7 @@ mod announced {
             queue
         }
 
-        /// The most records a second LocalStack hands out as an engine asks: a stand-in for one on the `apart` cores
+        /// The most records the services hand out as an engine asks: a stand-in for one on the `apart` cores
         /// that takes the announcements of its own queue, fetches each object and deletes the announcement, eight at a
         /// time for each of its hyperthreads, and does nothing with what it fetched.
         pub fn ceiling(&self, apart: &[usize], rest: &[usize]) -> f64 {
@@ -3539,6 +3539,33 @@ mod announced {
             rate
         }
 
+        /// Panics with a service's log once it has stopped.
+        pub fn check(&self, what: &str) {
+            for container in &self.containers {
+                container.check(what);
+            }
+        }
+
+        /// CPU seconds the services have used.
+        pub fn cpu(&self) -> f64 {
+            self.containers.iter().map(|c| c.usage().0).sum()
+        }
+
+        /// Keeps the services on `cpus`, as the harness keeps the services it starts.
+        fn pin(&self, cpus: &[usize]) {
+            let list: Vec<String> = cpus.iter().map(|c| c.to_string()).collect();
+            let out = docker(None)
+                .args(["update", "--cpuset-cpus", &list.join(",")])
+                .args(self.containers.iter().map(|c| &c.id))
+                .output()
+                .expect("docker runs");
+            assert!(
+                out.status.success(),
+                "the objects stay on their cores: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
         fn sqs(&self, action: &str, body: Value) -> Value {
             let target = format!("AmazonSQS.{action}");
             let headers = [
@@ -3547,7 +3574,18 @@ mod announced {
             ];
             let answer = stores::fetch("POST", &self.url, &headers, body.to_string().into_bytes())
                 .unwrap_or_else(|| panic!("SQS answers {action}"));
+            // An action that answers nothing, such as DeleteQueue, may send no body at all.
+            if answer.is_empty() {
+                return Value::Null;
+            }
             serde_json::from_slice(&answer).unwrap()
+        }
+    }
+
+    impl Drop for Objects {
+        /// Gives the services back every core, as `just live-up` started them.
+        fn drop(&mut self) {
+            self.pin(&every_cpu());
         }
     }
 

@@ -204,6 +204,21 @@ services:
       timeout: 5s
       retries: 30
 
+  # SQS for the S3 and SQS input of `just engine-speed`, its queues announcing objects in SeaweedFS.
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.11
+    volumes:
+      - ../fixtures/elasticmq-speed.conf:/opt/elasticmq.conf:ro
+
+  # SeaweedFS and ElasticMQ at one endpoint, as an engine reaches S3 and SQS at one.
+  objects:
+    image: nginx:1.27-alpine
+    volumes:
+      - ../fixtures/objects-nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8334:8334"
+    depends_on: [seaweedfs, elasticmq]
+
   # An OpenTelemetry Collector for the OTLP destination of `just connector-speed`, the same image as `just live-tests`
   # uses.
   otel-collector:
