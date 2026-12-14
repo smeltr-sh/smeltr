@@ -3351,12 +3351,7 @@ fn an_s3_sqs_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 2, "{named:?}");
 }
 
@@ -3591,12 +3586,7 @@ fn an_s3_list_source_loads_with_every_field() {
         Some("acme")
     );
     assert_eq!(o.framing, Framing::Object);
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 2, "{named:?}");
 
     let system = load_str(&s3_list_config(r#","start":"new""#)).expect("must load");
@@ -3884,12 +3874,7 @@ fn a_gcs_list_source_loads_with_every_field() {
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("gs://acme-logs/app/")
     );
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
@@ -4062,12 +4047,7 @@ fn an_azure_blob_list_source_loads_with_every_field() {
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("azure://acme/logs/app/")
     );
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 
     let system = load_str(&azure_list_config(r#","accessKey":"AZURE_KEY","afterCommit":"delete""#)).expect("must load");
@@ -4430,12 +4410,7 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
@@ -4555,12 +4530,7 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
     );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(600));
-    let named: Vec<String> = system
-        .topology
-        .named_secrets
-        .iter()
-        .map(|n| format!("{}: {}", n.owner, n.field))
-        .collect();
+    let named = &system.topology.named_secrets;
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
