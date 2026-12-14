@@ -880,7 +880,7 @@ mod tests {
                         _ if query.query_type() != RecordType::TXT => {}
                         Some(texts) => {
                             for text in texts {
-                                let data = TXT::from_bytes(text.iter().map(|t| t.as_bytes()).collect());
+                                let data = TXT::try_new(text.iter().map(|t| t.as_bytes())).unwrap();
                                 answer.add_answer(Answer::from_rdata(
                                     Name::from_ascii(&name).unwrap(),
                                     60,
