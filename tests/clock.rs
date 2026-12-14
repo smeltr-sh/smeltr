@@ -153,9 +153,10 @@ pub(crate) struct Gauge<'a> {
     pub kept: f64,
     /// The records delivered once a finite input has run out; `u64::MAX` for one that never runs out.
     pub most: u64,
-    /// The count moves a whole object at a time, read once a second, so a window or a slice of it is no speed to
-    /// compare: the run warms without the steady check and is timed without the slice check.
-    pub stepped: bool,
+    /// The count moves a whole file at a time, one file each interval given here, so a window or a slice of it is no
+    /// speed to compare: the run warms without the steady check, and is timed from one commit to the first commit
+    /// `TIMED` or more later, so its clock spans whole intervals.
+    pub stepped: Option<Duration>,
 }
 
 /// What the clock measured of a run, with what `snapshot` gave as its timing began (`from`) and ended (`to`).
@@ -195,7 +196,7 @@ pub(crate) fn clock<S>(
     );
     let left = || count() < gauge.most;
     // The speed `count` grew at over `during`, in input records a second, ending early once the input ran out.
-    let mut speed = |during: Duration| {
+    let speed = |during: Duration, each: &mut dyn FnMut()| {
         let (from, at) = (count(), Instant::now());
         while at.elapsed() < during && left() {
             std::thread::sleep(Duration::from_millis(100));
@@ -207,21 +208,40 @@ pub(crate) fn clock<S>(
     };
     let (mut reached, mut before) = (0.0_f64, None);
     let mut ran_out = loop {
-        let now = speed(STEADY);
+        let now = speed(STEADY, &mut *each);
         reached = reached.max(now);
         if !left() {
             break true;
         }
-        let warmed = began.elapsed() >= WARM && (gauge.stepped || before.is_some_and(|b| steady(b, now)));
+        let warmed = began.elapsed() >= WARM && (gauge.stepped.is_some() || before.is_some_and(|b| steady(b, now)));
         if warmed || began.elapsed() >= MOST_WARM {
             break false;
         }
         before = Some(now);
     };
+    if let Some(interval) = gauge.stepped {
+        ran_out = ran_out || commit(run, count, interval, &left, &mut *each);
+        let (at, counted, from) = (Instant::now(), count(), snapshot());
+        while !ran_out && at.elapsed() < TIMED {
+            ran_out = commit(run, count, interval, &left, &mut *each);
+        }
+        let (wall, records, to) = (at.elapsed(), count() - counted, snapshot());
+        return Clocked {
+            began,
+            warm: at - began,
+            records,
+            wall,
+            swung: None,
+            ran_out,
+            reached: reached.max(records as f64 / gauge.kept / wall.as_secs_f64()),
+            from,
+            to,
+        };
+    }
     let (at, counted, from) = (Instant::now(), count(), snapshot());
     let mut slices: Vec<f64> = Vec::new();
     while !ran_out && at.elapsed() < TIMED {
-        let now = speed(SLICE);
+        let now = speed(SLICE, &mut *each);
         reached = reached.max(now);
         ran_out = !left();
         slices.push(now);
@@ -232,11 +252,45 @@ pub(crate) fn clock<S>(
         warm: at - began,
         records,
         wall,
-        swung: if gauge.stepped { None } else { swung(&slices) },
+        swung: swung(&slices),
         ran_out,
         reached,
         from,
         to,
+    }
+}
+
+/// Waits for the next commit of a count that moves a file at a time, one each `interval`, and returns whether the input
+/// ran out first. A commit moves the count after it has been still for a fifth of an interval, or a whole interval
+/// after the last commit: a destination that commits so often that the count never rests still commits each interval.
+fn commit(
+    run: &str,
+    count: &dyn Fn() -> u64,
+    interval: Duration,
+    left: &dyn Fn() -> bool,
+    each: &mut dyn FnMut(),
+) -> bool {
+    // A disk filling up would slow the run, not the engine.
+    crate::enough_disk(run);
+    let (mut n, mut moved, since) = (count(), Instant::now(), Instant::now());
+    loop {
+        if !left() {
+            return true;
+        }
+        each();
+        std::thread::sleep(Duration::from_millis(5));
+        let now = count();
+        if now != n {
+            if moved.elapsed() > interval / 5 || since.elapsed() >= interval {
+                return false;
+            }
+            (n, moved) = (now, Instant::now());
+        }
+        assert!(
+            moved.elapsed() < crate::PATIENCE,
+            "{run}: no commit for {:?}",
+            crate::PATIENCE
+        );
     }
 }
 
@@ -286,6 +340,21 @@ mod tests {
             foretold(Some((Speed::RanOut { reached: 10_000.0 }, 4)), 2),
             seeded(5_000.0, MOST_WARM)
         );
+    }
+
+    /// A count that moves a file at a time commits once it moves after resting, and a run whose input ran out waits
+    /// for no commit.
+    #[test]
+    fn a_commit_is_a_move_after_the_count_rests() {
+        let began = Instant::now();
+        // A file of 100 records every 200 ms.
+        let count = || (began.elapsed().as_millis() / 200) as u64 * 100;
+        let interval = Duration::from_millis(200);
+        assert!(!commit("r", &count, interval, &|| true, &mut || {}));
+        let at = count();
+        assert!(!commit("r", &count, interval, &|| true, &mut || {}));
+        assert_eq!(count() - at, 100);
+        assert!(commit("r", &count, interval, &|| false, &mut || {}));
     }
 
     /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the

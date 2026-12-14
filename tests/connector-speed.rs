@@ -1004,33 +1004,51 @@ fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Opt
 }
 
 /// Times `run` on the one clock ([`clock::clock`]) by `count`, the records delivered so far, and `bytes`, theirs:
-/// a finite input has run out once `most` are delivered.
+/// What the harness's end of a row counts.
+struct Counts<'a> {
+    /// Records delivered so far.
+    records: &'a dyn Fn() -> u64,
+    /// Their bytes.
+    bytes: &'a dyn Fn() -> u64,
+    /// For a sender that must be refused while it is timed, the requests refused so far: a sender never refused set
+    /// the row's speed.
+    refused: Option<&'a dyn Fn() -> u64>,
+}
+
+/// Times `run` on the one clock ([`clock::clock`]) by `counts`: a finite input has run out once `most` records are
+/// delivered, and a destination that writes a file each `stepped` is timed from commit to commit.
 fn timed(
     run: &str,
     worker: &Smeltr,
     peer: &[Container],
     rows: u64,
     most: u64,
-    (count, bytes): (&dyn Fn() -> u64, &dyn Fn() -> u64),
+    counts: &Counts,
+    stepped: Option<Duration>,
 ) -> Ran<Measured> {
     let gauge = Gauge {
-        count,
+        count: counts.records,
         kept: 1.0,
         most,
-        stepped: false,
+        stepped,
     };
+    let refused = || counts.refused.map_or(0, |r| r());
     let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
-        (Usage::now(worker, peer), bytes())
+        (Usage::now(worker, peer), (counts.bytes)(), refused())
     });
     if c.ran_out {
         return Ran::RanOut {
-            reached: ran_out_at(c.reached, count() as f64, c.began.elapsed()),
+            reached: ran_out_at(c.reached, (counts.records)() as f64, c.began.elapsed()),
         };
     }
     if let Some(swung) = &c.swung {
         panic!("{}", swung.why(run));
     }
     assert!(c.records > 0, "{run} timed no records");
+    assert!(
+        counts.refused.is_none() || c.to.2 > c.from.2,
+        "{run}: the receiver took every request, so the requests in flight set its speed"
+    );
     Ran::Timed(c.to.0.since(&c.from.0, c.records, c.to.1 - c.from.1, c.warm))
 }
 
@@ -1043,20 +1061,21 @@ fn time_source(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) ->
         json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
     );
     let peer = containers(case.services);
-    timed(run, &worker, &peer, rows, rows, (&|| sink.rows(), &|| sink.bytes()))
+    let counts = Counts {
+        records: &|| sink.rows(),
+        bytes: &|| sink.bytes(),
+        refused: None,
+    };
+    timed(run, &worker, &peer, rows, rows, &counts, None)
 }
-
-/// Commits a file destination is timed across, after its warm-up.
-const TIMED_COMMITS: usize = 4;
 
 /// Requests in flight to a file destination: more rows than it writes in `FILE_SECS`, since it answers a file's rows
 /// only when it commits the file.
 const FILE_SENDERS: usize = 1024;
 
-/// Sends the corpus to `feed`, a receiver on this machine, and writes it to `decl`, timed once the warm-up is answered. A
-/// destination that answers rows only when it commits its files is sent the corpus over and over and timed from the
-/// start of one commit to the start of a later one, so the clock spans whole intervals: timed from a request, it
-/// would count the wait for a commit.
+/// Sends the corpus to `feed`, a receiver on this machine, over and over, and writes it to `decl`. A destination that
+/// answers rows only when it commits its files is timed from one commit to a later one, so the clock spans whole
+/// intervals: timed from a request, it would count the wait for a commit.
 fn time_destination(
     run: &str,
     decl: Value,
@@ -1075,63 +1094,20 @@ fn time_destination(
     let url = format!("http://127.0.0.1:{port}{}", push.path);
     let bodies = bodies(push, line);
     let send = |senders, from, to| Sender::start(&url, push, line, &bodies, senders, from, to);
-    if files {
-        let began = Instant::now();
-        let sender = send(FILE_SENDERS, 0, u64::MAX);
-        wait_for(
-            &format!("{run} warming"),
-            warm(rows),
-            || sender.acked(),
-            || worker.check(run),
-        );
-        return Ran::Timed(time_commits(run, &worker, &peer, &sender, began));
-    }
-    // Pushed, the input never runs out.
-    let sender = send(SENDERS, 0, u64::MAX / 2);
-    timed(
-        run,
-        &worker,
-        &peer,
-        rows,
-        u64::MAX,
-        (&|| sender.acked(), &|| sender.bytes()),
-    )
-}
-
-/// Times `TIMED_COMMITS` commits of what `sender` keeps in flight to a file destination. A destination that commits
-/// so often its answers never pause is timed across the same span, in whole intervals.
-/// `began` is when the row began warming.
-fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender, began: Instant) -> Measured {
-    let interval = Duration::from_secs(FILE_SECS);
-    // A commit answers its requests together; the answers of two are an interval apart.
-    let quiet = interval / 5;
-    let mut commits: Vec<(Usage, u64, u64)> = Vec::new();
-    let (mut acked, mut bytes, mut moved) = (sender.acked(), sender.bytes(), Instant::now());
-    let mut last = Instant::now();
-    let mut busy = 0;
-    while commits.len() <= TIMED_COMMITS {
-        let (n, b) = (sender.acked(), sender.bytes());
-        if n != acked {
-            if moved.elapsed() > quiet || last.elapsed() >= interval {
-                commits.push((Usage::now(worker, peer), acked, bytes));
-                last = Instant::now();
-                if commits.len() == 1 {
-                    busy = sender.busy();
-                }
-            }
-            (acked, bytes, moved) = (n, b, Instant::now());
-        }
-        assert!(moved.elapsed() < PATIENCE, "{run}: no commit for {PATIENCE:?}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Never refused, the destination took all the harness had in flight: the harness set its speed.
-    assert!(
-        sender.busy() > busy,
-        "{run}: the receiver took every request, so {FILE_SENDERS} in flight set its speed"
-    );
-    let (first, last) = (&commits[0], &commits[TIMED_COMMITS]);
-    last.0
-        .since(&first.0, last.1 - first.1, last.2 - first.2, first.0.at - began)
+    // Pushed, the input never runs out. A file destination answers a file's requests only when it commits the file,
+    // so it is sent more than it writes in an interval.
+    let (senders, stepped) = match files {
+        true => (FILE_SENDERS, Some(Duration::from_secs(FILE_SECS))),
+        false => (SENDERS, None),
+    };
+    let sender = send(senders, 0, u64::MAX / 2);
+    let busy = || sender.busy();
+    let counts = Counts {
+        records: &|| sender.acked(),
+        bytes: &|| sender.bytes(),
+        refused: files.then_some(&busy),
+    };
+    timed(run, &worker, &peer, rows, u64::MAX, &counts, stepped)
 }
 
 /// Sends the corpus through a relay to a receiver on this host and delivers it to a sink on this host.
@@ -1175,7 +1151,12 @@ fn time_receiver(
             (None, rows)
         }
     };
-    timed(run, &worker, &peer, rows, most, (&|| sink.rows(), &|| sink.bytes()))
+    let counts = Counts {
+        records: &|| sink.rows(),
+        bytes: &|| sink.bytes(),
+        refused: None,
+    };
+    timed(run, &worker, &peer, rows, most, &counts, None)
 }
 
 /// A container that relays connections from a port on this host to a receiver on this host, so a sender here

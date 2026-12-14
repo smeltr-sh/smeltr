@@ -44,7 +44,8 @@ flowchart LR
 - **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
   in a row agree on its speed, then is timed in slices. A row fails when its slices differ by more than the limit in
   `tests/clock.rs`. A source's input is sized from the speed of the row before it, and a row whose input runs out
-  before its clock stops runs again on a larger input.
+  before its clock stops runs again on a larger input. A destination that writes files is timed from one commit to a
+  later commit, not in slices, so each timed span covers whole file intervals.
 - **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
   costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
   each row on each link in every round.
@@ -79,8 +80,6 @@ rather than measuring a perfect network.
   resource did: the row waited on round trips, polls or acknowledgements, which a slower link lengthens. A service
   that spreads its work over many threads or processes saturates none of them. Its **Service cores** then shows how
   busy the service was: a value near the cores it can use means the service was the slow side.
-- **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
-  after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
   so a `<service> thread` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and
   Iceberg rows use SeaweedFS, which uses every core.
