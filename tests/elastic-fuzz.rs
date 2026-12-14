@@ -1340,7 +1340,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
             Ok(_) => return Err(format!("built with an `auth` value holding a line break\n{json}")),
             Err(e) => e.to_string(),
         };
-        if !why.contains("line break or control character") || why.contains(value.as_str()) {
+        if !why.contains("line break or control character") || value.lines().any(|line| why.contains(line)) {
             return Err(format!(
                 "refused an `auth` value holding a line break with: {why}\n{json}"
             ));
