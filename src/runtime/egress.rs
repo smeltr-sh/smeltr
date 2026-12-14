@@ -203,8 +203,8 @@ impl Queue {
         }
     }
 
-    /// Gives `r` its record from `rows`, where the destination kept none, and names the credentials in its reason
-    /// when the service refused them.
+    /// Gives the rejection `r` its record from `rows` when the destination returned none, and appends the credentials
+    /// the destination signed in with to the reason when the service refused the sign-in.
     fn answered(&self, rows: &mut [OwnedRecord], r: &mut Rejection) {
         if r.record.is_none() {
             r.record = rows.get_mut(r.doc).map(std::mem::take);
