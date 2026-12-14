@@ -856,7 +856,8 @@ function stepErrors(model: Model): Map<string, string[]> {
       const last = before.findLast(
         (c) =>
           (c.type === 'call' && c.pipeline === ARRAY_CALLEE) ||
-          (c.type === 'unroll' && top.has(c.id)),
+          // An Unroll that did not compile binds nothing.
+          (c.type === 'unroll' && top.has(c.id) && !broken.has(c.id)),
       );
       if (!top.has(s.id)) broken.set(s.id, ['an unroll inside an if']);
       // Not the leader's text: a key that changes with the inputs the leader's message changes with.
