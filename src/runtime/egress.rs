@@ -203,6 +203,15 @@ impl Queue {
         }
     }
 
+    /// Gives `r` its record from `rows`, where the destination kept none, and names the credentials in its reason
+    /// when the service refused them.
+    fn answered(&self, rows: &mut [OwnedRecord], r: &mut Rejection) {
+        if r.record.is_none() {
+            r.record = rows.get_mut(r.doc).map(std::mem::take);
+        }
+        r.reason = self.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
+    }
+
     fn new(budget: usize, account: Arc<MemoryAccount>, destination: Arc<dyn Destination>) -> Self {
         Queue {
             closed: Mutex::new(false),
@@ -747,10 +756,7 @@ fn finish(
     }
     note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for r in &mut rejections {
-        if r.record.is_none() {
-            r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
-        }
-        r.reason = queue.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
+        queue.answered(&mut delivery_unit.rows, r);
     }
     let mut carried = std::mem::take(&mut delivery_unit.carried);
     let (backoff, shown) = match delivery_unit.held.take() {
@@ -847,10 +853,7 @@ fn remainder(
     }
     note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for mut r in rejections {
-        if r.record.is_none() {
-            r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
-        }
-        r.reason = queue.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
+        queue.answered(&mut delivery_unit.rows, &mut r);
         delivery_unit.carried.push(r);
     }
     let rows: Vec<OwnedRecord> = kept
