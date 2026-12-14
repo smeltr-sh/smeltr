@@ -3418,11 +3418,17 @@ mod announced {
         containers: Vec<Container>,
         /// Where an engine reaches S3 and SQS.
         pub url: String,
-        /// Gives the services back every core when the run is stopped.
+        /// The queues `announce` has made, which are deleted when the services' cores are given back. A panic during a
+        /// push leaves the list whole, so a poisoned lock is read as it is.
+        queues: Arc<std::sync::Mutex<Vec<String>>>,
+        /// When the run stops, deletes the queues and gives the services every core back.
         _unpinning: crate::OnStop,
     }
 
     const BUCKET: &str = "bench-in";
+
+    /// The URL of `objects`, nginx in front of SeaweedFS and ElasticMQ.
+    const URL: &str = "http://127.0.0.1:8334";
 
     /// The services `just live-up` runs that serve S3 and SQS at one endpoint, `objects`.
     const SERVICES: [&str; 3] = ["seaweedfs", "elasticmq", "objects"];
@@ -3438,16 +3444,26 @@ mod announced {
             };
             let containers: Vec<Container> = crate::containers(&SERVICES).into_iter().map(kept).collect();
             let ids: Vec<String> = containers.iter().map(|c| c.id.clone()).collect();
-            pin(&ids, cpus);
+            pin(&ids, cpus).unwrap_or_else(|e| panic!("{e}"));
+            let queues = Arc::default();
             let objects = Objects {
                 containers,
-                url: "http://127.0.0.1:8334".into(),
-                _unpinning: crate::on_stop(move || pin(&ids, &every_cpu())),
+                url: URL.into(),
+                queues: Arc::clone(&queues),
+                _unpinning: crate::on_stop(move || give_back(&ids, &queues)),
             };
             let deadline = Instant::now() + PATIENCE;
             while stores::fetch("PUT", &format!("{}/{BUCKET}", objects.url), &[], Vec::new()).is_none() {
                 objects.check("the objects");
                 assert!(Instant::now() < deadline, "SeaweedFS never made its bucket");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            while sqs_answer("ListQueues", json!({})).is_none() {
+                objects.check("the objects");
+                assert!(
+                    Instant::now() < deadline,
+                    "ElasticMQ did not answer at {URL} within {PATIENCE:?}"
+                );
                 std::thread::sleep(Duration::from_millis(500));
             }
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
@@ -3481,6 +3497,7 @@ mod announced {
                 .as_str()
                 .expect("CreateQueue answers its URL")
                 .to_string();
+            (self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).push(queue.clone());
             let objects: Vec<u64> = (0..rows.div_ceil(FILE_ROWS)).collect();
             for ten in objects.chunks(10) {
                 let entries: Vec<Value> = ten
@@ -3547,8 +3564,6 @@ mod announced {
                 stop.store(true, Ordering::Relaxed);
                 rate
             });
-            // Once every reader is done with it.
-            self.sqs("DeleteQueue", json!({"QueueUrl": queue}));
             rate
         }
 
@@ -3565,13 +3580,7 @@ mod announced {
         }
 
         fn sqs(&self, action: &str, body: Value) -> Value {
-            let target = format!("AmazonSQS.{action}");
-            let headers = [
-                ("x-amz-target", target.as_str()),
-                ("content-type", "application/x-amz-json-1.0"),
-            ];
-            let answer = stores::fetch("POST", &self.url, &headers, body.to_string().into_bytes())
-                .unwrap_or_else(|| panic!("SQS answers {action}"));
+            let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
             // An action that answers nothing, such as DeleteQueue, may send no body at all.
             if answer.is_empty() {
                 return Value::Null;
@@ -3581,26 +3590,55 @@ mod announced {
     }
 
     impl Drop for Objects {
-        /// Gives the services back every core, as `just live-up` started them.
         fn drop(&mut self) {
             let ids: Vec<String> = self.containers.iter().map(|c| c.id.clone()).collect();
-            pin(&ids, &every_cpu());
+            give_back(&ids, &self.queues);
         }
     }
 
+    /// Deletes `queues` and gives the containers `ids` every core, as `just live-up` started them. It prints a failure
+    /// rather than panicking, because a drop can run during an unwind, where a second panic aborts.
+    fn give_back(ids: &[String], queues: &std::sync::Mutex<Vec<String>>) {
+        for queue in queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            if sqs_answer("DeleteQueue", json!({"QueueUrl": queue})).is_none() {
+                println!("could not delete the queue {queue}");
+            }
+        }
+        if let Err(e) = pin(ids, &every_cpu()) {
+            println!("{e}");
+        }
+    }
+
+    /// Returns ElasticMQ's answer to `action` with `body`, through the objects' endpoint, or `None` when it does not
+    /// answer.
+    fn sqs_answer(action: &str, body: Value) -> Option<Vec<u8>> {
+        let target = format!("AmazonSQS.{action}");
+        let headers = [
+            ("x-amz-target", target.as_str()),
+            ("content-type", "application/x-amz-json-1.0"),
+        ];
+        stores::fetch("POST", URL, &headers, body.to_string().into_bytes())
+    }
+
     /// Keeps the containers `ids` on `cpus`, as the harness keeps the services it starts.
-    fn pin(ids: &[String], cpus: &[usize]) {
+    fn pin(ids: &[String], cpus: &[usize]) -> Result<(), String> {
         let list: Vec<String> = cpus.iter().map(|c| c.to_string()).collect();
         let out = docker(None)
             .args(["update", "--cpuset-cpus", &list.join(",")])
             .args(ids)
             .output()
-            .expect("docker runs");
-        assert!(
-            out.status.success(),
+            .map_err(|e| format!("could not run docker: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
             "the objects stay on their cores: {}",
             String::from_utf8_lossy(&out.stderr)
-        );
+        ))
     }
 
     fn key(f: u64) -> String {
