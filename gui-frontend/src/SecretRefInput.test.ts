@@ -144,7 +144,7 @@ it('picks a new secret only where the field takes its value', async () => {
   document.querySelector<HTMLFormElement>('dialog form, form')!.requestSubmit();
   await vi.waitFor(() =>
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      'This field takes a private key; pasted holds text.',
+      'pasted is saved, but this field takes a private key and it holds text. Choose or make a secret that holds a private key.',
     ),
   );
   expect(picked).toEqual([]);

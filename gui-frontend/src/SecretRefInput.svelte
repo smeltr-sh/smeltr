@@ -96,9 +96,11 @@
     adding = false;
     const made = catalog.find((s) => s.name === name);
     const format = made && currentVersion(made)?.format;
+    const takes = accepts.map((f) => SHAPES[f]).join(' or ');
+    // `format` is set wherever `fits` refuses; TypeScript cannot see that.
     misfit =
       made && !fits(made) && format
-        ? `This field takes ${accepts.map((f) => SHAPES[f]).join(' or ')}; ${name} holds ${SHAPES[format]}.`
+        ? `\`${name}\` is saved, but this field takes ${takes} and it holds ${SHAPES[format]}. Choose or make a secret that holds ${takes}.`
         : '';
     if (!misfit) onchange(custody === 'worker-local' ? name : { secret: name, version: 1 });
   }
