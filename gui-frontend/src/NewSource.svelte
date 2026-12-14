@@ -6,12 +6,11 @@
   import SourceFields from './SourceFields.svelte';
   import { SOURCE_KINDS } from './sourceKinds';
   import { SOURCE_TYPES, blankSource, isSql, typeLabel, typeOf } from './sources';
-  import type { KafkaFacts, SecretDto, SourceDto } from './api';
+  import type { KafkaFacts, SourceDto } from './api';
 
   let {
     open,
     unavailable,
-    secrets,
     kafka,
     readAt,
     onsaved,
@@ -23,7 +22,6 @@
     open: boolean;
     /** Every id the new one may not take. */
     unavailable: string[];
-    secrets: SecretDto[];
     kafka: KafkaFacts;
     /** The commit the caller read, for what `SourceFields` saves on its own. */
     readAt: string | null;
@@ -54,6 +52,6 @@
   {oncancel}
 >
   {#snippet fields(draft)}
-    <SourceFields source={draft} {secrets} {kafka} {readAt} {onsaved} />
+    <SourceFields source={draft} {kafka} {readAt} {onsaved} />
   {/snippet}
 </NewObject>

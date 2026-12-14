@@ -271,6 +271,9 @@ pub(crate) struct SecretVersionOut {
     set_at: i64,
     /// Whether the leader can hand this value out. `false` is a credential the fleet cannot obtain.
     usable: bool,
+    /// What the value is shaped as. Absent for one stored before the leader read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<store::SecretFormat>,
 }
 
 impl From<store::SecretRecord> for SecretOut {
@@ -286,6 +289,7 @@ impl From<store::SecretRecord> for SecretOut {
                     version: v.version,
                     set_at: v.set_at,
                     usable: v.usable,
+                    format: v.format,
                 })
                 .collect(),
             deployed: Vec::new(),

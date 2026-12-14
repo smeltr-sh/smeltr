@@ -14,7 +14,7 @@
   host key have no default, so they sit in the credential's half.
 -->
 <script module lang="ts">
-  import { SFTP_PORT, type ObjectStore } from './api';
+  import { SFTP_PORT, type ObjectStore, type SecretFormat } from './api';
 
   /** Whose access the block draws: an object store's, an Iceberg table's S3 storage, which names no credential
    * of its own when the catalog vends one, an Event Hubs namespace's, a data collection rule's, or an
@@ -59,15 +59,23 @@
   export type CredentialField = {
     key: string;
     name: string;
-    /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
-    kind?: 'secret' | 'certificate';
     placeholder?: string;
     help?: string;
     /** A link to the cloud's own page on the field, AWS's or Azure's: `text` is the link's words, shown after the
      * field's help. */
     docs?: { href: string; text: string };
     optional?: boolean;
-  };
+  } & (
+    | {
+        /** What the field holds: a secret reference or a certificate's name. Left out, it holds text. */
+        kind?: 'certificate';
+      }
+    | {
+        kind: 'secret';
+        /** The shapes of value it takes (`SecretRefInput`). */
+        accepts: SecretFormat[];
+      }
+  );
 
   type Credential = { label: string; fields: CredentialField[] };
 
@@ -88,7 +96,7 @@
     fields: [
       { key: 'tenantId', name: 'tenant id' },
       { key: 'clientId', name: 'client id' },
-      { key: 'clientSecret', name: 'client secret', kind: 'secret' },
+      { key: 'clientSecret', name: 'client secret', kind: 'secret', accepts: ['text'] },
     ],
   };
   /** An AWS role to assume, and the external ID its trust policy may require. */
@@ -104,8 +112,8 @@
   const AWS_ACCESS_KEY: Credential = {
     label: 'an access key',
     fields: [
-      { key: 'accessKeyId', name: 'access key ID', kind: 'secret' },
-      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret' },
+      { key: 'accessKeyId', name: 'access key ID', kind: 'secret', accepts: ['text'] },
+      { key: 'secretAccessKey', name: 'secret access key', kind: 'secret', accepts: ['text'] },
       ...awsRole('A role to assume with the key, for resources in another account.', true),
     ],
   };
@@ -186,7 +194,14 @@
       host: { label: "each worker's Application Default Credentials", fields: [] },
       serviceAccountKey: {
         label: 'a service account key',
-        fields: [{ key: 'serviceAccountKey', name: 'service account key', kind: 'secret' }],
+        fields: [
+          {
+            key: 'serviceAccountKey',
+            name: 'service account key',
+            kind: 'secret',
+            accepts: ['service-account-key'],
+          },
+        ],
       },
     },
     azureBlob: {
@@ -194,35 +209,37 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       accessKey: {
         label: 'an account access key',
-        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret' }],
+        fields: [{ key: 'accessKey', name: 'account key', kind: 'secret', accepts: ['text'] }],
       },
       sasToken: {
         label: 'a SAS token',
-        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret' }],
+        fields: [{ key: 'sasToken', name: 'SAS token', kind: 'secret', accepts: ['text'] }],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
     sftp: {
       password: {
         label: 'a password',
-        fields: [{ key: 'password', name: 'password', kind: 'secret' }],
+        fields: [{ key: 'password', name: 'password', kind: 'secret', accepts: ['text'] }],
       },
       privateKey: {
         label: 'a private key',
-        fields: [{ key: 'privateKey', name: 'private key', kind: 'secret' }],
+        fields: [
+          { key: 'privateKey', name: 'private key', kind: 'secret', accepts: ['private-key'] },
+        ],
       },
     },
     elasticsearch: {
       none: { label: 'none', fields: [] },
       apiKey: {
         label: 'an API key',
-        fields: [{ key: 'auth', name: 'API key', kind: 'secret' }],
+        fields: [{ key: 'auth', name: 'API key', kind: 'secret', accepts: ['text'] }],
       },
       basic: {
         label: 'a username and password',
         fields: [
           { key: 'username', name: 'username' },
-          { key: 'password', name: 'password', kind: 'secret' },
+          { key: 'password', name: 'password', kind: 'secret', accepts: ['text'] },
         ],
       },
     },
@@ -231,7 +248,9 @@
       managedIdentity: AZURE_MANAGED_IDENTITY,
       connectionString: {
         label: 'a connection string',
-        fields: [{ key: 'connectionString', name: 'connection string', kind: 'secret' }],
+        fields: [
+          { key: 'connectionString', name: 'connection string', kind: 'secret', accepts: ['text'] },
+        ],
       },
       servicePrincipal: AZURE_SERVICE_PRINCIPAL,
     },
@@ -341,13 +360,12 @@
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import LimitedInput from './LimitedInput.svelte';
-  import type { SecretDto, SecretRef } from './api';
+  import type { SecretRef } from './api';
 
   let {
     store,
     value,
     show,
-    secrets = [],
     errors = {},
     help = {},
   }: {
@@ -355,7 +373,6 @@
     /** The config the access fields sit in, flattened. */
     value: object;
     show: 'credential' | 'advanced';
-    secrets?: SecretDto[];
     /** Why a field cannot be saved, by its key, for a refusal the form can tell before the save. */
     errors?: Record<string, string | undefined>;
     /** What to know about a credential's field when its name does not say, by its key: what differs between the
@@ -464,8 +481,8 @@
             {#if f.kind === 'secret'}
               <SecretRefInput
                 value={v as SecretRef | undefined}
-                {secrets}
                 label={f.name}
+                accepts={f.accepts}
                 onchange={(r) => setField(store, value, f.key, r ?? '')}
               />
             {:else}

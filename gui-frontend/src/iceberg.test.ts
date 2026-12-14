@@ -95,8 +95,7 @@ describe('an Iceberg destination', () => {
   });
 
   it('shows the sign-in its config names, and that sign-in only', () => {
-    const shown = (d: IcebergDestination) =>
-      render(IcebergFields, { props: { value: d, secrets: [] } }).body;
+    const shown = (d: IcebergDestination) => render(IcebergFields, { props: { value: d } }).body;
     const none = shown(iceberg());
     expect(none).toContain('catalog sign-in');
     expect(none).not.toMatch(/client id\b/);

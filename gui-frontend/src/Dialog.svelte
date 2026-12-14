@@ -84,6 +84,8 @@
     <form
       onsubmit={(e) => {
         e.preventDefault();
+        // A dialog opened from a field of another dialog sits inside that one's form: its Enter is its own.
+        e.stopPropagation();
         onsubmit?.();
       }}
     >

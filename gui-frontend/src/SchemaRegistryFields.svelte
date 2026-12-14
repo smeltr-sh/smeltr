@@ -5,15 +5,12 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import type { SchemaRegistry, SecretDto } from './api';
+  import type { SchemaRegistry } from './api';
 
   let {
     registry,
-    secrets,
   }: {
     registry: SchemaRegistry;
-    /** The secret catalog, for the password. */
-    secrets: SecretDto[];
   } = $props();
 
   /** The username and password sign in together: clearing the username clears both. */
@@ -42,8 +39,8 @@
 {#if registry.username !== undefined}
   <Field optional field="schemaRegistry.password" label="registry password">
     <SecretRefInput
+      accepts={['text']}
       value={registry.password}
-      {secrets}
       label="registry password"
       onchange={(v) => (registry.password = v === '' ? undefined : v)}
     />

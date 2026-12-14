@@ -15,7 +15,6 @@
   import ConnectorAccess from './ConnectorAccess.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
   import TokenListInput from './TokenListInput.svelte';
-  import type { SecretDto } from './api';
   import {
     SIGN_INS,
     SIGNING_NAMES,
@@ -31,7 +30,7 @@
     type IcebergDestination,
   } from './iceberg';
 
-  let { value: d, secrets }: { value: IcebergDestination; secrets: SecretDto[] } = $props();
+  let { value: d }: { value: IcebergDestination } = $props();
 
   const signIn = $derived(signInOf(d));
   const partitionError = $derived(
@@ -97,8 +96,8 @@
           The secret holding a bearer token for the catalog.
         {/snippet}
         <SecretRefInput
+          accepts={['text']}
           value={d.token}
-          {secrets}
           label="token"
           onchange={(v) => (d.token = v ?? '')}
         />
@@ -115,8 +114,8 @@
           The secret holding the OAuth client's secret.
         {/snippet}
         <SecretRefInput
+          accepts={['text']}
           value={d.clientSecret}
-          {secrets}
           label="client secret"
           onchange={(v) => (d.clientSecret = v ?? '')}
         />
@@ -192,7 +191,7 @@
       />
     </Field>
   </TableSettings>
-  <ConnectorAccess store="iceberg" value={d} show="credential" {secrets} />
+  <ConnectorAccess store="iceberg" value={d} show="credential" />
   <ConnectorAccess
     store="iceberg"
     value={d}

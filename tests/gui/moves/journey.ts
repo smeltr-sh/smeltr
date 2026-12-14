@@ -1450,7 +1450,7 @@ const release: Move = {
   },
 };
 
-type Secret = { name: string; versions: unknown[] };
+type Secret = { name: string; versions: { format?: string }[] };
 
 const addSecret: Move = {
   name: 'add-secret',
@@ -1476,6 +1476,39 @@ const addSecret: Move = {
     expect(JSON.stringify(secrets)).not.toContain(value);
     expect(await page.content()).not.toContain(value);
     return `add secret ${name}`;
+  },
+};
+
+/** Makes a secret from the field that needs it, an Elasticsearch destination's API key, and finds it picked there.
+ * The destination is then cancelled: nothing the moves deploy names a secret (`rotate-secret`). */
+const secretFromField: Move = {
+  name: 'secret-from-field',
+  leadsTo: ['rotate-secret'],
+  weight: (w) => (w.password && w.secrets.size < 2 ? 1 : 0),
+  run: async (j) => {
+    const { page, leader, rng, world } = j;
+    const name = `secret-${world.made++}`;
+    const value = `value-${rng.below(1_000_000_000)}`;
+    await goto(page, leader, '#/build/destinations');
+    await page.getByRole('button', { name: '+ Add destination' }).click();
+    await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+    const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
+    await form.getByRole('combobox', { name: /^credential/ }).selectOption('apiKey');
+    const key = form.getByRole('combobox', { name: 'API key source' });
+    await key.selectOption({ label: '+ New secret\u2026' });
+    const add = page.getByRole('dialog', { name: 'new secret' });
+    await add.getByRole('textbox', { name: /^Name\b/ }).fill(name);
+    await add.getByLabel('value', { exact: true }).fill(value);
+    await add.getByRole('button', { name: 'Add' }).click();
+    await expect(add).toBeHidden();
+    await expect(key).toHaveValue(name);
+    await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(form).toBeHidden();
+    world.secrets.set(name, 1);
+    const secrets: Secret[] = await (await j.truth()).get('/api/secrets').then((a) => a.secrets);
+    expect(secrets.find((s) => s.name === name)?.versions.map((v) => v.format)).toEqual(['text']);
+    expect(JSON.stringify(secrets)).not.toContain(value);
+    return `add secret ${name} from an API key field`;
   },
 };
 
@@ -2413,6 +2446,47 @@ const pasteSample: Move = {
     await expect(page.getByRole('row', { name: new RegExp(name) })).toBeVisible();
     await editingIsSaved(j);
     return `paste ${name} of ${records} record(s)`;
+  },
+};
+
+/** Pastes a sample that stands for a source made from its own picker. The source is saved there and then, on the
+ * branch being edited, and the sample's form keeps what was typed meanwhile. */
+const sampleForNewSource: Move = {
+  name: 'sample-for-new-source',
+  leadsTo: ['add-route', 'edit-sample'],
+  weight: (w) =>
+    w.password && w.editing.sources.length < 3 && w.editing.samples.length < 2 ? 1 : 0,
+  run: async (j) => {
+    const { page, leader, world } = j;
+    const name = `sample ${world.made++}`;
+    const id = `src-${world.made++}`;
+    await goto(page, leader, '#/build');
+    await page.getByRole('button', { name: 'Add sample' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+    const dialog = page.getByRole('dialog').filter({ has: page.getByLabel(/^Records/) });
+    await dialog.getByLabel('Name').fill(name);
+    await dialog.getByLabel(/^Records/).fill(JSON.stringify({ id: 0, total: 0 }));
+    const standsFor = dialog.getByLabel(/^Source it stands for/);
+    await standsFor.selectOption({ label: '+ New source\u2026' });
+    const kinds = page.getByRole('dialog', { name: 'add source' });
+    await kinds.getByRole('button', { name: /^Local, each worker/ }).click();
+    await kinds.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+    const form = page.getByRole('dialog', { name: /new smeltr metrics source/ });
+    await form.getByRole('textbox', { name: /^id/ }).fill(id);
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    await nameBranch(j);
+    await expect(form).toBeHidden();
+    await expect(standsFor).toHaveValue(id);
+    await expect(dialog.getByLabel('Name')).toHaveValue(name);
+    world.editing.sources.push(id);
+    await savedWith(j, 'sources', id, { type: 'metrics' });
+    await saveBy(j, dialog.getByRole('button', { name: 'Save sample' }), () =>
+      expect(dialog).toBeHidden(),
+    );
+    world.editing.samples.push(name);
+    await expect(page.getByRole('row', { name: new RegExp(name) })).toContainText(id);
+    await editingIsSaved(j);
+    return `paste ${name}, standing for a new source ${id}`;
   },
 };
 
@@ -4020,6 +4094,7 @@ export const MOVES: readonly Move[] = [
   rollBack,
   release,
   addSecret,
+  secretFromField,
   rotateSecret,
   regenerateKey,
   addStep,
@@ -4037,6 +4112,7 @@ export const MOVES: readonly Move[] = [
   makeSchemaInPlace,
   fixSchemaType,
   pasteSample,
+  sampleForNewSource,
   editSample,
   deleteSample,
   ...REMOVABLES.map(removeMove),

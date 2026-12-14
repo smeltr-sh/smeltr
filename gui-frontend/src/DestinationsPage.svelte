@@ -12,7 +12,7 @@
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
-  import { sharedConfig, fieldCatalogs, NO_KAFKA_FACTS, type KafkaFacts } from './api';
+  import { sharedConfig, kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api';
   import ObjectList from './ObjectList.svelte';
   import Field from './Field.svelte';
   import ExceptionsFold from './ExceptionsFold.svelte';
@@ -30,9 +30,8 @@
     type FileConfigDto,
     type PipelineDto,
     type RouteDto,
-    type SecretDto,
   } from './api';
-  import { holdsSomewhere, mayCapture } from './access';
+  import { mayCapture } from './access';
   import { bundleRoutes } from './routeFlow';
   import { at, typeLabel, writes } from './destinations';
   import NewDestination from './NewDestination.svelte';
@@ -104,8 +103,7 @@
 
   /** What this leader's build can select, for the security section, and the secret catalog. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
-  let secrets: SecretDto[] = $state([]);
-  void fieldCatalogs(holdsSomewhere('viewer')).then((c) => ({ secrets, kafka } = c));
+  void kafkaFacts().then((k) => (kafka = k));
 
   /** Ids the suggestion must not walk into. This scope's alone: the leader refuses a collision with the other
    * subtree, which this page cannot see. */
@@ -209,7 +207,7 @@
             </Field>
             <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
           </div>
-          <DestinationFields {destination} {secrets} {kafka} />
+          <DestinationFields {destination} {kafka} />
           <ExceptionsFold
             bind:value={destination.exceptions}
             name={destination.id}
@@ -248,7 +246,6 @@
         open={adding !== null}
         from={adding?.from}
         unavailable={unavailable()}
-        {secrets}
         {kafka}
         onadd={add}
         oncancel={() => (adding = null)}

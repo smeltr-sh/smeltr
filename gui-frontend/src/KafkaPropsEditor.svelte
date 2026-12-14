@@ -7,17 +7,15 @@
 -->
 <script lang="ts">
   import PropsEditor from './PropsEditor.svelte';
-  import type { KafkaFacts, KafkaProps, SecretDto } from './api';
+  import type { KafkaFacts, KafkaProps } from './api';
   import { propertyRefusal, SECTION_PROPS } from './kafka';
 
   let {
     value,
-    secrets = [],
     kafka,
     hasTls = false,
   }: {
     value: KafkaProps;
-    secrets?: SecretDto[];
     kafka: KafkaFacts;
     hasTls?: boolean;
   } = $props();
@@ -26,6 +24,7 @@
 <PropsEditor
   {value}
   literalKey="properties"
+  accepts={['text', 'private-key']}
   labels={{
     literal: 'properties',
     credentials: 'credentials',
@@ -34,7 +33,6 @@
     literalValue: '60000',
     credentialName: 'sasl.password',
   }}
-  {secrets}
   hidden={(key) => SECTION_PROPS.includes(key.trim().toLowerCase())}
   refusal={(key, credential) => propertyRefusal(key, credential, hasTls, kafka)}
 >
