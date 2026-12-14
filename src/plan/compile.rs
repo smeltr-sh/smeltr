@@ -1082,15 +1082,13 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
     let mut w = Walk::default();
     walk(body, &mut vec![var], false, false, &mut w)?;
     // A read of the record, of an object above an accumulator or of a path under one reads the accumulator.
-    let overlaps =
-        |a: &str, b: &str| a == b || tree::ancestors(a).any(|x| x == b) || tree::ancestors(b).any(|x| x == a);
     let is_object = |name: &str| matches!(syms.node(name), Some(Node::Object(_)));
     for (i, acc) in w.accs.iter().enumerate() {
         if w.accs[..i].contains(acc)
             || is_object(acc)
             || syms.write_refused(acc).is_some()
-            || w.locals.iter().any(|l| overlaps(l, acc))
-            || w.reads.iter().any(|r| r == tree::ROOT || overlaps(r, acc))
+            || w.locals.iter().any(|l| tree::overlaps(l, acc))
+            || w.reads.iter().any(|r| r == tree::ROOT || tree::overlaps(r, acc))
         {
             return None;
         }
@@ -2572,7 +2570,7 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         if let Some(unwritten) = &mut self.syms.unwritten {
             let written: Vec<String> = writes.iter().map(|(p, _)| p.to_string()).collect();
-            unwritten.retain(|u| !tree::related(u, target) && !written.iter().any(|w| tree::related(u, w)));
+            unwritten.retain(|u| !tree::overlaps(u, target) && !written.iter().any(|w| tree::overlaps(u, w)));
         }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);

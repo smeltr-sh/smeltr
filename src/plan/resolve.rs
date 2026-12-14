@@ -110,7 +110,7 @@ impl SymbolTable {
     /// Notes a read of `name`, where it is one of `unwritten`.
     pub(crate) fn note_read(&mut self, name: &str) {
         let declared = (self.unwritten.iter().flatten())
-            .find(|&u| tree::related(u, name))
+            .find(|&u| tree::overlaps(u, name))
             .cloned();
         if let Some(u) = declared.filter(|u| !self.read_unwritten.contains(u)) {
             self.read_unwritten.push(u);

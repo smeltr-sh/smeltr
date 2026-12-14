@@ -295,7 +295,7 @@ pub(crate) fn parent(name: &str) -> (&str, Cow<'_, str>) {
 }
 
 /// Whether `a` and `b` are one name, or one holds the other.
-pub(crate) fn related(a: &str, b: &str) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     a == b || ancestors(a).any(|x| x == b) || ancestors(b).any(|x| x == a)
 }
 
