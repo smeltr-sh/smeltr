@@ -757,9 +757,9 @@ bench-log:
     bench/bench-log.sh
 
 # Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated. The
-# services' containers are kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it,
-# `CONNECTOR_ROWS` (1,000,000) sets their size, and `CONNECTOR_THREADS=1,2,4` runs each row once for each count of
-# transform threads, with one core for each (1 when unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
+# services' containers are kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, and
+# `CONNECTOR_THREADS=1,2,4` runs each row once for each count of transform threads, with one core for each (1 when
+# unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
 # (none), `shaped` is the link bench/network describes (it needs a kernel with sch_netem), and `both` runs each row
 # once over each.
 [doc("Each source and destination timed alone through the worker.")]

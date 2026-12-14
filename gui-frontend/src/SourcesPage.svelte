@@ -102,7 +102,7 @@
   /** What this leader's build can select, for the security section, and the secret catalog. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
   let secrets: SecretDto[] = $state([]);
-  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
+  void fieldCatalogs(holdsSomewhere('viewer')).then((c) => ({ secrets, kafka } = c));
 
   const measured = new Polled(getMapMeasurements, {
     // As the map does: once per bucket the leader reports (`bucketMillis`). A refused answer's is 0.
