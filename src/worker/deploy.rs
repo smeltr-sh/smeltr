@@ -425,6 +425,14 @@ fn spawn_reader(
     ))
 }
 
+/// Returns the descriptions of the secrets destination `d` names, joined with " and ", or an empty string when it
+/// names none.
+fn signs_in(system: &LoadedSystem, d: &crate::io::settings::DestinationConfig) -> String {
+    let owner = crate::io::secrets::Owner::Destination(d.name.clone());
+    let named = system.topology.named_secrets.iter().filter(|s| s.owner == owner);
+    named.map(|s| s.reference.describe()).collect::<Vec<_>>().join(" and ")
+}
+
 /// Start every destination, then one reader per source, then the transform pool: `thread_limit` threads draining
 /// every reader's lane.
 ///
@@ -513,7 +521,8 @@ pub(crate) fn deploy(
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone());
+            .with_refusals(refusals.clone())
+            .signing_in_with(signs_in(system, d));
         // Every destination but one that writes files is paced, up to its share of the egress bank. A file destination
         // acknowledges a batch only once its file commits, so what it holds is the file it is building, not what is on
         // the wire.
@@ -1008,5 +1017,23 @@ mod tests {
             took < DRAIN_TIMEOUT + Duration::from_secs(5),
             "the stop took {took:?}, more than one drain"
         );
+    }
+
+    /// A refusal of a destination's credentials names those of that destination alone, and a destination that names
+    /// none gets an empty string.
+    #[test]
+    fn a_destination_signs_in_with_the_secrets_it_names() {
+        let json = crate::config_file::test_fixtures::example_json().replacen(
+            r#""defaultTopic": "logs-out""#,
+            r#""defaultTopic": "logs-out", "credentials": {"sasl.password": {"secret": "kafka-pw", "version": 2}}"#,
+            1,
+        );
+        let system = crate::config_file::load_str(&json).unwrap();
+        let named = |name: &str| {
+            let d = (system.topology.destinations.iter()).find(|d| d.name == name).unwrap();
+            signs_in(&system, d)
+        };
+        assert_eq!(named("kafka-out"), r#"the stored secret "kafka-pw" at version 2"#);
+        assert_eq!(named("kafka-dlq"), "");
     }
 }
