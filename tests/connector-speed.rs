@@ -245,6 +245,7 @@ fn line(i: u64) -> String {
 #[test]
 #[ignore = "run by `just connector-speed`"]
 fn speed() {
+    stop_dead_harnesses();
     let counts = thread_counts();
     let cores = Cores::of_this_host(*counts.iter().max().unwrap());
     cores.confine(0);
@@ -1298,10 +1299,12 @@ impl Smeltr {
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
         let worker = cores.transform.clone();
-        // SAFETY: between fork and exec it makes one system call, on memory made before the fork.
+        // SAFETY: between fork and exec it makes two system calls, on memory made before the fork.
         unsafe {
             command.pre_exec(move || {
                 set_affinity(0, &worker);
+                // The leader dies with the harness, which a signal can stop before it drops the leader.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             })
         };
@@ -1314,6 +1317,7 @@ impl Smeltr {
             .env("SMELTR_GUI_PORT", free_port().to_string())
             .env("SMELTR_WORKER_THREAD_LIMIT", cores.transform.len().to_string())
             .env("SMELTR_WORKER_HEARTBEAT_INTERVAL_MS", "500")
+            .env(HARNESS_ENV, std::process::id().to_string())
             .envs(SECRETS.iter().copied())
             // A `smeltr.toml` in the directory it starts in would configure it.
             .current_dir(&data_dir)
@@ -1322,7 +1326,14 @@ impl Smeltr {
             .process_group(0)
             .spawn()
             .expect("spawn smeltr");
-        let ca = data_dir.join("tls").join("ca.pem");
+        // Made before the wait, so a leader that never starts is still stopped when dropped.
+        let smeltr = Smeltr {
+            process,
+            data_dir,
+            rest: cores.rest.clone(),
+            transform: cores.transform.clone(),
+        };
+        let ca = smeltr.data_dir.join("tls").join("ca.pem");
         // A fresh leader starts in under a second. On eqdesktop one took 33 seconds to open its stores, so the
         // deadline is 120 seconds.
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -1330,12 +1341,7 @@ impl Smeltr {
             assert!(Instant::now() < deadline, "{run}: the leader never started");
             std::thread::sleep(Duration::from_millis(100));
         }
-        Smeltr {
-            process,
-            data_dir,
-            rest: cores.rest.clone(),
-            transform: cores.transform.clone(),
-        }
+        smeltr
     }
 
     /// Deploys `source` routed unchanged to `destination`, as approving a change does.
@@ -1454,13 +1460,38 @@ fn deploy(
     git::deploy_commit(data_dir, &commit, &actor).expect("the deploy");
 }
 
-fn children_of(pid: u32) -> Vec<u32> {
+/// Names, in the environment of each smeltr a harness starts and of the runtime it starts in turn, the harness's process.
+const HARNESS_ENV: &str = "SMELTR_SPEED_HARNESS";
+
+/// Stops every smeltr whose harness is no longer alive. A harness stopped by a signal never drops its workers, and a
+/// runtime outlives its leader: one left running takes cores from the next run's measurements.
+fn stop_dead_harnesses() {
+    let tag = format!("{HARNESS_ENV}=");
+    let harness = |pid: u32| {
+        let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let named = env.split(|b| *b == 0).find_map(|e| e.strip_prefix(tag.as_bytes()))?;
+        Some(String::from_utf8_lossy(named).into_owned())
+    };
+    for pid in processes() {
+        if harness(pid).is_some_and(|h| !std::path::Path::new("/proc").join(h).exists()) {
+            // SAFETY: signals one process that carries a dead harness's name, so a smeltr this harness started.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Every process on this host.
+fn processes() -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    entries
-        .flatten()
+    (entries.flatten())
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .collect()
+}
+
+fn children_of(pid: u32) -> Vec<u32> {
+    (processes().into_iter())
         .filter(|p| {
             std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|stat| {
                 stat.rsplit(')').next().and_then(|rest| rest.split_whitespace().nth(1)) == Some(&pid.to_string())
@@ -2992,4 +3023,28 @@ fn every_row_names_services_live_up_runs() {
             assert!(!compose[*service].is_badvalue(), "{}: no service {service}", case.name);
         }
     }
+}
+
+/// A process that names a harness no longer alive is stopped; one that names a live harness is left running.
+#[test]
+fn a_run_stops_what_dead_harnesses_left_running() {
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let start = |harness: u32| {
+        Command::new("sleep")
+            .arg("60")
+            .env(HARNESS_ENV, harness.to_string())
+            .spawn()
+            .unwrap()
+    };
+    let (mut orphan, mut live) = (start(gone.id()), start(std::process::id()));
+    stop_dead_harnesses();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while orphan.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the dead harness's process still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(live.try_wait().unwrap().is_none(), "the live harness's process was stopped");
+    live.kill().unwrap();
+    live.wait().unwrap();
 }
