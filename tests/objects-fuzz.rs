@@ -1363,30 +1363,31 @@ fn live_options(store: Store) -> Vec<&'static str> {
 
 #[test]
 fn live_s3_fuzz() {
-    live::each_s3("live_s3_fuzz", |endpoint| {
-        live_fuzz(
-            Store::S3,
-            endpoint,
-            |d| {
-                let bucket = unique("smeltr-fuzz");
-                live::bucket(endpoint, &bucket);
-                d.insert("bucket".into(), json!(bucket));
-            },
-            |d| {
-                Arc::new(
-                    object_store::aws::AmazonS3Builder::new()
-                        .with_endpoint(endpoint)
-                        .with_region("us-east-1")
-                        .with_access_key_id("test")
-                        .with_secret_access_key("test")
-                        .with_allow_http(true)
-                        .with_bucket_name(d["bucket"].as_str().unwrap())
-                        .build()
-                        .unwrap(),
-                )
-            },
-        );
-    });
+    let Some(endpoint) = live::s3("live_s3_fuzz") else {
+        return;
+    };
+    live_fuzz(
+        Store::S3,
+        &endpoint,
+        |d| {
+            let bucket = unique("smeltr-fuzz");
+            live::bucket(&endpoint, &bucket);
+            d.insert("bucket".into(), json!(bucket));
+        },
+        |d| {
+            Arc::new(
+                object_store::aws::AmazonS3Builder::new()
+                    .with_endpoint(&endpoint)
+                    .with_region("us-east-1")
+                    .with_access_key_id("test")
+                    .with_secret_access_key("test")
+                    .with_allow_http(true)
+                    .with_bucket_name(d["bucket"].as_str().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+        },
+    );
 }
 
 #[test]
