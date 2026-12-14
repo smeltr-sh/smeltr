@@ -576,9 +576,11 @@ const save: Move = {
   weight: (m) => (dirty(m) ? 3 : 0),
   run: async (j) => {
     const { page, model } = j;
-    // The leader names what the save breaks: a step that did not compile at the last save is not named again.
-    const before = new Set(brokenSteps({ ...model, editing: model.saved }));
-    const named = brokenSteps(model).filter((id) => !before.has(id));
+    // The leader names the steps whose errors the last save did not have, telling errors apart by message alone.
+    const before = new Set([...stepErrors({ ...model, editing: model.saved }).values()].flat());
+    const named = [...stepErrors(model)]
+      .filter(([, messages]) => messages.some((m) => !before.has(m)))
+      .map(([id]) => id);
     const broken = named[0] ?? null;
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     if (broken) {
@@ -832,17 +834,19 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
   return null;
 }
 
-/** The steps that do not compile, by id, in the editor's order:
- * - a Remove or a Rename that names a field nothing before it makes. The fields it can name are `_raw` and those a
- *   Call before it makes, unless a Rename at the top has taken them since (one inside an if clears them on its rows
- *   and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's, because `pickFields` never names
- *   one;
+/** The steps that do not compile, by id, in the editor's order, each with the messages the leader gives it, as far
+ * as they tell one error from another:
+ * - a Remove or a Rename that names a field nothing before it makes, and no Call in the same if makes, one message
+ *   for each field. The fields it can
+ *   name are `_raw` and those a Call before it makes, unless a Rename at the top has taken them since (one inside an
+ *   if clears them on its rows and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's,
+ *   because `pickFields` never names one. A Rename's target then has no type, a message of its own;
  * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
  *   last Unroll of it at the top, which leaves an element there. */
-function brokenSteps(model: Model): string[] {
+function stepErrors(model: Model): Map<string, string[]> {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
-  const broken: string[] = [];
+  const broken = new Map<string, string[]>();
   for (const s of all) {
     if (!(s.type === 'remove' || s.type === 'unroll' || s.type === 'rename') || s.disabled)
       continue;
@@ -854,11 +858,18 @@ function brokenSteps(model: Model): string[] {
           (c.type === 'call' && c.pipeline === ARRAY_CALLEE) ||
           (c.type === 'unroll' && top.has(c.id)),
       );
-      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) broken.push(s.id);
+      if (!top.has(s.id)) broken.set(s.id, ['an unroll inside an if']);
+      else if (last?.type !== 'call' || !top.has(last.id))
+        broken.set(s.id, [`unroll ${s.field} after ${last?.type ?? 'nothing'}`]);
       continue;
     }
+    // An if declares every name a step in it writes ahead of it, so a step inside reads one null before it is
+    // written there.
+    const construct = model.editing.find((t) => t.type === 'if' && flat([t]).includes(s));
+    const ahead = flat(construct ? [construct] : []);
     const made = (f: string) => {
       const root = f.split('.')[0];
+      if (ahead.some((c) => c.type === 'call' && !c.disabled && c.pipeline === root)) return true;
       const last = before.findLast(
         (c) =>
           (c.type === 'call' && c.pipeline === root) ||
@@ -866,10 +877,22 @@ function brokenSteps(model: Model): string[] {
       );
       return f === '_raw' || last?.type === 'call';
     };
-    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) broken.push(s.id);
+    if (s.type === 'rename') {
+      if (!made(s.from)) broken.set(s.id, [`${s.from} is not a field`, `${s.to} has no type`]);
+    } else {
+      const unmade = s.fields.filter((f) => !made(f));
+      if (unmade.length)
+        broken.set(
+          s.id,
+          unmade.map((f) => `${f} is not a field`),
+        );
+    }
   }
   return broken;
 }
+
+/** The steps that do not compile, by id, in the editor's order. */
+const brokenSteps = (model: Model): string[] => [...stepErrors(model).keys()];
 
 const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
 
