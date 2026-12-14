@@ -7,7 +7,7 @@ use crate::io::settings::{SecretRef, Tls};
 pub struct NamedSecret {
     pub reference: SecretRef,
     pub owner: Owner,
-    /// The owner's field that names it, e.g. `credentials`.
+    /// The name of the owner's field that names the secret, e.g. `credentials`.
     pub field: &'static str,
 }
 

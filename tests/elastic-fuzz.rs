@@ -243,12 +243,13 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
                     ("password", "changeme".to_string(), BASIC.to_string())
                 }
             };
-            // A value holding a line break inside it, which no header can carry. One at its ends is trimmed.
-            let pasted = !matches!(target, Target::Live(_)) && rng.chance(12);
-            if pasted {
+            // A line break inside the value, which no header can carry. A line break at either end is trimmed, so the
+            // fuzzer draws none there.
+            let broken = !matches!(target, Target::Live(_)) && rng.chance(12);
+            if broken {
                 cov.reach("auth.lineBreak");
             }
-            held = Some(if pasted { format!("{value}\n{value}") } else { value });
+            held = Some(if broken { format!("{value}\n{value}") } else { value });
             auth = Some(sent);
             d.insert(field.into(), json!({"secret": "es-auth", "version": 1 + rng.below(3)}));
         }
