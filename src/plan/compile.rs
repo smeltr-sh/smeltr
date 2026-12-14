@@ -2500,6 +2500,10 @@ impl Compiler<'_> {
     /// stands. `None` means an error was recorded, and each place is bound already so a later read does not report
     /// again.
     fn resolve_writes(&mut self, target: &str, value: &Expr, id: FunctionId) -> Option<Vec<(Place, Resolved)>> {
+        // A copy shares the slot it reads, so no expression reads it.
+        if let ExprKind::Field(name) = &value.kind {
+            self.syms.note_read(name);
+        }
         let writes = match binding::writes(target, value, &self.syms) {
             Ok(writes) => writes,
             Err(message) => {
@@ -2566,6 +2570,10 @@ impl Compiler<'_> {
     /// scope to put back when the block ends.
     fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Resolved)>, declares: bool, here: Here) {
         let Here { guard, id } = here;
+        if let Some(unwritten) = &mut self.syms.unwritten {
+            let written: Vec<String> = writes.iter().map(|(p, _)| p.to_string()).collect();
+            unwritten.retain(|u| !tree::related(u, target) && !written.iter().any(|w| tree::related(u, w)));
+        }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
@@ -4422,12 +4430,41 @@ impl Compiler<'_> {
             self.emit_under(outer, Op::Eval { ir: cond }, slot, DataType::Bool, f);
             cond = Ir::new(DataType::Bool, span, IrKind::Field(slot));
         }
+        // Each arm starts from what the `if` declared ahead and is not written yet, as the rows it takes do. After the
+        // `if`, a name some arm wrote holds a value on some rows.
+        let unwritten = self.syms.unwritten.clone();
+        let start = unwritten.clone().or_else(|| match &self.pass {
+            Pass::Compiling(names) => Some(
+                (names.iter())
+                    .filter(|n| self.record_key(n, Span::default()).is_none())
+                    .cloned()
+                    .collect(),
+            ),
+            _ => None,
+        });
+        let mut left = start.clone();
         for (arm, cond) in [(0, cond.clone()), (1, negate(cond))] {
             if arms[arm] {
+                self.syms.unwritten = start.clone();
                 let mask = self.begin(Region::Block, outer, Some(cond), f);
                 block(self, arm, mask);
                 self.end(mask, f);
+                let after = self.syms.unwritten.take().unwrap_or_default();
+                if let Some(left) = &mut left {
+                    left.retain(|n| after.contains(n));
+                }
             }
+        }
+        self.syms.unwritten = unwritten.and(left);
+    }
+
+    /// Warns of each name the steps of `id` read before their branch of an `if` wrote it.
+    fn note_unwritten_reads(&mut self, id: FunctionId) {
+        for name in std::mem::take(&mut self.syms.read_unwritten) {
+            self.warn(
+                id,
+                format!("`{name}` is read before this branch of the `if` writes it, so it is null here"),
+            );
         }
     }
 
@@ -4468,6 +4505,7 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     let cond_ir = (self.expr(cond, *id)).and_then(|ir| self.condition(ir, "an `if` condition", *id));
                     self.in_field(before, "condition");
+                    self.note_unwritten_reads(*id);
                     let Some(cond_ir) = cond_ir else {
                         continue;
                     };
@@ -4538,6 +4576,7 @@ impl Compiler<'_> {
                     if let Some(field) = text_field(&f.kind) {
                         self.in_field(before, field);
                     }
+                    self.note_unwritten_reads(f.id);
                 }
             }
         }
@@ -5195,6 +5234,39 @@ mod tests {
             ["the local `x` hides the field `x`"]
         );
         assert_eq!(warnings("let x = 2; y = x + 1"), Vec::<String>::new());
+    }
+
+    /// The warnings of `body` over a record that holds only the fields its source declares.
+    fn closed_warnings(body: &str) -> Vec<String> {
+        let plan = compile(&code_pipeline(body), &SourceMeta::NONE).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        plan.warnings.into_iter().map(|w| w.message).collect()
+    }
+
+    /// An `if` declares what it writes ahead of itself, so a branch that reads a name before it writes it reads null.
+    #[test]
+    fn a_read_before_its_branch_writes_the_name_is_a_warning() {
+        let early = ["`x` is read before this branch of the `if` writes it, so it is null here"];
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = x; x = 1 }"#), early);
+        // The other branch's write is not on this branch's rows.
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { x = 1 } else { y = x }"#), early);
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { y = x } x = 1 }"#),
+            early
+        );
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { x = 1; y = x }"#),
+            Vec::<String>::new()
+        );
+        // After an inner `if` that wrote it, it holds a value on the rows that `if` took.
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { x = 1 } y = x }"#),
+            Vec::<String>::new()
+        );
+        // A loop reads what its last trip wrote.
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
+            Vec::<String>::new()
+        );
     }
 
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not

@@ -1698,6 +1698,22 @@ mod tests {
         assert_eq!(preview.schema_findings, 1, "{:?}", preview.warnings);
     }
 
+    /// A step in an `if` that reads a name before a later step there writes it reads null: the `if` declared it.
+    #[test]
+    fn a_rename_before_its_branch_writes_the_field_is_warned_at_the_rename() {
+        let steps = r#"{"id":"s","type":"if","condition":"_raw == \"a\"","then":[
+            {"id":"ren","type":"rename","pairs":[{"from":"w","to":"g"}]},
+            {"id":"set","type":"eval","assignments":[{"target":"w","expr":"1"}]}]}"#;
+        let config = compiling().replace(r#"{"id":"s","type":"code","body":"x = 1;"}"#, steps);
+        assert_eq!(
+            warnings_of(config, &[]),
+            [(
+                Some("ren".to_string()),
+                "`w` is read before this branch of the `if` writes it, so it is null here".to_string()
+            )]
+        );
+    }
+
     #[test]
     fn a_field_a_schema_types_otherwise_is_warned_at_the_step_that_wrote_it() {
         let body = r#""body":"$[\"@timestamp\"] = \"now\"; source = {ip: \"::1\"};""#;

@@ -294,6 +294,11 @@ pub(crate) fn parent(name: &str) -> (&str, Cow<'_, str>) {
     (&name[..above], key)
 }
 
+/// Whether `a` and `b` are one name, or one holds the other.
+pub(crate) fn related(a: &str, b: &str) -> bool {
+    a == b || ancestors(a).any(|x| x == b) || ancestors(b).any(|x| x == a)
+}
+
 /// The names of the objects above `name`, the outermost first.
 pub(crate) fn ancestors(name: &str) -> impl Iterator<Item = &str> {
     let mut ends = keys(name).map(|(_, end)| end).peekable();
