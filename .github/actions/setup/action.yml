@@ -17,7 +17,7 @@ runs:
         node-version: 26
     - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
       with:
-        tool: just,cargo-nextest@0.9.146,cargo-deny
+        tool: just,cargo-nextest@0.9.152,cargo-deny
     # ISA-L configures with autotools, and NASM assembles its x86 code.
     - if: runner.os == 'Linux'
       shell: bash
