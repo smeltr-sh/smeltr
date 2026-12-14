@@ -59,6 +59,8 @@ enum Leg {
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
     /// configured.
     Destination(fn(run: &str) -> Option<Value>),
+    /// A `Destination` of metric records, which the Prometheus receiver feeds.
+    MetricsDestination(fn(run: &str) -> Option<Value>),
     /// A receiver on this host, and how the harness sends it the corpus across the link.
     Receiver(Receiver, Sending),
 }
@@ -201,6 +203,26 @@ const CASES: &[Case] = &[
         services: &["seaweedfs"],
         leg: Leg::Destination(s3::delta),
     },
+    Case {
+        name: "otlp destination",
+        services: &["otel-collector"],
+        leg: Leg::Destination(otlp),
+    },
+    Case {
+        name: "remote write destination",
+        services: &["prometheus"],
+        leg: Leg::MetricsDestination(remote_write),
+    },
+    Case {
+        name: "event hubs source",
+        services: &["event-hubs"],
+        leg: Leg::Source(event_hubs::source),
+    },
+    Case {
+        name: "event hubs destination",
+        services: &["event-hubs"],
+        leg: Leg::Destination(event_hubs::destination),
+    },
 ];
 
 /// Records each row moves, from `CONNECTOR_ROWS`.
@@ -266,22 +288,36 @@ fn speed() {
                     // A row that fails is a row of the table, and the rows after it still run.
                     let timed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match case.leg {
                         Leg::Source(seed) => seed(&run, rows).map(|decl| time_source(&run, decl, rows, case, &at)),
-                        Leg::Destination(declare) => {
-                            declare(&run).map(|decl| time_destination(&run, decl, rows, case, &at))
-                        }
+                        Leg::Destination(declare) => declare(&run).map(|decl| {
+                            time_destination(&run, decl, (receivers::http, &receivers::HTTP), rows, case, &at)
+                        }),
+                        Leg::MetricsDestination(declare) => declare(&run).map(|decl| {
+                            let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
+                            time_destination(&run, decl, feed, rows, case, &at)
+                        }),
                         Leg::Receiver(declare, ref sending) => {
                             Some(time_receiver(&run, declare, sending, rows, link, &at))
                         }
                     }));
+                    if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
+                        println!("{run}: could not remove what the row made: {}", panic_message(&panic));
+                    }
                     let row = match timed {
-                        Ok(Some(m)) => {
-                            println!("{:<24} {:<6} {n}t {}", case.name, link.label(), m.row());
-                            Row::Measured(m)
-                        }
+                        Ok(Some(m)) => Row::Measured(m),
                         Ok(None) => Row::Skipped,
                         Err(panic) => Row::Failed(n, panic_message(&panic)),
                     };
                     table.push((case.name, link, row));
+                    if let Some((_, _, Row::Measured(m))) = table.last() {
+                        let share = of_fewest(&table, case.name, link, m);
+                        println!(
+                            "{:<24} {:<6} {n}t {:>4.0}% {}",
+                            case.name,
+                            link.label(),
+                            share * 100.0,
+                            m.row()
+                        );
+                    }
                 }
             }
         }
@@ -424,8 +460,11 @@ struct Measured {
     transform: f64,
     /// The worker's busiest other thread, and its CPU seconds.
     busiest: (String, f64),
-    /// CPU seconds of the peer's busiest thread.
-    peer: f64,
+    /// The service the peer's busiest thread runs in, and its CPU seconds.
+    peer: (&'static str, f64),
+    /// CPU seconds of the peer's containers together, processes that came and went included: a peer that spreads its
+    /// work over many short-lived processes saturates no one thread.
+    service: f64,
     /// How busy the cores everything but the transform shares were, the harness's own work included: near 100%, the
     /// host, not the worker, set the row's speed.
     rest: f64,
@@ -449,6 +488,11 @@ impl Measured {
         self.shares().2 >= 0.9 || self.rest >= 0.9
     }
 
+    /// Cores' worth of CPU the peer used.
+    fn service_cores(&self) -> f64 {
+        self.service / self.wall.as_secs_f64()
+    }
+
     fn mb_per_sec(&self) -> f64 {
         self.bytes as f64 / self.wall.as_secs_f64() / 1e6
     }
@@ -459,7 +503,7 @@ impl Measured {
         (
             self.transform / w / self.threads as f64,
             self.busiest.1 / w,
-            self.peer / w,
+            self.peer.1 / w,
         )
     }
 
@@ -469,26 +513,27 @@ impl Measured {
     fn bound(&self) -> String {
         let (t, b, p) = self.shares();
         if t >= 0.9 {
-            "transform".into()
+            "smeltr transform".into()
         } else if b >= 0.9 {
-            self.busiest.0.clone()
+            format!("smeltr {}", self.busiest.0.trim_start_matches("smeltr-"))
         } else if p >= 0.9 {
-            "peer".into()
+            format!("{} thread", self.peer.0)
         } else if self.rest >= 0.9 {
-            "host".into()
+            "harness cores".into()
         } else if self.cores >= 0.9 {
-            "cores".into()
+            "smeltr cores".into()
         } else {
-            "waits".into()
+            "nothing saturated".into()
         }
     }
 
     fn row(&self) -> String {
         format!(
-            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/core-s  bound: {}",
+            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/core-s {:>5.1} service cores  bound: {}",
             self.rows_per_sec(),
             self.mb_per_sec(),
             self.records_per_core_sec(),
+            self.service_cores(),
             self.bound()
         )
     }
@@ -496,28 +541,29 @@ impl Measured {
 
 fn markdown(table: &[(&str, Link, Row)]) -> String {
     let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | MB/s | records/core-s | Of fewest threads | Bound by |\n\
-         |---|---|---:|---:|---:|---:|---:|---|\n",
+        "| Connector | Link | Threads | rows/s | MB/s | records/core-s | vs fewest threads | Service cores | Bound by |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|---|\n",
     );
     for (name, link, row) in table {
         match row {
             Row::Measured(m) => out.push_str(&format!(
-                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {} |\n",
+                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {:.1} | {} |\n",
                 link.label(),
                 m.threads,
                 m.rows_per_sec(),
                 m.mb_per_sec(),
                 m.records_per_core_sec(),
                 of_fewest(table, name, *link, m) * 100.0,
+                m.service_cores(),
                 m.bound()
             )),
             Row::Skipped => out.push_str(&format!(
-                "| {name} | {} | | skipped: no service | | | | |\n",
+                "| {name} | {} | | skipped: no service | | | | | |\n",
                 link.label()
             )),
             // One line, so a reason with a pipe or a newline keeps the table's shape.
             Row::Failed(threads, reason) => out.push_str(&format!(
-                "| {name} | {} | {threads} | failed: {} | | | | |\n",
+                "| {name} | {} | {threads} | failed: {} | | | | | |\n",
                 link.label(),
                 reason.replace('|', "/").replace('\n', " ")
             )),
@@ -571,13 +617,24 @@ fn compose(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// A container of the peer, and the service it runs.
+struct Container {
+    service: &'static str,
+    id: String,
+}
+
 /// The containers of `services`.
-fn containers(services: &[&str]) -> Vec<String> {
+fn containers(services: &[&'static str]) -> Vec<Container> {
     services
         .iter()
-        .flat_map(|s| {
-            let ids: Vec<String> = compose(&["ps", "-q", s]).split_whitespace().map(String::from).collect();
-            assert!(!ids.is_empty(), "{s} is not running: `just live-up` starts it");
+        .flat_map(|&service| {
+            let ids: Vec<Container> = (compose(&["ps", "-q", service]).split_whitespace())
+                .map(|id| Container {
+                    service,
+                    id: id.to_string(),
+                })
+                .collect();
+            assert!(!ids.is_empty(), "{service} is not running: `just live-up` starts it");
             ids
         })
         .collect()
@@ -614,27 +671,31 @@ fn containers_cpu(ids: &[String]) -> f64 {
         .sum()
 }
 
-/// Returns every thread in the service's containers, each with the CPU seconds it has used.
-fn containers_threads(ids: &[String]) -> Vec<(i32, f64)> {
+/// Returns every thread in the peer's containers, each with its service and the CPU seconds it has used.
+fn containers_threads(containers: &[Container]) -> Vec<(i32, &'static str, f64)> {
     // The cgroups `containers_cpu` reads: v2 under systemd, and v1 when there is no v2.
     let tids = |id: &String| {
         std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/docker-{id}.scope/cgroup.threads"))
             .or_else(|_| std::fs::read_to_string(format!("/sys/fs/cgroup/cpuacct/docker/{id}/tasks")))
             .unwrap_or_else(|_| panic!("no cgroup for container {id}: run Docker Engine on this machine"))
     };
-    (ids.iter())
-        .flat_map(|id| tids(id).lines().filter_map(|t| t.parse().ok()).collect::<Vec<i32>>())
+    (containers.iter())
+        .flat_map(|c| {
+            (tids(&c.id).lines().filter_map(|t| t.parse().ok()))
+                .map(|tid: i32| (tid, c.service))
+                .collect::<Vec<_>>()
+        })
         // `/proc/{tid}/stat` would give the whole process's CPU for the thread that leads it.
-        .map(|tid| (tid, stat_cpu(&format!("{tid}/task/{tid}"))))
+        .map(|(tid, service)| (tid, service, stat_cpu(&format!("{tid}/task/{tid}"))))
         .collect()
 }
 
-/// Returns the most CPU seconds any thread in `now` used since `before`, or 0 when `now` is empty; a thread missing
-/// from `before` counts all the CPU seconds it has used.
-fn busiest_since(before: &[(i32, f64)], now: &[(i32, f64)]) -> f64 {
+/// Returns the thread in `now` that used the most CPU seconds since `before`, as its service and those seconds, or
+/// `("", 0.0)` when `now` is empty; a thread missing from `before` counts all the CPU seconds it has used.
+fn busiest_since(before: &[(i32, &'static str, f64)], now: &[(i32, &'static str, f64)]) -> (&'static str, f64) {
     (now.iter())
-        .map(|&(tid, cpu)| cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.1))
-        .fold(0.0, f64::max)
+        .map(|&(tid, service, cpu)| (service, cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2)))
+        .fold(("", 0.0), |most, t| if t.1 > most.1 { t } else { most })
 }
 
 /// Transform threads each row runs at, from `CONNECTOR_THREADS`.
@@ -778,7 +839,8 @@ const TRANSFORM_THREAD: &str = "smeltr-transfor";
 struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
-    peer: Vec<(i32, f64)>,
+    peer: Vec<(i32, &'static str, f64)>,
+    service: f64,
     /// Seconds the cores everything but the transform shares have been idle, together.
     rest_idle: f64,
     rest_cores: usize,
@@ -788,11 +850,12 @@ struct Usage {
 }
 
 impl Usage {
-    fn now(worker: &Smeltr, peer: &[String]) -> Usage {
+    fn now(worker: &Smeltr, peer: &[Container]) -> Usage {
         Usage {
             at: Instant::now(),
             threads: worker.runtime().map(threads).unwrap_or_default(),
             peer: containers_threads(peer),
+            service: containers_cpu(&peer.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
             rest_idle: idle(&worker.rest),
             rest_cores: worker.rest.len(),
             transform_idle: idle(&worker.transform),
@@ -824,6 +887,7 @@ impl Usage {
             transform,
             busiest,
             peer: busiest_since(&before.peer, &self.peer),
+            service: self.service - before.service,
             rest: 1.0
                 - (self.rest_idle - before.rest_idle) / (self.at - before.at).as_secs_f64() / self.rest_cores as f64,
             cores: 1.0
@@ -924,20 +988,28 @@ const TIMED_COMMITS: usize = 4;
 /// only when it commits the file.
 const FILE_SENDERS: usize = 1024;
 
-/// Sends the corpus to a receiver on this host and writes it to `decl`, timed once the warm-up is answered. A
+/// Sends the corpus to `feed`, a receiver on this machine, and writes it to `decl`, timed once the warm-up is answered. A
 /// destination that answers rows only when it commits its files is sent the corpus over and over and timed from the
 /// start of one commit to the start of a later one, so the clock spans whole intervals: timed from a request, it
 /// would count the wait for a commit.
-fn time_destination(run: &str, decl: Value, rows: u64, case: &Case, cores: &Cores) -> Measured {
+fn time_destination(
+    run: &str,
+    decl: Value,
+    feed: (Receiver, &Push),
+    rows: u64,
+    case: &Case,
+    cores: &Cores,
+) -> Measured {
+    let (receiver, push) = feed;
     let files = decl.get("fileIntervalSecs").is_some();
     let port = free_port();
     let worker = Smeltr::start(run, cores);
-    worker.deploy(receivers::http(port), decl);
+    worker.deploy(receiver(port), decl);
     worker.wait_for_receiver(run, port);
     let peer = containers(case.services);
-    let url = format!("http://127.0.0.1:{port}/");
-    let bodies = bodies(&receivers::HTTP, line);
-    let send = |senders, from, to| Sender::start(&url, &receivers::HTTP, line, &bodies, senders, from, to);
+    let url = format!("http://127.0.0.1:{port}{}", push.path);
+    let bodies = bodies(push, line);
+    let send = |senders, from, to| Sender::start(&url, push, line, &bodies, senders, from, to);
     if files {
         let sender = send(FILE_SENDERS, 0, u64::MAX);
         worker.warm_up(run, rows, || sender.acked());
@@ -954,7 +1026,7 @@ fn time_destination(run: &str, decl: Value, rows: u64, case: &Case, cores: &Core
 
 /// Times `TIMED_COMMITS` commits of what `sender` keeps in flight to a file destination. A destination that commits
 /// so often its answers never pause is timed across the same span, in whole intervals.
-fn time_commits(run: &str, worker: &Smeltr, peer: &[String], sender: &Sender) -> Measured {
+fn time_commits(run: &str, worker: &Smeltr, peer: &[Container], sender: &Sender) -> Measured {
     let interval = Duration::from_secs(FILE_SECS);
     // A commit answers its requests together; the answers of two are an interval apart.
     let quiet = interval / 5;
@@ -997,7 +1069,10 @@ fn time_receiver(run: &str, declare: Receiver, sending: &Sending, rows: u64, lin
     );
     worker.wait_for_receiver(run, port);
     let relay = Relay::start(port, link, cores);
-    let peer = vec![relay.id.clone()];
+    let peer = vec![Container {
+        service: "relay",
+        id: relay.id.clone(),
+    }];
     let _sender = match sending {
         Sending::Requests(push) => Some(Sender::start(
             &format!("http://127.0.0.1:{}{}", relay.port, push.path),
@@ -1135,6 +1210,7 @@ pub const SECRETS: &[(&str, &str)] = &[
     ("SM_HEC_TOKEN", splunk::TOKEN),
     ("SM_HEC_AUTH", splunk::AUTHORIZATION),
     ("SM_ENTRA_SECRET", engines::entra::SECRET),
+    ("SM_EH_CONNECTION", live::EVENT_HUBS_CONNECTION_STRING),
 ];
 
 /// What the sender presents to the receiver.
@@ -1827,6 +1903,123 @@ fn syslog_line(i: u64) -> String {
     )
 }
 
+/// Deletes what the row `run` left in `services`, however the row ended. Each service names what it makes for `run`.
+fn remove(services: &[&str], run: &str) {
+    let name = named(run);
+    let table = underscored(run);
+    for service in services {
+        match *service {
+            "kafka" => exec(
+                "kafka",
+                &[
+                    "/opt/kafka/bin/kafka-topics.sh",
+                    "--bootstrap-server",
+                    "localhost:19092",
+                    "--delete",
+                    "--if-exists",
+                    "--topic",
+                    run,
+                ],
+                b"",
+            ),
+            "seaweedfs" => {
+                if let Some(at) = live::seaweedfs(&name) {
+                    call("DELETE", &format!("{at}/{run}"), &[], "");
+                }
+            }
+            "iceberg-rest" => {
+                if let Some(catalog) = live::iceberg(&name) {
+                    let url = format!("{catalog}/v1/namespaces/connector_speed/tables/{table}?purgeRequested=true");
+                    call("DELETE", &url, &[], "");
+                }
+            }
+            "fake-gcs" => {
+                if let Some(at) = live::gcs(&name) {
+                    gcs::remove(&at, run);
+                }
+            }
+            "pubsub" => {
+                if let Some(pubsub) = live::pubsub(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{pubsub}/v1/projects/smeltr/subscriptions/{run}"),
+                        &[],
+                        "",
+                    );
+                    call("DELETE", &format!("{pubsub}/v1/projects/smeltr/topics/{run}"), &[], "");
+                }
+            }
+            "azurite" => {
+                if let Some(at) = live::azure(&name) {
+                    call(
+                        "DELETE",
+                        &format!("{at}/{run}?restype=container&{}", azure::SAS),
+                        &[],
+                        "",
+                    );
+                }
+                if let Some(queues) = live::azure_queue(&name) {
+                    call("DELETE", &format!("{queues}/{run}?{}", azure::SAS), &[], "");
+                }
+            }
+            "sftp" => exec("sftp", &["rm", "-rf", &format!("/home/smeltr/upload/{run}")], b""),
+            "postgres" => exec(
+                "postgres",
+                &[
+                    "psql",
+                    "-q",
+                    "-U",
+                    "smeltr",
+                    "-d",
+                    "smeltr",
+                    "-c",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            client @ ("mysql" | "mariadb") => exec(
+                client,
+                &[
+                    client,
+                    "-usmeltr",
+                    "-psmeltr-live-1",
+                    "smeltr",
+                    "-e",
+                    &format!("DROP TABLE IF EXISTS {table}"),
+                ],
+                b"",
+            ),
+            "elasticsearch" => {
+                if let Some(url) = live::elastic(&name) {
+                    call("DELETE", &format!("{url}/{run}"), &[], "");
+                }
+            }
+            "splunk" => {
+                if let Some(splunk) = live::splunk(&name) {
+                    let url = format!("{}/services/data/indexes/{run}", splunk.api);
+                    call("DELETE", &url, &[("authorization", &splunk::admin(&splunk))], "");
+                }
+            }
+            "prometheus" => {
+                if let Some(url) = remote_write_url(run) {
+                    let api = url.trim_end_matches("/write");
+                    ok(
+                        "POST",
+                        &format!("{api}/admin/tsdb/delete_series?match%5B%5D=connector_speed_requests_total"),
+                        &[],
+                        "",
+                    );
+                    ok("POST", &format!("{api}/admin/tsdb/clean_tombstones"), &[], "");
+                }
+            }
+            // The Collector keeps nothing. The Event Hubs emulator cannot delete events: it keeps them for its
+            // retention, which Microsoft documents as at least an hour.
+            "otel-collector" | "event-hubs" => {}
+            other => panic!("no cleanup for {other}: add an arm to `remove`"),
+        }
+    }
+}
+
 /// The test's own name for a skip message.
 fn named(run: &str) -> String {
     format!("connector-speed {run}")
@@ -1860,14 +2053,16 @@ mod kafka {
         {
             made.expect("the topic is made");
         }
-        let producer: BaseProducer = ClientConfig::new()
-            .set("bootstrap.servers", &brokers)
-            .set("linger.ms", "20")
-            .create()
-            .expect("a Kafka producer");
+        produce(ClientConfig::new().set("bootstrap.servers", &brokers), run, rows);
+        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [run], "groupId": run}))
+    }
+
+    /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
+    pub fn produce(config: &mut ClientConfig, topic: &str, rows: u64) {
+        let producer: BaseProducer = config.set("linger.ms", "20").create().expect("a Kafka producer");
         for i in 0..rows {
             let line = line(i);
-            let mut record = BaseRecord::<(), String>::to(run).payload(&line);
+            let mut record = BaseRecord::<(), String>::to(topic).payload(&line);
             loop {
                 match producer.send(record) {
                     Ok(()) => break,
@@ -1882,13 +2077,78 @@ mod kafka {
         producer
             .flush(Duration::from_secs(60))
             .expect("the corpus reaches the broker");
-        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [run], "groupId": run}))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
         Some(json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": run}))
     }
+}
+
+/// The Event Hubs source and destination, against the emulator's Kafka endpoint.
+mod event_hubs {
+    use super::*;
+    use rdkafka::ClientConfig;
+
+    /// The hub every run uses, and the consumer group that reads it (`tests/fixtures/event-hubs-emulator.json`). The
+    /// emulator creates only the hubs in that file.
+    const HUB: &str = "smeltr-speed";
+
+    /// Seeds the hub and reads it from the time seeding began, so a run reads only its own records.
+    pub fn source(run: &str, rows: u64) -> Option<Value> {
+        let namespace = live::event_hubs(&named(run))?;
+        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let began = u64::try_from(since_epoch.expect("after 1970").as_millis()).expect("milliseconds fit in 64 bits");
+        kafka::produce(
+            ClientConfig::new()
+                .set("bootstrap.servers", &namespace)
+                .set("security.protocol", "SASL_PLAINTEXT")
+                .set("sasl.mechanism", "PLAIN")
+                .set("sasl.username", "$ConnectionString")
+                .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING),
+            HUB,
+            rows,
+        );
+        Some(
+            json!({"id": "in", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
+                    "consumerGroup": HUB, "connectionString": "SM_EH_CONNECTION",
+                    "start": {"type": "timestamp", "millis": began}}),
+        )
+    }
+
+    pub fn destination(run: &str) -> Option<Value> {
+        let namespace = live::event_hubs(&named(run))?;
+        Some(
+            json!({"id": "out", "type": "eventHubs", "namespace": namespace, "defaultEventHub": HUB,
+                    "connectionString": "SM_EH_CONNECTION"}),
+        )
+    }
+}
+
+/// The OTLP destination, sending logs to an OpenTelemetry Collector that discards them.
+fn otlp(run: &str) -> Option<Value> {
+    let collector = live::service(
+        &named(run),
+        "OTEL_COLLECTOR_TEST_ENDPOINT",
+        "an OpenTelemetry Collector (`just live-up`)",
+    )?;
+    Some(json!({"id": "out", "type": "otlp", "url": collector}))
+}
+
+/// Returns Prometheus's remote write URL, the same for every row, or `None` when no Prometheus runs, which skips the
+/// row.
+fn remote_write_url(run: &str) -> Option<String> {
+    live::service(
+        &named(run),
+        "REMOTE_WRITE_TEST_URL",
+        "a Prometheus taking remote write (`just live-up`)",
+    )
+}
+
+/// The remote write destination, sending to Prometheus.
+fn remote_write(run: &str) -> Option<Value> {
+    let url = remote_write_url(run)?;
+    Some(json!({"id": "out", "type": "prometheus", "url": url}))
 }
 
 /// How long a destination that writes files keeps one open: the least it may. A destination answers a file's rows
@@ -2016,9 +2276,9 @@ mod s3 {
 
     pub fn delta(run: &str) -> Option<Value> {
         let at = live::seaweedfs(&named(run))?;
-        live::bucket(&at, "delta-live");
+        live::bucket(&at, run);
         Some(with_keys(
-            json!({"id": "out", "type": "delta", "location": format!("s3://delta-live/{run}"),
+            json!({"id": "out", "type": "delta", "location": format!("s3://{run}/table"),
                    "fileIntervalSecs": FILE_SECS}),
             &at,
         ))
@@ -2037,6 +2297,27 @@ mod gcs {
             &[("content-type", "application/json")],
             json!({"name": bucket}).to_string(),
         );
+    }
+
+    /// Deletes the objects in `bucket`, then `bucket`, because the emulator deletes only an empty bucket.
+    pub fn remove(at: &str, bucket: &str) {
+        loop {
+            let (_, listed) = call("GET", &format!("{at}/storage/v1/b/{bucket}/o"), &[], "");
+            let listed: Value = serde_json::from_str(&listed).unwrap_or_default();
+            let Some(objects) = listed["items"].as_array().filter(|o| !o.is_empty()) else {
+                break;
+            };
+            for object in objects {
+                let key = object["name"].as_str().expect("an object's name");
+                ok(
+                    "DELETE",
+                    &format!("{at}/storage/v1/b/{bucket}/o/{}", smeltr::io::http::percent_encode(key)),
+                    &[],
+                    "",
+                );
+            }
+        }
+        call("DELETE", &format!("{at}/storage/v1/b/{bucket}"), &[], "");
     }
 
     fn put(at: &str, bucket: &str, files: &[(String, Vec<u8>)]) {
@@ -2244,16 +2525,16 @@ mod sftp {
 mod sql {
     use super::*;
 
-    /// The columns every table has: `at` follows from `id`, a millisecond apart from the first of October, so rows
-    /// are long settled and in order.
+    /// The columns every table has: `at` follows from `id`, a millisecond apart from the first of October.
     fn fields() -> Value {
         json!([{"name": "id", "type": "i64"}, {"name": "at", "type": "datetime"}, {"name": "line", "type": "str"}])
     }
 
+    /// Reads by the primary key, so each poll is an index lookup and the source, not the database, sets the row's speed.
     fn decl(kind: &str, host: String, port: u16, table: &str) -> Value {
         json!({"id": "in", "type": kind, "host": host, "port": port, "database": "smeltr", "user": "smeltr_reader",
                "password": "SM_SQL_PW", "tls": "disable", "query": format!("SELECT id, at, line FROM {table}"),
-               "mode": {"type": "incrementing", "position": ["at", "id"], "settleSecs": 1, "start": "beginning"},
+               "mode": {"type": "incrementing", "position": ["id"], "start": "beginning"},
                "fields": fields(), "pollIntervalSecs": 1})
     }
 
@@ -2353,19 +2634,45 @@ mod splunk {
     /// `TOKEN` as the HTTP destination presents it.
     pub const AUTHORIZATION: &str = "Splunk 00000000-0000-0000-0000-000000000001";
 
+    /// Returns the `Authorization` header value for Splunk's management API.
+    pub fn admin(splunk: &live::Splunk) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(&splunk.auth)
+        )
+    }
+
+    /// Makes the index named `run`, which the row writes to and `remove` deletes. Panics if the management API refuses.
+    fn index(splunk: &live::Splunk, run: &str) {
+        let admin = admin(splunk);
+        let headers = [
+            ("authorization", admin.as_str()),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ];
+        ok(
+            "POST",
+            &format!("{}/services/data/indexes", splunk.api),
+            &headers,
+            format!("name={run}"),
+        );
+    }
+
     pub fn hec(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(
             json!({"id": "out", "type": "splunkHec", "url": splunk.hec, "token": "SM_HEC_TOKEN",
-                    "acknowledgement": "receipt", "index": "main"}),
+                    "acknowledgement": "receipt", "index": run}),
         )
     }
 
     /// The HTTP destination, posting lines to HEC's raw endpoint.
     pub fn http(run: &str) -> Option<Value> {
         let splunk = live::splunk(&named(run))?;
+        index(&splunk, run);
         Some(json!({"id": "out", "type": "http",
-                    "url": format!("{}/services/collector/raw?index=main&sourcetype=connector:speed", splunk.hec),
+                    "url": format!("{}/services/collector/raw?index={run}&sourcetype=connector:speed", splunk.hec),
                     "credentials": {"Authorization": "SM_HEC_AUTH"}}))
     }
 }
@@ -2552,7 +2859,8 @@ fn a_row_scales_while_only_the_worker_saturates() {
             threads,
             transform: 0.0,
             busiest: (String::new(), 0.0),
-            peer,
+            peer: ("peer", peer),
+            service: peer,
             rest: 0.0,
             cores: 1.0,
         })
@@ -2585,7 +2893,51 @@ fn a_row_scales_while_only_the_worker_saturates() {
 /// The peer saturates when its busiest thread does, not when its threads together reach one core.
 #[test]
 fn the_peer_is_its_busiest_thread_since_the_row_began() {
-    let before = [(1, 5.0), (2, 1.0)];
-    assert_eq!(busiest_since(&before, &[(1, 6.0), (2, 3.0), (3, 1.5)]), 2.0);
-    assert_eq!(busiest_since(&before, &[(1, 6.0), (3, 2.5)]), 2.5);
+    let before = [(1, "a", 5.0), (2, "b", 1.0)];
+    assert_eq!(
+        busiest_since(&before, &[(1, "a", 6.0), (2, "b", 3.0), (3, "a", 1.5)]),
+        ("b", 2.0)
+    );
+    assert_eq!(busiest_since(&before, &[(1, "a", 6.0), (3, "a", 2.5)]), ("a", 2.5));
+}
+
+/// Bound by names whose resource ran out, at nine tenths of a core or of the cores, in the order `bound` checks them;
+/// Service cores counts every process the peer ran, those that exited included.
+#[test]
+fn a_row_names_whose_resource_ran_out() {
+    let at = |transform: f64, busiest: f64, peer: f64, rest: f64, cores: f64| Measured {
+        rows: 1_000_000,
+        bytes: 0,
+        wall: Duration::from_secs(10),
+        threads: 1,
+        transform,
+        busiest: ("smeltr-kafka-re".into(), busiest),
+        peer: ("postgres", peer),
+        service: 15.0,
+        rest,
+        cores,
+    };
+    assert_eq!(at(9.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr transform");
+    assert_eq!(at(0.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr kafka-re");
+    assert_eq!(at(0.0, 0.0, 9.0, 1.0, 1.0).bound(), "postgres thread");
+    assert_eq!(at(0.0, 0.0, 0.0, 0.9, 1.0).bound(), "harness cores");
+    assert_eq!(at(0.0, 0.0, 0.0, 0.0, 0.9).bound(), "smeltr cores");
+    let waited = at(0.0, 0.0, 8.9, 0.0, 0.0);
+    assert_eq!(waited.bound(), "nothing saturated");
+    assert!(
+        markdown(&[("postgres source", Link::Bare, Row::Measured(waited))]).contains("| 1.5 | nothing saturated |"),
+        "a row shows the cores the service used"
+    );
+}
+
+/// A row's peer is the CPU of the services it names, so each must be a service `just live-up` runs.
+#[test]
+fn every_row_names_services_live_up_runs() {
+    let compose = std::fs::read_to_string(repo().join("tests/live/compose.live.yaml")).expect("the compose file");
+    let compose = &yaml_rust2::YamlLoader::load_from_str(&compose).expect("YAML")[0]["services"];
+    for case in CASES {
+        for service in case.services {
+            assert!(!compose[*service].is_badvalue(), "{}: no service {service}", case.name);
+        }
+    }
 }

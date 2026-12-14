@@ -1902,10 +1902,6 @@ fn live_overlapping_topic_patterns_on_a_shared_client_leave_a_shared_topic_to_on
     );
 }
 
-/// The emulator's published connection string, the same on every install.
-const EVENT_HUBS_EMULATOR: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
-SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
-
 /// An `eventHubs` source, loaded from a config file, reads what was sent to its event hub and commits it. The
 /// hub and its consumer group are the emulator's fixed ones (`tests/fixtures/event-hubs-emulator.json`), shared by
 /// every run, so the test looks for the events this run sent.
@@ -1929,12 +1925,18 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
         panic!("an eventHubs source loads as a Kafka source");
     };
     let mut secrets = smeltr::io::secrets::HeldSecrets::default();
-    secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
+    secrets.set_stored([(
+        "event-hubs".to_string(),
+        1,
+        live::EVENT_HUBS_CONNECTION_STRING.to_string(),
+    )]);
 
     // Sent with the same settings the source signs in with, the password written out.
     let mut props = config.props.clone();
     props.credentials.clear();
-    props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
+    props
+        .literal
+        .push(("sasl.password".into(), live::EVENT_HUBS_CONNECTION_STRING.into()));
     let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
@@ -2034,7 +2036,7 @@ fn live_event_hubs_keeps_a_committed_offsets_metadata() {
         .set("security.protocol", "SASL_PLAINTEXT")
         .set("sasl.mechanism", "PLAIN")
         .set("sasl.username", "$ConnectionString")
-        .set("sasl.password", EVENT_HUBS_EMULATOR);
+        .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING);
     let consumer: BaseConsumer = config.create().unwrap();
     let mut query = rdkafka::TopicPartitionList::new();
     query.add_partition(hub, 0);
@@ -2194,10 +2196,16 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     };
     let mut config = config.clone();
     let mut secrets = smeltr::io::secrets::HeldSecrets::default();
-    secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
+    secrets.set_stored([(
+        "event-hubs".to_string(),
+        1,
+        live::EVENT_HUBS_CONNECTION_STRING.to_string(),
+    )]);
     let mut props = config.props.clone();
     props.credentials.clear();
-    props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
+    props
+        .literal
+        .push(("sasl.password".into(), live::EVENT_HUBS_CONNECTION_STRING.into()));
     let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
@@ -2232,7 +2240,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
         .set("security.protocol", "SASL_PLAINTEXT")
         .set("sasl.mechanism", "PLAIN")
         .set("sasl.username", "$ConnectionString")
-        .set("sasl.password", EVENT_HUBS_EMULATOR);
+        .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING);
     // The group has read both partitions under an older start, so the new one is a move, not a first start.
     {
         use rdkafka::consumer::{BaseConsumer, Consumer};

@@ -1139,10 +1139,6 @@ fn settle(plan: &Plan, readers: &[Reader], live: &[usize], reached: &mut BTreeSe
 /// consumer group, and two members of that group would split its partitions.
 const HUB_SEEDS: std::ops::Range<u64> = 0..8;
 
-/// The emulator's published connection string, the same on every install.
-const EVENT_HUBS_EMULATOR: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
-SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
-
 /// The emulator's fixed hub and consumer group (`tests/fixtures/event-hubs-emulator.json`).
 const HUB: &str = "smeltr-live";
 const HUB_GROUP: &str = "smeltr";
@@ -1352,7 +1348,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     for (k, v) in &signing_in.props.literal {
         signed_in.set(k, v);
     }
-    signed_in.set("sasl.password", EVENT_HUBS_EMULATOR);
+    signed_in.set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING);
     let producer: BaseProducer = signed_in
         .clone()
         // One request in flight, so a retry cannot reorder what is sent.
@@ -1416,7 +1412,11 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     let stop = plan.stop.map(|_| cut.as_slice());
 
     let mut secrets = smeltr::io::secrets::HeldSecrets::default();
-    secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
+    secrets.set_stored([(
+        "event-hubs".to_string(),
+        1,
+        live::EVENT_HUBS_CONNECTION_STRING.to_string(),
+    )]);
     let mut reader = HubReader {
         source: KafkaSource::new(config, loaded.tls.as_ref(), &secrets)
             .map_err(|e| format!("the source did not open: {e}"))?,

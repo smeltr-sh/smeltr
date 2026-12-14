@@ -1,7 +1,7 @@
 /**
  * The secret catalog every credential picker on screen offers (`SecretRefInput`). Read when the first picker mounts
  * after none were, so a page shows the catalog as it is when opened, and read again when a picker adds a secret.
- * The leader lists it to an editor somewhere; to anyone else it stays empty.
+ * The leader lists it to a viewer somewhere; to anyone else it stays empty.
  */
 
 import { holdsSomewhere } from './access';
@@ -18,7 +18,7 @@ export const secretCatalog = (): SecretDto[] => listed;
  * is shown none, whoever was signed in before them in this tab. */
 export async function readSecrets(): Promise<void> {
   const read = ++reads;
-  if (!holdsSomewhere('editor')) {
+  if (!holdsSomewhere('viewer')) {
     listed = [];
     return;
   }

@@ -430,19 +430,26 @@ mod tests {
         }
     }
 
-    /// `iceberg` still overflows truncating a number whose floor is below its type's minimum, or panics doing so; the
-    /// release that wraps it as Java does fails this, and `Gap::TruncateWraps` goes.
+    /// `iceberg` still overflows truncating a number whose floor is below its type's minimum, in a build that checks
+    /// overflow, as tests are built; one that does not, as an optimized build, wraps as Java does. The release that
+    /// wraps it in every build fails this, and `Gap::TruncateWraps` goes.
     #[test]
     fn iceberg_cannot_yet_truncate_below_the_minimum() {
         let transform = Transform::Truncate(10);
-        for (near, far) in [
-            (Datum::int(i32::MIN + 8), Datum::int(i32::MIN)),
-            (Datum::long(i64::MIN + 8), Datum::long(i64::MIN)),
+        for (near, far, java) in [
+            (Datum::int(i32::MIN + 8), Datum::int(i32::MIN), Datum::int(i32::MAX - 1)),
+            (
+                Datum::long(i64::MIN + 8),
+                Datum::long(i64::MIN),
+                Datum::long(i64::MAX - 1),
+            ),
         ] {
             assert!(made(&transform, near.clone()).is_some(), "{near:?}");
             assert!(unmade(&transform, &near).is_none(), "{near:?}");
-            assert!(
-                made(&transform, far.clone()).is_none(),
+            let wrapped = (!cfg!(debug_assertions)).then_some(java);
+            assert_eq!(
+                made(&transform, far.clone()),
+                wrapped,
                 "iceberg truncates {far:?}: remove Gap::TruncateWraps"
             );
             assert!(unmade(&transform, &far).is_some(), "{far:?}");
