@@ -896,16 +896,21 @@ const PASSWORD: &str = RECEIVER_TOKEN;
 /// `bench:connector-speed`, as basic authentication sends it.
 const BASIC: &str = "Basic YmVuY2g6Y29ubmVjdG9yLXNwZWVk";
 
-/// A container the harness started. Removed, with its volumes, when dropped: NiFi's image keeps its repositories in
-/// volumes of their own.
+/// A container. One the harness started is removed, with its volumes, when dropped: NiFi's image keeps its repositories
+/// in volumes of their own.
 struct Container {
     id: String,
     /// The Docker it runs on: another host's (`engine_host`), or this one's.
     host: Option<String>,
+    /// The harness started it, rather than `just live-up`.
+    started: bool,
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
         let _ = docker(self.host.as_deref())
             .args(["rm", "-f", "-v", &self.id])
             .stdout(Stdio::null())
@@ -926,6 +931,7 @@ impl Container {
         Container {
             id: String::from_utf8(out.stdout).unwrap().trim().to_string(),
             host: host.map(str::to_string),
+            started: true,
         }
     }
 
@@ -1217,11 +1223,15 @@ impl Broker {
         broker
     }
 
-    /// The cluster at `brokers`, which the live tests' services run: its brokers are left running, and their CPU is
-    /// not counted here.
-    pub(crate) fn attach(brokers: &str) -> Broker {
+    /// The cluster at `brokers`, which the live tests' containers `ids` run: they are left running.
+    pub(crate) fn attach(brokers: &str, ids: &[String]) -> Broker {
+        let kept = |id: &String| Container {
+            id: id.clone(),
+            host: None,
+            started: false,
+        };
         Broker {
-            containers: Vec::new(),
+            containers: ids.iter().map(kept).collect(),
             brokers: brokers.to_string(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1270,7 +1280,7 @@ impl Broker {
     /// Panics, naming `run`, unless its topics fit the brokers' in-memory logs: `adds` times its `rows` of `records`,
     /// each taking as much of the logs as a record of the corpus's shared topic does. A broker whose log is full stops,
     /// and every run after it fails.
-    fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
+    pub(crate) fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
         let holds = self.holds(&shared);
@@ -1410,7 +1420,7 @@ impl Broker {
 
     /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
     /// count short of what the topic holds would give new records numbers already used.
-    fn holds(&self, topic: &str) -> u64 {
+    pub(crate) fn holds(&self, topic: &str) -> u64 {
         use rdkafka::consumer::Consumer;
         let consumer = self.consumer();
         (0..partitions())

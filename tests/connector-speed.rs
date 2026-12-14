@@ -1003,7 +1003,6 @@ fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Opt
     }
 }
 
-/// Times `run` on the one clock ([`clock::clock`]) by `count`, the records delivered so far, and `bytes`, theirs:
 /// What the harness's end of a row counts.
 struct Counts<'a> {
     /// Records delivered so far.
@@ -1096,9 +1095,10 @@ fn time_destination(
     let send = |senders, from, to| Sender::start(&url, push, line, &bodies, senders, from, to);
     // Pushed, the input never runs out. A file destination answers a file's requests only when it commits the file,
     // so it is sent more than it writes in an interval.
-    let (senders, stepped) = match files {
-        true => (FILE_SENDERS, Some(Duration::from_secs(FILE_SECS))),
-        false => (SENDERS, None),
+    let (senders, stepped) = if files {
+        (FILE_SENDERS, Some(Duration::from_secs(FILE_SECS)))
+    } else {
+        (SENDERS, None)
     };
     let sender = send(senders, 0, u64::MAX / 2);
     let busy = || sender.busy();
@@ -2093,9 +2093,17 @@ mod kafka {
     /// records are seeded once rather than for each row.
     pub fn source(run: &str, rows: u64) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
-        let broker = engines::Broker::attach(&brokers);
+        let ids: Vec<String> = containers(&["kafka", "kafka-2"]).into_iter().map(|c| c.id).collect();
+        let broker = engines::Broker::attach(&brokers, &ids);
         let topic = engines::Corpus::Input(rows).topic(engines::APP_LOG);
         broker.create(&topic);
+        // The brokers keep their logs in memory, which the records the topic lacks must fit. An empty topic gives no
+        // size of a record, and the first row's are few.
+        let holds = broker.holds(&topic);
+        if holds > 0 {
+            let adds = rows.saturating_sub(holds) as f64 / rows as f64;
+            broker.fits(run, engines::APP_LOG, rows, adds);
+        }
         broker.tail(&topic, run, rows, engines::APP_LOG);
         Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}))
     }
