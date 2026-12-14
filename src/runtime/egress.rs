@@ -850,6 +850,7 @@ fn remainder(
         if r.record.is_none() {
             r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
         }
+        r.reason = queue.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
         delivery_unit.carried.push(r);
     }
     let rows: Vec<OwnedRecord> = kept
@@ -1453,5 +1454,24 @@ mod tests {
         let unsigned = queue(100, &bank, 0);
         unsigned.signs_in.set(String::new()).unwrap();
         assert_eq!(unsigned.told("HTTP 401", true), "HTTP 401");
+    }
+
+    /// A refused sign-in carried past a partial retry names the credentials too, as one in the final answer does.
+    #[test]
+    fn a_refused_sign_in_carried_to_a_retry_names_the_secrets() {
+        let bank = MemoryBank::new(100);
+        let q = queue(100, &bank, 100);
+        q.signs_in.set("the environment variable ES_AUTH".to_string()).unwrap();
+        let unit = delivery_unit(&q, 10);
+        let refused = crate::io::Rejection {
+            kind: crate::io::RejectionKind::SignInRefused,
+            ..crate::io::Rejection::of(&[], 0, "HTTP 401")
+        };
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let rest = remainder(&q, &metrics, DestId::new(0), unit, vec![refused], &[]);
+        assert_eq!(
+            rest.carried[0].reason,
+            "HTTP 401. The destination signed in with the environment variable ES_AUTH"
+        );
     }
 }
