@@ -90,6 +90,11 @@ pub struct SymbolTable {
     under: Object,
     /// Nothing may be bound here (`over_plan_output`), so a variant takes a type with `as`, never a declaration.
     reads_only: bool,
+    /// Inside an `if`, a loop or a `try`, the names it declared null ahead of itself that nothing on the way here has
+    /// written: a read of one is null on every row that reaches it.
+    pub(crate) unwritten: Option<Vec<String>>,
+    /// The names of `unwritten` read since the compiler last took them.
+    pub(crate) read_unwritten: Vec<String>,
 }
 
 /// A local's binding, opened before the local is bound and closed when its block ends. A local's name is its own
@@ -102,6 +107,16 @@ pub struct Scope {
 }
 
 impl SymbolTable {
+    /// Notes a read of `name`, where it is one of `unwritten`.
+    pub(crate) fn note_read(&mut self, name: &str) {
+        let declared = (self.unwritten.iter().flatten())
+            .find(|&u| tree::overlaps(u, name))
+            .cloned();
+        if let Some(u) = declared.filter(|u| !self.read_unwritten.contains(u)) {
+            self.read_unwritten.push(u);
+        }
+    }
+
     /// A table over a *compiled pipeline's output*, for resolving an expression that runs after the pipeline rather
     /// than inside it — a route's `deliver` rule's `when` (design doc, Runtime stages: "Delivery belongs to routes").
     ///
@@ -157,6 +172,8 @@ impl SymbolTable {
             opened: 0,
             nulls: HashSet::new(),
             blends: HashSet::new(),
+            unwritten: None,
+            read_unwritten: Vec::new(),
         }
     }
 
@@ -173,6 +190,8 @@ impl SymbolTable {
             opened: 0,
             nulls: HashSet::new(),
             blends: HashSet::new(),
+            unwritten: None,
+            read_unwritten: Vec::new(),
             laid: Vec::new(),
             under: Object::default(),
             reads_only: false,
@@ -1554,6 +1573,7 @@ fn is_null_ir(operand: Ir, operand_expr: &Expr, span: Span, syms: &SymbolTable) 
 /// A read of `name`. A name laid over the tree (`SymbolTable::laid`) reads its slot where that holds a value, else what
 /// the tree reads there, or its slot alone where the tree has nothing there.
 fn read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+    syms.note_read(name);
     if let Some(&(_, slot)) = syms.laid.iter().find(|(n, _)| n == name) {
         let laid = field_ir(slot, span, syms);
         std::mem::swap(&mut syms.root, &mut syms.under);
