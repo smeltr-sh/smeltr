@@ -1057,6 +1057,7 @@ fn timed(
         kept: 1.0,
         most,
         stepped,
+        held: Some(&|| worker.held()),
     };
     let refused = || counts.refused.map_or(0, |r| r());
     let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
@@ -1315,6 +1316,8 @@ struct Smeltr {
     /// The cores everything but the transform shares.
     rest: Vec<usize>,
     transform: Vec<usize>,
+    /// The port at which the worker serves its metrics.
+    metrics: u16,
 }
 
 impl Smeltr {
@@ -1325,6 +1328,7 @@ impl Smeltr {
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
         let worker = cores.transform.clone();
+        let metrics = free_port();
         // SAFETY: between fork and exec it makes two system calls, on memory made before the fork.
         unsafe {
             command.pre_exec(move || {
@@ -1348,6 +1352,8 @@ impl Smeltr {
                 (MEMORY_PER_THREAD * cores.transform.len() as u64).to_string(),
             )
             .env("SMELTR_WORKER_HEARTBEAT_INTERVAL_MS", "500")
+            .env("SMELTR_WORKER_METRICS_ENDPOINT_ENABLED", "1")
+            .env("SMELTR_WORKER_METRICS_ENDPOINT_PORT", metrics.to_string())
             .env(HARNESS_ENV, std::process::id().to_string())
             .envs(SECRETS.iter().copied())
             // A `smeltr.toml` in the directory it starts in would configure it.
@@ -1363,6 +1369,7 @@ impl Smeltr {
             data_dir,
             rest: cores.rest.clone(),
             transform: cores.transform.clone(),
+            metrics,
         };
         let ca = smeltr.data_dir.join("tls").join("ca.pem");
         // A fresh leader starts in under a second. On eqdesktop one took 33 seconds to open its stores, so the
@@ -1389,6 +1396,15 @@ impl Smeltr {
             assert!(Instant::now() < deadline, "{run}: the receiver never listened");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// The bytes the worker's sources hold, and the size of their memory bank, as its metrics last reported them.
+    fn held(&self) -> (u64, u64) {
+        let (_, metrics) = call("GET", &format!("http://127.0.0.1:{}/metrics", self.metrics), &[], "");
+        (
+            sum("smeltr_source_held_bytes", &metrics),
+            sum("smeltr_source_shared_memory_budget_bytes", &metrics),
+        )
     }
 
     /// Panics with the worker's reason when it refuses the deployment.
@@ -2328,6 +2344,16 @@ fn files(rows: u64) -> impl Iterator<Item = (String, Vec<u8>)> {
     })
 }
 
+/// Returns the sum of every series of the gauge `name`, read from the worker's metrics in Prometheus's text format.
+/// Returns 0 when there is no such series.
+fn sum(name: &str, metrics: &str) -> u64 {
+    (metrics.lines())
+        .filter(|l| l.strip_prefix(name).is_some_and(|rest| rest.starts_with(['{', ' '])))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        // A sum of whole numbers is exact in an f64 below 2^53 bytes, which no machine's memory reaches.
+        .sum::<f64>() as u64
+}
+
 /// One request, and its status and body.
 fn call(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u8>>) -> (u16, String) {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
@@ -3252,6 +3278,20 @@ fn a_reply_longer_than_ureqs_default_cap_is_read_whole() {
     let (status, body) = call("GET", &url, &[], "");
     server.join().unwrap();
     assert_eq!((status, body.len()), (200, LONG));
+}
+
+/// A gauge is summed over its series from the worker's metrics, and other gauges are left out, even one whose name
+/// begins with `name`.
+#[test]
+fn a_gauge_is_summed_over_its_series_from_the_workers_metrics() {
+    let metrics = "# TYPE smeltr_source_held_bytes gauge\n\
+                   smeltr_source_held_bytes{source=\"in\"} 4294967296\n\
+                   smeltr_source_held_bytes{source=\"other\"} 1024\n\
+                   smeltr_source_held_bytes_peak 9\n\
+                   smeltr_source_lane_bytes{source=\"in\"} 7\n\
+                   smeltr_source_shared_memory_budget_bytes 1900000000\n";
+    assert_eq!(sum("smeltr_source_held_bytes", metrics), 4_294_968_320);
+    assert_eq!(sum("smeltr_source_shared_memory_budget_bytes", metrics), 1_900_000_000);
 }
 
 #[test]

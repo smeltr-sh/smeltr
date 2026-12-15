@@ -1,6 +1,7 @@
-//! The clock every speed row runs on, smeltr's connectors and the engines alike: a run warms until its speed holds,
-//! then is timed for `TIMED` in slices, and a slice far from the others makes the run invalid. A finite input is
-//! sized from the speed of the run before it, so it lasts until the clock stops.
+//! The clock every speed row runs on, smeltr's connectors and the engines alike: a run warms until its speed holds and,
+//! for the worker, until the store its sources fill has settled, then is timed for `TIMED` in slices, and a slice far
+//! from the others makes the run invalid. A finite input is sized from the speed of the run before it, so it lasts
+//! until the clock stops.
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,13 @@ pub(crate) const MOST_WARM: Duration = Duration::from_secs(120);
 /// Whether `now`, the speed of one `STEADY` window, is within `STEADY_WITHIN` of `before`, the window before it.
 pub(crate) fn steady(before: f64, now: f64) -> bool {
     before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
+}
+
+/// Returns true when the bytes the worker's store holds changed by no more than `STEADY_WITHIN` of its `size` between
+/// `before` and `now`, which are one `STEADY` window apart. A full store and an empty one have settled; one still
+/// filling has not.
+fn settled(before: u64, now: u64, size: u64) -> bool {
+    now.abs_diff(before) as f64 <= STEADY_WITHIN * size as f64
 }
 
 /// A run is timed in slices this long, and is invalid when one is more than `SLICE_WITHIN` above or below the median
@@ -166,6 +174,9 @@ pub(crate) struct Gauge<'a> {
     /// speed to compare: the run warms without the steady check, and is timed from one commit to the first commit
     /// `TIMED` or more later, so its clock spans whole intervals.
     pub stepped: Option<Duration>,
+    /// For a run whose speed changes once its worker's store is full: the bytes the store holds, and its size. The
+    /// run warms on until the store has [`settled`].
+    pub held: Option<&'a dyn Fn() -> (u64, u64)>,
 }
 
 /// What the clock measured of a run, with what `snapshot` gave as its timing began (`from`) and ended (`to`).
@@ -216,13 +227,20 @@ pub(crate) fn clock<S>(
         (count() - from) as f64 / gauge.kept / at.elapsed().as_secs_f64()
     };
     let (mut reached, mut before) = (0.0_f64, None);
+    let mut held = gauge.held.map(|read| read());
     let mut ran_out = loop {
         let now = speed(STEADY, &mut *each);
         reached = reached.max(now);
         if !left() {
             break true;
         }
-        let warmed = began.elapsed() >= WARM && (gauge.stepped.is_some() || before.is_some_and(|b| steady(b, now)));
+        let was = held;
+        held = gauge.held.map(|read| read());
+        let settled = was
+            .zip(held)
+            .is_none_or(|((was, _), (now, size))| settled(was, now, size));
+        let warmed =
+            began.elapsed() >= WARM && settled && (gauge.stepped.is_some() || before.is_some_and(|b| steady(b, now)));
         if warmed || began.elapsed() >= MOST_WARM {
             break false;
         }
@@ -325,6 +343,16 @@ mod tests {
         assert!(steady(10_000.0, 9_600.0));
         assert!(!steady(10_000.0, 10_600.0));
         assert!(!steady(0.0, 0.0));
+    }
+
+    /// A worker's store has settled once it changes by no more than `STEADY_WITHIN` of its size over a window, full
+    /// or empty, and not while it fills.
+    #[test]
+    fn a_store_settles_once_it_changes_by_no_more_than_steady_within_of_its_size() {
+        let size = 2 << 30;
+        assert!(settled(0, 0, size));
+        assert!(settled(size, size - (size / 25), size));
+        assert!(!settled(size / 2, size / 2 + size / 10, size));
     }
 
     /// A finite input holds what the case's last run gives, scaled to its cores: a timed run's speed times its warm-up

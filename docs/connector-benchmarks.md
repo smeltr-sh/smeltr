@@ -44,10 +44,12 @@ flowchart LR
   seed it again.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
 - **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
-  in a row agree on its speed, then is timed in slices. A row fails when its slices differ by more than the limit in
-  `tests/clock.rs`. A source's input is sized from the speed of the row before it, and a row whose input runs out
-  before its clock stops runs again on a larger input. A destination that writes files is timed from one commit to a
-  later commit, not in slices, so each timed span covers whole file intervals.
+  in a row agree on its speed and the bytes the worker's sources hold have settled, full or empty, then is timed in
+  slices. A source that is still filling its store would otherwise be timed at the speed it fills, which it does not
+  keep once the store is full. A row fails when its slices differ by more than the limit in `tests/clock.rs`. A
+  source's input is sized from the speed of the row before it, and a row whose input runs out before its clock stops
+  runs again on a larger input. A destination that writes files is timed from one commit to a later commit, not in
+  slices, so each timed span covers whole file intervals.
 - **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
   costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
   each row on each link in every round.
