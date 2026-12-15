@@ -1905,7 +1905,13 @@ impl Supervisor {
                 return self.ended(handle, inbox);
             }
             if inbox.exited.load(Ordering::Relaxed) {
-                break;
+                tracing::error!(
+                    name: "exited_unready", target: "processes",
+                    subject = %target.commit,
+                    "a runtime exited before it reported itself ready"
+                );
+                self.note_failure(Some("a runtime exited before it reported itself ready"));
+                return self.ended(handle, inbox);
             }
             // A process asked to end does not wait out a start only to stop what it started.
             if self.exiting() {
