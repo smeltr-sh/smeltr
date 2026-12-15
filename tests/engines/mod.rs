@@ -2506,6 +2506,7 @@ fn time(
         kept,
         most,
         stepped: matches!(ends.give, Give::Store(_)).then_some(Duration::from_secs(STORE_SECS)),
+        held: None,
     };
     let Clocked {
         warm: warmed,
