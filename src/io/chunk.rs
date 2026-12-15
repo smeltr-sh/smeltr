@@ -512,7 +512,7 @@ impl RecordChunkBuilder {
         let mut home = self.home.lock();
         // A thread keeps at most as many idle bytes as this chunk holds, so the buffers its chunks give back beyond
         // that are freed.
-        home.cap_idle(self.held());
+        home.cap_idle(2 * self.held());
         let raw = SourceColumn {
             name: SOURCE_BYTES,
             column: self.raw.finish_growing(),
