@@ -178,12 +178,15 @@ impl BundleAt {
 pub type DeclaredAt = HashMap<String, BundleAt>;
 
 /// A bundle's schemas and grok patterns, each read and checked once. A group runs `shared/` merged with its own
-/// subtree, and `shared/` stands on its own, so what its schemas and patterns resolve to is the same in every merge:
-/// [`super::validate_over`] takes it rather than reading them again for each group.
+/// subtree, so a schema `shared/` declares reads the same in every merge: [`super::validate_over`] takes it rather
+/// than reading it again for each group. A pattern can name another, so the checks are taken only by a merge whose
+/// patterns are the same.
 #[derive(Debug, Default)]
 pub struct Resolved {
     /// Each schema by id, or why its fields do not read.
     schemas: HashMap<String, Result<Arc<Schema>, String>>,
+    /// The patterns checked, by id.
+    patterns: crate::plan::config::GrokPatterns,
     /// Each grok pattern by id, and what is wrong with it.
     grok_patterns: HashMap<String, Option<String>>,
 }
@@ -206,6 +209,7 @@ pub fn resolve(file: &FileConfig) -> Resolved {
                 (id.clone(), checked.err().map(|e| e.to_string()))
             })
             .collect(),
+        patterns,
     }
 }
 
@@ -254,10 +258,11 @@ pub(crate) fn from_file_config_at(
     required_fields(&file, &mut attributed_errors);
     // Checked here rather than where a grok names one: a pattern no step uses yet is still the bundle's, and the
     // first step to name it should not be the one to find it broken.
+    let reused = (known.patterns == maps.grok_patterns).then_some(&known.grok_patterns);
     for id in maps.grok_patterns.keys() {
-        let refused = known.grok_patterns.get(id).cloned().unwrap_or_else(|| {
-            let checked = crate::format::grok_scan::Matcher::check_pattern(id, &maps.grok_patterns);
-            checked.err().map(|e| e.to_string())
+        let refused = reused.and_then(|r| r.get(id)).cloned().unwrap_or_else(|| {
+            let fresh = crate::format::grok_scan::Matcher::check_pattern(id, &maps.grok_patterns);
+            fresh.err().map(|e| e.to_string())
         });
         if let Some(e) = refused {
             ItemErrors::new(&mut attributed_errors, "grokPatterns", id)
@@ -1740,6 +1745,44 @@ mod tests {
             system.pipelines[0].grok_patterns.get("VENDOR").map(String::as_str),
             Some("acme-%{INT}")
         );
+    }
+
+    /// The grok problems of `merged` judged over what `shared` resolved to, and judged from scratch.
+    fn grok_problems_over(shared: &str, merged: &str) -> (Vec<String>, Vec<String>) {
+        let known = resolve(&serde_json::from_str(&naming_vendor(shared)).unwrap());
+        let merged: FileConfig = serde_json::from_str(&naming_vendor(merged)).unwrap();
+        let problems = |known: &Resolved| -> Vec<String> {
+            match from_file_config_at(merged.clone(), &DeclaredAt::new(), known) {
+                Err(LoadError::Validation(errors)) => (errors.into_iter())
+                    .filter(|e| e.item.as_ref().is_some_and(|i| i.section == "grokPatterns"))
+                    .map(|e| e.message)
+                    .collect(),
+                _ => vec![],
+            }
+        };
+        (problems(&known), problems(&Resolved::default()))
+    }
+
+    /// A group can give a shared pattern the one it names: the merge compiles, though `shared/` alone does not.
+    #[test]
+    fn a_shared_pattern_naming_one_a_group_declares_compiles_in_the_merge() {
+        let (over, fresh) = grok_problems_over(
+            r#"[{ "id": "VENDOR", "pattern": "%{SITE}" }]"#,
+            r#"[{ "id": "VENDOR", "pattern": "%{SITE}" }, { "id": "SITE", "pattern": "acme" }]"#,
+        );
+        assert_eq!(over, fresh);
+        assert!(over.is_empty(), "{over:?}");
+    }
+
+    /// A group that declares a shared pattern's id again holds the last one, and that is the one checked.
+    #[test]
+    fn a_pattern_a_group_declares_again_is_checked_as_the_merge_holds_it() {
+        let (over, fresh) = grok_problems_over(
+            r#"[{ "id": "VENDOR", "pattern": "acme" }]"#,
+            r#"[{ "id": "VENDOR", "pattern": "acme" }, { "id": "VENDOR", "pattern": "(%{INT}" }]"#,
+        );
+        assert_eq!(over, fresh);
+        assert!(over.iter().any(|m| m.contains("not a valid regex")), "{over:?}");
     }
 
     #[test]
