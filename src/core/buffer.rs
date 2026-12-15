@@ -616,7 +616,11 @@ impl BufferPool {
         if bytes.checked_next_power_of_two().is_none() {
             refuse(self.budget.refusal_for(bytes));
         }
-        let index = self.bucket_index(bytes);
+        let asked = self.bucket_index(bytes);
+        // A buffer one class up serves as well: a builder gives back what it grew to, a class above what the next asks.
+        let up = (self.classes[asked].free.is_empty()
+            && (self.classes.get(asked + 1)).is_some_and(|c| !c.free.is_empty())) as usize;
+        let index = asked + up;
         let mut buffer = match self.classes[index].free.pop() {
             Some(b) => b,
             None => self.fresh(bytes),
