@@ -78,12 +78,12 @@ fn row(s: &live::Splunk, document: &str) -> OwnedRecord {
     crate::harness::written(&config(s, Acknowledgement::Receipt).sent_payload(), document)
 }
 
-/// `d` refuses a row for a reason that says `why`. A credential or setting stays wrong until someone changes it, so
-/// the destination refuses the row rather than wait.
-fn refuses(s: &live::Splunk, d: &mut dyn Destination, why: &str) {
+/// `d` refuses a row as `kind`, for a reason that says `why`. A credential or setting stays wrong until someone changes
+/// it, so the destination refuses the row rather than wait.
+fn refuses(s: &live::Splunk, d: &mut dyn Destination, kind: RejectionKind, why: &str) {
     let refused = deliver(d, vec![row(s, "{}")]).expect("a refusal is not a failure");
     assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0].kind, RejectionKind::Refused, "{refused:?}");
+    assert_eq!(refused[0].kind, kind, "{refused:?}");
     assert!(refused[0].reason.contains(why), "{}", refused[0].reason);
 }
 
@@ -229,7 +229,7 @@ fn receipt_on_a_token_that_acknowledges_says_so() {
         return;
     };
     let mut d = build(&s, Acknowledgement::Receipt, &s.ack_token);
-    refuses(&s, &mut *d, "indexer acknowledgement on");
+    refuses(&s, &mut *d, RejectionKind::Refused, "indexer acknowledgement on");
 }
 
 /// An indexer destination on a token with acknowledgement off refuses its first row, saying what to change.
@@ -239,15 +239,16 @@ fn indexer_on_a_token_that_does_not_acknowledge_says_so() {
         return;
     };
     let mut d = build(&s, Acknowledgement::Indexer, &s.token);
-    refuses(&s, &mut *d, "indexer acknowledgement off");
+    refuses(&s, &mut *d, RejectionKind::Refused, "indexer acknowledgement off");
 }
 
-/// A token Splunk refuses stays refused until someone changes it, so the row is refused, with the reason.
+/// A token Splunk refuses stays refused until someone changes it, so the row is refused as a refused sign-in, with the
+/// reason.
 #[test]
 fn a_token_splunk_refuses_refuses_the_row() {
     let Some(s) = live::splunk("a_token_splunk_refuses_refuses_the_row") else {
         return;
     };
     let mut d = build(&s, Acknowledgement::Receipt, "not-a-token");
-    refuses(&s, &mut *d, "code 4");
+    refuses(&s, &mut *d, RejectionKind::SignInRefused, "code 4");
 }
