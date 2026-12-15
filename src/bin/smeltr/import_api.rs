@@ -287,9 +287,9 @@ fn imported(
             config_file::test_bytes(test),
         ));
     }
-    let staged: Result<Vec<_>, _> = staged.into_iter().collect();
-    if let Err(e) = staged.and_then(|staged| writing.stage(staged)) {
-        return Envelope::refused(e);
+    match staged.into_iter().collect() {
+        Ok(staged) => writing.stage(staged),
+        Err(e) => return Envelope::refused(e),
     }
     let message = match objects.root() {
         Some(root) => format!("import pipeline {root}"),

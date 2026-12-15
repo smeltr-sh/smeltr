@@ -27,7 +27,10 @@ group refuse it and keep what they run. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
-from the compiler's structures.
+from the compiler's structures. A bundle's problems follow from its files alone, and a
+group's from its own and `shared/`'s, so the leader judges each bundle once for
+what it holds: a save judges only the bundles it changes, against what the
+commit before it already held.
 
 ## Calls, lookup tables and grok patterns
 

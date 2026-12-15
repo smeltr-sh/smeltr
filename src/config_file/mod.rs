@@ -70,8 +70,9 @@ pub use impact::{Impact, Reached, Reason, pipeline_answers_differ, pipelines_tou
 pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, describe, retain_file};
 pub use links::{Connections, Kind, Links, Object};
 pub use load::{
-    BundleAt, DeclaredAt, ItemRef, LoadError, ValidationError, check_shared_group_starts, fill_default_group_ids,
-    load_str, load_str_at, sql_connection, to_byte, validated_at, validation_errors, validation_errors_at,
+    BundleAt, DeclaredAt, ItemRef, LoadError, Resolved, ValidationError, check_shared_group_starts,
+    fill_default_group_ids, load_str, load_str_at, resolve, sql_connection, to_byte, validated_at, validation_errors,
+    validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
 pub(crate) use merge::{
@@ -96,7 +97,16 @@ pub const CURRENT_VERSION: u32 = 6;
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
 /// table was declared, which is what a relative lookup path resolves against.
 pub(crate) fn validate(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
-    let mut system = load::from_file_config_at(file, declared_at)?;
+    validate_over(file, declared_at, &Resolved::default())
+}
+
+/// [`validate`] of `file` merged over a bundle whose schemas and grok patterns `known` already resolved.
+pub(crate) fn validate_over(
+    file: FileConfig,
+    declared_at: &load::DeclaredAt,
+    known: &Resolved,
+) -> Result<LoadedSystem, LoadError> {
+    let mut system = load::from_file_config_at(file, declared_at, known)?;
     let compiled = system
         .compile_topology()
         .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| system.to_validation_error(e)).collect()))?;

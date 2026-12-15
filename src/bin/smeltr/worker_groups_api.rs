@@ -270,10 +270,7 @@ fn new_manifest(name: Option<String>) -> FileConfig {
 /// Whether `id` is a group at the commit `writing` is based on: whether its subtree there holds a file. The listing
 /// reads the same function, so what lists and what a write finds are one rule.
 fn group_held(writing: &Writing, id: &str) -> Result<bool, String> {
-    let config_file::BundleAt::Commit { repo, commit, .. } = writing.at() else {
-        return Err("a group is read from a commit".to_string());
-    };
-    let ids = tree::groups_at(&repo, &commit).map_err(|e| e.to_string())?;
+    let ids = tree::groups_at(writing.repo(), &writing.parent).map_err(|e| e.to_string())?;
     Ok(ids.iter().any(|g| g == id))
 }
 
