@@ -3482,6 +3482,7 @@ mod announced {
                         set_affinity(0, cpus);
                         let every = usize::try_from(writers).expect("a count of threads fits");
                         for f in (from + writer..files).step_by(every) {
+                            crate::enough_disk("filling bench-in");
                             let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
                                 .map(|i| (self.records.line)(i) + "\n")
                                 .collect();
