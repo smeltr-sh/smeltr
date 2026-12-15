@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::Extension;
@@ -312,8 +313,6 @@ pub struct Writing {
     pub parent: String,
     /// What the branch must currently be. `None` is a first save, which must create the branch rather than move it.
     expected: Option<String>,
-    /// Where a lookup file is read from: the parent, or the parent with the files this save adds (`stage`).
-    seen: String,
     /// Files that land in the same commit as the config a `save` writes (`stage`).
     staged: Vec<git::FileEdit>,
 }
@@ -410,7 +409,6 @@ impl Writing {
             prefix,
             repo,
             branch: branch.to_string(),
-            seen: parent.clone(),
             parent,
             expected,
             staged: Vec::new(),
@@ -435,14 +433,6 @@ impl Writing {
     /// The bundle saved into, as a directory of the repository.
     pub fn prefix(&self) -> &str {
         &self.prefix
-    }
-
-    pub fn at(&self) -> config_file::BundleAt {
-        config_file::BundleAt::Commit {
-            repo: self.repo.clone(),
-            commit: self.seen.clone(),
-            prefix: self.prefix.clone(),
-        }
     }
 
     /// Commit `edits`, each named relative to the bundle, and answer where the branch ends up. A save that changed
@@ -473,17 +463,12 @@ impl Writing {
         }
     }
 
-    /// Sets the files the next `save` commits beside the config. Lookup files are read from the parent with them laid
-    /// over it, a commit no branch names, so a table is checked against a file this save adds.
-    pub(crate) fn stage(&mut self, files: Vec<git::FileEdit>) -> Result<(), Refusal> {
-        // Once per Writing: a second staging would lay its files over the parent, not over the first.
+    /// Sets the files the next `save` commits beside the config, each named relative to the bundle. The save judges
+    /// the config with them, so a table is checked against a file this save adds.
+    pub(crate) fn stage(&mut self, files: Vec<git::FileEdit>) {
+        // Once per Writing: a second staging would replace the first.
         debug_assert!(self.staged.is_empty(), "a Writing stages once");
-        if files.is_empty() {
-            return Ok(());
-        }
-        self.seen = git::stage_edits(&self.repo, &self.parent, &self.in_repo(files.clone()))?;
         self.staged = files;
-        Ok(())
     }
 
     fn in_repo(&self, edits: Vec<git::FileEdit>) -> Vec<git::FileEdit> {
@@ -533,22 +518,12 @@ pub fn errors_in(file: FileConfig, at: &config_file::BundleAt) -> Vec<config_fil
 ///
 /// Advisory either way. A read is lenient so one broken file cannot blank every page, and what this returns is
 /// what the GUI shows beside the pages it could still draw.
-fn errors_of_read(reading: &Reading, raw: &RawBundle) -> Vec<config_file::ValidationError> {
-    if !reading.prefix.starts_with(&format!("{}/", config_file::GROUPS_DIR)) {
-        return errors_in(raw.file.clone(), &reading.at());
+fn errors_of_read(reading: &Reading) -> Vec<config_file::ValidationError> {
+    let judge = Judge::open(&reading.repo, &reading.commit);
+    match reading.group_id() {
+        None => judge.shared().judged.errors.clone(),
+        Some(group) => judge.group(group).map(|g| g.errors.clone()).unwrap_or_default(),
     }
-
-    // Leniently, like the read it reports on: a strict load stops at the first file it cannot parse, which would
-    // take every other problem in the bundle with it. Each subtree keeps its own `at`, so a relative lookup path
-    // resolves against the bundle that declared it.
-    let shared = Reading {
-        repo: reading.repo.clone(),
-        branch: reading.branch.clone(),
-        commit: reading.commit.clone(),
-        prefix: config_file::SHARED_DIR.to_string(),
-    };
-    let group_id = reading.group_id().unwrap_or_default();
-    errors_of_merge(&shared.raw(), shared.at(), raw, reading.at(), group_id).0
 }
 
 /// The worker group whose subtree `prefix` is. `None` for `shared/`.
@@ -573,43 +548,6 @@ pub(crate) fn merged_file(shared: &FileConfig, own: &FileConfig, group_id: &str)
     };
     config_file::fill_default_group_ids(&mut merged.sources, group_id);
     merged
-}
-
-/// The problems of the bundle a group runs, from lenient reads of `shared/` and of the group's own subtree, each
-/// with the `at` it was read from, and the topology it resolves to when there are none. A file `shared/` could not
-/// parse is among them, named by its path in the repository; the group's own unreadable files are not, since the
-/// caller already reports those.
-fn errors_of_merge(
-    shared_raw: &RawBundle,
-    shared_at: config_file::BundleAt,
-    raw: &RawBundle,
-    at: config_file::BundleAt,
-    group_id: &str,
-) -> (Vec<config_file::ValidationError>, Option<TopologyConfig>) {
-    let mut declared_at: config_file::DeclaredAt = shared_raw
-        .file
-        .lookup_tables
-        .iter()
-        .map(|t| (t.id.clone(), shared_at.clone()))
-        .collect();
-    declared_at.extend(raw.file.lookup_tables.iter().map(|t| (t.id.clone(), at.clone())));
-
-    let merged = merged_file(&shared_raw.file, &raw.file, group_id);
-
-    // A file `shared/` could not parse breaks this group too. Named with its subtree: a group has a `system.json`
-    // of its own, and the two must not read as one file.
-    let mut errors: Vec<config_file::ValidationError> = shared_raw
-        .unreadable
-        .iter()
-        .map(|(path, message)| format!("{}/{path}: {message}", config_file::SHARED_DIR).into())
-        .collect();
-    match config_file::validated_at(merged, &declared_at) {
-        Ok(topology) => (errors, Some(topology)),
-        Err(found) => {
-            errors.extend(found);
-            (errors, None)
-        }
-    }
 }
 
 /// Reports a broken config at startup without refusing to serve: the GUI is how a human fixes it.
@@ -819,133 +757,39 @@ fn per_file_edits<T: serde::Serialize>(
     edits
 }
 
-/// One area a commit writes: its bundle's prefix, and the edits under it, each named relative to the bundle.
-struct AreaEdits<'a> {
-    prefix: &'a str,
-    edits: &'a [git::FileEdit],
-}
-
-/// The tree a save would leave behind, without building one: `edits` laid over what the parent commit holds. A
-/// pending delete reads as absent, so a removed pipeline is gone from the listing as well as from the read.
-struct Pending<'a> {
-    under: TreeFiles<'a>,
-    edits: &'a [git::FileEdit],
-}
-
-impl<'a> Pending<'a> {
-    fn pending(&self, path: &str) -> Option<&'a git::FileEdit> {
-        self.edits.iter().rev().find(|e| e.path == path)
-    }
-}
-
-impl config_file::FileSet for Pending<'_> {
-    fn read(&mut self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
-        match self.pending(path) {
-            Some(edit) => Ok(edit.content.clone()),
-            None => self.under.read(path),
-        }
-    }
-
-    fn json_paths_under(&mut self, dir: &str) -> std::io::Result<Vec<String>> {
-        let mut paths = self.under.json_paths_under(dir)?;
-        let under = format!("{}/", dir.trim_end_matches('/'));
-        for edit in self.edits {
-            if !edit.path.starts_with(&under) || !edit.path.ends_with(".json") {
-                continue;
-            }
-            match edit.content {
-                Some(_) if !paths.contains(&edit.path) => paths.push(edit.path.clone()),
-                None => paths.retain(|p| p != &edit.path),
-                Some(_) => {}
-            }
-        }
-        Ok(paths)
-    }
-}
-
-/// Returns the problems `parts`, the areas one commit writes with their edits, add to the bundles they reach (design doc,
-/// Config plane): `shared/` alone and every group on a `shared/` write, and each group written otherwise, then every
-/// group against every other, for one consumer group read from two starts (`config_file::check_shared_group_starts`).
-/// A save lands whatever this says, and answers it, so the author sees what the save broke without being stopped
-/// by a fix that needs two saves.
+/// The problems a commit of `edits`, each named from the repository's root, adds to the bundles it reaches (design
+/// doc, Config plane): to `shared/` alone and to every group, then every group against every other, for one consumer
+/// group read from two starts (`config_file::check_shared_group_starts`). A save lands whatever this says, and
+/// answers it, so the author sees what the save broke without being stopped by a fix that needs two saves.
 ///
-/// Judged over lenient reads, as a page reads: a strict load stops at the first file it cannot parse, so mending that file
-/// would bring the next file's problem into view as if this write made it.
-fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::ValidationError> {
-    let (repo, parent) = (&writing.repo, writing.parent.as_str());
-    let shared = config_file::SHARED_DIR;
-    let edits_of = |prefix: &str| parts.iter().find(|p| p.prefix == prefix).map(|p| p.edits);
-    let writing_shared = edits_of(shared).is_some();
-    // Before the write, lookup files are read where the parent holds them; after it, where this save staged them.
-    let at = |prefix: &str, after: bool| config_file::BundleAt::Commit {
-        repo: repo.clone(),
-        commit: if after {
-            writing.seen.clone()
-        } else {
-            parent.to_string()
-        },
-        prefix: prefix.to_string(),
-    };
-    let read = |prefix: &str, after: bool| {
-        let under = TreeFiles::new(repo, parent, prefix.to_string());
-        match edits_of(prefix).filter(|_| after) {
-            Some(edits) => config_file::read_raw_from(&mut Pending { under, edits }),
-            None => config_file::read_raw_from(&mut { under }),
-        }
-    };
-    let named = |prefix: &str, raw: &RawBundle| -> Vec<config_file::ValidationError> {
-        raw.unreadable
-            .iter()
-            .map(|(path, message)| format!("{prefix}/{path}: {message}").into())
-            .collect()
-    };
+/// The edits are judged as an unnamed commit, so a lookup file this commit adds is read where its table names it.
+/// A bundle the commit does not change holds what it held, and is judged once ([`Judge`]).
+fn added_errors(writing: &Writing, edits: &[git::FileEdit]) -> Result<Vec<config_file::ValidationError>, Refusal> {
+    let after = git::stage_edits(&writing.repo, &writing.parent, edits)?;
+    let (before, after) = (
+        Judge::open(&writing.repo, &writing.parent),
+        Judge::open(&writing.repo, &after),
+    );
 
-    let mut added = Vec::new();
-    if writing_shared {
-        let alone = |after: bool| {
-            let raw = read(shared, after);
-            let mut errors = named(shared, &raw);
-            errors.extend(errors_in(raw.file, &at(shared, after)));
-            errors
-        };
-        added.extend(new_in(alone(true), alone(false)));
-    }
-    // A group this write creates is not on the branch yet, and is judged like the rest. A group list that cannot be
-    // read leaves only the groups written to be judged.
-    let mut groups = smeltr::leader::tree::groups_at(repo, parent).unwrap_or_default();
-    for written in parts.iter().filter_map(|p| group_of(p.prefix)) {
-        if !groups.iter().any(|g| g == written) {
-            groups.push(written.to_string());
+    let shared = |judge: &Judge| judge.shared().judged.all();
+    let mut added = new_in(shared(&after), shared(&before));
+    let in_shared = added.len();
+    // A group this commit creates or removes is judged on both sides, absent on one. A group list that cannot be read
+    // leaves nothing to judge.
+    let mut groups = smeltr::leader::tree::groups_at(&writing.repo, &writing.parent).unwrap_or_default();
+    for group in smeltr::leader::tree::groups_at(&writing.repo, after.commit).unwrap_or_default() {
+        if !groups.contains(&group) {
+            groups.push(group);
         }
     }
     let (mut befores, mut afters) = (Vec::new(), Vec::new());
-    let in_shared = added.len();
     for group in groups {
-        let Ok(prefix) = config_file::group_subtree(&group) else {
+        let (Some(was), Some(is)) = (before.group(&group), after.group(&group)) else {
             continue;
-        };
-        let judged = |after: bool| {
-            let raw = read(&prefix, after);
-            let (mut errors, topology) = errors_of_merge(
-                &read(shared, after),
-                at(shared, after),
-                &raw,
-                at(&prefix, after),
-                &group,
-            );
-            errors.splice(0..0, named(&prefix, &raw));
-            (errors, topology)
-        };
-        let (before, topology_before) = judged(false);
-        let reached = writing_shared || edits_of(&prefix).is_some();
-        let (after, topology_after) = if reached {
-            judged(true)
-        } else {
-            (before.clone(), topology_before.clone())
         };
         // Named, because on a `shared/` write the group that breaks is not the one being edited. What `shared/`
         // alone already answered is answered once.
-        let fresh: Vec<_> = new_in(after, before)
+        let fresh: Vec<_> = new_in(is.all(), was.all())
             .into_iter()
             .filter(|e| !added[..in_shared].iter().any(|a| a.message == e.message))
             .collect();
@@ -953,8 +797,8 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
             e.message = format!("worker group {group:?}: {}", e.message);
             e
         }));
-        befores.extend(topology_before.map(|t| (group.clone(), t)));
-        afters.extend(topology_after.map(|t| (group, t)));
+        befores.extend(was.topology.clone().map(|t| (group.clone(), t)));
+        afters.extend(is.topology.clone().map(|t| (group, t)));
     }
     let starts = |groups: &[(String, TopologyConfig)]| {
         config_file::check_shared_group_starts(groups)
@@ -963,7 +807,173 @@ fn added_errors(writing: &Writing, parts: &[AreaEdits]) -> Vec<config_file::Vali
             .collect()
     };
     added.extend(new_in(starts(&afters), starts(&befores)));
-    added
+    Ok(added)
+}
+
+/// What a bundle's files say is wrong with it, judged over a lenient read, as a page reads: a strict load stops at the
+/// first file it cannot parse, so mending that file would bring the next file's problem into view as if a save had
+/// made it.
+struct Judged {
+    /// The bundle's own files that did not parse, each named from the repository's root.
+    unreadable: Vec<config_file::ValidationError>,
+    /// The rest. A group's are the bundle it runs: `shared/` merged with its own subtree, so `shared/`'s unreadable
+    /// files are among them.
+    errors: Vec<config_file::ValidationError>,
+    /// What a group resolves to when nothing stops it. `None` for `shared/`.
+    topology: Option<TopologyConfig>,
+}
+
+impl Judged {
+    fn all(&self) -> Vec<config_file::ValidationError> {
+        [&self.unreadable[..], &self.errors[..]].concat()
+    }
+}
+
+/// `shared/` judged on its own, and what every group merged over it starts from.
+struct SharedJudged {
+    raw: RawBundle,
+    resolved: config_file::Resolved,
+    judged: Judged,
+}
+
+/// The bundles judged last, by what they hold. A bundle's problems follow from its files and this build alone, so a
+/// judgment kept is never stale: a save judges only what it changed, and a page reads what the last save judged.
+struct Judgments<K, V> {
+    kept: HashMap<K, Arc<V>>,
+    /// Oldest first, so the oldest is the first to go.
+    order: std::collections::VecDeque<K>,
+}
+
+/// How many bundles of each kind [`Judgments`] keeps: those of a few commits, which is what saves and reads in a row
+/// ask for.
+const JUDGMENTS_KEPT: usize = 64;
+
+/// A judgment is inserted whole, so one a panic interrupted is simply missing.
+type Kept<K, V> = std::sync::LazyLock<smeltr::sync::Mutex<Judgments<K, V>>>;
+
+static SHARED_JUDGED: Kept<git::ContentId, SharedJudged> = std::sync::LazyLock::new(Default::default);
+/// By the group's id too, which its Kafka sources take as their consumer group when they name none.
+static GROUPS_JUDGED: Kept<(String, git::ContentId), Judged> = std::sync::LazyLock::new(Default::default);
+
+impl<K, V> Default for Judgments<K, V> {
+    fn default() -> Self {
+        Judgments {
+            kept: HashMap::new(),
+            order: Default::default(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> Judgments<K, V> {
+    /// The judgment `kept` holds for `holding`, or `judge`'s, which it then keeps. A bundle whose content git cannot
+    /// name is judged and not kept. Two callers that miss at once both judge, and the second keeps the same answer.
+    fn get_or(kept: &smeltr::sync::Mutex<Self>, holding: Option<K>, judge: impl FnOnce() -> V) -> Arc<V> {
+        let Some(holding) = holding else {
+            return Arc::new(judge());
+        };
+        if let Some(judged) = kept.lock().kept.get(&holding) {
+            return judged.clone();
+        }
+        let judged = Arc::new(judge());
+        let mut judgments = kept.lock();
+        if judgments.kept.insert(holding.clone(), judged.clone()).is_none() {
+            judgments.order.push_back(holding);
+        }
+        while judgments.order.len() > JUDGMENTS_KEPT {
+            let oldest = judgments.order.pop_front().expect("longer than the bound");
+            judgments.kept.remove(&oldest);
+        }
+        judged
+    }
+}
+
+/// One commit's bundles, each judged once for what it holds ([`Judgments`]).
+struct Judge<'a> {
+    repo: &'a Path,
+    commit: &'a str,
+}
+
+impl<'a> Judge<'a> {
+    fn open(repo: &'a Path, commit: &'a str) -> Judge<'a> {
+        Judge { repo, commit }
+    }
+
+    /// What `group_id` runs at this commit, or `None` where git cannot say.
+    fn content(&self, group_id: &str) -> Option<git::ContentId> {
+        git::content_id(self.repo, self.commit, group_id).ok()
+    }
+
+    fn at(&self, prefix: &str) -> config_file::BundleAt {
+        config_file::BundleAt::Commit {
+            repo: self.repo.to_path_buf(),
+            commit: self.commit.to_string(),
+            prefix: prefix.to_string(),
+        }
+    }
+
+    /// The bundle at `prefix`, and its files that did not parse, named from the repository's root.
+    fn read(&self, prefix: &str) -> (RawBundle, Vec<config_file::ValidationError>) {
+        let raw = config_file::read_raw_from(&mut TreeFiles::new(self.repo, self.commit, prefix.to_string()));
+        let unreadable = (raw.unreadable.iter())
+            .map(|(path, message)| format!("{prefix}/{path}: {message}").into())
+            .collect();
+        (raw, unreadable)
+    }
+
+    fn shared(&self) -> Arc<SharedJudged> {
+        let shared = config_file::SHARED_DIR;
+        let holding = self.content(shared).map(|c| c.shared_alone());
+        Judgments::get_or(&SHARED_JUDGED, holding, || {
+            let (raw, unreadable) = self.read(shared);
+            let resolved = config_file::resolve(&raw.file);
+            let declared_at = (raw.file.lookup_tables.iter())
+                .map(|t| (t.id.clone(), self.at(shared)))
+                .collect();
+            let errors = config_file::validated_at(raw.file.clone(), &declared_at, &resolved)
+                .err()
+                .unwrap_or_default();
+            SharedJudged {
+                raw,
+                resolved,
+                judged: Judged {
+                    unreadable,
+                    errors,
+                    topology: None,
+                },
+            }
+        })
+    }
+
+    /// The group `id` as it runs: `shared/` merged with its own subtree. `None` for an id no group can have.
+    fn group(&self, id: &str) -> Option<Arc<Judged>> {
+        let prefix = config_file::group_subtree(id).ok()?;
+        let shared = self.shared();
+        let holding = self.content(id).map(|c| (id.to_string(), c));
+        Some(Judgments::get_or(&GROUPS_JUDGED, holding, || {
+            let (raw, unreadable) = self.read(&prefix);
+            let declared_at = smeltr::leader::map::merged_declared_at(
+                &shared.raw,
+                &self.at(config_file::SHARED_DIR),
+                &raw,
+                &self.at(&prefix),
+            );
+            let merged = merged_file(&shared.raw.file, &raw.file, id);
+            // A file `shared/` could not parse breaks this group too.
+            let mut errors = shared.judged.unreadable.clone();
+            let topology = match config_file::validated_at(merged, &declared_at, &shared.resolved) {
+                Ok(topology) => Some(topology),
+                Err(found) => {
+                    errors.extend(found);
+                    None
+                }
+            };
+            Judged {
+                unreadable,
+                errors,
+                topology,
+            }
+        }))
+    }
 }
 
 impl Writing {
@@ -988,11 +998,10 @@ impl Writing {
             Err(e) => return Envelope::refused(e),
         };
         edits.extend(self.staged.iter().cloned());
-        let part = AreaEdits {
-            prefix: &self.prefix,
-            edits: &edits,
+        let added = match added_errors(self, &self.in_repo(edits.clone())) {
+            Ok(added) => added,
+            Err(e) => return Envelope::refused(e),
         };
-        let added = added_errors(self, &[part]);
         match self.commit(edits, message, author) {
             Ok(commit) => Save::done_with(commit, added),
             Err(e) => Save::refused(e),
@@ -1036,8 +1045,7 @@ impl Writing {
         let mut into = old_to.file.clone();
         crate::import_api::upsert(&mut into, written.file.clone());
 
-        // Each table's file, copied to the same path under `to`, where its table names it. Staged so the checks below
-        // read the tables against it.
+        // Each table's file, copied to the same path under `to`, where its table names it.
         let mut files = self.files();
         let mut lookups = Vec::new();
         for path in written.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
@@ -1050,8 +1058,6 @@ impl Writing {
                 Err(e) => return Err(refused(Refusal::internal(e.to_string()))),
             }
         }
-        to.stage(lookups.clone()).map_err(refused)?;
-        self.seen = to.seen.clone();
 
         let mut from_edits = edits_for(&from, &old_from, Touches::Every).map_err(refused)?;
         let mut to_edits = edits_for(&into, &old_to, Touches::Every).map_err(refused)?;
@@ -1083,19 +1089,9 @@ impl Writing {
             });
         }
 
-        let parts = [
-            AreaEdits {
-                prefix: &self.prefix,
-                edits: &from_edits,
-            },
-            AreaEdits {
-                prefix: &to.prefix,
-                edits: &to_edits,
-            },
-        ];
-        let added = added_errors(self, &parts);
         let mut edits = self.in_repo(from_edits);
         edits.extend(to.in_repo(to_edits));
+        let added = added_errors(self, &edits).map_err(refused)?;
         Ok((edits, added))
     }
 
@@ -1195,7 +1191,7 @@ fn config_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Config> {
     };
     let raw = reading.raw();
     let mut errors = unreadable_errors(&raw);
-    errors.extend(errors_of_read(&reading, &raw).iter().map(ApiError::from_validation));
+    errors.extend(errors_of_read(&reading).iter().map(ApiError::from_validation));
     let status = read_status(&raw.unreadable);
     Envelope::with(
         Config {
@@ -1437,9 +1433,7 @@ fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author:
             }
         }
     }
-    if let Err(e) = writing.stage(files) {
-        return Envelope::refused(e);
-    }
+    writing.stage(files);
     writing.save(Touches::LookupTables, "edit lookupTables", author, |file| {
         file.lookup_tables = tables
     })
@@ -2051,9 +2045,7 @@ fn undo_in(
 
     // On the commit `file` was read from, so the save differs from it in this one section and in nothing a save in
     // between could have brought.
-    if let Err(e) = writing.stage(files) {
-        return Envelope::refused(e);
-    }
+    writing.stage(files);
     let message = format!("undo changes to {} {name}", section.noun());
     writing.save(section.touches(), &message, author, |into| *into = file)
 }
@@ -2585,11 +2577,10 @@ fn write_listed_file(writing: Writing, within: &str, content: Option<Vec<u8>>, a
         path: within.to_string(),
         content,
     }];
-    let part = AreaEdits {
-        prefix: &writing.prefix,
-        edits: &edits,
+    let added = match added_errors(&writing, &writing.in_repo(edits.clone())) {
+        Ok(added) => added,
+        Err(e) => return Envelope::refused(e),
     };
-    let added = added_errors(&writing, &[part]);
     match writing.commit(edits, &message, author) {
         Ok(commit) => Save::done_with(commit, added),
         Err(e) => Save::refused(e),
@@ -2639,11 +2630,11 @@ mod tests {
 
     /// Returns what a save of `edits` to `writing`'s area would add, compared by message; `Err` when it adds anything.
     fn added(writing: &Writing, edits: &[git::FileEdit]) -> Result<(), Vec<String>> {
-        let part = AreaEdits {
-            prefix: &writing.prefix,
-            edits,
-        };
-        let found: Vec<String> = added_errors(writing, &[part]).into_iter().map(|e| e.message).collect();
+        let found: Vec<String> = (added_errors(writing, &writing.in_repo(edits.to_vec()))
+            .unwrap()
+            .into_iter())
+        .map(|e| e.message)
+        .collect();
         if found.is_empty() { Ok(()) } else { Err(found) }
     }
 
@@ -2698,6 +2689,45 @@ mod tests {
         )
         .expect_err("the route names what is not there");
         assert!(said.iter().all(|m| !m.starts_with("worker group")), "{said:?}");
+    }
+
+    /// A bundle is judged once for what it holds: a save to one group judges that group again, and the group it does
+    /// not reach is the judgment already made, whatever commit it is read at.
+    #[test]
+    fn a_group_a_save_does_not_reach_is_judged_once() {
+        let data = a_repo("judged-once");
+        for group in ["west", "east"] {
+            let writing = Writing::open_in(
+                &data,
+                "work",
+                git::branch_tip(&git::repo_path(&data), "work").as_deref(),
+                group,
+            );
+            (writing.unwrap())
+                .commit(
+                    vec![git::FileEdit {
+                        path: "system.json".to_string(),
+                        content: Some(br#"{"version":1}"#.to_vec()),
+                    }],
+                    "a group",
+                    &Actor::system(),
+                )
+                .unwrap();
+        }
+        let repo = git::repo_path(&data);
+        let before = git::branch_tip(&repo, "work").unwrap();
+        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+        let edits = writing.in_repo(vec![git::FileEdit {
+            path: "routes.json".to_string(),
+            content: Some(br#"[{"id":"r1","source":"m","pipeline":"gone"}]"#.to_vec()),
+        }]);
+        let after = git::stage_edits(&repo, &before, &edits).unwrap();
+        let (was, is) = (Judge::open(&repo, &before), Judge::open(&repo, &after));
+
+        let same = |group: &str| Arc::ptr_eq(&was.group(group).unwrap(), &is.group(group).unwrap());
+        assert!(same("east"), "the group the save does not reach is judged once");
+        assert!(!same("west"), "the group the save writes is judged again");
+        assert!(Arc::ptr_eq(&was.shared(), &is.shared()), "shared/ is judged once");
     }
 
     /// A pipeline's file is named by slugifying its id, so two ids that slugify the same name one file. Writing
@@ -2857,7 +2887,7 @@ mod tests {
         let said: Vec<String> = unreadable_errors(&raw)
             .into_iter()
             .map(|e| e.message)
-            .chain(errors_of_read(&reading, &raw).into_iter().map(|e| e.message))
+            .chain(errors_of_read(&reading).into_iter().map(|e| e.message))
             .collect();
         assert!(
             said.iter().any(|m| m.starts_with("shared/system.json: invalid JSON")),
@@ -3364,8 +3394,7 @@ mod tests {
         );
 
         let reading = Reading::open_in(&data, "work", "west").unwrap();
-        let raw = reading.raw();
-        let said: Vec<String> = errors_of_read(&reading, &raw).into_iter().map(|e| e.message).collect();
+        let said: Vec<String> = errors_of_read(&reading).into_iter().map(|e| e.message).collect();
         assert!(said.is_empty(), "the merged bundle resolves the source: {said:?}");
     }
 
@@ -3409,7 +3438,7 @@ mod tests {
 
         let reading = Reading::open_in(&data, "work", "west").unwrap();
         let raw = reading.raw();
-        let said: Vec<String> = errors_of_read(&reading, &raw).into_iter().map(|e| e.message).collect();
+        let said: Vec<String> = errors_of_read(&reading).into_iter().map(|e| e.message).collect();
 
         assert!(
             said.iter().any(|m| m.contains("nowhere")),

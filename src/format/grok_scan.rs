@@ -204,30 +204,24 @@ impl Matcher {
         })
     }
 
-    /// What is wrong with each of a bundle's patterns, by name: a built-in's name, or a definition that does not
-    /// compile against the bundle's patterns and the built-ins alone. A step's own patterns are not in scope, so a
+    /// What is wrong with the pattern `name` of a bundle's patterns `shared`: a built-in's name, or a definition
+    /// that does not compile against the bundle's patterns and the built-ins alone. A step's own patterns are not in scope, so a
     /// shared pattern means the same in every step.
-    pub(crate) fn check_shared(shared: &GrokPatterns) -> Vec<(String, GrokError)> {
-        shared
-            .keys()
-            .filter_map(|name| {
-                let refused = if grok_pattern::is_builtin(name) {
-                    Err(GrokError(format!("`{name}` is a built-in pattern")))
-                } else if !is_pattern_name(name) {
-                    Err(GrokError(format!(
-                        "`{name}` is not a pattern name. Use letters, digits and underscores"
-                    )))
-                } else {
-                    let config = GrokConfig {
-                        patterns: vec![format!("%{{{name}}}")],
-                        custom_patterns: Vec::new(),
-                        split_dots: false,
-                    };
-                    Self::compile_with(&config, shared).map(|_| ())
-                };
-                refused.err().map(|e| (name.clone(), e))
-            })
-            .collect()
+    pub(crate) fn check_pattern(name: &str, shared: &GrokPatterns) -> Result<(), GrokError> {
+        if grok_pattern::is_builtin(name) {
+            Err(GrokError(format!("`{name}` is a built-in pattern")))
+        } else if !is_pattern_name(name) {
+            Err(GrokError(format!(
+                "`{name}` is not a pattern name. Use letters, digits and underscores"
+            )))
+        } else {
+            let config = GrokConfig {
+                patterns: vec![format!("%{{{name}}}")],
+                custom_patterns: Vec::new(),
+                split_dots: false,
+            };
+            Self::compile_with(&config, shared).map(|_| ())
+        }
     }
 
     /// Every name the patterns capture, in pattern order, each once. A capture can be minted by a nested pattern the

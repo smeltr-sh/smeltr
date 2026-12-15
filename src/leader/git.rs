@@ -2336,8 +2336,8 @@ pub fn deployed(repo_path: &Path) -> Option<String> {
 
 /// What a deployment can read in the `group` and `shared` folders of a commit: each entry's name and object id, with
 /// `samples/` and `tests/` left out. `None` for a folder the commit does not hold.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct ContentId {
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ContentId {
     pub(crate) group: Option<Vec<(String, gix::ObjectId)>>,
     pub(crate) shared: Option<Vec<(String, gix::ObjectId)>>,
 }
@@ -2359,6 +2359,14 @@ impl ContentId {
         }
         format!("{:016x}", std::hash::Hasher::finish(&hasher))
     }
+
+    /// What `shared/` alone holds.
+    pub fn shared_alone(&self) -> ContentId {
+        ContentId {
+            group: None,
+            shared: self.shared.clone(),
+        }
+    }
 }
 
 /// The entries of the `group` and `shared` subtrees at `commit`, or `None` for one the commit does not hold.
@@ -2370,7 +2378,7 @@ impl ContentId {
 /// compared equal to a running deployment that had no `shared/` -- so a commit that added one during a passing
 /// failure was represented without ever being deployed. A path the commit does not hold answers `None`, and a
 /// failure to read the commit at all is the only other case.
-pub(crate) fn content_id(repo_dir: &Path, commit: &str, group_id: &str) -> Result<ContentId, String> {
+pub fn content_id(repo_dir: &Path, commit: &str, group_id: &str) -> Result<ContentId, String> {
     let repo = open(repo_dir).map_err(|e| e.message)?;
     let root = repo
         .rev_parse_single(format!("{commit}^{{tree}}").as_str())

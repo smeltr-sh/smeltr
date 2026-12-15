@@ -48,7 +48,7 @@ pub fn load_str(json: &str) -> Result<super::LoadedSystem, LoadError> {
 /// declared, which is what a relative lookup path resolves against.
 pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::LoadedSystem, LoadError> {
     let file: FileConfig = serde_json::from_str(json)?;
-    from_file_config_at(file, declared_at)
+    from_file_config_at(file, declared_at, &Resolved::default())
 }
 
 /// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
@@ -59,12 +59,19 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
-    validated_at(file, declared_at).err().unwrap_or_default()
+    validated_at(file, declared_at, &Resolved::default())
+        .err()
+        .unwrap_or_default()
 }
 
-/// Returns the topology `file` resolves to, or every problem that stops it.
-pub fn validated_at(file: FileConfig, declared_at: &DeclaredAt) -> Result<TopologyConfig, Vec<ValidationError>> {
-    match super::validate(file, declared_at) {
+/// Returns the topology `file` resolves to, or every problem that stops it. `known` is as
+/// [`super::validate_over`] takes it.
+pub fn validated_at(
+    file: FileConfig,
+    declared_at: &DeclaredAt,
+    known: &Resolved,
+) -> Result<TopologyConfig, Vec<ValidationError>> {
+    match super::validate_over(file, declared_at, known) {
         Ok(system) => Ok(system.topology),
         Err(LoadError::Validation(errs)) => Err(errs),
         Err(e) => Err(vec![e.to_string().into()]),
@@ -170,9 +177,43 @@ impl BundleAt {
 /// configuration parsed from a string has none, and so can name no lookup file.
 pub type DeclaredAt = HashMap<String, BundleAt>;
 
+/// A bundle's schemas and grok patterns, each read and checked once. A group runs `shared/` merged with its own
+/// subtree, and `shared/` stands on its own, so what its schemas and patterns resolve to is the same in every merge:
+/// [`super::validate_over`] takes it rather than reading them again for each group.
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// Each schema by id, or why its fields do not read.
+    schemas: HashMap<String, Result<Arc<Schema>, String>>,
+    /// Each grok pattern by id, and what is wrong with it.
+    grok_patterns: HashMap<String, Option<String>>,
+}
+
+/// What `file`'s schemas and grok patterns resolve to on their own. An id declared twice keeps the one the load keeps:
+/// the first schema, the last pattern.
+pub fn resolve(file: &FileConfig) -> Resolved {
+    let patterns: crate::plan::config::GrokPatterns = (file.grok_patterns.iter())
+        .map(|p| (p.id.clone(), p.pattern.clone()))
+        .collect();
+    let mut schemas = HashMap::new();
+    for dto in &file.schemas {
+        (schemas.entry(dto.id.clone())).or_insert_with(|| crate::schema::read(dto).map(Arc::new));
+    }
+    Resolved {
+        schemas,
+        grok_patterns: (patterns.keys())
+            .map(|id| {
+                let checked = crate::format::grok_scan::Matcher::check_pattern(id, &patterns);
+                (id.clone(), checked.err().map(|e| e.to_string()))
+            })
+            .collect(),
+    }
+}
+
+/// `known` is what [`resolve`] gave for a bundle `file` was merged over, and is taken as it stands for each id it holds.
 pub(crate) fn from_file_config_at(
     file: FileConfig,
     declared_at: &DeclaredAt,
+    known: &Resolved,
 ) -> Result<super::LoadedSystem, LoadError> {
     if file.version != CURRENT_VERSION {
         return Err(LoadError::UnsupportedVersion(file.version));
@@ -213,12 +254,18 @@ pub(crate) fn from_file_config_at(
     required_fields(&file, &mut attributed_errors);
     // Checked here rather than where a grok names one: a pattern no step uses yet is still the bundle's, and the
     // first step to name it should not be the one to find it broken.
-    for (id, e) in crate::format::grok_scan::Matcher::check_shared(&maps.grok_patterns) {
-        ItemErrors::new(&mut attributed_errors, "grokPatterns", &id)
-            .at("pattern")
-            .push(e.to_string());
+    for id in maps.grok_patterns.keys() {
+        let refused = known.grok_patterns.get(id).cloned().unwrap_or_else(|| {
+            let checked = crate::format::grok_scan::Matcher::check_pattern(id, &maps.grok_patterns);
+            checked.err().map(|e| e.to_string())
+        });
+        if let Some(e) = refused {
+            ItemErrors::new(&mut attributed_errors, "grokPatterns", id)
+                .at("pattern")
+                .push(e);
+        }
     }
-    let produces = resolve_schemas(&file, &mut attributed_errors);
+    let produces = resolve_schemas(&file, known, &mut attributed_errors);
 
     // References resolved against a map built from duplicate ids would only add secondary errors on top of the real
     // one.
@@ -324,7 +371,11 @@ fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
 /// The schemas each pipeline produces, in the file's order, each id resolved against the ones the bundle declares. A
 /// declared schema that does not read, or whose id is another's, and an id that names no schema, are errors on the
 /// item that has it.
-fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> Vec<Vec<Arc<Schema>>> {
+fn resolve_schemas(
+    file: &FileConfig,
+    known: &Resolved,
+    attributed: &mut Vec<ValidationError>,
+) -> Vec<Vec<Arc<Schema>>> {
     let mut declared: HashMap<&str, Arc<Schema>> = HashMap::new();
     let mut seen = HashSet::new();
     for dto in &file.schemas {
@@ -333,9 +384,13 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
             errors.push(format!("duplicate schema id {:?}", dto.id));
             continue;
         }
-        match crate::schema::read(dto) {
+        let read = match known.schemas.get(&dto.id) {
+            Some(read) => read.clone(),
+            None => crate::schema::read(dto).map(Arc::new),
+        };
+        match read {
             Ok(schema) => {
-                declared.insert(&dto.id, Arc::new(schema));
+                declared.insert(&dto.id, schema);
             }
             Err(e) => errors.at("fields").push(format!("schema {}'s fields: {e}", dto.id)),
         }
@@ -1728,11 +1783,25 @@ mod tests {
         { "id": "acme-audit" }
     ]"#;
 
+    /// A group runs `shared/` merged with its own, so `shared/`'s schemas, read once, are the ones the merge holds.
+    #[test]
+    fn a_merge_takes_the_schemas_shared_already_read() {
+        let shared = with_schemas(LOGIN, r#"["acme-login"]"#);
+        let known = resolve(&shared);
+        let read = known.schemas["acme-login"].as_ref().expect("acme-login reads");
+        let system = from_file_config_at(shared.clone(), &DeclaredAt::new(), &known).unwrap();
+        assert!(
+            Arc::ptr_eq(&system.produces[0][0], read),
+            "the merge reads acme-login again"
+        );
+    }
+
     #[test]
     fn a_pipeline_names_declared_schemas() {
         let system = from_file_config_at(
             with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#),
             &DeclaredAt::new(),
+            &Resolved::default(),
         )
         .unwrap();
         let ids = |s: &[Arc<Schema>]| s.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
