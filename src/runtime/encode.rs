@@ -483,7 +483,10 @@ pub(crate) fn run_and_encode(
     let plain = RecordView::new(&plan.tree, |slot| batch.peek(slot));
 
     let (watched, counted) = (!egress.taps.is_empty(), ingest.senders.is_some());
-    let mut placed = Placed::default();
+    let mut placed = Placed {
+        out: Vec::with_capacity(rows),
+        ..Placed::default()
+    };
     let mut dests: Vec<DestId> = Vec::new();
     let (mut no_rule, mut no_rule_dropped) = (0u64, 0u64);
     let schemas = egress.columns.and_then(|c| c.rows).map(|rows| &**rows);

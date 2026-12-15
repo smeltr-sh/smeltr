@@ -1242,6 +1242,9 @@ impl Transform {
         let mut source_bytes_of = SourceBytes::new();
 
         let Encoded { rows, sets, .. } = docs;
+        for &dest in sets.iter().flatten() {
+            out.rows.entry(dest).or_default().reserve(rows.len());
+        }
         for mut row in rows {
             let dests = &sets[row.set as usize];
             debug_assert!(
