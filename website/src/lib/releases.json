@@ -7,7 +7,7 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "Log alerts on `not_ready`: a worker whose runtime process exits before it is ready now logs `exited_unready`, at error, and `not_ready` means only that the process was not ready within 3 minutes. Add `exited_unready` to alerts that match `not_ready`.",
+            "text": "Log alerts on `not_ready`: a worker whose runtime process exits before it is ready now logs `exited_unready` at error. `not_ready` now means only that the process was not ready within 3 minutes. Add `exited_unready` to alerts that match `not_ready`.",
             "prs": [1548]
           },
           {
