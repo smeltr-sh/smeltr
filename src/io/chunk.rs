@@ -505,7 +505,10 @@ impl RecordChunkBuilder {
 
     /// The records pushed, in order, as one chunk.
     pub(crate) fn into_chunk(self) -> RecordChunk {
-        LAST.set((self.len(), self.payload_bytes()));
+        // An empty chunk says nothing of the next one's size, and resetting would make the next grow by doubling.
+        if self.len() > 0 {
+            LAST.set((self.len(), self.payload_bytes()));
+        }
         let mut home = self.home.lock();
         // A thread keeps at most as many idle bytes as this chunk holds, so the buffers its chunks give back beyond
         // that are freed.
