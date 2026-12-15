@@ -159,7 +159,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   run's cores; the first such run holds 100,000 records. A run whose input runs out before its clock stops runs again
   once. The rerun is sized the same way, from the longest warm-up and the speed the run reached: its fastest window's,
   or the whole run's if that is faster. A run that runs out again is invalid. A case whose last run ran out starts its
-  next round sized that way. From S3, no run reads more than `ENGINE_ROWS` (4,000,000), all the bucket holds.
+  next round sized that way. The S3 bucket starts with `ENGINE_ROWS` records, and a run that needs more fills the bucket
+  to that number first.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.

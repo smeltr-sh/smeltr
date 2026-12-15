@@ -809,24 +809,18 @@ fn rows() -> u64 {
 }
 
 /// The records a finite input holds for a run on `cores`: what [`foretold`] gives from the engine's last run of the
-/// case, timed or out of input. A run from S3 reads at most `rows()`.
+/// case, timed or out of input.
 fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine);
-    sized(case, foretold(last.map(|s| (s.3, s.2)), cores))
+    sized(foretold(last.map(|s| (s.3, s.2)), cores))
 }
 
 /// A case's run of an engine on a given number of cores, and its [`Speed`].
 type Paced<'a> = (Case<'a>, Engine, usize, Speed);
 
-/// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 never more than the
-/// bucket holds.
-fn sized(case: Case, rows: u64) -> u64 {
-    let rows = rows.max(CHECK_ROWS);
-    if case.1.from == In::S3Sqs {
-        rows.min(self::rows())
-    } else {
-        rows
-    }
+/// The records a finite input holds: `rows`, but never fewer than the check sends.
+fn sized(rows: u64) -> u64 {
+    rows.max(CHECK_ROWS)
 }
 
 /// The last run's `result`, which fails naming `run` if it timed no records or if it swung ([`swung`]): neither gives
@@ -839,12 +833,9 @@ fn counted(run: &str, r: Timed) -> Result<Timed, String> {
     }
 }
 
-/// What [`clock::again`] gives `run` of `case`, whose input from S3 holds at most what the bucket does.
-fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
-    clock::again(run, tries, reached, rows, |n| sized(case, n)).map_err(|why| match case.1.from {
-        In::S3Sqs => format!("{why}; from S3, raise ENGINE_ROWS"),
-        _ => why,
-    })
+/// The records the rerun of `run` holds, as [`clock::again`] gives them.
+fn again(run: &str, tries: usize, reached: f64, rows: u64) -> Result<u64, String> {
+    clock::again(run, tries, reached, rows, sized)
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -2799,7 +2790,7 @@ fn speed() {
                             Err(why) => break Err(why),
                         };
                         speeds.push(((w, t), e, n, Speed::RanOut { reached }));
-                        let more = match again(&run, tries, reached, (w, t), rows) {
+                        let more = match again(&run, tries, reached, rows) {
                             Ok(more) => more,
                             Err(why) => break Err(why),
                         };
@@ -3421,7 +3412,12 @@ mod announced {
         /// The queues `announce` has made, which are deleted when the services' cores are given back. A panic during a
         /// push leaves the list whole, so a poisoned lock is read as it is.
         queues: Arc<std::sync::Mutex<Vec<String>>>,
-        /// When the run stops, deletes the queues and gives the services every core back.
+        /// What the bucket's objects hold.
+        records: Records,
+        /// How many objects the bucket holds. The count moves only once every object below it is in, so a panic
+        /// during a put leaves the count true, and a poisoned lock is read as it is.
+        filled: std::sync::Mutex<u64>,
+        /// When the run stops, deletes the queues and the bucket and gives the services every core back.
         _unpinning: crate::OnStop,
     }
 
@@ -3434,7 +3430,7 @@ mod announced {
     const SERVICES: [&str; 3] = ["seaweedfs", "elasticmq", "objects"];
 
     impl Objects {
-        /// Pins the S3 and SQS services to `cpus` until dropped, and puts `records` in their bucket.
+        /// Pins the S3 and SQS services to `cpus` until it is dropped, and puts `rows()` of `records` in their bucket.
         pub fn start(cpus: &[usize], records: Records) -> Objects {
             assert_eq!(CHECK_ROWS % FILE_ROWS, 0, "a check reads whole objects");
             let kept = |c: crate::Container| Container {
@@ -3450,6 +3446,8 @@ mod announced {
                 containers,
                 url: URL.into(),
                 queues: Arc::clone(&queues),
+                records,
+                filled: std::sync::Mutex::new(0),
                 _unpinning: crate::on_stop(move || give_back(&ids, &queues)),
             };
             let deadline = Instant::now() + PATIENCE;
@@ -3466,32 +3464,42 @@ mod announced {
                 );
                 std::thread::sleep(Duration::from_millis(500));
             }
+            objects.fill(rows());
+            objects
+        }
+
+        /// Of the first `rows` records, puts the objects that the bucket lacks.
+        fn fill(&self, rows: u64) {
+            let mut filled = self.filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (from, files) = (*filled, rows.div_ceil(FILE_ROWS));
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
-            let files = rows().div_ceil(FILE_ROWS);
             let cpus = every_cpu();
             let writers = cpus.len() as u64;
             std::thread::scope(|scope| {
                 for writer in 0..writers {
-                    let (objects, cpus) = (&objects, &cpus);
+                    let cpus = &cpus;
                     scope.spawn(move || {
                         set_affinity(0, cpus);
-                        for f in (writer..files).step_by(usize::try_from(writers).expect("a count of threads fits")) {
+                        let every = usize::try_from(writers).expect("a count of threads fits");
+                        for f in (from + writer..files).step_by(every) {
                             let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
-                                .map(|i| (records.line)(i) + "\n")
+                                .map(|i| (self.records.line)(i) + "\n")
                                 .collect();
                             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                             std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-                            let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
+                            let url = format!("{}/{BUCKET}/{}", self.url, key(f));
                             stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("SeaweedFS takes the corpus");
                         }
                     });
                 }
             });
-            objects
+            *filled = files.max(from);
         }
 
-        /// A queue named for `run`, announcing the objects of the first `rows` records; its URL.
+        /// A queue named for `run`, announcing the objects of the first `rows` records; its URL. It fills the bucket to
+        /// `rows` first.
         pub fn announce(&self, run: &str, rows: u64) -> String {
+            self.fill(rows);
             let created = self.sqs("CreateQueue", json!({"QueueName": run}));
             let queue = created["QueueUrl"]
                 .as_str()
@@ -3596,8 +3604,8 @@ mod announced {
         }
     }
 
-    /// Deletes `queues` and gives the containers `ids` every core, as `just live-up` started them. It prints a failure
-    /// rather than panicking, because a drop can run during an unwind, where a second panic aborts.
+    /// Deletes `queues` and the bucket, and gives the containers `ids` every core, as `just live-up` started them. It
+    /// prints a failure rather than panicking, because a drop can run during an unwind, where a second panic aborts.
     fn give_back(ids: &[String], queues: &std::sync::Mutex<Vec<String>>) {
         for queue in queues
             .lock()
@@ -3607,6 +3615,9 @@ mod announced {
             if sqs_answer("DeleteQueue", json!({"QueueUrl": queue})).is_none() {
                 println!("could not delete the queue {queue}");
             }
+        }
+        if stores::fetch("DELETE", &format!("{URL}/{BUCKET}"), &[], Vec::new()).is_none() {
+            println!("could not delete the bucket {BUCKET}");
         }
         if let Err(e) = pin(ids, &every_cpu()) {
             println!("{e}");
@@ -3951,7 +3962,7 @@ mod tests {
 
     /// A finite input holds what the engine's last run of its case gives, scaled to its cores: a timed run's speed
     /// times its warm-up plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds
-    /// `FIRST_ROWS`. One from S3 holds at most `rows()`.
+    /// `FIRST_ROWS`. A run from S3 is sized the same way, past what the bucket was first filled with.
     #[test]
     fn a_finite_input_holds_what_its_engines_last_run_gives() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
@@ -3984,7 +3995,10 @@ mod tests {
             rows_for(&speeds, one, Engine::Smeltr, 2),
             seeded(fast, Duration::from_secs(60))
         );
-        assert_eq!(rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2), rows());
+        assert_eq!(
+            rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2),
+            seeded(fast, Duration::from_secs(60))
+        );
     }
 
     /// A run from a pushed input is checked for what its sender's ceiling gives for the longest warm-up; any other, for
@@ -4014,20 +4028,17 @@ mod tests {
     }
 
     /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
-    /// fastest speed it reached; it fails when that many records are no more than it had, as from a full S3 bucket, or
-    /// when it ran out on its rerun. A run that timed no records is invalid.
+    /// fastest speed it reached; it fails when that many records are no more than it had, or when it ran out on its
+    /// rerun. A run that timed no records is invalid.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
-        let one = (&WORKLOADS[0], TRANSPORTS[0]);
-        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        assert_eq!(again("r", 1, 10_000.0, one, FIRST_ROWS), Ok(1_937_500));
-        let why = again("r", 1, 10_000.0, one, 1_937_500).unwrap_err();
+        assert_eq!(again("r", 1, 10_000.0, FIRST_ROWS), Ok(1_937_500));
+        let why = again("r", 1, 10_000.0, 1_937_500).unwrap_err();
         assert!(
             why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
             "{why}"
         );
-        assert!(again("r", 1, 1e9, s3, rows()).is_err());
-        let why = again("r", 2, 10_000.0, one, FIRST_ROWS).unwrap_err();
+        let why = again("r", 2, 10_000.0, FIRST_ROWS).unwrap_err();
         assert_eq!(
             why,
             "r's input of 100000 records ran out again before its clock stopped"
@@ -4037,7 +4048,7 @@ mod tests {
         assert_eq!(ran_out_at(0.0, 100_000.0, ten), 10_000.0);
         assert_eq!(ran_out_at(50_000.0, 100_000.0, ten), 50_000.0);
         assert_eq!(
-            again("r", 1, ran_out_at(0.0, 100_000.0, ten), one, FIRST_ROWS),
+            again("r", 1, ran_out_at(0.0, 100_000.0, ten), FIRST_ROWS),
             Ok(1_937_500)
         );
         let timed = Timed {
