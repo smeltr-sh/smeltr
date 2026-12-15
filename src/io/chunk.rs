@@ -735,6 +735,22 @@ impl fmt::Debug for RecordChunk {
     }
 }
 
+impl RecordChunk {
+    /// Gives `records`' columns to `pool` when they are the last records of one home-less chunk; otherwise drops them.
+    pub(crate) fn reclaim(records: Vec<SourceRecord>, pool: &mut BufferPool) {
+        let Some(chunk) = records.first().map(|r| Arc::clone(&r.chunk)) else {
+            return;
+        };
+        drop(records);
+        if let Some(mut chunk) = Arc::into_inner(chunk)
+            && chunk.home.is_none()
+        {
+            let columns = chunk.columns.drain(..).chain(chunk.source.drain(..).map(|f| f.column));
+            columns.for_each(|column| column.reclaim(pool));
+        }
+    }
+}
+
 impl Drop for RecordChunk {
     /// The last record to let go of a chunk may be on any thread: its columns go back to the thread that built it, or
     /// to a pool of their own.
