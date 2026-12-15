@@ -952,7 +952,8 @@ fn free_disk() -> u64 {
             .parse::<u64>()
             .ok()
     };
-    let target = free(&repo().join("target")).expect("df gives the free bytes of target/");
+    let target = Some(repo().join("target")).filter(|t| t.exists()).unwrap_or_else(repo);
+    let target = free(&target).unwrap_or_else(|| panic!("df could not report the free bytes of {}", target.display()));
     // Docker's root may be out of this user's reach, as it is under a rootless or remote daemon.
     docker
         .as_deref()
