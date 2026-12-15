@@ -1650,7 +1650,7 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
     };
     let standalone = Standalone::start_reaching("receiver-handover", &reach);
     let outcome = (|| {
-        standalone
+        let (empty, _) = standalone
             .running_runtime(Duration::from_secs(40))
             .ok_or("the worker never reported a running runtime")?;
         let (intake, bodies) = collector("127.0.0.1");
@@ -1679,9 +1679,16 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             }
         }
 
-        let (first, runtime) = standalone
-            .running_runtime(Duration::from_secs(10))
-            .ok_or("the worker reported no runtime")?;
+        // The receiver answers before its runtime reports itself ready, and a runtime lost before then refuses its
+        // commit: the one killed is the one the worker reports running the receiver.
+        let (first, runtime) = wait_for(
+            "the worker to report the receiver's runtime",
+            Duration::from_secs(30),
+            || {
+                let now = standalone.incarnation().filter(|&i| i > empty)?;
+                Some((now, runtime_child_of(standalone.process.id())?))
+            },
+        )?;
         kill_outright(runtime);
         wait_for("the killed runtime to be gone", Duration::from_secs(10), || {
             (runtime_child_of(standalone.process.id()) != Some(runtime)).then_some(())

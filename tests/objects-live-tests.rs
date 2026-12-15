@@ -818,8 +818,11 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
     );
 
     source.commit(&records.ids).expect("committed");
-    // Received and not deleted, it would still count, hidden.
-    assert_eq!(azure_count(&queue), Some(0), "the message was deleted");
+    // Received and not deleted, it would still count, hidden. The delete runs after the commit returns.
+    harness::wait_for("the message to be deleted", Duration::from_secs(10), || {
+        (azure_count(&queue) == Some(0)).then_some(())
+    })
+    .unwrap_or_else(|late| panic!("{late}: {:?}", azure_count(&queue)));
 }
 
 /// A message naming a blob that is not there comes back after each lapse, and on the receive past `maxDeliveries` it
