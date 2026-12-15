@@ -821,11 +821,19 @@ struct Judged {
     errors: Vec<config_file::ValidationError>,
     /// What a group resolves to when nothing stops it. `None` for `shared/`.
     topology: Option<TopologyConfig>,
+    /// The lookup store's files the bundle's tables name, and whether each was there when it was judged. The store
+    /// is this host's, outside git: a file arrives with an upload and leaves with retention, and the judgment holds
+    /// only while each is as it was.
+    stored: Vec<(PathBuf, bool)>,
 }
 
 impl Judged {
     fn all(&self) -> Vec<config_file::ValidationError> {
         [&self.unreadable[..], &self.errors[..]].concat()
+    }
+
+    fn holds(&self) -> bool {
+        self.stored.iter().all(|(file, was)| file.exists() == *was)
     }
 }
 
@@ -865,14 +873,21 @@ impl<K, V> Default for Judgments<K, V> {
 }
 
 impl<K: Clone + Eq + std::hash::Hash, V> Judgments<K, V> {
-    /// The judgment `kept` holds for `holding`, or `judge`'s, which it then keeps. A bundle whose content git cannot
-    /// name is judged and not kept. Two callers that miss at once both judge, and the second keeps the same answer.
-    fn get_or(kept: &smeltr::sync::Mutex<Self>, holding: Option<K>, judge: impl FnOnce() -> V) -> Arc<V> {
+    /// The judgment `kept` holds for `holding` while it `holds`, or `judge`'s, which it then keeps. A bundle whose
+    /// content git cannot name is judged and not kept. Two callers that miss at once both judge, and the second keeps
+    /// the same answer.
+    fn get_or(
+        kept: &smeltr::sync::Mutex<Self>,
+        holding: Option<K>,
+        holds: impl Fn(&V) -> bool,
+        judge: impl FnOnce() -> V,
+    ) -> Arc<V> {
         let Some(holding) = holding else {
             return Arc::new(judge());
         };
-        if let Some(judged) = kept.lock().kept.get(&holding) {
-            return judged.clone();
+        let found = kept.lock().kept.get(&holding).cloned();
+        if let Some(judged) = found.filter(|j| holds(j)) {
+            return judged;
         }
         let judged = Arc::new(judge());
         let mut judgments = kept.lock();
@@ -923,25 +938,32 @@ impl<'a> Judge<'a> {
     fn shared(&self) -> Arc<SharedJudged> {
         let shared = config_file::SHARED_DIR;
         let holding = self.content(shared).map(|c| c.shared_alone());
-        Judgments::get_or(&SHARED_JUDGED, holding, || {
-            let (raw, unreadable) = self.read(shared);
-            let resolved = config_file::resolve(&raw.file);
-            let declared_at = (raw.file.lookup_tables.iter())
-                .map(|t| (t.id.clone(), self.at(shared)))
-                .collect();
-            let errors = config_file::validated_at(raw.file.clone(), &declared_at, &resolved)
-                .err()
-                .unwrap_or_default();
-            SharedJudged {
-                raw,
-                resolved,
-                judged: Judged {
-                    unreadable,
-                    errors,
-                    topology: None,
-                },
-            }
-        })
+        Judgments::get_or(
+            &SHARED_JUDGED,
+            holding,
+            |s| s.judged.holds(),
+            || {
+                let (raw, unreadable) = self.read(shared);
+                let stored = self.stored(&raw, shared);
+                let resolved = config_file::resolve(&raw.file);
+                let declared_at = (raw.file.lookup_tables.iter())
+                    .map(|t| (t.id.clone(), self.at(shared)))
+                    .collect();
+                let errors = config_file::validated_at(raw.file.clone(), &declared_at, &resolved)
+                    .err()
+                    .unwrap_or_default();
+                SharedJudged {
+                    raw,
+                    resolved,
+                    judged: Judged {
+                        unreadable,
+                        errors,
+                        topology: None,
+                        stored,
+                    },
+                }
+            },
+        )
     }
 
     /// The group `id` as it runs: `shared/` merged with its own subtree. `None` for an id no group can have.
@@ -949,8 +971,10 @@ impl<'a> Judge<'a> {
         let prefix = config_file::group_subtree(id).ok()?;
         let shared = self.shared();
         let holding = self.content(id).map(|c| (id.to_string(), c));
-        Some(Judgments::get_or(&GROUPS_JUDGED, holding, || {
+        Some(Judgments::get_or(&GROUPS_JUDGED, holding, Judged::holds, || {
             let (raw, unreadable) = self.read(&prefix);
+            let mut stored = shared.judged.stored.clone();
+            stored.extend(self.stored(&raw, &prefix));
             let declared_at = smeltr::leader::map::merged_declared_at(
                 &shared.raw,
                 &self.at(config_file::SHARED_DIR),
@@ -971,8 +995,23 @@ impl<'a> Judge<'a> {
                 unreadable,
                 errors,
                 topology,
+                stored,
             }
         }))
+    }
+
+    /// The lookup store's files `raw`'s tables name, and whether each is there. Read before the bundle is judged, so
+    /// a file that arrives while it is judged is found absent, and the judgment is made again.
+    fn stored(&self, raw: &RawBundle, prefix: &str) -> Vec<(PathBuf, bool)> {
+        (raw.file.lookup_tables.iter())
+            .filter_map(|t| t.source.file())
+            .filter_map(|path| self.at(prefix).lookup(path).ok()?.pointer().ok().flatten())
+            .map(|pointer| {
+                let file = smeltr::lookup::store::path_of(self.repo, &pointer.oid);
+                let here = file.exists();
+                (file, here)
+            })
+            .collect()
     }
 }
 
@@ -4207,6 +4246,44 @@ mod tests {
         let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
         writing.commit(edits.collect(), "seed", &Actor::system()).unwrap();
         data
+    }
+
+    /// A judgment holds while the lookup store's files its tables name are as they were: one that leaves the store,
+    /// or arrives in it, has the bundle judged again.
+    #[test]
+    fn a_judgment_is_made_again_once_a_file_it_names_leaves_or_reaches_the_store() {
+        let data = a_repo_holding("judged-store", &[("lookups/a.csv", b"ip,host\n")]);
+        let writing = Writing::open_in(&data, "work", None, "shared").unwrap();
+        let tables = br#"[{"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","}]"#;
+        let edits = vec![git::FileEdit {
+            path: "lookup-tables.json".to_string(),
+            content: Some(tables.to_vec()),
+        }];
+        let commit = writing.commit(edits, "a table", &Actor::system()).unwrap();
+        let repo = git::repo_path(&data);
+        let judge = Judge::open(&repo, &commit);
+        let first = judge.shared();
+        let [(file, true)] = first.judged.stored.as_slice() else {
+            panic!("the table's file is in the store: {:?}", first.judged.stored);
+        };
+        assert!(
+            Arc::ptr_eq(&first, &judge.shared()),
+            "judged once while the store is as it was"
+        );
+
+        let bytes = std::fs::read(file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let gone = judge.shared();
+        assert!(!Arc::ptr_eq(&first, &gone), "judged again once the file left the store");
+        assert_eq!(gone.judged.stored, [(file.clone(), false)]);
+
+        std::fs::write(file, bytes).unwrap();
+        assert_eq!(
+            judge.shared().judged.stored,
+            [(file.clone(), true)],
+            "judged again once it is back"
+        );
+        std::fs::remove_dir_all(&data).ok();
     }
 
     /// A request that names no branch reads `main`, and a write is refused rather than landing on a branch nobody
