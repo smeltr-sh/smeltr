@@ -812,15 +812,20 @@ fn rows() -> u64 {
 /// case, timed or out of input.
 fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine);
-    sized(foretold(last.map(|s| (s.3, s.2)), cores))
+    sized(case, foretold(last.map(|s| (s.3, s.2)), cores))
 }
 
 /// A case's run of an engine on a given number of cores, and its [`Speed`].
 type Paced<'a> = (Case<'a>, Engine, usize, Speed);
 
-/// The records a finite input holds: `rows`, but never fewer than the check sends.
-fn sized(rows: u64) -> u64 {
-    rows.max(CHECK_ROWS)
+/// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 a whole number of objects.
+fn sized(case: Case, rows: u64) -> u64 {
+    let rows = rows.max(CHECK_ROWS);
+    if case.1.from == In::S3Sqs {
+        rows.next_multiple_of(FILE_ROWS)
+    } else {
+        rows
+    }
 }
 
 /// The last run's `result`, which fails naming `run` if it timed no records or if it swung ([`swung`]): neither gives
@@ -834,8 +839,8 @@ fn counted(run: &str, r: Timed) -> Result<Timed, String> {
 }
 
 /// The records the rerun of `run` holds, as [`clock::again`] gives them.
-fn again(run: &str, tries: usize, reached: f64, rows: u64) -> Result<u64, String> {
-    clock::again(run, tries, reached, rows, sized)
+fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
+    clock::again(run, tries, reached, rows, |n| sized(case, n))
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -2790,7 +2795,7 @@ fn speed() {
                             Err(why) => break Err(why),
                         };
                         speeds.push(((w, t), e, n, Speed::RanOut { reached }));
-                        let more = match again(&run, tries, reached, rows) {
+                        let more = match again(&run, tries, reached, (w, t), rows) {
                             Ok(more) => more,
                             Err(why) => break Err(why),
                         };
@@ -3998,7 +4003,7 @@ mod tests {
         );
         assert_eq!(
             rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2),
-            seeded(fast, Duration::from_secs(60))
+            seeded(fast, Duration::from_secs(60)).next_multiple_of(FILE_ROWS)
         );
     }
 
@@ -4033,13 +4038,17 @@ mod tests {
     /// rerun. A run that timed no records is invalid.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
-        assert_eq!(again("r", 1, 10_000.0, FIRST_ROWS), Ok(1_937_500));
-        let why = again("r", 1, 10_000.0, 1_937_500).unwrap_err();
+        let one = (&WORKLOADS[0], TRANSPORTS[0]);
+        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
+        // A rerun from S3 is sized in whole objects, because a queue announces whole objects.
+        assert_eq!(again("r", 1, 10_000.0, s3, FIRST_ROWS), Ok(1_940_000));
+        assert_eq!(again("r", 1, 10_000.0, one, FIRST_ROWS), Ok(1_937_500));
+        let why = again("r", 1, 10_000.0, one, 1_937_500).unwrap_err();
         assert!(
             why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
             "{why}"
         );
-        let why = again("r", 2, 10_000.0, FIRST_ROWS).unwrap_err();
+        let why = again("r", 2, 10_000.0, one, FIRST_ROWS).unwrap_err();
         assert_eq!(
             why,
             "r's input of 100000 records ran out again before its clock stopped"
@@ -4049,7 +4058,7 @@ mod tests {
         assert_eq!(ran_out_at(0.0, 100_000.0, ten), 10_000.0);
         assert_eq!(ran_out_at(50_000.0, 100_000.0, ten), 50_000.0);
         assert_eq!(
-            again("r", 1, ran_out_at(0.0, 100_000.0, ten), FIRST_ROWS),
+            again("r", 1, ran_out_at(0.0, 100_000.0, ten), one, FIRST_ROWS),
             Ok(1_937_500)
         );
         let timed = Timed {
