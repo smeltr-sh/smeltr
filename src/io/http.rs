@@ -1111,7 +1111,9 @@ impl ureq::unversioned::resolver::Resolver for Naming {
                 }
                 e => e,
             })?;
-        RESOLVED.lock().insert(key, (Instant::now(), addrs.clone()));
+        let mut resolved = RESOLVED.lock();
+        resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_FOR);
+        resolved.insert(key, (Instant::now(), addrs.clone()));
         Ok(addrs)
     }
 }
