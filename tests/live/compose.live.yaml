@@ -292,12 +292,20 @@ services:
       retries: 30
 
   # Google Cloud Storage. Any bearer token is accepted. object_store writes through the XML API, which only this
-  # fork of fake-gcs-server answers, the one object_store's own tests run against.
+  # fork of fake-gcs-server answers, the one object_store's own tests run against. In memory, because only that
+  # backend keeps an object's older generations, which the Pub/Sub source reads.
   fake-gcs:
     image: tustvold/fake-gcs-server@sha256:dcd3aeacc07c731f1336e90c2889be2af8626ae993ee1fe2c0ba042ebbeb5a04
-    command: ["-scheme", "http", "-port", "4443", "-public-host", "localhost:4443"]
+    command: ["-scheme", "http", "-backend", "memory", "-port", "4443", "-public-host", "localhost:4443"]
     ports:
       - "4443:4443"
+
+  # The same, for `just connector-speed`, on disk: its corpora outgrow the machine's memory.
+  fake-gcs-bulk:
+    image: tustvold/fake-gcs-server@sha256:dcd3aeacc07c731f1336e90c2889be2af8626ae993ee1fe2c0ba042ebbeb5a04
+    command: ["-scheme", "http", "-port", "4444", "-public-host", "localhost:4444"]
+    ports:
+      - "4444:4444"
 
   # Pub/Sub, for the Pub/Sub/GCS source: Cloud SDK 588.0.0's emulator. It takes any request unsigned.
   pubsub:

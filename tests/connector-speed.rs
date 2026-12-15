@@ -90,12 +90,12 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "gcs list source",
-        services: &["fake-gcs"],
+        services: &["fake-gcs-bulk"],
         leg: Leg::Source(gcs::list_source),
     },
     Case {
         name: "gcs pubsub source",
-        services: &["fake-gcs", "pubsub"],
+        services: &["fake-gcs-bulk", "pubsub"],
         leg: Leg::Source(gcs::pubsub_source),
     },
     Case {
@@ -185,7 +185,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "gcs destination",
-        services: &["fake-gcs"],
+        services: &["fake-gcs-bulk"],
         leg: Leg::Destination(gcs::destination),
     },
     Case {
@@ -2096,7 +2096,7 @@ fn remove(services: &[&str], run: &str) {
                     call("DELETE", &url, &[], "");
                 }
             }
-            "fake-gcs" => {
+            "fake-gcs-bulk" => {
                 if let Some(at) = live::gcs(&name) {
                     gcs::remove(&at, run);
                 }
