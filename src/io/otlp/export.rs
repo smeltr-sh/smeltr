@@ -20,7 +20,7 @@
 //! What an answer means is the HTTP destination's (`http_post::answered`). A 2xx whose `partialSuccess` names items
 //! the service refused lands every row, and counts those as unwritten.
 
-use crate::sync::Mutex;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -110,11 +110,15 @@ struct Part {
 #[derive(Clone, Debug)]
 pub struct Otlp {
     signal: Signal,
-    /// What the last payload came under, which the next most often shares. Shared by every clone, though only the
-    /// destination's own thread makes items of payloads.
-    last: Arc<Mutex<Last>>,
     /// Counts what the service says it refused, where the destination reports on itself.
     unwritten: Option<Unwritten>,
+}
+
+thread_local! {
+    /// The resource, scope and metric of the last item this thread made. The next item usually has the same, so it
+    /// reuses them. Each thread keeps its own, because every transform thread makes items from the payloads it hands
+    /// over, and a shared one would need a lock.
+    static LAST: RefCell<Last> = RefCell::default();
 }
 
 #[derive(Debug, Default)]
@@ -152,7 +156,6 @@ impl Otlp {
     pub fn new(config: &OtlpDestinationConfig) -> Otlp {
         Otlp {
             signal: config.signal,
-            last: Arc::default(),
             unwritten: None,
         }
     }
@@ -194,28 +197,29 @@ impl Protocol for Otlp {
     /// Splits the part transform wrote into what a request shares between its records and the record itself.
     fn item(&self, row: Sent<'_>) -> Result<Item, String> {
         let part = Part::decode(row.payload).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
-        let mut last = self.last.lock();
-        let scoped = Self::shared(
-            &mut last.scoped,
-            Scoped {
-                resource: part.resource,
-                scope: part.scope,
-            },
-        );
-        let family = (self.signal == Signal::Metrics).then(|| {
-            Self::shared(
-                &mut last.family,
-                Family {
-                    metric: part.metric,
-                    data: part.data,
-                    head: part.data_head,
+        LAST.with_borrow_mut(|last| {
+            let scoped = Self::shared(
+                &mut last.scoped,
+                Scoped {
+                    resource: part.resource,
+                    scope: part.scope,
                 },
-            )
-        });
-        Ok(Item {
-            scoped,
-            family,
-            record: part.record,
+            );
+            let family = (self.signal == Signal::Metrics).then(|| {
+                Self::shared(
+                    &mut last.family,
+                    Family {
+                        metric: part.metric,
+                        data: part.data,
+                        head: part.data_head,
+                    },
+                )
+            });
+            Ok(Item {
+                scoped,
+                family,
+                record: part.record,
+            })
         })
     }
 
@@ -495,6 +499,25 @@ mod tests {
         let body = otlp.body(&items).len();
         assert!(sized >= body, "{sized} counted of a {body}-byte body");
         assert!(sized < body + body / 4, "{sized} counted of a {body}-byte body");
+    }
+
+    /// Threads that make items at once each share a resource and scope among their own rows, and produce the same
+    /// bodies as one thread alone would.
+    #[test]
+    fn threads_making_items_at_once_each_share_among_their_own() {
+        let otlp = protocol(Signal::Logs);
+        let rows: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"resource":{{"service.name":"r"}},"scope":{{"name":"s"}},"body":"{i}"}}"#))
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let alone = otlp.body(&items_of(&otlp, &rows));
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| items_of(&otlp, &rows))).collect();
+            for items in threads.into_iter().map(|t| t.join().unwrap()) {
+                assert!(items.windows(2).all(|w| Arc::ptr_eq(&w[0].scoped, &w[1].scoped)));
+                assert_eq!(otlp.body(&items), alone);
+            }
+        });
     }
 
     fn items_of(otlp: &Otlp, rows: &[&str]) -> Vec<Item> {
