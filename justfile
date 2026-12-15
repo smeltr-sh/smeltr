@@ -758,7 +758,7 @@ bench-log:
 
 # Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated. The
 # services' containers are kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, and
-# `CONNECTOR_THREADS=1,2,4` runs each row once for each count of transform threads, with one core for each (1 when
+# `CONNECTOR_THREADS=2,4,8` runs each row once for each count of hardware threads, in whole cores (one core's when
 # unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
 # (none), `shaped` is the link bench/network describes (it needs a kernel with sch_netem), and `both` runs each row
 # once over each.
@@ -789,13 +789,13 @@ bench-log:
 connector-speed: live-up
     cargo test --profile optimized --test connector-speed -- --ignored --exact speed --nocapture
 
-# `just connector-speed` at 1, 2, 4 and 8 transform threads. A row fails when its records per core-second differ by more
-# than 20% from the same connector's at its fewest threads, before the peer or the harness's cores saturate. 8 threads
-# need 9 cores.
-[doc("Each source and destination checked to keep its records per core-second as its threads grow.")]
+# `just connector-speed` at 2, 4, 8 and 16 hardware threads. A row fails when its records per thread-second differ by
+# more than 20% from the same connector's at its fewest threads, before the peer or the harness's cores saturate. 16
+# threads need 9 cores.
+[doc("Each source and destination checked to keep its records per thread-second as its threads grow.")]
 [group("dev")]
 connector-scaling:
-    CONNECTOR_THREADS=1,2,4,8 {{just_executable()}} connector-speed
+    CONNECTOR_THREADS=2,4,8,16 {{just_executable()}} connector-speed
 
 # Smeltr beside Logstash, Vector and NiFi: each engine in a container on the same cores and memory, fed the same
 # records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and

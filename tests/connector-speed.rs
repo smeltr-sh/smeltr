@@ -16,12 +16,14 @@
 //! ```
 //!
 //! The worker is the shipped binary, a leader with its worker inside, deployed through its repository as an
-//! administrator deploys. It runs as on a host of one core: the whole worker on the first core, that core's sibling
-//! left idle, and one transform thread. The harness and the services share the cores that remain.
-//! `CONNECTOR_THREADS=1,2,4` runs each row on each count of cores, a transform thread for each, so a row that stops
-//! gaining shows what keeps the worker from its cores; the cores left to everything else are those the largest count
-//! leaves. With more than one thread count, each row's records per core-second must stay within `SCALING_WITHIN` of the
-//! same connector's at its fewest threads, until something outside the worker saturates ([`unscaled`]).
+//! administrator deploys. It runs as on a cloud host of one core: the whole worker on both hardware threads of the
+//! first core, as on a c8i of 2 vCPUs (c8i, an AWS instance type with 2 GiB of memory for each vCPU), with one
+//! transform thread for each hardware thread and the c8i's memory for each. The harness and the services share the
+//! cores that remain. `CONNECTOR_THREADS=2,4,8` runs each row on each count of hardware threads, in whole cores, so a
+//! row that stops gaining names, under Bound by, what keeps the worker from its cores; the cores left to everything
+//! else are those the largest count leaves. With more than one thread count, each row's records per thread-second must
+//! stay within `SCALING_WITHIN` of the same connector's at its fewest threads, until something outside the worker
+//! saturates ([`unscaled`]).
 #![cfg(target_os = "linux")]
 
 mod certs;
@@ -249,7 +251,7 @@ fn speed() {
     let me = std::process::id().to_string();
     let _stopping = on_stop(move || stop_harnesses(|harness| harness == me));
     let counts = thread_counts();
-    let cores = Cores::of_this_host(*counts.iter().max().unwrap());
+    let cores = Cores::of(engines::cores_by_cpu(), *counts.iter().max().unwrap());
     cores.confine(0);
     let only = std::env::var("CONNECTOR").ok();
     let cases: Vec<&Case> = CASES
@@ -351,7 +353,7 @@ fn speed() {
     assert!(unscaled.is_empty(), "rows that did not scale:\n{}", unscaled.join("\n"));
 }
 
-/// How far a row's records per core-second may differ, up or down, from the same connector's at its fewest threads
+/// How far a row's records per thread-second may differ, up or down, from the same connector's at its fewest threads
 /// while only the worker saturates.
 const SCALING_WITHIN: f64 = 0.2;
 
@@ -362,19 +364,19 @@ fn measured<'a>(table: &'a [(&str, Link, Row)], name: &str, link: Link) -> impl 
     })
 }
 
-/// Returns `m`'s records per core-second as a share of the mean over the rounds at the fewest threads of `name` on
+/// Returns `m`'s records per thread-second as a share of the mean over the rounds at the fewest threads of `name` on
 /// `link`.
 fn of_fewest(table: &[(&str, Link, Row)], name: &str, link: Link, m: &Measured) -> f64 {
     let fewest = measured(table, name, link).map(|b| b.threads).min();
     let base: Vec<f64> = (measured(table, name, link))
         .filter(|b| Some(b.threads) == fewest)
-        .map(Measured::records_per_core_sec)
+        .map(Measured::records_per_thread_sec)
         .collect();
-    m.records_per_core_sec() / (base.iter().sum::<f64>() / base.len() as f64)
+    m.records_per_thread_sec() / (base.iter().sum::<f64>() / base.len() as f64)
 }
 
-/// Returns the rows that have more threads than the same connector's fewest and whose records per core-second differ by
-/// more than `SCALING_WITHIN` from the connector's at its fewest threads, unless the peer or the harness's cores
+/// Returns the rows that have more threads than the same connector's fewest and whose records per thread-second differ
+/// by more than `SCALING_WITHIN` from the connector's at its fewest threads, unless the peer or the harness's cores
 /// saturated at the row's thread count or at a lower one.
 fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
     (table.iter())
@@ -385,7 +387,7 @@ fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
             let outside = measured(table, name, link).any(|o| o.threads <= m.threads && o.outside());
             (above && (share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
                 format!(
-                    "{name} {}: {} threads give {:.0}% of the records per core-second of its fewest threads",
+                    "{name} {}: {} threads give {:.0}% of the records per thread-second of its fewest threads",
                     link.label(),
                     m.threads,
                     share * 100.0
@@ -501,9 +503,9 @@ impl Measured {
         self.rows as f64 / self.wall.as_secs_f64()
     }
 
-    /// Returns the records moved for each second of each core the worker runs on; time the worker spends waiting
-    /// lowers it.
-    fn records_per_core_sec(&self) -> f64 {
+    /// Returns the records moved for each second of each hardware thread the worker runs on; time the worker spends
+    /// waiting lowers it.
+    fn records_per_thread_sec(&self) -> f64 {
         self.rows_per_sec() / self.threads as f64
     }
 
@@ -553,10 +555,10 @@ impl Measured {
 
     fn row(&self) -> String {
         format!(
-            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/core-s {:>5.1} service cores  bound: {}",
+            "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/thread-s {:>5.1} service cores  bound: {}",
             self.rows_per_sec(),
             self.mb_per_sec(),
-            self.records_per_core_sec(),
+            self.records_per_thread_sec(),
             self.service_cores(),
             self.bound()
         )
@@ -565,7 +567,7 @@ impl Measured {
 
 fn markdown(table: &[(&str, Link, Row)]) -> String {
     let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | MB/s | records/core-s | vs fewest threads | Service cores | Bound by |\n\
+        "| Connector | Link | Threads | rows/s | MB/s | records/thread-s | vs fewest threads | Service cores | Bound by |\n\
          |---|---|---:|---:|---:|---:|---:|---:|---|\n",
     );
     for (name, link, row) in table {
@@ -576,7 +578,7 @@ fn markdown(table: &[(&str, Link, Row)]) -> String {
                 m.threads,
                 m.rows_per_sec(),
                 m.mb_per_sec(),
-                m.records_per_core_sec(),
+                m.records_per_thread_sec(),
                 of_fewest(table, name, *link, m) * 100.0,
                 m.service_cores(),
                 m.bound()
@@ -722,11 +724,19 @@ fn busiest_since(before: &[(i32, &'static str, f64)], now: &[(i32, &'static str,
         .fold(("", 0.0), |most, t| if t.1 > most.1 { t } else { most })
 }
 
-/// Transform threads each row runs at, from `CONNECTOR_THREADS`.
+/// The hardware threads each row gives the worker, from `CONNECTOR_THREADS`: whole cores, so each count is a multiple
+/// of a core's threads, and one core's when unset.
 fn thread_counts() -> Vec<usize> {
-    std::env::var("CONNECTOR_THREADS").map_or(vec![1], |t| {
-        t.split(',')
+    let per_core = engines::cores_by_cpu()[0].len();
+    std::env::var("CONNECTOR_THREADS").map_or(vec![per_core], |t| {
+        (t.split(','))
             .map(|n| n.trim().parse().expect("CONNECTOR_THREADS is a list of numbers"))
+            .inspect(|n: &usize| {
+                assert!(
+                    *n > 0 && n.is_multiple_of(per_core),
+                    "CONNECTOR_THREADS: {n} is not whole cores of {per_core} threads"
+                )
+            })
             .collect()
     })
 }
@@ -734,33 +744,38 @@ fn thread_counts() -> Vec<usize> {
 /// The worker's cores, and the cores the harness and the services share.
 #[derive(Clone)]
 struct Cores {
-    /// One core for each transform thread, with its hyperthread sibling left idle. The whole worker runs on these
-    /// cores, as on a host with that many.
+    /// Every hardware thread of the worker's cores, one transform thread for each. The whole worker runs on these, as
+    /// on a host with that many.
     transform: Vec<usize>,
     rest: Vec<usize>,
 }
 
 impl Cores {
-    /// `threads` transform cores, the first that are online.
-    fn of_this_host(threads: usize) -> Cores {
-        let mut rest = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
+    /// Returns the first cores of `cores`, each as the list of its hardware threads, that together hold `threads`
+    /// hardware threads. Panics when no first whole cores hold exactly that many.
+    fn of(cores: Vec<Vec<usize>>, threads: usize) -> Cores {
+        let mut cores = cores.into_iter();
         let mut transform = Vec::new();
-        while transform.len() < threads && !rest.is_empty() {
-            let core = rest[0];
-            let siblings = std::fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpu{core}/topology/thread_siblings_list"
-            ))
-            .map(|s| cpu_list(&s))
-            .unwrap_or_else(|_| vec![core]);
-            rest.retain(|c| !siblings.contains(c) && *c != core);
-            transform.push(core);
+        while transform.len() < threads
+            && let Some(core) = cores.next()
+        {
+            transform.extend(core);
         }
-        assert_eq!(transform.len(), threads, "this host has fewer than {threads} cores");
-        assert!(!rest.is_empty(), "{threads} transform cores leave nothing for the rest");
+        assert_eq!(
+            transform.len(),
+            threads,
+            "the first whole cores of this host do not hold exactly {threads} hardware threads"
+        );
+        let rest: Vec<usize> = cores.flatten().collect();
+        assert!(
+            !rest.is_empty(),
+            "{threads} transform threads leave nothing for the rest"
+        );
         Cores { transform, rest }
     }
 
-    /// The first `threads` of the transform cores, the rest as they are.
+    /// Returns these cores with the transform hardware threads cut to the first `threads`, in whole cores. The other
+    /// fields stay as they are.
     fn with(&self, threads: usize) -> Cores {
         Cores {
             transform: self.transform[..threads].to_vec(),
@@ -923,6 +938,9 @@ impl Usage {
         }
     }
 }
+
+/// The worker's memory for each hardware thread it runs on: a c8i's for each vCPU.
+const MEMORY_PER_THREAD: u64 = 2 << 30;
 
 /// The least free disk a run runs with. Engines and peers that spill to disk slow as it fills, so a run with less
 /// would measure the disk.
@@ -1325,6 +1343,10 @@ impl Smeltr {
             .env("SMELTR_GUI_BIND", "127.0.0.1")
             .env("SMELTR_GUI_PORT", free_port().to_string())
             .env("SMELTR_WORKER_THREAD_LIMIT", cores.transform.len().to_string())
+            .env(
+                "SMELTR_WORKER_MEMORY",
+                (MEMORY_PER_THREAD * cores.transform.len() as u64).to_string(),
+            )
             .env("SMELTR_WORKER_HEARTBEAT_INTERVAL_MS", "500")
             .env(HARNESS_ENV, std::process::id().to_string())
             .envs(SECRETS.iter().copied())
@@ -2999,9 +3021,9 @@ mod receivers {
     }
 }
 
-/// A row's records per core-second may differ from the same connector's at its fewest threads by up to `SCALING_WITHIN`
-/// while only the worker saturates, and is not checked from the first thread count at which the peer or the
-/// harness's cores saturate.
+/// A row's records per thread-second may differ from the same connector's at its fewest threads by up to
+/// `SCALING_WITHIN` while only the worker saturates, and is not checked from the first thread count at which the peer
+/// or the harness's cores saturate.
 #[test]
 fn a_row_scales_while_only_the_worker_saturates() {
     let at = |threads: usize, rows: u64, peer: f64| {
@@ -3040,8 +3062,19 @@ fn a_row_scales_while_only_the_worker_saturates() {
     ];
     assert_eq!(
         unscaled(&table),
-        ["a bare: 4 threads give 77% of the records per core-second of its fewest threads"]
+        ["a bare: 4 threads give 77% of the records per thread-second of its fewest threads"]
     );
+}
+
+/// A row's worker gets whole cores, both hardware threads of each, and everything else gets the cores that remain.
+#[test]
+fn the_worker_gets_both_hardware_threads_of_whole_cores() {
+    let cores = Cores::of(vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]], 4);
+    assert_eq!(
+        (cores.transform.as_slice(), cores.rest.as_slice()),
+        ([0, 4, 1, 5].as_slice(), [2, 6, 3, 7].as_slice())
+    );
+    assert_eq!(cores.with(2).transform, [0, 4]);
 }
 
 /// The peer saturates when its busiest thread does, not when its threads together reach one core.

@@ -733,14 +733,14 @@ fn threads_per_core() -> usize {
     engine_cores()[0].len()
 }
 
-/// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
-/// engine has the same hyperthreads, and none shares a core with the harness.
 /// Every online hardware thread. The harness's setup runs on all of them, since no engine is running during setup.
 fn every_cpu() -> Vec<usize> {
     cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"))
 }
 
-fn cores_by_cpu() -> Vec<Vec<usize>> {
+/// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
+/// engine has the same hyperthreads, and none shares a core with the harness.
+pub(crate) fn cores_by_cpu() -> Vec<Vec<usize>> {
     let cpu = |path: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/{path}")).ok();
     cores_of(&cpu("online").expect("online CPUs"), |n| {
         cpu(&format!("cpu{n}/topology/thread_siblings_list"))
