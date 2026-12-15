@@ -1092,16 +1092,41 @@ impl ureq::unversioned::resolver::Resolver for Naming {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().unwrap_or_default();
-        ureq::unversioned::resolver::DefaultResolver::default()
+        let key = format!(
+            "{:?} {host} {:?} {:?}",
+            uri.scheme_str(),
+            uri.port_u16(),
+            config.ip_family()
+        );
+        if let Some((at, addrs)) = RESOLVED.lock().get(&key)
+            && at.elapsed() < RESOLVED_FOR
+        {
+            return Ok(addrs.clone());
+        }
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)
             .map_err(|e| match e {
                 ureq::Error::Io(e) => {
                     ureq::Error::Io(std::io::Error::new(e.kind(), format!("could not resolve {host}: {e}")))
                 }
                 e => e,
-            })
+            })?;
+        let mut resolved = RESOLVED.lock();
+        resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_FOR);
+        resolved.insert(key, (Instant::now(), addrs.clone()));
+        Ok(addrs)
     }
 }
+
+/// How long a host's addresses are used before it is looked up again, so a host whose addresses change is reached at
+/// the old ones for up to that long. Every request resolves its host, even an address, and ureq's lookup under a
+/// timeout starts a thread for each.
+const RESOLVED_FOR: Duration = Duration::from_secs(30);
+
+/// Each host's addresses and when they were looked up, for every agent in the process. Failures are not kept.
+static RESOLVED: std::sync::LazyLock<
+    Mutex<HashMap<String, (Instant, ureq::unversioned::resolver::ResolvedSocketAddrs)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// `agent_config`'s TLS alone, for a caller that sets the rest of the agent itself.
 fn tls_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<ureq::tls::TlsConfig, IoError> {
@@ -1171,6 +1196,43 @@ mod tests {
         // The trailing dot keeps a resolver from trying the name under its search domains, where a wildcard answers.
         let e = agent.get("http://es.nowhere.invalid.:9200/").call().unwrap_err();
         assert!(e.to_string().contains("could not resolve es.nowhere.invalid"), "{e}");
+    }
+
+    /// Returns the addresses `Naming` resolves `url` to.
+    fn named(url: &str) -> Result<Vec<std::net::SocketAddr>, ureq::Error> {
+        let config = ureq::Agent::config_builder().build();
+        let resolved =
+            ureq::unversioned::resolver::Resolver::resolve(&Naming, &url.parse().unwrap(), &config, Default::default());
+        resolved.map(|addrs| addrs.to_vec())
+    }
+
+    /// A host looked up within `RESOLVED_FOR` gets the addresses it got then, and one looked up longer ago is looked
+    /// up again.
+    #[test]
+    fn a_host_is_looked_up_again_only_once_its_addresses_are_old() {
+        let kept: ureq::unversioned::resolver::ResolvedSocketAddrs = {
+            let mut addrs = ureq::unversioned::resolver::Resolver::empty(&Naming);
+            addrs.push("192.0.2.7:9200".parse().unwrap());
+            addrs
+        };
+        let key = |host: &str| {
+            format!(
+                "{:?} {host} {:?} {:?}",
+                Some("http"),
+                Some(9200),
+                ureq::config::IpFamily::Any
+            )
+        };
+        let mut resolved = RESOLVED.lock();
+        resolved.insert(key("fresh.nowhere.invalid."), (Instant::now(), kept.clone()));
+        resolved.insert(key("old.nowhere.invalid."), (Instant::now() - RESOLVED_FOR, kept));
+        drop(resolved);
+        assert_eq!(
+            named("http://fresh.nowhere.invalid.:9200/").unwrap(),
+            ["192.0.2.7:9200".parse().unwrap()]
+        );
+        let e = named("http://old.nowhere.invalid.:9200/").unwrap_err();
+        assert!(e.to_string().contains("could not resolve old.nowhere.invalid"), "{e}");
     }
 
     /// One request as a service got it.
