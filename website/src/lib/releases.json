@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Log alerts on `not_ready`: a worker whose runtime process exits before it is ready now logs `exited_unready`, at error, and `not_ready` means only that the process was not ready within 3 minutes. Add `exited_unready` to alerts that match `not_ready`.",
+            "prs": [1548]
+          },
+          {
             "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
             "prs": [1485]
           },
