@@ -24,11 +24,11 @@ pub(crate) fn steady(before: f64, now: f64) -> bool {
     before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
 }
 
-/// Returns true when the bytes the worker's store holds changed by no more than `STEADY_WITHIN` of the `memory` it may
-/// fill between `before` and `now`, which are one `STEADY` window apart. A full store and an empty one have settled;
-/// one still filling has not.
-fn settled(before: u64, now: u64, memory: u64) -> bool {
-    now.abs_diff(before) as f64 <= STEADY_WITHIN * memory as f64
+/// Returns true when the bytes the worker's store holds changed by no more than `STEADY_WITHIN` of its `size` between
+/// `before` and `now`, which are one `STEADY` window apart. A full store and an empty one have settled; one still
+/// filling has not.
+fn settled(before: u64, now: u64, size: u64) -> bool {
+    now.abs_diff(before) as f64 <= STEADY_WITHIN * size as f64
 }
 
 /// A run is timed in slices this long, and is invalid when one is more than `SLICE_WITHIN` above or below the median
@@ -174,9 +174,9 @@ pub(crate) struct Gauge<'a> {
     /// speed to compare: the run warms without the steady check, and is timed from one commit to the first commit
     /// `TIMED` or more later, so its clock spans whole intervals.
     pub stepped: Option<Duration>,
-    /// For a run whose speed changes once its worker's store is full: the bytes the store holds, and the memory it may
-    /// fill. The run warms on until the store has [`settled`].
-    pub held: Option<(&'a dyn Fn() -> u64, u64)>,
+    /// For a run whose speed changes once its worker's store is full: the bytes the store holds, and its size. The
+    /// run warms on until the store has [`settled`].
+    pub held: Option<&'a dyn Fn() -> (u64, u64)>,
 }
 
 /// What the clock measured of a run, with what `snapshot` gave as its timing began (`from`) and ended (`to`).
@@ -227,7 +227,7 @@ pub(crate) fn clock<S>(
         (count() - from) as f64 / gauge.kept / at.elapsed().as_secs_f64()
     };
     let (mut reached, mut before) = (0.0_f64, None);
-    let mut held = gauge.held.map(|(read, _)| read());
+    let mut held = gauge.held.map(|read| read());
     let mut ran_out = loop {
         let now = speed(STEADY, &mut *each);
         reached = reached.max(now);
@@ -235,13 +235,12 @@ pub(crate) fn clock<S>(
             break true;
         }
         let was = held;
-        held = gauge.held.map(|(read, _)| read());
-        let full = gauge
-            .held
-            .zip(was.zip(held))
-            .is_none_or(|((_, memory), (was, now))| settled(was, now, memory));
+        held = gauge.held.map(|read| read());
+        let settled = was
+            .zip(held)
+            .is_none_or(|((was, _), (now, size))| settled(was, now, size));
         let warmed =
-            began.elapsed() >= WARM && full && (gauge.stepped.is_some() || before.is_some_and(|b| steady(b, now)));
+            began.elapsed() >= WARM && settled && (gauge.stepped.is_some() || before.is_some_and(|b| steady(b, now)));
         if warmed || began.elapsed() >= MOST_WARM {
             break false;
         }
@@ -346,14 +345,14 @@ mod tests {
         assert!(!steady(0.0, 0.0));
     }
 
-    /// A worker's store has settled once it changes by no more than `STEADY_WITHIN` of its memory over a window, full
+    /// A worker's store has settled once it changes by no more than `STEADY_WITHIN` of its size over a window, full
     /// or empty, and not while it fills.
     #[test]
-    fn a_store_settles_once_it_changes_by_no_more_than_steady_within_of_its_memory() {
-        let memory = 4 << 30;
-        assert!(settled(0, 0, memory));
-        assert!(settled(memory, memory - (memory / 25), memory));
-        assert!(!settled(memory / 2, memory / 2 + memory / 10, memory));
+    fn a_store_settles_once_it_changes_by_no_more_than_steady_within_of_its_size() {
+        let size = 2 << 30;
+        assert!(settled(0, 0, size));
+        assert!(settled(size, size - (size / 25), size));
+        assert!(!settled(size / 2, size / 2 + size / 10, size));
     }
 
     /// A finite input holds what the case's last run gives, scaled to its cores: a timed run's speed times its warm-up

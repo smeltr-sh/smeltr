@@ -1057,7 +1057,7 @@ fn timed(
         kept: 1.0,
         most,
         stepped,
-        held: Some((&|| worker.held(), worker.memory())),
+        held: Some(&|| worker.held()),
     };
     let refused = || counts.refused.map_or(0, |r| r());
     let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
@@ -1398,15 +1398,13 @@ impl Smeltr {
         }
     }
 
-    /// The bytes the worker's sources hold, as its metrics last reported them; 0 before they report any.
-    fn held(&self) -> u64 {
+    /// The bytes the worker's sources hold, and the size of their memory bank, as its metrics last reported them.
+    fn held(&self) -> (u64, u64) {
         let (_, metrics) = call("GET", &format!("http://127.0.0.1:{}/metrics", self.metrics), &[], "");
-        source_held(&metrics)
-    }
-
-    /// The memory the worker's sources may fill.
-    fn memory(&self) -> u64 {
-        MEMORY_PER_THREAD * self.transform.len() as u64
+        (
+            sum("smeltr_source_held_bytes", &metrics),
+            sum("smeltr_source_shared_memory_budget_bytes", &metrics),
+        )
     }
 
     /// Panics with the worker's reason when it refuses the deployment.
@@ -2342,11 +2340,11 @@ fn files(rows: u64) -> impl Iterator<Item = (String, Vec<u8>)> {
     })
 }
 
-/// Returns the sum of the bytes every source holds, read from the worker's metrics in Prometheus's text format.
+/// Returns the sum of every series of the gauge `name`, read from the worker's metrics in Prometheus's text format.
 /// Returns 0 when there is no such series.
-fn source_held(metrics: &str) -> u64 {
+fn sum(name: &str, metrics: &str) -> u64 {
     (metrics.lines())
-        .filter(|l| l.starts_with("smeltr_source_held_bytes"))
+        .filter(|l| l.strip_prefix(name).is_some_and(|rest| rest.starts_with(['{', ' '])))
         .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
         // A sum of whole numbers is exact in an f64 below 2^53 bytes, which no machine's memory reaches.
         .sum::<f64>() as u64
@@ -3216,14 +3214,18 @@ fn a_reply_longer_than_ureqs_default_cap_is_read_whole() {
     assert_eq!((status, body.len()), (200, LONG));
 }
 
-/// What every source holds is summed from the worker's metrics, and other series are left out.
+/// A gauge is summed over its series from the worker's metrics, and other gauges are left out, even one whose name
+/// begins with `name`.
 #[test]
-fn what_the_sources_hold_is_read_from_the_workers_metrics() {
+fn a_gauge_is_summed_over_its_series_from_the_workers_metrics() {
     let metrics = "# TYPE smeltr_source_held_bytes gauge\n\
                    smeltr_source_held_bytes{source=\"in\"} 4294967296\n\
                    smeltr_source_held_bytes{source=\"other\"} 1024\n\
-                   smeltr_source_lane_bytes{source=\"in\"} 7\n";
-    assert_eq!(source_held(metrics), 4_294_968_320);
+                   smeltr_source_held_bytes_peak 9\n\
+                   smeltr_source_lane_bytes{source=\"in\"} 7\n\
+                   smeltr_source_shared_memory_budget_bytes 1900000000\n";
+    assert_eq!(sum("smeltr_source_held_bytes", metrics), 4_294_968_320);
+    assert_eq!(sum("smeltr_source_shared_memory_budget_bytes", metrics), 1_900_000_000);
 }
 
 #[test]
