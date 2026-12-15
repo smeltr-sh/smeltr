@@ -38,7 +38,7 @@ mod panos;
 #[allow(dead_code)]
 mod reference;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -2233,8 +2233,12 @@ mod kafka {
             .expect("the corpus reaches the broker");
     }
 
+    /// Returns a destination that writes to a topic of its own, made with as many partitions as the source's corpus
+    /// topic, so that a row's threads are not all held to the throughput of one partition.
     pub fn destination(run: &str) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
+        let ids: Vec<String> = containers(&["kafka", "kafka-2"]).into_iter().map(|c| c.id).collect();
+        engines::Broker::attach(&brokers, &ids).create(run);
         Some(json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": run}))
     }
 }
@@ -2364,7 +2368,15 @@ fn ok(method: &str, url: &str, headers: &[(&str, &str)], body: impl Into<Vec<u8>
 
 /// `docker compose exec` of `command` in `service`, given `input`.
 fn exec(service: &str, command: &[&str], input: &[u8]) {
-    use std::io::Write;
+    exec_with(service, command, |stdin| stdin.write_all(input));
+}
+
+/// Runs `command` in `service` with `docker compose exec`, feeding it what `input` writes.
+fn exec_with(
+    service: &str,
+    command: &[&str],
+    input: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()>,
+) {
     let mut child = Command::new("docker")
         .args(["compose", "-f", "tests/live/compose.live.yaml", "exec", "-T", service])
         .args(command)
@@ -2374,7 +2386,7 @@ fn exec(service: &str, command: &[&str], input: &[u8]) {
         .spawn()
         .expect("docker runs");
     // A command that fails stops reading: its status says why, not the broken pipe.
-    let _ = child.stdin.take().unwrap().write_all(input);
+    let _ = input(&mut child.stdin.take().unwrap());
     let status = child.wait().expect("docker exits");
     assert!(status.success(), "{service}: {} failed", command.join(" "));
 }
@@ -2677,16 +2689,70 @@ mod sftp {
     pub fn source(run: &str, rows: u64) -> Option<Value> {
         let mut decl = decl(run, "in", "sftp")?;
         let dir = directory(run);
-        for (key, body) in files(rows) {
-            let path = format!("{dir}/{key}");
-            exec(
-                "sftp",
-                &["sh", "-c", &format!("cat > {path} && chown 1001 {path}")],
-                body.as_slice(),
-            );
-        }
+        // One tar of every file through one exec, because an exec for each file seeded 1.3 files a second.
+        exec_with("sftp", &["tar", "-x", "-C", &dir], |tar| {
+            for (key, body) in files(rows) {
+                tar.write_all(&tar_header(&key, body.len()))?;
+                tar.write_all(&body)?;
+                tar.write_all(&vec![0; body.len().next_multiple_of(512) - body.len()])?;
+            }
+            tar.write_all(&[0; 1024])
+        });
         decl["pollIntervalSecs"] = json!(1);
         Some(decl)
+    }
+
+    /// The ustar header of the file `name` of `size` bytes, owned by the user the worker signs in as. Tar extracting as
+    /// root keeps the owner the header gives, so the worker can read the file.
+    fn tar_header(name: &str, size: usize) -> [u8; 512] {
+        let mut header = [0; 512];
+        let mut put = |at: usize, field: &[u8]| header[at..at + field.len()].copy_from_slice(field);
+        put(0, name.as_bytes());
+        put(100, b"0000644\0");
+        put(108, b"0001751\0");
+        put(116, b"0001751\0");
+        put(124, format!("{size:011o}\0").as_bytes());
+        put(136, b"00000000000\0");
+        put(148, b"        ");
+        put(156, b"0");
+        put(257, b"ustar\0");
+        put(263, b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        header
+    }
+
+    /// GNU tar extracts the files that `tar_header` writes headers for, and each comes back with its name and bytes.
+    #[test]
+    fn tar_extracts_what_tar_header_heads() {
+        let dir = std::env::temp_dir().join(format!("sftp-tar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tar = Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = tar.stdin.take().unwrap();
+        let files = [
+            ("000000.ndjson", b"{\"a\":1}\n".to_vec()),
+            ("000001.ndjson", vec![b'x'; 1000]),
+        ];
+        for (name, body) in &files {
+            stdin.write_all(&tar_header(name, body.len())).unwrap();
+            stdin.write_all(body).unwrap();
+            stdin
+                .write_all(&vec![0; body.len().next_multiple_of(512) - body.len()])
+                .unwrap();
+        }
+        stdin.write_all(&[0; 1024]).unwrap();
+        drop(stdin);
+        assert!(tar.wait().unwrap().success());
+        for (name, body) in &files {
+            assert_eq!(&std::fs::read(dir.join(name)).unwrap(), body);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     pub fn destination(run: &str) -> Option<Value> {
