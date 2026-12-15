@@ -805,7 +805,8 @@ connector-scaling:
 # memory.
 [doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
 [group("dev")]
-engine-speed:
+engine-speed: need-docker
+    docker compose -f tests/live/compose.live.yaml up -d --wait seaweedfs elasticmq objects
     cargo test --profile optimized --test connector-speed -- --ignored --exact engines::speed --nocapture
 
 # Build the benchmarks: they are `test = false` targets, which no check builds.
