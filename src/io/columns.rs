@@ -319,6 +319,9 @@ impl SourceMeta {
         });
         let (ingested, writer) = self.ingest(&mut batch, records, raw, of, source, pool);
         noted.extend(ingested);
+        if let Some(held) = held {
+            crate::io::RecordChunk::reclaim(held, pool);
+        }
         DecodedBatch {
             batch,
             noted,
