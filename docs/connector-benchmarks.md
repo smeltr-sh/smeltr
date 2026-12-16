@@ -42,7 +42,7 @@ flowchart LR
 - **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
   seed it again.
-- **Services.** A run stops every live service that none of its rows uses, and starts them again when it ends, so
+- **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so
   only the services its rows use share the cores the worker is not on. A relay left by a run that was killed is removed
   when the next run starts.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.

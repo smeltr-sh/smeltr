@@ -52,7 +52,7 @@ use clock::{Gauge, Ran, Speed, foretold, ran_out_at};
 /// One source or destination, as a row of the table.
 struct Case {
     name: &'static str,
-    /// The `tests/live/compose.live.yaml` services it uses, whose CPU is the peer's. A run stops every other service
+    /// The `tests/live/compose.live.yaml` services it uses, whose CPU is the peer's. A run pauses every other service
     /// until the run ends.
     services: &'static [&'static str],
     leg: Leg,
@@ -417,27 +417,28 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// Stops every live service that no row of the run uses, and keeps every other live container off the transform cores.
-/// When it is dropped, or a signal stops the harness, it starts the stopped services again and gives each container
-/// back the CPUs it had, because the live tests share these services.
+/// Pauses every live service that no row of the run uses, and keeps every other live container off the transform cores.
+/// A paused service keeps its data and uses no CPU. When it is dropped, it unpauses the services and gives each
+/// container back the CPUs it had, because the live tests share these services. When a signal stops the harness, the
+/// services are unpaused but the containers keep the CPUs the run gave them.
 struct Pinned {
     had: Vec<(String, String)>,
-    stopped: Vec<String>,
-    _restart: OnStop,
+    paused: Vec<String>,
+    _unpause: OnStop,
 }
 
 impl Pinned {
     fn off(cores: &Cores, used: &[&str]) -> Pinned {
-        let stopped: Vec<String> = (compose(&["ps", "--services"]).lines())
+        let paused: Vec<String> = (compose(&["ps", "--services"]).lines())
             .filter(|service| !used.contains(service))
             .map(String::from)
             .collect();
-        // Registered before the services stop, so a signal while they stop still starts them again.
-        let _restart = on_stop({
-            let stopped = stopped.clone();
-            move || each("start", &stopped)
+        // Registered before the services pause, so a signal while they pause still unpauses them.
+        let _unpause = on_stop({
+            let paused = paused.clone();
+            move || each("unpause", &paused)
         });
-        each("stop", &stopped);
+        each("pause", &paused);
         let ids: Vec<String> = compose(&["ps", "-q"]).split_whitespace().map(String::from).collect();
         let had = ids.into_iter().map(|id| {
             let out = Command::new("docker")
@@ -448,8 +449,8 @@ impl Pinned {
         });
         let pinned = Pinned {
             had: had.collect(),
-            stopped,
-            _restart,
+            paused,
+            _unpause,
         };
         for (id, _) in &pinned.had {
             assert!(
@@ -470,7 +471,7 @@ impl Drop for Pinned {
                 eprintln!("could not give container {id} back its CPUs");
             }
         }
-        each("start", &self.stopped);
+        each("unpause", &self.paused);
     }
 }
 
