@@ -1005,10 +1005,10 @@ export async function strayCards(page: Page): Promise<string[]> {
   });
 }
 
-/** What the Paused chip says, or null where there is none. */
+/** What the Paused chip says, or null where there is none. One read, because the chip can go between a count and a read. */
 export async function pauseOnScreen(page: Page): Promise<string | null> {
-  const chip = page.getByText(/^◉/);
-  return (await chip.count()) ? (await chip.first().textContent())!.trim() : null;
+  const [text] = await page.getByText(/^◉/).allTextContents();
+  return text?.trim() ?? null;
 }
 
 /** The steps on screen, read from the editor's cards. */
