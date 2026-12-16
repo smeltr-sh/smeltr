@@ -460,7 +460,7 @@ mod tests {
 
     /// The deadline's cutover is covered by
     /// `a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired`, which drives a running leader.
-    /// The operator's button is in the binary, behind a password and a socket, and there is no harness that reaches it
+    /// The operator's button is behind the gate and a socket, and there is no harness that reaches it
     /// -- so what holds that path to this one is read here instead.
     ///
     /// It is the same kind of check as `warnings::tests::the_page_labels_every_condition`: a contract across a

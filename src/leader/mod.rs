@@ -1,17 +1,13 @@
 //! The leader: worker groups, the heartbeat registry, git-backed bundle distribution (`git`), and worker enrollment
 //! (`auth`).
 //!
-//! Authentication runs in two directions. A worker's Bearer token (`require_worker_auth`) keeps a spoofed worker from
-//! talking to the leader; the certificate the leader serves, signed by the authority every worker trusts (`tls`),
-//! keeps a worker from talking to a spoofed leader. Neither needs external PKI. A revoked credential blocks future
+//! Authentication runs in two directions. A worker's Bearer token (`api::worker::require_worker_auth`) keeps a spoofed
+//! worker from talking to the leader; the certificate the leader serves, signed by the authority every worker trusts
+//! (`tls`), keeps a worker from talking to a spoofed leader. Neither needs external PKI. A revoked credential blocks future
 //! heartbeats and fetches; it never reaches into a running process.
 //!
-//! Operator access to the admin routes is the binary's concern (`src/leader/api/gate.rs`), which is why
-//! [`admin_router`] is handed out separately: [`compose`] puts whatever gate the caller chose over that half only.
-//!
-//! A handler lives with what it reads. One that reads only [`AppState`] is in this module and routed by
-//! [`admin_router`], so a test reaches it through [`router`]. One that also reads the caller's account or the
-//! configuration files is in the binary (`src/bin/smeltr/*_api.rs`), which adds its route to [`admin_router`].
+//! Every route the leader serves is in [`api`]: each handler, the gate in front of the operator routes, and the router
+//! that joins them. A module here holds what a handler reads and changes.
 //!
 //! Durable state (worker credentials, enrollment codes, a group's color) is behind `Store`. A worker group exists
 //! exactly when `main` holds a file under `groups/<id>/`; its identity, name and configuration are all in the one git

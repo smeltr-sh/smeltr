@@ -61,7 +61,7 @@ impl Findings {
     }
 }
 
-/// Runs every test at a commit and answers the ones that fail. The test runner is the binary's, which owns the
+/// Runs every test at a commit and answers the ones that fail. The test runner is `api::test`'s, which owns the
 /// preview a test runs.
 type TestRunner = Arc<dyn Fn(&Path, &str) -> Vec<FailingTest> + Send + Sync>;
 

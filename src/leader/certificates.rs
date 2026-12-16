@@ -337,7 +337,7 @@ async fn kept_as(state: &AppState, name: &str) -> Result<Option<Kept>, StoreErro
     run_store(state.store.clone(), move |s| Ok(s.kept_certificates()?.remove(&name))).await
 }
 
-/// Stores a new version of a certificate. The route is the binary's, which serves the new version too where the
+/// Stores a new version of a certificate. The route is `api::certificates`', which serves the new version too where the
 /// leader serves the certificate; a worker gets it on its next deploy.
 ///
 /// `actor` is optional for the reason [`create_certificate`]'s is: a router composed without the gate.

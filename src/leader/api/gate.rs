@@ -4,7 +4,7 @@
 //! on every request rather than trusted from the session, which is what makes disabling somebody, resetting their
 //! password or revoking their sessions take effect on the next request instead of at the next sweep.
 //!
-//! Worker routes never come through here. A worker authenticates with its own token (`leader::require_worker_auth`)
+//! Worker routes never come through here. A worker authenticates with its own token (`api::worker::require_worker_auth`)
 //! and a human cookie is worth nothing on that route family, nor a worker token on this one.
 //!
 //! What the person may do is decided here as well, from the roles their account holds now and what the route
