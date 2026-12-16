@@ -1,4 +1,4 @@
-//! Removing or revoking a worker, and how long the leader keeps one that went quiet.
+//! Removing or revoking a worker, and how long the leader keeps a worker that went quiet.
 
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal, Settings};

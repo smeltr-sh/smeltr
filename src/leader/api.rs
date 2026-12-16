@@ -1,5 +1,5 @@
 //! The routes the leader serves, all three families (`docs/architecture/api.md`), with the gate around the operator
-//! routes, and the GUI behind them all.
+//! routes, and the GUI, which the leader serves for every other path.
 
 use std::sync::Arc;
 

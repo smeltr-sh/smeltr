@@ -1,4 +1,4 @@
-//! Secrets: storing, verifying, pointing a credential at one and forgetting a version, and the key that seals them.
+//! Secrets: storing, verifying, pointing a credential at a secret and forgetting a version, and the key that seals them.
 
 use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
 use crate::leader::envelope::{Envelope, Refusal};

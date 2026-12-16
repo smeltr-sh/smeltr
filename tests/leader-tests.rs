@@ -362,11 +362,11 @@ struct MutationResult {
     ok: bool,
 }
 
-/// Land a bundle on `main` for one group, the way a deploy does. This is also what makes the group exist
-/// (`groups/<id>/system.json` is always among `bundle_files`' output) -- creating one and configuring it are HTTP
-/// calls this router does not serve (`api::config`, `api::worker_groups`: `api::router` serves them behind the gate),
-/// so the tests here land the commit directly, as `main`'s head is what a worker actually reads. Returns the commit
-/// -- what every worker then runs.
+/// Commits a bundle to `main` for one group, the way a deploy does. This is also what makes the group exist
+/// (`groups/<id>/system.json` is always among `bundle_files`' output). Creating a group and configuring it are HTTP
+/// calls `ungated_router` does not serve (`api::config`, `api::worker_groups`: `api::router` serves them behind the
+/// gate), so the tests here commit directly, as `main`'s head is what a worker actually reads. Returns the commit:
+/// what every worker then runs.
 fn commit_for_group(data_dir: &std::path::Path, group_id: &str, source_id: Option<&str>) -> String {
     let json = match source_id {
         None => r#"{"version":1}"#.to_string(),

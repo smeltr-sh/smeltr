@@ -1,4 +1,4 @@
-//! Whether a newer release is out, and whether the leader looks.
+//! Whether a newer release is out, and whether the leader checks for one.
 
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};

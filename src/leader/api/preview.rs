@@ -1,5 +1,5 @@
-//! What a pipeline or an area's routes make of a sample, and what the editor asks for as a person types: code laid
-//! out, a line breaker's verdict, a pipeline to start from, and a schema read from a file.
+//! What a pipeline, or the routes of an area, make of a sample, and what the editor asks for as a person types: code
+//! laid out, a line breaker's verdict, a pipeline to start from, and a schema read from a file.
 
 use axum::extract::Json;
 

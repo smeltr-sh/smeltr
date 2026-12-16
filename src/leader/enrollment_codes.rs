@@ -460,11 +460,8 @@ mod tests {
 
     /// The deadline's cutover is covered by
     /// `a_cutover_withdraws_the_enrollment_codes_that_named_the_authority_it_retired`, which drives a running leader.
-    /// The operator's button is behind the gate and a socket, and there is no harness that reaches it
-    /// -- so what holds that path to this one is read here instead.
-    ///
-    /// It is the same kind of check as `warnings::tests::the_page_labels_every_condition`: a contract across a
-    /// boundary no compiler crosses, kept by reading the other side.
+    /// The operator's button is behind the gate and a socket, and there is no harness that reaches it, so this test
+    /// reads the button's handler (`api::certificates::cut_over`) and checks that it withdraws the codes too.
     #[test]
     fn the_button_that_cuts_over_withdraws_the_enrollment_codes_too() {
         let handler = source("src/leader/api/certificates.rs");

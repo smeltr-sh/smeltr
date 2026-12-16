@@ -1,4 +1,4 @@
-//! What a change to one object reaches, and which pipelines call one.
+//! What a change to one object reaches, and the pipelines that call a given pipeline.
 
 use std::collections::HashMap;
 
