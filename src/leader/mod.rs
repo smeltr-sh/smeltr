@@ -1596,7 +1596,7 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/series", get(api::query::get_series))
         .route("/api/series/metrics", get(api::query::get_metrics))
         .route("/api/streams", get(get_streams))
-        .route("/api/logs", get(series::get_logs))
+        .route("/api/logs", get(api::logs::get_logs))
         .route(
             "/api/enrollment-codes",
             get(api::enrollment_codes::list).post(api::enrollment_codes::mint),
@@ -1646,19 +1646,19 @@ pub fn admin_router() -> Router<AppState> {
             "/api/areas/:area/sources/:id/senders/fields",
             put(api::marks::put_sender_fields),
         )
-        .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
-        .route("/api/secrets/:name", delete(secrets::delete_secret))
-        .route("/api/secrets/:name/versions", post(secrets::store_secret_value))
+        .route("/api/secrets", get(api::secrets::list_secrets).post(api::secrets::create_secret))
+        .route("/api/secrets/:name", delete(api::secrets::delete_secret))
+        .route("/api/secrets/:name/versions", post(api::secrets::store_secret_value))
         .route(
             "/api/secrets/:name/versions/:version",
-            axum::routing::delete(secrets::forget_secret_version),
+            axum::routing::delete(api::secrets::forget_secret_version),
         )
-        .route("/api/secrets/:name/verify", post(secrets::verify_secret))
-        .route("/api/secrets/:name/references", post(secrets::point_secret))
-        .route("/api/settings/encryption-key", get(secrets::encryption_key))
+        .route("/api/secrets/:name/verify", post(api::secrets::verify_secret))
+        .route("/api/secrets/:name/references", post(api::secrets::point_secret))
+        .route("/api/settings/encryption-key", get(api::secrets::encryption_key))
         .route(
             "/api/settings/encryption-key/regenerate",
-            post(secrets::regenerate_encryption_key),
+            post(api::secrets::regenerate_encryption_key),
         )
 }
 

@@ -423,7 +423,7 @@ impl Default for SourceSenders {
 /// One field of a source, and its senders.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FieldNow {
+pub(crate) struct FieldNow {
     field: String,
     /// It is watched (`marks::SourceFields::watches`).
     checked: bool,

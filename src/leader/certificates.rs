@@ -425,7 +425,7 @@ fn purposes_lost(store: &Store, name: &str, chain: &str) -> Result<Vec<&'static 
 mod certificate_list_tests {
     use super::*;
     use crate::core::time::now_millis;
-    use crate::leader::secrets::{delete_secret, forget_secret_version, regenerate_encryption_key};
+    use crate::leader::api::secrets::{delete_secret, forget_secret_version, regenerate_encryption_key};
     use crate::leader::{certificate_versions, git};
     use std::time::Duration;
 
