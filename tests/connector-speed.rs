@@ -52,7 +52,8 @@ use clock::{Gauge, Ran, Speed, foretold, ran_out_at};
 /// One source or destination, as a row of the table.
 struct Case {
     name: &'static str,
-    /// The `tests/live/compose.live.yaml` services whose CPU is the peer's.
+    /// The `tests/live/compose.live.yaml` services it uses, whose CPU is the peer's. A run stops every other service
+    /// until it ends.
     services: &'static [&'static str],
     leg: Leg,
 }
@@ -80,7 +81,7 @@ enum Sending {
 const CASES: &[Case] = &[
     Case {
         name: "kafka source",
-        services: &["kafka"],
+        services: &["kafka", "kafka-2"],
         leg: Leg::Source(kafka::source),
     },
     Case {
@@ -160,12 +161,12 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "kafka destination",
-        services: &["kafka"],
+        services: &["kafka", "kafka-2"],
         leg: Leg::Destination(kafka::destination),
     },
     Case {
         name: "elasticsearch destination",
-        services: &["elasticsearch"],
+        services: &["elasticsearch", "elasticsearch-2"],
         leg: Leg::Destination(elastic::destination),
     },
     Case {
@@ -220,12 +221,12 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "event hubs source",
-        services: &["event-hubs"],
+        services: &["event-hubs", "azurite"],
         leg: Leg::Source(event_hubs::source),
     },
     Case {
         name: "event hubs destination",
-        services: &["event-hubs"],
+        services: &["event-hubs", "azurite"],
         leg: Leg::Destination(event_hubs::destination),
     },
 ];
@@ -266,7 +267,8 @@ fn speed() {
     };
     // Bare again however the run ends: the live tests share these services.
     let _bare = BareAfter;
-    let _pinned = Pinned::off(&cores);
+    let used: Vec<&str> = cases.iter().flat_map(|c| c.services).copied().collect();
+    let _pinned = Pinned::off(&cores, &used);
     let mut table: Vec<(&str, Link, Row)> = Vec::new();
     // Each row's input is sized from the speed of the last row of its connector and link.
     let mut speeds: Vec<(&str, Link, usize, Speed)> = Vec::new();
@@ -415,12 +417,27 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// Every live container kept off the transform cores, each given back the CPUs it had when dropped: the live tests
-/// share these services.
-struct Pinned(Vec<(String, String)>);
+/// Every live service no row of the run uses, stopped, and every other live container kept off the transform cores.
+/// When dropped, or when a signal stops the harness, the stopped services start again and each container is given
+/// back the CPUs it had: the live tests share these services.
+struct Pinned {
+    had: Vec<(String, String)>,
+    stopped: Vec<String>,
+    _restart: OnStop,
+}
 
 impl Pinned {
-    fn off(cores: &Cores) -> Pinned {
+    fn off(cores: &Cores, used: &[&str]) -> Pinned {
+        let stopped: Vec<String> = (compose(&["ps", "--services"]).lines())
+            .filter(|service| !used.contains(service))
+            .map(String::from)
+            .collect();
+        // Before they stop, so a signal while they stop still starts them again.
+        let _restart = on_stop({
+            let stopped = stopped.clone();
+            move || each("start", &stopped)
+        });
+        each("stop", &stopped);
         let ids: Vec<String> = compose(&["ps", "-q"]).split_whitespace().map(String::from).collect();
         let had = ids.into_iter().map(|id| {
             let out = Command::new("docker")
@@ -429,8 +446,12 @@ impl Pinned {
                 .expect("docker runs");
             (id, String::from_utf8(out.stdout).unwrap().trim().to_string())
         });
-        let pinned = Pinned(had.collect());
-        for (id, _) in &pinned.0 {
+        let pinned = Pinned {
+            had: had.collect(),
+            stopped,
+            _restart,
+        };
+        for (id, _) in &pinned.had {
             assert!(
                 cpuset(id, &cores.rest_list()),
                 "could not keep container {id} off the transform cores"
@@ -444,11 +465,29 @@ impl Drop for Pinned {
     fn drop(&mut self) {
         // Docker reads an empty set as every CPU, so one the container never had is given back as all of them.
         let all = std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs");
-        for (id, cpus) in &self.0 {
+        for (id, cpus) in &self.had {
             if !cpuset(id, if cpus.is_empty() { all.trim() } else { cpus }) {
                 eprintln!("could not give container {id} back its CPUs");
             }
         }
+        each("start", &self.stopped);
+    }
+}
+
+/// `docker compose VERB` of `services`, when there are any. Says so when it fails rather than panicking: it runs
+/// while a run unwinds.
+fn each(verb: &str, services: &[String]) {
+    if services.is_empty() {
+        return;
+    }
+    let done = Command::new("docker")
+        .args(["compose", "-f", "tests/live/compose.live.yaml", verb])
+        .args(services)
+        .current_dir(repo())
+        .stdout(Stdio::null())
+        .status();
+    if !done.is_ok_and(|s| s.success()) {
+        eprintln!("could not {verb} {}", services.join(" "));
     }
 }
 
@@ -1198,6 +1237,7 @@ impl Relay {
     fn start(to: u16, link: Link, cores: &Cores) -> Relay {
         let out = Command::new("docker")
             .args(["run", "-d", "--rm", "--add-host", "host.docker.internal:host-gateway"])
+            .args(["--label", &format!("{HARNESS_ENV}={}", std::process::id())])
             .args([
                 "--cpuset-cpus",
                 &cores.rest_list(),
@@ -1510,9 +1550,9 @@ fn deploy(
 /// Names, in the environment of each smeltr a harness starts and of the runtime it starts in turn, the harness's process.
 const HARNESS_ENV: &str = "SMELTR_SPEED_HARNESS";
 
-/// Stops every smeltr whose harness `gone` names, leaders and the runtimes they started. A harness stopped by a signal
-/// never drops its workers, and a runtime outlives its leader: one left running takes cores from the next run's
-/// measurements.
+/// Stops every smeltr whose harness `gone` names, leaders and the runtimes they started, and removes its relays. A
+/// harness stopped by a signal never drops its workers or relays, and a runtime outlives its leader: one left running
+/// takes cores from the next run's measurements.
 fn stop_harnesses(gone: impl Fn(&str) -> bool) {
     let tag = format!("{HARNESS_ENV}=");
     let harness = |pid: u32| {
@@ -1525,6 +1565,21 @@ fn stop_harnesses(gone: impl Fn(&str) -> bool) {
             // SAFETY: signals one process that carries the name of a harness `gone` names, so a smeltr it started.
             // A pid is at most `pid_max`, 2^22, so it fits.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+    let label = format!("{{{{.ID}}}} {{{{.Label \"{HARNESS_ENV}\"}}}}");
+    let relays = Command::new("docker")
+        .args(["ps", "--filter", &format!("label={HARNESS_ENV}"), "--format", &label])
+        .output();
+    let relays = relays
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    for (id, harness) in relays.lines().filter_map(|l| l.split_once(' ')) {
+        if gone(harness) {
+            let _ = Command::new("docker")
+                .args(["rm", "-f", id])
+                .stdout(Stdio::null())
+                .status();
         }
     }
 }
@@ -3210,16 +3265,71 @@ fn a_row_names_whose_resource_ran_out() {
     );
 }
 
-/// A row's peer is the CPU of the services it names, so each must be a service `just live-up` runs.
+/// A row's peer is the CPU of the services it names, so each must be a service `just live-up` runs. A run stops every
+/// service no row names, so a row names each service its own depend on.
 #[test]
-fn every_row_names_services_live_up_runs() {
+fn every_row_names_services_live_up_runs_and_what_they_depend_on() {
     let compose = std::fs::read_to_string(repo().join("tests/live/compose.live.yaml")).expect("the compose file");
     let compose = &yaml_rust2::YamlLoader::load_from_str(&compose).expect("YAML")[0]["services"];
     for case in CASES {
         for service in case.services {
             assert!(!compose[*service].is_badvalue(), "{}: no service {service}", case.name);
+            let depends = &compose[*service]["depends_on"];
+            let on: Vec<&str> = match (depends.as_vec(), depends.as_hash()) {
+                (Some(list), _) => list.iter().filter_map(|d| d.as_str()).collect(),
+                (_, Some(map)) => map.keys().filter_map(|d| d.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            for needed in on {
+                assert!(
+                    case.services.contains(&needed),
+                    "{}: {service} depends on {needed}, which it does not name",
+                    case.name
+                );
+            }
         }
     }
+}
+
+/// A relay that names a harness no longer alive is removed; one that names a live harness is left running.
+#[test]
+#[ignore = "needs Docker"]
+fn a_run_removes_the_relays_dead_harnesses_left() {
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let image = network_image();
+    let start = |harness: u32| {
+        let out = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--label",
+                &format!("{HARNESS_ENV}={harness}"),
+                &image,
+            ])
+            .args(["sleep", "60"])
+            .output()
+            .expect("docker runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let (orphan, live) = (start(gone.id()), start(std::process::id()));
+    stop_harnesses(|harness| harness == gone.id().to_string());
+    let running = |id: &str| {
+        let out = Command::new("docker")
+            .args(["ps", "-q", "--filter", &format!("id={id}")])
+            .output()
+            .expect("docker runs");
+        !out.stdout.is_empty()
+    };
+    let (orphan_runs, live_runs) = (running(&orphan), running(&live));
+    let _ = Command::new("docker")
+        .args(["rm", "-f", &live])
+        .stdout(Stdio::null())
+        .status();
+    assert!(!orphan_runs, "the dead harness's relay still runs");
+    assert!(live_runs, "the live harness's relay was removed");
 }
 
 /// A process that names a harness no longer alive is stopped; one that names a live harness is left running.
