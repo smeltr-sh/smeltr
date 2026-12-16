@@ -2,11 +2,7 @@
 
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::query::Draw;
-use crate::leader::query::SeriesAnswer;
-use crate::leader::query::StoredMetric;
-use crate::leader::query::answer;
-use crate::leader::query::metrics;
+use crate::leader::query::{Draw, SeriesAnswer, StoredMetric, answer, metrics};
 use crate::leader::{AppState, access};
 use axum::extract::{Query, State};
 

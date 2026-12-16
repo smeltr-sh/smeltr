@@ -12,8 +12,7 @@
 //!
 //! The remote's credential is a leader setting sealed under the secrets key, and never in a bundle.
 
-use crate::core::time::millis;
-use crate::core::time::now_millis;
+use crate::core::time::{millis, now_millis};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -1236,12 +1235,7 @@ pub(crate) async fn forget(state: &AppState) {
 mod tests {
     use super::*;
     use crate::format::bytes_text::BytesForm;
-    use crate::leader::api::remote::Overwrite;
-    use crate::leader::api::remote::PutRemoteSettings;
-    use crate::leader::api::remote::get_settings;
-    use crate::leader::api::remote::overwrite;
-    use crate::leader::api::remote::post_sync;
-    use crate::leader::api::remote::put_settings;
+    use crate::leader::api::remote::{Overwrite, PutRemoteSettings, get_settings, overwrite, post_sync, put_settings};
     use crate::sync::Mutex;
     use axum::Json;
     use axum::extract::State;

@@ -2,19 +2,10 @@
 
 use crate::core::time::now_millis;
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::remote::MAX_POLL;
-use crate::leader::remote::MIN_POLL;
-use crate::leader::remote::PushFailure;
-use crate::leader::remote::Remote;
-use crate::leader::remote::SyncState;
-use crate::leader::remote::TOKEN_KEY;
-use crate::leader::remote::check_url;
-use crate::leader::remote::configured;
-use crate::leader::remote::forget;
-use crate::leader::remote::host_branch;
-use crate::leader::remote::push_branch;
-use crate::leader::remote::refused_push;
-use crate::leader::remote::sync_now;
+use crate::leader::remote::{
+    MAX_POLL, MIN_POLL, PushFailure, Remote, SyncState, TOKEN_KEY, check_url, configured, forget, host_branch,
+    push_branch, refused_push, sync_now,
+};
 use crate::leader::store::{Actor, SecretSave, StoredSettings};
 use crate::leader::{AppState, git, run_store};
 use axum::Json;

@@ -4,13 +4,12 @@
 use axum::extract::Json;
 
 use crate::config_file;
-use crate::leader::api;
-use crate::leader::blocking_answer;
 use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::leader::preview::{
     FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
     format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
 };
+use crate::leader::{api, blocking_answer};
 
 pub(crate) async fn route_preview(
     axum::extract::State(state): axum::extract::State<crate::leader::AppState>,

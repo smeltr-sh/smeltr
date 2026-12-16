@@ -24,8 +24,7 @@ use super::throughput::{Presets, Subject};
 use super::warnings::{self, Condition, SubjectKind};
 use crate::core::time::now_millis;
 use crate::heartbeat::SenderFields;
-use crate::leader::api::marks::Marked;
-use crate::leader::api::marks::Picking;
+use crate::leader::api::marks::{Marked, Picking};
 
 /// Where the marks are kept, as JSON.
 const MARKS_KEY: &str = "warnings.source_rows_marks";
@@ -359,9 +358,7 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::leader::api::marks::Marked;
-    use crate::leader::api::marks::Picking;
-    use crate::leader::api::marks::put_preset;
+    use crate::leader::api::marks::{Marked, Picking, put_preset};
     use crate::leader::throughput::Preset;
     use axum::Json;
     use axum::extract::{Path, State};

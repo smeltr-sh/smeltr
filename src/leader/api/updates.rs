@@ -2,9 +2,7 @@
 
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};
-use crate::leader::updates::Checking;
-use crate::leader::updates::TIMEOUT;
-use crate::leader::updates::checking;
+use crate::leader::updates::{Checking, TIMEOUT, checking};
 use crate::leader::{AppState, run_store};
 use axum::Json;
 use axum::extract::State;

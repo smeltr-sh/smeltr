@@ -4,8 +4,7 @@ use crate::core::time::now_millis;
 use crate::leader::AppState;
 use crate::leader::envelope::Envelope;
 use crate::leader::marks::Marks;
-use crate::leader::senders::Now;
-use crate::leader::senders::SourceSenders;
+use crate::leader::senders::{Now, SourceSenders};
 use crate::leader::throughput::{self};
 use axum::extract::{Path, State};
 

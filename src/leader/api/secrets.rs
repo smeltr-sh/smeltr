@@ -2,11 +2,7 @@
 
 use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::secrets::SecretOut;
-use crate::leader::secrets::not_a_certificate;
-use crate::leader::secrets::point_secret_references;
-use crate::leader::secrets::store_value;
-use crate::leader::secrets::users_of;
+use crate::leader::secrets::{SecretOut, not_a_certificate, point_secret_references, store_value, users_of};
 use crate::leader::store::StoredSettings;
 use crate::leader::{
     AppState, accounts, alerts, asked_by, blocking, certificate_versions, deployed_versions, git, run_store,

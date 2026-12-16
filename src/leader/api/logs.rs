@@ -1,8 +1,7 @@
 //! The lines the leader and its workers logged, a page at a time.
 
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::series::Filed;
-use crate::leader::series::LogFilter;
+use crate::leader::series::{Filed, LogFilter};
 use crate::leader::store::StoreError;
 use crate::leader::{AppState, access, blocking};
 use axum::extract::{Query, State};
@@ -241,8 +240,7 @@ mod logs_query_tests {
 
 #[cfg(test)]
 mod logs_endpoint_tests {
-    use crate::leader::api::logs::LogsResponse;
-    use crate::leader::api::logs::get_logs;
+    use crate::leader::api::logs::{LogsResponse, get_logs};
     use crate::leader::series::LEADER_LOGS;
     use crate::leader::*;
     use std::sync::Arc;

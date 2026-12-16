@@ -2,13 +2,9 @@
 
 use crate::core::time::now_millis;
 use crate::enrollment_code::{Authority, EnrollmentCode};
-use crate::leader::enrollment_codes::DEFAULT_LIFETIME_HOURS;
-use crate::leader::enrollment_codes::DEFAULT_USES;
-use crate::leader::enrollment_codes::ENROLLMENT_RETRIED;
-use crate::leader::enrollment_codes::NamesAuthority;
-use crate::leader::enrollment_codes::Presenting;
-use crate::leader::enrollment_codes::Standing;
-use crate::leader::enrollment_codes::authority_of;
+use crate::leader::enrollment_codes::{
+    DEFAULT_LIFETIME_HOURS, DEFAULT_USES, ENROLLMENT_RETRIED, NamesAuthority, Presenting, Standing, authority_of,
+};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::relog;
 use crate::leader::secrets::Secret;

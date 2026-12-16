@@ -738,11 +738,9 @@ mod tests {
 mod catalog_tests {
     use super::*;
     use crate::config_file::ElasticsearchDestinationDto;
-    use crate::leader::api::secrets::PointSecretRequest;
-    use crate::leader::api::secrets::PointedSecret;
-    use crate::leader::api::secrets::delete_secret;
-    use crate::leader::api::secrets::forget_secret_version;
-    use crate::leader::api::secrets::point_secret;
+    use crate::leader::api::secrets::{
+        PointSecretRequest, PointedSecret, delete_secret, forget_secret_version, point_secret,
+    };
     use crate::leader::envelope::Envelope;
     use crate::leader::secrets_delivery_tests::{deploy_bundle, destinations, state};
     use crate::leader::store::Custody;

@@ -2,9 +2,8 @@
 
 use crate::config_file;
 use crate::core::time::now_millis;
-use crate::leader::api;
-use crate::leader::blocking;
 use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::{api, blocking};
 
 // -- topology map ---------------------------------------------------------
 //

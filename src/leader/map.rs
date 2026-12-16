@@ -694,12 +694,11 @@ fn delivered_by(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_file::KafkaDestinationDto;
-    use crate::config_file::KafkaSourceDto;
     use crate::config_file::{
         CURRENT_VERSION, DeliverRuleDto, DestinationDto, DestinationKindDto, FileConfig, PipelineDto, RawBundle,
         RouteDto, SourceDto, SourceKindDto, StepDto,
     };
+    use crate::config_file::{KafkaDestinationDto, KafkaSourceDto};
 
     fn source(id: &str, topic: &str) -> SourceDto {
         SourceDto {
