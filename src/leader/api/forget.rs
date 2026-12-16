@@ -1,0 +1,133 @@
+//! Removing or revoking a worker, and how long the leader keeps one that went quiet.
+
+use std::time::Duration;
+use axum::Json;
+use axum::extract::{Path, State};
+use crate::core::time::now_millis;
+use crate::leader::envelope::{Envelope, Refusal, Settings};
+use crate::leader::store::{Actor, StoredSettings};
+use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
+use crate::leader::forget::DEFAULT_FORGET_AFTER;
+use crate::leader::forget::Forgetting;
+use crate::leader::forget::free_holds;
+use crate::leader::forget::MAX_FORGET_AFTER;
+use crate::leader::forget::MIN_FORGET_AFTER;
+use crate::leader::forget::checked;
+use crate::leader::forget::forget_after;
+
+/// `GET` and `PUT /api/settings/workers`: how long an ephemeral worker may be silent before it is forgotten, the
+/// bounds the form may offer, and the default it marks a change from. Seconds on the wire.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerSettingsDto {
+    #[serde(flatten)]
+    forgetting: Forgetting,
+    default_seconds: u64,
+    min_seconds: u64,
+    max_seconds: u64,
+}
+
+fn answer(forget_after: Result<Duration, Refusal>) -> Envelope<Settings<WorkerSettingsDto>> {
+    let shown = forget_after.map(|forget_after| WorkerSettingsDto {
+        forgetting: Forgetting { forget_after },
+        default_seconds: DEFAULT_FORGET_AFTER.as_secs(),
+        min_seconds: MIN_FORGET_AFTER.as_secs(),
+        max_seconds: MAX_FORGET_AFTER.as_secs(),
+    });
+    Envelope::settings(shown, None)
+}
+
+/// `GET /api/settings/workers`.
+pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<WorkerSettingsDto>> {
+    // A stored setting the bounds no longer allow is the form's to correct.
+    let read = run_store(state.store, |s| Ok(forget_after(s).map_err(Refusal::invalid))).await;
+    answer(read.unwrap_or_else(|e| Err(e.into())))
+}
+
+/// `PUT /api/settings/workers`. Recorded with who set it, in the transaction that sets it.
+///
+/// `actor` is optional for the reason [`crate::leader::enrollment_codes::mint`]'s is: a router composed without a gate.
+pub(crate) async fn put_settings(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<Actor>>,
+    Json(request): Json<Forgetting>,
+) -> Envelope<Settings<WorkerSettingsDto>> {
+    let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
+    let forget_after = match checked(request.forget_after) {
+        Ok(forget_after) => forget_after,
+        Err(e) => return answer(Err(Refusal::invalid(e))),
+    };
+    let event = crate::leader::accounts::event_for(
+        &actor,
+        "worker-settings-change",
+        &format!("{}s", forget_after.as_secs()),
+        "ok",
+    );
+    let written = run_store(state.store, move |s| s.put_settings(&[request.entry()], Some(&event))).await;
+    answer(written.map(|()| forget_after).map_err(Refusal::from))
+}
+
+/// Removes a worker that is not heartbeating, or is revoked, for good: revoked, and gone from every list. Its id
+/// stays refused, so the enrollment code that brought it in cannot bring it back. A heartbeating worker is refused,
+/// since removing it would leave a process nobody can see still moving data. A revoked one is not: this leader
+/// already refuses its heartbeats, so the beats still inside the window are from before the revocation, and it can
+/// no longer be asked to shut down.
+pub(crate) async fn remove_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    let event = accounts::event_for(&asked_by(actor), "worker-remove", &worker_id, "ok");
+    let id = worker_id.clone();
+    let revoked = run_store(state.store.clone(), move |s| {
+        Ok(s.list_worker_credentials()?
+            .into_iter()
+            .any(|c| c.worker_id == id && c.revoked))
+    })
+    .await;
+    match revoked {
+        Ok(true) => {}
+        Ok(false) if state.registry.heartbeating(&worker_id, heartbeat_window()) => {
+            return Envelope::refused(Refusal::conflict("this worker is heartbeating; shut it down first"));
+        }
+        Ok(false) => {}
+        Err(e) => return Envelope::refused(e),
+    }
+    let id = worker_id.clone();
+    let now_ms = now_millis();
+    match run_store(state.store.clone(), move |s| s.remove_worker(&id, now_ms, Some(&event))).await {
+        Ok(true) => {
+            tracing::info!(name: "removed", target: "enrollment", subject = %worker_id, "a worker was removed");
+            state.registry.forget_worker(&worker_id);
+            state.directives.forget(&worker_id);
+            free_holds(&state, &worker_id).await;
+            Envelope::done()
+        }
+        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Soft revocation: blocks the worker's future heartbeats and fetches. The single-worker sources it held go to
+/// another worker on that one's next beat, since this one will never report their progress again.
+pub(crate) async fn revoke_worker(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(worker_id): Path<String>,
+) -> Envelope {
+    let id = worker_id.clone();
+    let event = accounts::event_for(&asked_by(actor), "worker-revoke", &worker_id, "ok");
+    let result = run_store(state.store.clone(), move |s| {
+        s.revoke_worker_credential(&id, Some(&event))
+    })
+    .await;
+    match result {
+        Ok(true) => {
+            tracing::info!(name: "revoked", target: "enrollment", subject = %worker_id, "a worker was revoked");
+            free_holds(&state, &worker_id).await;
+            Envelope::done()
+        }
+        Ok(false) => Envelope::refused(Refusal::not_found("no such worker has ever enrolled")),
+        Err(e) => Envelope::refused(e),
+    }
+}

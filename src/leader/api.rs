@@ -20,21 +20,28 @@ pub mod certificates;
 pub mod chat;
 pub mod config;
 mod connections;
+pub(crate) mod directives;
 mod docs;
 mod export;
+pub(crate) mod forget;
 pub mod gate;
 mod import;
 mod key_accounts;
+pub(crate) mod log_levels;
 mod lookups;
 mod map;
+pub(crate) mod marks;
 mod moves;
 pub mod oidc;
 mod policy;
 mod preview;
+pub(crate) mod query;
 mod roles;
 mod schema;
+pub(crate) mod senders;
 mod sql;
 pub mod test;
+pub(crate) mod updates;
 pub mod worker_groups;
 
 /// How large a body a signed-in person may send: a bundle edited as JSON, an uploaded file to import or preview, a

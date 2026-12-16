@@ -19,17 +19,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
 
-use super::AppState;
-use super::envelope::Envelope;
 use super::marks::{self, Marks};
 use super::series::{RegistryStore, Tier};
 use super::store::StoreError;
 use super::throughput::{self, ExpectedPoint, Learned, Outside, Preset, Presets, Reading};
 use super::warnings;
-use crate::core::time::now_millis;
 use crate::heartbeat::SenderCounts;
 
 /// The tier a sender's buckets are counted in, and its rows kept and judged at. Every day row holds one bit or count
@@ -405,11 +401,11 @@ pub(super) fn each_held(day_ms: i64, kept: &[u8]) -> impl Iterator<Item = (i64, 
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceSenders {
     /// Those with a sender below normal first, then by what the pick read of each.
-    fields: Vec<FieldNow>,
+    pub(crate) fields: Vec<FieldNow>,
     /// A field that comes later is watched, until an editor says not (`marks::SourceFields::locked`).
-    watches_new: bool,
+    pub(crate) watches_new: bool,
     /// The preset its senders are judged at (`marks::Picked`).
-    preset: Preset,
+    pub(crate) preset: Preset,
 }
 
 impl Default for SourceSenders {
@@ -427,7 +423,7 @@ impl Default for SourceSenders {
 /// One field of a source, and its senders.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FieldNow {
+pub(crate) struct FieldNow {
     field: String,
     /// It is watched (`marks::SourceFields::watches`).
     checked: bool,
@@ -470,45 +466,17 @@ struct SenderNow {
 /// How many days back [`SenderNow::warned`] counts.
 const RECENT_DAYS: i64 = 30;
 
-/// `GET /api/areas/:area/sources/:id/senders`: the source's sender fields and their senders.
-pub(crate) async fn get(
-    State(state): State<AppState>,
-    Path((group, source)): Path<(String, String)>,
-) -> Envelope<SourceSenders> {
-    let now_ms = now_millis();
-    let interval = crate::startup_config::leader_heartbeat_interval();
-    let readings = throughput::readings(&state, now_ms, interval, false).await;
-    super::blocking_answer(move || {
-        let marks = Marks::read(&state.store);
-        let Some(store) = state.registry.series() else {
-            return Envelope::ok(SourceSenders {
-                preset: marks.presets_of(&group, &source).senders,
-                ..SourceSenders::default()
-            });
-        };
-        let learned = state.throughput.learned();
-        let at = Now {
-            store,
-            group: &group,
-            source: &source,
-            now_ms,
-        };
-        at.senders(&readings, learned.as_deref(), &marks).into()
-    })
-    .await
-}
-
 /// One source, read as of a moment.
-struct Now<'a> {
-    store: &'a RegistryStore,
-    group: &'a str,
-    source: &'a str,
-    now_ms: i64,
+pub(crate) struct Now<'a> {
+    pub(crate) store: &'a RegistryStore,
+    pub(crate) group: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) now_ms: i64,
 }
 
 impl Now<'_> {
     /// Its sender fields, from `readings`, what was `learned`, and what an editor `marks`ed.
-    fn senders(
+    pub(crate) fn senders(
         &self,
         readings: &[Reading],
         learned: Option<&Learned>,

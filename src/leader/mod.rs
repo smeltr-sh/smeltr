@@ -1593,8 +1593,8 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/warnings", get(list_warnings))
         .route("/api/metrics", get(warning_metrics))
         .route("/api/flow", get(get_flow))
-        .route("/api/series", get(query::get_series))
-        .route("/api/series/metrics", get(query::get_metrics))
+        .route("/api/series", get(api::query::get_series))
+        .route("/api/series/metrics", get(api::query::get_metrics))
         .route("/api/streams", get(get_streams))
         .route("/api/logs", get(series::get_logs))
         .route(
@@ -1606,23 +1606,23 @@ pub fn admin_router() -> Router<AppState> {
             axum::routing::delete(enrollment_codes::withdraw),
         )
         .route("/api/workers", get(list_workers))
-        .route("/api/workers/:worker_id/revoke", post(forget::revoke_worker))
-        .route("/api/workers/:worker_id/restart", post(directives::restart_worker))
-        .route("/api/workers/:worker_id/shutdown", post(directives::shutdown_worker))
-        .route("/api/workers/:worker_id", delete(forget::remove_worker))
+        .route("/api/workers/:worker_id/revoke", post(api::forget::revoke_worker))
+        .route("/api/workers/:worker_id/restart", post(api::directives::restart_worker))
+        .route("/api/workers/:worker_id/shutdown", post(api::directives::shutdown_worker))
+        .route("/api/workers/:worker_id", delete(api::forget::remove_worker))
         .route(
             "/api/settings/workers",
-            get(forget::get_settings).put(forget::put_settings),
+            get(api::forget::get_settings).put(api::forget::put_settings),
         )
         .route(
             "/api/settings/log-levels",
-            get(log_levels::get_settings).put(log_levels::put_settings),
+            get(api::log_levels::get_settings).put(api::log_levels::put_settings),
         )
         .route(
             "/api/settings/updates",
-            get(updates::get_settings).put(updates::put_settings),
+            get(api::updates::get_settings).put(api::updates::put_settings),
         )
-        .route("/api/settings/updates/check", post(updates::post_check))
+        .route("/api/settings/updates/check", post(api::updates::post_check))
         .route(
             "/api/settings/git-remote",
             get(remote::get_settings).put(remote::put_settings),
@@ -1633,18 +1633,18 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/settings/alerts/test", post(alerts::post_test))
         .route("/api/settings/git-remote/sync", post(remote::post_sync))
         .route("/api/branches/:name/overwrite", post(remote::overwrite))
-        .route("/api/areas/:area/sources/:id/reset-history", post(marks::reset_history))
-        .route("/api/areas/:area/sources/:id/mark", post(marks::mark))
-        .route("/api/areas/:area/sources/:id/preset", put(marks::put_preset))
-        .route("/api/areas/:area/sources/:id/past", get(marks::past))
-        .route("/api/areas/:area/sources/:id/chart", get(marks::chart))
-        .route("/api/areas/:area/sources/:id/senders", get(senders::get))
-        .route("/api/areas/:area/sources/:id/senders/mark", post(marks::mark_sender))
-        .route("/api/areas/:area/sources/:id/senders/past", get(marks::past_sender))
-        .route("/api/areas/:area/sources/:id/senders/chart", get(marks::chart_sender))
+        .route("/api/areas/:area/sources/:id/reset-history", post(api::marks::reset_history))
+        .route("/api/areas/:area/sources/:id/mark", post(api::marks::mark))
+        .route("/api/areas/:area/sources/:id/preset", put(api::marks::put_preset))
+        .route("/api/areas/:area/sources/:id/past", get(api::marks::past))
+        .route("/api/areas/:area/sources/:id/chart", get(api::marks::chart))
+        .route("/api/areas/:area/sources/:id/senders", get(api::senders::get))
+        .route("/api/areas/:area/sources/:id/senders/mark", post(api::marks::mark_sender))
+        .route("/api/areas/:area/sources/:id/senders/past", get(api::marks::past_sender))
+        .route("/api/areas/:area/sources/:id/senders/chart", get(api::marks::chart_sender))
         .route(
             "/api/areas/:area/sources/:id/senders/fields",
-            put(marks::put_sender_fields),
+            put(api::marks::put_sender_fields),
         )
         .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
         .route("/api/secrets/:name", delete(secrets::delete_secret))
@@ -2731,8 +2731,8 @@ mod worker_lifecycle_tests {
     use super::secrets_delivery_tests::{answer, beat, state};
     use super::*;
     use crate::heartbeat::DirectiveAction;
-    use crate::leader::directives::{restart_worker, shutdown_worker};
-    use crate::leader::forget::{remove_worker, revoke_worker};
+    use crate::leader::api::directives::{restart_worker, shutdown_worker};
+    use crate::leader::api::forget::{remove_worker, revoke_worker};
 
     fn heard(state: &AppState) {
         state.store.store_worker_credential("w1", "hash-w1").unwrap();
@@ -2845,7 +2845,7 @@ mod single_worker_tests {
     use super::secrets_delivery_tests::{beat, state};
     use super::*;
     use crate::heartbeat::{LedgerEntry, SourceKey, SourceProgress};
-    use crate::leader::forget::revoke_worker;
+    use crate::leader::api::forget::revoke_worker;
 
     fn key() -> SourceKey {
         SourceKey {
