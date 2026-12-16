@@ -44,7 +44,7 @@ pub struct Tls {
 }
 
 #[derive(Clone)]
-pub struct Certificates {
+pub(crate) struct Certificates {
     auth: Auth,
     /// `None` where this leader serves plain HTTP, behind a proxy that terminates TLS. The routes stay registered
     /// so the page can say so: a tab that answers "there is nothing here, and why" beats one that 404s.

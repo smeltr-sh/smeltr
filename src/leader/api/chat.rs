@@ -54,7 +54,7 @@ const THIS: &str = "this";
 /// The most bytes of an item a search hit quotes on each side of the first word it matched.
 const SNIPPET: usize = 150;
 /// The most hits one search answers with.
-pub const SEARCH_HITS: usize = 20;
+pub(crate) const SEARCH_HITS: usize = 20;
 
 /// The turns running now, and the router their calls go through.
 #[derive(Default)]
@@ -110,7 +110,7 @@ struct Run {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Message {
+pub(crate) struct Message {
     pub message: String,
     /// The model and effort to answer with; without them, what made the conversation's last answer, or the
     /// administrator's model and the provider's effort.
@@ -124,7 +124,7 @@ pub struct Message {
 /// conversation, or from nothing.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Restart {
+pub(crate) struct Restart {
     pub summarize: bool,
 }
 
@@ -159,7 +159,7 @@ impl Message {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConversationSummary {
+pub(crate) struct ConversationSummary {
     id: String,
     title: String,
     created_at: i64,
@@ -169,7 +169,7 @@ pub struct ConversationSummary {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ConversationDto {
+pub(crate) struct ConversationDto {
     #[serde(flatten)]
     summary: ConversationSummary,
     /// How the last turn this leader ran ended: `answered`, `stopped` or `rounds`.
@@ -241,7 +241,7 @@ fn summary(c: ConversationRecord, running: bool) -> ConversationSummary {
 }
 
 /// `POST /api/agent/conversations`: start a conversation with its first message.
-pub async fn start(
+pub(crate) async fn start(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -276,7 +276,7 @@ pub async fn start(
 }
 
 /// `POST /api/agent/conversations/:id/messages`: say something more, once the turn before has ended.
-pub async fn add_message(
+pub(crate) async fn add_message(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -303,7 +303,7 @@ pub async fn add_message(
 
 /// `POST /api/agent/conversations/:id/context`: begin the model's reading of the conversation again, from a summary
 /// of it or from nothing. The conversation is still shown whole; a summary is written in the background, like a turn.
-pub async fn context(
+pub(crate) async fn context(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -642,7 +642,7 @@ impl Host for Turned {
 }
 
 /// `GET /api/agent/conversations`: the caller's conversations, the one added to last first.
-pub async fn list(State(auth): State<Auth>, actor: Extension<Actor>, by_agent: Option<Extension<ByAgent>>) -> Response {
+pub(crate) async fn list(State(auth): State<Auth>, actor: Extension<Actor>, by_agent: Option<Extension<ByAgent>>) -> Response {
     if let Some(refused) = refused(&auth, &by_agent).await {
         return refused;
     }
@@ -665,7 +665,7 @@ pub async fn list(State(auth): State<Auth>, actor: Extension<Actor>, by_agent: O
 
 /// `GET /api/agent/models`: the models the stored key reaches, and the administrator's, which a new conversation
 /// starts from. Asked of the provider each time, so a model it adds shows without a restart.
-pub async fn models(State(auth): State<Auth>) -> Response {
+pub(crate) async fn models(State(auth): State<Auth>) -> Response {
     if let Some(refused) = refused_while_off(&auth).await {
         return refused;
     }
@@ -685,7 +685,7 @@ pub async fn models(State(auth): State<Auth>) -> Response {
 /// once it outgrows the model's context. `?since=` is the GUI's: the turns after those it holds.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Reading {
+pub(crate) struct Reading {
     /// The first turn read, counted from 0. Without it, the first.
     #[serde(default)]
     from: Option<usize>,
@@ -714,7 +714,7 @@ impl Reading {
 /// reads the one conversation it works in, by a range of turns or a search; the GUI reads the turns after those it
 /// holds. Only the turns read are loaded, and the model, effort and context answered are those of the last answer
 /// among them.
-pub async fn read(
+pub(crate) async fn read(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -871,7 +871,7 @@ fn items(stored: &str) -> Vec<Value> {
 }
 
 /// `POST /api/agent/conversations/:id/stop`: stop the running turn before its next step.
-pub async fn stop(
+pub(crate) async fn stop(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,
@@ -891,7 +891,7 @@ pub async fn stop(
 }
 
 /// `DELETE /api/agent/conversations/:id`: delete a conversation and its turns, stopping one that runs.
-pub async fn delete(
+pub(crate) async fn delete(
     State(auth): State<Auth>,
     actor: Extension<Actor>,
     by_agent: Option<Extension<ByAgent>>,

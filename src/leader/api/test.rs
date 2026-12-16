@@ -65,7 +65,7 @@ fn resolve_scopes(
 /// than one area's tests in a single answer.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AreaTestSummary {
+pub(crate) struct AreaTestSummary {
     pub area: String,
     #[serde(flatten)]
     pub summary: TestSummary,
@@ -73,12 +73,12 @@ pub struct AreaTestSummary {
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Tests {
+pub(crate) struct Tests {
     tests: Vec<AreaTestSummary>,
 }
 
 /// One area's tests.
-pub async fn list_tests(
+pub(crate) async fn list_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
@@ -87,7 +87,7 @@ pub async fn list_tests(
 }
 
 /// The tests of every area the change on branch `:name` reaches.
-pub async fn list_change_tests(
+pub(crate) async fn list_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
 ) -> Envelope<Tests> {
@@ -128,12 +128,12 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> E
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Test {
+pub(crate) struct Test {
     test: Option<TestDto>,
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
-pub async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
+pub(crate) async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))
@@ -152,7 +152,7 @@ pub async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Qu
 /// the editor saved before it locks, over the sample's instant, as the preview ran. What it expects is
 /// committed, which is what makes "change the config or change the test" a decision a reviewer sees rather than a
 /// silent edit.
-pub async fn put_test(
+pub(crate) async fn put_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -204,7 +204,7 @@ fn check_lockable(files: &mut dyn config_file::FileSet, sample: &str) -> Result<
     }
 }
 
-pub async fn delete_test(
+pub(crate) async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -222,7 +222,7 @@ pub async fn delete_test(
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Run {
+pub(crate) struct Run {
     /// One per test run, in the order they were named, across every scope this run covered.
     results: Vec<TestResult>,
     /// One entry per scope that reached anything, when `touched` was asked for: every pipeline and route
@@ -237,7 +237,7 @@ pub struct Run {
 /// collision `AreaTestSummary`'s doc names.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AreaImpact {
+pub(crate) struct AreaImpact {
     pub area: String,
     #[serde(flatten)]
     pub impact: Impact,
@@ -250,7 +250,7 @@ fn impact_is_empty(impact: &Impact) -> bool {
 
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct RunRequest {
+pub(crate) struct RunRequest {
     /// Which tests to run. Empty runs every test on the branch, which is what a review asks for.
     #[serde(default)]
     pub ids: Vec<String>,
@@ -266,7 +266,7 @@ pub struct RunRequest {
 /// Nothing is written. A result is this answer and nothing else: the next caller runs them again, because the
 /// config, the sample and the test can each have moved, and because an output is not a function of the commit
 /// alone.
-pub async fn run_tests(
+pub(crate) async fn run_tests(
     Extension(access): Extension<Access>,
     AxPath(area): AxPath<String>,
     Query(q): Query<BranchQuery>,
@@ -277,7 +277,7 @@ pub async fn run_tests(
 }
 
 /// [`run_tests`] over every area the change on branch `:name` reaches.
-pub async fn run_change_tests(
+pub(crate) async fn run_change_tests(
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
     Json(req): Json<RunRequest>,

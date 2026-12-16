@@ -40,7 +40,7 @@ use crate::leader::throttle::LoginThrottle;
 use crate::leader::api::policy;
 
 /// The header an unsafe request echoes its session's CSRF value in.
-pub const CSRF_HEADER: &str = "x-smeltr-csrf";
+pub(crate) const CSRF_HEADER: &str = "x-smeltr-csrf";
 
 /// How many password hashes run at once. Each takes [`crate::leader::accounts`]'s memory for as long as it runs,
 /// so this number times that memory is what a login flood can occupy.
@@ -48,7 +48,7 @@ pub const CSRF_HEADER: &str = "x-smeltr-csrf";
 /// Two: enough that one person's login is not queued behind another's, few enough that the leader still answers
 /// heartbeats while both run. The blocking pool is not the bound -- it is far larger, and a queue of waiting hash
 /// jobs would each be holding memory.
-pub const CONCURRENT_HASHES: usize = 2;
+pub(crate) const CONCURRENT_HASHES: usize = 2;
 
 /// Everything the gate and the auth routes share.
 #[derive(Clone)]
@@ -63,7 +63,7 @@ pub struct Auth {
     pub settings_writes: Arc<tokio::sync::Mutex<()>>,
     pub origin: Arc<Origin>,
     /// Sign-ins through the OpenID provider that are under way, and what is known about the provider.
-    pub oidc: Arc<crate::leader::api::oidc::Oidc>,
+    pub(crate) oidc: Arc<crate::leader::api::oidc::Oidc>,
     /// The turns people's agents are running, and the router their calls go through.
     pub chats: Arc<crate::leader::api::chat::Chats>,
 }
@@ -112,7 +112,7 @@ impl Origin {
     /// Whether a request's `Origin` header names this leader, and the reason it is refused when it does not. The
     /// reason names the origin this leader is reached at, so an administrator who reaches it under another name can
     /// tell which one to add.
-    pub fn check(&self, headers: &axum::http::HeaderMap) -> Result<(), String> {
+    pub(crate) fn check(&self, headers: &axum::http::HeaderMap) -> Result<(), String> {
         match headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
             // Refused when absent, as when wrong: a client can omit it, and accepting that would accept every such
             // client. A browser sends it on every unsafe request, which is the only kind checked.
@@ -133,7 +133,7 @@ impl Origin {
     /// `__Host-` is a promise the browser enforces: no `Domain`, `Path=/`, and `Secure`. A sibling host under the
     /// same registrable domain then cannot set a cookie this leader would read. It requires `Secure`, so a
     /// leader reached over plain HTTP uses the bare name -- the prefix would be ignored and the cookie dropped.
-    pub fn cookie_name(&self) -> &'static str {
+    pub(crate) fn cookie_name(&self) -> &'static str {
         match self.secure {
             true => "__Host-smeltr_session",
             false => "smeltr_session",
@@ -145,7 +145,7 @@ impl Origin {
     /// SameSite is Lax rather than Strict. Strict withholds the cookie on a link followed from anywhere else, so
     /// an operator clicking a link to a warning would arrive signed out. Lax withholds it from every unsafe
     /// cross-site request, which is what matters, and the CSRF header covers the rest.
-    pub fn set_cookie(&self, token: &str) -> String {
+    pub(crate) fn set_cookie(&self, token: &str) -> String {
         format!(
             "{}={token}; Path=/; HttpOnly; SameSite=Lax{}",
             self.cookie_name(),
@@ -155,7 +155,7 @@ impl Origin {
 
     /// `Set-Cookie` that ends the session cookie. The same attributes, because a browser matches on them: a
     /// clearing cookie that differs leaves the original in place.
-    pub fn clear_cookie(&self) -> String {
+    pub(crate) fn clear_cookie(&self) -> String {
         format!(
             "{}=; Path=/; HttpOnly; SameSite=Lax{}; Max-Age=0",
             self.cookie_name(),
@@ -166,19 +166,19 @@ impl Origin {
 
 /// A refusal, as the envelope every route answers in, so no route under the gate answers a browser's `fetch` with
 /// HTML it will try to parse. The message is the one error, and the GUI shows it as the reason.
-pub fn refuse(status: StatusCode, message: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
     Refusal::new(status, message).into_response()
 }
 
 /// The account store could not answer. What it said is logged where it failed, not answered: it names the store's
 /// files.
-pub fn store_unavailable() -> Response {
+pub(crate) fn store_unavailable() -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "the account store is unavailable")
 }
 
 /// [`store_unavailable`], with `what` failed and how as the answer's reason: the layer that shapes the answer logs
 /// it with the call, once a minute while it repeats, and the body still names no file.
-pub fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Response {
+pub(crate) fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Response {
     let mut response = store_unavailable();
     response.extensions_mut().insert(Reason(format!("{what}: {e}")));
     response
@@ -192,7 +192,7 @@ pub fn store_unavailable_because(what: &str, e: &dyn std::fmt::Display) -> Respo
 /// uses) then lands in a header line of its own, and `HeaderMap::get` would see only whichever line arrived
 /// first -- silently missing the session on every request until the browser's cookie jar for this origin holds
 /// exactly one again.
-pub fn presented_token(headers: &axum::http::HeaderMap, cookie_name: &str) -> Option<String> {
+pub(crate) fn presented_token(headers: &axum::http::HeaderMap, cookie_name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -206,7 +206,7 @@ pub fn presented_token(headers: &axum::http::HeaderMap, cookie_name: &str) -> Op
 }
 
 /// The key this request carries, if any.
-pub fn presented_key(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn presented_key(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -225,7 +225,7 @@ fn is_safe(method: &Method) -> bool {
 }
 
 /// The gate. Every operator route is behind it; the public auth routes are not.
-pub async fn require_principal(
+pub(crate) async fn require_principal(
     State(auth): State<Auth>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -425,7 +425,7 @@ async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Act
 /// What every answer carries for the browser, GUI and API alike: a served body is never sniffed into a script, no
 /// other site frames the GUI against a signed-in administrator, and where a person came from stays inside this
 /// origin. Defence beside the session and CSRF checks above, which already refuse a cross-site request.
-pub async fn harden(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn harden(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -442,7 +442,7 @@ pub async fn harden(req: axum::extract::Request, next: axum::middleware::Next) -
 
 /// Every request and its answer, at trace, so a reading of the log can follow a caller through the leader. Never a
 /// body: one can carry a key, an enrollment code or a token, and the log is shipped where those must not go.
-pub async fn traced(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn traced(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let (method, path, started) = (req.method().clone(), req.uri().path().to_string(), Instant::now());
     tracing::trace!(name: "request", target: "api", method = %method, path, "a request arrived");
     let response = next.run(req).await;
@@ -459,7 +459,7 @@ pub async fn traced(req: axum::extract::Request, next: axum::middleware::Next) -
 
 /// Every answer under `/api/` is about this request and this moment (`docs/architecture/api.md`): a cache holding one
 /// would answer it again later, or to someone else.
-pub async fn uncached(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn uncached(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let api = req.uri().path().starts_with("/api/");
     let mut response = next.run(req).await;
     if api {
@@ -474,7 +474,7 @@ pub async fn uncached(req: axum::extract::Request, next: axum::middleware::Next)
 /// parse, a wrong method -- in the envelope every operator and open route answers, its text the one error. A
 /// handler's own failure already is one. The worker family carries no envelope (`docs/architecture/api.md`), so it
 /// is left as it is.
-pub async fn shape(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+pub(crate) async fn shape(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
     let api = path.starts_with("/api/");
@@ -533,13 +533,13 @@ const LINE_AT_MOST: usize = 4096;
 
 /// Whether `user` may hold a session at all: any enabled account that signs in, and what it may then do is the
 /// policy's to decide. A key account never holds one: it calls with a key.
-pub fn admitted(user: &UserRecord) -> bool {
+pub(crate) fn admitted(user: &UserRecord) -> bool {
     user.enabled && user.auth_source != AuthSource::Key
 }
 
 /// What `user` holds now: what the roles it holds give, against the roles as they are. An OIDC account holds the
 /// roles its groups gave as of its last sign-in; a local or key account the roles an administrator gave it.
-pub fn access_of(store: &Store, user: &UserRecord) -> Result<Access, StoreError> {
+pub(crate) fn access_of(store: &Store, user: &UserRecord) -> Result<Access, StoreError> {
     let roles = store.list_roles()?;
     let named = match user.auth_source {
         AuthSource::Oidc => {
@@ -553,7 +553,7 @@ pub fn access_of(store: &Store, user: &UserRecord) -> Result<Access, StoreError>
 
 /// `access`, as a session and the roster report it: `areas` is empty for an administrator, who holds everything.
 #[derive(serde::Serialize)]
-pub struct AccessDto {
+pub(crate) struct AccessDto {
     pub administrator: bool,
     pub areas: std::collections::BTreeMap<String, Level>,
 }
@@ -593,7 +593,7 @@ impl From<&Access> for AccessDto {
 /// Only an origin this leader recognizes as itself is accepted, and the session's own CSRF value must be echoed
 /// in a header. A cross-site page can cause a request but can read neither, so it cannot satisfy the second even
 /// if a browser let it set the first.
-pub fn check_browser_protections(
+pub(crate) fn check_browser_protections(
     auth: &Auth,
     headers: &axum::http::HeaderMap,
     csrf: &str,

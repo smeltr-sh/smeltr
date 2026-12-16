@@ -31,12 +31,12 @@ pub struct Ordering {
 }
 
 #[derive(Clone)]
-pub struct Acme {
+pub(crate) struct Acme {
     auth: Auth,
     tls: Option<Arc<Tls>>,
 }
 
-pub fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
+pub(crate) fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
     let state = Acme {
         auth: auth.clone(),
         tls,

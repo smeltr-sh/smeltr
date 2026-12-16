@@ -41,19 +41,19 @@ use crate::topology::TopologyConfig;
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
 /// [`Writing::open`] the same as one aimed at `main` by name.
-pub const UNNAMED_BRANCH: &str = git::MAIN_BRANCH;
+pub(crate) const UNNAMED_BRANCH: &str = git::MAIN_BRANCH;
 
 /// The header carrying the commit an editor read. Absent means "I did not look", which is how a first write and a
 /// scripted caller both behave, and both skip the staleness check.
 const BASE_COMMIT_HEADER: &str = "x-smeltr-base-commit";
 
 #[derive(serde::Deserialize, Default)]
-pub struct BranchQuery {
+pub(crate) struct BranchQuery {
     branch: Option<String>,
 }
 
 impl BranchQuery {
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         self.branch.as_deref().unwrap_or(UNNAMED_BRANCH)
     }
 }
@@ -80,7 +80,7 @@ impl Scope {
     }
 }
 
-pub fn base_commit(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn base_commit(headers: &HeaderMap) -> Option<String> {
     headers
         .get(BASE_COMMIT_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -89,7 +89,7 @@ pub fn base_commit(headers: &HeaderMap) -> Option<String> {
 
 /// Where a request writes: the area in its path, the branch its query names and the commit its headers say the
 /// editor read. One extractor, so a handler takes the three together and opens its `Writing` from them.
-pub struct Addressed {
+pub(crate) struct Addressed {
     pub area: String,
     pub branch: String,
     pub base: Option<String>,
@@ -162,7 +162,7 @@ pub struct Reading {
 
 impl Reading {
     /// The worker group this reads the subtree of. `None` for `shared/`.
-    pub fn group_id(&self) -> Option<&str> {
+    pub(crate) fn group_id(&self) -> Option<&str> {
         group_of(&self.prefix)
     }
 
@@ -228,7 +228,7 @@ impl Reading {
         })
     }
 
-    pub fn files(&self) -> TreeFiles<'_> {
+    pub(crate) fn files(&self) -> TreeFiles<'_> {
         TreeFiles::new(&self.repo, &self.commit, self.prefix.clone())
     }
 
@@ -245,7 +245,7 @@ impl Reading {
     }
 
     /// Where a lookup path in this bundle resolves.
-    pub fn at(&self) -> config_file::BundleAt {
+    pub(crate) fn at(&self) -> config_file::BundleAt {
         config_file::BundleAt::Commit {
             repo: self.repo.clone(),
             commit: self.commit.clone(),
@@ -253,14 +253,14 @@ impl Reading {
         }
     }
 
-    pub fn raw(&self) -> RawBundle {
+    pub(crate) fn raw(&self) -> RawBundle {
         config_file::read_raw_from(&mut self.files())
     }
 
     /// `own`, the scope's bundle, as it runs. A group's bundle is merged with `shared/` at the commit this reading
     /// read, as `load_group_from` merges it for a deployment, so a pipeline may use a source or lookup table declared
     /// only in `shared/`. The `shared/` bundle runs as it is.
-    pub fn runnable(&self, own: RawBundle) -> Result<Runnable, Refusal> {
+    pub(crate) fn runnable(&self, own: RawBundle) -> Result<Runnable, Refusal> {
         let (file, declared_at, shared) = match self.group_id() {
             Some(group) => {
                 let shared_reading = self.sibling(config_file::SHARED_DIR)?;
@@ -289,7 +289,7 @@ impl Reading {
 }
 
 /// A scope's bundle as it runs ([`Reading::runnable`]).
-pub struct Runnable {
+pub(crate) struct Runnable {
     pub file: FileConfig,
     /// `file`, as `config_file` JSON.
     pub config: String,
@@ -304,7 +304,7 @@ pub struct Runnable {
 /// `main` is refused here rather than by asking callers not to: only a deploy moves it, and an administrator who
 /// edits it anyway is reported rather than prevented (design doc, Config plane).
 #[derive(Debug)]
-pub struct Writing {
+pub(crate) struct Writing {
     repo: PathBuf,
     branch: String,
     prefix: String,
@@ -321,7 +321,7 @@ pub struct Writing {
 /// has and what the branch became, without reading the message.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Conflict {
+pub(crate) struct Conflict {
     /// The commit the editor read and saved against.
     pub base: String,
     /// Where the branch is now. Absent when it is gone.
@@ -331,7 +331,7 @@ pub struct Conflict {
 
 /// A save that was not written: why, at its status, and the two commits when the branch moving is why.
 #[derive(Debug)]
-pub struct NotWritten {
+pub(crate) struct NotWritten {
     pub refusal: Refusal,
     pub conflict: Option<Conflict>,
 }
@@ -414,23 +414,23 @@ impl Writing {
         })
     }
 
-    pub fn read(&self) -> RawBundle {
+    pub(crate) fn read(&self) -> RawBundle {
         config_file::read_raw_from(&mut TreeFiles::new(&self.repo, &self.parent, self.prefix.clone()))
     }
 
     /// The commit a save is based on, as a `FileSet` -- what a check that must agree with the write itself reads
     /// from.
-    pub fn files(&self) -> TreeFiles<'_> {
+    pub(crate) fn files(&self) -> TreeFiles<'_> {
         TreeFiles::new(&self.repo, &self.parent, self.prefix.clone())
     }
 
     /// The repository saved into, and so the one whose lookup store an upload goes to.
-    pub fn repo(&self) -> &Path {
+    pub(crate) fn repo(&self) -> &Path {
         &self.repo
     }
 
     /// The bundle saved into, as a directory of the repository.
-    pub fn prefix(&self) -> &str {
+    pub(crate) fn prefix(&self) -> &str {
         &self.prefix
     }
 
@@ -439,7 +439,7 @@ impl Writing {
     ///
     /// `author` is the account the gate resolved, which is what the commit records. Every caller takes it from an
     /// `Extension`, so no handler can name an author of its own.
-    pub fn commit(&self, edits: Vec<git::FileEdit>, message: &str, author: &Actor) -> Result<String, NotWritten> {
+    pub(crate) fn commit(&self, edits: Vec<git::FileEdit>, message: &str, author: &Actor) -> Result<String, NotWritten> {
         self.commit_in_repo(self.in_repo(edits), message, author)
     }
 
@@ -482,7 +482,7 @@ impl Writing {
 
     /// Removes this whole bundle in one commit -- every path under it, not named one by one. `git::commit_edits`
     /// removes a tree the same way it removes a blob: one path, gone, whatever it holds.
-    pub fn remove_scope(&self, message: &str, author: &Actor) -> Result<String, NotWritten> {
+    pub(crate) fn remove_scope(&self, message: &str, author: &Actor) -> Result<String, NotWritten> {
         let edit = git::FileEdit {
             path: self.prefix.clone(),
             content: None,
@@ -506,7 +506,7 @@ impl Writing {
 
 /// `config_file::validation_errors` for a bundle read from `at`. A lookup path in a bundle is relative to the
 /// bundle, so validating one needs to say where it was read from.
-pub fn errors_in(file: FileConfig, at: &config_file::BundleAt) -> Vec<config_file::ValidationError> {
+pub(crate) fn errors_in(file: FileConfig, at: &config_file::BundleAt) -> Vec<config_file::ValidationError> {
     let declared_at = file.lookup_tables.iter().map(|t| (t.id.clone(), at.clone())).collect();
     config_file::validation_errors_at(file, &declared_at)
 }
@@ -583,7 +583,7 @@ pub fn startup_validate(reading: &Reading) {
 
 /// What a save answers with.
 #[derive(Debug, Default, serde::Serialize)]
-pub struct Save {
+pub(crate) struct Save {
     /// The commit this save produced, so the editor can send it as its base on the next one.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -1180,7 +1180,7 @@ fn new_in(
 // -- GET /api/areas/:area -------------------------------------------------
 
 #[derive(Default, serde::Serialize)]
-pub struct Config {
+pub(crate) struct Config {
     config: Option<FileConfig>,
     /// The commit this was read at. An editor sends it back on the save, and a save is refused if the branch has
     /// moved past it.
@@ -1200,7 +1200,7 @@ fn open_for_read(branch: &str, scope: &str) -> Result<Reading, Refusal> {
 }
 
 #[derive(serde::Deserialize)]
-pub struct ConfigQuery {
+pub(crate) struct ConfigQuery {
     #[serde(flatten)]
     branch: BranchQuery,
     /// A commit to read at instead of the branch's tip (`Reading::open_commit_in`).
@@ -1218,7 +1218,7 @@ impl ConfigQuery {
     }
 }
 
-pub async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
+pub(crate) async fn get_config(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Config> {
     blocking_answer(move || config_in(&leader_data_dir(), &area, &q)).await
 }
 
@@ -1252,7 +1252,7 @@ pub(crate) fn read_status<T>(unreadable: &[T]) -> StatusCode {
 
 // -- sources / destinations / routes ---------------------------------------
 
-pub async fn put_sources(
+pub(crate) async fn put_sources(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1274,7 +1274,7 @@ pub async fn put_sources(
     .await
 }
 
-pub async fn put_destinations(
+pub(crate) async fn put_destinations(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1336,24 +1336,24 @@ async fn refuse_unlisted_certificates(
 /// into. The leader reads it because `leader::tls` already does; a second implementation in the browser would
 /// drift from the one that decides whether a certificate is usable.
 #[derive(serde::Deserialize)]
-pub struct DescribeRequest {
+pub(crate) struct DescribeRequest {
     pub pem: String,
 }
 
 #[derive(serde::Serialize, Default)]
-pub struct DescribeResponse {
+pub(crate) struct DescribeResponse {
     pub certificates: Vec<crate::leader::tls::Described>,
 }
 
 /// Refused with why the PEM could not be read, in the words the save would use.
-pub async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
+pub(crate) async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
     crate::leader::tls::describe_each(req.pem.as_bytes(), "this")
         .map(|certificates| DescribeResponse { certificates })
         .map_err(Refusal::invalid)
         .into()
 }
 
-pub async fn put_routes(
+pub(crate) async fn put_routes(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(routes): Json<Vec<RouteDto>>,
@@ -1364,7 +1364,7 @@ pub async fn put_routes(
     .await
 }
 
-pub async fn put_grok_patterns(
+pub(crate) async fn put_grok_patterns(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(patterns): Json<Vec<config_file::GrokPatternDto>>,
@@ -1375,7 +1375,7 @@ pub async fn put_grok_patterns(
     .await
 }
 
-pub async fn put_schemas(
+pub(crate) async fn put_schemas(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(schemas): Json<Vec<config_file::SchemaDto>>,
@@ -1390,7 +1390,7 @@ pub async fn put_schemas(
 /// which is the default. An unknown key is refused: a misspelt answer would otherwise clear one.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ManifestBody {
+pub(crate) struct ManifestBody {
     exceptions: Option<config_file::OnExceptionDto>,
 }
 
@@ -1402,7 +1402,7 @@ impl ManifestBody {
 
 /// The group's answer to every exception kind. Its own manifest, so `shared/` has no say:
 /// every group draws on `shared/` and each answers for its own rows.
-pub async fn put_manifest(
+pub(crate) async fn put_manifest(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(body): Json<ManifestBody>,
@@ -1421,13 +1421,13 @@ pub async fn put_manifest(
 /// A table as the editor sends it. A CSV table may carry its file's new text in `contents`, which is committed under
 /// `lookups/` in the same commit as the table and never stored in the table itself.
 #[derive(serde::Deserialize)]
-pub struct LookupTableEdit {
+pub(crate) struct LookupTableEdit {
     #[serde(flatten)]
     table: LookupTableDto,
     contents: Option<String>,
 }
 
-pub async fn put_lookup_tables(
+pub(crate) async fn put_lookup_tables(
     State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
@@ -1506,7 +1506,7 @@ fn with_contents(
 }
 
 /// A lookup file named in the store, ready for the save that points a table at it.
-pub struct StoredLookup {
+pub(crate) struct StoredLookup {
     /// Where a table names it: `lookups/<name>`, relative to its bundle.
     pub path: config_file::LookupPath,
     /// The pointer to commit at `path`.
@@ -1514,7 +1514,7 @@ pub struct StoredLookup {
 }
 
 /// How a stored lookup file's pointer is named in the bundle.
-pub enum Naming {
+pub(crate) enum Naming {
     /// `filename` itself, replacing whatever pointer is there.
     AsGiven,
     /// `filename` behind the start of the file's hash, so it replaces nothing but the same bytes.
@@ -1523,7 +1523,7 @@ pub enum Naming {
 
 /// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV with `delimiter`.
 /// Blocking.
-pub fn store_lookup_file(
+pub(crate) fn store_lookup_file(
     repo: &Path,
     prefix: &str,
     filename: &str,
@@ -1585,7 +1585,7 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 #[derive(serde::Deserialize)]
-pub struct LookupFileQuery {
+pub(crate) struct LookupFileQuery {
     #[serde(flatten)]
     read: ConfigQuery,
     path: String,
@@ -1594,7 +1594,7 @@ pub struct LookupFileQuery {
 
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
 /// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
-pub async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
+pub(crate) async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
     lookup_file_in(leader_data_dir(), area, q).await
 }
 
@@ -1643,7 +1643,7 @@ fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Resu
 
 /// What an MMDB file says about itself, and the record for `ip` when one is named: null when no network holds it.
 /// The file is read-only here.
-pub async fn get_lookup_mmdb(
+pub(crate) async fn get_lookup_mmdb(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupFileQuery>,
 ) -> Envelope<serde_json::Value> {
@@ -1706,13 +1706,13 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
 /// What a file-backed lookup table is read as.
 #[derive(serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub enum LookupFileKind {
+pub(crate) enum LookupFileKind {
     Csv,
     Mmdb,
 }
 
 #[derive(serde::Deserialize)]
-pub struct LookupColumnsQuery {
+pub(crate) struct LookupColumnsQuery {
     #[serde(flatten)]
     file: LookupFileQuery,
     #[serde(rename = "type")]
@@ -1723,7 +1723,7 @@ pub struct LookupColumnsQuery {
 
 /// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
 /// give a value at. `guessed` gives each one the type its values are guessed to have, as a table's `fields` would.
-pub async fn get_lookup_columns(
+pub(crate) async fn get_lookup_columns(
     AxPath(area): AxPath<String>,
     Query(q): Query<LookupColumnsQuery>,
 ) -> Envelope<serde_json::Value> {
@@ -1751,13 +1751,13 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
 // -- pipelines --------------------------------------------------------------
 
 #[derive(Default, serde::Serialize)]
-pub struct Pipelines {
+pub(crate) struct Pipelines {
     pipelines: Vec<PipelineDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
 
-pub async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
+pub(crate) async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
     let q = ConfigQuery { branch, at: None };
     blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
@@ -1774,13 +1774,13 @@ fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Pipeli
 }
 
 #[derive(Default, serde::Serialize)]
-pub struct Pipeline {
+pub(crate) struct Pipeline {
     pipeline: Option<PipelineDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
 
-pub async fn get_pipeline(
+pub(crate) async fn get_pipeline(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
 ) -> Envelope<Pipeline> {
@@ -1813,7 +1813,7 @@ fn pipeline_in(data_dir: &Path, area: &str, id: &str, q: &ConfigQuery) -> Envelo
 }
 
 /// Create-or-replace by the stable `:id`. Display names may repeat or change; the path owns the identity.
-pub async fn put_pipeline(
+pub(crate) async fn put_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -1836,7 +1836,7 @@ fn replace_pipeline(file: &mut FileConfig, id: &str, mut pipeline: PipelineDto) 
     }
 }
 
-pub async fn delete_pipeline(
+pub(crate) async fn delete_pipeline(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -1869,7 +1869,7 @@ pub async fn delete_pipeline(
 /// A section an object is undone in, as the editor names it.
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Section {
+pub(crate) enum Section {
     Sources,
     Destinations,
     Routes,
@@ -1907,7 +1907,7 @@ impl Section {
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
-pub enum UndoRequest {
+pub(crate) enum UndoRequest {
     Object {
         section: Section,
         id: String,
@@ -1920,7 +1920,7 @@ pub enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-pub async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
+pub(crate) async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
     blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 
@@ -2170,14 +2170,14 @@ fn undo_file_in(
 // the wrong thing.
 
 #[derive(Debug, Default, serde::Serialize)]
-pub struct Samples {
+pub(crate) struct Samples {
     samples: Vec<config_file::SampleSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
-pub struct Sample {
+pub(crate) struct Sample {
     #[serde(skip_serializing_if = "Option::is_none")]
     sample: Option<config_file::SampleDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2195,7 +2195,7 @@ fn fill_written(reading: &Reading, samples: &mut [config_file::SampleSummary]) -
     Ok(())
 }
 
-pub async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
+pub(crate) async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Samples> {
     let branch = q.name().to_string();
     let read = blocking(move || {
         let reading = open_for_read(&branch, &area)?;
@@ -2221,7 +2221,7 @@ pub async fn list_samples(AxPath(area): AxPath<String>, Query(q): Query<BranchQu
 }
 
 /// A sample at the branch's tip, or at the commit `at` names.
-pub async fn get_sample(
+pub(crate) async fn get_sample(
     AxPath((area, id)): AxPath<(String, String)>,
     Query(q): Query<ConfigQuery>,
 ) -> Envelope<Sample> {
@@ -2250,7 +2250,7 @@ pub async fn get_sample(
 }
 
 /// Create-or-replace by the `:id` in the path, which is the sample's id whatever the body says.
-pub async fn put_sample(
+pub(crate) async fn put_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2276,7 +2276,7 @@ pub async fn put_sample(
 }
 
 /// Removing it from the branch. The blob stays reachable in history, which is what makes a rollback restore it.
-pub async fn delete_sample(
+pub(crate) async fn delete_sample(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
@@ -2297,7 +2297,7 @@ pub async fn delete_sample(
 /// `content` is what the caller is about to write: `None` is a delete, which never collides -- there is nothing left
 /// to protect once the file is gone. `files` must read the same base commit the write itself lands on, so the check
 /// and the write agree on what is there.
-pub fn refuse_sample_collision(
+pub(crate) fn refuse_sample_collision(
     files: &mut dyn config_file::FileSet,
     path: &str,
     id: &str,
@@ -2311,7 +2311,7 @@ pub fn refuse_sample_collision(
 }
 
 /// The same for a test, which shares the slug rule and everything under it.
-pub fn refuse_test_collision(
+pub(crate) fn refuse_test_collision(
     files: &mut dyn config_file::FileSet,
     path: &str,
     id: &str,
@@ -2369,7 +2369,7 @@ fn write_sample_file(
 }
 
 /// One commit setting `tests/<slug>.json` to `content`, or removing it when that is `None`.
-pub fn write_test_file(
+pub(crate) fn write_test_file(
     writing: Writing,
     id: &str,
     content: Option<Vec<u8>>,
@@ -2410,7 +2410,7 @@ fn write_one_file(
 /// One file that does not load, by its path in the repository.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UnreadableFile {
+pub(crate) struct UnreadableFile {
     path: String,
     why: String,
     /// False for a group's `system.json`: it is what makes the subtree a group, so removing it breaks the group.
@@ -2418,7 +2418,7 @@ pub struct UnreadableFile {
 }
 
 #[derive(Default, serde::Serialize)]
-pub struct Unreadable {
+pub(crate) struct Unreadable {
     files: Vec<UnreadableFile>,
     /// The commit this was read at, which a write of a listed file sends back. Absent when the read failed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2476,7 +2476,7 @@ fn unreadable_of(reading: Reading) -> Result<(Vec<UnreadableFile>, String), Refu
 }
 
 /// What does not load at the branch's tip, or at the commit `at` names.
-pub async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
+pub(crate) async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<ConfigQuery>) -> Envelope<Unreadable> {
     let read = move || {
         let (files, commit) = unreadable_of(q.open_in(&leader_data_dir(), &area)?)?;
         Ok::<_, Refusal>(Unreadable {
@@ -2489,12 +2489,12 @@ pub async fn get_unreadable(AxPath(area): AxPath<String>, Query(q): Query<Config
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FileBody {
+pub(crate) struct FileBody {
     text: String,
 }
 
 #[derive(Default, serde::Serialize)]
-pub struct File {
+pub(crate) struct File {
     path: String,
     text: String,
     /// The commit `text` was read at, which the write sends back. Absent when the read failed.
@@ -2544,7 +2544,7 @@ fn read_listed_file(data_dir: &Path, branch: &str, area: &str, within: &str) -> 
     }
 }
 
-pub async fn get_file(
+pub(crate) async fn get_file(
     AxPath((area, within)): AxPath<(String, String)>,
     Query(q): Query<BranchQuery>,
 ) -> Envelope<File> {
@@ -2567,7 +2567,7 @@ pub async fn get_file(
     }
 }
 
-pub async fn put_file(
+pub(crate) async fn put_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,
@@ -2582,7 +2582,7 @@ pub async fn put_file(
     .await
 }
 
-pub async fn delete_file(
+pub(crate) async fn delete_file(
     Extension(actor): Extension<Actor>,
     AxPath((_, within)): AxPath<(String, String)>,
     at: Addressed,

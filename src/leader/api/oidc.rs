@@ -43,16 +43,16 @@ use crate::leader::api::accounts::unprintable;
 use crate::leader::api::auth::bounded;
 use crate::leader::api::gate::{Auth, store_unavailable_because};
 
-pub const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
+pub(crate) const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 
 /// The claim groups are read from where nobody has said. What Okta, Keycloak and Entra ID send by that name.
-pub const DEFAULT_GROUPS_CLAIM: &str = "groups";
+pub(crate) const DEFAULT_GROUPS_CLAIM: &str = "groups";
 
 /// Where a sign-in starts. Reached at an alias origin, it first sends the browser to the configured one.
-pub const START_PATH: &str = "/api/auth/oidc/start";
+pub(crate) const START_PATH: &str = "/api/auth/oidc/start";
 
 /// Where the provider sends a person back. Registered with the provider under the leader's configured origin.
-pub const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
+pub(crate) const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 
 /// How long a person has at the provider before the flow they started is forgotten.
 const FLOW_LIFE: Duration = Duration::from_secs(10 * 60);
@@ -72,7 +72,7 @@ const FAILURE_LIFE: Duration = Duration::from_secs(10);
 /// The provider this leader is configured for.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct Settings {
+pub(crate) struct Settings {
     pub enabled: bool,
     pub issuer: String,
     pub client_id: String,
@@ -99,7 +99,7 @@ impl StoredSettings for Settings {
 
 impl Settings {
     /// Returns the settings as stored, with the client secret opened; `Err` when the store cannot be read.
-    pub fn read(store: &Store) -> Result<Settings, StoreError> {
+    pub(crate) fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
             client_secret: store.opened_setting(SECRET_KEY)?,
             ..StoredSettings::read(store)?
@@ -148,14 +148,14 @@ struct Cache {
 /// No lock is held while the provider is read, so a provider that is slow or down holds up only the sign-ins that
 /// need it, never a settings change that would fix it.
 #[derive(Default)]
-pub struct Oidc {
+pub(crate) struct Oidc {
     flows: Mutex<HashMap<String, Flow>>,
     cache: Mutex<Cache>,
 }
 
 impl Oidc {
     /// Forget the provider, so the next sign-in reads it again. What a settings change does.
-    pub fn forget(&self) {
+    pub(crate) fn forget(&self) {
         let mut cache = self.cache();
         cache.epoch += 1;
         cache.known = None;
@@ -314,7 +314,7 @@ fn binding_cookie(auth: &Auth, state: &str, value: &str, max_age: u64) -> String
 
 /// What the provider is told to send a person back to: the configured origin, the one registered with the provider.
 /// A sign-in started at an alias was moved there first, so the browser holds the binding cookie the callback reads.
-pub fn redirect_uri(auth: &Auth) -> String {
+pub(crate) fn redirect_uri(auth: &Auth) -> String {
     format!("{}{CALLBACK_PATH}", auth.origin.value)
 }
 
@@ -412,14 +412,14 @@ async fn usable(auth: &Auth) -> Result<Option<Usable>, StoreError> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OfferedDto {
+pub(crate) struct OfferedDto {
     /// Whether the sign-in screen offers OIDC sign-in.
     offered: bool,
 }
 
 /// `GET /api/auth/oidc`: whether a sign-in through the provider can start. Public, since the sign-in screen asks
 /// before anyone is signed in. Says nothing about which provider.
-pub async fn offered(State(auth): State<Auth>) -> Response {
+pub(crate) async fn offered(State(auth): State<Auth>) -> Response {
     match usable(&auth).await {
         Ok(settings) => Envelope::ok(OfferedDto {
             offered: settings.is_some(),
@@ -432,7 +432,7 @@ pub async fn offered(State(auth): State<Auth>) -> Response {
 /// `GET /api/auth/oidc/start`: send this browser to the provider.
 ///
 /// Public, and a `GET`, because it is a link the sign-in screen follows. It changes nothing but the flows held.
-pub async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+pub(crate) async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     if at_alias(&auth, &headers) {
         return see_other(&format!("{}{START_PATH}", auth.origin.value));
     }
@@ -481,7 +481,7 @@ pub async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
 }
 
 #[derive(serde::Deserialize)]
-pub struct CallbackQuery {
+pub(crate) struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -491,7 +491,7 @@ pub struct CallbackQuery {
 ///
 /// Public, and a `GET` that issues a session, because that is how the provider returns. The flow it names must have
 /// been started by this browser, so nobody can finish a sign-in somebody else began.
-pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Query<CallbackQuery>) -> Response {
+pub(crate) async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Query<CallbackQuery>) -> Response {
     let Some(state) = query.state else {
         return back_to_gui(&auth, Ended::Expired, None);
     };
@@ -662,7 +662,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
 /// gate. A provider that refuses a grant, or whose answer no longer admits the person, ends that session, and so does
 /// a grant that can never be spent: OIDC turned off, or a provider or client other than the one configured. A
 /// provider that cannot be reached leaves every session as it is, to be tried again one interval later.
-pub async fn refresh_due(auth: &Auth, every: Duration) {
+pub(crate) async fn refresh_due(auth: &Auth, every: Duration) {
     let _pass = tracing::trace_span!(target: "accounts", "a background pass", task = "refresh OIDC sessions");
     let due = auth.sessions.due_grants(Instant::now(), every);
     if due.is_empty() {
@@ -868,7 +868,7 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SettingsDto {
+pub(crate) struct SettingsDto {
     #[serde(flatten)]
     settings: Settings,
     /// Whether a client secret is stored. The secret itself is never sent back.
@@ -877,11 +877,11 @@ pub struct SettingsDto {
     redirect_uri: String,
 }
 
-pub type OidcSettings = envelope::Settings<SettingsDto>;
+pub(crate) type OidcSettings = envelope::Settings<SettingsDto>;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PutSettings {
+pub(crate) struct PutSettings {
     enabled: bool,
     issuer: String,
     client_id: String,
@@ -904,7 +904,7 @@ async fn answer(auth: &Auth, refused: Option<Refusal>) -> Envelope<OidcSettings>
 }
 
 /// `GET /api/settings/oidc`.
-pub async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
+pub(crate) async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
     answer(&auth, None).await
 }
 
@@ -916,7 +916,7 @@ const MOST_TEXT: usize = 256;
 ///
 /// Turning sign-in on reads the provider and its keys first, so a setting that cannot work is refused here rather
 /// than at the next person's sign-in.
-pub async fn put_settings(
+pub(crate) async fn put_settings(
     State(auth): State<Auth>,
     axum::Extension(actor): axum::Extension<Actor>,
     Json(request): Json<PutSettings>,

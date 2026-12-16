@@ -29,7 +29,7 @@ use crate::leader::api;
 use crate::leader::api::config::{Save, UNNAMED_BRANCH, Writing};
 
 #[derive(serde::Deserialize, Default)]
-pub struct WorkerGroupQuery {
+pub(crate) struct WorkerGroupQuery {
     branch: Option<String>,
     /// When true, the listing is of the groups the fleet runs, read at the deployed commit rather than on the branch.
     #[serde(default)]
@@ -53,7 +53,7 @@ fn repo_at(data_dir: &Path) -> Result<PathBuf, String> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkerGroupOut {
+pub(crate) struct WorkerGroupOut {
     pub id: String,
     pub name: String,
     /// `true` once `main` holds this group's subtree -- what makes it real and live (design doc, Control plane).
@@ -68,7 +68,7 @@ pub struct WorkerGroupOut {
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkerGroups {
+pub(crate) struct WorkerGroups {
     groups: Vec<WorkerGroupOut>,
     /// `shared`'s hue: not a group, so it rides beside `groups` rather than pretending to be one of them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,7 +196,7 @@ fn list_branch_groups_at(
         .collect())
 }
 
-pub async fn list_worker_groups(
+pub(crate) async fn list_worker_groups(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(access): Extension<Access>,
     Query(q): Query<WorkerGroupQuery>,
@@ -236,7 +236,7 @@ fn held(groups: Vec<WorkerGroupOut>, access: &Access) -> Vec<WorkerGroupOut> {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateWorkerGroupRequest {
+pub(crate) struct CreateWorkerGroupRequest {
     id: String,
     name: String,
     /// The hue to draw the group in, in degrees. Absent takes the first default no group holds. Any hue is accepted --
@@ -249,7 +249,7 @@ pub struct CreateWorkerGroupRequest {
 /// What a group's `system.json` holds: the bundle format's version, and a display name when one was given. A group
 /// seeded on a fresh install gives none -- `group_manifest_at` already answers with the id when a manifest names
 /// nothing, and an invented name would be a name nobody chose.
-pub fn group_manifest(name: Option<String>) -> Vec<u8> {
+pub(crate) fn group_manifest(name: Option<String>) -> Vec<u8> {
     config_file::manifest_bytes(&new_manifest(name), config_file::CURRENT_VERSION)
 }
 
@@ -379,7 +379,7 @@ fn create_group_in(
 }
 
 #[derive(serde::Deserialize)]
-pub struct UpdateWorkerGroupRequest {
+pub(crate) struct UpdateWorkerGroupRequest {
     name: String,
 }
 
@@ -463,7 +463,7 @@ fn delete_group_in(data_dir: &Path, branch: &str, base: Option<&str>, id: &str, 
     }
 }
 
-pub async fn delete_worker_group(
+pub(crate) async fn delete_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<WorkerGroupQuery>,
@@ -476,14 +476,14 @@ pub async fn delete_worker_group(
 // -- PUT /api/worker-groups/:id/hue -----------------------------------------
 
 #[derive(serde::Deserialize)]
-pub struct SetGroupHueRequest {
+pub(crate) struct SetGroupHueRequest {
     hue: u16,
 }
 
 /// Sets `id`'s color directly in the store: immediate, unbranched, and never gated on `id` naming a real group --
 /// `shared`'s hue is set the same way, and a color set for an id that never becomes a group, or one later
 /// abandoned on an unmerged branch, is an orphan row that costs nothing.
-pub async fn set_group_hue(
+pub(crate) async fn set_group_hue(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -495,7 +495,7 @@ pub async fn set_group_hue(
     set.map(|()| Empty).into()
 }
 
-pub async fn update_worker_group(
+pub(crate) async fn update_worker_group(
     Extension(actor): Extension<Actor>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Query(q): Query<WorkerGroupQuery>,
@@ -506,7 +506,7 @@ pub async fn update_worker_group(
     blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
-pub async fn create_worker_group(
+pub(crate) async fn create_worker_group(
     axum::extract::State(state): axum::extract::State<AppState>,
     Extension(actor): Extension<Actor>,
     Query(q): Query<WorkerGroupQuery>,

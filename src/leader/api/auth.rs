@@ -27,7 +27,7 @@ use crate::leader::api::gate::{
 /// What the GUI needs to decide which screen to be on.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionDto {
+pub(crate) struct SessionDto {
     pub authenticated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -98,7 +98,7 @@ fn json(dto: SessionDto) -> Response {
 /// Public, and the one route that answers anonymously rather than refusing. It must tell "signed out" apart from
 /// "the store cannot answer": reporting an unavailable store as anonymous would send an operator to a login form
 /// that cannot work, over and over.
-pub async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+pub(crate) async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
         return json(SessionDto::anonymous());
     };
@@ -162,7 +162,7 @@ pub async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Response {
 }
 
 #[derive(serde::Deserialize)]
-pub struct LoginRequest {
+pub(crate) struct LoginRequest {
     pub username: String,
     pub password: String,
 }
@@ -173,7 +173,7 @@ pub struct LoginRequest {
 /// cross-site page can cause this request but cannot set that header, so it cannot sign a visitor in as somebody
 /// else. A JSON content type is required for the same reason -- a form post can be made cross-site and carries
 /// none.
-pub async fn login(
+pub(crate) async fn login(
     State(auth): State<Auth>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
@@ -342,7 +342,7 @@ const GENERIC_REFUSAL: &str = "that username and password do not match an accoun
 ///
 /// Gated by hand rather than by the middleware, because an account that must change its password must still be
 /// able to leave.
-pub async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+pub(crate) async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
         // Already signed out. Clearing the cookie and answering the same way means a stale tab's sign-out is not
         // an error an operator has to read.
@@ -380,7 +380,7 @@ fn cleared(auth: &Auth, status: StatusCode, message: &str) -> Response {
 ///
 /// Sent after an interaction and never on a timer, which is the difference between a session that ends when
 /// somebody stops working and one that never ends because a tab is open. The manager bounds how often it counts.
-pub async fn activity(State(auth): State<Auth>, headers: HeaderMap) -> Response {
+pub(crate) async fn activity(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
         return refuse(StatusCode::UNAUTHORIZED, "sign in to use this");
     };
@@ -400,7 +400,7 @@ pub async fn activity(State(auth): State<Auth>, headers: HeaderMap) -> Response 
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PasswordRequest {
+pub(crate) struct PasswordRequest {
     pub username: String,
     /// Required of a settled session. A session that must change its password was issued by presenting the
     /// one it holds, so it is not asked again.
@@ -416,7 +416,7 @@ pub struct PasswordRequest {
 /// password somebody else knows stops working everywhere at once.
 ///
 /// A settled session proves the current password first: a session is not a license to lock its owner out.
-pub async fn password(State(auth): State<Auth>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+pub(crate) async fn password(State(auth): State<Auth>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let Some(token) = presented_token(&headers, auth.origin.cookie_name()) else {
         return refuse(StatusCode::UNAUTHORIZED, "sign in to use this");
     };
