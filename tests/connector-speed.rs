@@ -417,10 +417,11 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_default()
 }
 
-/// Pauses every live service that no row of the run uses, and keeps every other live container off the transform cores.
-/// A paused service keeps its data and uses no CPU. When it is dropped, it unpauses the services and gives each
-/// container back the CPUs it had, because the live tests share these services. When a signal stops the harness, the
-/// services are unpaused but the containers keep the CPUs the run gave them.
+/// First unpauses what a killed run left paused, then pauses every live service that no row of the run uses, and keeps
+/// every other live container off the transform cores. A paused service keeps its data and uses no CPU. When it is
+/// dropped, it unpauses the services and gives each container back the CPUs it had, because the live tests share these
+/// services. When a signal stops the harness, the services are unpaused but the containers keep the CPUs the run gave
+/// them.
 struct Pinned {
     had: Vec<(String, String)>,
     paused: Vec<String>,
@@ -429,6 +430,12 @@ struct Pinned {
 
 impl Pinned {
     fn off(cores: &Cores, used: &[&str]) -> Pinned {
+        // A run killed outright never unpauses its services, and a row cannot use a paused one.
+        let left: Vec<String> = compose(&["ps", "--services", "--status", "paused"])
+            .lines()
+            .map(String::from)
+            .collect();
+        each("unpause", &left);
         let paused: Vec<String> = (compose(&["ps", "--services"]).lines())
             .filter(|service| !used.contains(service))
             .map(String::from)

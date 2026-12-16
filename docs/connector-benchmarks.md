@@ -43,8 +43,8 @@ flowchart LR
   directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
   seed it again.
 - **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so
-  only the services its rows use share the cores the worker is not on. A relay left by a run that was killed is removed
-  when the next run starts.
+  only the services its rows use share the cores the worker is not on. When the next run starts, it removes a relay that
+  a killed run left and unpauses the services that the killed run left paused.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
 - **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
   in a row agree on its speed and the bytes the worker's sources hold have settled, full or empty, then is timed in
