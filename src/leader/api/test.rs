@@ -133,7 +133,10 @@ pub(crate) struct Test {
 }
 
 /// A test at the branch's tip, or at the commit `at` names.
-pub(crate) async fn get_test(AxPath((area, id)): AxPath<(String, String)>, Query(q): Query<ConfigQuery>) -> Envelope<Test> {
+pub(crate) async fn get_test(
+    AxPath((area, id)): AxPath<(String, String)>,
+    Query(q): Query<ConfigQuery>,
+) -> Envelope<Test> {
     let read = blocking(move || {
         let reading = q.open_in(&leader_data_dir(), &area)?;
         config_file::read_test(&mut reading.files(), &id).map_err(|e| Refusal::internal(e.to_string()))

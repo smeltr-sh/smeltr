@@ -642,7 +642,11 @@ impl Host for Turned {
 }
 
 /// `GET /api/agent/conversations`: the caller's conversations, the one added to last first.
-pub(crate) async fn list(State(auth): State<Auth>, actor: Extension<Actor>, by_agent: Option<Extension<ByAgent>>) -> Response {
+pub(crate) async fn list(
+    State(auth): State<Auth>,
+    actor: Extension<Actor>,
+    by_agent: Option<Extension<ByAgent>>,
+) -> Response {
     if let Some(refused) = refused(&auth, &by_agent).await {
         return refused;
     }

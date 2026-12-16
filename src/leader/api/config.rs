@@ -439,7 +439,12 @@ impl Writing {
     ///
     /// `author` is the account the gate resolved, which is what the commit records. Every caller takes it from an
     /// `Extension`, so no handler can name an author of its own.
-    pub(crate) fn commit(&self, edits: Vec<git::FileEdit>, message: &str, author: &Actor) -> Result<String, NotWritten> {
+    pub(crate) fn commit(
+        &self,
+        edits: Vec<git::FileEdit>,
+        message: &str,
+        author: &Actor,
+    ) -> Result<String, NotWritten> {
         self.commit_in_repo(self.in_repo(edits), message, author)
     }
 
@@ -1757,7 +1762,10 @@ pub(crate) struct Pipelines {
     commit: Option<String>,
 }
 
-pub(crate) async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
+pub(crate) async fn list_pipelines(
+    AxPath(area): AxPath<String>,
+    Query(branch): Query<BranchQuery>,
+) -> Envelope<Pipelines> {
     let q = ConfigQuery { branch, at: None };
     blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
 }
@@ -1920,7 +1928,11 @@ pub(crate) enum UndoRequest {
 
 /// Puts one object, or one file no section owns, back the way it was where the branch left `main`, as one save on
 /// the branch.
-pub(crate) async fn undo(Extension(actor): Extension<Actor>, at: Addressed, Json(req): Json<UndoRequest>) -> Envelope<Save> {
+pub(crate) async fn undo(
+    Extension(actor): Extension<Actor>,
+    at: Addressed,
+    Json(req): Json<UndoRequest>,
+) -> Envelope<Save> {
     blocking_answer(move || undo_in(&leader_data_dir(), &at.branch, at.base, &at.area, req, &actor)).await
 }
 

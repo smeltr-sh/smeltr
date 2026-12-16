@@ -491,7 +491,11 @@ pub(crate) struct CallbackQuery {
 ///
 /// Public, and a `GET` that issues a session, because that is how the provider returns. The flow it names must have
 /// been started by this browser, so nobody can finish a sign-in somebody else began.
-pub(crate) async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query): Query<CallbackQuery>) -> Response {
+pub(crate) async fn callback(
+    State(auth): State<Auth>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
     let Some(state) = query.state else {
         return back_to_gui(&auth, Ended::Expired, None);
     };
