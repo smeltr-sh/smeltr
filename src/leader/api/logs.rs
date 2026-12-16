@@ -1,11 +1,11 @@
 //! The lines the leader and its workers logged, a page at a time.
 
-use axum::extract::{Query, State};
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::store::StoreError;
-use crate::leader::{AppState, access, blocking};
 use crate::leader::series::Filed;
 use crate::leader::series::LogFilter;
+use crate::leader::store::StoreError;
+use crate::leader::{AppState, access, blocking};
+use axum::extract::{Query, State};
 
 /// `GET /api/logs`'s query. Every filter is optional and absent means "any", so the bare path asks for the newest
 /// of everything.
@@ -241,9 +241,9 @@ mod logs_query_tests {
 
 #[cfg(test)]
 mod logs_endpoint_tests {
-    use crate::leader::series::LEADER_LOGS;
     use crate::leader::api::logs::LogsResponse;
     use crate::leader::api::logs::get_logs;
+    use crate::leader::series::LEADER_LOGS;
     use crate::leader::*;
     use std::sync::Arc;
 

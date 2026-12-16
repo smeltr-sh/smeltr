@@ -432,7 +432,9 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 tx.send(addr.port()).unwrap();
-                axum::serve(listener, crate::leader::router(state)).await.unwrap();
+                axum::serve(listener, crate::leader::api::ungated_router(state))
+                    .await
+                    .unwrap();
             });
         });
         let port = rx.recv().expect("leader thread reports its bound port");

@@ -15,9 +15,10 @@ use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
 };
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
+use smeltr::leader::AppState;
+use smeltr::leader::api::ungated_router;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
-use smeltr::leader::{AppState, router};
 
 /// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
@@ -221,7 +222,7 @@ fn start_leader_tls() -> (
             axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                 .unwrap()
                 .handle(server_handle)
-                .serve(router(state).into_make_service())
+                .serve(ungated_router(state).into_make_service())
                 .await
                 .unwrap();
         });

@@ -872,8 +872,8 @@ pub(crate) async fn test(state: &AppState, channel: &Channel, secret: Option<Str
 
 #[cfg(test)]
 mod tests {
-    use crate::leader::api::alerts::sections;
     use super::*;
+    use crate::leader::api::alerts::sections;
     use crate::leader::warnings::{Severity, SubjectKind};
 
     /// A PagerDuty channel always carries its secret, as the routing key; another only in a header it names.

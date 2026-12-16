@@ -9,7 +9,6 @@ use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-
 use crate::heartbeat::{Directive, DirectiveAction};
 
 /// Every worker's standing request, and what each said it does when asked.

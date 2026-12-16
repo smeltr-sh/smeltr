@@ -307,7 +307,12 @@ pub(crate) const LISTED_FIELDS: usize = 256;
 
 impl Marking {
     /// Writes `marked`, once it names one of the warnings of the past year of what this marks.
-    pub(crate) async fn write_mark(self, state: AppState, actor: Option<axum::Extension<Actor>>, marked: Marked) -> Envelope {
+    pub(crate) async fn write_mark(
+        self,
+        state: AppState,
+        actor: Option<axum::Extension<Actor>>,
+        marked: Marked,
+    ) -> Envelope {
         let read = state.clone();
         self.write(state, actor, move |marks, m, actor, now_ms| {
             let began = below(
@@ -353,13 +358,13 @@ impl Marks {
 
 #[cfg(test)]
 mod tests {
-    use axum::Json;
-    use axum::extract::{Path, State};
-    use crate::leader::throughput::Preset;
+    use super::*;
     use crate::leader::api::marks::Marked;
     use crate::leader::api::marks::Picking;
     use crate::leader::api::marks::put_preset;
-    use super::*;
+    use crate::leader::throughput::Preset;
+    use axum::Json;
+    use axum::extract::{Path, State};
 
     /// An answer names one warning of one subject, by when it began, and takes the place of the answer before it.
     #[test]

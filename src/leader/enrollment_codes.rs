@@ -7,12 +7,11 @@
 //! a bind of `127.0.0.1` and a proxy both make that a guess -- so the page that shows an enrollment code fills it in
 //! from the address the operator reached the leader at, and lets them correct it.
 
-
 use crate::core::time::now_millis;
 use crate::enrollment_code::Authority;
+use crate::leader::relogged;
 use crate::leader::store::Actor;
 use crate::leader::{AppState, run_store, tls};
-use crate::leader::relogged;
 use crate::sync::Mutex;
 
 /// What a permanent enrollment code brings in and how long it lasts, where the operator says nothing: the one machine

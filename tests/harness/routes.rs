@@ -45,8 +45,14 @@ pub fn registered() -> Vec<(String, String)> {
         .flat_map(|f| {
             let text = std::fs::read_to_string(f).unwrap_or_default();
             // `x.rs` keeps its modules in `x/`; `mod.rs`, `lib.rs` and `main.rs` keep theirs beside them.
-            let owns_dir = f.file_name().is_some_and(|n| n == "mod.rs" || n == "lib.rs" || n == "main.rs");
-            let dir = if owns_dir { f.parent().unwrap().to_path_buf() } else { f.with_extension("") };
+            let owns_dir = f
+                .file_name()
+                .is_some_and(|n| n == "mod.rs" || n == "lib.rs" || n == "main.rs");
+            let dir = if owns_dir {
+                f.parent().unwrap().to_path_buf()
+            } else {
+                f.with_extension("")
+            };
             let names: Vec<_> = declared.captures_iter(&text).map(|c| c[1].to_string()).collect();
             names.into_iter().map(move |name| dir.join(name).with_extension("rs"))
         })

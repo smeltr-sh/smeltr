@@ -2,7 +2,6 @@
 //! class and a type, or a service kept at its own (`crate::logs::levels`). Stored as a leader setting, kept by the
 //! leader's own process, and sent to every worker whole on each heartbeat answer.
 
-
 use crate::heartbeat::{LevelOverride, LogLevels, Named};
 use crate::leader::store::StoredSettings;
 use crate::leader::{AppState, run_store};
@@ -107,10 +106,10 @@ pub(crate) fn refused(levels: &LogLevels) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::leader::api::log_levels::put_settings;
     use axum::Json;
     use axum::extract::State;
-    use crate::leader::api::log_levels::put_settings;
-    use super::*;
 
     /// Levels this build cannot read make `LogLevels::read` fail with an error naming their key; the startup levels are
     /// not used in their place.

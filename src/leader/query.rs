@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-
 use super::series::{Points, RegistryStore, SubjectPoints, Tier, chart_point_ms};
 use super::store::StoreError;
 use super::{GROUP_LABEL, MAX_WINDOW_MINUTES};

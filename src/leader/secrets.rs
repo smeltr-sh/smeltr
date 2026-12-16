@@ -20,8 +20,8 @@ use super::certificates::served_entries;
 use super::envelope::{Empty, Envelope, Refusal};
 use super::store::StoreError;
 use super::{
-    AppState, SecretAt, accounts, auth, blocking, certificate_versions, git,
-    kept_versions, run_store, running_deployments, store, tls, tree,
+    AppState, SecretAt, accounts, auth, blocking, certificate_versions, git, kept_versions, run_store,
+    running_deployments, store, tls, tree,
 };
 use crate::disk::{self, Readers, write_whole};
 use crate::format::bytes_text::BytesForm;
@@ -579,14 +579,7 @@ pub(crate) async fn users_of(state: &AppState, name: &str) -> Result<Vec<SecretA
 
 #[cfg(test)]
 mod tests {
-    
-    
-    
-    
-    
-    
-    
-    
+
     use super::*;
 
     fn key() -> EncryptionKey {
@@ -743,19 +736,19 @@ mod tests {
 
 #[cfg(test)]
 mod catalog_tests {
-    use axum::Json;
-    use axum::extract::{Path, State};
+    use super::*;
+    use crate::config_file::ElasticsearchDestinationDto;
     use crate::leader::api::secrets::PointSecretRequest;
     use crate::leader::api::secrets::PointedSecret;
     use crate::leader::api::secrets::delete_secret;
     use crate::leader::api::secrets::forget_secret_version;
     use crate::leader::api::secrets::point_secret;
-    use super::*;
-    use crate::config_file::ElasticsearchDestinationDto;
     use crate::leader::envelope::Envelope;
     use crate::leader::secrets_delivery_tests::{deploy_bundle, destinations, state};
     use crate::leader::store::Custody;
     use crate::leader::{AppState, git, store};
+    use axum::Json;
+    use axum::extract::{Path, State};
     // -- pointing a bundle's references at a version ---------------------
 
     async fn point(state: &AppState, name: &str, version: i64, branch: &str) -> Envelope<PointedSecret> {

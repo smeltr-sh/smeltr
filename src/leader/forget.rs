@@ -22,7 +22,6 @@ use crate::core::time::millis;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-
 use crate::leader::registry::ThreadHealth;
 use crate::leader::store::{Store, StoredSettings, WorkerCredentialRecord, WorkerKind};
 use crate::leader::{AppState, run_store};

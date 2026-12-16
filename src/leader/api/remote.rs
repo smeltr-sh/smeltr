@@ -1,12 +1,7 @@
 //! The git host the leader follows: its settings, a sync now, and overwriting a branch the host moved.
 
 use crate::core::time::now_millis;
-use std::time::Duration;
-use axum::Json;
-use axum::extract::State;
 use crate::leader::envelope::{Envelope, Refusal};
-use crate::leader::store::{Actor, SecretSave, StoredSettings};
-use crate::leader::{AppState, git, run_store};
 use crate::leader::remote::MAX_POLL;
 use crate::leader::remote::MIN_POLL;
 use crate::leader::remote::PushFailure;
@@ -20,6 +15,11 @@ use crate::leader::remote::host_branch;
 use crate::leader::remote::push_branch;
 use crate::leader::remote::refused_push;
 use crate::leader::remote::sync_now;
+use crate::leader::store::{Actor, SecretSave, StoredSettings};
+use crate::leader::{AppState, git, run_store};
+use axum::Json;
+use axum::extract::State;
+use std::time::Duration;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

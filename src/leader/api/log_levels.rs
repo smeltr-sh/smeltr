@@ -1,12 +1,12 @@
 //! The log levels the leader and its workers write at, as an administrator sets them.
 
-use axum::Json;
-use axum::extract::State;
 use crate::heartbeat::LogLevels;
 use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::log_levels::refused;
 use crate::leader::store::{Actor, StoredSettings};
 use crate::leader::{AppState, run_store};
-use crate::leader::log_levels::refused;
+use axum::Json;
+use axum::extract::State;
 
 /// The levels, and what they may name.
 #[derive(Default, serde::Serialize)]

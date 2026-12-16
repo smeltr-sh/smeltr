@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-
+use super::AppState;
 use super::senders::{Buckets, Days, FieldDays, FieldKey, Pending, Rows, Sender, SenderKey};
 use super::store::StoreError;
-use super::AppState;
 use crate::heartbeat::SenderCounts;
 
 /// One fixed retention window. Ordered finest first; [`Tier::next`] is where a bucket goes once it ages out of
@@ -2927,9 +2926,7 @@ pub async fn keep_own_logs(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    
-    
-    
+
     use std::time::Duration;
 
     use super::*;

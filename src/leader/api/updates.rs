@@ -1,14 +1,14 @@
 //! Whether a newer release is out, and whether the leader looks.
 
-use std::time::Duration;
-use axum::Json;
-use axum::extract::State;
 use crate::leader::envelope::{Envelope, Refusal, Settings};
 use crate::leader::store::{Actor, StoredSettings};
-use crate::leader::{AppState, run_store};
 use crate::leader::updates::Checking;
 use crate::leader::updates::TIMEOUT;
 use crate::leader::updates::checking;
+use crate::leader::{AppState, run_store};
+use axum::Json;
+use axum::extract::State;
+use std::time::Duration;
 
 /// `GET /api/settings/updates`.
 pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<Checking>> {

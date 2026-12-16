@@ -18,7 +18,6 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-
 use crate::lookup::store::{self, Pointer};
 
 use super::envelope::Refusal;
@@ -1235,17 +1234,17 @@ pub(crate) async fn forget(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
-    use axum::Json;
-    use axum::extract::State;
-    use crate::leader::api::remote::get_settings;
-    use crate::leader::api::remote::put_settings;
-    use crate::leader::api::remote::Overwrite;
-    use crate::leader::api::remote::PutRemoteSettings;
-    use crate::leader::api::remote::overwrite;
-    use crate::leader::api::remote::post_sync;
     use super::*;
     use crate::format::bytes_text::BytesForm;
+    use crate::leader::api::remote::Overwrite;
+    use crate::leader::api::remote::PutRemoteSettings;
+    use crate::leader::api::remote::get_settings;
+    use crate::leader::api::remote::overwrite;
+    use crate::leader::api::remote::post_sync;
+    use crate::leader::api::remote::put_settings;
     use crate::sync::Mutex;
+    use axum::Json;
+    use axum::extract::State;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;

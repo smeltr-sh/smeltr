@@ -618,7 +618,7 @@ mod tests {
                 tx.send(addr.port()).unwrap();
                 axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                     .unwrap()
-                    .serve(crate::leader::router(state).into_make_service())
+                    .serve(crate::leader::api::ungated_router(state).into_make_service())
                     .await
                     .unwrap();
             });

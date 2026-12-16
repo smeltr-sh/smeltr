@@ -77,24 +77,15 @@ pub mod updates;
 mod upload_pack;
 pub mod warnings;
 
-use crate::core::time::{millis, now_millis};
 use crate::sync::Mutex;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::extract::{Extension, Json, Path, Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-
-use crate::heartbeat::{
-    CaptureInvitation, HeartbeatRequest, HeartbeatResponse, Hold, SecretDelivery, SenderFields, ThreadHeartbeat,
-};
+use crate::heartbeat::{CaptureInvitation, HeartbeatRequest, Hold, SecretDelivery, SenderFields, ThreadHeartbeat};
 use envelope::{Envelope, Refusal};
-use registry::{Registry, ThreadHealth, WorkerFacts, authority_to_hand};
+use registry::{Registry, WorkerFacts};
 use store::{Store, StoreError};
 
 #[derive(Clone)]
@@ -298,98 +289,6 @@ fn kept_versions(
 
 // -- heartbeat ----------------------------------------------------------
 
-/// Records what each thread reported, and the worker process's own `stop_after_unreachable_secs` and running
-/// commit. What to run is `git::DEPLOYED_REF`, which the worker fetches for itself; what a worker *is* running is
-/// the worker's own answer, since one that refused a commit keeps running the one before it and says so here.
-///
-/// The body's `worker_id` has to be the one the token was issued to. A token identifies exactly one worker, so a
-/// heartbeat claiming another is refused rather than recorded: the registry is keyed by `(worker_id, thread_id)` and
-/// never evicts, so accepting a claim would let one credential invent unbounded workers, and report freshness for a
-/// worker that is revoked or gone.
-async fn heartbeat(
-    State(state): State<AppState>,
-    Extension(AuthenticatedWorker(worker_id)): Extension<AuthenticatedWorker>,
-    Extension(kind): Extension<store::WorkerKind>,
-    Json(mut req): Json<HeartbeatRequest>,
-) -> Result<Json<HeartbeatResponse>, Refused> {
-    if req.worker_id != worker_id {
-        return Err((
-            axum::http::StatusCode::FORBIDDEN,
-            format!(
-                "this token belongs to worker {worker_id:?}, but the heartbeat reports {:?}; a worker keeps the id it \
-                 enrolled with",
-                req.worker_id
-            ),
-        ));
-    }
-    // One "now" for the whole request: what buckets every subject-scoped sample lands in (`Registry::record_heartbeat`,
-    // when durable), and, below, the warning catalog's other periodic tick (design doc, Control plane: "recomputed
-    // ... on
-    // every heartbeat") -- reconciling the fact clock while the timing is exact, rather than waiting for someone to
-    // ask for `/api/warnings`, since nothing else has a source of "now" if a fact starts and clears between two reads.
-    let now_ms = now_millis();
-    tracing::trace!(
-        name: "received", target: "heartbeats",
-        worker = %worker_id,
-        group = %req.group_id,
-        threads = req.threads.len(),
-        logs = req.logs.len(),
-        commit = req.commit.as_deref(),
-        stopping = req.stopping,
-        "a worker's heartbeat arrived"
-    );
-    let threads = std::mem::take(&mut req.threads);
-    let group_id = threads.first().map(|t| t.group_id.clone()).unwrap_or_default();
-    let stopping = req.stopping;
-    let directive = state.directives.heard(
-        &worker_id,
-        std::mem::take(&mut req.accepts),
-        req.took.as_deref(),
-        stopping,
-    );
-    record(&state, &mut req, threads, now_ms).await?;
-    // Before the worker is forgotten below, so a stopping ephemeral worker's last progress lands, and settling its
-    // holds does not bring back a worker already forgotten.
-    let holds = settle_holds(&state, &mut req).await?;
-    let (pointer, entitled, sender_fields) = entitled_now(&state, &group_id).await;
-    // The one moment a replaced authority can reach a worker: it asks, over a connection its own token
-    // authenticates and its current authority verified.
-    let authority = authority_to_hand(&state.data_dir, &req.authority_fingerprints, req.takes_authority);
-
-    // An ephemeral worker that says it is stopping is gone, and does not come back as itself. Before anything
-    // below reads the roster, so a rotation does not wait on it.
-    if stopping && kind == store::WorkerKind::Ephemeral {
-        forget::forget(&state, &worker_id).await;
-    }
-    let (captures_for, secrets) = to_run(&state, &worker_id, group_id, entitled, &mut req).await;
-
-    tracing::trace!(
-        name: "answered", target: "heartbeats",
-        worker = %worker_id,
-        holds = holds.len(),
-        deployed = pointer.as_deref(),
-        directive = directive.as_ref().map(|d| format!("{:?} {}", d.action, d.id)),
-        captures = captures_for.len(),
-        secrets = secrets.len(),
-        "the leader answered a worker's heartbeat"
-    );
-    Ok(Json(HeartbeatResponse {
-        holds,
-        deployed: pointer,
-        authority,
-        directive,
-        captures: captures_for
-            .into_iter()
-            .map(|invitation| crate::heartbeat::Invited::Readable(Box::new(invitation)))
-            .collect(),
-        secrets,
-        // Whole on every answer, so a worker that missed a change has it on its next beat.
-        log_levels: state.log_levels.get(),
-        sender_fields,
-        heartbeat_interval_ms: Some(crate::startup_config::leader_heartbeat_interval().as_millis() as u64),
-    }))
-}
-
 /// Why a heartbeat is refused: the status, and a sentence the worker logs.
 type Refused = (axum::http::StatusCode, String);
 
@@ -559,41 +458,6 @@ async fn to_run(
 
 // -- capture --------------------------------------------------------------
 
-/// A worker handing back what it captured. Gated by the same worker token the heartbeat is, and the body's
-/// `worker_id` has to be the one that token was issued to -- otherwise one credential could answer for every worker
-/// in a session and fill a sample with records nobody can attribute.
-///
-/// Read under a grant of the leader's capture memory ([`capture::Captures::read_report`]): a report that finds no
-/// room is answered busy, and the worker offers it again.
-async fn capture_report(
-    State(state): State<AppState>,
-    Extension(AuthenticatedWorker(worker_id)): Extension<AuthenticatedWorker>,
-    body: axum::body::Body,
-) -> Result<axum::http::StatusCode, (axum::http::StatusCode, String)> {
-    let (report, _reading) = state.captures.read_report(body).await.map_err(|refused| {
-        use axum::http::StatusCode;
-        match refused {
-            capture::ReportRefused::Busy => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the leader is reading other capture reports, so this one has to be sent again".to_string(),
-            ),
-            capture::ReportRefused::TooLarge(why) => (StatusCode::PAYLOAD_TOO_LARGE, why),
-            capture::ReportRefused::Unreadable(why) => (StatusCode::BAD_REQUEST, why),
-        }
-    })?;
-    if report.worker_id != worker_id {
-        return Err((
-            axum::http::StatusCode::FORBIDDEN,
-            format!(
-                "this credential is worker {worker_id:?}; it cannot report a capture as {:?}",
-                report.worker_id
-            ),
-        ));
-    }
-    state.captures.record(report);
-    Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
 /// `f` on the blocking pool: where a handler reads git or the store, or compiles, none of which belongs on the
 /// async executor. A panic in `f` is the error it answers with, never a request left hanging.
 pub async fn blocking<T, E>(f: impl FnOnce() -> Result<T, E> + Send + 'static) -> Result<T, E>
@@ -682,74 +546,11 @@ async fn run_store<T: Send + 'static>(
 
 // -- lookup files ------------------------------------------------------------
 
-/// One file of the lookup store, streamed. A worker checks what arrives against the pointer it asked by, so this
-/// serves a name and vouches for nothing.
-async fn lookup_file(State(state): State<AppState>, Path(oid): Path<String>) -> Response {
-    if !crate::lookup::store::is_oid(&oid) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let path = crate::lookup::store::path_of(&git::repo_path(&state.data_dir), &oid);
-    match tokio::fs::File::open(path).await {
-        Ok(file) => axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
 // -- single-worker sources ---------------------------------------------------
 
 /// How many ledger entries one store read takes: small enough that a heartbeat waiting on the store is not held up
 /// for long by a fetch of millions.
 const LEDGER_PAGE: usize = 1000;
-
-/// The ledger of a single-worker source this worker holds, as NDJSON: one [`crate::heartbeat::LedgerEntry`] per
-/// line, in item order. What a worker taking a hold reads before it opens the source. 404 unless the worker holds
-/// it now, in its own group.
-///
-/// Streamed a page at a time. A store error partway ends the body broken rather than short, so the worker sees a
-/// failed fetch and never a smaller ledger.
-async fn ledger(
-    State(state): State<AppState>,
-    Extension(AuthenticatedWorker(worker_id)): Extension<AuthenticatedWorker>,
-    Query(key): Query<crate::heartbeat::SourceKey>,
-) -> Response {
-    let registry = state.registry.clone();
-    let lookup = key.clone();
-    let group = run_store(state.store.clone(), move |store| {
-        let Some(group) = registry.holds.held_in(&worker_id, &lookup) else {
-            return Ok(None);
-        };
-        let holder = store.source_hold(&group, &lookup)?.map(|hold| hold.holder);
-        Ok((holder.as_deref() == Some(worker_id.as_str())).then_some(group))
-    })
-    .await;
-    let group = match group {
-        Ok(Some(group)) => group,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
-    };
-
-    let store = state.store.clone();
-    let body = streamed(move |out| {
-        let mut after: Option<String> = None;
-        loop {
-            let page = store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE).map_err(|e| {
-                if let Some(error) = relog(&LEDGER_UNREADABLE, e.to_string()) {
-                    tracing::warn!(name: "ledger_unreadable", target: "store", %group, source = %key.source, place = %key.place, error, "what a source has already read could not be listed in full, so the worker may read some of it again");
-                }
-                std::io::Error::other(e.to_string())
-            })?;
-            for entry in &page {
-                serde_json::to_writer(&mut *out, entry)?;
-                out.write_all(b"\n")?;
-            }
-            if page.len() < LEDGER_PAGE {
-                return Ok(());
-            }
-            after = page.last().map(|entry| entry.item.clone());
-        }
-    });
-    ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
-}
 
 /// Every `(group, commit)` a live worker reports running. Without the roster no worker counts as revoked, so a
 /// failed read keeps more rather than less.
@@ -923,53 +724,6 @@ pub(crate) const BUILD_HEADER: &str = "smeltr-commit";
 /// The header a worker names its release in beside [`BUILD_HEADER`] (`version::RELEASE`), on a build that is one.
 pub(crate) const RELEASE_HEADER: &str = "smeltr-release";
 
-/// Every git HTTP request, answered by `upload_pack`, which decides what each path is.
-async fn git_http(
-    State(state): State<AppState>,
-    method: axum::http::Method,
-    Path(path): Path<String>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> axum::response::Response {
-    // A worker takes a deployment only from a leader of a compatible build, so no other build is handed one: what
-    // one writes, the other may read differently. The worker keeps running what it has, and the leader reports it
-    // from the worker's heartbeat (`warnings`).
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let asked = header(BUILD_HEADER).unwrap_or("");
-    let asked_release = header(RELEASE_HEADER);
-    if !crate::version::compatible(crate::version::commit(), crate::version::RELEASE, asked, asked_release) {
-        return (
-            axum::http::StatusCode::CONFLICT,
-            format!(
-                "this leader is {}, and deploys to no worker on {}",
-                build_name(crate::version::commit(), crate::version::RELEASE),
-                build_name(asked, asked_release),
-            ),
-        )
-            .into_response();
-    }
-    let repo_path = git::repo_path(&state.data_dir);
-    let protocol = header("git-protocol").map(str::to_string);
-    let query = query.unwrap_or_default();
-    let method = method.to_string();
-    let served =
-        blocking(move || upload_pack::serve(&repo_path, &path, &method, &query, protocol.as_deref(), &body)).await;
-    match served {
-        Ok(answer) => axum::response::Response::builder()
-            .status(axum::http::StatusCode::from_u16(answer.status).unwrap_or(axum::http::StatusCode::OK))
-            .header(axum::http::header::CONTENT_TYPE, answer.content_type)
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .body(axum::body::Body::from(answer.body))
-            .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(error) => {
-            // The worker sees only a 500, so this is the one place the cause is said.
-            tracing::error!(name: "serve_failed", target: "git", error = %error, "a worker's fetch could not be served");
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
 /// A build as people tell it apart: its release when it is one, else its commit.
 fn build_name(commit: &str, release: Option<&str>) -> String {
     match (release.filter(|r| !r.is_empty()), commit) {
@@ -980,71 +734,6 @@ fn build_name(commit: &str, release: Option<&str>) -> String {
 }
 
 // -- worker health status --------------------------------------------------
-
-/// What `GET /api/health` serves: each worker thread's last heartbeat.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HealthResponse {
-    threads: Vec<ThreadHealth>,
-    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on, so
-    /// a page counting silent workers agrees with it.
-    silent_after_ms: u64,
-}
-
-/// The threads heartbeating in the groups `access` views.
-fn health_snapshot(state: &AppState, access: &access::Access) -> HealthResponse {
-    let mut threads = state.registry.snapshot();
-    threads.retain(|t| access.allows(&t.report.group_id, access::Level::Viewer));
-    HealthResponse {
-        threads,
-        silent_after_ms: heartbeat_window().as_millis() as u64,
-    }
-}
-
-/// What `GET /api/system` serves: this leader process's own build, for Admin -> System -> General, and what
-/// that build can do that another build of the same version might not.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SystemInfo {
-    smeltr_version: &'static str,
-    /// The release this build is (`version::RELEASE`); absent on any other build.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release: Option<&'static str>,
-    /// The newest published release, when it is newer than this one (`updates`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) newer_release: Option<updates::Newer>,
-    /// The last look for one: when, and why it failed if it did.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) release_check: Option<updates::Checked>,
-    /// The SASL mechanisms a Kafka client here can select. GSSAPI is in it only where a provider was linked, and a
-    /// form that offered one this build does not carry would be offering a save that is refused.
-    sasl_mechanisms: Vec<&'static str>,
-    /// The librdkafka properties a save refuses, each with why smeltr owns it, so a form refuses the same ones.
-    kafka_reserved: std::collections::BTreeMap<&'static str, &'static str>,
-    /// The librdkafka properties a save refuses beside a connector's own TLS settings, which answer the same question.
-    kafka_tls_props: &'static [&'static str],
-}
-
-/// The gate lets in anyone who views some area, and the registry holds the whole fleet's threads, so this keeps
-/// only those in the groups `access` views.
-async fn health(
-    State(state): State<AppState>,
-    Extension(access): Extension<access::Access>,
-) -> Envelope<HealthResponse> {
-    Envelope::ok(health_snapshot(&state, &access))
-}
-
-async fn system_info(State(state): State<AppState>) -> Envelope<SystemInfo> {
-    Envelope::ok(SystemInfo {
-        smeltr_version: crate::version::VERSION,
-        release: crate::version::RELEASE,
-        newer_release: state.updates.newer(),
-        release_check: state.updates.last_check(),
-        sasl_mechanisms: crate::io::kafka::available_sasl_mechanisms(),
-        kafka_reserved: crate::config_file::RESERVED_KAFKA_PROPS.iter().copied().collect(),
-        kafka_tls_props: crate::config_file::TLS_KAFKA_PROPS,
-    })
-}
 
 // -- warnings ---------------------------------------------------------------
 
@@ -1067,98 +756,11 @@ fn groups_in(data_dir: &std::path::Path, commit: Option<&str>) -> std::collectio
         .collect()
 }
 
-/// `GET /api/warnings`'s query: whether the catalog's info entries come too.
-#[derive(serde::Deserialize)]
-struct WarningsQuery {
-    #[serde(default)]
-    info: bool,
-}
-
-/// The catalog narrowed to what the caller may see ([`warnings::Warning::visible_to`]): the gate let in anyone
-/// viewing somewhere, and the catalog is the whole fleet's.
-async fn list_warnings(
-    State(state): State<AppState>,
-    axum::Extension(access): axum::Extension<access::Access>,
-    Query(query): Query<WarningsQuery>,
-) -> Result<Envelope<WarningList>, Refusal> {
-    let all = match query.info {
-        true => warnings::catalog(&state).await,
-        false => warnings::warnings_snapshot(&state).await,
-    };
-    let all = all.map_err(|e| Refusal::internal(e.to_string()))?;
-    Ok(Envelope::ok(WarningList {
-        warnings: all.into_iter().filter(|w| w.visible_to(&access)).collect(),
-    }))
-}
-
-/// `GET /api/metrics`: the warnings `access` may see, as Prometheus scrapes them (`warnings::as_metrics`), so an
-/// alert manager pages on what the Issues page shows. A scraper comes in as a key account, with its key.
-async fn warning_metrics(State(state): State<AppState>, Extension(access): Extension<access::Access>) -> Response {
-    match warnings::catalog(&state).await {
-        Ok(all) => {
-            let visible: Vec<_> = all.into_iter().filter(|w| w.visible_to(&access)).collect();
-            let text = warnings::as_metrics(&visible);
-            ([(header::CONTENT_TYPE, crate::metrics::exposition::CONTENT_TYPE)], text).into_response()
-        }
-        Err(e) => Refusal::internal(e.to_string()).into_response(),
-    }
-}
-
-#[derive(serde::Serialize)]
-struct WarningList {
-    warnings: Vec<warnings::Warning>,
-}
-
 // -- flow (E2) ----------------------------------------------------------------
 
 /// The longest window any read serves: the longest tier's retention, past which there is nothing left to serve
 /// from.
 pub const MAX_WINDOW_MINUTES: i64 = 30 * 24 * 60;
-
-/// What `GET /api/flow` serves (design doc E2 "Flow over time"): every source's reading against its normal. The
-/// Status page reads its flow chart and table from `GET /api/series`.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FlowResponse {
-    normals: Vec<FlowNormal>,
-}
-
-/// One source's reading against its normal, as rows per second: what the Status page ranks by
-/// how far each source is from its normal.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FlowNormal {
-    group: String,
-    subject_id: String,
-    now: f64,
-    low: f64,
-    high: f64,
-}
-
-impl FlowNormal {
-    /// The source `r` reads at the width a reader is shown (`throughput::Reading::shown`), if one judges it.
-    fn of(r: &throughput::Reading) -> Option<FlowNormal> {
-        if r.sender.is_some() {
-            return None;
-        }
-        let (now, band) = r.shown()?.per_second();
-        Some(FlowNormal {
-            group: r.group.clone(),
-            subject_id: r.source.clone(),
-            now,
-            low: band.low,
-            high: band.high,
-        })
-    }
-}
-
-impl FlowResponse {
-    /// Only the groups `access` holds viewer in.
-    fn visible_to(mut self, access: &access::Access) -> Self {
-        self.normals.retain(|n| access.allows(&n.group, access::Level::Viewer));
-        self
-    }
-}
 
 /// The group label `registry::subject_key` stamps on every series subject.
 const GROUP_LABEL: &str = "group";
@@ -1194,93 +796,7 @@ fn subject_label(subject_key: &str, name: &str) -> Option<String> {
     labels.into_iter().find(|(k, _)| k == name).map(|(_, v)| v)
 }
 
-/// The gate let in anyone viewing somewhere, so the fleet's normals are narrowed to the caller's groups here.
-async fn get_flow(
-    State(state): State<AppState>,
-    axum::Extension(access): axum::Extension<access::Access>,
-) -> Envelope<FlowResponse> {
-    let heartbeat_interval = crate::startup_config::leader_heartbeat_interval();
-    let readings = throughput::readings(&state, now_millis(), heartbeat_interval, false).await;
-    let normals = readings.iter().filter_map(FlowNormal::of).collect();
-    Envelope::ok(FlowResponse { normals }.visible_to(&access))
-}
-
 // -- streams ------------------------------------------------------------------
-
-/// What `GET /api/streams` serves (design doc, Observability: Streams): what the fleet has seen of each source's
-/// streams, summed from every heartbeat of every worker -- the fields each Parser produced on each route, and the
-/// keys of the rows each source received that no route took, each with when it was first and last seen.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamsResponse {
-    pub(crate) parsers: Vec<series::StoredParserShape>,
-    pub(crate) unmatched: Vec<series::StoredUnmatched>,
-}
-
-impl StreamsResponse {
-    /// Only the groups `access` holds viewer in (design doc, user stories P6).
-    fn visible_to(mut self, access: &access::Access) -> Self {
-        self.parsers
-            .retain(|p| access.allows(&p.group_id, access::Level::Viewer));
-        self.unmatched
-            .retain(|u| access.allows(&u.group_id, access::Level::Viewer));
-        self
-    }
-}
-
-/// `GET /api/streams`'s query: how far back a Parser's counts reach, in minutes; by default, every bucket kept.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StreamsQuery {
-    #[serde(default = "max_window_minutes")]
-    window_minutes: i64,
-}
-
-fn max_window_minutes() -> i64 {
-    MAX_WINDOW_MINUTES
-}
-
-async fn get_streams(
-    State(state): State<AppState>,
-    axum::Extension(access): axum::Extension<access::Access>,
-    Query(query): Query<StreamsQuery>,
-) -> Result<Envelope<StreamsResponse>, Refusal> {
-    let since_ms = now_millis() - query.window_minutes.clamp(1, MAX_WINDOW_MINUTES) * 60_000;
-    let registry = state.registry.clone();
-    let data_dir = state.data_dir.clone();
-    let checks = state.deploy_checks.clone();
-    // Off the runtime's threads: a blocking read behind the lock every heartbeat's write takes, and the bundles read
-    // from the tree.
-    let stored = blocking(move || {
-        let Some(store) = registry.series() else {
-            return Ok(series::StoredStreams::default());
-        };
-        let mut stored = store.streams(since_ms)?;
-        stream_conditions(&data_dir, &mut stored.unmatched);
-        // `recent` is what the `StreamUnrouted` warning names: the same rows, read by the same rule.
-        let at = checks.findings(&data_dir);
-        let deployed = deployed_configs(&data_dir, &at.commit, &at.groups);
-        let since = now_millis() - millis(series::DRIFT_WINDOW);
-        let unrouted = store.unrouted_since(since, |group| deployed.get(group).cloned())?;
-        for u in &mut stored.unmatched {
-            let named = unrouted
-                .iter()
-                .find(|s| s.group_id == u.group_id && s.source == u.source);
-            for key in &mut u.keys {
-                key.recent = named.is_some_and(|s| s.keys.contains(&key.key));
-            }
-        }
-        Ok::<_, StoreError>(stored)
-    })
-    .await?;
-    Ok(Envelope::ok(
-        StreamsResponse {
-            parsers: stored.parsers,
-            unmatched: stored.unmatched,
-        }
-        .visible_to(&access),
-    ))
-}
 
 /// Each key's route condition, from its source's kind in the bundle its group is deployed at. A group whose bundle
 /// does not load, and a source it no longer declares, get none: what selects their streams is not known here.
@@ -1307,6 +823,7 @@ fn stream_conditions(data_dir: &std::path::Path, unmatched: &mut [series::Stored
 
 #[cfg(test)]
 mod streamed_tests {
+
     use super::*;
 
     /// A body holds every byte `write` wrote, its last ones too, and an error breaks it off.
@@ -1327,7 +844,9 @@ mod streamed_tests {
 
 #[cfg(test)]
 mod blocking_tests {
+
     use super::*;
+    use axum::http::StatusCode;
 
     #[tokio::test]
     async fn a_panic_on_the_pool_is_the_callers_error() {
@@ -1369,360 +888,11 @@ fn asked_by(actor: Option<axum::Extension<store::Actor>>) -> store::Actor {
     actor.map_or_else(store::Actor::system, |a| a.0)
 }
 
-/// A roster row: the worker, where it stands, and its threads. Never carries the token hash.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkerOut {
-    pub worker_id: String,
-    pub revoked: bool,
-    /// `permanent` or `ephemeral`: what its being gone means, from the enrollment code that brought it in. Absent for
-    /// a worker heartbeating with no roster entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    pub(crate) status: registry::WorkerStatus,
-    /// Its threads in the groups the caller views, by thread id.
-    pub(crate) threads: Vec<ThreadHealth>,
-    /// What it can be asked now: empty unless it is online.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    accepts: Vec<crate::heartbeat::DirectiveAction>,
-    /// What it has been asked and has not yet taken.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    asked: Option<crate::heartbeat::DirectiveAction>,
-}
-
-/// What `GET /api/workers` serves: every worker that has ever enrolled, heartbeating or not, less the ephemeral
-/// workers silent past `workers.ephemeral_forget_after_seconds` and so forgotten, and every worker heartbeating
-/// without a roster entry. A worker is the
-/// caller's when one of its threads heartbeats in a group they view; one that has never heartbeated has named no
-/// group, and only an administrator sees it. A store error is returned, not an empty list.
-async fn worker_list(state: &AppState, access: &access::Access) -> Result<WorkerList, StoreError> {
-    let creds = run_store(state.store.clone(), |s| s.list_worker_credentials()).await?;
-    let health = health_snapshot(state, access);
-    let mut roster: std::collections::BTreeMap<String, Option<store::WorkerCredentialRecord>> =
-        creds.into_iter().map(|c| (c.worker_id.clone(), Some(c))).collect();
-    let mut threads_of: std::collections::HashMap<String, Vec<ThreadHealth>> = std::collections::HashMap::new();
-    for t in health.threads {
-        roster.entry(t.worker_id.clone()).or_default();
-        threads_of.entry(t.worker_id.clone()).or_default().push(t);
-    }
-    let workers = roster
-        .into_iter()
-        .filter_map(|(worker_id, credential)| {
-            let mut threads = threads_of.remove(&worker_id).unwrap_or_default();
-            if threads.is_empty() && !access.is_administrator() {
-                return None;
-            }
-            threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
-            let revoked = credential.as_ref().is_some_and(|c| c.revoked);
-            let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
-            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
-            Some(WorkerOut {
-                accepts: if status == registry::WorkerStatus::Online {
-                    state.directives.accepts(&worker_id)
-                } else {
-                    Vec::new()
-                },
-                asked: state.directives.pending(&worker_id),
-                kind: credential.map(|c| c.kind.as_str().to_string()),
-                revoked,
-                status,
-                threads,
-                worker_id,
-            })
-        })
-        .collect();
-    Ok(WorkerList {
-        workers,
-        silent_after_ms: heartbeat_window().as_millis() as u64,
-    })
-}
-
-async fn list_workers(
-    State(state): State<AppState>,
-    Extension(access): Extension<access::Access>,
-) -> Result<Envelope<WorkerList>, Refusal> {
-    worker_list(&state, &access)
-        .await
-        .map(Envelope::ok)
-        .map_err(|e| Refusal::internal(e.to_string()))
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkerList {
-    workers: Vec<WorkerOut>,
-    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on.
-    silent_after_ms: u64,
-}
-
-/// The worker a presented token was issued to, put on the request by [`require_worker_auth`].
-///
-/// Enrollment binds one token to one `worker_id`, so the token *is* the identity. A handler that records or serves
-/// per-worker state reads it here rather than from the request body, which any holder of any valid token can write.
-#[derive(Clone)]
-struct AuthenticatedWorker(String);
-
-/// `401` unless the request carries a valid, unrevoked worker token; the credential's `worker_id` rides on as
-/// [`AuthenticatedWorker`].
-async fn require_worker_auth(
-    State(state): State<AppState>,
-    mut req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<axum::response::Response, (axum::http::StatusCode, String)> {
-    use axum::http::StatusCode;
-    let token = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string);
-    let Some(token) = token else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "no worker token was sent; send the credential the worker enrolled with".to_string(),
-        ));
-    };
-
-    let token_hash = auth::hash_secret(&token);
-    // Three answers, because a worker acts on each differently. Unknown -- never issued, or its worker forgotten -- is
-    // 401, and a worker holding an enrollment code enrolls again. Revoked is 403, and it stays out. A store that could
-    // not say is neither, and must not read as either.
-    let credential = match run_store(state.store.clone(), move |s| {
-        s.get_worker_credential_by_hash(&token_hash)
-    })
-    .await
-    {
-        Ok(credential) => credential,
-        Err(e) => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("could not read the worker's credential: {e}"),
-            ));
-        }
-    };
-    let Some(credential) = credential else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "this worker token is not known; enroll the worker again".to_string(),
-        ));
-    };
-    if credential.revoked {
-        return Err((StatusCode::FORBIDDEN, "this worker is revoked".to_string()));
-    }
-    // The first request a credential authenticates closes the window in which a retried enrollment may replace
-    // it. Refused rather than let through when that cannot be written down: a credential in use that a retry can
-    // still replace is one a replayed enrollment code could take over.
-    if !credential.used {
-        let token_hash = credential.token_hash.clone();
-        if let Err(e) = run_store(state.store.clone(), move |s| s.mark_credential_used(&token_hash)).await {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("could not record the worker's credential as used: {e}"),
-            ));
-        }
-    }
-    req.extensions_mut().insert(AuthenticatedWorker(credential.worker_id));
-    req.extensions_mut().insert(credential.kind);
-    Ok(next.run(req).await)
-}
-
 // -- wiring -----------------------------------------------------------------
-
-/// Heartbeat, git fetch, lookup files and ledgers, gated by [`require_worker_auth`].
-fn worker_router(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route(
-            "/api/worker/heartbeat",
-            // Stated rather than inherited from axum's default; [`crate::heartbeat::HEARTBEAT_BODY_LIMIT`] says
-            // what it is measured against.
-            post(heartbeat).layer(axum::extract::DefaultBodyLimit::max(
-                crate::heartbeat::HEARTBEAT_BODY_LIMIT,
-            )),
-        )
-        .route("/api/worker/capture-report", post(capture_report))
-        .route("/api/worker/repo/*path", get(git_http).post(git_http))
-        .route("/api/worker/lookup-store/:oid", get(lookup_file))
-        .route("/api/worker/ledger", get(ledger))
-        .route_layer(axum::middleware::from_fn_with_state(state, require_worker_auth))
-}
-
-/// What a worker can reach before it holds anything: the authority it will pin to, and the exchange that buys it
-/// a credential. Neither carries a worker token nor an operator credential.
-///
-/// The authority is given to anybody who asks. A certificate authority is public by construction -- it is what
-/// every client is meant to hold -- and it authorizes nothing on its own. What makes the copy a worker fetches
-/// worth having is the fingerprint in its enrollment code, checked against these bytes, not the secrecy of this route.
-fn enroll_router() -> Router<AppState> {
-    Router::new()
-        .route("/api/worker/enroll", post(api::enrollment_codes::enroll))
-        .route("/api/worker/authority", get(authority))
-}
-
-/// `GET /api/worker/authority`: `ca.pem`, for a worker to pin against and an operator to hand around.
-async fn authority(State(state): State<AppState>) -> Response {
-    // This file's whole purpose is to be pinned. While the socket is still presenting the certificate before the
-    // last one, the disk describes a leader no handshake reaches: a worker that fetched this would pin a root its
-    // very next request refuses, and treat that as permanent.
-    // Asked as one answer: a check that the socket agrees, followed by a separate read, can be told yes and then
-    // hand back a set an upload swapped in underneath -- which is the pinning failure above by another route.
-    let materials = match tls::current_if_agreed(&tls::dir_of(&state.data_dir)) {
-        Ok(materials) => materials,
-        Err(e) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, e.message().to_string()).into_response();
-        }
-    };
-    (
-        [
-            (header::CONTENT_TYPE, "application/x-pem-file"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"smeltr-leader-ca.pem\"",
-            ),
-        ],
-        materials.ca_pem,
-    )
-        .into_response()
-}
-
-/// Operator routes: groups, enrollment codes, revocation, health and the roster. Unauthenticated on its own;
-/// [`compose`] takes this back with whatever gate the caller wrapped around it.
-pub fn admin_router() -> Router<AppState> {
-    Router::new()
-        .route("/api/health", get(health))
-        .route("/api/system", get(system_info))
-        .route("/api/warnings", get(list_warnings))
-        .route("/api/metrics", get(warning_metrics))
-        .route("/api/flow", get(get_flow))
-        .route("/api/series", get(api::query::get_series))
-        .route("/api/series/metrics", get(api::query::get_metrics))
-        .route("/api/streams", get(get_streams))
-        .route("/api/logs", get(api::logs::get_logs))
-        .route(
-            "/api/enrollment-codes",
-            get(api::enrollment_codes::list).post(api::enrollment_codes::mint),
-        )
-        .route(
-            "/api/enrollment-codes/:id",
-            axum::routing::delete(api::enrollment_codes::withdraw),
-        )
-        .route("/api/workers", get(list_workers))
-        .route("/api/workers/:worker_id/revoke", post(api::forget::revoke_worker))
-        .route("/api/workers/:worker_id/restart", post(api::directives::restart_worker))
-        .route("/api/workers/:worker_id/shutdown", post(api::directives::shutdown_worker))
-        .route("/api/workers/:worker_id", delete(api::forget::remove_worker))
-        .route(
-            "/api/settings/workers",
-            get(api::forget::get_settings).put(api::forget::put_settings),
-        )
-        .route(
-            "/api/settings/log-levels",
-            get(api::log_levels::get_settings).put(api::log_levels::put_settings),
-        )
-        .route(
-            "/api/settings/updates",
-            get(api::updates::get_settings).put(api::updates::put_settings),
-        )
-        .route("/api/settings/updates/check", post(api::updates::post_check))
-        .route(
-            "/api/settings/git-remote",
-            get(api::remote::get_settings).put(api::remote::put_settings),
-        )
-        .route("/api/settings/alerts", get(api::alerts::get_settings))
-        .route("/api/settings/alerts/mail", put(api::alerts::put_mail))
-        .route("/api/settings/alerts/channels", put(api::alerts::put_channels))
-        .route("/api/settings/alerts/test", post(api::alerts::post_test))
-        .route("/api/settings/git-remote/sync", post(api::remote::post_sync))
-        .route("/api/branches/:name/overwrite", post(api::remote::overwrite))
-        .route("/api/areas/:area/sources/:id/reset-history", post(api::marks::reset_history))
-        .route("/api/areas/:area/sources/:id/mark", post(api::marks::mark))
-        .route("/api/areas/:area/sources/:id/preset", put(api::marks::put_preset))
-        .route("/api/areas/:area/sources/:id/past", get(api::marks::past))
-        .route("/api/areas/:area/sources/:id/chart", get(api::marks::chart))
-        .route("/api/areas/:area/sources/:id/senders", get(api::senders::get))
-        .route("/api/areas/:area/sources/:id/senders/mark", post(api::marks::mark_sender))
-        .route("/api/areas/:area/sources/:id/senders/past", get(api::marks::past_sender))
-        .route("/api/areas/:area/sources/:id/senders/chart", get(api::marks::chart_sender))
-        .route(
-            "/api/areas/:area/sources/:id/senders/fields",
-            put(api::marks::put_sender_fields),
-        )
-        .route("/api/secrets", get(api::secrets::list_secrets).post(api::secrets::create_secret))
-        .route("/api/secrets/:name", delete(api::secrets::delete_secret))
-        .route("/api/secrets/:name/versions", post(api::secrets::store_secret_value))
-        .route(
-            "/api/secrets/:name/versions/:version",
-            axum::routing::delete(api::secrets::forget_secret_version),
-        )
-        .route("/api/secrets/:name/verify", post(api::secrets::verify_secret))
-        .route("/api/secrets/:name/references", post(api::secrets::point_secret))
-        .route("/api/settings/encryption-key", get(api::secrets::encryption_key))
-        .route(
-            "/api/settings/encryption-key/regenerate",
-            post(api::secrets::regenerate_encryption_key),
-        )
-}
-
-/// Every leader route. `admin` is [`admin_router`], wrapped in the caller's operator gate and any routes that share it.
-/// Worker and enrollment routes never carry that gate: a worker has no operator secret.
-pub fn compose(state: AppState, admin: Router<AppState>) -> Router {
-    worker_router(state.clone())
-        .merge(enroll_router())
-        .merge(admin)
-        .with_state(state)
-}
-
-/// [`compose`] with no operator gate, for the integration tests. Every request is an administrator's, since the
-/// handlers that answer per area read the caller's access the gate would otherwise have set.
-pub fn router(state: AppState) -> Router {
-    compressed(compose(
-        state.clone(),
-        admin_router().layer(axum::Extension(access::Access::Administrator)),
-    ))
-}
-
-/// `app` answering in zstd or gzip to a client that takes either, zstd where it takes both, and taking a request in
-/// zstd, as a worker sends one, or gzip, as the GUI does, on every route. A route's body limit holds the body as
-/// inflated, so a small body cannot become a large one. A zip is already compressed, so it is sent as it is.
-pub fn compressed(app: Router) -> Router {
-    use tower_http::compression::{DefaultPredicate, Predicate, predicate::NotForContentType};
-    let zipped = NotForContentType::const_new("application/zip");
-    app.layer(tower_http::compression::CompressionLayer::new().compress_when(DefaultPredicate::new().and(zipped)))
-        .layer(tower_http::decompression::RequestDecompressionLayer::new())
-}
-
-#[cfg(test)]
-mod compressed_tests {
-    use axum::{body::Body, http::Request, routing::get};
-    use tower_service::Service;
-
-    use super::*;
-
-    async fn encoding(content_type: &'static str, accept: &str) -> Option<String> {
-        let body = "x".repeat(1000);
-        let mut app = compressed(Router::new().route(
-            "/",
-            get(move || async move { ([("content-type", content_type)], body) }),
-        ));
-        let req = Request::get("/")
-            .header("accept-encoding", accept)
-            .body(Body::empty())
-            .unwrap();
-        let res = app.call(req).await.unwrap();
-        (res.headers().get("content-encoding")).map(|v| v.to_str().unwrap().to_string())
-    }
-
-    #[tokio::test]
-    async fn a_zip_is_sent_as_it_is_and_the_rest_in_zstd_where_the_client_takes_it() {
-        // What a current browser offers.
-        let browser = "gzip, deflate, br, zstd";
-        assert_eq!(encoding("application/json", browser).await.as_deref(), Some("zstd"));
-        assert_eq!(encoding("application/json", "gzip").await.as_deref(), Some("gzip"));
-        assert_eq!(encoding("application/zip", browser).await, None);
-    }
-}
 
 #[cfg(test)]
 mod deployed_bundle_tests {
+
     use super::*;
     use warnings::deployed_certificate_tests::{certificate, commit_group, temp_dir};
 
@@ -1890,6 +1060,9 @@ fn test_secret_key(label: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod secrets_delivery_tests {
+    use axum::extract::{Extension, Json, State};
+
+    use crate::leader::api::worker::{AuthenticatedWorker, heartbeat};
     use std::sync::Arc;
 
     use crate::heartbeat::{HeartbeatRequest, ThreadHeartbeat, ThreadKind};
@@ -2174,410 +1347,11 @@ mod secrets_delivery_tests {
 }
 
 #[cfg(test)]
-mod warnings_endpoint_tests {
-    use std::sync::Arc;
-
-    use crate::heartbeat::{MetricSampleDto, MetricValueDto, ThreadHeartbeat, ThreadKind};
-    use store::Store;
-
-    use super::*;
-
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "smeltr-leader-mod-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// `main` deployed with group `id`'s subtree -- every test here heartbeats that group, and without this it
-    /// would also raise `GroupNotDeployed`, which is not what any of them are about.
-    fn deploy_group(data_dir: &std::path::Path, id: &str) {
-        let repo = git::repo_path(data_dir);
-        git::init_bare_repo(&repo).unwrap();
-        git::ensure_main_commit(&repo).unwrap();
-        let parent = git::main_head(&repo).unwrap();
-        let edit = git::FileEdit {
-            path: format!("groups/{id}/system.json"),
-            content: Some(br#"{"version":1}"#.to_vec()),
-        };
-        git::commit_edits(
-            &repo,
-            git::MAIN_BRANCH,
-            &parent,
-            Some(&parent),
-            &[edit],
-            "deploy",
-            &store::Actor::system(),
-        )
-        .unwrap();
-        git::deploy_commit(data_dir, &git::main_head(&repo).unwrap(), &store::Actor::system()).unwrap();
-    }
-
-    fn state(label: &str) -> AppState {
-        let data_dir = temp_dir(label);
-        deploy_group(&data_dir, "g");
-        AppState {
-            store: Arc::new(Store::open(std::path::Path::new(":memory:"), &test_secret_key(label)).unwrap()),
-            registry: Arc::new(Registry::default()),
-            captures: Arc::new(capture::Captures::default()),
-            entitlements: Arc::new(Entitlements::default()),
-            verify_limiter: Arc::new(VerifyLimiter::default()),
-            expiries: Default::default(),
-            throughput: Default::default(),
-            deploy_checks: Default::default(),
-            origin_hosts: Vec::new(),
-            remote: Default::default(),
-            updates: Default::default(),
-            alerts: Default::default(),
-            directives: Default::default(),
-            log_levels: Default::default(),
-            data_dir,
-        }
-    }
-
-    /// A roster the store cannot read is an error, never a fleet with nobody in it: that would show an operator
-    /// a rotation with nothing left to wait for.
-    #[tokio::test]
-    async fn an_unreadable_roster_is_an_error_not_an_empty_fleet() {
-        let dir = temp_dir("roster-unreadable");
-        let db = dir.join("leader.db");
-        let store = Store::open(&db, &dir.join("sealing.key")).unwrap();
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch("DROP TABLE worker_credentials")
-            .unwrap();
-        let state = AppState {
-            store: Arc::new(store),
-            ..state("roster-unreadable")
-        };
-        let read = registry::rotation_workers(&state, "incoming", 0).await;
-        assert!(
-            read.as_ref()
-                .is_err_and(|e| e.starts_with("could not read which workers are enrolled: ")),
-            "{read:?}"
-        );
-    }
-
-    /// `worker`'s one thread, heartbeating in `group`.
-    fn heard_from(state: &AppState, worker: &str, group: &str) {
-        state
-            .registry
-            .record_heartbeat(
-                worker,
-                vec![ThreadHeartbeat {
-                    thread_id: "reader-1".to_string(),
-                    group_id: group.to_string(),
-                    kind: Some(ThreadKind::Reader),
-                    partitions_owned: vec![],
-                    metrics: vec![],
-                }],
-                WorkerFacts::default(),
-                series::Window::default(),
-                0,
-            )
-            .unwrap();
-    }
-
-    /// Two groups' workers, and one that has never heartbeated: a viewer of one group sees its worker alone, in the
-    /// heartbeats and in the roster, and an administrator sees all three.
-    #[tokio::test]
-    async fn a_viewer_sees_only_the_workers_of_the_groups_they_view() {
-        let state = state("workers-by-group");
-        for worker in ["w-pay", "w-search", "w-new"] {
-            run_store(state.store.clone(), move |s| {
-                s.store_worker_credential(worker, &format!("hash-{worker}"))
-            })
-            .await
-            .unwrap();
-        }
-        heard_from(&state, "w-pay", "payments");
-        heard_from(&state, "w-search", "search");
-        let payments = access::Access::Areas([("payments".to_string(), access::Level::Viewer)].into());
-
-        let threads = health(State(state.clone()), Extension(payments.clone()))
-            .await
-            .body
-            .threads;
-        assert_eq!(
-            threads.iter().map(|t| t.worker_id.as_str()).collect::<Vec<_>>(),
-            ["w-pay"]
-        );
-        let ids = |access| {
-            let state = state.clone();
-            async move {
-                let mut ids: Vec<String> = list_workers(State(state), Extension(access))
-                    .await
-                    .unwrap()
-                    .body
-                    .workers
-                    .into_iter()
-                    .map(|w| w.worker_id)
-                    .collect();
-                ids.sort();
-                ids
-            }
-        };
-        assert_eq!(ids(payments).await, ["w-pay"]);
-        assert_eq!(ids(access::Access::Administrator).await, ["w-new", "w-pay", "w-search"]);
-    }
-
-    /// Each worker comes with its own threads and where it stands, and a worker heartbeating with no roster entry is
-    /// listed too.
-    #[tokio::test]
-    async fn the_roster_says_where_each_worker_stands_with_its_threads() {
-        let state = state("roster-status");
-        for worker in ["w-on", "w-new", "w-gone"] {
-            run_store(state.store.clone(), move |s| {
-                s.store_worker_credential(worker, &format!("hash-{worker}"))
-            })
-            .await
-            .unwrap();
-        }
-        run_store(state.store.clone(), |s| s.revoke_worker_credential("w-gone", None))
-            .await
-            .unwrap();
-        heard_from(&state, "w-on", "g");
-        heard_from(&state, "w-gone", "g");
-        heard_from(&state, "w-unlisted", "g");
-
-        let workers = worker_list(&state, &access::Access::Administrator)
-            .await
-            .unwrap()
-            .workers;
-        let seen: Vec<_> = workers
-            .iter()
-            .map(|w| (w.worker_id.as_str(), w.status, w.kind.as_deref(), w.threads.len()))
-            .collect();
-        use registry::WorkerStatus::*;
-        assert_eq!(
-            seen,
-            [
-                ("w-gone", Revoked, Some("permanent"), 1),
-                ("w-new", NeverHeartbeated, Some("permanent"), 0),
-                ("w-on", Online, Some("permanent"), 1),
-                ("w-unlisted", Online, None, 1),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_healthy_registry_and_roster_serve_no_warnings() {
-        let state = state("healthy");
-        state
-            .registry
-            .record_heartbeat(
-                "w1",
-                vec![ThreadHeartbeat {
-                    thread_id: "reader-1".to_string(),
-                    group_id: "g".to_string(),
-                    kind: Some(ThreadKind::Reader),
-                    partitions_owned: vec![],
-                    metrics: vec![],
-                }],
-                WorkerFacts {
-                    smeltr_version: crate::version::VERSION.to_string(),
-                    ..Default::default()
-                },
-                series::Window::default(),
-                0,
-            )
-            .unwrap();
-        assert!(warnings::warnings_snapshot(&state).await.unwrap().is_empty());
-    }
-
-    /// The catalog's warnings come in one order whatever raised them: the catalog's order of conditions, then group,
-    /// then subject.
-    #[tokio::test]
-    async fn the_catalogs_warnings_come_in_catalog_order_then_group_then_subject() {
-        let state = state("catalog-order");
-        for worker in ["w2", "w1", "w3"] {
-            run_store(state.store.clone(), move |s| {
-                s.store_worker_credential(worker, &format!("hash-{worker}"))
-            })
-            .await
-            .unwrap();
-        }
-        heard_from(&state, "w3", "undeployed");
-        let warnings = warnings::catalog(&state).await.unwrap();
-        let keys: Vec<_> = warnings.iter().map(warnings::order).collect();
-        let conditions: std::collections::HashSet<_> = keys.iter().map(|k| k.0).collect();
-        assert!(conditions.len() >= 2, "{keys:?}");
-        assert!(keys.is_sorted(), "{keys:?}");
-    }
-
-    /// The endpoint reads the worker roster from `Store`, not only the registry -- the one entry `health_snapshot`
-    /// cannot produce, since it never touches `Store` at all.
-    #[tokio::test]
-    async fn an_enrolled_worker_with_no_thread_is_reported_by_the_endpoint() {
-        let state = state("enrolled-no-thread");
-        run_store(state.store.clone(), |s| s.store_worker_credential("w1", "hash"))
-            .await
-            .unwrap();
-
-        let warnings = warnings::warnings_snapshot(&state).await.unwrap();
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].subject_id, "w1");
-        assert_eq!(warnings[0].severity, warnings::Severity::Warning);
-    }
-
-    /// A fleet scaled to nothing sends no heartbeat, and its gone ephemeral workers are still forgotten.
-    #[tokio::test]
-    async fn housekeeping_forgets_a_gone_ephemeral_worker() {
-        let mut state = state("roster-forgets");
-        // A leader up long enough to have heard the silence: one just started forgets nobody for it.
-        state.registry =
-            Arc::new(Registry::default().started_at(std::time::Instant::now() - 2 * forget::DEFAULT_FORGET_AFTER));
-        let long_ago = now_millis() - 2 * millis(forget::DEFAULT_FORGET_AFTER);
-        run_store(state.store.clone(), move |s| {
-            s.create_enrollment_code(&store::NewEnrollmentCode {
-                id: "j1".to_string(),
-                code_hash: "h1".to_string(),
-                fingerprint: "fp".to_string(),
-                group_id: "g".to_string(),
-                minted_by: "admin".to_string(),
-                minted_at: long_ago,
-                expires_at: None,
-                max_uses: None,
-                kind: store::WorkerKind::Ephemeral,
-            })?;
-            s.spend_enrollment_code("h1", "pod-1", "t-1", long_ago, "fp", &["fp"])
-                .map(|_| ())
-        })
-        .await
-        .unwrap();
-
-        housekeeping::tick(&state, now_millis()).await;
-        let roster = worker_list(&state, &access::Access::Administrator)
-            .await
-            .unwrap()
-            .workers;
-        assert!(
-            roster.is_empty(),
-            "{:?}",
-            roster.iter().map(|w| &w.worker_id).collect::<Vec<_>>()
-        );
-    }
-
-    /// A viewer is served the warnings of the groups they hold. A worker that has never heartbeated has named no
-    /// group, so only an administrator is told of it.
-    #[tokio::test]
-    async fn a_viewer_is_served_only_the_warnings_of_their_groups() {
-        let state = state("visible-to");
-        state
-            .registry
-            .record_heartbeat(
-                "w1",
-                vec![ThreadHeartbeat {
-                    thread_id: "reader-1".to_string(),
-                    group_id: "g".to_string(),
-                    kind: Some(ThreadKind::Reader),
-                    partitions_owned: vec![],
-                    metrics: vec![MetricSampleDto {
-                        metric: "smeltr_source_blocked_reason".to_string(),
-                        labels: vec![("source".to_string(), "7".to_string())],
-                        value: MetricValueDto::Text("held".to_string()),
-                    }],
-                }],
-                WorkerFacts {
-                    smeltr_version: crate::version::VERSION.to_string(),
-                    ..Default::default()
-                },
-                series::Window::default(),
-                0,
-            )
-            .unwrap();
-        run_store(state.store.clone(), |s| s.store_worker_credential("w2", "hash"))
-            .await
-            .unwrap();
-        let viewer = |group: &str| {
-            access::Access::Areas(std::collections::BTreeMap::from([(
-                group.to_string(),
-                access::Level::Viewer,
-            )]))
-        };
-        let served = |access: access::Access| {
-            let state = state.clone();
-            async move {
-                list_warnings(
-                    State(state),
-                    axum::Extension(access),
-                    Query(WarningsQuery { info: false }),
-                )
-                .await
-                .unwrap()
-                .body
-                .warnings
-                .into_iter()
-                .map(|w| w.subject_id)
-                .collect::<Vec<_>>()
-            }
-        };
-
-        assert_eq!(served(viewer("g")).await, vec!["7"]);
-        assert!(served(viewer("search")).await.is_empty());
-        let mut everything = served(access::Access::Administrator).await;
-        everything.sort();
-        assert_eq!(everything, vec!["7", "w2"]);
-    }
-
-    /// The fact clock lives on the registry, not this function's own stack, so a source blocked across two calls keeps
-    /// the start time from the first -- the endpoint can be polled without resetting what it reports.
-    #[tokio::test]
-    async fn a_sources_start_time_survives_across_polls() {
-        let state = state("source-start-time");
-        let held = ThreadHeartbeat {
-            thread_id: "reader-1".to_string(),
-            group_id: "g".to_string(),
-            kind: Some(ThreadKind::Reader),
-            partitions_owned: vec![],
-            metrics: vec![MetricSampleDto {
-                metric: "smeltr_source_blocked_reason".to_string(),
-                labels: vec![("source".to_string(), "7".to_string())],
-                value: MetricValueDto::Text("held".to_string()),
-            }],
-        };
-        state
-            .registry
-            .record_heartbeat(
-                "w1",
-                vec![held.clone()],
-                WorkerFacts {
-                    smeltr_version: crate::version::VERSION.to_string(),
-                    ..Default::default()
-                },
-                series::Window::default(),
-                0,
-            )
-            .unwrap();
-
-        let first = warnings::warnings_snapshot(&state).await.unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        state
-            .registry
-            .record_heartbeat("w1", vec![held], WorkerFacts::default(), series::Window::default(), 0)
-            .unwrap();
-        let second = warnings::warnings_snapshot(&state).await.unwrap();
-
-        assert_eq!(first.len(), 1);
-        assert!(
-            first[0].since_millis.is_some(),
-            "the warning was not dated by the clock"
-        );
-        assert_eq!(
-            first[0].since_millis, second[0].since_millis,
-            "the same occurrence, not a new one"
-        );
-    }
-}
-
-#[cfg(test)]
 mod authority_delivery_tests {
+
+    use crate::core::time::now_millis;
+    use crate::leader::registry::authority_to_hand;
+
     use super::*;
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
@@ -2728,6 +1502,8 @@ mod authority_delivery_tests {
 
 #[cfg(test)]
 mod worker_lifecycle_tests {
+    use axum::extract::{Path, State};
+
     use super::secrets_delivery_tests::{answer, beat, state};
     use super::*;
     use crate::heartbeat::DirectiveAction;
@@ -2840,6 +1616,9 @@ mod worker_lifecycle_tests {
 
 #[cfg(test)]
 mod single_worker_tests {
+    use crate::leader::api::worker::{AuthenticatedWorker, heartbeat, ledger};
+    use axum::extract::{Extension, Json, Path, Query, State};
+    use axum::http::{StatusCode, header};
     use std::sync::Arc;
 
     use super::secrets_delivery_tests::{beat, state};

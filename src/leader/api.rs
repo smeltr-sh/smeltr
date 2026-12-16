@@ -11,8 +11,8 @@ use crate::leader::{self, AppState};
 pub(crate) mod accounts;
 pub mod acme;
 pub(crate) mod agent_catalog;
-pub(crate) mod alerts;
 pub(crate) mod agents;
+pub(crate) mod alerts;
 pub mod assets;
 pub mod auth;
 pub(crate) mod branch;
@@ -45,8 +45,10 @@ pub(crate) mod schema;
 pub(crate) mod secrets;
 pub(crate) mod senders;
 pub(crate) mod sql;
+pub mod status;
 pub mod test;
 pub(crate) mod updates;
+pub(crate) mod worker;
 pub mod worker_groups;
 
 /// How large a body a signed-in person may send: a bundle edited as JSON, an uploaded file to import or preview, a
@@ -57,7 +59,7 @@ const PEOPLE_BODY_LIMIT: usize = 1 << 30;
 /// Every route the leader serves: the operator routes behind `auth`'s gate, the worker and open routes beside them,
 /// and the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
 pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
-    let stateful = leader::admin_router()
+    let stateful = admin_router()
         .route("/api/map", get(map::get_map))
         .route("/api/map/measurements", get(map::get_map_measurements))
         .route("/api/areas/:area/stats", get(map::get_stats))
@@ -131,7 +133,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
             auth.clone(),
             gate::require_principal,
         ));
-    let routes = leader::compose(state.clone(), stateful);
+    let routes = compose(state.clone(), stateful);
 
     let people = Router::new()
         .route("/api/preview/onboard", post(preview::onboard_propose))
@@ -271,7 +273,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .layer(axum::middleware::from_fn(gate::shape))
         .layer(axum::middleware::from_fn(gate::uncached));
     // Outside `shape`, which reads a refusal's body.
-    leader::compressed(app)
+    compressed(app)
         // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
         .layer(axum::middleware::from_fn(gate::harden))
         .layer(axum::middleware::from_fn(gate::traced))
@@ -297,4 +299,141 @@ async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
         axum::http::StatusCode::NOT_FOUND,
         &format!("no API route at {}", uri.path()),
     )
+}
+
+/// Operator routes: groups, enrollment codes, revocation, health and the roster. Unauthenticated on its own;
+/// [`compose`] takes this back with whatever gate the caller wrapped around it.
+fn admin_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/health", get(status::health))
+        .route("/api/system", get(status::system_info))
+        .route("/api/warnings", get(status::list_warnings))
+        .route("/api/metrics", get(status::warning_metrics))
+        .route("/api/flow", get(status::get_flow))
+        .route("/api/series", get(query::get_series))
+        .route("/api/series/metrics", get(query::get_metrics))
+        .route("/api/streams", get(status::get_streams))
+        .route("/api/logs", get(logs::get_logs))
+        .route(
+            "/api/enrollment-codes",
+            get(enrollment_codes::list).post(enrollment_codes::mint),
+        )
+        .route(
+            "/api/enrollment-codes/:id",
+            axum::routing::delete(enrollment_codes::withdraw),
+        )
+        .route("/api/workers", get(status::list_workers))
+        .route("/api/workers/:worker_id/revoke", post(forget::revoke_worker))
+        .route("/api/workers/:worker_id/restart", post(directives::restart_worker))
+        .route("/api/workers/:worker_id/shutdown", post(directives::shutdown_worker))
+        .route("/api/workers/:worker_id", delete(forget::remove_worker))
+        .route(
+            "/api/settings/workers",
+            get(forget::get_settings).put(forget::put_settings),
+        )
+        .route(
+            "/api/settings/log-levels",
+            get(log_levels::get_settings).put(log_levels::put_settings),
+        )
+        .route(
+            "/api/settings/updates",
+            get(updates::get_settings).put(updates::put_settings),
+        )
+        .route("/api/settings/updates/check", post(updates::post_check))
+        .route(
+            "/api/settings/git-remote",
+            get(remote::get_settings).put(remote::put_settings),
+        )
+        .route("/api/settings/alerts", get(alerts::get_settings))
+        .route("/api/settings/alerts/mail", put(alerts::put_mail))
+        .route("/api/settings/alerts/channels", put(alerts::put_channels))
+        .route("/api/settings/alerts/test", post(alerts::post_test))
+        .route("/api/settings/git-remote/sync", post(remote::post_sync))
+        .route("/api/branches/:name/overwrite", post(remote::overwrite))
+        .route("/api/areas/:area/sources/:id/reset-history", post(marks::reset_history))
+        .route("/api/areas/:area/sources/:id/mark", post(marks::mark))
+        .route("/api/areas/:area/sources/:id/preset", put(marks::put_preset))
+        .route("/api/areas/:area/sources/:id/past", get(marks::past))
+        .route("/api/areas/:area/sources/:id/chart", get(marks::chart))
+        .route("/api/areas/:area/sources/:id/senders", get(senders::get))
+        .route("/api/areas/:area/sources/:id/senders/mark", post(marks::mark_sender))
+        .route("/api/areas/:area/sources/:id/senders/past", get(marks::past_sender))
+        .route("/api/areas/:area/sources/:id/senders/chart", get(marks::chart_sender))
+        .route(
+            "/api/areas/:area/sources/:id/senders/fields",
+            put(marks::put_sender_fields),
+        )
+        .route("/api/secrets", get(secrets::list_secrets).post(secrets::create_secret))
+        .route("/api/secrets/:name", delete(secrets::delete_secret))
+        .route("/api/secrets/:name/versions", post(secrets::store_secret_value))
+        .route(
+            "/api/secrets/:name/versions/:version",
+            axum::routing::delete(secrets::forget_secret_version),
+        )
+        .route("/api/secrets/:name/verify", post(secrets::verify_secret))
+        .route("/api/secrets/:name/references", post(secrets::point_secret))
+        .route("/api/settings/encryption-key", get(secrets::encryption_key))
+        .route(
+            "/api/settings/encryption-key/regenerate",
+            post(secrets::regenerate_encryption_key),
+        )
+}
+
+/// Every leader route. `admin` is [`admin_router`], wrapped in the caller's operator gate and any routes that share it.
+/// Worker and enrollment routes never carry that gate: a worker has no operator secret.
+fn compose(state: AppState, admin: Router<AppState>) -> Router {
+    worker::worker_router(state.clone())
+        .merge(worker::enroll_router())
+        .merge(admin)
+        .with_state(state)
+}
+
+/// [`compose`] with no operator gate, for the integration tests. Every request is an administrator's, since the
+/// handlers that answer per area read the caller's access the gate would otherwise have set.
+pub fn ungated_router(state: AppState) -> Router {
+    compressed(compose(
+        state.clone(),
+        admin_router().layer(axum::Extension(leader::access::Access::Administrator)),
+    ))
+}
+
+/// `app` answering in zstd or gzip to a client that takes either, zstd where it takes both, and taking a request in
+/// zstd, as a worker sends one, or gzip, as the GUI does, on every route. A route's body limit holds the body as
+/// inflated, so a small body cannot become a large one. A zip is already compressed, so it is sent as it is.
+fn compressed(app: Router) -> Router {
+    use tower_http::compression::{DefaultPredicate, Predicate, predicate::NotForContentType};
+    let zipped = NotForContentType::const_new("application/zip");
+    app.layer(tower_http::compression::CompressionLayer::new().compress_when(DefaultPredicate::new().and(zipped)))
+        .layer(tower_http::decompression::RequestDecompressionLayer::new())
+}
+
+#[cfg(test)]
+mod compressed_tests {
+    use axum::{body::Body, http::Request, routing::get};
+    use tower_service::Service;
+
+    use super::*;
+
+    async fn encoding(content_type: &'static str, accept: &str) -> Option<String> {
+        let body = "x".repeat(1000);
+        let mut app = compressed(Router::new().route(
+            "/",
+            get(move || async move { ([("content-type", content_type)], body) }),
+        ));
+        let req = Request::get("/")
+            .header("accept-encoding", accept)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.call(req).await.unwrap();
+        (res.headers().get("content-encoding")).map(|v| v.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_zip_is_sent_as_it_is_and_the_rest_in_zstd_where_the_client_takes_it() {
+        // What a current browser offers.
+        let browser = "gzip, deflate, br, zstd";
+        assert_eq!(encoding("application/json", browser).await.as_deref(), Some("zstd"));
+        assert_eq!(encoding("application/json", "gzip").await.as_deref(), Some("gzip"));
+        assert_eq!(encoding("application/zip", browser).await, None);
+    }
 }

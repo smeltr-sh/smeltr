@@ -1,8 +1,8 @@
 //! Asking one worker to restart or shut down, on its next heartbeat.
 
-use axum::extract::{Path, State};
 use crate::leader::envelope::{Envelope, Refusal};
 use crate::leader::{AppState, accounts, asked_by, heartbeat_window, run_store, store};
+use axum::extract::{Path, State};
 
 /// Asks a heartbeating worker to end its deployment and start it again, on its next heartbeat.
 pub(crate) async fn restart_worker(

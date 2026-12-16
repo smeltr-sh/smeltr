@@ -1,24 +1,24 @@
 //! Where the leader sends warnings, and a test message to see that one arrives.
 
-use std::collections::HashMap;
-use axum::Json;
-use axum::extract::State;
-use serde::{Deserialize, Serialize};
-use crate::leader::envelope::{Envelope, Refusal, Settings};
-use crate::leader::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
-use crate::leader::warnings::{Condition, Section};
-use crate::leader::{AppState, run_store};
 use crate::leader::alerts::Alerts;
 use crate::leader::alerts::Channel;
 use crate::leader::alerts::Failing;
 use crate::leader::alerts::Format;
 use crate::leader::alerts::Kind;
 use crate::leader::alerts::MAIL_PASSWORD_KEY;
-use crate::leader::alerts::{Mail, Tested, test};
 use crate::leader::alerts::check_channel;
 use crate::leader::alerts::check_mail;
 use crate::leader::alerts::secret_key;
 use crate::leader::alerts::tidy;
+use crate::leader::alerts::{Mail, Tested, test};
+use crate::leader::envelope::{Envelope, Refusal, Settings};
+use crate::leader::store::{Actor, SecretSave, Store, StoreError, StoredSettings};
+use crate::leader::warnings::{Condition, Section};
+use crate::leader::{AppState, run_store};
+use axum::Json;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The mail server as the page reads it. The password itself is never sent back.
 #[derive(Debug, Serialize)]

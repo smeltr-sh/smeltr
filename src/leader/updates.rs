@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-
 use super::store::StoredSettings;
 use super::{AppState, run_store};
 use crate::core::time::now_millis;
