@@ -538,7 +538,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 Some(Ok(msg)) => {
                     routes.discard(&msg);
                     rows += 1;
-                    if rows >= crate::worker::deploy::TICK_MAX_ROWS {
+                    if rows >= *crate::worker::deploy::TICK_MAX_ROWS {
                         break (true, None);
                     }
                 }
@@ -554,8 +554,8 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 }
             }
         };
-        if fatal.is_none() && rows < crate::worker::deploy::TICK_MAX_ROWS {
-            let (took, remain) = routes.take_fetched(crate::worker::deploy::TICK_MAX_ROWS - rows);
+        if fatal.is_none() && rows < *crate::worker::deploy::TICK_MAX_ROWS {
+            let (took, remain) = routes.take_fetched(*crate::worker::deploy::TICK_MAX_ROWS - rows);
             rows += took;
             more |= remain;
         }

@@ -548,7 +548,7 @@ pub fn lane(
         Filling {
             fill,
             gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, wake.clone())),
-            max_rows: crate::worker::deploy::TICK_MAX_ROWS,
+            max_rows: *crate::worker::deploy::TICK_MAX_ROWS,
             max_bytes: depth.batch_bytes,
             found: std::sync::atomic::AtomicBool::new(false),
         }

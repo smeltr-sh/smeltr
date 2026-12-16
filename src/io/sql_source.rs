@@ -1923,7 +1923,7 @@ mod tests {
     /// The number of new rows that [`a_commit_of_many_reads_settles_in_time`] reads before one commit.
     const ACKNOWLEDGED_AT_ONCE: i64 = 200_000;
     /// How many rows the reader takes at a time, as the runtime sets it.
-    const READER_ROWS: usize = crate::worker::deploy::TICK_MAX_ROWS;
+    const READER_ROWS: usize = 4000;
     /// A limit far longer than committing [`ACKNOWLEDGED_AT_ONCE`] rows takes, and far shorter than a pass over every
     /// key per key would take.
     const COMMIT_TAKES_AT_MOST: Duration = Duration::from_secs(10);
