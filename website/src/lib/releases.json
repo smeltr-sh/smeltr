@@ -1,6 +1,6 @@
 [
   {
-    "version": "1.4.1",
+    "version": "1.5.0",
     "date": "2026-12-16",
     "summary": "Iceberg and Delta destinations write tables in Google Cloud Storage and Azure Blob Storage, and routes that write records of different types can share one destination when each names its own table.",
     "features": [
@@ -20,7 +20,7 @@
             "prs": [1495]
           },
           {
-            "text": "Credentials that start or end with a space or a line break: 1.4.1 sends them without those, so the service refuses the sign-in. Change the credential.",
+            "text": "Credentials that start or end with a space or a line break: 1.5.0 sends them without those, so the service refuses the sign-in. Change the credential.",
             "prs": [1532]
           }
         ]
