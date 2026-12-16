@@ -2249,6 +2249,9 @@ fn remove(services: &[&str], run: &str) {
             // The Collector keeps nothing. The Event Hubs emulator cannot delete events: it keeps them for its
             // retention, which Microsoft documents as at least an hour.
             "otel-collector" | "event-hubs" => {}
+            // A second node of a cluster: the first node's arm removes what the run made, so these have nothing of
+            // their own to remove.
+            "kafka-2" | "elasticsearch-2" => {}
             other => panic!("no cleanup for {other}: add an arm to `remove`"),
         }
     }
