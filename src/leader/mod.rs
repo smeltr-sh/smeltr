@@ -1554,7 +1554,7 @@ fn worker_router(state: AppState) -> Router<AppState> {
 /// worth having is the fingerprint in its enrollment code, checked against these bytes, not the secrecy of this route.
 fn enroll_router() -> Router<AppState> {
     Router::new()
-        .route("/api/worker/enroll", post(enrollment_codes::enroll))
+        .route("/api/worker/enroll", post(api::enrollment_codes::enroll))
         .route("/api/worker/authority", get(authority))
 }
 
@@ -1599,11 +1599,11 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/logs", get(series::get_logs))
         .route(
             "/api/enrollment-codes",
-            get(enrollment_codes::list).post(enrollment_codes::mint),
+            get(api::enrollment_codes::list).post(api::enrollment_codes::mint),
         )
         .route(
             "/api/enrollment-codes/:id",
-            axum::routing::delete(enrollment_codes::withdraw),
+            axum::routing::delete(api::enrollment_codes::withdraw),
         )
         .route("/api/workers", get(list_workers))
         .route("/api/workers/:worker_id/revoke", post(api::forget::revoke_worker))
@@ -1625,14 +1625,14 @@ pub fn admin_router() -> Router<AppState> {
         .route("/api/settings/updates/check", post(api::updates::post_check))
         .route(
             "/api/settings/git-remote",
-            get(remote::get_settings).put(remote::put_settings),
+            get(api::remote::get_settings).put(api::remote::put_settings),
         )
-        .route("/api/settings/alerts", get(alerts::get_settings))
-        .route("/api/settings/alerts/mail", put(alerts::put_mail))
-        .route("/api/settings/alerts/channels", put(alerts::put_channels))
-        .route("/api/settings/alerts/test", post(alerts::post_test))
-        .route("/api/settings/git-remote/sync", post(remote::post_sync))
-        .route("/api/branches/:name/overwrite", post(remote::overwrite))
+        .route("/api/settings/alerts", get(api::alerts::get_settings))
+        .route("/api/settings/alerts/mail", put(api::alerts::put_mail))
+        .route("/api/settings/alerts/channels", put(api::alerts::put_channels))
+        .route("/api/settings/alerts/test", post(api::alerts::post_test))
+        .route("/api/settings/git-remote/sync", post(api::remote::post_sync))
+        .route("/api/branches/:name/overwrite", post(api::remote::overwrite))
         .route("/api/areas/:area/sources/:id/reset-history", post(api::marks::reset_history))
         .route("/api/areas/:area/sources/:id/mark", post(api::marks::mark))
         .route("/api/areas/:area/sources/:id/preset", put(api::marks::put_preset))

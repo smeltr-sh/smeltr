@@ -38,7 +38,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<LogL
 /// `PUT /api/settings/log-levels`: whole and replacing. Recorded with who set it, in the transaction that sets it,
 /// and kept by the leader at once; a worker keeps it from its next heartbeat.
 ///
-/// `actor` is optional for the reason [`crate::leader::enrollment_codes::mint`]'s is: a router composed without a gate.
+/// `actor` is optional for the reason [`crate::leader::api::enrollment_codes::mint`]'s is: a router composed without a gate.
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,

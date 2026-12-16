@@ -46,7 +46,7 @@ pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Sett
 
 /// `PUT /api/settings/workers`. Recorded with who set it, in the transaction that sets it.
 ///
-/// `actor` is optional for the reason [`crate::leader::enrollment_codes::mint`]'s is: a router composed without a gate.
+/// `actor` is optional for the reason [`crate::leader::api::enrollment_codes::mint`]'s is: a router composed without a gate.
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
