@@ -160,8 +160,30 @@ pub fn init_bare_repo(path: &Path) -> Result<(), GitError> {
     if path.exists() {
         std::fs::remove_dir(path).map_err(|e| GitError::failed(format!("{} is in the way: {e}", path.display())))?;
     }
-    std::fs::rename(&partial, path)
+    // A scanner reading a file inside it holds the rename off on Windows until it lets go.
+    retry_denied(cfg!(windows), || std::fs::rename(&partial, path))
         .map_err(|e| GitError::failed(format!("moving {} into place: {e}", partial.display())))
+}
+
+/// How long a rename refused for a file held open inside it is tried again.
+const RENAME_DENIED_FOR_AT_MOST: Duration = Duration::from_secs(1);
+const RENAME_DENIED_POLL: Duration = Duration::from_millis(10);
+
+/// `rename`'s result, tried again while it is denied, when `retry`, for up to [`RENAME_DENIED_FOR_AT_MOST`].
+fn retry_denied(retry: bool, mut rename: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + RENAME_DENIED_FOR_AT_MOST;
+    loop {
+        match rename() {
+            Err(e)
+                if retry
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(RENAME_DENIED_POLL)
+            }
+            done => return done,
+        }
+    }
 }
 
 fn build_bare_repo(path: &Path) -> Result<(), GitError> {
@@ -4163,6 +4185,21 @@ mod tests {
             files.extend([pack.with_extension("idx"), pack].into_iter().filter(|p| p.exists()));
         }
         files
+    }
+
+    /// A rename denied while something holds a file inside the directory lands once it lets go.
+    #[test]
+    fn a_rename_denied_while_a_file_is_held_lands_once_it_is_let_go() {
+        let mut denied = 3;
+        let renamed = retry_denied(true, || {
+            if denied == 0 {
+                return Ok(());
+            }
+            denied -= 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(renamed.is_ok());
+        assert_eq!(denied, 0);
     }
 
     /// A leader stopped while it created the repository left `HEAD` and no `config` beside it. The next start builds
