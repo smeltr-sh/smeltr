@@ -20,7 +20,6 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/io/stored.rs", "a stored record, read once per request"),
     ("src/io/columns/stored.rs", "a stored record, read once per request"),
     ("src/worker/capture/", "a captured row, at most a capture's bound"),
-    ("src/bin/smeltr/", "the leader's API, one request at a time"),
     ("src/bin/smeltr-demo/", "the demo's preview API, one request at a time"),
     ("src/config_file/", "config, read and written as it changes"),
     ("src/leader/", "the leader's state, store and sign-in"),
