@@ -555,6 +555,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                 // failed one: that waits its own `retry`. The destination recovers once every delivery unit that failed
                 // is delivered.
                 let (mut failures, mut any_delivered) = (false, false);
+                let mut answered = Vec::new();
                 let mut ledger = queue.ledger.lock();
                 done.append(&mut ledger.early);
                 // Nothing waits to go again and no source was refused room since the last look.
@@ -617,6 +618,17 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                     if let (Some(p), Some(paced)) = (&mut ledger.pacer, owed.paced) {
                         p.completed(queue, paced, c.throttled);
                     }
+                    answered.push(owed);
+                }
+                if failures {
+                    cut_off = false;
+                }
+                let failing = failing(&ledger.owed, &again);
+                drop(ledger);
+                // Outside the ledger: finishing works through every row, and each transform thread's hand-over waits
+                // on the ledger. A unit taken out of `owed` is this thread's alone, and what `finish` adds to `again`
+                // is never a retry, so `failing` has the same value before and after `finish`.
+                for owed in answered {
                     finish(
                         queue,
                         metrics,
@@ -626,11 +638,6 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                         &mut again,
                     );
                 }
-                if failures {
-                    cut_off = false;
-                }
-                let failing = failing(&ledger.owed, &again);
-                drop(ledger);
                 if any_delivered {
                     // The destination is up, if not yet for every delivery unit.
                     if failures || failing {
@@ -1210,6 +1217,36 @@ mod tests {
         ledger.unsent(&queue, local);
         assert!(ledger.sending.is_empty() && ledger.owed.is_empty());
         assert_ne!(ledger.begin(10), local, "each send has an id of its own");
+    }
+
+    /// The egress thread finishes an answered delivery unit with the ledger let go, so a transform thread's hand-over
+    /// never waits on finishing's per-row work. The test holds finishing by taking the transform pool's lock, which
+    /// finishing takes to give room back.
+    #[test]
+    fn an_answered_unit_is_finished_with_the_ledger_let_go() {
+        const DEADLINE: Duration = Duration::from_secs(10);
+        const LOOK_EVERY: Duration = Duration::from_millis(5);
+        let destination = Arc::new(crate::fake::AsyncDestination::new());
+        destination.complete_on_send();
+        let queue = Arc::new(Queue::new(100, MemoryBank::new(100).open(100), destination));
+        let finishing = queue.pool.lock();
+        hand_over(&queue, delivery_unit(&queue, 10));
+        let egress = {
+            let queue = Arc::clone(&queue);
+            let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress");
+            std::thread::spawn(move || run(&queue, &metrics, DestId::new(0), "out"))
+        };
+        let deadline = Instant::now() + DEADLINE;
+        while !queue.ledger.try_lock().is_some_and(|l| l.owed.is_empty()) {
+            assert!(
+                Instant::now() < deadline,
+                "the ledger stayed locked while the unit was finished"
+            );
+            std::thread::sleep(LOOK_EVERY);
+        }
+        drop(finishing);
+        queue.close();
+        egress.join().expect("the egress thread ends");
     }
 
     /// A destination that takes everything.
