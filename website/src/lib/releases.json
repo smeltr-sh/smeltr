@@ -31,6 +31,14 @@
           {
             "text": "Schemas offer ECS 9.6.0 in place of 9.5.0.",
             "prs": [1490]
+          },
+          {
+            "text": "An editor adding a sample can now make its source with `+ New source…`, under Source it stands for, without leaving the dialog.",
+            "prs": [1529]
+          },
+          {
+            "text": "A step inside an `if` that reads a field before its branch writes it now gets a warning, because the field is null there.",
+            "prs": [1540]
           }
         ]
       },
@@ -60,6 +68,19 @@
           {
             "text": "When a destination's service refuses its credentials, the error and each refused record now name the secret and version the destination signed in with.",
             "prs": [1532]
+          },
+          {
+            "text": "A field that takes a secret now lists only the secrets whose value suits it. An administrator can add one there with `+ New secret…`, without leaving the form.",
+            "prs": [1529]
+          }
+        ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "A viewer can now see the lists of secrets and certificates, with each one's name, versions and where it is used. Values stay hidden.",
+            "prs": [1534]
           }
         ]
       },
@@ -79,6 +100,15 @@
     ],
     "fixes": [
       {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "The Branches page offers to start a branch only to people who are editors in at least one area. Before, it offered it to a viewer, whose start was refused.",
+            "prs": [1506]
+          }
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
           {
@@ -92,6 +122,15 @@
           {
             "text": "A Prometheus receiver now answers a remote_write 2.0 request with how many samples, histograms and exemplars it received, in the `X-Prometheus-Remote-Write-*-Written` headers. Before, it answered without them.",
             "prs": [1493]
+          }
+        ]
+      },
+      {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "A new route's pipeline picker is disabled until the route has a source, and says to choose a source first. Before, it was enabled with nothing to choose.",
+            "prs": [1505]
           }
         ]
       }
