@@ -6,7 +6,8 @@
 //!   whole tree, so a change to any file can leave a citation naming something that is gone.
 //! - A `src/` file picks its module's unit tests, the integration modules that name its module or share a word of
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
-//!   `src/bin/` picks the binaries' tests and the tests that launch the binary.
+//!   `src/bin/` picks the binaries' tests and the tests that launch the binary; one of `leader::api` picks the tests
+//!   that launch the binary too.
 //! - A `tests/` file picks its integration module or its own test target. One the targets share picks all of them.
 //! - The GUI and its Playwright tests under `tests/gui/` pick the GUI's checks. The site picks its own and the tests
 //!   that hold it to the engine; a site path the GUI or `tools/frontends.json` names runs everything.
@@ -323,7 +324,14 @@ impl Tree {
         if path.ends_with(".rs") && (path.starts_with("src/") || path.starts_with("tests/")) {
             let mut owners = vec![self.owner(path)];
             match &owners[0] {
-                Owner::Unit(m) => owners.extend(self.users(m)),
+                Owner::Unit(m) => {
+                    // The binary is what serves the API, so the tests that launch it test the API too.
+                    let api = m == "leader::api" || m.starts_with("leader::api::");
+                    owners.extend(self.users(m));
+                    if api {
+                        owners.extend(self.readers("CARGO_BIN_EXE_smeltr"));
+                    }
+                }
                 Owner::Bins => owners.extend(self.readers("CARGO_BIN_EXE_smeltr")),
                 _ => {}
             }
@@ -580,6 +588,7 @@ mod tests {
             ("tests/tick-profile.rs", ""),
             ("src/config_file/dto.rs", ""),
             ("src/bin/smeltr.rs", ""),
+            ("src/leader/api/gate.rs", ""),
             (
                 "tests/csv-tests.rs",
                 "use smeltr::format::csv::Parser;\nuse smeltr::io::kafkaesque;\n",
@@ -650,6 +659,16 @@ mod tests {
     fn a_binary_picks_the_tests_that_launch_it() {
         let p = plan(&["src/bin/smeltr.rs"]);
         assert!(p.tests.contains("kind(bin)"));
+        assert!(
+            p.tests
+                .contains("binary_id(=smeltr::integration) & test(/^gate_tests::/)")
+        );
+    }
+
+    #[test]
+    fn the_api_picks_the_tests_that_launch_the_binary() {
+        let p = plan(&["src/leader/api/gate.rs"]);
+        assert!(p.tests.contains("binary_id(=smeltr) & test(/^leader::api::gate::/)"));
         assert!(
             p.tests
                 .contains("binary_id(=smeltr::integration) & test(/^gate_tests::/)")

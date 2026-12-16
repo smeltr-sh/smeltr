@@ -1,0 +1,441 @@
+//! Secrets: storing, verifying, pointing a credential at a secret and forgetting a version, and the key that seals them.
+
+use crate::leader::certificates::{RENEW_NOW, served_entries, served_names};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::secrets::{SecretOut, not_a_certificate, point_secret_references, store_value, users_of};
+use crate::leader::store::StoredSettings;
+use crate::leader::{
+    AppState, accounts, alerts, asked_by, blocking, certificate_versions, deployed_versions, git, run_store,
+    running_deployments, store, tls, warnings,
+};
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CreateSecretRequest {
+    name: String,
+    /// `"worker-local"` or `"leader-stored"`.
+    custody: String,
+    #[serde(default)]
+    description: String,
+    /// Required for leader-stored custody, refused for worker-local.
+    #[serde(default)]
+    value: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SecretValueRequest {
+    value: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifySecretRequest {
+    /// Which version to ask about. An admin checking whether a credential needs rotating usually means the one the
+    /// fleet is running, which is not always the newest.
+    version: i64,
+    candidate: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct VerifySecretResponse {
+    matches: bool,
+}
+
+pub(crate) async fn list_secrets(State(state): State<AppState>) -> Result<Envelope<SecretList>, Refusal> {
+    let data_dir = state.data_dir.clone();
+    let entitlements = state.entitlements.clone();
+    let running = running_deployments(&state).await;
+    // What the catalog shows; a bundle it cannot read leaves the Running column empty rather than the page.
+    let store = state.store.clone();
+    let mut deployed =
+        blocking(move || deployed_versions(&data_dir, &entitlements, &running, &certificate_versions(&store)?))
+            .await
+            .unwrap_or_default();
+    let rows = run_store(state.store, |s| s.list_secrets()).await?;
+    Ok(Envelope::ok(SecretList {
+        secrets: rows
+            .into_iter()
+            // Listed on their own page, and changed only through it.
+            .filter(|r| !r.certificate)
+            .map(|r| {
+                let mut out = SecretOut::from(r);
+                out.deployed = deployed.remove(&out.name).unwrap_or_default();
+                out
+            })
+            .collect(),
+    }))
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct SecretList {
+    secrets: Vec<SecretOut>,
+}
+
+pub(crate) async fn create_secret(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Json(req): Json<CreateSecretRequest>,
+) -> Envelope {
+    let event = accounts::event_for(&asked_by(actor), "secret-create", &req.name, "ok");
+    let Some(custody) = store::Custody::parse(&req.custody) else {
+        return Envelope::refused(Refusal::invalid(format!(
+            "custody {:?} is neither \"worker-local\" nor \"leader-stored\"",
+            req.custody
+        )));
+    };
+    let result = run_store(state.store, move |s| {
+        s.create_secret(&req.name, custody, &req.description, req.value.as_deref(), Some(&event))
+    })
+    .await;
+    match result {
+        Ok(()) => Envelope::done(),
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Where the secrets encryption key stands, as the Secrets page shows it.
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EncryptionKeyOut {
+    /// `absent`, `held`, `missing` or `mismatched` (`store::KeyState`).
+    state: String,
+    /// The key's id, where there is a key file.
+    key_id: Option<String>,
+    path: String,
+    /// Each value whose newest copy the key cannot open.
+    unopenable: Vec<UnopenableOut>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnopenableOut {
+    /// `secret`, `certificate` or `setting`.
+    kind: &'static str,
+    /// A secret's or certificate's name, or a setting's key.
+    name: String,
+    /// What a person calls it: a secret's or certificate's name, or what the setting is.
+    label: String,
+}
+
+impl EncryptionKeyOut {
+    /// `channels` are the alert channels, whose secrets are named for them.
+    fn new(standing: store::KeyStanding, channels: &[alerts::Channel]) -> EncryptionKeyOut {
+        let (state, key_id) = match standing.key {
+            store::KeyState::Absent => ("absent", None),
+            store::KeyState::Held { key_id } => ("held", Some(key_id)),
+            store::KeyState::Missing => ("missing", None),
+            store::KeyState::Mismatched { key_id } => ("mismatched", Some(key_id)),
+        };
+        EncryptionKeyOut {
+            state: state.to_string(),
+            key_id,
+            path: standing.path.display().to_string(),
+            unopenable: standing
+                .unopenable
+                .into_iter()
+                .map(|u| match u {
+                    store::Unopenable::Secret(name) => UnopenableOut {
+                        kind: "secret",
+                        label: name.clone(),
+                        name,
+                    },
+                    store::Unopenable::Certificate(name) => UnopenableOut {
+                        kind: "certificate",
+                        label: name.clone(),
+                        name,
+                    },
+                    store::Unopenable::Setting(name) => UnopenableOut {
+                        kind: "setting",
+                        label: warnings::sealed_setting_place(&name, channels).0.into_owned(),
+                        name,
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(crate) async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKeyOut> {
+    run_store(state.store, |s| {
+        Ok(EncryptionKeyOut::new(
+            s.key_standing()?,
+            &Vec::<alerts::Channel>::read(s)?,
+        ))
+    })
+    .await
+    .into()
+}
+
+pub(crate) async fn regenerate_encryption_key(
+    State(state): State<AppState>,
+    // Inserted by the operator gate: who regenerated it is what its security event says.
+    axum::Extension(actor): axum::Extension<store::Actor>,
+) -> Envelope<EncryptionKeyOut> {
+    let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
+    let regenerated = run_store(state.store, move |s| {
+        let channels = Vec::<alerts::Channel>::read(s)?;
+        Ok(EncryptionKeyOut::new(s.regenerate_key(&event)?, &channels))
+    })
+    .await;
+    if regenerated.is_ok() {
+        RENEW_NOW.notify_one();
+    }
+    regenerated.into()
+}
+
+/// Stores a new value and forgets what retention no longer keeps.
+///
+/// Adding and forgetting are two store calls rather than one, because what may be forgotten depends on what the
+/// fleet is running -- which the store cannot see and this handler can.
+pub(crate) async fn store_secret_value(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(name): Path<String>,
+    Json(req): Json<SecretValueRequest>,
+) -> Envelope {
+    match not_a_certificate(&state, &name).await {
+        Ok(()) => store_value(state, &asked_by(actor), name, req.value, None).await,
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Deleting a credential the fleet runs, or would run once released, would strand the groups that use it, with no way
+/// back: the value is gone. So the one case that cannot be undone is refused, and everything else deletes. The
+/// certificate the leader serves is refused too, whichever route asks: the leader would serve one the list no longer
+/// shows. The leader's own entry is refused always: switching back to it must find it.
+pub(crate) async fn delete_secret(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(name): Path<String>,
+) -> Envelope {
+    let event = accounts::event_for(&asked_by(actor), "secret-delete", &name, "ok");
+    if name == tls::OWN_ENTRY {
+        return Envelope::refused(Refusal::conflict(format!(
+            "this leader renews the certificate {name:?} on its own, so it cannot be deleted"
+        )));
+    }
+    match served_names(&tls::dir_of(&state.data_dir)) {
+        Ok(served) if served.contains(&name) => {
+            return Envelope::refused(Refusal::conflict(format!(
+                "the leader serves {name:?}; choose another certificate under Admin → System → Leader certificate \
+                 first"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) => return Envelope::refused(Refusal::internal(e)),
+    }
+    let users = match users_of(&state, &name).await {
+        Ok(users) => users,
+        Err(e) => return Envelope::refused(Refusal::internal(e)),
+    };
+    if !users.is_empty() {
+        return Envelope::refused(Refusal::conflict(format!(
+            "{name:?} is named by the deployed bundle or by main's head; take the reference out first, or the \
+             workers that run it lose a credential they cannot get back"
+        )));
+    }
+    match run_store(state.store, move |s| s.delete_secret(&name, Some(&event))).await {
+        Ok(true) => Envelope::done(),
+        Ok(false) => Envelope::refused(Refusal::not_found("no such secret")),
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Whether a candidate is the stored value -- what tells an admin a credential still needs rotating without showing
+/// it to them. Every attempt is logged whatever the answer, and the rate is bounded (see [`VerifyLimiter`]).
+pub(crate) async fn verify_secret(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path(name): Path<String>,
+    Json(req): Json<VerifySecretRequest>,
+) -> Result<Envelope<VerifySecretResponse>, Refusal> {
+    if !state.verify_limiter.allow(&name, std::time::Instant::now()) {
+        tracing::warn!(
+            name: "verify_refused", target: "secrets",
+            subject = %name,
+            "refused a secret verification: too many attempts"
+        );
+        return Err(Refusal::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "{name:?} has been asked about {} times in the last {} seconds",
+                crate::leader::throttle::PER_SECRET_VERIFY,
+                crate::leader::throttle::WINDOW.as_secs()
+            ),
+        ));
+    }
+    not_a_certificate(&state, &name).await?;
+    let asked = name.clone();
+    let version = req.version;
+    // Who asked, and what it answered: a run of misses against one secret is someone guessing at it.
+    let (actor, target) = (asked_by(actor), format!("{name} version {version}"));
+    let matches = run_store(state.store, move |s| {
+        let matches = s.verify_secret(&name, version, &req.candidate)?;
+        let answered = if matches { "matched" } else { "did-not-match" };
+        accounts::record(s, &actor, "secret-verify", &target, answered);
+        Ok(matches)
+    })
+    .await?;
+    // Two sites, so an outcome is never folded into its opposite or lost among the other's count.
+    if matches {
+        tracing::info!(name: "verified", target: "secrets", subject = %asked, version, "a secret verification matched");
+    } else {
+        tracing::info!(
+            name: "verify_failed", target: "secrets",
+            subject = %asked,
+            version,
+            "a secret verification did not match"
+        );
+    }
+    Ok(Envelope::ok(VerifySecretResponse { matches }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PointSecretRequest {
+    /// Which version every reference should name. Any the leader holds -- naming an older one is how a credential
+    /// is rolled back, as a reviewed change rather than as a side effect of reverting a commit.
+    pub(crate) version: i64,
+    /// Where the change is drafted. Created off `main` when it does not exist; `main` itself is refused.
+    pub(crate) branch: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PointedSecret {
+    pub(crate) commit: Option<String>,
+    /// What was rewritten, so the page can say the blast radius without opening the diff.
+    pub(crate) files: Vec<String>,
+    pub(crate) groups: Vec<String>,
+    pub(crate) references: usize,
+    /// Whether this call opened the change, or joined one already open on that branch.
+    pub(crate) opened_change: bool,
+}
+
+/// Drafts the change that points a secret's references at one version.
+///
+/// Two steps in one call, because they are useless apart: a commit nobody opened a change over is work sitting on
+/// a branch, and `git::open_change` refuses a branch that changes nothing. A branch that already carries an open
+/// change keeps its own title -- this joins it rather than renaming somebody's work.
+pub(crate) async fn point_secret(
+    State(state): State<AppState>,
+    // Inserted by the operator gate. A person is pointing a bundle at a different credential version, and the
+    // branch and the change this opens are theirs.
+    axum::Extension(actor): axum::Extension<store::Actor>,
+    Path(name): Path<String>,
+    Json(req): Json<PointSecretRequest>,
+) -> Envelope<PointedSecret> {
+    let held = {
+        let wanted = name.clone();
+        let version = req.version;
+        run_store(state.store.clone(), move |s| {
+            Ok(s.list_secrets()?
+                .into_iter()
+                .any(|r| r.name == wanted && r.versions.iter().any(|v| v.version == version)))
+        })
+        .await
+    };
+    // Never write a reference to a value the leader cannot produce: that is a bundle the fleet would refuse.
+    match held {
+        Ok(true) => {}
+        Ok(false) => return Envelope::refused(Refusal::not_found(format!("{name:?} has no version {}", req.version))),
+        Err(e) => return Envelope::refused(e),
+    }
+
+    let data_dir = state.data_dir.clone();
+    let drafted = blocking(move || {
+        let done = point_secret_references(&data_dir, &req.branch, &name, req.version, &actor)?;
+        // Nothing moved, so there is no change to open.
+        if done.commit.is_none() {
+            return Ok((done, false));
+        }
+        let repo = git::repo_path(&data_dir);
+        let already_open = git::read_change(&repo, &req.branch)?.is_some_and(|c| c.state == git::ChangeState::Open);
+        if !already_open {
+            let title = format!("Point {name} at version {}", req.version);
+            let description = format!(
+                "{} reference{} across {}.",
+                done.references,
+                if done.references == 1 { "" } else { "s" },
+                done.groups.join(", ")
+            );
+            git::open_change(&repo, &req.branch, &title, &description, &actor)?;
+        }
+        Ok::<_, Refusal>((done, !already_open))
+    })
+    .await;
+
+    match drafted {
+        Ok((done, opened_change)) => Envelope::ok(PointedSecret {
+            commit: done.commit,
+            files: done.files,
+            groups: done.groups,
+            references: done.references,
+            opened_change,
+        }),
+        Err(e) => Envelope::refused(e),
+    }
+}
+
+/// Forgets one version on purpose -- what answers a leak, rather than waiting for retention to reach it.
+///
+/// Refused while the deployed bundle or `main`'s head quotes that version, for the same reason deleting a whole
+/// secret is: the workers that run it would be left with a credential they cannot get back.
+pub(crate) async fn forget_secret_version(
+    State(state): State<AppState>,
+    actor: Option<axum::Extension<store::Actor>>,
+    Path((name, version)): Path<(String, i64)>,
+) -> Envelope {
+    let target = format!("{name} version {version}");
+    let event = accounts::event_for(&asked_by(actor), "secret-version-forget", &target, "ok");
+    if name == tls::OWN_ENTRY {
+        // Its newest is what a switch back serves, and what the socket presents when the chosen entry cannot be.
+        let store = state.store.clone();
+        match run_store(store, |s| certificate_versions(s).map_err(store::StoreError::failed)).await {
+            Ok(newest) if newest.get(tls::OWN_ENTRY) == Some(&version) => {
+                return Envelope::refused(Refusal::conflict(format!(
+                    "this leader keeps the newest version of its own certificate {name:?}, so v{version} cannot be \
+                     forgotten"
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => return Envelope::refused(e),
+        }
+    }
+    match served_entries(&tls::dir_of(&state.data_dir)) {
+        Ok(served)
+            if served
+                .iter()
+                .any(|entry| entry.name == name && entry.version == version) =>
+        {
+            return Envelope::refused(Refusal::conflict(format!(
+                "the leader serves {name:?} v{version}; choose another certificate under Admin → System → Leader \
+                 certificate first"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) => return Envelope::refused(Refusal::internal(e)),
+    }
+    let users = match users_of(&state, &name).await {
+        Ok(users) => users,
+        Err(e) => return Envelope::refused(Refusal::internal(e)),
+    };
+    if users.iter().any(|(_, v)| *v == version) {
+        return Envelope::refused(Refusal::conflict(format!(
+            "{name:?} v{version} is named by the deployed bundle or by main's head; point it at another version first"
+        )));
+    }
+    match run_store(state.store, move |s| {
+        s.delete_secret_version(&name, version, Some(&event))
+    })
+    .await
+    {
+        Ok(true) => Envelope::done(),
+        Ok(false) => Envelope::refused(Refusal::not_found("no such version")),
+        Err(e) => Envelope::refused(e),
+    }
+}

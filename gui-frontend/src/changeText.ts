@@ -409,7 +409,7 @@ export function changeText(changes: ScopeChange[]): ChangeText {
   const edits = changes.flatMap(editsForScope);
   if (edits.length === 0) {
     // Nothing this function models differs. A branch is refused a change
-    // when it is level with `main` (`branch_api.rs`), so something did
+    // when it is level with `main` (`api/branch.rs`), so something did
     // move: say so plainly rather than naming the wrong thing.
     return { subject: 'Update the configuration', body: '' };
   }

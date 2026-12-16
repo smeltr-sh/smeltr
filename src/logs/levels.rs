@@ -118,9 +118,9 @@ const SERVICES: &[(&str, &str)] = &[
     ("smeltr::io::remote_write", "prometheus"),
     ("smeltr::leader::acme", "acme"),
     ("smeltr::leader::acme_dns", "acme"),
-    ("smeltr::acme_api", "acme"),
+    ("smeltr::leader::api::acme", "acme"),
     ("smeltr::leader::oidc", "oidc"),
-    ("smeltr::oidc_api", "oidc"),
+    ("smeltr::leader::api::oidc", "oidc"),
     ("smeltr::leader::remote", "gitRemote"),
 ];
 

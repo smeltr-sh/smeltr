@@ -278,12 +278,7 @@ pub(crate) fn hold_running(repo_dir: &Path, commit: &str) {
 
 #[cfg(test)]
 mod tests {
-    use crate::worker::tests::git_ok;
-    use crate::worker::tests::head_of;
-    use crate::worker::tests::public_roots;
-    use crate::worker::tests::repo;
-    use crate::worker::tests::silent_leader;
-    use crate::worker::tests::temp_dir;
+    use crate::worker::tests::{git_ok, head_of, public_roots, repo, silent_leader, temp_dir};
 
     use std::sync::Arc;
 
@@ -432,7 +427,9 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 tx.send(addr.port()).unwrap();
-                axum::serve(listener, crate::leader::router(state)).await.unwrap();
+                axum::serve(listener, crate::leader::api::ungated_router(state))
+                    .await
+                    .unwrap();
             });
         });
         let port = rx.recv().expect("leader thread reports its bound port");

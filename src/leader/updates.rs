@@ -7,11 +7,7 @@
 
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::State;
-
-use super::envelope::{Envelope, Refusal, Settings};
-use super::store::{Actor, StoredSettings};
+use super::store::StoredSettings;
 use super::{AppState, run_store};
 use crate::core::time::now_millis;
 
@@ -28,7 +24,7 @@ fn page(release: &str) -> String {
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long one check may take.
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most a list of releases may hold, notes and all.
 const MAX_LIST: usize = 8 * 1024 * 1024;
@@ -60,7 +56,7 @@ pub(crate) struct Checked {
 pub struct Updates {
     state: crate::sync::Mutex<(Option<Newer>, Option<Checked>)>,
     /// Wakes the timer to check at once: the setting turned on, or an administrator asked.
-    wake: tokio::sync::Notify,
+    pub(crate) wake: tokio::sync::Notify,
     /// Told each time a check is recorded.
     checked: tokio::sync::Notify,
 }
@@ -121,7 +117,7 @@ impl Updates {
 
     /// Wake the timer and wait, up to `limit`, for the next check to be recorded. False if no check was recorded in
     /// that time.
-    async fn check_now(&self, limit: Duration) -> bool {
+    pub(crate) async fn check_now(&self, limit: Duration) -> bool {
         let checked = self.checked.notified();
         tokio::pin!(checked);
         // Waiting before the wake, so a check recorded between the two is not missed.
@@ -137,7 +133,7 @@ impl Updates {
 }
 
 /// Whether this leader checks.
-fn checking(store: &super::store::Store) -> Result<bool, super::store::StoreError> {
+pub(crate) fn checking(store: &super::store::Store) -> Result<bool, super::store::StoreError> {
     Ok(Checking::read(store)?.check)
 }
 
@@ -243,7 +239,7 @@ fn newer(release: Core, (own, pre): (Core, Option<&str>)) -> bool {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Checking {
     /// Whether the leader checks for new releases; on until it is turned off.
-    check: bool,
+    pub(crate) check: bool,
 }
 
 impl Default for Checking {
@@ -254,56 +250,6 @@ impl Default for Checking {
 
 impl StoredSettings for Checking {
     const KEY: &'static str = "updates";
-}
-
-/// `GET /api/settings/updates`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<Settings<Checking>> {
-    Envelope::settings(run_store(state.store, Checking::read).await, None)
-}
-
-/// `PUT /api/settings/updates`. Recorded with who set it, in the transaction that sets it; the timer checks at once
-/// when it is turned on.
-pub(crate) async fn put_settings(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<Actor>>,
-    Json(request): Json<Checking>,
-) -> Envelope<Settings<Checking>> {
-    let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let said = if request.check { "on" } else { "off" };
-    let event = super::accounts::event_for(&actor, "update-settings-change", said, "ok");
-    let written = run_store(state.store.clone(), move |s| {
-        s.put_settings(&[request.entry()], Some(&event))?;
-        Ok(request)
-    })
-    .await;
-    state.updates.wake.notify_one();
-    Envelope::settings(written, None)
-}
-
-/// `POST /api/settings/updates/check`: wake the timer to check now, and answer once that check is recorded. If a
-/// check is already under way, it answers the request.
-pub(crate) async fn post_check(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<Actor>>,
-) -> Envelope<Settings<Checking>> {
-    if crate::version::RELEASE.is_none() {
-        return Envelope::refused(Refusal::conflict(
-            "this build is not a release, so it never checks for one",
-        ));
-    }
-    match run_store(state.store.clone(), checking).await {
-        Ok(true) => {}
-        Ok(false) => return Envelope::refused(Refusal::conflict("checking for new releases is off")),
-        Err(e) => return Envelope::refused(Refusal::from(e)),
-    }
-    // The check gives up after TIMEOUT and is recorded as failed; the extra 5s is for recording it in the store.
-    if !state.updates.check_now(TIMEOUT + Duration::from_secs(5)).await {
-        return Envelope::refused(Refusal::conflict("the check did not finish in time"));
-    }
-    // A check that finds nothing new changes no setting, so who asked for it is recorded here.
-    let actor = actor.map_or_else(Actor::system, |a| a.0);
-    super::accounts::record_async(state.store.clone(), &actor, "update-check", "", "ok").await;
-    get_settings(State(state)).await
 }
 
 #[cfg(test)]

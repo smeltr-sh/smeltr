@@ -75,7 +75,7 @@ describe('scopeHue', () => {
 });
 
 describe('defaultHue', () => {
-  /** The leader hands out the same list (`worker_groups_api.rs`). */
+  /** The leader hands out the same list (`api/worker_groups.rs`). */
   it('starts with blue, magenta and teal, and holds twelve distinct hues', () => {
     expect([0, 1, 2].map(defaultHue)).toEqual([240, 330, 180]);
     expect(new Set(Array.from({ length: 12 }, (_, i) => defaultHue(i))).size).toBe(12);

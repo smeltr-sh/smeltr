@@ -8,13 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use axum::extract::{Query, State};
-
-use super::envelope::{Envelope, Refusal};
 use super::series::{Points, RegistryStore, SubjectPoints, Tier, chart_point_ms};
 use super::store::StoreError;
-use super::{AppState, GROUP_LABEL, MAX_WINDOW_MINUTES, access};
-use crate::core::time::now_millis;
+use super::{GROUP_LABEL, MAX_WINDOW_MINUTES};
+use crate::leader::api::query::SeriesQuery;
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -23,37 +20,10 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// How a counter's points are drawn: as a rate, or as what each bar added up to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Draw {
+pub(crate) enum Draw {
     #[default]
     PerSecond,
     Totals,
-}
-
-/// `GET /api/series`'s query.
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SeriesQuery {
-    metric: String,
-    /// `label:value` pairs, comma-separated; a series must match every one.
-    #[serde(default)]
-    filter: String,
-    /// The labels, comma-separated, whose values become the answer's series; if empty, every subject is added into one series.
-    #[serde(default)]
-    by: String,
-    #[serde(default = "default_window_minutes")]
-    window_minutes: i64,
-    #[serde(default)]
-    draw: Draw,
-    /// The reader's offset from UTC, east positive: where its hours and days begin.
-    #[serde(default)]
-    utc_offset_minutes: i64,
-    /// How long before now the window ends: a week, for the line a chart compares itself with.
-    #[serde(default)]
-    ago_minutes: i64,
-}
-
-fn default_window_minutes() -> i64 {
-    60
 }
 
 /// What `GET /api/series` answers.
@@ -128,7 +98,7 @@ fn grid(draw: Draw, window_minutes: i64, offset_ms: i64, end_ms: i64, now_ms: i6
 }
 
 /// The answer to `query` at `now_ms`, from `store`, over the groups `sees` lets in.
-fn answer(
+pub(crate) fn answer(
     store: &RegistryStore,
     query: &SeriesQuery,
     sees: impl Fn(&str) -> bool,
@@ -214,14 +184,14 @@ fn add(into: &mut BTreeMap<i64, f64>, points: &SubjectPoints) {
 /// One metric that can be asked of: whether it counts, and each label with the values its series hold.
 #[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredMetric {
+pub(crate) struct StoredMetric {
     name: String,
     counter: bool,
     labels: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Every metric the store holds a series of in the groups `sees` lets in.
-fn metrics(store: &RegistryStore, sees: impl Fn(&str) -> bool) -> Result<Vec<StoredMetric>, StoreError> {
+pub(crate) fn metrics(store: &RegistryStore, sees: impl Fn(&str) -> bool) -> Result<Vec<StoredMetric>, StoreError> {
     let mut out: BTreeMap<String, StoredMetric> = BTreeMap::new();
     for (name, subject_key, counter) in store.metric_subjects()? {
         let Some(labels) = labels_of(&subject_key) else {
@@ -242,45 +212,9 @@ fn metrics(store: &RegistryStore, sees: impl Fn(&str) -> bool) -> Result<Vec<Sto
     Ok(out.into_values().collect())
 }
 
-/// What `GET /api/series/metrics` answers.
-#[derive(serde::Serialize)]
-pub(crate) struct MetricList {
-    metrics: Vec<StoredMetric>,
-}
-
-/// `GET /api/series`. The gate lets in anyone viewing somewhere; the answer holds only the caller's groups.
-pub(crate) async fn get_series(
-    State(state): State<AppState>,
-    axum::Extension(access): axum::Extension<access::Access>,
-    Query(query): Query<SeriesQuery>,
-) -> Result<Envelope<SeriesAnswer>, Refusal> {
-    let Some(store) = state.registry.series() else {
-        return Err(Refusal::unavailable("this leader keeps no series"));
-    };
-    let sees = |group: &str| access.allows(group, access::Level::Viewer);
-    match answer(store, &query, sees, now_millis()) {
-        Ok(Ok(answer)) => Ok(Envelope::ok(answer)),
-        Ok(Err(why)) => Err(Refusal::bad_request(why)),
-        Err(e) => Err(Refusal::internal(e.to_string())),
-    }
-}
-
-/// `GET /api/series/metrics`.
-pub(crate) async fn get_metrics(
-    State(state): State<AppState>,
-    axum::Extension(access): axum::Extension<access::Access>,
-) -> Result<Envelope<MetricList>, Refusal> {
-    let Some(store) = state.registry.series() else {
-        return Ok(Envelope::ok(MetricList { metrics: Vec::new() }));
-    };
-    let sees = |group: &str| access.allows(group, access::Level::Viewer);
-    metrics(store, sees)
-        .map(|metrics| Envelope::ok(MetricList { metrics }))
-        .map_err(|e| Refusal::internal(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::leader::api::query::SeriesQuery;
     use std::path::Path;
 
     use super::*;

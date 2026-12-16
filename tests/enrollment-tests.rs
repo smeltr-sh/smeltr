@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use crate::harness::wait_for;
 use smeltr::core::time::now_millis;
+use smeltr::leader::AppState;
+use smeltr::leader::api::ungated_router;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
-use smeltr::leader::{AppState, router};
 
 /// Long enough for a worker that was going to enroll to have done so.
 const ENROLLED: Duration = Duration::from_secs(6);
@@ -127,7 +128,7 @@ fn start_leader_tls_following(follow: bool) -> (String, Vec<u8>, std::path::Path
             tx.send(listener.local_addr().unwrap().port()).unwrap();
             axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                 .unwrap()
-                .serve(router(state).into_make_service())
+                .serve(ungated_router(state).into_make_service())
                 .await
                 .unwrap();
         });

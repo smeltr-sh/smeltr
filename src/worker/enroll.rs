@@ -506,11 +506,9 @@ const ENROLL_RETRY_MAX: Duration = Duration::from_secs(10);
 mod tests {
     use crate::worker::fetch::fetch_deployed;
 
-    use crate::worker::tests::install_crypto_provider;
-    use crate::worker::tests::public_roots;
+    use crate::worker::tests::{install_crypto_provider, public_roots};
 
-    use crate::worker::tests::temp_dir;
-    use crate::worker::tests::worker_config;
+    use crate::worker::tests::{temp_dir, worker_config};
 
     use std::sync::Arc;
 
@@ -618,7 +616,7 @@ mod tests {
                 tx.send(addr.port()).unwrap();
                 axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                     .unwrap()
-                    .serve(crate::leader::router(state).into_make_service())
+                    .serve(crate::leader::api::ungated_router(state).into_make_service())
                     .await
                     .unwrap();
             });

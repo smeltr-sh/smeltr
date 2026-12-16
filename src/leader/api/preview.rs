@@ -1,0 +1,1346 @@
+//! What a pipeline, or the routes of an area, make of a sample, and what the editor asks for as a person types: code
+//! laid out, a line breaker's verdict, a pipeline to start from, and a schema read from a file.
+
+use axum::extract::Json;
+
+use crate::config_file;
+use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::preview::{
+    FormatRequest, Formatted, LineBreakerRequest, Preview, PreviewRequest, RoutePreview, RoutePreviewRequest,
+    format_code, line_breaker_verdict, route_run, run_preview, run_route_preview, single_origin_declared_at,
+};
+use crate::leader::{api, blocking_answer};
+
+pub(crate) async fn route_preview(
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
+    axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
+    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Path(area): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
+    Json(body): Json<OverCapture<RoutePreviewRequest>>,
+) -> Envelope<RoutePreview> {
+    let OverCapture { req, capture } = body;
+    let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
+    let given = match capture.map(held).transpose() {
+        Ok(given) => given,
+        Err(message) => return Envelope::refused(Refusal::conflict(message)),
+    };
+    let branch = q.name().to_string();
+    blocking_answer(move || route_preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given))
+        .await
+}
+
+/// The route preview of `req.config` on `branch`, over `given` or else its sample read from that branch. A group's
+/// routes run with `shared/` merged in, as the group runs once deployed: shared's routes route the sample too, and a
+/// group route may read a shared source, call a shared pipeline or read a shared lookup table. `data_dir` explicit, as
+/// for `Reading::open_in`.
+fn route_preview_on(
+    data_dir: &std::path::Path,
+    branch: &str,
+    scope: &str,
+    req: RoutePreviewRequest,
+    given: Option<config_file::SampleDto>,
+) -> Envelope<RoutePreview> {
+    let reading = match api::config::Reading::open_in(data_dir, branch, scope) {
+        Ok(reading) => reading,
+        Err(e) => return Envelope::refused(e),
+    };
+    // A test is compared only over its own sample: over another, its rows are other rows.
+    let locked = (req.test.as_deref())
+        .filter(|_| given.is_none())
+        .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
+        .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline.is_none());
+    match sample_to_run(&reading, given, req.sample.as_deref()) {
+        Ok(Some(mut sample)) => {
+            sample.source = sample.source.or(req.source.clone());
+            let rows_in = sample.table.rows.len();
+            let mut answer = match own_bundle(&req.config).and_then(|own| reading.runnable(own).ok()) {
+                Some(run) => run_route_preview(&run.config, sample, run.declared_at),
+                None => {
+                    let declared_at = single_origin_declared_at(&req.config, &reading.at());
+                    run_route_preview(&req.config, sample, declared_at)
+                }
+            };
+            if answer.succeeded()
+                && let Some(test) = locked
+            {
+                answer.body.verdict = route_run(&answer)
+                    .ok()
+                    .map(|run| config_file::compare(&test, rows_in, &run));
+            }
+            answer
+        }
+        Ok(None) => Envelope::refused(Refusal::invalid("name a sample or a held capture to route")),
+        Err(refusal) => Envelope::refused(refusal),
+    }
+}
+
+/// The sample a preview runs: `given` if there is one, else the sample `id` names on the branch `reading` reads, else
+/// `None`.
+fn sample_to_run(
+    reading: &api::config::Reading,
+    given: Option<config_file::SampleDto>,
+    id: Option<&str>,
+) -> Result<Option<config_file::SampleDto>, Refusal> {
+    match (given, id) {
+        (Some(given), _) => Ok(Some(given)),
+        (None, Some(id)) => match config_file::read_sample(&mut reading.files(), id) {
+            Ok(Some(sample)) => Ok(Some(sample)),
+            Ok(None) => Err(Refusal::not_found(format!("there is no sample {id:?} on this branch"))),
+            Err(e) => Err(Refusal::internal(e.to_string())),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+/// The records of a captured sample, for `/api/preview/onboard`.
+#[derive(serde::Deserialize)]
+pub struct OnboardRequest {
+    records: Vec<crate::io::RecordObject>,
+    /// Every captured record's `__source`, in order, when the caller sends fewer records than it captured: the
+    /// route condition must hold for all of them.
+    #[serde(default)]
+    filed: Option<Vec<serde_json::Value>>,
+}
+
+/// What a captured sample reads as, and the first steps and route condition a pipeline for it would start from
+/// (`leader::onboard`). The records are the caller's own, so nothing here reads a branch.
+pub(crate) async fn onboard_propose(Json(req): Json<OnboardRequest>) -> Envelope<crate::leader::onboard::Proposal> {
+    Envelope::ok(crate::leader::onboard::propose(&req.records, req.filed.as_deref()))
+}
+
+/// Pipeline code laid out in the style, asked when the editor leaves a code field.
+pub(crate) async fn format(Json(req): Json<FormatRequest>) -> Envelope<Formatted> {
+    format_code(req)
+}
+
+/// Whether a save would take a line breaker, asked as it is typed: the save's own check, with no bundle around it.
+pub(crate) async fn line_breaker(Json(req): Json<LineBreakerRequest>) -> Envelope {
+    line_breaker_verdict(req)
+}
+
+/// A preview's request. It may name a capture the leader holds in place of a saved sample.
+#[derive(serde::Deserialize)]
+pub(crate) struct OverCapture<T> {
+    #[serde(flatten)]
+    req: T,
+    /// A finished capture the caller opened, by its session id.
+    #[serde(default)]
+    capture: Option<String>,
+}
+
+pub(crate) async fn preview(
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
+    axum::extract::Extension(actor): axum::extract::Extension<crate::leader::store::Actor>,
+    axum::extract::Extension(access): axum::extract::Extension<crate::leader::access::Access>,
+    axum::extract::Path(area): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
+    Json(body): Json<OverCapture<PreviewRequest>>,
+) -> Envelope<Preview> {
+    let OverCapture { req, capture } = body;
+    let held = |session: String| api::capture::held_for_preview(&state.captures, &access, &actor, &session);
+    let given = match capture.map(held).transpose() {
+        Ok(given) => given,
+        Err(message) => return Preview::failed("sample", vec![ApiError::new(message)], vec![]),
+    };
+    // Reading the branch reads the repository from disk, so it goes off the async executor.
+    let branch = q.name().to_string();
+    blocking_answer(move || preview_on(&crate::startup_config::leader_data_dir(), &branch, &area, req, given)).await
+}
+
+/// A preview of what the editor is looking at on `branch`: its sample and any lookup path in it resolve the same way
+/// a save would, against the bundle on that branch. A group's preview runs with `shared/` merged in, as the group
+/// runs once deployed, so a pipeline calling a shared pipeline or reading a shared lookup table previews rather than
+/// naming it unknown. `data_dir` explicit, as for `Reading::open_in`. `given` runs in place of the request's sample:
+/// what an import hands over, or a capture.
+fn preview_on(
+    data_dir: &std::path::Path,
+    branch: &str,
+    scope: &str,
+    mut req: PreviewRequest,
+    given: Option<config_file::SampleDto>,
+) -> Envelope<Preview> {
+    let reading = match api::config::Reading::open_in(data_dir, branch, scope) {
+        Ok(reading) => reading,
+        Err(e) => return Envelope::refused(e),
+    };
+    // A test is compared only over its own sample: over another, its rows are other rows.
+    req.locked = (req.test.as_deref())
+        .filter(|_| given.is_none())
+        .and_then(|id| config_file::read_test(&mut reading.files(), id).ok().flatten())
+        .filter(|test| Some(&test.sample) == req.sample.as_ref() && test.pipeline == req.pipeline);
+    // An editor with no sample chosen yet previews over none.
+    let sample =
+        sample_to_run(&reading, given, req.sample.as_deref()).map(|sample| sample.map(|s| s.table).unwrap_or_default());
+    match sample {
+        Ok(table) => {
+            with_branch_schemas(&mut req, &reading);
+            let declared_at = merge_shared_into(&mut req, &reading)
+                .unwrap_or_else(|| single_origin_declared_at(&req.config, &reading.at()));
+            run_preview(req, declared_at, &table)
+        }
+        Err(refusal) => Preview::failed("sample", vec![ApiError::new(refusal.message())], vec![]),
+    }
+}
+
+/// A schema imported by a pipeline: `pipeline` of `config` run over the records of `text`, an uploaded file, on
+/// `branch` as a preview runs, and each row it writes a field of the schema `id` (`schema_catalog::from_rows`).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportRequest {
+    /// A single-file `config_file` JSON document: the bundle the importer is in.
+    config: String,
+    /// The importer, by `PipelineDto::id`.
+    pipeline: String,
+    id: String,
+    #[serde(default)]
+    title: String,
+    /// The uploaded file, cut into records by `line_breaker` (`schema_catalog::records_of`).
+    text: String,
+    #[serde(default)]
+    line_breaker: Option<String>,
+}
+
+pub(crate) async fn import_schema(
+    axum::extract::Path(area): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<api::config::BranchQuery>,
+    Json(req): Json<ImportRequest>,
+) -> Envelope<crate::leader::schema_catalog::ReadSchema> {
+    let branch = q.name().to_string();
+    blocking_answer(move || {
+        let records = match crate::leader::schema_catalog::records_of(&req.text, req.line_breaker.as_deref()) {
+            Ok(records) => records,
+            Err(message) => return Envelope::refused(Refusal::invalid(message)),
+        };
+        let preview = preview_on(
+            &crate::startup_config::leader_data_dir(),
+            &branch,
+            &area,
+            PreviewRequest {
+                config: req.config,
+                pipeline: Some(req.pipeline),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Some(config_file::SampleDto {
+                id: req.id.clone(),
+                name: req.title.clone(),
+                source: None,
+                table: crate::heartbeat::CaptureBatch::pasted(records),
+            }),
+        );
+        if !preview.succeeded() {
+            return Envelope::refused(Refusal::all(preview.status, preview.errors));
+        }
+        crate::leader::schema_catalog::from_rows(&req.id, &req.title, &preview.body.rows)
+            .map_err(Refusal::invalid)
+            .into()
+    })
+    .await
+}
+
+/// `req.config` with each schema it names but does not declare taken from `reading`, the area as the branch holds
+/// it. The pipeline editor sends none: a standard's runs to megabytes, and sending it with every preview stalls the
+/// page that builds the request. A schema the config declares wins over the branch's.
+fn with_branch_schemas(req: &mut PreviewRequest, reading: &api::config::Reading) {
+    let Ok(mut file) = serde_json::from_str::<config_file::FileConfig>(&req.config) else {
+        return;
+    };
+    let declared: std::collections::HashSet<&str> = file.schemas.iter().map(|s| s.id.as_str()).collect();
+    let missing: std::collections::HashSet<String> = (file.pipelines.iter().flat_map(|p| &p.produces))
+        .filter(|id| !declared.contains(id.as_str()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let branch = reading.raw().file.schemas;
+    file.schemas
+        .extend(branch.into_iter().filter(|s| missing.contains(&s.id)));
+    if let Ok(config) = serde_json::to_string(&file) {
+        req.config = config;
+    }
+}
+
+/// Rewrites `req.config`, a scope's own bundle, into that bundle as it runs ([`api::config::Reading::runnable`]), and
+/// returns where each table in it resolves. For a config that does not parse, a group with no pipelines of its own,
+/// or a `shared/` that cannot be read, it returns `None` and leaves `req.config` as it was; `run_preview` reports a
+/// config that does not parse.
+fn merge_shared_into(req: &mut PreviewRequest, reading: &api::config::Reading) -> Option<config_file::DeclaredAt> {
+    let own = own_bundle(&req.config)?;
+    // Shared's pipelines come first in the merge, so the default -- the first pipeline -- is pinned to the group's
+    // own first before the merge would change which one that is. A group with none previews unmerged, and says so.
+    if req.pipeline.is_none() {
+        req.pipeline = Some(own.file.pipelines.first()?.id.clone());
+    }
+    let run = reading.runnable(own).ok()?;
+    req.config = run.config;
+    Some(run.declared_at)
+}
+
+/// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
+fn own_bundle(config: &str) -> Option<config_file::RawBundle> {
+    Some(config_file::RawBundle::current(serde_json::from_str(config).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::pretty::Kind;
+
+    fn column(name: &str, ty: &str) -> crate::heartbeat::CaptureColumn {
+        crate::heartbeat::CaptureColumn {
+            name: name.to_string(),
+            ty: ty.to_string(),
+        }
+    }
+
+    /// The table a capture under `columns` holds of `records`, each cell its record's value at the column's name. With
+    /// no columns it is the table of a paste.
+    fn table(
+        columns: &[crate::heartbeat::CaptureColumn],
+        records: Vec<crate::io::RecordObject>,
+    ) -> crate::heartbeat::CaptureBatch {
+        if columns.is_empty() {
+            return crate::heartbeat::CaptureBatch::pasted(records);
+        }
+        let cell = |record, name| crate::io::value_at(record, name).cloned().unwrap_or_default();
+        let rows = (records.iter())
+            .map(|record| crate::heartbeat::CapturedRow {
+                values: columns.iter().map(|c| cell(record, &c.name)).collect(),
+                ..Default::default()
+            })
+            .collect();
+        crate::heartbeat::CaptureBatch {
+            columns: columns.to_vec(),
+            rows,
+        }
+    }
+
+    /// Two captured rows: `id` and `user.name` with their offsets, the second's `id` and `user.name` failed.
+    fn captured() -> crate::heartbeat::CaptureBatch {
+        let columns = [
+            column("id", "i64"),
+            column("user.name", "str"),
+            column("__source.offset", "i64"),
+        ];
+        let mut held = table(
+            &columns,
+            serde_json::from_value(serde_json::json!([
+                {"id": 1, "user": {"name": "ann"}, "__source": {"offset": 7}},
+                {"id": "1", "user": {"name": "bo"}, "__source": {"offset": 8}},
+            ]))
+            .unwrap(),
+        );
+        held.rows[1].failed = vec![0, 1];
+        held
+    }
+
+    /// A captured sample reads by the columns it was captured under: each value typed, and a value its row lists as
+    /// failed fails again, as the source spelled it, though its type would take that text.
+    #[test]
+    fn a_captured_sample_reads_by_its_own_columns() {
+        let held = captured();
+        let meta = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
+        let read = crate::leader::preview::read_sample(&meta, &held).unwrap().records;
+        let chunk = &read[1].chunk;
+        assert_eq!(chunk.failed(), &[(1, 0, "1".to_string()), (1, 1, "bo".to_string())]);
+        assert_eq!(
+            meta.record_object(&read[0]),
+            *serde_json::json!({"id": 1, "user": {"name": "ann"}, "__source": {"offset": 7}})
+                .as_object()
+                .unwrap()
+        );
+    }
+
+    /// A sample's internal fields -- where a record was read from, why a block held it, how it was captured -- are its
+    /// fields like any other: a pipeline previewed over the sample reads them. A route preview reads the record as its
+    /// live source sets it, the record's own fields alone.
+    #[test]
+    fn a_sample_s_internal_fields_are_read_as_any_field() {
+        let mut held = captured();
+        held.columns
+            .push(column(crate::worker::capture::rows::EXCEPTION_MESSAGE, "str"));
+        held.columns.push(column("__capture.group", "str"));
+        for row in &mut held.rows {
+            row.values.extend(["matched no route".into(), "west".into()]);
+        }
+        let own = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
+        let read = crate::leader::preview::read_sample(&own, &held).unwrap();
+        let object = own.record_object(&read.records[0]);
+        assert_eq!(
+            object["__exception"],
+            serde_json::json!({"message": "matched no route"})
+        );
+        assert_eq!(object["__capture"], serde_json::json!({"group": "west"}));
+
+        let live = crate::plan::fields::SourceMeta::KAFKA
+            .declaring(vec![
+                ("id".into(), crate::core::column::DataType::I64),
+                ("user.name".into(), crate::core::column::DataType::Str),
+            ])
+            .unwrap();
+        let read = crate::leader::preview::read_sample(&live, &held).unwrap();
+        assert_eq!(
+            live.record_object(&read.records[0]),
+            *serde_json::json!({"id": 1, "user": {"name": "ann"}})
+                .as_object()
+                .unwrap()
+        );
+    }
+
+    /// A sample read under a source takes each field the source declares from the column that holds it: a value
+    /// under the type declared now, a failed cell still failed, a field no column holds read as null, and a column
+    /// the source declares no field for left out.
+    #[test]
+    fn a_sample_reads_as_its_source_declares_now() {
+        let held = captured();
+        let read_as = |declared: Vec<(String, crate::core::column::DataType)>| {
+            let now = crate::plan::fields::SourceMeta::KAFKA.declaring(declared).unwrap();
+            let read = crate::leader::preview::read_sample(&now, &held).unwrap().records;
+            let failed = read[0].chunk.failed().to_vec();
+            let rows: Vec<_> = (read.iter())
+                .map(|r| serde_json::Value::Object(now.record_object(r)))
+                .collect();
+            (rows, failed)
+        };
+        use crate::core::column::DataType;
+        let (rows, failed) = read_as(vec![("id".into(), DataType::Str), ("region".into(), DataType::Str)]);
+        assert_eq!(
+            rows[0],
+            serde_json::json!({"id": "1"}),
+            "a number reads as its text under str"
+        );
+        assert_eq!(failed, [(1, 0, "1".to_string())]);
+
+        // A sample captured with an object's leaves as columns reads as one value where the source now declares the
+        // object as one value.
+        let (rows, failed) = read_as(vec![("user".into(), DataType::Variant)]);
+        assert_eq!(rows[0], serde_json::json!({"user": {"name": "ann"}}));
+        assert_eq!(failed, []);
+
+        // A field under a column's value reads from inside it, and fails with that value where it is no object.
+        let (rows, failed) = read_as(vec![
+            ("id.high".into(), DataType::I64),
+            ("user.name".into(), DataType::Str),
+        ]);
+        assert_eq!(rows[0], serde_json::json!({"user": {"name": "ann"}}));
+        assert_eq!(
+            failed,
+            [
+                (0, 0, "1".to_string()),
+                (1, 0, "1".to_string()),
+                (1, 1, "bo".to_string())
+            ]
+        );
+    }
+
+    /// A capture keeps the payload as read and the text its source decoded: a Latin-1 `café` previews as `café`, its
+    /// `__source.bytes` still `caf\xe9`.
+    #[test]
+    fn a_captured_byte_record_previews_with_the_text_its_source_decoded() {
+        let held = table(
+            &[column("_raw", "str"), column("__source.bytes", "bytes")],
+            serde_json::from_value(serde_json::json!([{"_raw": "caf\u{e9}", "__source": {"bytes": "Y2Fm6Q=="}}]))
+                .unwrap(),
+        );
+        let meta = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
+        let read = crate::leader::preview::read_sample(&meta, &held).unwrap();
+        assert_eq!(read.texts, ["caf\u{e9}"]);
+        assert_eq!(bytes_of(&read.records[0]), b"caf\xe9");
+    }
+
+    /// A capture from a source that decodes none has `__source` columns alone; it previews with no `_raw`, and its
+    /// `__source.bytes` is a column like any other.
+    #[test]
+    fn a_sample_captured_with_no_raw_reads_its_bytes() {
+        let held = table(
+            &[column("__source.offset", "i64"), column("__source.bytes", "bytes")],
+            serde_json::from_value(serde_json::json!([{"__source": {"offset": 7, "bytes": "Y2Fm6Q=="}}])).unwrap(),
+        );
+        let meta = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
+        assert_eq!(meta.field_type("_raw"), None);
+        let read = crate::leader::preview::read_sample(&meta, &held).unwrap();
+        assert_eq!(bytes_of(&read.records[0]), b"caf\xe9");
+    }
+
+    /// The `__source.bytes` a sample's record holds, read back from its column, the second.
+    fn bytes_of(record: &crate::io::SourceRecord) -> Vec<u8> {
+        record.chunk.column(1).var().unwrap().get(record.row as usize).to_vec()
+    }
+
+    /// A sample captured at a destination previews as its source's records, each starting with the `__destination`
+    /// it was sent with: a pipeline that sets none keeps it, and one that sets it replaces it.
+    #[test]
+    fn a_sample_captured_at_a_destination_previews_under_its_source() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],
+            "pipelines":[{"id":"p","name":"p","steps":[{"id":"c","type":"code",
+                "body":"doubled = n * 2; seen = __destination.route; __destination.id = \"d2\"; id = __destination.id;"}]}]}"#;
+        let records: Vec<crate::io::RecordObject> = serde_json::from_value(serde_json::json!([{
+            "n": 2, "__source": {"topic": "t"},
+            "__destination": {"route": "orders", "id": "d1"},
+        }]))
+        .unwrap();
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config.to_string(),
+                pipeline: None,
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(
+                &[
+                    column("n", "i64"),
+                    column("__source.topic", "str"),
+                    column("__destination.route", "str"),
+                    column("__destination.id", "str"),
+                ],
+                records,
+            ),
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            previewed.rows[0].json,
+            Some(serde_json::json!({"n": 2, "doubled": 4, "seen": "orders", "id": "d2"}))
+        );
+    }
+
+    /// With attribution, each row says which steps changed each of its fields, in the order they ran, and which step
+    /// dropped it: a step in an `if` branch the row did not take changed nothing on it, and a dropped row has no fields.
+    #[test]
+    fn attribution_names_the_steps_that_changed_each_field_and_dropped_each_row() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],
+            "pipelines":[{"id":"p","name":"p","steps":[
+                {"id":"set","type":"code","body":"a = n * 2; b = 1;"},
+                {"id":"big","type":"if","condition":"n > 1",
+                    "then":[{"id":"bump","type":"code","body":"a = a + 1;"}],
+                    "else":[{"id":"gone","type":"drop","condition":"true"}]},
+                {"id":"trim","type":"code","body":"delete(b);"}]}]}"#;
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config.to_string(),
+                pipeline: None,
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: true,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(
+                &[column("n", "i64")],
+                serde_json::from_value(serde_json::json!([{"n": 2}, {"n": 1}])).unwrap(),
+            ),
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        let steps = |row: usize| serde_json::to_value(&previewed.rows[row].steps).unwrap();
+        assert_eq!(steps(0), serde_json::json!({"a": ["set", "bump"]}));
+        assert_eq!(previewed.rows[0].dropped_by, None);
+        assert_eq!(steps(1), serde_json::Value::Null);
+        assert_eq!(previewed.rows[1].dropped_by.as_deref(), Some("gone"));
+    }
+
+    /// A called pipeline's steps are the call's doing, its exceptions included, and a write to an object's field is a
+    /// change to that field.
+    #[test]
+    fn attribution_names_a_call_for_what_its_pipeline_changed() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],
+            "pipelines":[
+                {"id":"p","name":"p","steps":[
+                    {"id":"use_q","type":"call","pipeline":"q"},
+                    {"id":"nest","type":"code","body":"o.x = n; o.y = 2;"},
+                    {"id":"again","type":"code","body":"o.x = n + 1;"}]},
+                {"id":"q","name":"q","steps":[{"id":"inner","type":"code","body":"c = 1; z = 1 / 0;"}]}]}"#;
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config.to_string(),
+                pipeline: Some("p".to_string()),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: true,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(
+                &[column("n", "i64")],
+                serde_json::from_value(serde_json::json!([{"n": 2}])).unwrap(),
+            ),
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            serde_json::to_value(&previewed.rows[0].steps).unwrap(),
+            serde_json::json!({"c": ["use_q"], "o.x": ["nest", "again"], "o.y": ["nest"]})
+        );
+        assert_eq!(previewed.rows[0].exceptions[0].step.as_deref(), Some("use_q"));
+    }
+
+    /// An exception names the step that raised it.
+    #[test]
+    fn an_exception_names_its_step() {
+        let previewed = preview_of(r#"[{"_raw": "x"}]"#, "y = 1 / 0;");
+        assert_eq!(previewed.rows[0].exceptions[0].step.as_deref(), Some("c"));
+    }
+
+    /// A pasted sample reads as `_raw` text.
+    #[test]
+    fn a_pasted_sample_reads_as_raw_text() {
+        let held = table(&[], vec![crate::io::raw_object("a line")]);
+        let meta = crate::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
+        let read = crate::leader::preview::read_sample(&meta, &held).unwrap().records;
+        assert_eq!(read[0].bytes(), Some(&b"a line"[..]));
+    }
+
+    fn preview_of(records: &str, code: &str) -> super::Envelope<super::Preview> {
+        preview_over(&[], records, code)
+    }
+
+    fn preview_over(
+        columns: &[crate::heartbeat::CaptureColumn],
+        records: &str,
+        code: &str,
+    ) -> super::Envelope<super::Preview> {
+        let config = format!(
+            r#"{{"version":1,"sources":[],"destinations":[],"routes":[],
+                "pipelines":[{{"id":"p","name":"p","steps":[{{"id":"c","type":"code","body":{code:?}}}]}}]}}"#
+        );
+        super::run_preview(
+            super::PreviewRequest {
+                config,
+                pipeline: None,
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(columns, serde_json::from_str(records).unwrap()),
+        )
+    }
+
+    fn filtered(code: &str, records: &str, filter: &str) -> super::Envelope<super::Preview> {
+        let config = format!(
+            r#"{{"version":1,"sources":[],"destinations":[],"routes":[],
+                "pipelines":[{{"id":"p","name":"p","steps":[{{"id":"c","type":"code","body":{code:?}}}]}}]}}"#
+        );
+        super::run_preview(
+            super::PreviewRequest {
+                config,
+                pipeline: None,
+                sample: None,
+                show_internal: false,
+                filter: Some(filter.to_string()),
+                attribution: false,
+                as_sample: None,
+                dictionary: true,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(&[], serde_json::from_str(records).unwrap()),
+        )
+    }
+
+    /// A filter keeps the rows it is true for, and says how many there were. The dictionary is still of every row.
+    #[test]
+    fn a_preview_filter_keeps_the_rows_it_is_true_for() {
+        let records = r#"[{"_raw":"a"},{"_raw":"b"},{"_raw":"c"}]"#;
+        let previewed = filtered(r#"x = _raw; if (_raw == "a") { y = 1; }"#, records, r#"x != "b""#);
+        assert!(previewed.succeeded(), "{:?}", previewed.errors);
+        let kept: Vec<u32> = previewed.rows.iter().map(|r| r.row).collect();
+        assert_eq!(kept, [0, 2]);
+        assert_eq!(previewed.unfiltered, Some(3));
+        let sampled = &previewed.dictionary.as_ref().unwrap().sampled.as_ref().unwrap().fields;
+        assert!(sampled.iter().any(|(name, _)| name == "y"), "{sampled:?}");
+    }
+
+    /// A preview asked for a test compares every row against it, the rows its filter hides and the `__` fields it does
+    /// not show too, and marks each row that differs.
+    #[test]
+    fn a_preview_compares_every_row_with_its_test() {
+        use crate::config_file;
+        let config = |code: &str| {
+            format!(
+                r#"{{"version":1,"sources":[],"destinations":[],"routes":[],
+                "pipelines":[{{"id":"p","name":"p","steps":[{{"id":"c","type":"code","body":{code:?}}}]}}]}}"#
+            )
+        };
+        let records = table(
+            &[],
+            serde_json::from_str(r#"[{"_raw":"a"},{"_raw":"b"},{"_raw":"c"}]"#).unwrap(),
+        );
+        let run = crate::leader::preview::run_pipeline_actual(
+            "p",
+            &config("x = _raw; __k = 1;"),
+            Default::default(),
+            &records,
+        )
+        .unwrap();
+        let lock = config_file::Lock {
+            name: "t".to_string(),
+            pipeline: Some("p".to_string()),
+            sample: "s".to_string(),
+            fields: Some(vec!["x".to_string(), "__k".to_string()]),
+            rows: None,
+        };
+        let locked = lock.locked(3, &run);
+        let test = lock.test("t".to_string(), locked);
+
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config(r#"x = _raw; if (_raw != "a") { __k = 2; } else { __k = 1; }"#),
+                pipeline: Some("p".to_string()),
+                sample: Some("s".to_string()),
+                show_internal: false,
+                filter: Some(r#"x != "c""#.to_string()),
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: Some("t".to_string()),
+                locked: Some(test),
+            },
+            Default::default(),
+            &records,
+        );
+        assert!(previewed.succeeded(), "{:?}", previewed.errors);
+        let verdict = previewed.verdict.as_ref().expect("a verdict");
+        let rows: Vec<usize> = verdict.differences.iter().map(|d| d.row).collect();
+        assert_eq!(rows, [1, 2]);
+        let shown: Vec<u32> = previewed.rows.iter().map(|r| r.row).collect();
+        assert_eq!(shown, [0, 1]);
+        let row = previewed.rows[0].json.as_ref().unwrap();
+        assert!(row.get("__k").is_none(), "{row}");
+    }
+
+    /// The dictionary comes only when asked: it is the largest part of an answer.
+    #[test]
+    fn a_preview_returns_the_dictionary_only_when_asked() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],
+            "pipelines":[{"id":"p","name":"p","steps":[{"id":"c","type":"code","body":"x = _raw;"}]}]}"#;
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config.to_string(),
+                pipeline: None,
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(&[], serde_json::from_str(r#"[{"_raw":"a"}]"#).unwrap()),
+        );
+        assert!(previewed.succeeded(), "{:?}", previewed.errors);
+        assert_eq!(previewed.rows.len(), 1);
+        assert!(previewed.dictionary.is_none());
+    }
+
+    /// A filter reads the exception tag, as a delivery rule does.
+    #[test]
+    fn a_preview_filter_reads_the_exception_tag() {
+        let records = r#"[{"_raw":"1"},{"_raw":"x"}]"#;
+        let previewed = filtered("n: i64 = _raw as i64;", records, "smeltr.exception != null");
+        assert!(previewed.succeeded(), "{:?}", previewed.errors);
+        let kept: Vec<u32> = previewed.rows.iter().map(|r| r.row).collect();
+        assert_eq!(kept, [1]);
+    }
+
+    /// A filter that does not compile to a Bool fails at its own stage, so the editor can tell it from the pipeline's,
+    /// and one that does not parse at another, so the find box can tell an expression from text that only looks like one.
+    #[test]
+    fn a_preview_filter_that_does_not_compile_fails_at_its_own_stage() {
+        for (filter, stage) in [
+            ("x", "filter"),
+            ("x == 1", "filter"),
+            ("x ==", "filterParse"),
+            (r#"subtype="virus""#, "filterParse"),
+            ("srcip=1.2.3.4", "filterParse"),
+        ] {
+            let previewed = filtered("x = _raw;", r#"[{"_raw":"a"}]"#, filter);
+            assert!(!previewed.succeeded(), "{filter}");
+            assert_eq!(previewed.stage, Some(stage), "{filter}: {:?}", previewed.errors);
+        }
+    }
+
+    /// A preview names its pipeline by id: a renamed pipeline's name no longer matches it.
+    #[test]
+    fn a_preview_finds_its_pipeline_by_id() {
+        let config = r#"{"version":1,"sources":[],"destinations":[],"routes":[],"pipelines":[
+            {"id":"pipeline-a","name":"Same","steps":[{"id":"c","type":"code","body":"a = 1;"}]},
+            {"id":"pipeline-b","name":"Same","steps":[{"id":"c","type":"code","body":"a = 2;"}]}]}"#;
+        let previewed = super::run_preview(
+            super::PreviewRequest {
+                config: config.to_string(),
+                pipeline: Some("pipeline-b".to_string()),
+                sample: None,
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            Default::default(),
+            &table(&[], serde_json::from_str(r#"[{"_raw":"{}"}]"#).unwrap()),
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(previewed.rows[0].json.as_ref().unwrap()["a"], 2);
+    }
+
+    /// A captured record's `__source` is what a pipeline preview reads, each field a column of its own record: two
+    /// records from two sources keep their own names.
+    #[test]
+    fn a_previewed_pipeline_reads_what_the_records_source_set() {
+        let records = r#"[{"_raw":"{}","__source":{"name":"orders","type":"kafka","topic":"t","partition":1,
+            "offset":7,"headers":{"trace":"t1"}}},
+            {"_raw":"{}","__source":{"name":"returns","type":"kafka","topic":"t","partition":1,
+            "offset":8,"headers":{"trace":"t2"}}}]"#;
+        let columns = [
+            column("_raw", "str"),
+            column("__source.name", "str"),
+            column("__source.type", "str"),
+            column("__source.topic", "str"),
+            column("__source.partition", "i64"),
+            column("__source.offset", "i64"),
+            column("__source.headers", "variant"),
+        ];
+        let previewed = preview_over(
+            &columns,
+            records,
+            "a = __source.name + \"/\" + (__source.headers.trace as str) + \"/\" + toString(__source.offset);",
+        );
+        assert!(
+            previewed.succeeded(),
+            "{:?}",
+            previewed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(previewed.rows[0].json.as_ref().unwrap()["a"], "orders/t1/7");
+        assert_eq!(previewed.rows[1].json.as_ref().unwrap()["a"], "returns/t2/8");
+    }
+
+    /// A pasted record names no source, so its pipeline may not read one.
+    #[test]
+    fn a_pasted_record_declares_no_source_fields() {
+        let previewed = preview_of(r#"[{"_raw":"{}"}]"#, "a = __source.topic;");
+        assert!(!previewed.succeeded());
+        assert!(
+            previewed.errors[0].message.contains("__source.topic"),
+            "{}",
+            previewed.errors[0].message
+        );
+    }
+
+    /// A line breaker as it is typed gets the save's verdict, in the save's words.
+    #[test]
+    fn a_typed_line_breaker_gets_the_saves_verdict() {
+        let verdict = |pattern: &str| {
+            line_breaker_verdict(LineBreakerRequest {
+                pattern: pattern.to_string(),
+            })
+            .errors
+            .pop()
+            .map(|e| e.message)
+        };
+        assert_eq!(verdict(r"([\r\n]+)\d{4}-"), None);
+        assert!(
+            verdict(r"\n")
+                .unwrap()
+                .contains("which has no capture group to mark the break")
+        );
+        assert!(verdict("(").unwrap().contains("which is not a pattern"));
+        assert!(verdict(r"(\n*)").unwrap().contains("can match no bytes at all"));
+    }
+
+    /// Code is laid out as the leader's formatter lays it out, and code that does not parse yet is not touched.
+    #[test]
+    fn typed_code_is_formatted() {
+        let format = |code: &str, kind| {
+            format_code(FormatRequest {
+                code: code.into(),
+                kind,
+            })
+            .body
+            .code
+        };
+        assert_eq!(format("a&&b", Kind::Expr).as_deref(), Some("a && b"));
+        assert_eq!(format("x=1", Kind::Block).as_deref(), Some("x = 1;"));
+        assert_eq!(format("x = (", Kind::Block), None);
+    }
+
+    fn empty_file() -> crate::config_file::FileConfig {
+        crate::config_file::FileConfig {
+            version: crate::config_file::CURRENT_VERSION,
+            sources: vec![],
+            destinations: vec![],
+            pipelines: vec![],
+            routes: vec![],
+            lookup_tables: vec![],
+            grok_patterns: vec![],
+            on_exception: None,
+            name: None,
+            schemas: vec![],
+        }
+    }
+
+    /// A group pipeline, `audit`, that calls `enrich` and reads table `geo`, both of which only `shared/` declares.
+    fn audit_calling_shared() -> crate::config_file::FileConfig {
+        use crate::config_file::{self, PipelineDto, StepDto};
+        crate::config_file::FileConfig {
+            pipelines: vec![PipelineDto {
+                id: "audit".to_string(),
+                name: "audit".to_string(),
+                steps: vec![
+                    StepDto::Call {
+                        id: "call-enrich".to_string(),
+                        filter: None,
+                        disabled: false,
+                        pipeline: "enrich".to_string(),
+                    },
+                    eval_step("bind-city-id", "city_id", "\"1\""),
+                    StepDto::Lookup {
+                        id: "lookup-geo".to_string(),
+                        filter: None,
+                        disabled: false,
+                        input: "city_id".to_string(),
+                        table: "geo".to_string(),
+                        match_kind: config_file::MatchKindDto::Exact,
+                        multiplicity: Default::default(),
+                        key_column: "city_id".to_string(),
+                        into: "$".to_string(),
+                        outputs: vec!["country".to_string()],
+                    },
+                ],
+                produces: vec![],
+            }],
+            ..empty_file()
+        }
+    }
+
+    fn eval_step(id: &str, target: &str, expr: &str) -> crate::config_file::StepDto {
+        crate::config_file::StepDto::Eval {
+            id: id.to_string(),
+            filter: None,
+            disabled: false,
+            assignments: vec![crate::config_file::AssignmentDto {
+                target: target.to_string(),
+                expr: expr.to_string(),
+            }],
+        }
+    }
+
+    /// Commits to branch `work` under `data` a `shared/` bundle -- source `orders`, pipeline `enrich` (sets
+    /// `enriched`), table `geo` (`city_id` 1 is `US`) with its file -- and `group` with `sample` as `groups/west`.
+    fn seed_west_over_shared(
+        data: &std::path::Path,
+        group: &crate::config_file::FileConfig,
+        sample: &crate::config_file::SampleDto,
+    ) {
+        use crate::config_file::{self, FileConfig, LookupSourceDto, LookupTableDto, PipelineDto};
+        use crate::leader::git;
+        use crate::leader::store::Actor;
+
+        let _ = std::fs::remove_dir_all(data);
+        let repo = git::repo_path(data);
+        git::init_bare_repo(&repo).unwrap();
+        git::ensure_main_commit(&repo).unwrap();
+
+        let shared = FileConfig {
+            sources: serde_json::from_value(serde_json::json!([
+                { "id": "orders", "type": "kafka", "brokers": "b1:9092", "topics": ["orders"], "groupId": "smeltr" }
+            ]))
+            .unwrap(),
+            lookup_tables: vec![LookupTableDto {
+                id: "geo".to_string(),
+                fields: Vec::new(),
+                source: LookupSourceDto::Csv {
+                    path: Some("lookups/geo.csv".to_string().try_into().unwrap()),
+                    delimiter: ",".to_string(),
+                },
+            }],
+            pipelines: vec![PipelineDto {
+                id: "enrich".to_string(),
+                name: "enrich".to_string(),
+                steps: vec![eval_step("mark", "enriched", "true")],
+                produces: vec![],
+            }],
+            ..empty_file()
+        };
+
+        let mut csv = crate::lookup::store::Incoming::new(&repo).unwrap();
+        std::io::Write::write_all(&mut csv, b"city_id,country\n1,US\n").unwrap();
+        let pointer = csv.finish(None).unwrap().text().into_bytes();
+        let bundle = |prefix: &str, file: &FileConfig| {
+            config_file::bundle_files(file)
+                .unwrap()
+                .into_iter()
+                .map(move |(path, content)| git::FileEdit {
+                    path: format!("{prefix}/{path}"),
+                    content: Some(content),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut edits = bundle(config_file::SHARED_DIR, &shared);
+        edits.extend(bundle("groups/west", group));
+        edits.push(git::FileEdit {
+            path: format!("{}/lookups/geo.csv", config_file::SHARED_DIR),
+            content: Some(pointer),
+        });
+        edits.push(git::FileEdit {
+            path: format!("groups/west/{}", config_file::sample_path(&sample.id).unwrap()),
+            content: Some(config_file::sample_bytes(sample)),
+        });
+        let parent = git::main_head(&repo).unwrap();
+        git::commit_edits(&repo, "work", &parent, None, &edits, "seed", &Actor::system()).unwrap();
+    }
+
+    /// A group's pipeline previews against `shared/` merged in, as it runs once deployed: it calls a pipeline and
+    /// reads a lookup table that only `shared/` declares, and the table's file resolves under `shared/` rather than
+    /// the group's own subtree.
+    #[test]
+    fn a_group_preview_calls_a_shared_pipeline_and_reads_a_shared_table() {
+        use crate::config_file;
+
+        let data = std::env::temp_dir().join(format!("smeltr-preview-shared-{}", std::process::id()));
+        let group = audit_calling_shared();
+        let sample = config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: None,
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+        };
+        seed_west_over_shared(&data, &group, &sample);
+
+        // The editor sends only the group's own bundle.
+        let response = super::preview_on(
+            &data,
+            "work",
+            "west",
+            super::PreviewRequest {
+                config: serde_json::to_string(&group).unwrap(),
+                pipeline: None,
+                sample: Some(sample.id.clone()),
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            None,
+        );
+
+        assert!(
+            response.succeeded(),
+            "{:?}",
+            response.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        let row = response.rows[0].json.as_ref().expect("the row survives");
+        assert_eq!(
+            row["enriched"],
+            serde_json::json!(true),
+            "the shared pipeline ran: {row}"
+        );
+        assert_eq!(
+            row["country"],
+            serde_json::json!("US"),
+            "the shared table's file resolved: {row}"
+        );
+
+        // A group with no pipeline of its own does not preview one of shared's.
+        let response = super::preview_on(
+            &data,
+            "work",
+            "west",
+            super::PreviewRequest {
+                config: serde_json::to_string(&empty_file()).unwrap(),
+                pipeline: None,
+                sample: Some(sample.id.clone()),
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            None,
+        );
+        assert!(!response.succeeded(), "{} rows", response.rows.len());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A preview's config may leave out the schemas its pipeline produces, and the preview holds the rows to the
+    /// branch's: the editor does not send a standard's megabytes with every edit.
+    #[test]
+    fn a_preview_takes_the_schemas_its_config_leaves_out_from_the_branch() {
+        use crate::config_file;
+
+        let data = std::env::temp_dir().join(format!("smeltr-preview-schemas-{}", std::process::id()));
+        let mut group = audit_calling_shared();
+        group.pipelines[0].produces = vec!["audit-out".to_string()];
+        group.schemas = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "audit-out",
+                "fields": [{ "field": "reviewer", "type": "str", "requirement": "recommended" }]
+            }))
+            .unwrap(),
+        ];
+        let sample = config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: None,
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+        };
+        seed_west_over_shared(&data, &group, &sample);
+
+        let sent = config_file::FileConfig {
+            schemas: vec![],
+            ..group
+        };
+        let response = super::preview_on(
+            &data,
+            "work",
+            "west",
+            super::PreviewRequest {
+                config: serde_json::to_string(&sent).unwrap(),
+                pipeline: None,
+                sample: Some(sample.id.clone()),
+                show_internal: false,
+                filter: None,
+                attribution: false,
+                as_sample: None,
+                dictionary: false,
+                after_dot: None,
+                capture_filter: None,
+                test: None,
+                locked: None,
+            },
+            None,
+        );
+
+        assert!(
+            response.succeeded(),
+            "{:?}",
+            response.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        let missing: Vec<_> = response.missing.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(missing, ["reviewer"], "the branch's schema held the rows");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A group's routes preview against `shared/` merged in, as they run once deployed: a group route reads a source
+    /// only `shared/` declares into a pipeline that calls a shared pipeline and reads a shared lookup table.
+    #[test]
+    fn a_group_route_preview_calls_a_shared_pipeline_and_reads_a_shared_table() {
+        use crate::config_file;
+
+        let data = std::env::temp_dir().join(format!("smeltr-route-preview-shared-{}", std::process::id()));
+        let group = config_file::FileConfig {
+            destinations: serde_json::from_value(serde_json::json!([
+                { "id": "es-prod", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "orders" }
+            ]))
+            .unwrap(),
+            routes: serde_json::from_value(serde_json::json!([
+                { "id": "audit-orders", "source": "orders", "condition": null, "pipeline": "audit",
+                  "deliver": [ { "to": ["es-prod"] } ] }
+            ]))
+            .unwrap(),
+            ..audit_calling_shared()
+        };
+        let sample = config_file::SampleDto {
+            id: "s".to_string(),
+            name: "s".to_string(),
+            source: Some("orders".to_string()),
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+        };
+        seed_west_over_shared(&data, &group, &sample);
+
+        // The editor sends only the group's own bundle.
+        let response = super::route_preview_on(
+            &data,
+            "work",
+            "west",
+            super::RoutePreviewRequest {
+                config: serde_json::to_string(&group).unwrap(),
+                sample: Some(sample.id.clone()),
+                source: None,
+                test: None,
+            },
+            None,
+        );
+
+        assert!(
+            response.succeeded(),
+            "{:?}",
+            response.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(response.route_ids, vec!["audit-orders"]);
+        assert_eq!(response.route_names, vec!["orders \u{2192} audit"]);
+        let through = &response.rows[0].through;
+        assert_eq!(through.len(), 1, "the group's route took the record");
+        let document: serde_json::Value = serde_json::from_str(&through[0].documents[0].document).unwrap();
+        assert_eq!(
+            document["enriched"],
+            serde_json::json!(true),
+            "the shared pipeline ran: {document}"
+        );
+        assert_eq!(
+            document["country"],
+            serde_json::json!("US"),
+            "the shared table's file resolved: {document}"
+        );
+
+        // A held capture routes in place of a saved sample, and a request naming neither is refused.
+        let request = |source: Option<&str>| super::RoutePreviewRequest {
+            config: serde_json::to_string(&group).unwrap(),
+            sample: None,
+            source: source.map(str::to_string),
+            test: None,
+        };
+        let held = config_file::SampleDto {
+            id: "c1".to_string(),
+            ..sample.clone()
+        };
+        let captured = super::route_preview_on(&data, "work", "west", request(None), Some(held.clone()));
+        assert_eq!(captured.route_ids, vec!["audit-orders"]);
+        assert_eq!(captured.rows[0].through.len(), 1, "the held capture was routed");
+        let neither = super::route_preview_on(&data, "work", "west", request(None), None);
+        assert!(!neither.succeeded());
+
+        // Records that name no source, as a capture at a destination holds, route from the source the request names;
+        // records that name one keep it.
+        let sourceless = config_file::SampleDto {
+            source: None,
+            ..held.clone()
+        };
+        let unnamed = super::route_preview_on(&data, "work", "west", request(None), Some(sourceless.clone()));
+        assert!(
+            !unnamed.succeeded(),
+            "with no source anywhere, routing has nothing to select on"
+        );
+        let named = super::route_preview_on(&data, "work", "west", request(Some("orders")), Some(sourceless));
+        assert_eq!(
+            named.rows[0].through.len(),
+            1,
+            "routed from the source the request names"
+        );
+        let kept = super::route_preview_on(&data, "work", "west", request(Some("elsewhere")), Some(held));
+        assert_eq!(kept.rows[0].through.len(), 1, "the sample's own source wins");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// `RoutePreviewThrough::route` and `RoutePreviewRow::matched` are indices into the compiled topology, which
+    /// has no id of its own; `route_ids` is what resolves one of those indices back to the id the config gave that
+    /// route, stable across an edit that reindexes the routes above it.
+    #[test]
+    fn route_ids_resolves_an_index_to_the_id_the_config_gave_that_route() {
+        use crate::config_file;
+
+        let config = r#"{
+          "version": 1,
+          "sources": [
+            { "id": "orders", "type": "kafka", "brokers": "b1:9092", "topics": ["orders"], "groupId": "smeltr" }
+          ],
+          "destinations": [
+            { "id": "es-prod", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "orders" }
+          ],
+          "pipelines": [
+            { "id": "audit", "name": "Audit", "steps": [
+              { "id": "mark", "type": "eval", "assignments": [ { "target": "seen", "expr": "true" } ] }
+            ] }
+          ],
+          "routes": [
+            { "id": "first-route", "source": "orders", "condition": null, "pipeline": "audit",
+              "deliver": [ { "to": ["es-prod"] } ] },
+            { "id": "second-route", "source": "orders", "condition": null, "pipeline": "audit",
+              "deliver": [ { "to": ["es-prod"] } ] }
+          ]
+        }"#;
+        let sample = config_file::SampleDto {
+            id: "s1".to_string(),
+            name: "s1".to_string(),
+            source: Some("orders".to_string()),
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
+        };
+        let at = config_file::BundleAt::Dir(std::path::PathBuf::from("."));
+        let declared_at = super::single_origin_declared_at(config, &at);
+
+        let response = super::run_route_preview(config, sample, declared_at);
+
+        assert!(
+            response.succeeded(),
+            "{:?}",
+            response.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+        assert_eq!(response.route_ids, vec!["first-route", "second-route"]);
+        // A locked test records the pipeline's id, which a rename keeps; a reader is shown its name.
+        assert_eq!(response.route_pipeline_ids, vec!["audit", "audit"]);
+        assert_eq!(response.route_pipelines, vec!["Audit", "Audit"]);
+    }
+}

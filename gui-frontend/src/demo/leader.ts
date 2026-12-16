@@ -60,7 +60,7 @@ const MOVING_EVERY_MS = 5000;
 /** How long an emulated capture takes to read its pool. */
 const POOL_SPAN_MS = 8000;
 const STORE = 'smeltr-demo';
-/** The leader's own words for a capture it no longer holds (`capture_api::NO_CAPTURE`). */
+/** The leader's own words for a capture it no longer holds (`api::capture::NO_CAPTURE`). */
 const NO_CAPTURE = 'no capture by that id -- it may have been saved, or swept after finishing';
 
 /** `/api/x?b=2&a=1` as `/api/x?a=1&b=2`, the recording's key for it. */
@@ -118,7 +118,7 @@ interface Branch {
   samples: Record<string, Record<string, SampleDto>>;
   /** By scope, then id: each locked test as the leader stores it (`config_file::TestDto`). */
   tests: Record<string, Record<string, TestDto>>;
-  /** Its change, once opened for review, as the leader lists it (`branch_api::ChangeOut`). */
+  /** Its change, once opened for review, as the leader lists it (`api::branch::ChangeOut`). */
   change?: Change;
   /** Oldest first, one for each save: the commit it left and what the scope it changed held there, so a review can
    * show one save at a time. Only that scope, as git keeps only what a commit changed: a whole copy each save would
@@ -141,7 +141,7 @@ interface Earlier {
   tests?: Record<string, TestDto>;
 }
 
-/** A change, as `branch_api::ChangeOut` lists it. */
+/** A change, as `api::branch::ChangeOut` lists it. */
 interface Change {
   state: 'open' | 'closed';
   title: string;
@@ -154,7 +154,7 @@ interface Change {
   authorId?: string;
 }
 
-/** One thing that happened to a change, as `branch_api::TimelineEventOut` writes it. */
+/** One thing that happened to a change, as `api::branch::TimelineEventOut` writes it. */
 interface TimelineEvent {
   kind: string;
   id?: string;
@@ -291,7 +291,7 @@ const UNDONE: Record<string, string> = {
 };
 
 /** `now` with the object `id` as `was` holds it, after the object it followed there, or removed when `was` has none,
- * as the leader's undo puts one back (`config_api::put_back`). `undefined` when neither holds it. */
+ * as the leader's undo puts one back (`api::config::put_back`). `undefined` when neither holds it. */
 export function putBack(
   was: { id: string }[],
   now: { id: string }[],
@@ -1081,7 +1081,7 @@ export class DemoLeader {
     return run ? ok({ results }) : ok({ tests });
   }
 
-  /** What locking `lock` on branch `name` holds, as the leader runs it (`test_api::put_test`). */
+  /** What locking `lock` on branch `name` holds, as the leader runs it (`api::test::put_test`). */
   private async lockTest(name: string, scope: string, lock: Lock): Promise<Answer> {
     const branch = this.branch(name) ?? this.state.branches.main;
     return this.ask('/test-lock', {
@@ -1157,7 +1157,7 @@ export class DemoLeader {
     return ok();
   }
 
-  /** `name` opened for review, or opened again after a close, as `branch_api::open_change` opens it. */
+  /** `name` opened for review, or opened again after a close, as `api::branch::open_change` opens it. */
   private open(name: string, req: { title?: string; description?: string }): Answer {
     const branch = name === 'main' ? undefined : this.state.branches[name];
     const q = JSON.stringify(name);
@@ -1336,7 +1336,7 @@ export class DemoLeader {
     return undefined;
   }
 
-  /** What landed between two commits the tab holds, as `branch_api::commit_diff` answers it: every file, and the
+  /** What landed between two commits the tab holds, as `api::branch::commit_diff` answers it: every file, and the
    * text of `path`'s alone when it names one. `undefined` for a commit the tab no longer holds. */
   private async between(
     from: string | null,
