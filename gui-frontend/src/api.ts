@@ -5820,7 +5820,7 @@ export function putOidcSettings(req: {
  * OpenAI's. */
 export type ModelProvider = 'anthropic' | 'openai' | 'openai-compatible';
 
-/** The AI agents tab of Admin -> System (`agent_settings_api.rs`). The API key is never sent back, only whether
+/** The AI agents tab of Admin -> System (`api/agents.rs`). The API key is never sent back, only whether
  * one is stored. */
 export interface AgentSettingsDto {
   enabled: boolean;
