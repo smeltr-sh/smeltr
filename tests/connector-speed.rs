@@ -432,11 +432,11 @@ impl Pinned {
     fn off(cores: &Cores, used: &[&str]) -> Pinned {
         // A run killed outright never unpauses its services, and a row cannot use a paused one.
         let left: Vec<String> = compose(&["ps", "--services", "--status", "paused"])
-            .lines()
+            .split_whitespace()
             .map(String::from)
             .collect();
         each("unpause", &left);
-        let paused: Vec<String> = (compose(&["ps", "--services"]).lines())
+        let paused: Vec<String> = (compose(&["ps", "--services"]).split_whitespace())
             .filter(|service| !used.contains(service))
             .map(String::from)
             .collect();
