@@ -8,16 +8,16 @@ use axum::Json;
 use axum::extract::{Extension, Path as AxPath, Query, State};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::config_file;
-use smeltr::leader::access::{Access, Level};
-use smeltr::leader::accounts;
-use smeltr::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::store::Actor;
-use smeltr::leader::{AppState, blocking};
+use crate::config_file;
+use crate::leader::access::{Access, Level};
+use crate::leader::accounts;
+use crate::leader::capture::{CaptureRequest, CaptureStatus, Captures, Opened};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::store::Actor;
+use crate::leader::{AppState, blocking};
 
-use crate::config_api;
-use crate::policy::Need;
+use crate::leader::api;
+use crate::leader::api::policy::Need;
 
 #[derive(Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +59,7 @@ pub async fn start_capture(
     // compare against. A leader that cannot read its history still takes the capture, and records none.
     let (data_dir, request_read) = (state.data_dir.clone(), request.clone());
     let (config, what) = blocking(move || {
-        let config = smeltr::leader::git::deployed(&smeltr::leader::git::repo_path(&data_dir));
+        let config = crate::leader::git::deployed(&crate::leader::git::repo_path(&data_dir));
         let what = captured(&data_dir, &request_read, config.as_deref());
         Ok::<_, String>((config, what))
     })
@@ -114,7 +114,7 @@ fn captured(data_dir: &std::path::Path, request: &CaptureRequest, deployed: Opti
 fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_file::SourceDto) -> bool {
     let sent = serde_json::to_value(source).ok();
     [group, config_file::SHARED_DIR].into_iter().any(|scope| {
-        config_api::Reading::at_commit_in(data_dir, scope, commit).is_ok_and(|reading| {
+        api::config::Reading::at_commit_in(data_dir, scope, commit).is_ok_and(|reading| {
             reading
                 .raw()
                 .file
@@ -172,7 +172,7 @@ async fn open_capture(
         invalid.retain(|e| e.field != Some("fields"));
         // Nor does it refuse the query's own ORDER BY, which only orders the rows Run shows; a save still does.
         if let Some((kind, sql)) = source.kind.sql()
-            && smeltr::io::sql::Query::parse_for_run(&sql.query, kind.dialect()).is_ok()
+            && crate::io::sql::Query::parse_for_run(&sql.query, kind.dialect()).is_ok()
         {
             invalid.retain(|e| e.field != Some("query"));
         }
@@ -187,11 +187,11 @@ async fn open_capture(
     // its syntax can be checked here.
     if let Some(filter) = request.filter.as_deref() {
         let compiled = if source.kind.undeclared() {
-            smeltr::plan::compile::parse(filter, None)
+            crate::plan::compile::parse(filter, None)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         } else {
-            smeltr::worker::capture::session::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
+            crate::worker::capture::session::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
         };
         if let Err(e) = compiled {
             return Err(Refusal::invalid(e));
@@ -246,7 +246,7 @@ fn start_destination_capture(
     // Only its syntax can be checked here: what it reads is each route's output, which the workers' deployment
     // compiles. A filter a route's output does not resolve ends the capture there, saying which route.
     if let Some(filter) = request.filter.as_deref()
-        && let Err(e) = smeltr::plan::compile::parse(filter, None)
+        && let Err(e) = crate::plan::compile::parse(filter, None)
     {
         return Err(Refusal::invalid(e.to_string()));
     }
@@ -271,27 +271,27 @@ fn start_destination_capture(
 /// What a capture of `one_source` lends its workers: the secrets it names, and the certificates it names at the
 /// list's newest version, as a deployment runs them. Nothing about it need be deployed.
 fn lent(
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
     one_source: &config_file::FileConfig,
-) -> Result<Vec<smeltr::heartbeat::SecretDelivery>, String> {
+) -> Result<Vec<crate::heartbeat::SecretDelivery>, String> {
     let (wanted, certificates) = leader_stored_refs(one_source);
     if wanted.is_empty() && certificates.is_empty() {
         return Ok(Vec::new());
     }
-    let newest = smeltr::leader::certificate_versions(store)?;
-    let quoted = smeltr::leader::Quoted {
+    let newest = crate::leader::certificate_versions(store)?;
+    let quoted = crate::leader::Quoted {
         secrets: wanted,
         certificates,
     };
     store
-        .secrets_for_delivery(&smeltr::leader::at_newest(&quoted, &newest), &[])
+        .secrets_for_delivery(&crate::leader::at_newest(&quoted, &newest), &[])
         .map_err(|e| e.to_string())
 }
 
 /// Every leader-stored credential one source names, as the store addresses them. A worker-local one is a variable
 /// on the worker's own host and is nobody's to deliver.
 fn leader_stored_refs(one_source: &config_file::FileConfig) -> (Vec<(String, i64)>, Vec<String>) {
-    use smeltr::io::settings::SecretRef;
+    use crate::io::settings::SecretRef;
     let Ok(json) = serde_json::to_string(one_source) else {
         return (Vec::new(), Vec::new());
     };
@@ -353,7 +353,7 @@ pub struct PasteRequest {
     /// The source the records stand for, where the caller names one.
     #[serde(default)]
     pub source: Option<String>,
-    pub records: Vec<smeltr::io::RecordObject>,
+    pub records: Vec<crate::io::RecordObject>,
 }
 
 /// Hold records the caller pasted as the capture they hold, in place of any other, until they save or discard it or
@@ -462,7 +462,7 @@ pub struct Had {
 #[serde(rename_all = "camelCase")]
 pub struct HeldRows {
     #[serde(flatten)]
-    table: smeltr::heartbeat::CaptureBatch,
+    table: crate::heartbeat::CaptureBatch,
     /// How many rows come before these: what the reader had, or 0 when these are all.
     from: usize,
     /// The order they are in, for the reader to send back.
@@ -563,7 +563,7 @@ fn waits_for(
 ) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
     let within = std::time::Duration::from_secs(EXPECTED_WORKER_SEEN_SECS);
     let expected = state.registry.workers_in(group, within);
-    let holding = smeltr::leader::warnings::holding_for_capture(
+    let holding = crate::leader::warnings::holding_for_capture(
         &state.registry.snapshot(),
         group,
         &expected,
@@ -599,7 +599,7 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
 /// What `status`, the capture `session`, holds, as a sample of it holds it: one table of its batches' rows
 /// (`config_file::sample_table`), each naming the worker that sent it, with how the capture was taken in every row,
 /// as its `__source` fields are. Pasted records were not captured, so they say nothing of it.
-fn held_table(captures: &Captures, session: &str, status: &CaptureStatus) -> smeltr::heartbeat::CaptureBatch {
+fn held_table(captures: &Captures, session: &str, status: &CaptureStatus) -> crate::heartbeat::CaptureBatch {
     held_rows(captures, session, status, &Had::default()).table
 }
 
@@ -625,7 +625,7 @@ pub async fn save_capture(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
-    at: config_api::Addressed,
+    at: api::config::Addressed,
     Json(request): Json<SaveCaptureRequest>,
 ) -> Envelope<SavedCapture> {
     let session = request.capture.clone();
@@ -647,10 +647,10 @@ pub async fn save_capture(
         let path = config_file::sample_path(&sample.id).map_err(|e| Refusal::invalid(e.to_string()))?;
         let writing = at.open()?;
         let content = Some(config_file::sample_bytes(&sample));
-        config_api::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
+        api::config::refuse_sample_collision(&mut writing.files(), &path, &sample.id, &content)
             .map_err(Refusal::conflict)?;
         writing.commit(
-            vec![smeltr::leader::git::FileEdit { path, content }],
+            vec![crate::leader::git::FileEdit { path, content }],
             &format!("save capture as sample {}", sample.name),
             &actor,
         )
@@ -875,7 +875,7 @@ mod tests {
     /// chain beside key. A name the list does not hold is left out, for the worker to refuse.
     #[test]
     fn a_capture_lends_its_certificate_at_the_newest_version() {
-        use smeltr::leader::store::Store;
+        use crate::leader::store::Store;
         let key = std::env::temp_dir().join(format!("smeltr-capture-lent-{}.key", std::process::id()));
         let _ = std::fs::remove_file(&key);
         let store = Store::open(std::path::Path::new(":memory:"), &key).unwrap();
@@ -963,7 +963,7 @@ mod tests {
         );
         let sample = held_for_preview(&captures, &own, &alice, "p1").unwrap();
         let held = sample.table.instant().expect("a held paste says when it was taken");
-        let pasted = smeltr::heartbeat::CaptureBatch::pasted(vec![record("a"), record("b")]).stamped(held);
+        let pasted = crate::heartbeat::CaptureBatch::pasted(vec![record("a"), record("b")]).stamped(held);
         assert_eq!(sample.table, pasted);
         assert_eq!(sample.source.as_deref(), Some("orders"));
         // The records the GUI reads are those a sample holds; a paste was sent by no worker.
@@ -1070,12 +1070,12 @@ mod tests {
 
     /// A scratch leader whose `work` branch holds `source` in "payments", and the commit that holds it.
     fn a_repo_holding(source: &config_file::SourceDto) -> (std::path::PathBuf, String) {
-        use smeltr::leader::git;
+        use crate::leader::git;
         let data = std::env::temp_dir().join(format!("smeltr-capture-api-{}-{}", std::process::id(), rand_session()));
         let repo = git::repo_path(&data);
         git::init_bare_repo(&repo).unwrap();
         git::ensure_main_commit(&repo).unwrap();
-        let commit = config_api::Writing::open_in(&data, "work", None, "payments")
+        let commit = api::config::Writing::open_in(&data, "work", None, "payments")
             .unwrap()
             .commit(
                 vec![git::FileEdit {

@@ -14,19 +14,20 @@ use std::path::Path;
 use axum::Json;
 use axum::extract::{Extension, Path as AxPath, Query};
 
-use smeltr::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
-use smeltr::leader::access::{Access, Level};
-use smeltr::leader::deploy_checks::FailingTest;
-use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
-use smeltr::leader::preview::{TestResult, lock_test, run_test};
-use smeltr::leader::store::Actor;
-use smeltr::leader::{blocking, blocking_answer};
-use smeltr::startup_config::leader_data_dir;
+use crate::config_file::{self, Impact, Lock, Locked, TestDto, TestSummary, Verdict};
+use crate::leader::access::{Access, Level};
+use crate::leader::deploy_checks::FailingTest;
+use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::preview::{TestResult, lock_test, run_test};
+use crate::leader::store::Actor;
+use crate::leader::{blocking, blocking_answer};
+use crate::startup_config::leader_data_dir;
 
-use crate::config_api::{self, Addressed, BranchQuery, ConfigQuery, Save};
+use crate::leader::api;
+use crate::leader::api::config::{Addressed, BranchQuery, ConfigQuery, Save};
 
 /// Which tests a list or a run covers: one area's, the same as every other config call, or -- what a review asks
-/// for -- every area the branch's own change reaches (`branch_api::scopes_touched`), since the branch under review
+/// for -- every area the branch's own change reaches (`api::branch::scopes_touched`), since the branch under review
 /// is not the reviewer's own editing area (the chip).
 #[derive(Debug)]
 enum Covers {
@@ -34,10 +35,10 @@ enum Covers {
     Change,
 }
 
-/// The scopes `covers` names: the branch's own (`branch_api::scopes_touched`) for a change, otherwise the one area.
+/// The scopes `covers` names: the branch's own (`api::branch::scopes_touched`) for a change, otherwise the one area.
 ///
 /// The gate judged an area already. The branch's own it could not, so the caller is judged here, at `level`
-/// over the change (`branch_api::lacking_in_change`): each changed path in its own area, a change to `shared/` as
+/// over the change (`api::branch::lacking_in_change`): each changed path in its own area, a change to `shared/` as
 /// shared. The scopes answered are wider than that -- a change to `shared/` reaches every group's tests -- since
 /// what is run is what the change reaches, and what is judged is what the person changed.
 fn resolve_scopes(
@@ -49,10 +50,10 @@ fn resolve_scopes(
 ) -> Result<Vec<String>, Refusal> {
     match covers {
         Covers::Change => {
-            if let Some(why) = crate::branch_api::lacking_in_change(access, data_dir, branch, level)? {
+            if let Some(why) = crate::leader::api::branch::lacking_in_change(access, data_dir, branch, level)? {
                 return Err(Refusal::forbidden(why));
             }
-            crate::branch_api::scopes_touched(data_dir, branch)
+            crate::leader::api::branch::scopes_touched(data_dir, branch)
         }
         Covers::Area(area) => Ok(vec![area.clone()]),
     }
@@ -100,7 +101,7 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> E
         let mut tests = Vec::new();
         let mut errors = Vec::new();
         for scope in scopes {
-            let reading = config_api::Reading::open_in(data_dir, branch, &scope)?;
+            let reading = api::config::Reading::open_in(data_dir, branch, &scope)?;
             let (listed, unreadable) = config_file::list_tests(&mut reading.files());
             tests.extend(listed.into_iter().map(|summary| AreaTestSummary {
                 area: scope.clone(),
@@ -118,7 +119,7 @@ fn list_in(data_dir: &Path, branch: &str, covers: &Covers, access: &Access) -> E
         // The tests that could be read are listed, and each file that could not says why.
         Ok((tests, errors)) => Envelope::with(
             Tests { tests },
-            config_api::read_status(&errors),
+            api::config::read_status(&errors),
             errors.into_iter().map(ApiError::new).collect(),
         ),
         Err(e) => Envelope::refused(e),
@@ -156,16 +157,16 @@ pub async fn put_test(
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
     Json(lock): Json<Lock>,
-) -> Envelope<crate::config_api::Save> {
+) -> Envelope<crate::leader::api::config::Save> {
     let message = format!("lock test {}", lock.name);
     blocking_answer(move || {
-        let locked = match config_api::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock)) {
+        let locked = match api::config::Reading::open(&at.branch, &at.area).and_then(|r| locked_on(&r, &lock)) {
             Ok(locked) => locked,
             Err(e) => return Envelope::refused(e),
         };
         let test = lock.test(id, locked);
         at.open().map_or_else(Save::refused, |writing| {
-            config_api::write_test_file(
+            api::config::write_test_file(
                 writing,
                 &test.id,
                 Some(config_file::test_bytes(&test)),
@@ -178,7 +179,7 @@ pub async fn put_test(
 }
 
 /// What locking `lock` holds of a run over the branch and scope `reading` reads.
-fn locked_on(reading: &config_api::Reading, lock: &Lock) -> Result<Locked, Refusal> {
+fn locked_on(reading: &api::config::Reading, lock: &Lock) -> Result<Locked, Refusal> {
     if lock.pipeline.is_none() {
         check_lockable(&mut reading.files(), &lock.sample)?;
     }
@@ -207,11 +208,11 @@ pub async fn delete_test(
     Extension(actor): Extension<Actor>,
     AxPath((_, id)): AxPath<(String, String)>,
     at: Addressed,
-) -> Envelope<crate::config_api::Save> {
+) -> Envelope<crate::leader::api::config::Save> {
     let message = format!("delete test {id}");
     blocking_answer(move || {
         at.open().map_or_else(Save::refused, |writing| {
-            config_api::write_test_file(writing, &id, None, &message, &actor)
+            api::config::write_test_file(writing, &id, None, &message, &actor)
         })
     })
     .await
@@ -327,19 +328,19 @@ fn run_on_branch(
     ids: Vec<String>,
     touched_only: bool,
 ) -> Result<(Vec<TestResult>, Impact), Refusal> {
-    let reading = config_api::Reading::open_in(data_dir, branch, scope)?;
+    let reading = api::config::Reading::open_in(data_dir, branch, scope)?;
     run_in(data_dir, reading, scope, ids, touched_only)
 }
 
 /// [`run_on_branch`] over a scope already read.
 fn run_in(
     data_dir: &Path,
-    reading: config_api::Reading,
+    reading: api::config::Reading,
     scope: &str,
     ids: Vec<String>,
     touched_only: bool,
 ) -> Result<(Vec<TestResult>, Impact), Refusal> {
-    let config_api::Runnable {
+    let api::config::Runnable {
         file: exec_file,
         config,
         declared_at,
@@ -350,9 +351,9 @@ fn run_in(
     // both sides for a group scope, the same way `exec_file` is: an edit landing only in `shared/` -- a source, a
     // lookup table -- still has to show up as touched.
     let deployed = if touched_only {
-        Some(config_api::Reading::open_in(
+        Some(api::config::Reading::open_in(
             data_dir,
-            smeltr::leader::git::MAIN_BRANCH,
+            crate::leader::git::MAIN_BRANCH,
             scope,
         )?)
     } else {
@@ -364,7 +365,7 @@ fn run_in(
             None => config_file::pipelines_touched(&deployed.raw().file, &exec_file, &files_changed),
             Some(shared) => {
                 let shared_before = deployed.sibling(config_file::SHARED_DIR)?.raw();
-                let deployed_file = smeltr::leader::map::merged_file(&shared_before, &deployed.raw(), scope);
+                let deployed_file = crate::leader::map::merged_file(&shared_before, &deployed.raw(), scope);
                 let mut impact = config_file::pipelines_touched(&deployed_file, &exec_file, &files_changed);
                 // A shared-owned pipeline or route is concatenated into every group's merged file, so left as-is
                 // it would be reported reached once per group on top of once under `shared` itself -- an N+1 count
@@ -445,15 +446,15 @@ fn run_in(
 }
 
 /// Every test at `commit`, in `shared/` and in each group, that ran and did not produce what it locked: the leader's
-/// check of what it deploys (`smeltr::leader::deploy_checks`). A scope whose tests cannot be read is passed over --
+/// check of what it deploys (`crate::leader::deploy_checks`). A scope whose tests cannot be read is passed over --
 /// a group that does not load says so on its own.
 pub fn failing_at(data_dir: &Path, commit: &str) -> Vec<FailingTest> {
-    let repo = smeltr::leader::git::repo_path(data_dir);
-    let groups = smeltr::leader::tree::groups_at(&repo, commit).unwrap_or_default();
+    let repo = crate::leader::git::repo_path(data_dir);
+    let groups = crate::leader::tree::groups_at(&repo, commit).unwrap_or_default();
     let scopes = std::iter::once(config_file::SHARED_DIR.to_string()).chain(groups);
     let mut out = Vec::new();
     for scope in scopes {
-        let Ok(reading) = config_api::Reading::at_commit_in(data_dir, &scope, commit) else {
+        let Ok(reading) = api::config::Reading::at_commit_in(data_dir, &scope, commit) else {
             continue;
         };
         let Ok((results, _)) = run_in(data_dir, reading, &scope, Vec::new(), false) else {
@@ -512,8 +513,8 @@ fn file_differs(deployed: &mut dyn config_file::FileSet, branch: &mut dyn config
 /// The lookup tables in `file` whose file differs between `deployed` and `branch`, each read from the area that
 /// declares it: `shared/` for a table `shared` holds.
 fn lookup_files_changed(
-    deployed: &config_api::Reading,
-    branch: &config_api::Reading,
+    deployed: &api::config::Reading,
+    branch: &api::config::Reading,
     file: &config_file::FileConfig,
     shared: Option<&config_file::RawBundle>,
 ) -> Result<HashSet<String>, Refusal> {
@@ -557,8 +558,8 @@ fn run_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smeltr::config_file::{DirFileSet, Reached, Reason, SampleDto};
-    use smeltr::leader::preview::{run_pipeline_actual, run_route_actual};
+    use crate::config_file::{DirFileSet, Reached, Reason, SampleDto};
+    use crate::leader::preview::{run_pipeline_actual, run_route_actual};
 
     /// The wire shape the GUI's TypeScript is written against: `Reason` is internally tagged on `type`, camelCase,
     /// with its payload fields un-renamed (`rename_all` on an enum renames variants, not a struct variant's own
@@ -663,7 +664,7 @@ mod tests {
 
     /// `bytes` put in `repo`'s lookup store, as the pointer a commit holds for them.
     fn stored(repo: &std::path::Path, bytes: &[u8]) -> Vec<u8> {
-        let mut incoming = smeltr::lookup::store::Incoming::new(repo).unwrap();
+        let mut incoming = crate::lookup::store::Incoming::new(repo).unwrap();
         std::io::Write::write_all(&mut incoming, bytes).unwrap();
         incoming.finish(None).unwrap().text().into_bytes()
     }
@@ -716,7 +717,7 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             source: source.map(str::to_string),
-            table: smeltr::heartbeat::CaptureBatch::pasted(vec![smeltr::io::raw_object("{}".to_string())]),
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object("{}".to_string())]),
         }
     }
 
@@ -727,7 +728,7 @@ mod tests {
         let sample = one_record_sample("orders-sample", Some("orders"));
         write_sample(&dir, &sample);
         let at = config_file::BundleAt::Dir(dir.clone());
-        let declared_at = crate::single_origin_declared_at(ROUTED_CONFIG, &at);
+        let declared_at = crate::leader::preview::single_origin_declared_at(ROUTED_CONFIG, &at);
 
         let run = run_route_actual(ROUTED_CONFIG, declared_at.clone(), sample.clone())
             .expect("the route preview runs cleanly");
@@ -785,7 +786,7 @@ mod tests {
         let sample = one_record_sample("orders-sample", None);
         write_sample(&dir, &sample);
         let at = config_file::BundleAt::Dir(dir.clone());
-        let declared_at = crate::single_origin_declared_at(PIPELINE_CONFIG, &at);
+        let declared_at = crate::leader::preview::single_origin_declared_at(PIPELINE_CONFIG, &at);
 
         let made = run_pipeline_actual("audit", PIPELINE_CONFIG, declared_at.clone(), &sample.table)
             .expect("the pipeline preview runs cleanly");
@@ -833,7 +834,7 @@ mod tests {
     /// unique only within a scope, so a plain id-keyed map on the far side would otherwise collide them.
     #[test]
     fn same_named_tests_in_two_scopes_stay_distinct_in_a_merged_run() {
-        use smeltr::leader::git;
+        use crate::leader::git;
 
         let data = temp_dir("scoped-run");
         let repo = git::repo_path(&data);
@@ -920,8 +921,8 @@ mod tests {
     /// edits only the table's file.
     #[test]
     fn a_branch_editing_only_shared_reaches_a_group_pipeline_that_reads_it() {
-        use smeltr::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
-        use smeltr::leader::git;
+        use crate::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
+        use crate::leader::git;
 
         let data = temp_dir("shared-impact");
         let repo = git::repo_path(&data);
@@ -1036,8 +1037,8 @@ mod tests {
     /// origin for every table (the group's own included) would 404 looking for it under the group's own subtree.
     #[test]
     fn a_locked_test_on_a_pipeline_reading_a_shared_table_runs_against_the_merged_config() {
-        use smeltr::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
-        use smeltr::leader::git;
+        use crate::config_file::{LookupSourceDto, LookupTableDto, MatchKindDto};
+        use crate::leader::git;
 
         let data = temp_dir("shared-exec");
         let repo = git::repo_path(&data);
@@ -1127,7 +1128,7 @@ mod tests {
     /// could not run says so where it is run by hand.
     #[test]
     fn the_deployed_commit_reports_the_tests_that_ran_and_failed() {
-        use smeltr::leader::git;
+        use crate::leader::git;
 
         let data = temp_dir("deployed-failing");
         let repo = git::repo_path(&data);
@@ -1143,7 +1144,7 @@ mod tests {
             sample: sample.id.clone(),
             rows_in: 1,
             // The pipeline keeps the one record, so locking it dropped is a lock it no longer matches.
-            table: smeltr::heartbeat::CaptureBatch {
+            table: crate::heartbeat::CaptureBatch {
                 columns: vec![],
                 rows: vec![Default::default()],
             },
@@ -1183,7 +1184,7 @@ mod tests {
     /// propagates onto the group's own objects: here, the group's own pipeline that calls the changed one.
     #[test]
     fn a_changed_shared_pipeline_is_reported_once_not_once_per_group() {
-        use smeltr::leader::git;
+        use crate::leader::git;
 
         let data = temp_dir("shared-attribution");
         let repo = git::repo_path(&data);
@@ -1254,7 +1255,7 @@ mod tests {
     /// sample -- its record count is what changed. A test over a sample the branch left alone stays out.
     #[test]
     fn a_branch_editing_only_a_sample_runs_the_tests_locked_over_it() {
-        use smeltr::leader::git;
+        use crate::leader::git;
 
         let data = temp_dir("sample-only");
         let repo = git::repo_path(&data);
@@ -1329,8 +1330,8 @@ mod tests {
     /// tests, every group's among them, and someone lacking the level in shared is answered 403.
     #[test]
     fn a_shared_only_change_is_judged_as_shared() {
+        use crate::leader::git;
         use axum::http::StatusCode;
-        use smeltr::leader::git;
         use std::collections::BTreeMap;
 
         let data = temp_dir("shared-judged");
@@ -1438,11 +1439,11 @@ mod tests {
     }
 
     /// `file`'s bundle files, each prefixed under `groups/{group}/` or `shared/`.
-    fn bundle_edits(prefix: &str, file: &config_file::FileConfig) -> Vec<smeltr::leader::git::FileEdit> {
+    fn bundle_edits(prefix: &str, file: &config_file::FileConfig) -> Vec<crate::leader::git::FileEdit> {
         config_file::bundle_files(file)
             .expect("a well-formed bundle")
             .into_iter()
-            .map(|(path, content)| smeltr::leader::git::FileEdit {
+            .map(|(path, content)| crate::leader::git::FileEdit {
                 path: format!("{prefix}/{path}"),
                 content: Some(content),
             })
@@ -1457,9 +1458,9 @@ mod tests {
         data: &std::path::Path,
         shared: &config_file::FileConfig,
         groups: &[(&str, &config_file::FileConfig)],
-        extra: Vec<smeltr::leader::git::FileEdit>,
+        extra: Vec<crate::leader::git::FileEdit>,
     ) {
-        use smeltr::leader::git;
+        use crate::leader::git;
 
         let mut edits = bundle_edits(config_file::SHARED_DIR, shared);
         for (group, file) in groups {

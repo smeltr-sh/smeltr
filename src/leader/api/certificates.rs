@@ -13,14 +13,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 
-use smeltr::core::time::now_millis;
-use smeltr::leader::certificates::{CertificateRequest, NewCertificate};
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::resolver::Resolver;
-use smeltr::leader::store::Actor;
-use smeltr::leader::{accounts, acme, blocking, tls};
+use crate::core::time::now_millis;
+use crate::leader::certificates::{CertificateRequest, NewCertificate};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::resolver::Resolver;
+use crate::leader::store::Actor;
+use crate::leader::{accounts, acme, blocking, tls};
 
-use crate::gate::{Auth, refuse};
+use crate::leader::api::gate::{Auth, refuse};
 
 /// The live TLS material: where it lives, what is serving it, and what a certificate written here must carry.
 pub struct Tls {
@@ -36,11 +36,11 @@ pub struct Tls {
     pub from_inside: Option<String>,
     pub validity: Duration,
     /// The order over ACME this leader runs, one at a time.
-    pub ordering: crate::acme_api::Ordering,
+    pub ordering: crate::leader::api::acme::Ordering,
     /// Enough of the leader to finish a rotation. A rotation ends on a fact workers report, and the heartbeat is
     /// where that arrives -- but a leader whose workers have all gone quiet receives none, and this page is the
     /// one place somebody is still watching for the ending it was promised.
-    pub leader: smeltr::leader::AppState,
+    pub leader: crate::leader::AppState,
 }
 
 #[derive(Clone)]
@@ -50,12 +50,12 @@ pub struct Certificates {
     /// so the page can say so: a tab that answers "there is nothing here, and why" beats one that 404s.
     tls: Option<Arc<Tls>>,
     /// What stores a certificate in the list, whether or not this leader serves TLS.
-    leader: smeltr::leader::AppState,
+    leader: crate::leader::AppState,
 }
 
 /// The certificates routes, gated like every other operator surface. `None` where this leader serves plain HTTP:
 /// there is no certificate to show and nothing a worker would verify.
-pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: smeltr::leader::AppState) -> axum::Router {
+pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: crate::leader::AppState) -> axum::Router {
     let state = Certificates {
         auth: auth.clone(),
         tls,
@@ -73,7 +73,7 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>, leader: smeltr::leader::AppStat
         .route("/api/settings/tls/rotation/deadline", put(move_deadline))
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
-            crate::gate::require_principal,
+            crate::leader::api::gate::require_principal,
         ))
         .with_state(state)
 }
@@ -162,7 +162,7 @@ async fn read(tls: Option<&Arc<Tls>>) -> Result<CertificatesDto, String> {
     let unserved = tls::unserved(&serving.dir);
     let workers = match &rotation {
         Some(state) => {
-            smeltr::leader::registry::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
+            crate::leader::registry::rotation_workers(&serving.leader, &state.incoming, state.started_millis)
                 .await?
                 .into_iter()
                 .map(|(id, holds_incoming)| RotationWorkerDto { id, holds_incoming })
@@ -221,7 +221,7 @@ async fn show(State(state): State<Certificates>) -> Response {
     // Before reading, so a rotation whose deadline has passed is over by the time this answers rather than one
     // refresh later. Cheap where nothing is rotating, which is almost always.
     if let Some(serving) = &state.tls {
-        smeltr::leader::registry::cut_over_if_due(&serving.leader, now_millis()).await;
+        crate::leader::registry::cut_over_if_due(&serving.leader, now_millis()).await;
     }
     answer(&state).await
 }
@@ -251,7 +251,7 @@ pub(crate) fn must_serve(serving: &Tls, headers: &axum::http::HeaderMap) -> Vec<
     let arrived_over = headers
         .get(axum::http::header::HOST)
         .and_then(|host| host.to_str().ok())
-        .and_then(smeltr::startup_config::split_authority)
+        .and_then(crate::startup_config::split_authority)
         .map(|(host, _)| host);
     if let Some(host) = arrived_over
         && serving.names.iter().any(|name| name.eq_ignore_ascii_case(&host))
@@ -349,7 +349,7 @@ async fn serve_newest(
     let store = state.auth.store.clone();
     let wanted = name.to_string();
     let (version, certificate, key) =
-        blocking(move || smeltr::leader::certificates::newest_certificate(store.as_ref(), &wanted))
+        blocking(move || crate::leader::certificates::newest_certificate(store.as_ref(), &wanted))
             .await
             .map_err(|e| unavailable(e.to_string()))?
             .ok_or_else(|| Refusal::not_found(format!("there is no certificate named {name:?}")))?;
@@ -392,10 +392,10 @@ async fn serve_newest(
 }
 
 /// Keeps what this leader issues and orders up to date, for as long as it runs. Each hour, and at once after the
-/// encryption key is regenerated ([`smeltr::leader::certificates::RENEW_NOW`]), it renews each certificate it issued that is due,
+/// encryption key is regenerated ([`crate::leader::certificates::RENEW_NOW`]), it renews each certificate it issued that is due,
 /// serving the new version where it serves that one, then orders over ACME where that is due.
 /// A new version reaches the workers presenting it on their next heartbeat (`leader::heartbeat`).
-pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader::AppState) {
+pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: crate::leader::AppState) {
     let state = Certificates {
         auth: auth.clone(),
         tls: Some(serving.clone()),
@@ -403,12 +403,12 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
     };
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(crate::acme_api::RENEWAL_TICK) => {}
-            _ = smeltr::leader::certificates::RENEW_NOW.notified() => {}
+            _ = tokio::time::sleep(crate::leader::api::acme::RENEWAL_TICK) => {}
+            _ = crate::leader::certificates::RENEW_NOW.notified() => {}
         }
         let _pass = tracing::trace_span!(target: "certificates", "a background pass", task = "renew certificates");
         renew_issued(&state, &serving).await;
-        crate::acme_api::renew_if_due(&auth, &serving).await;
+        crate::leader::api::acme::renew_if_due(&auth, &serving).await;
     }
 }
 
@@ -416,14 +416,14 @@ pub async fn keep_renewed(auth: Auth, serving: Arc<Tls>, leader: smeltr::leader:
 async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = now_millis();
-    let tried = match smeltr::leader::certificates::renew_issued(&state.leader, now_ms).await {
+    let tried = match crate::leader::certificates::renew_issued(&state.leader, now_ms).await {
         Ok(tried) => tried,
         Err(e) => {
             tracing::warn!(name: "renewal_failed", target: "certificates", error = %e, "could not read the certificates to renew");
             return;
         }
     };
-    let served = smeltr::leader::certificates::served_names(&serving.dir).unwrap_or_else(|e| {
+    let served = crate::leader::certificates::served_names(&serving.dir).unwrap_or_else(|e| {
         tracing::warn!(name: "served_list_unreadable", target: "heartbeats", error = %e, "which certificates the socket serves could not be read, so a renewed one is not put on it until the next pass");
         Default::default()
     });
@@ -451,7 +451,7 @@ async fn renew_issued(state: &Certificates, serving: &Arc<Tls>) {
 
 /// `GET /api/certificates`: the certificates in the list.
 async fn list(State(state): State<Certificates>) -> Response {
-    smeltr::leader::certificates::list_certificates(State(state.leader))
+    crate::leader::certificates::list_certificates(State(state.leader))
         .await
         .into_response()
 }
@@ -462,7 +462,7 @@ async fn create(
     actor: axum::Extension<Actor>,
     request: Json<NewCertificate>,
 ) -> Response {
-    smeltr::leader::certificates::create_certificate(State(state.leader), Some(actor), request)
+    crate::leader::certificates::create_certificate(State(state.leader), Some(actor), request)
         .await
         .into_response()
 }
@@ -477,7 +477,7 @@ async fn replace(
     Json(request): Json<CertificateRequest>,
 ) -> Response {
     let store = |request| {
-        smeltr::leader::certificates::replace_certificate(
+        crate::leader::certificates::replace_certificate(
             State(state.leader.clone()),
             Some(actor.clone()),
             Path(name.clone()),
@@ -488,7 +488,7 @@ async fn replace(
         return store(request).await.into_response();
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    match smeltr::leader::certificates::served_names(&serving.dir) {
+    match crate::leader::certificates::served_names(&serving.dir) {
         Ok(served) if served.contains(&name) => {}
         Ok(_) => return store(request).await.into_response(),
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
@@ -628,7 +628,7 @@ async fn cut_over(
     }
     // The same withdrawal the deadline performs, through the same function: an enrollment code naming the root just
     // retired brings nobody in, and which of the two paths reached the cutover is not something it should depend on.
-    smeltr::leader::enrollment_codes::withdraw_off_authority(&serving.leader, &actor).await;
+    crate::leader::enrollment_codes::withdraw_off_authority(&serving.leader, &actor).await;
     serve_what_is_on_disk(&state, &serving).await
 }
 
@@ -729,7 +729,7 @@ async fn serve_what_is_on_disk(state: &Certificates, serving: &Arc<Tls>) -> Resp
 ///
 /// A reload reaches every handshake after it and no connection already open, which is why replacing a certificate
 /// does not end the session that replaced it.
-pub(crate) fn reload_socket(serving: &Tls) -> Result<(), String> {
+pub fn reload_socket(serving: &Tls) -> Result<(), String> {
     // The state of the disk this reload is for, taken with the files themselves. A replacement landing while the
     // reload below runs leaves the socket on this one, which is what says the two have parted.
     let (generation, chain, key) = tls::to_serve(&serving.dir)?;

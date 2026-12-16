@@ -8,7 +8,7 @@
 //! A conversation is its person's alone: anyone else's reads as not there. An agent reaches only the conversation
 //! it works in, and only to read it.
 
-use smeltr::sync::Mutex;
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,19 +23,19 @@ use axum::response::{IntoResponse, Response};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 
-use smeltr::core::time::now_millis;
-use smeltr::leader::access::ByAgent;
-use smeltr::leader::agent::{self, Answer, ApiCall, Ended, Host};
-use smeltr::leader::blocking;
-use smeltr::leader::docs::snippet;
-use smeltr::leader::envelope::Envelope;
-use smeltr::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
-use smeltr::leader::store::{Actor, ConversationRecord, StoreError};
+use crate::core::time::now_millis;
+use crate::leader::access::ByAgent;
+use crate::leader::agent::{self, Answer, ApiCall, Ended, Host};
+use crate::leader::blocking;
+use crate::leader::docs::snippet;
+use crate::leader::envelope::Envelope;
+use crate::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
+use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
-use crate::accounts_api::store_call;
-use crate::agent_catalog::CATALOG;
-use crate::agents_api::refused_while_off;
-use crate::gate::{Auth, CSRF_HEADER, presented_key, presented_token, refuse};
+use crate::leader::api::accounts::store_call;
+use crate::leader::api::agent_catalog::CATALOG;
+use crate::leader::api::agents::refused_while_off;
+use crate::leader::api::gate::{Auth, CSRF_HEADER, presented_key, presented_token, refuse};
 
 /// The most of a request's answer read back from the router. Far beyond any JSON answer the API gives; the model
 /// reads only [`agent::MAX_RESULT`] of it.
@@ -71,7 +71,7 @@ pub struct Chats {
 type Slot = Arc<Mutex<Option<Run>>>;
 
 /// `slot`'s run, held.
-fn hold(slot: &Slot) -> smeltr::sync::MutexGuard<'_, Option<Run>> {
+fn hold(slot: &Slot) -> crate::sync::MutexGuard<'_, Option<Run>> {
     slot.lock()
 }
 
@@ -82,7 +82,7 @@ impl Chats {
         let _ = self.router.set(router);
     }
 
-    fn slots(&self) -> smeltr::sync::MutexGuard<'_, HashMap<String, Slot>> {
+    fn slots(&self) -> crate::sync::MutexGuard<'_, HashMap<String, Slot>> {
         self.slots.lock()
     }
 
@@ -258,7 +258,7 @@ pub async fn start(
     };
     let at = now_millis();
     let conversation = ConversationRecord {
-        id: format!("c_{}", smeltr::leader::auth::generate_secret().split_at(24).0),
+        id: format!("c_{}", crate::leader::auth::generate_secret().split_at(24).0),
         user_id: actor.id.clone(),
         title: message.chars().take(TITLE_CHARS).collect(),
         created_at: at,
@@ -399,7 +399,7 @@ async fn begin(
             None => Credential::Session(presented_token(headers, auth.origin.cookie_name()).unwrap_or_default()),
         },
         stop,
-        person: smeltr::leader::auth::hash_secret(&actor.id),
+        person: crate::leader::auth::hash_secret(&actor.id),
         picked,
     };
     tokio::spawn(async move {
@@ -577,8 +577,8 @@ impl Host for Turned {
                 .map(|(k, v)| {
                     format!(
                         "{}={}",
-                        smeltr::io::http::percent_encode(k),
-                        smeltr::io::http::percent_encode(v)
+                        crate::io::http::percent_encode(k),
+                        crate::io::http::percent_encode(v)
                     )
                 })
                 .collect();
@@ -906,7 +906,7 @@ pub async fn delete(
     }
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
     // That it was deleted is recorded; what it said is not kept.
-    let event = smeltr::leader::accounts::event_for(&actor, "conversation-delete", &gone, "ok");
+    let event = crate::leader::accounts::event_for(&actor, "conversation-delete", &gone, "ok");
     let deleted = blocking(move || {
         let slot = chats.slot(&id);
         let mut run = hold(&slot);
@@ -918,9 +918,9 @@ pub async fn delete(
         chats.slots().remove(&id);
         Ok::<_, StoreError>(deleted)
     });
-    match smeltr::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event)).await {
+    match crate::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event)).await {
         Ok(_) => Envelope::done().into_response(),
-        Err(e) => crate::accounts_api::unavailable(e),
+        Err(e) => crate::leader::api::accounts::unavailable(e),
     }
 }
 

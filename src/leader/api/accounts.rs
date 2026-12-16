@@ -4,9 +4,9 @@
 //! Behind the gate, so every handler has an [`Actor`] the server built. Who is acting is taken from that and
 //! never from the body: a caller naming themselves in JSON is naming nothing.
 //!
-//! An account signs in with a password, through an OpenID provider, or with a key (`key_accounts_api`). A local
+//! An account signs in with a password, through an OpenID provider, or with a key (`api::key_accounts`). A local
 //! account holds the roles it is given here. An OIDC account holds the roles its provider's groups give it
-//! (`roles_api`), which the roster reports beside it. A key account holds the roles it is given here, or
+//! (`api::roles`), which the roster reports beside it. A key account holds the roles it is given here, or
 //! everything when it is made an administrator.
 
 use axum::Json;
@@ -14,15 +14,16 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use smeltr::leader::access::{Access, Role, given_by};
-use smeltr::leader::envelope::Envelope;
-use smeltr::leader::store::{
+use crate::leader::access::{Access, Role, given_by};
+use crate::leader::envelope::Envelope;
+use crate::leader::store::{
     AccountError, Actor, AuthSource, NewLocalUser, Store, StoreError, StoredSettings, UserRecord,
 };
-use smeltr::leader::{accounts, blocking, sessions};
+use crate::leader::{accounts, blocking, sessions};
 
-use crate::gate::{AccessDto, Auth, refuse, store_unavailable_because};
-use crate::key_accounts_api::{self, KeyDto};
+use crate::leader::api;
+use crate::leader::api::gate::{AccessDto, Auth, refuse, store_unavailable_because};
+use crate::leader::api::key_accounts::KeyDto;
 
 /// An account as the roster shows it. No verifier, no password state beyond whether one must be changed, and
 /// never a key or its hash.
@@ -171,7 +172,7 @@ pub async fn create_account(
             roles,
         } => create_user(&auth, &actor, &username, &display_name, roles).await,
         CreateRequest::Key { display_name, roles } => {
-            key_accounts_api::create_key_account(&auth, &actor, &display_name, roles).await
+            api::key_accounts::create_key_account(&auth, &actor, &display_name, roles).await
         }
     }
 }
@@ -490,20 +491,23 @@ pub(crate) fn unprintable(c: char) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// How long a test waits for what it expects to happen.
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-    fn audit_store(label: &str) -> std::sync::Arc<smeltr::leader::store::Store> {
+    fn audit_store(label: &str) -> std::sync::Arc<crate::leader::store::Store> {
         let key = std::env::temp_dir().join(format!("smeltr-audited-{label}-{}.key", std::process::id()));
-        std::sync::Arc::new(smeltr::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap())
+        std::sync::Arc::new(crate::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap())
     }
 
     /// Waits until `tap` has heard the security event `action` on `subject`, and returns every event it has heard by
     /// then.
-    async fn heard_until(tap: &smeltr::logs::Tap, action: &str, subject: &str) -> Vec<(String, String, String)> {
+    async fn heard_until(tap: &crate::logs::Tap, action: &str, subject: &str) -> Vec<(String, String, String)> {
         let deadline = std::time::Instant::now() + DEADLINE;
         let mut heard = Vec::new();
         while !heard.iter().any(|(_, a, s)| a == action && s == subject) {
@@ -512,7 +516,7 @@ mod tests {
                 "no {action} on {subject}: {heard:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            heard.extend(crate::accounts_fuzz::recorded(tap));
+            heard.extend(crate::leader::api::accounts::fuzz::recorded(tap));
         }
         heard
     }
@@ -520,8 +524,8 @@ mod tests {
     /// A change's security event is still said when its request is dropped while the change runs on the blocking pool.
     #[tokio::test]
     async fn a_blocking_change_whose_request_was_dropped_is_still_audited() {
-        smeltr::logs::start();
-        let tap = smeltr::logs::tap();
+        crate::logs::start();
+        let tap = crate::logs::tap();
         let store = audit_store("blocking");
         let (started, running) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
@@ -545,8 +549,8 @@ mod tests {
     /// A change's security event is still said when its request is dropped while the change awaits something.
     #[tokio::test]
     async fn an_async_change_whose_request_was_dropped_is_still_audited() {
-        smeltr::logs::start();
-        let tap = smeltr::logs::tap();
+        crate::logs::start();
+        let tap = crate::logs::tap();
         let store = audit_store("async");
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
@@ -569,8 +573,8 @@ mod tests {
     /// A change that fails says nothing, and neither does one whose result calls for no event.
     #[tokio::test]
     async fn a_failed_change_or_one_that_calls_for_no_event_says_nothing() {
-        smeltr::logs::start();
-        let tap = smeltr::logs::tap();
+        crate::logs::start();
+        let tap = crate::logs::tap();
         let store = audit_store("nothing");
         let event = |subject: &str| accounts::event_for(&Actor::system(), "branch-overwrite", subject, "ok");
         let (failed, refused) = (event("failed"), event("refused"));
@@ -624,10 +628,10 @@ mod tests {
     /// it.
     #[test]
     fn an_oidc_account_is_listed_with_its_roles_and_access() {
-        use smeltr::leader::access::Level;
-        use smeltr::leader::store::OidcSignIn;
+        use crate::leader::access::Level;
+        use crate::leader::store::OidcSignIn;
         let key = std::env::temp_dir().join(format!("smeltr-users-api-roles-{}.key", std::process::id()));
-        let store = smeltr::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap();
+        let store = crate::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap();
         let groups = vec!["smeltr-payments".to_string(), "everyone".to_string()];
         let created = accounts::event_for(&Actor::system(), "account-create", "u_oidc", "ok");
         let user = store

@@ -26,22 +26,22 @@ use axum::extract::State;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::core::time::now_millis;
-use smeltr::leader::access::{Access, ByAgent, Level, given_by};
-use smeltr::leader::accounts;
-use smeltr::leader::auth::hash_secret;
-use smeltr::leader::blocking;
-use smeltr::leader::envelope::{Reason, Refusal, log_refused};
-use smeltr::leader::sessions::{Refused, Sessions};
-use smeltr::leader::store::{Actor, AuthSource, Recorded, Store, StoreError, UserRecord};
-use smeltr::leader::throttle::LoginThrottle;
+use crate::core::time::now_millis;
+use crate::leader::access::{Access, ByAgent, Level, given_by};
+use crate::leader::accounts;
+use crate::leader::auth::hash_secret;
+use crate::leader::blocking;
+use crate::leader::envelope::{Reason, Refusal, log_refused};
+use crate::leader::sessions::{Refused, Sessions};
+use crate::leader::store::{Actor, AuthSource, Recorded, Store, StoreError, UserRecord};
+use crate::leader::throttle::LoginThrottle;
 
-use crate::policy;
+use crate::leader::api::policy;
 
 /// The header an unsafe request echoes its session's CSRF value in.
 pub const CSRF_HEADER: &str = "x-smeltr-csrf";
 
-/// How many password hashes run at once. Each takes [`smeltr::leader::accounts`]'s memory for as long as it runs,
+/// How many password hashes run at once. Each takes [`crate::leader::accounts`]'s memory for as long as it runs,
 /// so this number times that memory is what a login flood can occupy.
 ///
 /// Two: enough that one person's login is not queued behind another's, few enough that the leader still answers
@@ -62,13 +62,13 @@ pub struct Auth {
     pub settings_writes: Arc<tokio::sync::Mutex<()>>,
     pub origin: Arc<Origin>,
     /// Sign-ins through the OpenID provider that are under way, and what is known about the provider.
-    pub oidc: Arc<crate::oidc_api::Oidc>,
+    pub oidc: Arc<crate::leader::api::oidc::Oidc>,
     /// The turns people's agents are running, and the router their calls go through.
-    pub chats: Arc<crate::chat_api::Chats>,
+    pub chats: Arc<crate::leader::api::chat::Chats>,
 }
 
 impl Auth {
-    pub fn new(store: Arc<Store>, origin: Origin, lifetimes: smeltr::leader::sessions::Lifetimes) -> Auth {
+    pub fn new(store: Arc<Store>, origin: Origin, lifetimes: crate::leader::sessions::Lifetimes) -> Auth {
         let sessions = Sessions::default();
         sessions.set_lifetimes(lifetimes);
         Auth {
@@ -78,8 +78,8 @@ impl Auth {
             hashes: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_HASHES)),
             settings_writes: Arc::new(tokio::sync::Mutex::new(())),
             origin: Arc::new(origin),
-            oidc: Arc::new(crate::oidc_api::Oidc::default()),
-            chats: Arc::new(crate::chat_api::Chats::default()),
+            oidc: Arc::new(crate::leader::api::oidc::Oidc::default()),
+            chats: Arc::new(crate::leader::api::chat::Chats::default()),
         }
     }
 }
@@ -841,12 +841,12 @@ mod tests {
         use std::collections::BTreeMap;
         use std::path::Path;
 
+        use crate::leader::access::{ADMINISTRATOR, AgentPermissions, Role};
+        use crate::leader::accounts;
+        use crate::leader::store::Store;
+        use crate::leader::store::{NewApiKey, NewKeyAccount, OidcSignIn};
         use axum::Router;
         use axum::routing::{get, put};
-        use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, Role};
-        use smeltr::leader::accounts;
-        use smeltr::leader::store::Store;
-        use smeltr::leader::store::{NewApiKey, NewKeyAccount, OidcSignIn};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const ORIGIN: &str = "http://127.0.0.1:4000";
@@ -1050,8 +1050,8 @@ mod tests {
         /// recorded itself, or that changes nothing, is not recorded twice.
         #[tokio::test]
         async fn a_change_that_records_nothing_is_recorded_by_the_gate() {
-            smeltr::logs::start();
-            let tap = smeltr::logs::tap();
+            crate::logs::start();
+            let tap = crate::logs::tap();
             let store = store();
             let admins = Role {
                 name: ADMINISTRATOR.into(),
@@ -1087,7 +1087,7 @@ mod tests {
             let mut rows = Vec::new();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while rows.len() < 2 && std::time::Instant::now() < deadline {
-                let theirs = crate::accounts_fuzz::recorded(&tap)
+                let theirs = crate::leader::api::accounts::fuzz::recorded(&tap)
                     .into_iter()
                     .filter(|(actor, ..)| *actor == person.id);
                 rows.extend(theirs.map(|(_, action, subject)| (action, subject)));
@@ -1182,7 +1182,7 @@ mod tests {
 
         /// A new key for the key account `id`, expiring at `expires_at`, and the key itself.
         fn key_of(store: &Store, id: &str, key_id: &str, expires_at: Option<i64>) -> String {
-            let key = smeltr::leader::auth::generate_secret();
+            let key = crate::leader::auth::generate_secret();
             let made = accounts::event_for(&Actor::system(), "key-create", key_id, "ok");
             let hash = hash_secret(&key);
             let new_key = NewApiKey {

@@ -4,11 +4,11 @@
 
 use axum::Json;
 
-use smeltr::config_file::SourceDto;
-use smeltr::io::settings::SourceKind;
-use smeltr::io::sql::{Bind, Query, ReadFrom, Refused, Statement};
-use smeltr::io::sql_source::{Mode, SqlSourceConfig, Start};
-use smeltr::leader::envelope::{Envelope, Refusal};
+use crate::config_file::SourceDto;
+use crate::io::settings::SourceKind;
+use crate::io::sql::{Bind, Query, ReadFrom, Refused, Statement};
+use crate::io::sql_source::{Mode, SqlSourceConfig, Start};
+use crate::leader::envelope::{Envelope, Refusal};
 
 #[derive(serde::Deserialize)]
 pub struct StatementRequest {
@@ -101,7 +101,7 @@ fn statements(source: SourceDto) -> Result<Shown, String> {
             batch: sql.batch.0,
             place: "".into(),
         },
-        Some(_) => match smeltr::worker::capture::cold::source_config_of(source)?.kind {
+        Some(_) => match crate::worker::capture::cold::source_config_of(source)?.kind {
             SourceKind::Sql(sql) => sql.source,
             _ => unreachable!("an SQL source loads as an SQL one"),
         },
@@ -121,7 +121,7 @@ fn statements(source: SourceDto) -> Result<Shown, String> {
             ..config.clone()
         },
         Mode::Comparing { .. } | Mode::EveryPoll => SqlSourceConfig {
-            mode: Mode::Incrementing(smeltr::io::sql_source::Position {
+            mode: Mode::Incrementing(crate::io::sql_source::Position {
                 columns: Vec::new(),
                 settle_secs: None,
                 start: Start::Beginning,

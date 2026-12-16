@@ -13,13 +13,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
-use smeltr::core::time::now_millis;
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::store::{Actor, SecretSave, StoredSettings};
-use smeltr::leader::{accounts, acme, acme_dns, blocking, tls};
+use crate::core::time::now_millis;
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::store::{Actor, SecretSave, StoredSettings};
+use crate::leader::{accounts, acme, acme_dns, blocking, tls};
 
-use crate::certificates_api::{self, Tls};
-use crate::gate::{Auth, refuse};
+use crate::leader::api;
+use crate::leader::api::certificates::Tls;
+use crate::leader::api::gate::{Auth, refuse};
 
 /// The one order a leader runs at a time, and the step it is on. An order runs on its own, past the request that
 /// began it: a page reads where it is from the settings it reads anyway.
@@ -45,7 +46,7 @@ pub fn router(auth: Auth, tls: Option<Arc<Tls>>) -> axum::Router {
         .route("/api/settings/tls/acme/order", post(order))
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
-            crate::gate::require_principal,
+            crate::leader::api::gate::require_principal,
         ))
         .with_state(state)
 }
@@ -97,7 +98,7 @@ async fn read(state: &Acme) -> Result<AcmeDto, String> {
         eab_hmac_set: settings.eab_hmac.is_some(),
         cloudflare_token_set: settings.cloudflare_token.is_some(),
         settings,
-        http_port: smeltr::startup_config::acme_http_port(),
+        http_port: crate::startup_config::acme_http_port(),
         not_after_millis: issued.not_after_millis,
         renew_after_millis: issued.renew_after_millis,
         last_attempt_millis: issued.last_attempt_millis,
@@ -270,7 +271,7 @@ async fn write(state: &Acme, actor: &Actor, request: PutSettings) -> Result<(), 
 /// What a renewal does on its own, begun while somebody watches: the failure an authority answers with is theirs
 /// to read, as the last error the settings carry.
 async fn order(State(state): State<Acme>, actor: axum::Extension<Actor>, headers: axum::http::HeaderMap) -> Response {
-    let serving = match certificates_api::serving_tls(state.tls.as_ref()) {
+    let serving = match api::certificates::serving_tls(state.tls.as_ref()) {
         Ok(serving) => serving.clone(),
         Err(response) => return *response,
     };
@@ -287,7 +288,7 @@ async fn order(State(state): State<Acme>, actor: axum::Extension<Actor>, headers
     let Ok(one) = serving.ordering.one.clone().try_lock_owned() else {
         return refuse(StatusCode::CONFLICT, ALREADY_ORDERING);
     };
-    let required = certificates_api::must_serve(&serving, &headers);
+    let required = api::certificates::must_serve(&serving, &headers);
     // Said before the answer, so the page it goes to shows the order running.
     serving.ordering.progress.set(acme::Step::Account);
     let auth = state.auth.clone();
@@ -392,12 +393,12 @@ async fn order_once(
     let (what, subject) = if issued.rotates {
         (
             "authority-rotation-begun",
-            certificates_api::root_in_force(&serving.dir)?,
+            api::certificates::root_in_force(&serving.dir)?,
         )
     } else {
         ("certificate-ordered", issued.certificate.fingerprint.clone())
     };
-    certificates_api::record(auth, actor, what, &subject).await;
+    api::certificates::record(auth, actor, what, &subject).await;
     let store = auth.store.clone();
     let listed = issued.clone();
     let entry = blocking(move || acme::list(store.as_ref(), &listed)).await?;
@@ -409,7 +410,7 @@ async fn order_once(
     }
     acme::succeeded(&serving.dir, settings, &issued, now_ms)?;
     if serve && !issued.rotates {
-        certificates_api::reload_socket(serving)?;
+        api::certificates::reload_socket(serving)?;
     }
     Ok(())
 }
@@ -446,7 +447,7 @@ pub(crate) async fn renew_if_due(auth: &Auth, serving: &Arc<Tls>) {
     // An order a regenerated key cannot open is ordered again at once, as an issued certificate is issued again.
     let store = auth.store.clone();
     let unopenable = blocking(move || store.key_standing()).await.is_ok_and(|standing| {
-        (standing.unopenable).contains(&smeltr::leader::store::Unopenable::Certificate(acme::ENTRY.to_string()))
+        (standing.unopenable).contains(&crate::leader::store::Unopenable::Certificate(acme::ENTRY.to_string()))
     });
     if !due && !unopenable {
         return;

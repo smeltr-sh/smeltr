@@ -30,7 +30,7 @@ export function rememberScopeRead(groups: WorkerGroupDto[], sharedHue: number | 
 }
 
 /** The order a fleet's groups take their hues in. The leader assigns from the
- * same list (`worker_groups_api.rs`), so a hue it hands out and a hue derived
+ * same list (`api/worker_groups.rs`), so a hue it hands out and a hue derived
  * here are the same numbers. */
 const DEFAULT_HUES = [240, 330, 180, 120, 90, 30, 270, 300, 210, 60, 0, 150];
 

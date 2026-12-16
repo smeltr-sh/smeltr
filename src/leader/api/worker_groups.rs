@@ -1,7 +1,7 @@
 //! Worker groups: what the GUI's group picker and Cluster page read, and where a group starts.
 //!
 //! A group exists on a commit exactly when `groups/<id>/` holds a file there (design doc, Control plane). Creating
-//! one is a config write like any other -- `POST /api/worker-groups` commits the manifest onto a branch (`config_api`)
+//! one is a config write like any other -- `POST /api/worker-groups` commits the manifest onto a branch (`api::config`)
 //! and does not open a change; an admin configures the group, then submits one change carrying it. `GET
 //! /api/worker-groups` answers from the repository (`leader::git`, `leader::tree`). It lists every group the
 //! caller's own branch holds now. Each one is marked deployed when `main` holds it too. It also names `shared`'s
@@ -17,15 +17,16 @@ use axum::Json;
 use axum::extract::{Extension, Query};
 use axum::http::HeaderMap;
 
-use smeltr::config_file::{self, FileConfig, FileSet};
-use smeltr::leader::access::{Access, Level};
-use smeltr::leader::store::Actor;
-use smeltr::leader::{AppState, blocking, blocking_answer, git, tree};
-use smeltr::startup_config::leader_data_dir;
+use crate::config_file::{self, FileConfig, FileSet};
+use crate::leader::access::{Access, Level};
+use crate::leader::store::Actor;
+use crate::leader::{AppState, blocking, blocking_answer, git, tree};
+use crate::startup_config::leader_data_dir;
 
-use smeltr::leader::envelope::{Empty, Envelope, Refusal};
+use crate::leader::envelope::{Empty, Envelope, Refusal};
 
-use crate::config_api::{self, Save, UNNAMED_BRANCH, Writing};
+use crate::leader::api;
+use crate::leader::api::config::{Save, UNNAMED_BRANCH, Writing};
 
 #[derive(serde::Deserialize, Default)]
 pub struct WorkerGroupQuery {
@@ -119,7 +120,7 @@ fn resolve_branch_commit(repo: &Path, branch: &str) -> Result<String, Refusal> {
 fn list_groups_in(
     data_dir: &Path,
     branch: &str,
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
 ) -> Result<Vec<WorkerGroupOut>, String> {
     let q = WorkerGroupQuery {
         branch: Some(branch.to_string()),
@@ -135,7 +136,7 @@ fn list_groups_in(
 fn listed(
     repo: &Path,
     q: &WorkerGroupQuery,
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
 ) -> Result<(Vec<WorkerGroupOut>, Option<String>), Refusal> {
     let deployed = git::deployed(repo);
     let commit = if q.deployed {
@@ -160,7 +161,7 @@ fn list_branch_groups_at(
     repo: &Path,
     deployed_commit: Option<&str>,
     branch_commit: &str,
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
 ) -> Result<Vec<WorkerGroupOut>, String> {
     let hues = store.group_hues().map_err(|e| e.to_string())?;
 
@@ -283,7 +284,7 @@ fn group_held(writing: &Writing, id: &str) -> Result<bool, String> {
 pub fn seed_default_group(
     data_dir: &Path,
     group_id: &str,
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
 ) -> Result<bool, String> {
     let subtree = git::group_subtree(group_id).map_err(|e| e.to_string())?;
     let edit = git::FileEdit {
@@ -310,7 +311,7 @@ pub fn seed_default_group(
 /// bare (`ScopePicker.svelte`). `shared` is not a group and holds no manifest, so seeding it does not wait
 /// on `main`'s first commit the way a group's does -- it only needs the store, and runs every start,
 /// stopping the moment a hue is already there. Answers whether this call was the one that set it.
-pub fn seed_shared_hue(store: &smeltr::leader::store::Store) -> Result<bool, String> {
+pub fn seed_shared_hue(store: &crate::leader::store::Store) -> Result<bool, String> {
     let hues = store.group_hues().map_err(|e| e.to_string())?;
     if hues.contains_key(config_file::SHARED_DIR) {
         return Ok(false);
@@ -330,7 +331,7 @@ fn create_group_in(
     branch: &str,
     base: Option<&str>,
     req: CreateWorkerGroupRequest,
-    store: &smeltr::leader::store::Store,
+    store: &crate::leader::store::Store,
     author: &Actor,
 ) -> Envelope<Save> {
     // Read before the write: a hue is picked against the groups that already exist, so a new one is distinct from
@@ -468,7 +469,7 @@ pub async fn delete_worker_group(
     Query(q): Query<WorkerGroupQuery>,
     headers: HeaderMap,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
+    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
     blocking_answer(move || delete_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, &actor)).await
 }
 
@@ -489,7 +490,7 @@ pub async fn set_group_hue(
     Json(req): Json<SetGroupHueRequest>,
 ) -> Envelope {
     let store = state.store.clone();
-    let event = smeltr::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
+    let event = crate::leader::accounts::event_for(&actor, "group-hue", &format!("{id}: {}", req.hue), "ok");
     let set = blocking(move || store.set_group_hue(&id, req.hue, Some(&event))).await;
     set.map(|()| Empty).into()
 }
@@ -501,7 +502,7 @@ pub async fn update_worker_group(
     headers: HeaderMap,
     Json(req): Json<UpdateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
+    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
     blocking_answer(move || update_group_in(&leader_data_dir(), &branch, base.as_deref(), &id, req, &actor)).await
 }
 
@@ -512,7 +513,7 @@ pub async fn create_worker_group(
     headers: HeaderMap,
     Json(req): Json<CreateWorkerGroupRequest>,
 ) -> Envelope<Save> {
-    let (branch, base) = (q.name().to_string(), config_api::base_commit(&headers));
+    let (branch, base) = (q.name().to_string(), api::config::base_commit(&headers));
     let store = state.store.clone();
     blocking_answer(move || {
         create_group_in(
@@ -529,7 +530,7 @@ pub async fn create_worker_group(
 
 #[cfg(test)]
 mod tests {
-    use smeltr::leader::store::Store;
+    use crate::leader::store::Store;
 
     use super::*;
 
@@ -578,7 +579,7 @@ mod tests {
     fn a_fresh_install_starts_with_the_group_a_worker_will_name() {
         let data = temp_dir("seed-fresh");
         let store = test_store("seed-fresh");
-        assert!(seed_default_group(&data, smeltr::startup_config::DEFAULT_WORKER_GROUP, &store).unwrap());
+        assert!(seed_default_group(&data, crate::startup_config::DEFAULT_WORKER_GROUP, &store).unwrap());
 
         let repo = git::repo_path(&data);
         let head = git::main_head(&repo).expect("main has a commit");

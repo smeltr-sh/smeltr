@@ -10,15 +10,15 @@ use axum::extract::{Path as AxPath, Query};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
-use smeltr::config_file::{
+use crate::config_file::{
     self, Credential, FileConfig, FileSet, Objects, Part, PartId, TestSummary, list_tests, sample_path, slugify,
     test_path,
 };
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::{blocking, blocking_answer, streamed};
-use smeltr::startup_config::leader_data_dir;
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::{blocking, blocking_answer, streamed};
+use crate::startup_config::leader_data_dir;
 
-use crate::config_api::{ConfigQuery, Reading, merged_file};
+use crate::leader::api::config::{ConfigQuery, Reading, merged_file};
 
 #[derive(serde::Deserialize)]
 pub struct ExportQuery {
@@ -260,9 +260,9 @@ fn zipped(files: &BTreeMap<String, Held>, out: impl Write) -> std::io::Result<()
 mod tests {
     use std::io::Read;
 
+    use crate::leader::git;
+    use crate::leader::store::Actor;
     use serde_json::json;
-    use smeltr::leader::git;
-    use smeltr::leader::store::Actor;
 
     use super::*;
 
@@ -275,7 +275,7 @@ mod tests {
 
     /// `bytes` put in `repo`'s lookup store, as the pointer a commit holds for them.
     fn stored(repo: &Path, bytes: &[u8]) -> Vec<u8> {
-        let mut incoming = smeltr::lookup::store::Incoming::new(repo).unwrap();
+        let mut incoming = crate::lookup::store::Incoming::new(repo).unwrap();
         std::io::Write::write_all(&mut incoming, bytes).unwrap();
         incoming.finish(None).unwrap().text().into_bytes()
     }

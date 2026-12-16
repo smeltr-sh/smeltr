@@ -15,19 +15,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::core::time::now_millis;
+use crate::leader::access::{ADMINISTRATOR, AgentPermissions, ByAgent, Level, Role};
+use crate::leader::store::Store;
+use crate::leader::store::{Actor, NewApiKey, NewLocalUser, OidcSignIn};
+use crate::leader::{accounts, auth as tokens};
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
 use serde_json::{Value, json};
-use smeltr::core::time::now_millis;
-use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, ByAgent, Level, Role};
-use smeltr::leader::store::Store;
-use smeltr::leader::store::{Actor, NewApiKey, NewLocalUser, OidcSignIn};
-use smeltr::leader::{accounts, auth as tokens};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fuzz::{self, Coverage, Rng};
-use crate::gate::{self, Auth, CSRF_HEADER, Origin};
-use crate::{accounts_api, key_accounts_api, roles_api};
+use crate::leader::api;
+use crate::leader::api::gate::{self, Auth, CSRF_HEADER, Origin};
 
 const ORIGIN: &str = "http://127.0.0.1:4000";
 const DAY_MILLIS: i64 = 86_400_000;
@@ -292,7 +292,7 @@ struct Leader {
     at: std::net::SocketAddr,
     by_agent: std::net::SocketAddr,
     /// This process's logs, as a logs source reads them, and the newest security event among them.
-    tap: smeltr::logs::Tap,
+    tap: crate::logs::Tap,
     newest: std::cell::RefCell<Option<(String, String, String)>>,
 }
 
@@ -306,19 +306,22 @@ fn routes(auth: Auth) -> Router {
         .route("/api/areas/:area/sources", put(reached))
         .route(
             "/api/accounts",
-            get(accounts_api::list_accounts).post(accounts_api::create_account),
+            get(api::accounts::list_accounts).post(api::accounts::create_account),
         )
         .route(
             "/api/accounts/:id",
-            patch(accounts_api::patch_account).delete(accounts_api::delete_account),
+            patch(api::accounts::patch_account).delete(api::accounts::delete_account),
         )
-        .route("/api/accounts/:id/reset-password", post(accounts_api::reset_password))
-        .route("/api/accounts/:id/revoke-sessions", post(accounts_api::revoke_sessions))
-        .route("/api/accounts/:id/keys", post(key_accounts_api::create_key))
-        .route("/api/accounts/:id/keys/:key", delete(key_accounts_api::revoke_key))
+        .route("/api/accounts/:id/reset-password", post(api::accounts::reset_password))
+        .route(
+            "/api/accounts/:id/revoke-sessions",
+            post(api::accounts::revoke_sessions),
+        )
+        .route("/api/accounts/:id/keys", post(api::key_accounts::create_key))
+        .route("/api/accounts/:id/keys/:key", delete(api::key_accounts::revoke_key))
         .route(
             "/api/roles/:name",
-            put(roles_api::put_role).delete(roles_api::delete_role),
+            put(api::roles::put_role).delete(api::roles::delete_role),
         )
         .with_state(auth.clone())
         .route_layer(axum::middleware::from_fn_with_state(auth, gate::require_principal))
@@ -358,8 +361,8 @@ impl Leader {
             at,
             by_agent,
             tap: {
-                smeltr::logs::start();
-                smeltr::logs::tap()
+                crate::logs::start();
+                crate::logs::tap()
             },
             newest: Default::default(),
         }
@@ -476,11 +479,11 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
 }
 
 /// The security events `tap` has heard since it was last read, oldest first, each as its actor, action and subject.
-pub(crate) fn recorded(tap: &smeltr::logs::Tap) -> Vec<(String, String, String)> {
+pub(crate) fn recorded(tap: &crate::logs::Tap) -> Vec<(String, String, String)> {
     let events = tap.drain(1024);
     let logs = events
         .iter()
-        .map(|event| serde_json::to_value(smeltr::heartbeat::LogDto::from(event)));
+        .map(|event| serde_json::to_value(crate::heartbeat::LogDto::from(event)));
     let logs = logs.flatten().filter(|log| log["type"] == "recorded");
     logs.map(|log| {
         let field = |name: &str| {

@@ -13,9 +13,9 @@
 
 use axum::http::Method;
 
-use smeltr::config_file::{GROUPS_DIR, SHARED_DIR, is_safe_group_id};
-use smeltr::leader::access::{Access, Level};
-use smeltr::leader::envelope::Refusal;
+use crate::config_file::{GROUPS_DIR, SHARED_DIR, is_safe_group_id};
+use crate::leader::access::{Access, Level};
+use crate::leader::envelope::Refusal;
 
 /// What a request needs.
 #[derive(Clone, Debug, PartialEq, Eq)]

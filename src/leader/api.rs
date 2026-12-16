@@ -1,0 +1,288 @@
+//! The routes the leader serves, all three families (`docs/architecture/api.md`), with the gate around the operator
+//! routes, and the GUI behind them all.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::routing::{delete, get, patch, post, put};
+
+use crate::leader::{self, AppState};
+
+mod accounts;
+pub mod acme;
+mod agent_catalog;
+mod agents;
+pub mod assets;
+pub mod auth;
+mod branch;
+mod capture;
+pub mod certificates;
+pub mod chat;
+pub mod config;
+mod connections;
+mod docs;
+mod export;
+pub mod gate;
+mod import;
+mod key_accounts;
+mod lookups;
+mod map;
+mod moves;
+pub mod oidc;
+mod policy;
+mod preview;
+mod roles;
+mod schema;
+mod sql;
+pub mod test;
+pub mod worker_groups;
+
+/// How large a body a signed-in person may send: a bundle edited as JSON, an uploaded file to import or preview, a
+/// lookup table's contents. The sign-in gate refuses a request before its body is read, so only a person the leader
+/// knows can make it hold this much. Sign-in, enrollment and the worker routes keep axum's default.
+const PEOPLE_BODY_LIMIT: usize = 1 << 30;
+
+/// Every route the leader serves: the operator routes behind `auth`'s gate, the worker and open routes beside them,
+/// and the GUI for any path that is not an API route. `certificates` is `None` on a leader serving plain HTTP.
+pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certificates::Tls>>) -> Router {
+    let stateful = leader::admin_router()
+        .route("/api/map", get(map::get_map))
+        .route("/api/map/measurements", get(map::get_map_measurements))
+        .route("/api/areas/:area/stats", get(map::get_stats))
+        .route("/api/branches/:name/deploy", post(branch::deploy_change))
+        .route("/api/main/deploy", post(branch::deploy_commit))
+        // Here for `State<AppState>`: the listing says what of each branch the remote holds.
+        .route("/api/branches", get(branch::list_branches).post(branch::create_branch))
+        // Here for `State<AppState>`: deleting one records who did, in the store.
+        .route(
+            "/api/branches/:name",
+            delete(branch::delete_branch).patch(branch::retitle_change),
+        )
+        .route("/api/preview/sql", post(sql::sql_statement))
+        .route("/api/captures", post(capture::start_capture))
+        .route(
+            "/api/captures/:session",
+            get(capture::capture_status).delete(capture::discard_capture),
+        )
+        .route("/api/captures/:session/stop", post(capture::stop_capture))
+        .route("/api/captures/:session/records", get(capture::capture_records))
+        .route("/api/captures/mine", get(capture::my_capture))
+        .route("/api/captures/paste", post(capture::hold_paste))
+        // Here for `State<AppState>`: a preview may run over a capture the leader holds.
+        .route("/api/areas/:area/preview/pipeline", post(preview::preview))
+        .route("/api/areas/:area/preview/routes", post(preview::route_preview))
+        // Not on `app` below with the rest of the worker-groups routes: both need `State<AppState>` -- the listing
+        // for `shared`'s hue, the create for a new group's -- the same reason `get_map` is here. `deploy_change`
+        // asks the store whether a remote owns `main`.
+        .route(
+            "/api/worker-groups",
+            get(worker_groups::list_worker_groups).post(worker_groups::create_worker_group),
+        )
+        .route("/api/worker-groups/:id/hue", put(worker_groups::set_group_hue))
+        // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
+        // it holds the certificate named.
+        .route("/api/areas/:area/sources", put(config::put_sources))
+        .route("/api/areas/:area/destinations", put(config::put_destinations))
+        .route("/api/areas/:area/moves", post(moves::move_objects))
+        .route("/api/areas/:area/preview/moves", post(moves::preview_move))
+        // Not on `app` below with the rest of the samples routes: the capture a sample is made from is held in
+        // `State<AppState>`.
+        .route("/api/areas/:area/samples", post(capture::save_capture))
+        // Not on `app` below with the rest of the config routes: retention after a table's saved contents and after an
+        // upload keeps what the fleet runs, which the registry knows. An edited CSV travels whole in this body, so it
+        // is as large as the file.
+        .route("/api/areas/:area/lookups", put(config::put_lookup_tables))
+        // A lookup file is streamed to disk, so the limit is what a disk takes rather than what memory holds.
+        .route(
+            "/api/areas/:area/lookups/upload",
+            post(lookups::upload_lookup).layer(axum::extract::DefaultBodyLimit::max(
+                crate::lookup::store::MAX_FILE_BYTES as usize,
+            )),
+        )
+        // Not on `app` below with the rest of the config routes: matching an import's credentials reads the secret
+        // list, and its lookup files go into the store. An export holds its lookup files, so it is streamed to disk
+        // like one.
+        .route(
+            "/api/areas/:area/imports",
+            post(import::import).layer(axum::extract::DefaultBodyLimit::max(
+                crate::lookup::store::MAX_FILE_BYTES as usize,
+            )),
+        )
+        .route(
+            "/api/areas/:area/preview/imports",
+            post(import::preview_import).layer(axum::extract::DefaultBodyLimit::max(
+                crate::lookup::store::MAX_FILE_BYTES as usize,
+            )),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            gate::require_principal,
+        ));
+    let routes = leader::compose(state.clone(), stateful);
+
+    let people = Router::new()
+        .route("/api/preview/onboard", post(preview::onboard_propose))
+        .route("/api/preview/line-breaker", post(preview::line_breaker))
+        .route("/api/preview/format", post(preview::format))
+        .route("/api/areas/:area/lookups/file", get(config::get_lookup_file))
+        .route("/api/areas/:area/lookups/mmdb", get(config::get_lookup_mmdb))
+        .route("/api/areas/:area/lookups/columns", get(config::get_lookup_columns))
+        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful_routes` instead:
+        // both need `State<AppState>`, which only that router carries.
+        .route(
+            "/api/worker-groups/:id",
+            put(worker_groups::update_worker_group).delete(worker_groups::delete_worker_group),
+        )
+        .route("/api/branches/:name/open", post(branch::open_change))
+        .route("/api/branches/:name/close", post(branch::close_change))
+        .route("/api/branches/:name/comments", post(branch::comment_on_change))
+        .route("/api/branches/:name/threads/:id", post(branch::resolve_thread))
+        .route("/api/branches/:name/reviews", post(branch::review_change))
+        .route("/api/branches/:name/timeline", get(branch::change_timeline))
+        // `/api/branches/:name/deploy` and `/api/main/deploy` are on `stateful_routes` instead: both wait their turn
+        // with the remote's syncs, which needs `State<AppState>`.
+        .route("/api/branches/:name/bring-current", post(branch::bring_current))
+        .route("/api/main/history", get(branch::history))
+        .route("/api/branches/:name/diff", get(branch::branch_diff))
+        .route("/api/branches/:name/schema-findings", get(branch::schema_findings))
+        .route("/api/main/diff", get(branch::commit_diff))
+        .route("/api/areas/:area/samples", get(config::list_samples))
+        .route(
+            "/api/areas/:area/samples/:id",
+            get(config::get_sample)
+                .put(config::put_sample)
+                .delete(config::delete_sample),
+        )
+        .route("/api/areas/:area/tests", get(test::list_tests))
+        .route(
+            "/api/areas/:area/tests/:id",
+            get(test::get_test).put(test::put_test).delete(test::delete_test),
+        )
+        .route("/api/areas/:area/test-runs", post(test::run_tests))
+        .route("/api/branches/:name/tests", get(test::list_change_tests))
+        .route("/api/branches/:name/test-runs", post(test::run_change_tests))
+        .route("/api/areas/:area", get(config::get_config))
+        .route("/api/areas/:area/unreadable", get(config::get_unreadable))
+        .route(
+            "/api/areas/:area/files/*path",
+            get(config::get_file).put(config::put_file).delete(config::delete_file),
+        )
+        .route("/api/preview/certificate", post(config::describe_certificates))
+        .route("/api/areas/:area/undo", post(config::undo))
+        .route("/api/areas/:area/routes", put(config::put_routes))
+        .route("/api/areas/:area/grok-patterns", put(config::put_grok_patterns))
+        .route("/api/areas/:area/schemas", put(config::put_schemas))
+        .route("/api/areas/:area/preview/schema-import", post(preview::import_schema))
+        .route("/api/preview/schema-read", post(schema::read))
+        .route("/api/preview/schema-export", post(schema::export))
+        .route("/api/preview/schema-standards", get(schema::standards))
+        .route("/api/areas/:area/manifest", put(config::put_manifest))
+        .route("/api/areas/:area/pipelines", get(config::list_pipelines))
+        .route(
+            "/api/areas/:area/pipelines/:id",
+            get(config::get_pipeline)
+                .put(config::put_pipeline)
+                .delete(config::delete_pipeline),
+        )
+        .route("/api/areas/:area/pipelines/:id/export", get(export::export_pipeline))
+        .route(
+            "/api/areas/:area/pipelines/:id/export/contents",
+            get(export::export_contents),
+        )
+        .route("/api/areas/:area/pipeline-callers", get(connections::pipeline_callers))
+        .route(
+            "/api/areas/:area/:section/:id/connections",
+            get(connections::get_connections),
+        )
+        .route("/api/docs", get(docs::list))
+        .route("/api/docs/page", get(docs::page));
+
+    // Account administration needs `State<Auth>` of its own, so it is merged here rather than declared with the
+    // config routes above -- and it must be inside the gate, which is what `route_layer` below covers.
+    let people = people.merge(
+        Router::new()
+            .route(
+                "/api/accounts",
+                get(accounts::list_accounts).post(accounts::create_account),
+            )
+            .route(
+                "/api/accounts/:id",
+                patch(accounts::patch_account).delete(accounts::delete_account),
+            )
+            .route("/api/accounts/:id/reset-password", post(accounts::reset_password))
+            .route("/api/accounts/:id/revoke-sessions", post(accounts::revoke_sessions))
+            .route("/api/accounts/:id/keys", post(key_accounts::create_key))
+            .route("/api/accounts/:id/keys/:key", delete(key_accounts::revoke_key))
+            .route(
+                "/api/me/agent-permissions",
+                get(agents::get_permissions).put(agents::put_permissions),
+            )
+            .route("/api/roles", get(roles::list_roles))
+            .route("/api/roles/:name", put(roles::put_role).delete(roles::delete_role))
+            .route(
+                "/api/settings/sessions",
+                get(accounts::get_session_settings).put(accounts::put_session_settings),
+            )
+            .route("/api/settings/oidc", get(oidc::get_settings).put(oidc::put_settings))
+            .route(
+                "/api/settings/agent",
+                get(agents::get_settings).put(agents::put_settings),
+            )
+            .route("/api/agent/models", get(chat::models))
+            .route("/api/agent/conversations", get(chat::list).post(chat::start))
+            .route("/api/agent/conversations/:id", get(chat::read).delete(chat::delete))
+            .route("/api/agent/conversations/:id/messages", post(chat::add_message))
+            .route("/api/agent/conversations/:id/stop", post(chat::stop))
+            .route("/api/agent/conversations/:id/context", post(chat::context))
+            .with_state(auth.clone()),
+    );
+
+    // `route_layer` covers only the routes above it; the auth routes below are merged after it because a person
+    // with no session has to be able to reach them.
+    let people = people
+        .layer(axum::extract::DefaultBodyLimit::max(PEOPLE_BODY_LIMIT))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            gate::require_principal,
+        ));
+
+    let app = people
+        .merge(routes)
+        .merge(certificates::router(auth.clone(), certificates.clone(), state.clone()))
+        .merge(acme::router(auth.clone(), certificates.clone()))
+        .merge(auth_router(auth.clone()))
+        // Before the SPA fallback, so an API path nobody serves answers as an API. Without it a mistyped route
+        // returns `index.html` with a `200`, and a caller parses a login page as its data.
+        .route("/api/*rest", axum::routing::any(unknown_api))
+        .fallback(assets::serve)
+        .layer(axum::middleware::from_fn(gate::shape))
+        .layer(axum::middleware::from_fn(gate::uncached));
+    // Outside `shape`, which reads a refusal's body.
+    leader::compressed(app)
+        // Outermost, so every answer carries the browser hardening headers, the assets and the fallback included.
+        .layer(axum::middleware::from_fn(gate::harden))
+        .layer(axum::middleware::from_fn(gate::traced))
+}
+
+/// The public routes: signing in, signing out, and asking who you are. Never behind the gate -- a person with no
+/// session has to be able to reach them -- so each checks for itself what it needs.
+fn auth_router(auth: gate::Auth) -> Router {
+    Router::new()
+        .route("/api/auth/session", get(auth::session).delete(auth::logout))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/session/activity", post(auth::activity))
+        .route("/api/auth/password", put(auth::password))
+        .route("/api/auth/oidc", get(oidc::offered))
+        .route(oidc::START_PATH, get(oidc::start))
+        .route(oidc::CALLBACK_PATH, get(oidc::callback))
+        .with_state(auth)
+}
+
+/// An API path nothing serves. JSON, so a caller parses a refusal rather than the SPA's HTML.
+async fn unknown_api(uri: axum::http::Uri) -> axum::response::Response {
+    gate::refuse(
+        axum::http::StatusCode::NOT_FOUND,
+        &format!("no API route at {}", uri.path()),
+    )
+}

@@ -27,18 +27,18 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::config_file::{
+use crate::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
     SourceDto,
 };
-use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
-use smeltr::leader::store::Actor;
-use smeltr::leader::tree::TreeFiles;
-use smeltr::leader::{blocking, blocking_answer, git, streamed};
-use smeltr::lookup::mmdb::{MmdbTable, Survey};
-use smeltr::plan::config::LookupFile;
-use smeltr::startup_config::leader_data_dir;
-use smeltr::topology::TopologyConfig;
+use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::store::Actor;
+use crate::leader::tree::TreeFiles;
+use crate::leader::{blocking, blocking_answer, git, streamed};
+use crate::lookup::mmdb::{MmdbTable, Survey};
+use crate::plan::config::LookupFile;
+use crate::startup_config::leader_data_dir;
+use crate::topology::TopologyConfig;
 
 /// What a request that names no branch acts on: `main`, so it reads what the fleet runs, and a write is refused by
 /// [`Writing::open`] the same as one aimed at `main` by name.
@@ -69,8 +69,8 @@ impl Scope {
     /// `raw` as a request's path names the area: `"shared"`, or a group id. Refuses whatever `git::group_subtree`
     /// would, with the same message.
     fn parse(raw: &str) -> Result<Scope, Refusal> {
-        if raw == smeltr::config_file::SHARED_DIR {
-            return Ok(Scope(smeltr::config_file::SHARED_DIR.to_string()));
+        if raw == crate::config_file::SHARED_DIR {
+            return Ok(Scope(crate::config_file::SHARED_DIR.to_string()));
         }
         Ok(Scope(git::group_subtree(raw)?))
     }
@@ -267,8 +267,8 @@ impl Reading {
                 let shared_reading = self.sibling(config_file::SHARED_DIR)?;
                 let shared = shared_reading.raw();
                 (
-                    smeltr::leader::map::merged_file(&shared, &own, group),
-                    smeltr::leader::map::merged_declared_at(&shared, &shared_reading.at(), &own, &self.at()),
+                    crate::leader::map::merged_file(&shared, &own, group),
+                    crate::leader::map::merged_declared_at(&shared, &shared_reading.at(), &own, &self.at()),
                     Some(shared),
                 )
             }
@@ -346,8 +346,8 @@ impl From<Refusal> for NotWritten {
     }
 }
 
-impl From<smeltr::leader::Panicked> for NotWritten {
-    fn from(panicked: smeltr::leader::Panicked) -> Self {
+impl From<crate::leader::Panicked> for NotWritten {
+    fn from(panicked: crate::leader::Panicked) -> Self {
         Refusal::from(panicked).into()
     }
 }
@@ -373,7 +373,7 @@ impl Writing {
     }
 
     /// `data_dir` explicit rather than read from the environment -- what a test needs to run against a scratch
-    /// repository, and what `worker_groups_api` uses in production since it is handed `AppState`'s `data_dir`
+    /// repository, and what `api::worker_groups` uses in production since it is handed `AppState`'s `data_dir`
     /// rather than reading the environment itself.
     pub(crate) fn open_in(
         data_dir: &Path,
@@ -776,8 +776,8 @@ fn added_errors(writing: &Writing, edits: &[git::FileEdit]) -> Result<Vec<config
     let in_shared = added.len();
     // A group this commit creates or removes is judged on both sides, absent on one. A group list that cannot be read
     // leaves nothing to judge.
-    let mut groups = smeltr::leader::tree::groups_at(&writing.repo, &writing.parent).unwrap_or_default();
-    for group in smeltr::leader::tree::groups_at(&writing.repo, after.commit).unwrap_or_default() {
+    let mut groups = crate::leader::tree::groups_at(&writing.repo, &writing.parent).unwrap_or_default();
+    for group in crate::leader::tree::groups_at(&writing.repo, after.commit).unwrap_or_default() {
         if !groups.contains(&group) {
             groups.push(group);
         }
@@ -857,7 +857,7 @@ struct Judgments<K, V> {
 const JUDGMENTS_KEPT: usize = 64;
 
 /// A judgment is inserted whole, so one a panic interrupted is simply missing.
-type Kept<K, V> = std::sync::LazyLock<smeltr::sync::Mutex<Judgments<K, V>>>;
+type Kept<K, V> = std::sync::LazyLock<crate::sync::Mutex<Judgments<K, V>>>;
 
 static SHARED_JUDGED: Kept<git::ContentId, SharedJudged> = std::sync::LazyLock::new(Default::default);
 /// By the group's id too, which its Kafka sources take as their consumer group when they name none.
@@ -877,7 +877,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Judgments<K, V> {
     /// content git cannot name is judged and not kept. Two callers that miss at once both judge, and the second keeps
     /// the same answer.
     fn get_or(
-        kept: &smeltr::sync::Mutex<Self>,
+        kept: &crate::sync::Mutex<Self>,
         holding: Option<K>,
         holds: impl Fn(&V) -> bool,
         judge: impl FnOnce() -> V,
@@ -975,7 +975,7 @@ impl<'a> Judge<'a> {
             let (raw, unreadable) = self.read(&prefix);
             let mut stored = shared.judged.stored.clone();
             stored.extend(self.stored(&raw, &prefix));
-            let declared_at = smeltr::leader::map::merged_declared_at(
+            let declared_at = crate::leader::map::merged_declared_at(
                 &shared.raw,
                 &self.at(config_file::SHARED_DIR),
                 &raw,
@@ -1007,7 +1007,7 @@ impl<'a> Judge<'a> {
             .filter_map(|t| t.source.file())
             .filter_map(|path| self.at(prefix).lookup(path).ok()?.pointer().ok().flatten())
             .map(|pointer| {
-                let file = smeltr::lookup::store::path_of(self.repo, &pointer.oid);
+                let file = crate::lookup::store::path_of(self.repo, &pointer.oid);
                 let here = file.exists();
                 (file, here)
             })
@@ -1055,7 +1055,7 @@ impl Writing {
         }
         // A save would write a group it does not find, and the objects would land where no page reads them.
         if let Some(group) = group_of(&to.prefix)
-            && !smeltr::leader::tree::groups_at(&self.repo, &self.parent).is_ok_and(|g| g.iter().any(|g| g == group))
+            && !crate::leader::tree::groups_at(&self.repo, &self.parent).is_ok_and(|g| g.iter().any(|g| g == group))
         {
             return Err(Refusal::not_found(format!("this branch has no worker group {group:?}")).into());
         }
@@ -1082,7 +1082,7 @@ impl Writing {
         let mut from = old_from.file.clone();
         config_file::retain_file(&mut from, &|part, id| !going.contains(&(part, id.to_string())));
         let mut into = old_to.file.clone();
-        crate::import_api::upsert(&mut into, written.file.clone());
+        crate::leader::api::import::upsert(&mut into, written.file.clone());
 
         // Each table's file, copied to the same path under `to`, where its table names it.
         let mut files = self.files();
@@ -1254,7 +1254,7 @@ pub(crate) fn read_status<T>(unreadable: &[T]) -> StatusCode {
 // -- sources / destinations / routes ---------------------------------------
 
 pub async fn put_sources(
-    State(state): State<smeltr::leader::AppState>,
+    State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(sources): Json<Vec<SourceDto>>,
@@ -1276,7 +1276,7 @@ pub async fn put_sources(
 }
 
 pub async fn put_destinations(
-    State(state): State<smeltr::leader::AppState>,
+    State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(destinations): Json<Vec<DestinationDto>>,
@@ -1300,7 +1300,7 @@ pub async fn put_destinations(
 /// The refusal of a save whose connectors name a certificate the leader's list does not hold, each a `(what, name)`
 /// pair. A worker would refuse the deploy anyway; refusing here says so to the person who typed the name.
 async fn refuse_unlisted_certificates(
-    state: &smeltr::leader::AppState,
+    state: &crate::leader::AppState,
     named: Vec<(String, String)>,
 ) -> Option<Envelope<Save>> {
     if named.is_empty() {
@@ -1343,12 +1343,12 @@ pub struct DescribeRequest {
 
 #[derive(serde::Serialize, Default)]
 pub struct DescribeResponse {
-    pub certificates: Vec<smeltr::leader::tls::Described>,
+    pub certificates: Vec<crate::leader::tls::Described>,
 }
 
 /// Refused with why the PEM could not be read, in the words the save would use.
 pub async fn describe_certificates(Json(req): Json<DescribeRequest>) -> Envelope<DescribeResponse> {
-    smeltr::leader::tls::describe_each(req.pem.as_bytes(), "this")
+    crate::leader::tls::describe_each(req.pem.as_bytes(), "this")
         .map(|certificates| DescribeResponse { certificates })
         .map_err(Refusal::invalid)
         .into()
@@ -1429,7 +1429,7 @@ pub struct LookupTableEdit {
 }
 
 pub async fn put_lookup_tables(
-    State(state): State<smeltr::leader::AppState>,
+    State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(tables): Json<Vec<LookupTableEdit>>,
@@ -1440,7 +1440,7 @@ pub async fn put_lookup_tables(
     })
     .await;
     // A table's contents are stored as an upload is, so retention runs after it as after an upload.
-    smeltr::leader::prune_lookups(&state).await;
+    crate::leader::prune_lookups(&state).await;
     saved
 }
 
@@ -1499,7 +1499,7 @@ fn with_contents(
     };
     let delimiter = config_file::to_byte(delimiter, "delimiter").map_err(Refusal::invalid)?;
     let stored_error = |e: std::io::Error| Refusal::internal(format!("couldn't store the file: {e}"));
-    let mut incoming = smeltr::lookup::store::Incoming::new(repo).map_err(stored_error)?;
+    let mut incoming = crate::lookup::store::Incoming::new(repo).map_err(stored_error)?;
     std::io::Write::write_all(&mut incoming, text.as_bytes()).map_err(stored_error)?;
     let stored = store_lookup_file(repo, prefix, &format!("{}.csv", table.id), incoming, delimiter, naming)?;
     *path = Some(stored.path);
@@ -1528,14 +1528,14 @@ pub fn store_lookup_file(
     repo: &Path,
     prefix: &str,
     filename: &str,
-    incoming: smeltr::lookup::store::Incoming,
+    incoming: crate::lookup::store::Incoming,
     delimiter: u8,
     naming: Naming,
 ) -> Result<StoredLookup, Refusal> {
     let pointer = incoming.finish(None).map_err(|e| Refusal::internal(e.to_string()))?;
     // Recorded before anything can refuse it, so that a file this leaves in the store is one retention counts.
     let name = format!("{prefix}/{}", sanitize_filename(filename));
-    smeltr::leader::lookups::record_upload(repo, &pointer.oid, &name)
+    crate::leader::lookups::record_upload(repo, &pointer.oid, &name)
         .map_err(|e| Refusal::internal(format!("couldn't store the upload: {e}")))?;
     // An upload is named by content, not by a counter: a counter restarts at zero with the process, so the next
     // upload of a file called the same thing would silently overwrite a committed one that some other table still
@@ -1547,10 +1547,10 @@ pub fn store_lookup_file(
 
     // A CSV is read whole here, so a file a table could not load is refused before anything names it.
     if !unique_name.to_ascii_lowercase().ends_with(".mmdb") {
-        let stored = smeltr::lookup::store::path_of(repo, &pointer.oid);
-        smeltr::lookup::store::map(&stored)
-            .map_err(|e| smeltr::lookup::LookupError(e.to_string()))
-            .and_then(|map| smeltr::lookup::csv_columns(&unique_name, &map, delimiter))
+        let stored = crate::lookup::store::path_of(repo, &pointer.oid);
+        crate::lookup::store::map(&stored)
+            .map_err(|e| crate::lookup::LookupError(e.to_string()))
+            .and_then(|map| crate::lookup::csv_columns(&unique_name, &map, delimiter))
             .map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?;
     }
 
@@ -1652,7 +1652,7 @@ pub async fn get_lookup_mmdb(
 }
 
 /// Surveys by the stored file's hash. A survey walks the whole trie, so each file is walked once per process.
-static SURVEYS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMap<String, Survey>>> =
+static SURVEYS: std::sync::LazyLock<crate::sync::Mutex<std::collections::HashMap<String, Survey>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The MMDB file `q` names, opened, and its survey.
@@ -1739,7 +1739,7 @@ fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<ser
                 config_file::to_byte(q.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
             let (file, _) = read_lookup_file_in(data_dir, area, &q.file)?;
             let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
-            smeltr::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
+            crate::lookup::csv_columns(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
         }
     };
     let guessed: Vec<_> = (columns.iter())
@@ -2629,7 +2629,7 @@ fn write_listed_file(writing: Writing, within: &str, content: Option<Vec<u8>>, a
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smeltr::config_file::{MetricsSourceDto, Part};
+    use crate::config_file::{MetricsSourceDto, Part};
     use std::path::PathBuf;
 
     /// The shape the GUI places a save's error by (`api.ts`, `ApiError`).
@@ -2774,7 +2774,7 @@ mod tests {
     /// said a pipeline had gone.
     #[test]
     fn two_pipeline_names_that_slugify_the_same_are_refused() {
-        let pipeline = |id: &str| smeltr::config_file::PipelineDto {
+        let pipeline = |id: &str| crate::config_file::PipelineDto {
             id: id.to_string(),
             name: id.to_string(),
             steps: vec![],
@@ -3536,17 +3536,29 @@ mod tests {
     }
 
     /// Moves `id` from `from` to `to` with the least it takes.
-    fn move_to(data: &Path, from: &str, to: &str, part: Part, id: &str) -> Envelope<crate::move_api::MoveAnswer> {
+    fn move_to(
+        data: &Path,
+        from: &str,
+        to: &str,
+        part: Part,
+        id: &str,
+    ) -> Envelope<crate::leader::api::moves::MoveAnswer> {
         let from = Writing::open_in(data, "work", None, from).unwrap();
         let to_writing = Writing::open_in(data, "work", None, to).unwrap();
-        let ask = crate::move_api::MoveAsk {
+        let ask = crate::leader::api::moves::MoveAsk {
             part,
             id: id.to_string(),
             to: to.to_string(),
             also: Vec::new(),
             ticked: None,
         };
-        crate::move_api::move_between(from, to_writing, ask, crate::move_api::Go::Write, &Actor::system())
+        crate::leader::api::moves::move_between(
+            from,
+            to_writing,
+            ask,
+            crate::leader::api::moves::Go::Write,
+            &Actor::system(),
+        )
     }
 
     /// The ids of `part` that `area` holds.
@@ -3576,7 +3588,7 @@ mod tests {
     }
 
     /// Asserts that `response` was refused and that `work` still ends at `before`.
-    fn refused_and_unwritten(data: &Path, before: &str, response: &Envelope<crate::move_api::MoveAnswer>) {
+    fn refused_and_unwritten(data: &Path, before: &str, response: &Envelope<crate::leader::api::moves::MoveAnswer>) {
         assert!(!response.succeeded(), "refused: {response:?}");
         let now = Reading::open_in(data, "work", "shared").unwrap().commit;
         assert_eq!(now, before, "nothing written");
@@ -3669,7 +3681,7 @@ mod tests {
     #[test]
     fn between_groups_a_source_takes_what_its_route_needs_and_a_table_its_file() {
         let data = a_shared_repo("move-between-groups");
-        let mut incoming = smeltr::lookup::store::Incoming::new(&git::repo_path(&data)).unwrap();
+        let mut incoming = crate::lookup::store::Incoming::new(&git::repo_path(&data)).unwrap();
         std::io::Write::write_all(&mut incoming, b"ip,site\n10.0.0.1,hq\n").unwrap();
         seed(
             &data,
@@ -3960,7 +3972,7 @@ mod tests {
             id: "orders-west, ordinary hour".to_string(),
             name: "orders-west, ordinary hour".to_string(),
             source: Some("orders-west".to_string()),
-            table: smeltr::heartbeat::CaptureBatch::pasted(vec![smeltr::io::raw_object(
+            table: crate::heartbeat::CaptureBatch::pasted(vec![crate::io::raw_object(
                 r#"{"order_id":"A-88120"}"#.to_string(),
             )]),
         };
@@ -4030,7 +4042,7 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             source: None,
-            table: smeltr::heartbeat::CaptureBatch::pasted(vec![]),
+            table: crate::heartbeat::CaptureBatch::pasted(vec![]),
         }
     }
 
@@ -4236,7 +4248,7 @@ mod tests {
         let data = a_repo(label);
         let repo = git::repo_path(&data);
         let edits = files.iter().map(|(path, bytes)| {
-            let mut incoming = smeltr::lookup::store::Incoming::new(&repo).unwrap();
+            let mut incoming = crate::lookup::store::Incoming::new(&repo).unwrap();
             incoming.write_all(bytes).unwrap();
             git::FileEdit {
                 path: path.to_string(),
@@ -5096,7 +5108,7 @@ mod tests {
         let data = main_with_routes("undo-lookup");
         let repo = git::repo_path(&data);
         let pointer = |bytes: &[u8]| {
-            let mut incoming = smeltr::lookup::store::Incoming::new(&repo).unwrap();
+            let mut incoming = crate::lookup::store::Incoming::new(&repo).unwrap();
             incoming.write_all(bytes).unwrap();
             incoming.finish(None).unwrap().text().into_bytes()
         };
@@ -5133,7 +5145,7 @@ mod tests {
         use std::io::Write;
         let data = main_with_routes("undo-lookup-added");
         let repo = git::repo_path(&data);
-        let mut incoming = smeltr::lookup::store::Incoming::new(&repo).unwrap();
+        let mut incoming = crate::lookup::store::Incoming::new(&repo).unwrap();
         incoming.write_all(b"ip;host\n").unwrap();
         let pointer = incoming.finish(None).unwrap().text().into_bytes();
         let tables = br#"[{"id": "hosts", "type": "csv", "path": "lookups/hosts.csv", "delimiter": ";"}]"#.to_vec();

@@ -4,20 +4,22 @@
 //! made, and kept only as its hash, and may be made to expire. Disabling the account revokes every key it holds
 //! (`Store::set_user_enabled`), so enabling it again brings none of them back.
 //!
-//! Reached through `/api/accounts` (`accounts_api`), behind the gate and needing an administrator.
+//! Reached through `/api/accounts` (`api::accounts`), behind the gate and needing an administrator.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use smeltr::core::time::now_millis;
-use smeltr::leader::envelope::Envelope;
-use smeltr::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
-use smeltr::leader::{accounts, auth as tokens};
+use crate::core::time::now_millis;
+use crate::leader::envelope::Envelope;
+use crate::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
+use crate::leader::{accounts, auth as tokens};
 
-use crate::accounts_api::{account_error, current_account, display_name, known_roles, store_call, unprintable};
-use crate::gate::{Auth, refuse};
+use crate::leader::api::accounts::{
+    account_error, current_account, display_name, known_roles, store_call, unprintable,
+};
+use crate::leader::api::gate::{Auth, refuse};
 
 /// The longest key label, in characters: room for what the key is for, and no more.
 const MAX_LABEL_CHARS: usize = 128;

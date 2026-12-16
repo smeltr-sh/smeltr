@@ -13,14 +13,14 @@ use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use smeltr::config_file;
-use smeltr::leader::access::{Access, Level};
-use smeltr::leader::git::Diff;
-use smeltr::leader::store::Actor;
-use smeltr::leader::{accounts, blocking, git, tree};
-use smeltr::startup_config::leader_data_dir;
+use crate::config_file;
+use crate::leader::access::{Access, Level};
+use crate::leader::git::Diff;
+use crate::leader::store::Actor;
+use crate::leader::{accounts, blocking, git, tree};
+use crate::startup_config::leader_data_dir;
 
-use smeltr::leader::envelope::{Envelope, Refusal};
+use crate::leader::envelope::{Envelope, Refusal};
 
 /// The repository, created if nobody has opened the GUI yet. `main` needs a commit before a branch can be measured
 /// against it, and both calls are idempotent.
@@ -46,7 +46,7 @@ fn answered(result: Result<Envelope<BranchMutation>, Refusal>) -> Response {
 
 /// Every scope this branch's change reaches: the id of every group whose own subtree (`groups/<id>/`) it
 /// edits, plus -- since every group's deployment merges `shared/` (design doc, Control plane) -- every group that
-/// currently exists on the branch, and `shared` itself, when `shared/` changes. What `test_api`'s review
+/// currently exists on the branch, and `shared` itself, when `shared/` changes. What `api::test`'s review
 /// path runs a change's tests against, in place of the reviewer's own editing scope: the branch under
 /// review is not the reviewer's chip.
 pub(crate) fn scopes_touched(data_dir: &Path, branch: &str) -> Result<Vec<String>, Refusal> {
@@ -100,7 +100,7 @@ fn lacking_in(access: &Access, changed: &[git::FileChange], level: Level) -> Opt
     }
     let mut areas = BTreeSet::new();
     for c in changed {
-        match crate::policy::area_of_path(&c.path) {
+        match crate::leader::api::policy::area_of_path(&c.path) {
             Some(area) => areas.insert(area),
             None => return Some(format!("this change touches {}, which needs an administrator", c.path)),
         };
@@ -115,7 +115,9 @@ fn lacking_in(access: &Access, changed: &[git::FileChange], level: Level) -> Opt
 /// every area it touches, so an area not held stays one the person cannot see.
 fn sees_all<'a>(access: &Access, mut paths: impl Iterator<Item = &'a str>) -> bool {
     access.is_administrator()
-        || paths.all(|path| crate::policy::area_of_path(path).is_some_and(|area| access.allows(&area, Level::Viewer)))
+        || paths.all(|path| {
+            crate::leader::api::policy::area_of_path(path).is_some_and(|area| access.allows(&area, Level::Viewer))
+        })
 }
 
 /// That `access` sees `branch`'s change, else why not: the branch does not exist, or `access` does not see all of
@@ -242,13 +244,13 @@ pub struct Branches {
 /// Every branch but `main`. `main` is what deploys move rather than work in flight, and it is measured by the
 /// history and the cluster view instead.
 pub async fn list_branches(
-    axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
 ) -> Envelope<Branches> {
     let failures = state.remote.push_failures();
     let listed = blocking(move || {
         let repo = repo()?;
-        let remote = smeltr::leader::remote::configured(state.store.as_ref())?;
+        let remote = crate::leader::remote::configured(state.store.as_ref())?;
         let approve_pushes = remote.as_ref().is_some_and(|r| r.approve_pushes);
         let remote = remote.map(|r| r.url);
         let host = git::host_branches(&repo)?;
@@ -357,7 +359,7 @@ pub struct SchemaFindingOut {
     breaks: bool,
     /// For recommended fields the rows lack, those fields, which review lists.
     #[serde(skip_serializing_if = "Option::is_none")]
-    recommended: Option<smeltr::schema::Recommended>,
+    recommended: Option<crate::schema::Recommended>,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -414,8 +416,8 @@ fn findings_at(
     repo: &Path,
     rev: &str,
     group: &str,
-    known: &[(String, smeltr::schema::Finding)],
-) -> (Vec<(String, smeltr::schema::Finding)>, Vec<config_file::SchemaFinding>) {
+    known: &[(String, crate::schema::Finding)],
+) -> (Vec<(String, crate::schema::Finding)>, Vec<config_file::SchemaFinding>) {
     let Ok(system) = tree::load_group_at(repo, rev, group) else {
         return Default::default();
     };
@@ -475,7 +477,7 @@ impl BranchMutation {
 ///
 /// A branch is a ref, not a commit, so nothing signs it: its security event says who started it.
 pub async fn create_branch(
-    axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,
 ) -> Envelope<BranchMutation> {
@@ -490,7 +492,7 @@ pub async fn create_branch(
 ///
 /// The commits it carried go with it, so its security event is what still says who ended it.
 pub async fn delete_branch(
-    axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(access): Extension<Access>,
     Extension(actor): Extension<Actor>,
     AxPath(name): AxPath<String>,
@@ -879,7 +881,7 @@ pub async fn review_change(
 /// With a remote set, the remote owns `main`: Approve pushes the change there first when the remote's settings allow
 /// it, and is refused otherwise, the change being merged on the host.
 pub async fn deploy_change(
-    axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     AxPath(branch): AxPath<String>,
@@ -897,10 +899,10 @@ pub async fn deploy_change(
             if !confirm && let Some(refused) = deploy_question(&tip, git::problems_at(&repo_at(&data_dir)?, &tip)?) {
                 return Ok(refused);
             }
-            let deployed = match smeltr::leader::remote::configured(state.store.as_ref())? {
+            let deployed = match crate::leader::remote::configured(state.store.as_ref())? {
                 None => git::deploy_change_at(&data_dir, &branch, &tip, &actor)?,
                 Some(remote) => {
-                    let deployed = smeltr::leader::remote::approve_at(&data_dir, &remote, &branch, &tip, &actor)?;
+                    let deployed = crate::leader::remote::approve_at(&data_dir, &remote, &branch, &tip, &actor)?;
                     state.remote.heard(&deployed);
                     deployed
                 }
@@ -1100,7 +1102,7 @@ pub struct DeployCommitRequest {
 /// Deploy a commit already in `main`'s history. Rolling back is this and nothing else: a deploy that moves
 /// backward, reviewed by whoever holds deploy like any other (W7). Deploying `main`'s head releases a hold.
 pub async fn deploy_commit(
-    axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
+    axum::extract::State(state): axum::extract::State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     Extension(access): Extension<Access>,
     Json(req): Json<DeployCommitRequest>,

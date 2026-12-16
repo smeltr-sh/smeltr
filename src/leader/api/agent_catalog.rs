@@ -3,7 +3,7 @@
 //! Every gated route is here or in [`LEFT_OUT`], which a test holds to the router. What is left out is what an agent
 //! cannot send as a JSON request, and what is the person's own; the list is on [`LEFT_OUT`].
 
-use smeltr::leader::agent::Route;
+use crate::leader::agent::Route;
 
 pub const CATALOG: &[Route] = &[
     // -- config --
@@ -1055,7 +1055,7 @@ mod tests {
             .iter()
             .find(|r| r.path == "/api/agent/conversations/:id")
             .unwrap();
-        let hits = format!("the newest {} hits", crate::chat_api::SEARCH_HITS);
+        let hits = format!("the newest {} hits", crate::leader::api::chat::SEARCH_HITS);
         assert!(route.what.contains(&hits), "{}", route.what);
     }
 

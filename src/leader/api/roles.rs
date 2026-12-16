@@ -6,19 +6,19 @@
 
 use std::collections::BTreeMap;
 
+use crate::leader::envelope::Envelope;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use smeltr::leader::envelope::Envelope;
 
-use smeltr::config_file::{SHARED_DIR, group_subtree};
-use smeltr::leader::access::{ADMINISTRATOR, Level, Role};
-use smeltr::leader::accounts;
-use smeltr::leader::store::Actor;
+use crate::config_file::{SHARED_DIR, group_subtree};
+use crate::leader::access::{ADMINISTRATOR, Level, Role};
+use crate::leader::accounts;
+use crate::leader::store::Actor;
 
-use crate::accounts_api::{store_call, unprintable};
-use crate::gate::{Auth, refuse};
+use crate::leader::api::accounts::{store_call, unprintable};
+use crate::leader::api::gate::{Auth, refuse};
 
 /// The longest role or group name, in characters. A provider group can be a distinguished name, which runs long;
 /// past this it is not one a person would type into a claim mapping.
@@ -257,12 +257,12 @@ mod tests {
         use std::sync::Arc;
         use std::time::Instant;
 
+        use crate::leader::store::{OidcSignIn, Store, UserRecord};
         use axum::Router;
         use axum::routing::put;
-        use smeltr::leader::store::{OidcSignIn, Store, UserRecord};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        use crate::gate::{CSRF_HEADER, Origin, require_principal};
+        use crate::leader::api::gate::{CSRF_HEADER, Origin, require_principal};
 
         const ORIGIN: &str = "http://127.0.0.1:4000";
 
@@ -275,7 +275,7 @@ mod tests {
                     .unwrap()
                     .as_nanos()
             ));
-            Arc::new(smeltr::leader::store::Store::open(FsPath::new(":memory:"), &key).unwrap())
+            Arc::new(crate::leader::store::Store::open(FsPath::new(":memory:"), &key).unwrap())
         }
 
         /// An OIDC account given the administrator role by its group.

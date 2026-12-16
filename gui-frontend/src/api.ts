@@ -1,4 +1,4 @@
-// Typed client for the config-bundle REST API (`src/bin/smeltr/config_api.rs`).
+// Typed client for the config-bundle REST API (`src/leader/api/config.rs`).
 // Every handler answers with a JSON body carrying `ok`, on any status, so the
 // status is what says whether a body is an answer or a refusal. A non-JSON body
 // is a framework rejection (a request body the handler could not deserialize).
@@ -3550,7 +3550,7 @@ export async function liveGroups(): Promise<WorkerGroupDto[]> {
   return groups;
 }
 
-/** A worker group as the repository holds it (`worker_groups_api::WorkerGroupOut`):
+/** A worker group as the repository holds it (`api::worker_groups::WorkerGroupOut`):
  * exists whether or not any thread reports into it. What it runs is not
  * stored: every group runs `main`'s head. */
 export type WorkerGroupDto = {
@@ -3594,14 +3594,14 @@ export type WorkerDto = {
 };
 
 // -- fleet management (`src/leader/mod.rs`, worker groups via
-//    `src/bin/smeltr/worker_groups_api.rs`) --------------------------------
+//    `src/leader/api/worker_groups.rs`) --------------------------------
 //
 // Enrollment codes and revocation act on the fleet itself -- unbranched, and
 // gated by the same operator cookie as everything else under `/api`. A worker
 // group is different: it is a manifest in the config repository (design
 // doc, Control plane), so listing and creating one names the branch,
 // through `branched()` -- never an area, since a group's own id is its area
-// (`worker_groups_api::create_group_in`) and listing reads the whole tree.
+// (`api::worker_groups::create_group_in`) and listing reads the whole tree.
 
 /** What a worker-revoking call answers. */
 export type AdminActionResult = { ok: boolean; errors: ApiError[] };
@@ -5481,7 +5481,7 @@ export function deployCommit(commit: string, confirm = false): Promise<BranchMut
 
 // -- accounts ---------------------------------------------------------------
 //
-// The roster and what an administrator does to it (`accounts_api.rs`). Every
+// The roster and what an administrator does to it (`api/accounts.rs`). Every
 // mutation but a rename re-asks for the acting administrator's own password:
 // a session alone is not enough to create an administrator or end somebody's
 // access, which is what stands between a walked-away-from browser and either.
@@ -5611,7 +5611,7 @@ export function deleteAccount(id: string): Promise<object | AccountRefusal> {
 
 // -- roles --------------------------------------------------------------------
 //
-// A role is what holding it gives, and the provider groups that give it (`roles_api.rs`).
+// A role is what holding it gives, and the provider groups that give it (`api/roles.rs`).
 // Administrators only, like the roster.
 
 export interface RoleDto {
@@ -5644,7 +5644,7 @@ export function deleteRole(name: string): Promise<{ ok: boolean; errors: ApiErro
 
 // -- keys ---------------------------------------------------------------------
 //
-// A key account is an account a script calls the API as, with one of its keys (`key_accounts_api.rs`).
+// A key account is an account a script calls the API as, with one of its keys (`api/key_accounts.rs`).
 // Administrators only, like the roster.
 
 /** A key not revoked, expired or not. Never the key itself, which only `createKey` answers. */
@@ -5687,7 +5687,7 @@ export function revokeKey(id: string, key: string): Promise<object | AccountRefu
 
 // -- agents -------------------------------------------------------------------
 //
-// The leader's agent, acting for a person within their agent permissions (`agents_api.rs`).
+// The leader's agent, acting for a person within their agent permissions (`api/agents.rs`).
 
 /** What a person lets their own agent use: up to `default` in each area and the level `areas` names in the ones it
  * names, and with `administrator` the administrator role, when the person holds it. The agent holds the lower of
@@ -5782,7 +5782,7 @@ export function putSessionSettings(
   return accountCall('/api/settings/sessions', json('PUT', { idleSeconds, absoluteSeconds }));
 }
 
-/** The Single sign-on tab of Admin -> Accounts (`oidc_api.rs`). The client
+/** The Single sign-on tab of Admin -> Accounts (`api/oidc.rs`). The client
  * secret is never sent back, only whether one is stored. */
 export interface OidcSettingsDto {
   enabled: boolean;
@@ -5941,7 +5941,7 @@ export function putCertificate(name: string): Promise<CertificatesDto | AccountR
 }
 
 /** How long a rotation may wait for the fleet, mirroring
- * `certificates_api::MOST_WAIT_HOURS`. The leader is the authority; this
+ * `api::certificates::MOST_WAIT_HOURS`. The leader is the authority; this
  * keeps the input from offering an hour count it would refuse anyway. */
 export const ROTATION_WAIT_HOURS = { min: 1, max: 14 * 24 };
 
@@ -6067,7 +6067,7 @@ export function refused<T extends object>(result: T | AccountRefusal): result is
   return 'status' in result && 'error' in result;
 }
 
-/** One of the caller's conversations with their agent (`chat_api.rs`). */
+/** One of the caller's conversations with their agent (`api/chat.rs`). */
 export interface ConversationSummaryDto {
   id: string;
   title: string;
@@ -6185,7 +6185,7 @@ export function deleteConversation(id: string): Promise<object | AccountRefusal>
 }
 
 // -- schemas ----------------------------------------------------------------
-// A standard's file in, a schema out in an export format (`src/bin/smeltr/schema_api.rs`). A bundle's schemas are its config, saved with `putSchemas`.
+// A standard's file in, a schema out in an export format (`src/leader/api/schema.rs`). A bundle's schemas are its config, saved with `putSchemas`.
 
 export interface ReadSchema {
   ok: boolean;

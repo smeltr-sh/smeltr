@@ -1,11 +1,11 @@
-//! The leader's schema routes, over `smeltr::leader::schema_catalog`: a file in a standard's format in, and a schema
+//! The leader's schema routes, over `crate::leader::schema_catalog`: a file in a standard's format in, and a schema
 //! out in an export format.
 
 use axum::Json;
 
-use smeltr::leader::blocking;
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::schema_catalog::{
+use crate::leader::blocking;
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::schema_catalog::{
     self as catalog, ExportRequest, ExportedSchema, ReadRequest, ReadSchema, Standards,
 };
 

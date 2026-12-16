@@ -9,17 +9,17 @@ use std::path::{Path, PathBuf};
 use axum::extract::{Extension, Multipart, State};
 use axum::http::StatusCode;
 
-use smeltr::config_file::{
+use crate::config_file::{
     self, Credential, FileConfig, FileSet, Keep, Listed, LookupSourceDto, Objects, Part, PartId, SecretRefDto,
     describe, read_sample, read_test,
 };
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::store::Actor;
-use smeltr::leader::tree::TreeFiles;
-use smeltr::leader::{blocking, blocking_answer};
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::store::Actor;
+use crate::leader::tree::TreeFiles;
+use crate::leader::{blocking, blocking_answer};
 
-use crate::config_api::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
-use crate::move_api::Go;
+use crate::leader::api::config::{Addressed, Naming, Touches, Writing, group_of, merged_file, store_lookup_file};
+use crate::leader::api::moves::Go;
 
 /// The most entries an export may hold: far more than one pipeline's objects, and few enough to unpack at once.
 const MAX_ENTRIES: usize = 10_000;
@@ -68,7 +68,7 @@ struct TakenAnswer {
 /// Import the export in the `file` field into the area and branch the request names, by the importer's `answers`
 /// field: it saves, or answers 409 with what still needs an answer.
 pub async fn import(
-    state: State<smeltr::leader::AppState>,
+    state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
     multipart: Multipart,
@@ -79,7 +79,7 @@ pub async fn import(
 /// What the export in the `file` field holds, compared with the area and branch the request names. Writes nothing: a
 /// path under `preview` changes nothing (`policy::changes_nothing`), so the gate holds it to that.
 pub async fn preview_import(
-    state: State<smeltr::leader::AppState>,
+    state: State<crate::leader::AppState>,
     actor: Extension<Actor>,
     at: Addressed,
     multipart: Multipart,
@@ -88,7 +88,7 @@ pub async fn preview_import(
 }
 
 async fn received(
-    State(state): State<smeltr::leader::AppState>,
+    State(state): State<crate::leader::AppState>,
     Extension(actor): Extension<Actor>,
     at: Addressed,
     mut multipart: Multipart,
@@ -162,7 +162,7 @@ async fn received(
         imported(writing, &unpacking, answers, &secrets, &actor)
     })
     .await;
-    smeltr::leader::prune_lookups(&state).await;
+    crate::leader::prune_lookups(&state).await;
     imported
 }
 
@@ -172,7 +172,7 @@ fn imported(
     mut writing: Writing,
     unpacking: &Unpacking,
     answers: Option<Answers>,
-    secrets_here: &[smeltr::leader::store::SecretRecord],
+    secrets_here: &[crate::leader::store::SecretRecord],
     author: &Actor,
 ) -> Envelope<Import> {
     let objects = match unpacking.unpack().and_then(|()| unpacking.objects()) {
@@ -200,10 +200,7 @@ fn imported(
         return Envelope::ok(listing);
     };
     let still_needed = |errors: Vec<String>| {
-        let errors = errors
-            .into_iter()
-            .map(smeltr::leader::envelope::ApiError::new)
-            .collect();
+        let errors = errors.into_iter().map(crate::leader::envelope::ApiError::new).collect();
         Envelope::with(
             Import {
                 listed: listed(),
@@ -302,7 +299,7 @@ fn imported(
 }
 
 /// The reference a match to `record` writes: its latest version when the leader holds it, its name otherwise.
-fn matched(record: &smeltr::leader::store::SecretRecord) -> SecretRefDto {
+fn matched(record: &crate::leader::store::SecretRecord) -> SecretRefDto {
     match record.versions.last() {
         Some(latest) => SecretRefDto::LeaderStored(config_file::LeaderSecretDto {
             secret: record.name.clone(),
@@ -315,9 +312,9 @@ fn matched(record: &smeltr::leader::store::SecretRecord) -> SecretRefDto {
 fn file_edit(
     path: Result<String, config_file::BundleError>,
     bytes: Vec<u8>,
-) -> Result<smeltr::leader::git::FileEdit, Refusal> {
+) -> Result<crate::leader::git::FileEdit, Refusal> {
     let path = path.map_err(|e| Refusal::invalid(e.to_string()))?;
-    Ok(smeltr::leader::git::FileEdit {
+    Ok(crate::leader::git::FileEdit {
         path,
         content: Some(bytes),
     })
@@ -348,7 +345,7 @@ fn stored(
     writing: &Writing,
     unpacking: &Unpacking,
     table: &mut config_file::LookupTableDto,
-) -> Result<Option<smeltr::leader::git::FileEdit>, Refusal> {
+) -> Result<Option<crate::leader::git::FileEdit>, Refusal> {
     let (path, delimiter) = match &mut table.source {
         LookupSourceDto::Csv {
             path: Some(path),
@@ -362,7 +359,7 @@ fn stored(
     };
     let failed = |e: &dyn std::fmt::Display| Refusal::internal(format!("couldn't store lookup file {path:?}: {e}"));
     let mut from = std::fs::File::open(unpacking.dir().join(&**path)).map_err(|e| failed(&e))?;
-    let mut incoming = smeltr::lookup::store::Incoming::new(writing.repo()).map_err(|e| failed(&e))?;
+    let mut incoming = crate::lookup::store::Incoming::new(writing.repo()).map_err(|e| failed(&e))?;
     std::io::copy(&mut from, &mut incoming).map_err(|e| failed(&e))?;
     // Named as it was uploaded: the store puts the content hash in front of it again.
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -486,7 +483,7 @@ impl Unpacking {
         if zip.len() > MAX_ENTRIES {
             return Err(refused(&format!("it holds more than {MAX_ENTRIES} files")));
         }
-        let mut left = smeltr::lookup::store::MAX_FILE_BYTES;
+        let mut left = crate::lookup::store::MAX_FILE_BYTES;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).map_err(|e| refused(&e))?;
             if entry.is_dir() {
@@ -512,7 +509,7 @@ impl Unpacking {
             if copied > left {
                 return Err(refused(&format!(
                     "it unpacks to more than {} bytes",
-                    smeltr::lookup::store::MAX_FILE_BYTES
+                    crate::lookup::store::MAX_FILE_BYTES
                 )));
             }
             left -= copied;
@@ -537,7 +534,7 @@ impl Unpacking {
         };
         for path in objects.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
             let hash =
-                smeltr::lookup::store::hash_of(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
+                crate::lookup::store::hash_of(&dir.join(&**path)).map_err(|e| refused(&format!("{path}: {e}")))?;
             objects.contents.insert(path.to_string(), hash);
         }
         for path in files
@@ -570,8 +567,8 @@ impl Drop for Unpacking {
 
 #[cfg(test)]
 mod tests {
+    use crate::leader::git;
     use serde_json::json;
-    use smeltr::leader::git;
 
     use super::*;
 
@@ -684,7 +681,7 @@ mod tests {
         let answer = import_into(&data, &export_zip(&[]), Some(answers));
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
         assert!(answer.body.commit.is_some());
-        let reading = crate::config_api::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
         let file = reading.raw().file;
         let ids = |v: Vec<&String>| v.into_iter().cloned().collect::<Vec<_>>();
         // Pipelines are read back in their files' order.
@@ -760,7 +757,7 @@ mod tests {
         .unwrap();
         let answer = import_into(&data, &export_zip(&[]), Some(answers));
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
-        let reading = crate::config_api::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
         let raw = reading.raw();
         let path = raw.file.lookup_tables[0].source.file().unwrap();
         assert_ne!(&**path, "lookups/848eac143ba4496d-sites.csv");
@@ -817,7 +814,7 @@ mod tests {
         .unwrap();
         let answer = import_into(&data, &export_zip(&[]), Some(answers));
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.errors);
-        let reading = crate::config_api::Reading::open_in(&data, "work", "west").unwrap();
+        let reading = crate::leader::api::config::Reading::open_in(&data, "work", "west").unwrap();
         let file = reading.raw().file;
         assert_eq!(
             file.pipelines.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),

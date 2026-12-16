@@ -10,16 +10,16 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use smeltr::config_file::{SHARED_DIR, group_subtree};
-use smeltr::leader::access::{AgentPermissions, ByAgent};
-use smeltr::leader::envelope::{self, Envelope, Refusal};
-use smeltr::leader::model::{self, Provider, Settings};
-use smeltr::leader::secrets::Secret;
-use smeltr::leader::store::{Actor, SecretSave, StoredSettings};
-use smeltr::leader::{accounts, blocking};
+use crate::config_file::{SHARED_DIR, group_subtree};
+use crate::leader::access::{AgentPermissions, ByAgent};
+use crate::leader::envelope::{self, Envelope, Refusal};
+use crate::leader::model::{self, Provider, Settings};
+use crate::leader::secrets::Secret;
+use crate::leader::store::{Actor, SecretSave, StoredSettings};
+use crate::leader::{accounts, blocking};
 
-use crate::accounts_api::store_call;
-use crate::gate::{Auth, refuse};
+use crate::leader::api::accounts::store_call;
+use crate::leader::api::gate::{Auth, refuse};
 
 /// Why an agent is refused a change to what it may do: only a person sets that.
 const OWN_PERMISSIONS: &str = "an agent cannot change its own permissions";

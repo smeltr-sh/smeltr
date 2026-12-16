@@ -9,12 +9,13 @@ use axum::Json;
 use axum::extract::Extension;
 use axum::http::StatusCode;
 
-use smeltr::config_file::{self, MoveRow, Moving, Objects, Part, PartId, describe};
-use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
-use smeltr::leader::store::Actor;
+use crate::config_file::{self, MoveRow, Moving, Objects, Part, PartId, describe};
+use crate::leader::envelope::{ApiError, Envelope, Refusal};
+use crate::leader::store::Actor;
 
-use crate::config_api::{Addressed, NotWritten, Writing};
-use crate::import_api::{self, scope_objects};
+use crate::leader::api;
+use crate::leader::api::config::{Addressed, NotWritten, Writing};
+use crate::leader::api::import::scope_objects;
 
 /// What the mover asks: the object, where it goes, and once the mover has chosen, what goes with it.
 #[derive(serde::Deserialize)]
@@ -50,7 +51,7 @@ pub struct MoveAnswer {
 /// Moves what `ask` names into the other area, in one commit.
 pub async fn move_objects(
     actor: Extension<Actor>,
-    access: Extension<smeltr::leader::access::Access>,
+    access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
 ) -> Envelope<MoveAnswer> {
@@ -61,7 +62,7 @@ pub async fn move_objects(
 /// nothing (`policy::changes_nothing`), so the gate holds it to that.
 pub async fn preview_move(
     actor: Extension<Actor>,
-    access: Extension<smeltr::leader::access::Access>,
+    access: Extension<crate::leader::access::Access>,
     at: Addressed,
     ask: Json<MoveAsk>,
 ) -> Envelope<MoveAnswer> {
@@ -77,20 +78,20 @@ pub(crate) enum Go {
 
 async fn asked(
     Extension(actor): Extension<Actor>,
-    Extension(access): Extension<smeltr::leader::access::Access>,
+    Extension(access): Extension<crate::leader::access::Access>,
     at: Addressed,
     Json(ask): Json<MoveAsk>,
     go: Go,
 ) -> Envelope<MoveAnswer> {
     // The gate judged the area moved from, which the path names. The one moved to is in the body.
-    let need = crate::policy::Need::Area {
+    let need = crate::leader::api::policy::Need::Area {
         area: ask.to.clone(),
-        level: smeltr::leader::access::Level::Editor,
+        level: crate::leader::access::Level::Editor,
     };
     if !need.met_by(&access) {
         return Envelope::refused(Refusal::from(need));
     }
-    smeltr::leader::blocking_answer(move || {
+    crate::leader::blocking_answer(move || {
         let opened = at
             .open()
             .and_then(|from| Ok((from, Writing::open(&at.branch, at.base.as_deref(), &ask.to)?)));
@@ -132,7 +133,7 @@ pub(crate) fn move_between(
     // Out of `shared/`, the group moved to sees what moves where it is now: compared with the group's own alone.
     let found = match from.area() == config_file::SHARED_DIR {
         true => scope_of(&to, &here),
-        false => import_api::here(&to, &here).map(|(there, _)| there),
+        false => api::import::here(&to, &here).map(|(there, _)| there),
     };
     let there = match found {
         Ok(found) => found,

@@ -39,11 +39,19 @@ pub fn registered() -> Vec<(String, String)> {
             }
         }
     }
-    // A module `main.rs` declares only for its tests is a test, whatever it registers.
-    let main = std::fs::read_to_string(root.join("src/bin/smeltr/main.rs")).unwrap();
-    let declared = regex::Regex::new(r"#\[cfg\(test\)\]\s*mod (\w+);").unwrap();
-    let tests: Vec<_> = declared.captures_iter(&main).map(|c| format!("{}.rs", &c[1])).collect();
-    files.retain(|f| !tests.iter().any(|t| f.file_name().is_some_and(|n| n == t.as_str())));
+    // A module declared only for its parent's tests is a test, whatever it registers.
+    let declared = regex::Regex::new(r"#\[cfg\(test\)\]\s*(?:pub\(crate\) )?mod (\w+);").unwrap();
+    let tests: Vec<_> = (files.iter())
+        .flat_map(|f| {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            // `x.rs` keeps its modules in `x/`; `mod.rs`, `lib.rs` and `main.rs` keep theirs beside them.
+            let owns_dir = f.file_name().is_some_and(|n| n == "mod.rs" || n == "lib.rs" || n == "main.rs");
+            let dir = if owns_dir { f.parent().unwrap().to_path_buf() } else { f.with_extension("") };
+            let names: Vec<_> = declared.captures_iter(&text).map(|c| c[1].to_string()).collect();
+            names.into_iter().map(move |name| dir.join(name).with_extension("rs"))
+        })
+        .collect();
+    files.retain(|f| !tests.contains(f));
     let mut found = Vec::new();
     for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
         // A test module's routes serve only its tests. rustfmt closes the module with a `}` alone on a line.

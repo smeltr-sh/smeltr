@@ -6,10 +6,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use smeltr::leader::docs;
-use smeltr::leader::envelope::Envelope;
+use crate::leader::docs;
+use crate::leader::envelope::Envelope;
 
-use crate::gate::refuse;
+use crate::leader::api::gate::refuse;
 
 #[derive(Deserialize)]
 pub struct ListQuery {

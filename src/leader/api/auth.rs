@@ -13,13 +13,13 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::leader::accounts::{self, Authenticated, PasswordChange};
-use smeltr::leader::blocking;
-use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::sessions::Refused;
-use smeltr::leader::store::Actor;
+use crate::leader::accounts::{self, Authenticated, PasswordChange};
+use crate::leader::blocking;
+use crate::leader::envelope::{Envelope, Refusal};
+use crate::leader::sessions::Refused;
+use crate::leader::store::Actor;
 
-use crate::gate::{
+use crate::leader::api::gate::{
     AccessDto, Auth, access_of, admitted, check_browser_protections, presented_token, refuse, store_unavailable,
     store_unavailable_because,
 };
@@ -116,16 +116,16 @@ pub async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     // the GUI shows and what a password change has to be told.
     let looked_up = blocking(move || {
         let user = store.get_user(&user_id)?;
-        let agents = smeltr::leader::model::on(store.as_ref())?;
+        let agents = crate::leader::model::on(store.as_ref())?;
         let (username, provider_login, access) = match &user {
             Some(user) => (
                 store.username_of(&user.id)?,
-                crate::accounts_api::provider_login_of(store.as_ref(), user)?,
+                crate::leader::api::accounts::provider_login_of(store.as_ref(), user)?,
                 Some(access_of(store.as_ref(), user)?),
             ),
             None => (None, None, None),
         };
-        Ok::<_, smeltr::leader::store::StoreError>((user, username, provider_login, access, agents))
+        Ok::<_, crate::leader::store::StoreError>((user, username, provider_login, access, agents))
     })
     .await;
 
@@ -268,11 +268,11 @@ pub async fn login(
             return Ok(None);
         };
         let access = access_of(store.as_ref(), &user)?;
-        Ok(Some((user, access, smeltr::leader::model::on(store.as_ref())?)))
+        Ok(Some((user, access, crate::leader::model::on(store.as_ref())?)))
     })
     .await;
     let (current, access, agents) = match looked_up {
-        Ok::<_, smeltr::leader::store::StoreError>(Some(found)) => found,
+        Ok::<_, crate::leader::store::StoreError>(Some(found)) => found,
         _ => return store_unavailable(),
     };
     // A reset, revocation or disable that landed since the hash was checked has moved the account past what
@@ -497,6 +497,21 @@ pub async fn password(State(auth): State<Auth>, headers: HeaderMap, body: axum::
         Ok(PasswordChange::WrongPassword) => refuse(StatusCode::UNAUTHORIZED, "that is not your current password"),
         Ok(PasswordChange::Refused(refused)) => refuse(StatusCode::UNPROCESSABLE_ENTITY, &refused.to_string()),
         Err(e) => store_unavailable_because("a password change did not land", &e),
+    }
+}
+
+/// Drop expired sessions on a schedule, so a leader nobody visits does not hold one per sign-in since it started.
+///
+/// Expiry is already enforced when a session is resolved; this is only about the memory. Hence the long period:
+/// nothing is waiting on it.
+pub async fn sweep_sessions(auth: Auth) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let dropped = auth.sessions.sweep(std::time::Instant::now());
+        if dropped > 0 {
+            tracing::debug!(name: "sessions_swept", target: "accounts", dropped, "expired sessions were dropped");
+        }
     }
 }
 

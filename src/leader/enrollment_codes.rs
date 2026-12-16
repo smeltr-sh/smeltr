@@ -959,7 +959,7 @@ mod tests {
     /// boundary no compiler crosses, kept by reading the other side.
     #[test]
     fn the_button_that_cuts_over_withdraws_the_enrollment_codes_too() {
-        let handler = source("src/bin/smeltr/certificates_api.rs");
+        let handler = source("src/leader/api/certificates.rs");
         let cut_over = handler
             .split("async fn cut_over(")
             .nth(1)

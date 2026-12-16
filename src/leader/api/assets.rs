@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::embedded;
+use crate::embedded;
 
 /// One bundler's output needs one short table. Unknown extensions download rather than being guessed at.
 fn content_type(path: &str) -> &'static str {

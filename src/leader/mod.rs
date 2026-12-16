@@ -6,7 +6,7 @@
 //! keeps a worker from talking to a spoofed leader. Neither needs external PKI. A revoked credential blocks future
 //! heartbeats and fetches; it never reaches into a running process.
 //!
-//! Operator access to the admin routes is the binary's concern (`src/bin/smeltr/gate.rs`), which is why
+//! Operator access to the admin routes is the binary's concern (`src/leader/api/gate.rs`), which is why
 //! [`admin_router`] is handed out separately: [`compose`] puts whatever gate the caller chose over that half only.
 //!
 //! A handler lives with what it reads. One that reads only [`AppState`] is in this module and routed by
@@ -27,6 +27,7 @@ pub mod acme;
 pub mod acme_dns;
 pub mod agent;
 pub mod alerts;
+pub mod api;
 pub mod auth;
 pub mod capture;
 pub mod certificates;

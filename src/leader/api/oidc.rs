@@ -21,8 +21,8 @@
 //! two alike. Local sign-in never depends on anything here: an administrator holding a password can always get in
 //! to fix a provider that is down or misconfigured.
 
-use smeltr::core::time::now_millis;
-use smeltr::sync::{Mutex, MutexGuard};
+use crate::core::time::now_millis;
+use crate::sync::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -31,19 +31,19 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use smeltr::leader::access::{Role, given_by};
-use smeltr::leader::envelope::{self, Envelope, Refusal};
-use smeltr::leader::oidc::{self, Jwks, Provider, RefreshFailure};
-use smeltr::leader::secrets::Secret;
-use smeltr::leader::sessions::{Due, Grant};
-use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, StoredSettings};
-use smeltr::leader::{accounts, blocking};
+use crate::leader::access::{Role, given_by};
+use crate::leader::envelope::{self, Envelope, Refusal};
+use crate::leader::oidc::{self, Jwks, Provider, RefreshFailure};
+use crate::leader::secrets::Secret;
+use crate::leader::sessions::{Due, Grant};
+use crate::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError, StoredSettings};
+use crate::leader::{accounts, blocking};
 
-use crate::accounts_api::unprintable;
-use crate::auth_api::bounded;
-use crate::gate::{Auth, store_unavailable_because};
+use crate::leader::api::accounts::unprintable;
+use crate::leader::api::auth::bounded;
+use crate::leader::api::gate::{Auth, store_unavailable_because};
 
-pub const SECRET_KEY: &str = smeltr::leader::oidc::CLIENT_SECRET_KEY;
+pub const SECRET_KEY: &str = crate::leader::oidc::CLIENT_SECRET_KEY;
 
 /// The claim groups are read from where nobody has said. What Okta, Keycloak and Entra ID send by that name.
 pub const DEFAULT_GROUPS_CLAIM: &str = "groups";
@@ -471,7 +471,7 @@ pub async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
     auth.oidc.hold(
         state,
         Flow {
-            binding: smeltr::leader::auth::hash_secret(&binding),
+            binding: crate::leader::auth::hash_secret(&binding),
             nonce,
             verifier: pkce.verifier,
             started: Instant::now(),
@@ -499,8 +499,8 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     let Some(flow) = auth.oidc.take(state) else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
     };
-    let presented = crate::gate::presented_token(&headers, &binding_cookie_name(&auth, state));
-    if presented.map(|b| smeltr::leader::auth::hash_secret(&b)).as_deref() != Some(flow.binding.as_str()) {
+    let presented = crate::leader::api::gate::presented_token(&headers, &binding_cookie_name(&auth, state));
+    if presented.map(|b| crate::leader::auth::hash_secret(&b)).as_deref() != Some(flow.binding.as_str()) {
         return back_to_gui(&auth, Ended::Expired, Some(state));
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
@@ -989,6 +989,20 @@ async fn write(auth: &Auth, actor: Actor, request: PutSettings) -> Result<(), Re
     .await;
     auth.oidc.forget();
     written.map_err(Refusal::from)
+}
+
+/// Refresh OIDC sessions at their provider as each comes due, so a group change there reaches the gate within an
+/// interval and a grant the provider has withdrawn ends its session.
+pub async fn refresh_oidc_sessions(auth: Auth) {
+    let every = crate::startup_config::oidc_refresh_interval();
+    // Looked at more often than a grant comes due, so none waits much past its interval.
+    let tick = every
+        .min(std::time::Duration::from_secs(60))
+        .max(std::time::Duration::from_millis(100));
+    loop {
+        tokio::time::sleep(tick).await;
+        refresh_due(&auth, every).await;
+    }
 }
 
 #[cfg(test)]

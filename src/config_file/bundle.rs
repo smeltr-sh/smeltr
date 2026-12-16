@@ -1058,7 +1058,7 @@ mod tests {
         }
     }
 
-    /// A scope of this name reads `shared/` itself (`config_api::Scope::parse`), so a group holding it would
+    /// A scope of this name reads `shared/` itself (`api::config::Scope::parse`), so a group holding it would
     /// be written into the shared bundle and never readable as its own.
     #[test]
     fn the_shared_subtree_s_own_name_is_not_a_group_id() {
