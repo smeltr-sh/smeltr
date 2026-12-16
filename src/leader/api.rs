@@ -142,7 +142,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/areas/:area/lookups/file", get(config::get_lookup_file))
         .route("/api/areas/:area/lookups/mmdb", get(config::get_lookup_mmdb))
         .route("/api/areas/:area/lookups/columns", get(config::get_lookup_columns))
-        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `admin_router` instead:
+        // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful` instead:
         // both need `State<AppState>`, which only that router carries.
         .route(
             "/api/worker-groups/:id",
@@ -154,7 +154,7 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/branches/:name/threads/:id", post(branch::resolve_thread))
         .route("/api/branches/:name/reviews", post(branch::review_change))
         .route("/api/branches/:name/timeline", get(branch::change_timeline))
-        // `/api/branches/:name/deploy` and `/api/main/deploy` are on `admin_router` instead: both wait their turn
+        // `/api/branches/:name/deploy` and `/api/main/deploy` are on `stateful` instead: both wait their turn
         // with the remote's syncs, which needs `State<AppState>`.
         .route("/api/branches/:name/bring-current", post(branch::bring_current))
         .route("/api/main/history", get(branch::history))
