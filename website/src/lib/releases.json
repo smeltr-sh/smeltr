@@ -1,6 +1,7 @@
 [
   {
     "version": "1.4.1",
+    "date": "2026-12-16",
     "summary": "Iceberg and Delta destinations write tables in Google Cloud Storage and Azure Blob Storage, and routes that write records of different types can share one destination when each names its own table.",
     "features": [
       {
