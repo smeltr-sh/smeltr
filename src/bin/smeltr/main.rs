@@ -976,6 +976,11 @@ fn start() {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install rustls crypto provider (called exactly once, at startup)");
+
+    // Kerberos keeps a Kafka client's ticket in memory rather than in `/tmp/krb5cc_<uid>`: the image's root is
+    // read-only, a ticket on disk is a credential anyone who reads the file can use, and a file is shared by every
+    // process of the account, which would trade principals with each other through it. It sets the environment, so
+    // it comes before any thread; a runtime inherits the name and has a cache of its own, so it runs for one too.
     smeltr::io::kafka::cache_in_memory();
 
     // A runtime is neither role: it is one deployment, started by the worker that supervises it and ended when
