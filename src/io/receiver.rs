@@ -1005,14 +1005,10 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
             filed.extend(under.into_iter().map(Arc::new));
             framed
         }
-        Cutter::Documents(mut documents) => Framed::of(|out| {
-            while let Some((record, under)) = documents.next_record() {
-                out.push(record);
-                // Documents filed alike, as under the index a path names, share what they are filed under.
-                let shared = filed.last().filter(|last| ***last == under).cloned();
-                filed.push(shared.unwrap_or_else(|| Arc::new(under)));
-            }
-        }),
+        Cutter::Documents(documents) => {
+            filed = documents.filed;
+            documents.framed
+        }
         Cutter::Each(cuts) => Framed::of(|out| {
             for i in 0..cuts.len() {
                 out.push(cuts.record(i));
