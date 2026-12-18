@@ -8,8 +8,8 @@
 //! itself. A document line is read no further than its end: only transform reads inside a payload.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -66,23 +66,21 @@ impl Invalid {
     }
 }
 
-/// The documents of a bulk body that are taken, one at a time as each is cut. `read` has checked every line, so none
-/// is refused here.
+/// The documents of a bulk body that are taken, one at a time as each is cut, each where `read` found it.
 pub(crate) struct Documents {
     body: Vec<u8>,
-    lines: Lines,
-    defaults: Defaults,
+    taken: std::vec::IntoIter<Taken>,
 }
+
+/// A taken document's place in its body, and what it is filed under. Documents filed alike, as under the index a path
+/// names, share one.
+type Taken = (Range<usize>, Arc<Filed>);
 
 impl Documents {
     /// The next taken document, as sent, and what it is filed under.
-    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Filed)> {
-        while let Some(action) = next_action(&self.body, &mut self.lines, &self.defaults).expect("a body read whole") {
-            if let Some((document, filed)) = action.taken() {
-                return Some((&self.body[document], filed));
-            }
-        }
-        None
+    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Arc<Filed>)> {
+        let (document, filed) = self.taken.next()?;
+        Some((&self.body[document], filed))
     }
 }
 
@@ -135,22 +133,24 @@ impl Answer {
 
 /// `body`'s documents and the answer to each of its actions, with the answer's fields as `filter` keeps them, or why
 /// the whole request is refused. Every line is read here, so none of a refused request is taken. `hold` is given the
-/// room the answer takes, in all, before it grows to it.
+/// room the answer and the place of each taken document take, in all, before either grows to it.
 pub(crate) fn read<E: From<Invalid>>(
     body: Vec<u8>,
     defaults: Defaults,
     filter: &Filter,
     mut hold: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(Documents, Answer), E> {
+    const TAKEN_BYTES: usize = size_of::<Taken>();
     hold(ITEM_BYTES)?;
     let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::with_capacity(ITEM_BYTES), 0, false);
+    let mut taken: Vec<Taken> = Vec::new();
     let keeps = filter.keeps(&["items"]);
     while let Some(action) = next_action(&body, &mut lines, &defaults)? {
         let id = action.id.as_deref().map_or(0, json_string_len);
         let most = items.len() + ITEM_BYTES + json_string_len(&action.index) + id;
         if keeps && most > items.capacity() {
             let room = most.max(2 * items.capacity());
-            hold(room)?;
+            hold(room + taken.capacity() * TAKEN_BYTES)?;
             items.reserve_exact(room - items.len());
         }
         if keeps {
@@ -159,6 +159,30 @@ pub(crate) fn read<E: From<Invalid>>(
         }
         actions += 1;
         errors |= !action.takes();
+        if let Some(document) = action.document.clone().filter(|_| action.takes()) {
+            if taken.len() == taken.capacity() {
+                let room = (2 * taken.capacity()).max(16);
+                hold(items.capacity() + room * TAKEN_BYTES)?;
+                taken.reserve_exact(room - taken.len());
+            }
+            let filed = match taken.last() {
+                Some((_, last))
+                    if last
+                        .iter()
+                        .map(|(key, text)| (key.as_str(), &text[..]))
+                        .eq(action.named()) =>
+                {
+                    Arc::clone(last)
+                }
+                _ => Arc::new(
+                    action
+                        .named()
+                        .map(|(key, text)| (key.to_string(), text.to_vec()))
+                        .collect(),
+                ),
+            };
+            taken.push((document, filed));
+        }
     }
     if actions == 0 {
         return Err(Invalid::validation("no requests added").into());
@@ -169,8 +193,8 @@ pub(crate) fn read<E: From<Invalid>>(
         errors: filter.keeps(&["errors"]).then_some(errors),
         items,
     };
-    let lines = Lines::default();
-    Ok((Documents { body, lines, defaults }, answer))
+    let taken = taken.into_iter();
+    Ok((Documents { body, taken }, answer))
 }
 
 /// One action of a bulk body: what it names for its document, and its document line when it has one.
@@ -188,13 +212,16 @@ impl Action {
         matches!(self.name, "index" | "create")
     }
 
-    /// The document it takes, and what that is filed under.
-    fn taken(self) -> Option<(Range<usize>, Filed)> {
-        let document = self.document.clone().filter(|_| self.takes())?;
-        let mut filed = vec![(INDEX.to_string(), self.index.into_bytes())];
-        filed.extend(self.id.map(|id| (ID.to_string(), id.into_bytes())));
-        filed.extend(self.pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
-        Some((document, filed))
+    /// What its document is filed under, each key with its text.
+    fn named(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let named = [
+            (INDEX, Some(&self.index)),
+            (ID, self.id.as_ref()),
+            (PIPELINE, self.pipeline.as_ref()),
+        ];
+        named
+            .into_iter()
+            .filter_map(|(key, text)| Some((key, text?.as_bytes())))
     }
 
     /// Appends its item, `{"<action>":{...}}`, to `out`, with its fields as `filter` keeps them.
@@ -206,10 +233,13 @@ impl Action {
             (None, true) => write_json_string(generated_id().as_bytes(), &mut id),
             (None, false) => id.extend_from_slice(b"null"),
         }
-        let error = format!(
-            "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] actions \
-             only: it holds no stored document to {name}\"}}"
-        );
+        let error = (!self.takes()).then(|| {
+            format!(
+                "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] \
+                 actions only: it holds no stored document to {name}\"}}"
+            )
+        });
+        let error = error.unwrap_or_default();
         let fields: &[(&str, &[u8])] = match self.takes() {
             true => &[
                 ("_index", &index),
@@ -228,7 +258,9 @@ impl Action {
                 ("error", error.as_bytes()),
             ],
         };
-        out.extend_from_slice(format!(r#"{{"{name}":{{"#).as_bytes());
+        out.extend_from_slice(b"{\"");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\":{");
         let kept = fields.iter().filter(|(key, _)| filter.keeps(&["items", name, key]));
         for (n, (key, value)) in kept.enumerate() {
             out.extend_from_slice(if n == 0 { b"\"" } else { b",\"" });
@@ -296,10 +328,7 @@ impl Lines {
     fn next(&mut self, body: &[u8]) -> Option<(usize, Range<usize>)> {
         while self.at < body.len() {
             let start = self.at;
-            let end = body[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(body.len(), |i| start + i);
+            let end = memchr::memchr(b'\n', &body[start..]).map_or(body.len(), |i| start + i);
             self.at = end + 1;
             self.n += 1;
             if !body[start..end].trim_ascii().is_empty() {
@@ -436,7 +465,7 @@ mod tests {
     fn records(documents: &mut Documents) -> Vec<(String, Filed)> {
         let mut records = Vec::new();
         while let Some((record, filed)) = documents.next_record() {
-            records.push((String::from_utf8(record.to_vec()).unwrap(), filed));
+            records.push((String::from_utf8(record.to_vec()).unwrap(), Filed::clone(&filed)));
         }
         records
     }
@@ -627,8 +656,8 @@ mod tests {
         assert_eq!(read(b"{\"create\":{}}\n{}\n".to_vec(), from_path).err(), Some(invalid));
     }
 
-    /// The answer reserves its room before it grows, never more than `hold` is told of; a `hold` that refuses the room
-    /// refuses the request.
+    /// The answer and the places of the 200 documents taken reserve their room before they grow, never more than `hold`
+    /// is told of; a `hold` that refuses the room refuses the request.
     #[test]
     fn the_answer_holds_its_room_before_it_grows() {
         let mut body = String::new();
@@ -645,9 +674,14 @@ mod tests {
             Ok::<_, Invalid>(())
         };
         let (_, answer) = super::read(body.clone().into_bytes(), defaults(), &Filter::of(None), hold).unwrap();
-        assert_eq!(answer.items.capacity(), held, "it grew to the room it was given");
+        let places = 256 * size_of::<Taken>();
         assert_eq!(
-            answer.json(Duration::MAX).capacity(),
+            answer.items.capacity() + places,
+            held,
+            "they grew to the room they were given"
+        );
+        assert_eq!(
+            answer.json(Duration::MAX).capacity() + places,
             held,
             "and no further once it is written whole"
         );
@@ -664,7 +698,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            head.json(Duration::MAX).capacity(),
+            head.json(Duration::MAX).capacity() + places,
             held,
             "an answer that keeps no item has room for the rest"
         );
