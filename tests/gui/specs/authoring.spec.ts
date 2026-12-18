@@ -700,6 +700,12 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   await pipes.first().getByRole('combobox', { name: 'pipeline' }).selectOption('q');
   await expect(pipes.first().getByRole('combobox', { name: 'pipeline' })).toHaveValue('q');
   await expect(m1).toContainText('q \u2192 es-a; q \u2192 es-b');
+
+  // A route added while the search hides where it goes is shown: the search makes way for it.
+  await search.fill('m2');
+  await admin.getByRole('button', { name: '+ Add route' }).click();
+  await expect(search).toHaveValue('');
+  await expect(admin.getByRole('combobox', { name: 'from source' }).last()).toBeVisible();
 });
 
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits

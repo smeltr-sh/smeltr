@@ -177,6 +177,18 @@
     await tick();
   }
 
+  // Clears the search and the chips when the caller opens a row they hide, so that row shows. A row a person opens
+  // is on screen already, so a person's search is never cleared.
+  let wasOpen = new Set<T>();
+  $effect(() => {
+    const now = new Set(opened);
+    const hidden = [...now].find(
+      (item) => !wasOpen.has(item) && !untrack(() => order).some((r) => r.item === item),
+    );
+    wasOpen = now;
+    if (hidden !== undefined) untrack(() => void reveal(hidden));
+  });
+
   // Every row of this scope's opens to its errors, shown or not: one the search or a chip hides
   // has no `ValidationItem` on screen to do it.
   $effect(() => {
