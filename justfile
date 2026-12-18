@@ -336,8 +336,8 @@ breaking-steps: need-nextest fips-dll
 check-package package: need-nextest stable
     cargo nextest run -p {{package}}
 
-# A release: its fixtures recorded and committed, and that commit tagged `v<release>`, both signed, because the demo
-# branch takes only commits with verified signatures. Nothing leaves
+# A release: its fixtures recorded and committed, and that commit tagged `v<release>`. The commit is signed because
+# the demo branch takes only commits whose signatures GitHub verifies, and the tag is signed to match. Nothing leaves
 # this machine: `git push --atomic origin <branch> v<release>` starts the release workflow. Semver: a major release
 # raises the upgrade floor or ships a breaking store step, a minor one adds features and additive steps
 # only, a patch fixes and adds no step. `just cut-release <release> force` does not check the semver rule above.
