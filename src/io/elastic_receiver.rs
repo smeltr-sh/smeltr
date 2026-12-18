@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
+use super::framing::Framed;
 use crate::format::json::{json_string_len, write_json_string};
 use crate::format::json_scan::{Next, Reader};
 
@@ -66,22 +67,10 @@ impl Invalid {
     }
 }
 
-/// The documents of a bulk body that are taken, one at a time as each is cut, each where `read` found it.
+/// The documents of a bulk body that are taken, framed as sent, and what each is filed under, in order.
 pub(crate) struct Documents {
-    body: Vec<u8>,
-    taken: std::vec::IntoIter<Taken>,
-}
-
-/// A taken document's place in its body, and what it is filed under. Documents filed alike, as under the index a path
-/// names, share one.
-type Taken = (Range<usize>, Arc<Filed>);
-
-impl Documents {
-    /// The next taken document, as sent, and what it is filed under.
-    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Arc<Filed>)> {
-        let (document, filed) = self.taken.next()?;
-        Some((&self.body[document], filed))
-    }
+    pub(super) framed: Framed,
+    pub(super) filed: Vec<Arc<Filed>>,
 }
 
 /// The fields of a bulk answer that a request's `filter_path` keeps: all of them when it names none, or names a path
@@ -133,24 +122,23 @@ impl Answer {
 
 /// `body`'s documents and the answer to each of its actions, with the answer's fields as `filter` keeps them, or why
 /// the whole request is refused. Every line is read here, so none of a refused request is taken. `hold` is given the
-/// room the answer and the place of each taken document take, in all, before either grows to it.
+/// room the answer takes, in all, before it grows to it.
 pub(crate) fn read<E: From<Invalid>>(
     body: Vec<u8>,
     defaults: Defaults,
     filter: &Filter,
     mut hold: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(Documents, Answer), E> {
-    const TAKEN_BYTES: usize = size_of::<Taken>();
     hold(ITEM_BYTES)?;
     let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::with_capacity(ITEM_BYTES), 0, false);
-    let mut taken: Vec<Taken> = Vec::new();
+    let (mut framed, mut filed) = (Framed::default(), Vec::<Arc<Filed>>::new());
     let keeps = filter.keeps(&["items"]);
     while let Some(action) = next_action(&body, &mut lines, &defaults)? {
         let id = action.id.as_deref().map_or(0, json_string_len);
         let most = items.len() + ITEM_BYTES + json_string_len(&action.index) + id;
         if keeps && most > items.capacity() {
             let room = most.max(2 * items.capacity());
-            hold(room + taken.capacity() * TAKEN_BYTES)?;
+            hold(room)?;
             items.reserve_exact(room - items.len());
         }
         if keeps {
@@ -160,28 +148,16 @@ pub(crate) fn read<E: From<Invalid>>(
         actions += 1;
         errors |= !action.takes();
         if let Some(document) = action.document.clone().filter(|_| action.takes()) {
-            if taken.len() == taken.capacity() {
-                let room = (2 * taken.capacity()).max(16);
-                hold(items.capacity() + room * TAKEN_BYTES)?;
-                taken.reserve_exact(room - taken.len());
-            }
-            let filed = match taken.last() {
-                Some((_, last))
-                    if last
-                        .iter()
-                        .map(|(key, text)| (key.as_str(), &text[..]))
-                        .eq(action.named()) =>
-                {
-                    Arc::clone(last)
-                }
-                _ => Arc::new(
-                    action
-                        .named()
-                        .map(|(key, text)| (key.to_string(), text.to_vec()))
-                        .collect(),
-                ),
-            };
-            taken.push((document, filed));
+            framed.push(&body[document]);
+            // Documents filed alike, as under the index a path names, share what they are filed under.
+            let alike = filed
+                .last()
+                .filter(|last| last.iter().map(|(k, text)| (k.as_str(), &text[..])).eq(action.named()));
+            filed.push(
+                alike.cloned().unwrap_or_else(|| {
+                    Arc::new(action.named().map(|(k, text)| (k.to_string(), text.to_vec())).collect())
+                }),
+            );
         }
     }
     if actions == 0 {
@@ -193,8 +169,7 @@ pub(crate) fn read<E: From<Invalid>>(
         errors: filter.keeps(&["errors"]).then_some(errors),
         items,
     };
-    let taken = taken.into_iter();
-    Ok((Documents { body, taken }, answer))
+    Ok((Documents { framed, filed }, answer))
 }
 
 /// One action of a bulk body: what it names for its document, and its document line when it has one.
@@ -212,7 +187,7 @@ impl Action {
         matches!(self.name, "index" | "create")
     }
 
-    /// What its document is filed under, each key with its text.
+    /// What the action's document is filed under, each key with its text.
     fn named(&self) -> impl Iterator<Item = (&str, &[u8])> {
         let named = [
             (INDEX, Some(&self.index)),
@@ -233,13 +208,14 @@ impl Action {
             (None, true) => write_json_string(generated_id().as_bytes(), &mut id),
             (None, false) => id.extend_from_slice(b"null"),
         }
-        let error = (!self.takes()).then(|| {
+        let error = if self.takes() {
+            String::new()
+        } else {
             format!(
-                "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] \
-                 actions only: it holds no stored document to {name}\"}}"
+                "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] actions \
+             only: it holds no stored document to {name}\"}}"
             )
-        });
-        let error = error.unwrap_or_default();
+        };
         let fields: &[(&str, &[u8])] = match self.takes() {
             true => &[
                 ("_index", &index),
@@ -462,12 +438,15 @@ mod tests {
         super::read(body, defaults, &Filter::of(None), |_| Ok(()))
     }
 
-    fn records(documents: &mut Documents) -> Vec<(String, Filed)> {
-        let mut records = Vec::new();
-        while let Some((record, filed)) = documents.next_record() {
-            records.push((String::from_utf8(record.to_vec()).unwrap(), Filed::clone(&filed)));
-        }
+    fn records(documents: Documents) -> Vec<(String, Filed)> {
+        let records = documents
+            .framed
+            .payloads()
+            .into_iter()
+            .map(|record| String::from_utf8(record).unwrap());
         records
+            .zip(documents.filed.iter().map(|filed| Filed::clone(filed)))
+            .collect()
     }
 
     fn filed(pairs: &[(&str, &str)]) -> Filed {
@@ -502,9 +481,9 @@ mod tests {
             "{\"index\":{\"_index\":\"logs\"}}\n",
             "[1,2]\n",
         );
-        let (mut documents, items_) = read(body.as_bytes().to_vec(), defaults()).unwrap();
+        let (documents, items_) = read(body.as_bytes().to_vec(), defaults()).unwrap();
         assert_eq!(
-            records(&mut documents),
+            records(documents),
             vec![
                 ("{\"msg\":\"one\"}".to_string(), filed(&[("index", "logs"), (ID, "a")])),
                 ("{\"msg\":\"two\"}".to_string(), filed(&[("index", "logs")])),
@@ -541,25 +520,37 @@ mod tests {
     #[test]
     fn reads_crlf_blank_lines_and_a_last_line_without_a_newline() {
         let body = b"\r\n{\"index\":{\"_index\":\"i\"}}\r\n\r\n  \n{\"a\":1}\r\n\n{\"create\":{\"_index\":\"i\"}}\r\n{\"b\":2}";
-        let (mut documents, _) = read(body.to_vec(), defaults()).unwrap();
-        let records: Vec<_> = records(&mut documents).into_iter().map(|(r, _)| r).collect();
+        let (documents, _) = read(body.to_vec(), defaults()).unwrap();
+        let records: Vec<_> = records(documents).into_iter().map(|(r, _)| r).collect();
         assert_eq!(records, ["{\"a\":1}", "{\"b\":2}"]);
+    }
+
+    #[test]
+    fn documents_filed_alike_share_what_they_are_filed_under() {
+        let body = b"{\"index\":{\"_index\":\"a\"}}\n{}\n{\"index\":{\"_index\":\"a\"}}\n{}\n{\"create\":{\"_index\":\"b\"}}\n{}\n";
+        let (documents, _) = read(body.to_vec(), defaults()).unwrap();
+        let [a, also, b] = &documents.filed[..] else {
+            panic!("three documents")
+        };
+        assert!(Arc::ptr_eq(a, also));
+        assert!(!Arc::ptr_eq(also, b));
+        assert_eq!(**b, filed(&[(INDEX, "b")]));
     }
 
     #[test]
     fn a_record_is_its_document_line_as_sent() {
         let document = "{ \"b\" : 2,\t\"a\": [1, 2.50, \"\\u00e9\"] }";
         let body = format!("{{\"index\":{{\"_index\":\"i\"}}}}\n{document}\n");
-        let (mut documents, _) = read(body.into_bytes(), defaults()).unwrap();
-        assert_eq!(documents.next_record().unwrap().0, document.as_bytes());
-        assert!(documents.next_record().is_none());
+        let (documents, _) = read(body.into_bytes(), defaults()).unwrap();
+        let records: Vec<_> = records(documents).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(records, [document]);
     }
 
     #[test]
     fn delete_has_no_document_line() {
         let body = b"{\"delete\":{\"_index\":\"i\",\"_id\":\"1\"}}\n{\"index\":{\"_index\":\"i\"}}\n{\"a\":1}\n";
-        let (mut documents, items) = read(body.to_vec(), defaults()).unwrap();
-        assert_eq!(records(&mut documents).len(), 1);
+        let (documents, items) = read(body.to_vec(), defaults()).unwrap();
+        assert_eq!(records(documents).len(), 1);
         let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         let actions: Vec<_> = self::items(&answer).into_iter().map(|(a, _)| a).collect();
         assert_eq!(actions, ["delete", "index"]);
@@ -656,8 +647,8 @@ mod tests {
         assert_eq!(read(b"{\"create\":{}}\n{}\n".to_vec(), from_path).err(), Some(invalid));
     }
 
-    /// The answer and the places of the 200 documents taken reserve their room before they grow, never more than `hold`
-    /// is told of; a `hold` that refuses the room refuses the request.
+    /// The answer reserves its room before it grows, never more than `hold` is told of; a `hold` that refuses the room
+    /// refuses the request.
     #[test]
     fn the_answer_holds_its_room_before_it_grows() {
         let mut body = String::new();
@@ -674,14 +665,9 @@ mod tests {
             Ok::<_, Invalid>(())
         };
         let (_, answer) = super::read(body.clone().into_bytes(), defaults(), &Filter::of(None), hold).unwrap();
-        let places = 256 * size_of::<Taken>();
+        assert_eq!(answer.items.capacity(), held, "it grew to the room it was given");
         assert_eq!(
-            answer.items.capacity() + places,
-            held,
-            "they grew to the room they were given"
-        );
-        assert_eq!(
-            answer.json(Duration::MAX).capacity() + places,
+            answer.json(Duration::MAX).capacity(),
             held,
             "and no further once it is written whole"
         );
@@ -698,7 +684,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            head.json(Duration::MAX).capacity() + places,
+            head.json(Duration::MAX).capacity(),
             held,
             "an answer that keeps no item has room for the rest"
         );
@@ -751,9 +737,9 @@ mod tests {
             "{\"index\":{}}\n{\"a\":1}\n",
             "{\"index\":{\"_index\":\"own\",\"pipeline\":\"own-pipe\",\"_id\":\"x\",\"routing\":\"r\",\"_type\":\"_doc\"}}\n{\"a\":2}\n",
         );
-        let (mut documents, items) = read(body.as_bytes().to_vec(), defaults).unwrap();
+        let (documents, items) = read(body.as_bytes().to_vec(), defaults).unwrap();
         assert_eq!(
-            records(&mut documents),
+            records(documents),
             vec![
                 (
                     "{\"a\":1}".to_string(),
@@ -774,9 +760,9 @@ mod tests {
     #[test]
     fn generated_ids_are_distinct_and_shaped_as_elasticsearchs() {
         let body = "{\"index\":{\"_index\":\"i\"}}\n{}\n".repeat(100);
-        let (mut documents, items) = read(body.into_bytes(), defaults()).unwrap();
+        let (documents, items) = read(body.into_bytes(), defaults()).unwrap();
         assert!(
-            records(&mut documents)
+            records(documents)
                 .iter()
                 .all(|(_, filed)| filed == &self::filed(&[("index", "i")]))
         );

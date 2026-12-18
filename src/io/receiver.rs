@@ -1005,12 +1005,10 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
             filed.extend(under.into_iter().map(Arc::new));
             framed
         }
-        Cutter::Documents(mut documents) => Framed::of(|out| {
-            while let Some((record, under)) = documents.next_record() {
-                out.push(record);
-                filed.push(under);
-            }
-        }),
+        Cutter::Documents(documents) => {
+            filed = documents.filed;
+            documents.framed
+        }
         Cutter::Each(cuts) => Framed::of(|out| {
             for i in 0..cuts.len() {
                 out.push(cuts.record(i));
