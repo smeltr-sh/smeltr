@@ -118,6 +118,25 @@
   .new {
     color: var(--accent);
   }
+  /* "+ New …" stays in reach at the list's bottom edge however long the list. */
+  :global(.suggestions li:has(.new)) {
+    position: sticky;
+    bottom: -0.25rem;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    /* A shadow while rows are left below it, gone at the end of the list. */
+    animation: pick-more linear both;
+    animation-timeline: scroll();
+  }
+  @keyframes -global-pick-more {
+    from,
+    95% {
+      box-shadow: 0 -14px 14px -8px rgba(0, 0, 0, 0.35);
+    }
+    to {
+      box-shadow: none;
+    }
+  }
   .nothing {
     opacity: 0.6;
     pointer-events: none;
