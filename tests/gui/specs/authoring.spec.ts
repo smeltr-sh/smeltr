@@ -17,6 +17,7 @@ import {
 } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
+import { showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
 import type { Download, Page } from '@playwright/test';
@@ -637,6 +638,60 @@ test('A1: a route card turns at a second destination, takes conditions on its li
       deliver: [{ to: ['es-a'] }],
     }),
   ]);
+});
+
+// The routes, listed as Sources and Destinations are: a row per source, each pipeline beside its destinations.
+test('the routes list pairs each pipeline with its destinations, finds a route by its destination, and shows its Exceptions when asked', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
+  ]);
+  for (const id of ['p', 'q'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
+    { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
+  ]);
+  await api.put(`/api/areas/shared/routes${ON}`, [
+    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+    {
+      id: 'r2',
+      source: 'm1',
+      condition: null,
+      pipeline: 'q',
+      deliver: [{ to: ['es-b'] }],
+      exceptions: { kinds: { Unmatched: 'drop' } },
+    },
+    { id: 'r3', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-b'] }] },
+  ]);
+  await goto(admin, leader, '#/build/routes');
+  const m1 = admin.locator('#route-card-m1');
+  const m2 = admin.locator('#route-card-m2');
+  await expect(m1).toContainText('p \u2192 es-a; q \u2192 es-b');
+
+  const search = admin.getByRole('searchbox', { name: 'Search sources' });
+  await search.fill('es-a');
+  await expect(m1).toBeVisible();
+  await expect(m2).toHaveCount(0);
+  await search.fill('');
+
+  // Only the route that answers anything itself shows its Exceptions unasked; asked, the other's opens.
+  await m1.getByRole('button', { name: /^m1/ }).click();
+  const folds = m1.getByRole('button', { name: /^Exceptions/ });
+  await expect(folds).toHaveCount(1);
+  const pipes = m1.locator('.box.pipe');
+  await showExceptions(admin, pipes.first());
+  await expect(folds).toHaveCount(2);
+  await expect(m1.getByRole('radio', { name: 'parse: tag' }).first()).toBeVisible();
+
+  // An edit that remakes the card leaves its row open.
+  await pipes.first().getByRole('combobox', { name: 'pipeline' }).selectOption('q');
+  await expect(pipes.first().getByRole('combobox', { name: 'pipeline' })).toHaveValue('q');
+  await expect(m1).toContainText('q \u2192 es-a; q \u2192 es-b');
 });
 
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits
@@ -2864,11 +2919,8 @@ test('A8: a route sends its unparseable rows where the analyst says, and the pre
 
   await goto(admin, leader, '#/build/routes');
   await admin.getByRole('button', { name: /^storefront/ }).click();
-  // The route's own Exceptions, in its card, come before the group's at the foot of the page.
-  await admin
-    .getByRole('button', { name: /^Exceptions/ })
-    .first()
-    .click();
+  // A route that answers nothing itself shows its own Exceptions once asked, open.
+  await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.getByRole('radio', { name: 'parse: deliver' }).click();
   await admin.getByRole('combobox', { name: 'parse: add destination' }).selectOption('es-dlq');
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -5453,6 +5505,7 @@ test('the end of a page is one a person scrolls out from under the Save bar', as
   await admin.getByRole('button', { name: '+ Add route' }).click();
   // Refused, the bar grows a line.
   await expect(admin.getByText('a route names no source')).toBeVisible();
+  await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   // What the page ends with, the route's Exceptions, is wholly above the bar.
   const exceptions = admin.getByRole('button', { name: /^Exceptions/ });

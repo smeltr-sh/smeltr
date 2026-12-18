@@ -75,6 +75,7 @@
     onnewdest,
     onnewpipeline,
     onnewsource,
+    onexceptions,
     askAt,
   }: {
     /** The card's routes: every route of one source. */
@@ -111,6 +112,8 @@
     /** Offered last among the sources, where the caller can make one there and then. The caller hands the new
      * source's id to `place`, which makes it the card's. */
     onnewsource?: (place: (source: string) => void) => void;
+    /** Called to show `route`'s own Exceptions under the card. */
+    onexceptions?: (route: RouteDto) => void;
   } = $props();
 
   let source = $derived(routes[0]?.source ?? '');
@@ -857,7 +860,7 @@
       onnew={route.source && onnewpipeline ? () => onnewpipeline(route) : undefined}
       onpick={(pipeline) => (route.pipeline = pipeline)}
     />
-    {#if !readOnly && routes.length > 1}
+    {#if !readOnly}
       <button
         type="button"
         class="ib"
@@ -1243,6 +1246,18 @@
       >
         <span class="k">&#8644;</span>move to another source&hellip;
       </button>
+      {#if onexceptions}
+        <button
+          type="button"
+          onclick={() => {
+            const r = route;
+            closeMenu(true);
+            onexceptions(r);
+          }}
+        >
+          <span class="k"></span>exceptions&hellip;
+        </button>
+      {/if}
       <button
         type="button"
         onclick={() => {

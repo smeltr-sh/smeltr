@@ -5,9 +5,9 @@
   and opens nowhere: it is edited in `shared/`. Where the scope is not the person's to change
   (`access.ts`), nothing is offered to add, edit as JSON or remove, and the rows open to read.
 
-  A row keeps its place while it is edited. The order is taken when the sort, the search, a chip or
-  the list's length changes, not as a field is typed, so renaming an open row does not move it out
-  from under the cursor.
+  A row keeps its place while it is edited. The order is taken when the sort, the search, a chip,
+  the list's length or the list the caller hands over changes, not as a field is typed, so renaming
+  an open row does not move it out from under the cursor.
 -->
 <script lang="ts" module>
   import type { SortValue } from './sort.svelte';
@@ -26,6 +26,7 @@
 
 <script lang="ts" generics="T">
   import SearchBox from './SearchBox.svelte';
+  import ErrorCount from './ErrorCount.svelte';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -44,6 +45,7 @@
     items,
     shared = [],
     noun,
+    idLabel = 'id',
     idOf,
     typeOf,
     typeLabel,
@@ -59,6 +61,8 @@
     onduplicate,
     validation,
     only,
+    opened = new SvelteSet<T>(),
+    errorsOf,
   }: {
     /** This scope's own, in the file's order. */
     items: T[];
@@ -66,6 +70,8 @@
     shared?: T[];
     /** One of them, for the search's placeholder: `source`. */
     noun: string;
+    /** The heading of the first column. */
+    idLabel?: string;
     idOf: (item: T) => string;
     typeOf?: (item: T) => string;
     typeLabel?: (type: string) => string;
@@ -90,6 +96,12 @@
     validation?: Validation;
     /** The ids the list is narrowed to (`?only=`), where it is. */
     only?: string[];
+    /** The items whose rows are open, for a caller that keeps them itself, as it must when its items are made anew on
+     * every edit. Without it, the list keeps its own set. */
+    opened?: SvelteSet<T>;
+    /** Returns how many save errors a row holds, shown in its header while the row is closed. A caller passes it when
+     * its errors are not filed under the row's own id. */
+    errorsOf?: (item: T) => number;
   } = $props();
 
   const readOnly = !editable();
@@ -98,7 +110,6 @@
   const sort = new TableSort<string>();
   let query = $state('');
   let chip = $state<string | null>(null);
-  const opened = new SvelteSet<T>();
   /** The row whose menu is open. */
 
   const all = $derived([...shared, ...items]);
@@ -128,7 +139,7 @@
     const q = query.trim().toLowerCase();
     // A chip whose type has gone, or whose chips are hidden, would hide every row with no way back.
     const wanted = showType && types.some(([t]) => t === chip) ? chip : null;
-    void [sort.key, sort.dir, items.length, shared.length, narrowing.ids];
+    void [sort.key, sort.dir, items, items.length, shared.length, narrowing.ids];
     return untrack(() => {
       const rows: Row[] = [
         ...shared.map((item) => ({ item, i: -1 })),
@@ -221,7 +232,7 @@
   <div class="list" style:--columns={template}>
     <div class="head uppercase-label">
       <div>
-        <SortButton {sort} key={ID}>id</SortButton>
+        <SortButton {sort} key={ID}>{idLabel}</SortButton>
       </div>
       {#if showType}
         <div>
@@ -262,7 +273,10 @@
               }
             >
               {#snippet summary()}{@render cells()}{/snippet}
-              {#snippet actions()}{#if !readOnly}{@render menu(item, i)}{/if}{/snippet}
+              {#snippet actions()}
+                <ErrorCount errors={errorsOf?.(item) ?? 0} />
+                {#if !readOnly}{@render menu(item, i)}{/if}
+              {/snippet}
               {@render body(item, i)}
             </Collapsible>
           </ValidationItem>

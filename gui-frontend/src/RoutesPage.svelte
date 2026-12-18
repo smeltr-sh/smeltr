@@ -9,7 +9,8 @@
   routes. A destination made from a route card is saved to `destinations.json` on Add.
 -->
 <script lang="ts">
-  import RowMenu from './RowMenu.svelte';
+  import ObjectList from './ObjectList.svelte';
+  import { typeLabel, typeOf, type SourceType } from './sources';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
   // A link can open a new route (`make`, from the map), and a pipeline made for one comes back to it (`chose`):
@@ -26,14 +27,13 @@
   import OnlyNotice from './OnlyNotice.svelte';
   import { Narrowing } from './narrowing.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
-  import { SvelteMap } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import SaveBar from './SaveBar.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import Advanced from './Advanced.svelte';
-  import Collapsible from './Collapsible.svelte';
   import RouteFlow from './RouteFlow.svelte';
   import { bundleRoutes, cards, CHOOSE, unchosen, type Card } from './routeFlow';
   import JsonEditPage from './JsonEditPage.svelte';
@@ -47,6 +47,7 @@
   import TagField from './TagField.svelte';
   import {
     answerText,
+    overrideCount,
     BUILT_IN,
     CATEGORIES,
     kindsOf,
@@ -80,7 +81,6 @@
   import SecondaryTabs from './SecondaryTabs.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
   import { provideValidation } from './validation.svelte';
-  import ErrorCount from './ErrorCount.svelte';
 
   let {
     showJson = false,
@@ -191,6 +191,7 @@
     validation,
     onLoaded: async (config, res) => {
       loadedConfig = config;
+      for (const r of config.routes) if (overrideCount(r.exceptions) > 0) answering.add(r.id);
       await manifestEditor.adoptRead(res);
       sourceIds = config.sources.map((s) => s.id);
       pipelineIds = config.pipelines.map((p) => p.id);
@@ -201,7 +202,7 @@
       await addShared();
     },
     onDiscard: () => {
-      expanded.clear();
+      opened.clear();
       unwired.clear();
     },
   });
@@ -209,22 +210,24 @@
   let saving = $derived(routesEditor.saving || manifestEditor.saving);
   let conflict = $derived(manifestEditor.conflict ?? routesEditor.conflict);
 
-  /** One card per source, each holding every route that reads it (`routeFlow.ts`). */
-  let sourceCards = $derived(cards(routes));
-  // Keyed by source, not index: removing a card shifts every index after it.
-  // Maps, not objects: a hand-written id may be `__proto__` or `constructor`, which an object answers
-  // from its prototype.
-  const expanded = new SvelteMap<string, boolean>();
+  /** One card for each source, holding every route that reads that source (`routeFlow.ts`), by its source. */
+  let sourceCards = $derived(new Map(cards(routes).map((c) => [c.source, c])));
+  /** The sources whose rows are open. It holds sources, not cards, because the cards are made anew on every edit. */
+  const opened = new SvelteSet<string>();
+  /** The routes whose own Exceptions show under their card: those that answer anything when read, and those asked
+   * for from their pipeline's menu. Once shown they stay shown, so a reset does not close the fold while a person is
+   * using it. */
+  const answering = new SvelteSet<string>();
   // A link to one route opens its card.
   $effect(() => {
     if (only?.length !== 1) return;
     const r = routes.find((r) => r.id === only[0]);
-    if (r) expanded.set(r.source, true);
+    if (r) opened.add(r.source);
   });
   // A save error's link in the error bar opens the card that holds its route.
   $effect(() => {
-    const off = sourceCards.flatMap((card) =>
-      card.routes.map((r) => validation.opener(r.id, () => expanded.set(card.source, true))),
+    const off = [...sourceCards.values()].flatMap((card) =>
+      card.routes.map((r) => validation.opener(r.id, () => opened.add(card.source))),
     );
     return () => off.forEach((f) => f());
   });
@@ -263,7 +266,7 @@
   function addRoute() {
     narrowing.widen();
     const source = sourceIds.find((s) => !routes.some((r) => r.source === s)) ?? '';
-    expanded.set(source, true);
+    opened.add(source);
     routes.push(newRoute(source));
   }
   /** A route on `source`. Its pipeline and destinations are left to be chosen: the first of each would read as a
@@ -279,7 +282,7 @@
     if (make) {
       const route = newRoute(make.source, make.condition ?? null);
       id = route.id;
-      expanded.set(make.source, true);
+      opened.add(make.source);
       routes.push(route);
     } else if (chose) {
       const r = routes.find((r) => r.id === chose.route);
@@ -332,12 +335,12 @@
   function removeCard(card: Card) {
     card.routes.forEach(removeRoute);
     unwired.delete(card.source);
-    expanded.delete(card.source);
+    opened.delete(card.source);
   }
   /** A card whose routes moved from source `from` to `to` is `to`'s now, or part of it: it stays open there, with
    * what was brought onto it. */
   function moveCard(from: string, to: string) {
-    expanded.set(to, true);
+    opened.add(to);
     const brought = unwired.get(from) ?? [];
     unwired.set(to, [...new Set([...(unwired.get(to) ?? []), ...brought])]);
     unwired.delete(from);
@@ -432,6 +435,13 @@
   /** An option's text. A native `<option>` holds text, so where a chip would go elsewhere this says it in a word. */
   function label(id: string): string {
     return fromShared.has(id) ? `${id} \u2014 shared` : id;
+  }
+
+  function sourceType(id: string): string {
+    const s = [...(loadedConfig?.sources ?? []), ...(shared?.sources ?? [])].find(
+      (x) => x.id === id,
+    );
+    return s ? typeOf(s) : '';
   }
 
   function pipelineLabel(id: string): string {
@@ -551,17 +561,6 @@
     {#if sampling}
       <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {test} />
     {:else}
-      {#if !readOnly}
-        <div class="toolbar">
-          <button type="button" class="primary" data-guide="add-route" onclick={addRoute}>
-            + Add route
-          </button>
-          <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
-            >Edit JSON&hellip;</button
-          >
-        </div>
-      {/if}
-
       <OnlyNotice {narrowing} ids={[...sharedRoutes, ...routes].map((r) => r.id)} />
 
       {#if sharedRoutes.some((r) => kept(r.id))}
@@ -578,50 +577,60 @@
         <div class="band uppercase-label">this worker group</div>
       {/if}
 
-      {#each sourceCards as card (card.source)}
-        {#if card.routes.some((r) => kept(r.id))}
-          <Collapsible
-            bind:open={
-              () => expanded.get(card.source), (v) => expanded.set(card.source, v ?? false)
-            }
+      <ObjectList
+        items={[...sourceCards.values()]
+          .filter((c) => c.routes.some((r) => kept(r.id)))
+          .map((c) => c.source)}
+        noun="source"
+        idLabel="source"
+        idOf={(source) => source || CHOOSE.source}
+        typeOf={sourceType}
+        typeLabel={(t) => typeLabel(t as SourceType)}
+        columns={[
+          {
+            key: 'routes',
+            label: 'pipeline \u2192 destination',
+            value: (source) =>
+              (sourceCards.get(source)?.routes ?? [])
+                .map((r) => `${pipelineLabel(r.pipeline)} \u2192 ${summarizeDeliver([r])}`)
+                .join('; '),
+          },
+        ]}
+        anchor={(source) => `route-card-${encodeURIComponent(source)}`}
+        {opened}
+        errorsOf={(source) =>
+          validation.placed.filter((e) =>
+            sourceCards.get(source)?.routes.some((r) => r.id === e.item.id),
+          ).length}
+        empty="No routes yet."
+      >
+        {#snippet toolbar()}
+          <button type="button" class="primary" data-guide="add-route" onclick={addRoute}>
+            + Add route
+          </button>
+        {/snippet}
+        {#snippet extra()}
+          <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
+            >Edit JSON&hellip;</button
           >
-            {#snippet summary()}
-              <span class="sum-flow">
-                <span class="sum-part" class:unchosen={!card.source}
-                  >{card.source || CHOOSE.source}</span
-                >
-                <span class="sum-arrow">&rarr;</span>
-                <span class="sum-part"
-                  >{#each card.routes as r, k (r.id)}{k > 0 ? ', ' : ''}<span
-                      class:unchosen={!r.pipeline}>{pipelineLabel(r.pipeline)}</span
-                    >{/each}</span
-                >
-                <span class="sum-arrow">&rarr;</span>
-                <span class="sum-part">{summarizeDeliver(card.routes)}</span>
-              </span>
-              {#if card.routes.length === 1 && card.routes[0].condition}
-                <span class="sum-cond">when <code>{card.routes[0].condition}</code></span>
-              {/if}
-            {/snippet}
-            {#snippet actions()}
-              <!-- Here, not in the summary, which a narrow window cuts short. -->
-              <ErrorCount
-                errors={validation.placed.filter((e) => card.routes.some((r) => r.id === e.item.id))
-                  .length}
-              />
-              {#if !readOnly}
-                <RowMenu label="More actions for {card.source || 'this route'}">
-                  {#if areas.length > 1}
-                    <button type="button" class="pick" onclick={() => moveToArea(card)}
-                      >Move to&hellip;</button
-                    >
-                  {/if}
-                  <button type="button" class="pick remove" onclick={() => removeCard(card)}
-                    >Remove</button
-                  >
-                </RowMenu>
-              {/if}
-            {/snippet}
+        {/snippet}
+        {#snippet rowActions(source)}
+          {@const card = sourceCards.get(source)}
+          {#if card && areas.length > 1}
+            <button type="button" class="pick" onclick={() => moveToArea(card)}
+              >Move to&hellip;</button
+            >
+          {/if}
+          {#if card}
+            <button type="button" class="pick remove" onclick={() => removeCard(card)}
+              >Remove</button
+            >
+          {/if}
+        {/snippet}
+        {#snippet sharedActions()}{/snippet}
+        {#snippet body(source)}
+          {@const card = sourceCards.get(source)}
+          {#if card}
             <RouteFlow
               routes={card.routes}
               {askAt}
@@ -631,17 +640,18 @@
               {label}
               {pipelineLabel}
               unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
-              bind:extras={() => unwired.get(card.source) ?? [], (v) => unwired.set(card.source, v)}
-              onaddroute={readOnly ? undefined : () => addBranch(card.source)}
+              bind:extras={() => unwired.get(source) ?? [], (v) => unwired.set(source, v)}
+              onaddroute={readOnly ? undefined : () => addBranch(source)}
               onremoveroute={removeRoute}
               onorderroute={readOnly ? undefined : shiftRoute}
-              onmoveroute={(to) => expanded.set(to, true)}
-              onsource={(to) => moveCard(card.source, to)}
+              onmoveroute={(to) => opened.add(to)}
+              onsource={(to) => moveCard(source, to)}
               onnewdest={readOnly ? undefined : (place) => (placing = place)}
               onnewpipeline={readOnly ? undefined : newPipeline}
               onnewsource={readOnly ? undefined : (place) => (sourcing = place)}
+              onexceptions={(route) => answering.add(route.id)}
             />
-            {#each card.routes as route (route.id)}
+            {#each card.routes.filter((r) => answering.has(r.id)) as route (route.id)}
               {#if card.routes.length > 1}
                 <span class="branch-name" class:unchosen={!route.pipeline}
                   >{route.pipeline ? routeNames.get(route.id) : pipelineLabel(route.pipeline)}</span
@@ -654,14 +664,12 @@
                 beneath={groupAnswers}
                 targets={destinationIds}
                 tagField={exceptions?.tagField ?? TAG_FIELD}
+                open
               />
             {/each}
-          </Collapsible>
-        {/if}
-      {/each}
-      {#if routes.length === 0}
-        <p class="dim">No routes yet.</p>
-      {/if}
+          {/if}
+        {/snippet}
+      </ObjectList>
 
       {#if !inShared}
         <Advanced
@@ -766,41 +774,7 @@
     background: var(--border);
   }
 
-  .toolbar {
-    display: flex;
-    gap: 0.6rem;
-    align-items: center;
-    margin: 1.2rem 0;
-  }
-
-  .sum-flow {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.4rem;
-    min-width: 0;
-  }
-
-  .sum-part,
   .branch-name {
-    font-family: var(--mono);
-    font-size: var(--text-label);
-  }
-
-  .sum-arrow {
-    color: var(--dim);
-  }
-
-  .sum-cond {
-    margin-left: 0.5rem;
-    font-size: var(--text-label);
-    color: var(--dim);
-  }
-
-  .sum-cond code {
-    font-size: var(--text-label);
-  }
-
-  code {
     font-family: var(--mono);
     font-size: var(--text-label);
   }
