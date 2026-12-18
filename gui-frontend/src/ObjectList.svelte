@@ -62,7 +62,7 @@
     validation,
     only,
     opened = new SvelteSet<T>(),
-    errorsOf,
+    errorIds,
   }: {
     /** This scope's own, in the file's order. */
     items: T[];
@@ -99,9 +99,9 @@
     /** The items whose rows are open, for a caller that keeps them itself, as it must when its items are made anew on
      * every edit. Without it, the list keeps its own set. */
     opened?: SvelteSet<T>;
-    /** Returns how many save errors a row holds, shown in its header while the row is closed. A caller passes it when
-     * its errors are not filed under the row's own id. */
-    errorsOf?: (item: T) => number;
+    /** The ids a row's save errors are filed under, when they are not the row's own id. Without it, a row's errors
+     * are those filed under its own id. */
+    errorIds?: (item: T) => string[];
   } = $props();
 
   const readOnly = !editable();
@@ -123,6 +123,7 @@
   });
 
   const label = (type: string) => typeLabel?.(type) ?? type;
+  const idsOf = (item: T) => errorIds?.(item) ?? [idOf(item)];
 
   function matches(item: T, q: string): boolean {
     if (q === '') return true;
@@ -193,7 +194,9 @@
   // has no `ValidationItem` on screen to do it.
   $effect(() => {
     if (!validation) return;
-    const offs = items.map((item) => validation.opener(idOf(item), () => void reveal(item)));
+    const offs = items.flatMap((item) =>
+      idsOf(item).map((id) => validation.opener(id, () => void reveal(item))),
+    );
     return () => offs.forEach((off) => off());
   });
 
@@ -286,7 +289,10 @@
             >
               {#snippet summary()}{@render cells()}{/snippet}
               {#snippet actions()}
-                <ErrorCount errors={errorsOf?.(item) ?? 0} />
+                <ErrorCount
+                  errors={validation?.placed.filter((e) => idsOf(item).includes(e.item.id))
+                    .length ?? 0}
+                />
                 {#if !readOnly}{@render menu(item, i)}{/if}
               {/snippet}
               {@render body(item, i)}

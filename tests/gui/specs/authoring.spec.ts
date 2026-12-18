@@ -690,9 +690,10 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
 
   // An answer of its own, unsaved, still shows once the page is left and the edit comes back with it.
   await m1.getByRole('radio', { name: 'parse: drop' }).first().click();
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   await goto(admin, leader, '#/build/sources');
   await goto(admin, leader, '#/build/routes');
-  await expect(admin.getByText('Unsaved', { exact: true })).toBeVisible();
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   await m1.getByRole('button', { name: /^m1/ }).click();
   await expect(folds).toHaveCount(2);
 
@@ -706,6 +707,16 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   await admin.getByRole('button', { name: '+ Add route' }).click();
   await expect(search).toHaveValue('');
   await expect(admin.getByRole('combobox', { name: 'from source' }).last()).toBeVisible();
+
+  // A worker group's page lists shared/'s routes over its own, each in one line in the direction it runs.
+  await admin.getByRole('button', { name: 'Discard', exact: true }).click();
+  await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
+  await admin.getByRole('button', { name: /^default/ }).click();
+  await expect(admin.locator('.fromshared .rest-meta')).toHaveText([
+    'm1 \u2192 p \u2014 shared \u2192 es-a',
+    'm1 \u2192 q \u2014 shared \u2192 es-b',
+    'm2 \u2192 p \u2014 shared \u2192 es-b',
+  ]);
 });
 
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits

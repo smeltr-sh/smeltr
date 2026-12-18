@@ -226,13 +226,6 @@
     const r = routes.find((r) => r.id === only[0]);
     if (r) opened.add(r.source);
   });
-  // A save error's link in the error bar opens the card that holds its route.
-  $effect(() => {
-    const off = [...sourceCards.values()].flatMap((card) =>
-      card.routes.map((r) => validation.opener(r.id, () => opened.add(card.source))),
-    );
-    return () => off.forEach((f) => f());
-  });
   const readOnly = !editable();
   /** The route being moved into another area (`MoveDialog`), by id. */
   let moving = $state<MoveTarget | null>(null);
@@ -417,18 +410,17 @@
     if (sourcing === place) sourcing = null;
   }
 
-  /** Where the rows of `rs` go when no rule sends them anywhere: Unmatched, as each route answers it. */
-  function toUnmatched(rs: RouteDto[]): string {
-    const answers = rs.map((r) => answerText(lay(groupAnswers, r.exceptions).Unmatched));
-    return `Unmatched (${[...new Set(answers)].join(', ')})`;
-  }
-
-  /** A shared route in one line, in the direction it runs. */
-  function flow(r: RouteDto): string {
-    const to = (r.deliver ?? []).flatMap((d) => d.to);
-    return `${r.source || CHOOSE.source} \u2192 ${pipelineLabel(r.pipeline)} \u2192 ${
-      to.length > 0 ? [...new Set(to)].join(', ') : toUnmatched([r])
-    }`;
+  /** Returns one line for a route, from its pipeline on and in the direction it runs: the pipeline, an arrow, the
+   * destinations its rows go to, e.g. `panos-trim → splunk (conditional)`. It says `conditional` when any rule is gated,
+   * so the line never implies that a row always goes somewhere it might not. When no rule sends rows anywhere, the line
+   * names Unmatched and the route's answer to it, e.g. `panos-trim → Unmatched (block)`. */
+  function onward(r: RouteDto): string {
+    const rules = r.deliver ?? [];
+    const dests = [...new Set(rules.flatMap((rule) => rule.to))];
+    const gated = rules.some((rule) => (rule.when ?? '').trim() !== '');
+    const unmatched = `Unmatched (${answerText(lay(groupAnswers, r.exceptions).Unmatched)})`;
+    const to = dests.length === 0 ? unmatched : dests.join(', ') + (gated ? ' (conditional)' : '');
+    return `${pipelineLabel(r.pipeline)} \u2192 ${to}`;
   }
 
   /** `shared/` has no manifest, so its page offers no group answers. */
@@ -454,17 +446,6 @@
 
   function withRules(r: RouteDto): RouteDto {
     return { ...r, deliver: r.deliver ?? [] };
-  }
-  /** The collapsed header's destinations. "conditional" when any rule is
-   * gated, so a header never implies a row always goes somewhere it might
-   * not. */
-  function summarizeDeliver(card: RouteDto[]): string {
-    const rs = card.flatMap((r) => r.deliver ?? []);
-    if (rs.length === 0) return toUnmatched(card);
-    const dests = [...new Set(rs.flatMap((rule) => rule.to))];
-    if (dests.length === 0) return toUnmatched(card);
-    const gated = rs.some((rule) => (rule.when ?? '').trim() !== '');
-    return dests.join(', ') + (gated ? ' (conditional)' : '');
   }
 
   function discard() {
@@ -570,7 +551,8 @@
         {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
           <div class="rest fromshared">
             <span class="rest-meta"
-              ><span class="shared-dot" title="from shared/"></span>{flow(route)}</span
+              ><span class="shared-dot" title="from shared/"
+              ></span>{`${route.source || CHOOSE.source} \u2192 ${onward(route)}`}</span
             >
             <span class="rest-gap"></span>
             <EditInShared hash="#/build/routes" />
@@ -592,18 +574,13 @@
           {
             key: 'routes',
             label: 'pipeline \u2192 destination',
-            value: (source) =>
-              (sourceCards.get(source)?.routes ?? [])
-                .map((r) => `${pipelineLabel(r.pipeline)} \u2192 ${summarizeDeliver([r])}`)
-                .join('; '),
+            value: (source) => (sourceCards.get(source)?.routes ?? []).map(onward).join('; '),
           },
         ]}
         anchor={(source) => `route-card-${encodeURIComponent(source)}`}
         {opened}
-        errorsOf={(source) =>
-          validation.placed.filter((e) =>
-            sourceCards.get(source)?.routes.some((r) => r.id === e.item.id),
-          ).length}
+        {validation}
+        errorIds={(source) => sourceCards.get(source)?.routes.map((r) => r.id) ?? []}
         empty="No routes yet."
       >
         {#snippet toolbar()}
@@ -618,12 +595,12 @@
         {/snippet}
         {#snippet rowActions(source)}
           {@const card = sourceCards.get(source)}
-          {#if card && areas.length > 1}
-            <button type="button" class="pick" onclick={() => moveToArea(card)}
-              >Move to&hellip;</button
-            >
-          {/if}
           {#if card}
+            {#if areas.length > 1}
+              <button type="button" class="pick" onclick={() => moveToArea(card)}
+                >Move to&hellip;</button
+              >
+            {/if}
             <button type="button" class="pick remove" onclick={() => removeCard(card)}
               >Remove</button
             >
