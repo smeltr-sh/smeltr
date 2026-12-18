@@ -336,15 +336,16 @@ breaking-steps: need-nextest fips-dll
 check-package package: need-nextest stable
     cargo nextest run -p {{package}}
 
-# A release: its fixtures recorded and committed, and that commit tagged `v<release>`. Nothing leaves
+# A release: its fixtures recorded and committed, and that commit tagged `v<release>`, both signed, because the demo
+# branch takes only commits with verified signatures. Nothing leaves
 # this machine: `git push --atomic origin <branch> v<release>` starts the release workflow. Semver: a major release
 # raises the upgrade floor or ships a breaking store step, a minor one adds features and additive steps
 # only, a patch fixes and adds no step. `just cut-release <release> force` does not check the semver rule above.
 [doc("Record a release, commit it and tag it.")]
 cut-release release force="": (has-notes release) (record-release if release =~ '^[0-9]+\.[0-9]+\.[0-9]+$' { release } else { error('a release is named major.minor.patch, like 1.0.0') } if force =~ '^(force)?$' { force } else { error('the only word allowed after the release is force') })
     git add tests/fixtures/releases
-    git commit -m "Release {{release}}"
-    git tag -a "v{{release}}" -m "Release {{release}}"
+    git commit -S -m "Release {{release}}"
+    git tag -s "v{{release}}" -m "Release {{release}}"
     @echo Nothing is pushed yet. Start the release workflow with: git push --atomic origin {{ `git branch --show-current` }} v{{release}}
 
 # A release candidate: the latest commit of main or a release branch, tagged `v<candidate>`, with nothing recorded
