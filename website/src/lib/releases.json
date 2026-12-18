@@ -13,6 +13,10 @@
           {
             "text": "A closed row on the Sources or Destinations page now says how many save errors it holds, as a row on the Routes page does. Before, only the Routes page said it.",
             "prs": [1568]
+          },
+          {
+            "text": "You can now change a route's destination from a dropdown on its pill, as you can its source and pipeline. The new destination takes the old one's place. Before, you took the destination off and added another.",
+            "prs": [1570]
           }
         ]
       }
