@@ -17,7 +17,7 @@ import {
 } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
-import { showExceptions } from '../moves/routes';
+import { pill, pillDests, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
 import type { Download, Page } from '@playwright/test';
@@ -783,7 +783,7 @@ test('A1: a destination keeps its place when a condition is added on its line, a
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
   const card = admin.locator('.flow[data-source="m1"]');
-  const order = () => card.locator('.pill .name').allTextContents();
+  const order = () => pillDests(card);
   await expect.poll(order).toEqual(['es-a', 'es-b']);
 
   await card.getByRole('button', { name: 'add a condition' }).nth(1).click();
@@ -791,7 +791,7 @@ test('A1: a destination keeps its place when a condition is added on its line, a
   await admin.keyboard.type('_raw == "x"');
   await expect.poll(order).toEqual(['es-a', 'es-b']);
 
-  await card.locator('.pill', { hasText: 'es-a' }).getByRole('button', { name: 'more' }).click();
+  await pill(card, 'es-a').getByRole('button', { name: 'more' }).click();
   await admin
     .locator('.menu')
     .getByRole('button', { name: /move right/ })
@@ -803,6 +803,56 @@ test('A1: a destination keeps its place when a condition is added on its line, a
   await expect
     .poll(async () => (await api.get(`/api/areas/shared${ON}`)).config.routes[0].deliver)
     .toEqual([{ to: ['es-b'] }, { when: '_raw == "x"', to: ['es-a'] }]);
+});
+
+test("A1: a destination is picked on its pill, in the pill's place, and merges with a line that already goes there", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
+  await api.put(
+    `/api/areas/shared/destinations${ON}`,
+    ['a', 'b', 'c'].map((x) => ({
+      id: `es-${x}`,
+      type: 'elasticsearch',
+      url: 'http://127.0.0.1:9',
+      defaultIndex: x,
+    })),
+  );
+  await api.put(`/api/areas/shared/routes${ON}`, [
+    {
+      id: 'r1',
+      source: 'm1',
+      condition: null,
+      pipeline: 'p',
+      deliver: [{ to: ['es-a', 'es-b'] }, { when: '_raw == "x"', to: ['es-a'] }],
+    },
+  ]);
+  await goto(admin, leader, '#/build/routes');
+  await admin.reload();
+  await admin.getByRole('button', { name: /^m1/ }).first().click();
+  const card = admin.locator('.flow[data-source="m1"]');
+  await expect.poll(() => pillDests(card)).toEqual(['es-a', 'es-b', 'es-a']);
+
+  // The plain line to es-a goes to es-c instead, first as es-a was.
+  await card
+    .locator('.pill')
+    .first()
+    .getByRole('combobox', { name: 'destination' })
+    .selectOption('es-c');
+  await expect.poll(() => pillDests(card)).toEqual(['es-c', 'es-b', 'es-a']);
+  // The plain line to es-b, picked as es-c, is the line es-c already has.
+  await pill(card, 'es-b').getByRole('combobox', { name: 'destination' }).selectOption('es-c');
+  await expect.poll(() => pillDests(card)).toEqual(['es-c', 'es-a']);
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () => (await api.get(`/api/areas/shared${ON}`)).config.routes[0].deliver)
+    .toEqual([{ to: ['es-c'] }, { when: '_raw == "x"', to: ['es-a'] }]);
 });
 
 test('A1: a destination two pipelines send to has a pill under each, and a pipeline moves with its own', async ({
@@ -827,7 +877,7 @@ test('A1: a destination two pipelines send to has a pill under each, and a pipel
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
   const card = admin.locator('.flow[data-source="m1"]');
-  const order = () => card.locator('.pill .name').allTextContents();
+  const order = () => pillDests(card);
   await expect.poll(order).toEqual(['es-a', 'es-b', 'es-a']);
 
   await card.locator('.pipe').first().getByRole('button', { name: 'more' }).click();
@@ -863,10 +913,10 @@ test("A1: a condition's suggestions show over the destinations below it", async 
   const list = card.getByRole('listbox');
   await expect(list).toBeVisible();
   // What is on top where the pill under the box sits is the list, not the pill.
-  const pill = await card.locator('.pill', { hasText: 'es-a' }).boundingBox();
+  const box = await pill(card, 'es-a').boundingBox();
   const onTop = await admin.evaluate(
     ([x, y]) => !!document.elementFromPoint(x, y)?.closest('[role="listbox"]'),
-    [pill!.x + pill!.width / 2, pill!.y + pill!.height / 2],
+    [box!.x + box!.width / 2, box!.y + box!.height / 2],
   );
   expect(onTop).toBe(true);
 });
@@ -896,7 +946,7 @@ test("A1: a destination two of one pipeline's lines reach has a pill for each", 
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
   const card = admin.locator('.flow[data-source="m1"]');
-  await expect.poll(() => card.locator('.pill .name').allTextContents()).toEqual(['es-a', 'es-a']);
+  await expect.poll(() => pillDests(card)).toEqual(['es-a', 'es-a']);
 
   // Taking off the condition's pill leaves the plain line's.
   await card.locator('.pill').nth(1).getByRole('button', { name: 'more' }).click();
@@ -904,7 +954,7 @@ test("A1: a destination two of one pipeline's lines reach has a pill for each", 
     .locator('.menu')
     .getByRole('button', { name: /remove this destination/ })
     .click();
-  await expect.poll(() => card.locator('.pill .name').allTextContents()).toEqual(['es-a']);
+  await expect.poll(() => pillDests(card)).toEqual(['es-a']);
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect
     .poll(async () => (await api.get(`/api/areas/shared${ON}`)).config.routes[0].deliver)

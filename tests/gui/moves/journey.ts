@@ -41,6 +41,7 @@ import {
   type Pki,
 } from './certificates';
 import { historyRow } from './change';
+import { pill } from './routes';
 import { recordsOf } from '../samples';
 
 /** What one branch or deploy holds of what the moves add: the ids of sources, destinations, lookup tables, grok
@@ -1127,7 +1128,7 @@ const addRouteToNewDestination: Move = {
     await nameBranch(j);
     await expect(form).toBeHidden();
     // Made, it is on the card.
-    await expect(card.locator('.pill', { hasText: id })).toBeVisible();
+    await expect(pill(card, id)).toBeVisible();
     world.editing.destinations.push(id);
     await save(j, unsaved(page));
     world.editing.routes.push({ source, pipeline, to: id });

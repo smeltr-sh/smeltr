@@ -50,6 +50,7 @@
     removeDest,
     setPlain,
     spots,
+    setDest,
     tidy,
     type Spot,
     toggle,
@@ -154,14 +155,13 @@
   function bring(dest: string) {
     if (!onCard.includes(dest)) extras = [...extras, dest];
   }
-  /** Takes a pill off: under a pipeline, that pipeline stops sending to it; brought on and unwired, it leaves the
-   * card. */
-  function takeOff(spot: Spot) {
+  /** Points a pill at `to`: what fed it feeds `to` instead, in its place. With no `to`, the pill comes off: under a
+   * pipeline, that pipeline stops sending to it; brought on and unwired, it leaves the card. */
+  function setPill(spot: Spot, to?: string) {
     const route = routes[spot.at];
-    const rule = typeof spot.via === 'number' ? route?.deliver?.[spot.via] : undefined;
-    if (rule) toggle(rule, spot.dest, false);
-    else if (route) setPlain(route, spot.dest, false);
-    extras = extras.filter((d) => d !== spot.dest);
+    if (route) setDest(route, spot, to, boxed);
+    else if (to) extras = extras.map((d) => (d === spot.dest ? to : d));
+    if (unsent(routes, spot.dest)) extras = extras.filter((d) => d !== spot.dest);
   }
   /** Moves a pill among its pipeline's until it has taken the place of the pill at `target`. */
   function moveTo(spot: Spot, target: number) {
@@ -965,7 +965,14 @@
             )}
         ></button>
       {/if}
-      <span class="name">{dest}</span>
+      <PickOrNew
+        label="destination"
+        value={dest}
+        choices={destinationIds.includes(dest) ? destinationIds : [dest, ...destinationIds]}
+        newLabel={'+ New destination…'}
+        onnew={onnewdest && (() => newDest((d) => setPill(spot, d)))}
+        onpick={(d) => setPill(spot, d)}
+      />
       {#if !readOnly && cardSpots.length > 1}
         <button
           type="button"
@@ -980,7 +987,7 @@
             )}>&#8943;</button
         >
       {:else if !readOnly}
-        <CrossButton removes label="stop sending to {dest}" onclick={() => takeOff(spot)} />
+        <CrossButton removes label="stop sending to {dest}" onclick={() => setPill(spot)} />
       {/if}
     </div>
     {#if !destinationIds.includes(dest)}
@@ -1303,7 +1310,7 @@
         onclick={() => {
           const sp = spot;
           closeMenu(true);
-          takeOff(sp);
+          setPill(sp);
         }}
       >
         <span class="k"><CrossIcon /></span>remove this destination
@@ -1626,7 +1633,8 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .box :global(select) {
+  .box :global(select),
+  .pill :global(select) {
     flex: 1 1 0;
     min-width: 0;
     font-family: var(--mono);
@@ -1657,12 +1665,6 @@
     padding: 0 6px 0 16px;
     touch-action: none;
     cursor: grab;
-  }
-  .pill .name {
-    flex: 1 1 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .flow.dragging .pill,
   .flow.dragging .pipe,

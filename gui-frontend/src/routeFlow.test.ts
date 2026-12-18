@@ -20,6 +20,7 @@ import {
   removeDest,
   setPlain,
   spots,
+  setDest,
   toggle,
   ungate,
   unchosen,
@@ -65,6 +66,19 @@ describe('the flow card model', () => {
     expect(r.deliver).toEqual([{ to: ['b'] }, { to: [] }]);
     expect(unsent([r, q], 'a')).toBe(true);
     expect(unsent([r, q], 'b')).toBe(false);
+  });
+
+  it("swaps a pill's destination in its place, merges it with a line that already goes there, and cuts it", () => {
+    const r = route([{ to: ['a', 'b'] }, { when: 'x', to: ['a', 'c'] }, { to: ['a'] }]);
+    const [first, , boxA] = spots([r], []);
+    setDest(r, first, 'd');
+    expect(r.deliver).toEqual([{ to: ['d', 'b'] }, { when: 'x', to: ['a', 'c'] }, { to: ['d'] }]);
+    setDest(r, boxA, 'c');
+    expect(r.deliver?.[1].to).toEqual(['c']);
+    setDest(r, spots([r], [])[0], 'b');
+    expect(r.deliver).toEqual([{ to: ['b'] }, { when: 'x', to: ['c'] }, { to: ['b'] }]);
+    setDest(r, spots([r], [])[0]);
+    expect(r.deliver).toEqual([{ to: [] }, { when: 'x', to: ['c'] }, { to: [] }]);
   });
 
   it("draws a route's plain rules as one set of lines, wired on the first and cut from all", () => {
