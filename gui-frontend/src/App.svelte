@@ -614,20 +614,7 @@
     {:else if route.page === 'logs'}
       {#if pages.logs}
         {@const LogsPage = pages.logs}
-        <LogsPage
-          filters={{
-            levels: route.levels,
-            worker: route.worker,
-            group: route.group,
-            class: route.class,
-            type: route.type,
-            typeExact: route.typeExact,
-            service: route.service,
-            q: route.q,
-            before: route.before,
-            after: route.after,
-          }}
-        />
+        <LogsPage filters={route} />
       {/if}
     {:else if route.page === 'graph'}
       {#if pages.graph}

@@ -32,8 +32,8 @@ pub struct Event {
     pub(crate) service: Option<Cow<'static, str>>,
     /// The constant sentence for this site. Anything that varies belongs in `fields`.
     pub(crate) message: String,
-    /// What varied this time. `subject` by convention names the identity the event is about -- a destination, a
-    /// source, a commit -- and never a position.
+    /// What varied this time. `source`, `destination` or `pipeline` names the object the event is about, and
+    /// `subject` anything else it is about, such as a commit; none is ever a position.
     pub(crate) fields: Vec<(Cow<'static, str>, Value)>,
     /// Attached by the layer. A call site does not know which worker it is running in and should not have to say.
     pub(crate) worker: Option<&'static str>,

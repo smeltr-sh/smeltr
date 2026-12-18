@@ -337,8 +337,8 @@ async fn kept_as(state: &AppState, name: &str) -> Result<Option<Kept>, StoreErro
     run_store(state.store.clone(), move |s| Ok(s.kept_certificates()?.remove(&name))).await
 }
 
-/// Stores a new version of a certificate. The route is the binary's, which serves the new version too where the
-/// leader serves the certificate; a worker gets it on its next deploy.
+/// Stores a new version of a certificate. The route is in `api::certificates`, which also serves the new version when
+/// the leader serves that certificate; a worker gets it on its next deploy.
 ///
 /// `actor` is optional for the reason [`create_certificate`]'s is: a router composed without the gate.
 pub async fn replace_certificate(
@@ -425,7 +425,7 @@ fn purposes_lost(store: &Store, name: &str, chain: &str) -> Result<Vec<&'static 
 mod certificate_list_tests {
     use super::*;
     use crate::core::time::now_millis;
-    use crate::leader::secrets::{delete_secret, forget_secret_version, regenerate_encryption_key};
+    use crate::leader::api::secrets::{delete_secret, forget_secret_version, regenerate_encryption_key};
     use crate::leader::{certificate_versions, git};
     use std::time::Duration;
 

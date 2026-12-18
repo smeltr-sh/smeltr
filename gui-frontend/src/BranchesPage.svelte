@@ -33,6 +33,7 @@
   import { isOpen, type OpenChange } from './changes';
   import { confirmContextSwitch } from './unsavedGuard';
   import { heldLabel, listHeld } from './edits';
+  import { holdsSomewhere } from './access';
 
   let branches = $state<BranchDto[]>([]);
   /** The remote's URL while one is set, which is when each branch has a push state to show. */
@@ -279,12 +280,15 @@
     {/snippet}
   </PageHeader>
 
-  <form class="start" data-guide="branch-start" onsubmit={(e) => (e.preventDefault(), start())}>
-    <input placeholder="a name for new work" bind:value={newName} disabled={busy.on} />
-    <Button type="submit" disabled={busy.on ? BUSY : newName.trim() === '' ? INCOMPLETE : ''}
-      >Start a branch</Button
-    >
-  </form>
+  <!-- The leader starts a branch for an editor somewhere, so it is offered to no one else. -->
+  {#if holdsSomewhere('editor')}
+    <form class="start" data-guide="branch-start" onsubmit={(e) => (e.preventDefault(), start())}>
+      <input placeholder="a name for new work" bind:value={newName} disabled={busy.on} />
+      <Button type="submit" disabled={busy.on ? BUSY : newName.trim() === '' ? INCOMPLETE : ''}
+        >Start a branch</Button
+      >
+    </form>
+  {/if}
 
   {#if loading}
     <p class="dim">Loading&hellip;</p>

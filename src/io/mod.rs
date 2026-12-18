@@ -262,6 +262,9 @@ enum IoErrorKind {
     /// The destination examined this record and refused it. Never retried; the destination's answer to `Refused`
     /// decides.
     Rejected,
+    /// The service refused the credentials the request was sent with. It is a rejection, because the service gives the
+    /// same answer until the credentials change, and egress names the secrets the destination signs in with.
+    SignInRefused,
     /// The answer was larger than the worker holds. The same request draws the same answer, so it is never sent again
     /// whole: a batch is split, and one record is refused.
     Oversized,
@@ -279,7 +282,7 @@ impl IoError {
     }
 
     /// The destination refused this record and always will.
-    fn rejected(message: impl Into<String>) -> IoError {
+    pub fn rejected(message: impl Into<String>) -> IoError {
         IoError {
             message: message.into(),
             kind: IoErrorKind::Rejected,
@@ -292,13 +295,29 @@ impl IoError {
     pub(crate) fn of_status(status: u16, message: String) -> IoError {
         match status {
             408 | 429 => IoError::transient(message),
+            401 | 403 => IoError {
+                message,
+                kind: IoErrorKind::SignInRefused,
+            },
             400..=499 => IoError::rejected(message),
             _ => IoError::transient(message),
         }
     }
 
     pub fn is_rejection(&self) -> bool {
-        self.kind == IoErrorKind::Rejected
+        matches!(self.kind, IoErrorKind::Rejected | IoErrorKind::SignInRefused)
+    }
+
+    pub(crate) fn sign_in_refused(&self) -> bool {
+        self.kind == IoErrorKind::SignInRefused
+    }
+
+    /// The same error, its message led by `what`.
+    pub(crate) fn prefixed(self, what: &str) -> IoError {
+        IoError {
+            message: format!("{what}: {}", self.message),
+            ..self
+        }
     }
 
     /// The answer could not be held whole.
@@ -365,7 +384,7 @@ fn held(
 ) -> Result<String, IoError> {
     secrets.value(reference).ok_or_else(|| {
         IoError::transient(format!(
-            "{what} takes its `{name}` from {}, which this worker does not have",
+            "{what} takes its `{name}` from {}, which this worker does not have, or whose value is blank",
             reference.describe()
         ))
     })
@@ -542,10 +561,6 @@ pub trait Source: Send {
         None
     }
 
-    /// The name the bundle gives this source, for the lines it logs itself. The default keeps none: a source that
-    /// logs nothing of its own has no use for it.
-    fn named(&mut self, _name: &str) {}
-
     /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
     /// before the first `poll_batch`. The default is none: its reader polls every batch.
     fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
@@ -615,6 +630,9 @@ pub struct SalvageTarget {
     pub dlq: DestId,
     /// The identity the record is keyed on there.
     pub doc_id: Option<String>,
+    /// The record's value of the `__destination` field the DLQ reads: where in the DLQ the record goes. `None` when the
+    /// DLQ reads none, or the record has no value for it.
+    pub placement: Option<String>,
     /// A delivery rule already sent the record there, so a refusal does not send it again.
     pub reached: bool,
 }
@@ -741,13 +759,13 @@ impl OwnedRecord {
 
     /// This record as `dlq`, which writes `payload`, is sent it in salvage: keyed as its plan says, or `None` when a
     /// delivery rule already sent it there. A DLQ the plan does not know of is sent it keyed as here. The plan goes
-    /// along, for the next DLQ down the chain if `dlq` refuses it too. The placement stays behind: it routes within the
-    /// destination it was computed for.
+    /// along, for the next DLQ down the chain if `dlq` refuses it too. The record goes where the plan places it in `dlq`,
+    /// or to `dlq`'s default topic, index, prefix or table when the plan has no placement for `dlq`.
     pub(crate) fn salvage_for<'s>(&'s self, dlq: DestId, payload: &'s Payload) -> Option<OutgoingRecord<'s>> {
-        let doc_id = match self.salvage_to.iter().flatten().find(|t| t.dlq == dlq) {
+        let (doc_id, placement) = match self.salvage_to.iter().flatten().find(|t| t.dlq == dlq) {
             Some(t) if t.reached => return None,
-            Some(t) => t.doc_id.as_deref(),
-            None => self.doc_id.as_deref(),
+            Some(t) => (t.doc_id.as_deref(), t.placement.as_deref()),
+            None => (self.doc_id.as_deref(), None),
         };
         let (value, unfit) = match self.kept.iter().find(|(p, _)| p == payload) {
             _ if *payload == self.payload => (&self.value[..], self.unfit.as_deref().map(Cow::Borrowed)),
@@ -758,7 +776,7 @@ impl OwnedRecord {
             value,
             payload,
             unfit,
-            placement: None,
+            placement,
             doc_id,
             key: self.key.as_deref(),
             salvaged: true,
@@ -990,6 +1008,9 @@ pub enum RejectionKind {
     /// The destination refused it: its group's `Refused` answer takes it.
     #[default]
     Refused,
+    /// The destination refused the credentials it was sent with, so every record of the request was refused: its group's
+    /// `Refused` answer takes it.
+    SignInRefused,
     /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
     TooLarge,
 }
@@ -1058,5 +1079,17 @@ mod tests {
             entra_authority("https://acme.servicebus.usgovcloudapi.net/.default"),
             "https://login.microsoftonline.us"
         );
+    }
+
+    /// A 401 or 403 refuses what was sent, as any 4xx does, and says it was the credentials, so egress can name them.
+    #[test]
+    fn a_refused_sign_in_is_a_rejection_that_says_so() {
+        for status in [401, 403] {
+            let e = IoError::of_status(status, String::new());
+            assert!(e.is_rejection() && e.sign_in_refused(), "{status}");
+        }
+        for status in [400, 404, 429, 500] {
+            assert!(!IoError::of_status(status, String::new()).sign_in_refused(), "{status}");
+        }
     }
 }

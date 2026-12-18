@@ -27,6 +27,7 @@ function edit(value: {
     props: {
       value,
       literalKey: 'headers',
+      accepts: ['text'],
       labels: {
         literal: 'headers',
         credentials: 'credentials',

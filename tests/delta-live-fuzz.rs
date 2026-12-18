@@ -1,4 +1,4 @@
-//! Generated cases against the Delta destination on LocalStack's S3, as `just live-up` runs it.
+//! Generated cases against the Delta destination on LocalStack's and on SeaweedFS's S3, as `just live-up` runs them.
 //!
 //! Each seed draws a record, the table's partitioning, the file settings and the batches, and one or two destinations
 //! write them at once to a new table, found by its location or through a Unity Catalog workspace. The table is then
@@ -12,7 +12,8 @@
 //!   commit leaves, and in no other row;
 //! - where the table keeps in-commit timestamps, each commit opening with one later than the commit's before it.
 //!
-//! Point it at `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
+//! Point it at `S3_TEST_ENDPOINT` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! fails rather than skips.
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -39,7 +40,7 @@ use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
 
-/// Each seed makes a table and writes a few commits to it; this many run in about a minute against LocalStack.
+/// Each seed makes a table and writes a few commits to it; this many run against each store.
 const SEEDS: std::ops::Range<u64> = 0..24;
 
 /// A multipart upload's part, as the destination cuts them: a file past it goes up in parts.
@@ -507,81 +508,79 @@ struct Seen {
 
 #[test]
 fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
-    let Some(s3) = live::s3("live_generated_tables_hold_every_row_once_in_a_consistent_log") else {
-        return;
-    };
-    // LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
-    let mut coverage = Coverage::new(
-        [
-            "type bool",
-            "type i64",
-            "type f64",
-            "type str",
-            "type datetime",
-            "type struct",
-            "type open struct",
-            "type array",
-            "type variant",
-            "partition by bool",
-            "partition by i64",
-            "partition by str",
-            "partition by datetime",
-            "partition columns 0",
-            "partition columns 1",
-            "partition columns 2",
-            "rows big",
-            "rows wide",
-            "rows narrow",
-            "unity catalog",
-            "location",
-            "compression none",
-            "compression snappy",
-            "compression gzip",
-            "compression lz4",
-            "compression zstd",
-            "compression level",
-            "checkpoint interval set",
-            "checkpoint interval default",
-            "identity one writer",
-            "identity two writers",
-            "no identity column",
-            "in-commit timestamps",
-            "no in-commit timestamps",
-            "evolve schema on",
-            "evolve schema off",
-            "writers 1",
-            "writers 2",
-            "then Nothing",
-            "then WaitInterval",
-            "checkpoint written",
-            "multipart upload",
-            "file rolled",
-        ]
-        .map(String::from),
-    );
-    fuzz::run(SEEDS, |seed| {
-        let mut rng = Rng::seeded(seed);
-        let case = case(seed, &mut rng, &mut coverage);
-        let seen =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s3, seed, &case))).map_err(|panic| {
-                let why = (panic.downcast_ref::<String>().cloned())
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                format!("{why}\n  case: {}", case.summary())
-            })?;
-        if seen.checkpoints > 0 {
-            coverage.reach("checkpoint written");
-        }
-        if seen.multipart {
-            coverage.reach("multipart upload");
-        }
-        if seen.rolled {
-            coverage.reach("file rolled");
-        }
-        Ok(())
+    live::each_s3("live_generated_tables_hold_every_row_once_in_a_consistent_log", |s3| {
+        live::bucket(s3, BUCKET);
+        let mut coverage = Coverage::new(
+            [
+                "type bool",
+                "type i64",
+                "type f64",
+                "type str",
+                "type datetime",
+                "type struct",
+                "type open struct",
+                "type array",
+                "type variant",
+                "partition by bool",
+                "partition by i64",
+                "partition by str",
+                "partition by datetime",
+                "partition columns 0",
+                "partition columns 1",
+                "partition columns 2",
+                "rows big",
+                "rows wide",
+                "rows narrow",
+                "unity catalog",
+                "location",
+                "compression none",
+                "compression snappy",
+                "compression gzip",
+                "compression lz4",
+                "compression zstd",
+                "compression level",
+                "checkpoint interval set",
+                "checkpoint interval default",
+                "identity one writer",
+                "identity two writers",
+                "no identity column",
+                "in-commit timestamps",
+                "no in-commit timestamps",
+                "evolve schema on",
+                "evolve schema off",
+                "writers 1",
+                "writers 2",
+                "then Nothing",
+                "then WaitInterval",
+                "checkpoint written",
+                "multipart upload",
+                "file rolled",
+            ]
+            .map(String::from),
+        );
+        fuzz::run(SEEDS, |seed| {
+            let mut rng = Rng::seeded(seed);
+            let case = case(seed, &mut rng, &mut coverage);
+            let seen =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s3, seed, &case))).map_err(|panic| {
+                    let why = (panic.downcast_ref::<String>().cloned())
+                        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    format!("{why}\n  case: {}", case.summary())
+                })?;
+            if seen.checkpoints > 0 {
+                coverage.reach("checkpoint written");
+            }
+            if seen.multipart {
+                coverage.reach("multipart upload");
+            }
+            if seen.rolled {
+                coverage.reach("file rolled");
+            }
+            Ok(())
+        });
+        coverage.assert_complete();
     });
-    coverage.assert_complete();
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -653,16 +652,14 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
-    let refused = smeltr::io::build_destination(
+    let uncreated = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Delta(config.clone())),
         &crate::harness::queue_account(),
         metrics.clone(),
         &secrets,
         Some(&records),
     )
-    .err()
-    .expect("a missing table is refused with auto-create off");
-    assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+    .expect("built");
     let config = DeltaDestinationConfig {
         changes: TableChanges {
             auto_create: true,
@@ -693,6 +690,10 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                                 chunk: chunk.clone(),
                                 row,
                             }),
+                            // Through Unity Catalog, every other row names the default table, which takes it as the
+                            // rows naming none.
+                            placement: (case.unity && row % 2 == 0).then(|| "catalog.web.access".to_string()),
+                            record_of: Some(smeltr::io::RecordOf::Route(0)),
                             ..OwnedRecord::default()
                         })
                         .collect();
@@ -701,18 +702,32 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                 .collect()
         })
         .collect();
+    let rows = &writers[0][0].1;
+    uncreated.prepare(rows).expect("prepared");
+    let refused = uncreated.send(0, rows).expect("answered");
+    assert!(
+        refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
+        "a missing table is refused with auto-create off: {refused:?}"
+    );
+    drop(uncreated);
+    // A table is made when its first rows are prepared.
+    let made = || {
+        let d = build();
+        d.prepare(rows).expect("made");
+        d
+    };
     // Setting the interval needs the table: the first writer makes it, and finds the change on its first commit.
     // An identity column and in-commit timestamps are there before any writer opens the table, as they are for a
     // table another engine made. Otherwise the writers race to make it.
     let before = case.identity.is_some() || case.in_commit_timestamps;
     let mut first = match (before, case.checkpoint_interval) {
         (true, interval) => {
-            drop(build());
+            drop(made());
             amend(s3, &root, interval, case.identity, case.in_commit_timestamps);
             None
         }
         (false, Some(interval)) => {
-            let d = build();
+            let d = made();
             amend(s3, &root, Some(interval), None, false);
             Some(d)
         }
@@ -788,6 +803,7 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
     };
     for (batch, rows, then) in batches {
+        d.prepare(&rows).expect("opened");
         let refused = d.send(batch, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch);

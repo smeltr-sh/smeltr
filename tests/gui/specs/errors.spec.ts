@@ -34,11 +34,7 @@ test('a refused call stays in the error bar until the same call succeeds', async
   await expect(errorBar(admin)).toBeHidden();
 });
 
-test('a refused save links from the error bar to the step that holds its error', async ({
-  admin,
-  api,
-  leader,
-}) => {
+test('a save that broke a step links from the error bar to it', async ({ admin, api, leader }) => {
   await api.put('/api/areas/shared/pipelines/orders?branch=work', {
     id: 'orders',
     name: 'orders',
@@ -102,7 +98,7 @@ test('a failed deploy opens a popup, which stays in the error bar once dismissed
   await expect(errorBar(admin)).toContainText('the store could not be written');
 });
 
-test('a refused route is marked on its condition, which the error bar opens its card to', async ({
+test('a route a save broke is marked on its condition, which the error bar opens its card to', async ({
   admin,
   api,
   leader,
@@ -138,10 +134,8 @@ test('a refused route is marked on its condition, which the error bar opens its 
   await expect(condition).toBeHidden();
   await link.click();
   await expect(condition).toBeFocused();
-  // Not under the save bar.
-  const saveBar = await admin.locator('.save-bar').boundingBox();
-  const field = await condition.boundingBox();
-  expect(field!.y + field!.height).toBeLessThanOrEqual(saveBar!.y);
+  // The save landed, so no save bar is open to cover it.
+  await expect(condition).toBeInViewport();
 
   await condition.fill('true');
   await expect(condition).toHaveAttribute('aria-invalid', 'false');
@@ -340,4 +334,24 @@ test('a move the leader cannot preview says why in place of its rows', async ({
   await expect(dialog).not.toContainText('the branch moved on');
   await expect(dialog.locator('.exception')).toHaveCount(1);
   await expect(dialog.getByText('Loading…')).toBeHidden();
+});
+
+/** Long enough for a poll that waits as it should to read once, and one that does not to read many times. */
+const POLL_WATCHED_MS = 3_000;
+
+test('a page whose readings are refused asks again no sooner than a fresh one would', async ({
+  admin,
+  leader,
+}) => {
+  // A name git refuses, so every read on it is refused.
+  await admin.evaluate(() => localStorage.setItem('smeltr-branch', 'Hello world'));
+  let reads = 0;
+  admin.on('request', (r) => {
+    if (r.url().includes('/api/map/measurements')) reads++;
+  });
+  await goto(admin, leader, '#/build/sources');
+  await admin.reload();
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  await admin.waitForTimeout(POLL_WATCHED_MS);
+  expect(reads).toBeLessThanOrEqual(2);
 });

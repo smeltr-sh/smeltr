@@ -869,15 +869,18 @@ mod tests {
 
     #[test]
     fn a_shared_pattern_is_checked_against_shared_ones_and_built_ins_alone() {
-        let problems = Matcher::check_shared(&shared(&[
+        let patterns = shared(&[
             ("WORD", "x"),
             ("bad name", "x"),
             ("LOCAL", "%{ONLY_IN_A_STEP}"),
             ("UNCLOSED", "(%{INT}"),
             ("FINE", "%{INT}-%{LOCAL_OK}"),
             ("LOCAL_OK", "%{WORD}"),
-        ]));
-        let names: Vec<&str> = problems.iter().map(|(n, _)| n.as_str()).collect();
+        ]);
+        let names: Vec<&str> = (patterns.keys())
+            .filter(|n| Matcher::check_pattern(n, &patterns).is_err())
+            .map(String::as_str)
+            .collect();
         assert_eq!(names, vec!["LOCAL", "UNCLOSED", "WORD", "bad name"]);
     }
 

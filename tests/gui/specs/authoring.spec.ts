@@ -18,6 +18,7 @@ import {
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
 import { REPO } from '../demo';
+import { onScreen } from '../onscreen';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -116,6 +117,55 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
 
   await admin.reload();
   await expect(admin.getByRole('row', { name: /orders, an ordinary hour/ })).toBeVisible();
+});
+
+// A1, a sample stands for a source made there and then, and the sample's own form keeps what was typed.
+test('A1: a sample stands for a source made from its picker', async ({ admin, leader, api }) => {
+  await goto(admin, leader, '#/build');
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  const dialog = admin.getByRole('dialog', { name: 'paste a sample' });
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  await dialog.getByLabel('Name').fill('metrics, an ordinary minute');
+  await dialog.getByLabel(/^Records/).fill('{"cpu":0.5}\n');
+  await dialog.getByLabel(/^Source it stands for/).selectOption({ label: '+ New source\u2026' });
+  const made = admin.getByRole('dialog', { name: 'add source' });
+  await made.getByRole('button', { name: /^Local, each worker/ }).click();
+  await made.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+  const form = admin.getByRole('dialog', { name: /new smeltr metrics source/ });
+  await form.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(form).toBeHidden();
+  await expect(dialog.getByLabel(/^Source it stands for/)).toHaveValue('metrics-1');
+  await expect(dialog.getByLabel('Name')).toHaveValue('metrics, an ordinary minute');
+  // Saved there and then, as one made from a route's card is.
+  const config = await api.get(`/api/areas/shared${ON}`);
+  expect(config.config.sources).toContainEqual(
+    expect.objectContaining({ id: 'metrics-1', type: 'metrics' }),
+  );
+  await dialog.getByRole('button', { name: 'Save sample' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(admin.getByRole('row', { name: /metrics, an ordinary minute/ })).toContainText(
+    'metrics-1',
+  );
+});
+
+// A1, a new source is saved with the scope's others, which the dialog must have read first: saved without them, the
+// scope would keep only the new one.
+test('A1: a sample whose sources could not be read offers no new source', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'orders-west', type: 'logs' }]);
+  await goto(admin, leader, '#/build');
+  await expect(admin.getByRole('heading', { name: 'Samples' })).toBeVisible();
+  await admin.route(/\/api\/areas\/shared\?branch=/, (route) =>
+    route.fulfill({ status: 500, body: 'unavailable' }),
+  );
+  await admin.getByRole('button', { name: 'Add sample' }).click();
+  await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+  const standsFor = admin.getByRole('dialog').getByLabel(/^Source it stands for/);
+  await expect(standsFor).toBeDisabled();
+  await expect(standsFor.getByRole('option', { name: '+ New source\u2026' })).toHaveCount(0);
 });
 
 // A1, records taken away to look at elsewhere.
@@ -798,6 +848,9 @@ test('A1: a route is started before anything else is saved, its source made from
   await expect(admin.getByText('a route names no source')).toBeVisible();
   await expect(source).toHaveAttribute('aria-invalid', 'true');
   await expect(save).toBeDisabled();
+  // With no pipeline yet, a new one waits on the source's capture: nothing to choose until a source is.
+  await expect(pipeline).toBeDisabled();
+  await expect(pipeline).toContainText('choose a source first');
   await source.selectOption({ label: '+ New source\u2026' });
   const dialog = admin.getByRole('dialog', { name: 'add source' });
   await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
@@ -807,6 +860,7 @@ test('A1: a route is started before anything else is saved, its source made from
   await expect(source).toHaveValue('metrics-1');
   await expect(source).toHaveAttribute('aria-invalid', 'false');
   await expect(admin.getByText('a route from metrics-1 names no pipeline')).toBeVisible();
+  await expect(pipeline).toBeEnabled();
   await expect(pipeline).toHaveAttribute('aria-invalid', 'true');
   await expect(save).toBeDisabled();
   // Saved there and then, as a destination made from the card is.
@@ -1087,7 +1141,7 @@ test('A1: a capture from the pipeline page can target a destination', async ({
 async function jsonPipeline(
   api: Api,
   id: string,
-  declared: { name: string; type: string }[],
+  declared: { name: string; type: unknown }[],
   sample: { id: string; name: string; source?: string; records: string[] },
 ) {
   await api.put(`/api/areas/shared/pipelines/${id}${ON}`, {
@@ -1365,6 +1419,127 @@ test('A2: a parser writes into the object it names, and its fields are suggested
   // What arrives: the parsed keys under `order`, declared or not.
   await expect(admin.getByRole('table').first()).toContainText('order.total');
   await admin.screenshot({ path: 'results/write-into.png', fullPage: true });
+});
+
+// A2, a declared type nested to any depth: CloudTrail's array of events, each with objects of its own.
+test('A2: a parser declares objects and arrays inside each other, to any depth', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const str = (name: string) => ({ name, type: 'str' });
+  const records = {
+    type: 'array',
+    of: {
+      type: 'struct',
+      fields: [
+        str('eventName'),
+        { name: 'userIdentity', type: { type: 'struct', fields: [str('type'), str('arn')] } },
+        {
+          name: 'resources',
+          type: { type: 'array', of: { type: 'struct', fields: [str('ARN')], open: true } },
+        },
+        { name: 'grid', type: { type: 'array', of: { type: 'array', of: 'str' } } },
+      ],
+    },
+  };
+  await jsonPipeline(api, 'trail', [{ name: 'Records', type: records }], {
+    id: 'trail-sample',
+    name: 'trail',
+    records: [
+      '{"Records":[{"eventName":"ConsoleLogin","userIdentity":{"type":"IAMUser","arn":"arn:aws:iam::1:user/ana"},"resources":[{"ARN":"arn:aws:s3:::logs","type":"AWS::S3::Bucket"}],"grid":[["a"]]}]}',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/trail/for/trail-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await expect(admin.getByRole('combobox', { name: 'Records type' })).toHaveValue(
+    'array of objects',
+  );
+  await expect(admin.getByRole('combobox', { name: 'userIdentity type' })).toHaveValue('object');
+  await expect(admin.getByRole('combobox', { name: 'arn type', exact: true })).toHaveValue('str');
+  await expect(admin.getByRole('combobox', { name: 'resources type' })).toHaveValue(
+    'array of objects',
+  );
+  await expect(admin.getByRole('combobox', { name: 'grid type' })).toHaveValue('array of arrays');
+  await expect(admin.getByRole('combobox', { name: 'element type' })).toHaveValue('array of str');
+  // Records, userIdentity and resources each have an open switch, and only resources' is on.
+  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(3);
+  await expect(admin.getByRole('switch', { name: 'open', exact: true, checked: true })).toHaveCount(
+    1,
+  );
+  await admin.screenshot({ path: 'results/nested-types.png', fullPage: true });
+
+  // One more level of array, and an object inside the object inside the array.
+  await admin.getByRole('combobox', { name: 'element type' }).selectOption('array of arrays');
+  await admin.getByRole('combobox', { name: 'element type' }).nth(1).selectOption('array of i64');
+  await admin.getByRole('combobox', { name: 'arn type', exact: true }).selectOption('object');
+  await expect(admin.getByRole('switch', { name: 'open', exact: true })).toHaveCount(4);
+  await admin.screenshot({ path: 'results/nested-types-edited.png', fullPage: true });
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const saved = (await api.get(`/api/areas/shared/pipelines/trail${ON}`)).pipeline.steps[0];
+  const fields = saved.declared[0].type.of.fields;
+  expect(fields[1].type.fields[1]).toEqual({ name: 'arn', type: { type: 'struct', fields: [] } });
+  expect(fields[2]).toEqual(records.of.fields[2]);
+  expect(fields[3].type).toEqual({
+    type: 'array',
+    of: { type: 'array', of: { type: 'array', of: 'i64' } },
+  });
+});
+
+// A2, with times: a datetime inside an object or array reads in its format, or automatically.
+test('A2: a parser declares a datetime inside an object or array, in its format or automatically', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const records = {
+    type: 'array',
+    of: {
+      type: 'struct',
+      fields: [
+        { name: 'eventName', type: 'str' },
+        { name: 'eventTime', type: 'str' },
+        { name: 'seen', type: { type: 'array', of: 'str' } },
+      ],
+    },
+  };
+  await jsonPipeline(api, 'trail', [{ name: 'Records', type: records }], {
+    id: 'trail-sample',
+    name: 'trail',
+    records: [
+      '{"Records":[{"eventName":"ConsoleLogin","eventTime":"15/03/2024 07:30","seen":["2024-03-15T07:30:00Z",1710487800]}]}',
+    ],
+  });
+
+  await goto(admin, leader, '#/build/pipelines/trail/for/trail-sample');
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toBeVisible();
+  await admin.getByRole('button', { name: /^Parser _raw as JSON/ }).click();
+  await admin.getByRole('combobox', { name: 'eventTime type' }).selectOption('datetime');
+  await admin.getByRole('button', { name: /^auto/ }).click();
+  await admin.getByRole('textbox', { name: 'format' }).fill('%d/%m/%Y %H:%M');
+  await admin.getByRole('combobox', { name: 'seen type' }).selectOption('array of datetime');
+  await expect(admin.getByRole('button', { name: /^auto/ })).toHaveCount(1);
+  // The preview runs the draft: each time reads, the formatted one included.
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toContainText(
+    '2024-03-15T07:30:00.000000Z',
+  );
+  await expect(admin.getByText(/failing/)).toHaveCount(0);
+  await admin.screenshot({ path: 'results/nested-datetimes.png', fullPage: true });
+
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Saved.')).toBeVisible();
+  const saved = (await api.get(`/api/areas/shared/pipelines/trail${ON}`)).pipeline.steps[0];
+  expect(saved.declared[0].type.of.fields.slice(1)).toEqual([
+    { name: 'eventTime', type: { type: 'datetime', format: '%d/%m/%Y %H:%M' } },
+    { name: 'seen', type: { type: 'array', of: 'datetime' } },
+  ]);
+  const t = '2024-03-15T07:30:00.000000Z';
+  await expect(admin.getByRole('table').getByRole('row', { name: /^row 0 / })).toContainText(t);
+  await admin.screenshot({ path: 'results/nested-datetimes-saved.png', fullPage: true });
 });
 
 // A3, where the sample is thin.
@@ -2032,6 +2207,11 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
       },
       { type: 'drop', id: 'health', condition: 'path == "/health"' },
       { type: 'code', id: 'calc', body: 'path = "web" + path;' },
+      {
+        type: 'eval',
+        id: 'note',
+        assignments: [{ target: 'note', expr: `"${'long '.repeat(80)}"` }],
+      },
     ],
   });
   await api.put(`/api/areas/shared/samples/web${ON}`, {
@@ -2066,6 +2246,13 @@ test('A3: a field names the steps that touched it, a step card counts what it dr
     'true',
   );
   await expect(admin.locator('#step-calc')).toBeInViewport();
+
+  // A step whose name is longer than the window is cut short in the list, which stays inside the window.
+  const noteSign = record.getByRole('button', { name: /^Step 4 · Eval/ });
+  await noteSign.hover();
+  const name = noteSign.locator('xpath=following-sibling::span[1]').getByRole('button');
+  await expect(name).toBeInViewport({ ratio: 1 });
+  expect(await name.evaluate((b) => b.scrollWidth > b.clientWidth)).toBe(true);
 
   await admin.locator('#step-health').getByRole('button', { name: '−1 dropped' }).click();
   await expect(admin.getByRole('button', { name: 'remove dropped by health' })).toBeVisible();
@@ -3895,6 +4082,47 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   );
 });
 
+// A10, a secret a form needs is made from its picker, and each picker offers only the secrets that fit it: a
+// password is not offered a private key, nor a private key a password.
+test('A10: an SFTP password is added from its picker, which offers no private key', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'drop-key',
+    custody: 'leader-stored',
+    description: '',
+    value:
+      '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\n',
+  });
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog').first();
+  await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
+  const password = dialog.getByRole('combobox', { name: 'password source' });
+  await expect(password.getByRole('option')).toHaveText(['none', '+ New secret\u2026']);
+
+  await password.selectOption({ label: '+ New secret\u2026' });
+  const add = admin.getByRole('dialog', { name: 'new secret' });
+  await add.getByRole('textbox', { name: /^Name\b/ }).fill('drop-password');
+  await add.getByLabel('value', { exact: true }).fill('drop-box-password');
+  await add.getByRole('button', { name: 'Add' }).click();
+  await expect(add).toBeHidden();
+  await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
+  await expect(password).toHaveValue('drop-password');
+
+  await dialog.getByRole('combobox', { name: /^credential/ }).selectOption('privateKey');
+  await expect(
+    dialog.getByRole('combobox', { name: 'private key source' }).getByRole('option'),
+  ).toHaveText(['none', 'drop-key', '+ New secret\u2026']);
+  const secrets = (await api.get('/api/secrets')).secrets;
+  expect(secrets.find((s: { name: string }) => s.name === 'drop-password').versions[0].format).toBe(
+    'text',
+  );
+});
+
 // A10, sources and destinations from a form. An Elasticsearch destination signs in with a username and password in
 // place of an API key, and choosing it clears the other.
 test('A10: an Elasticsearch destination signs in with a username and password', async ({
@@ -4069,11 +4297,18 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   await expect(dialog.getByRole('heading', { name: 'new Delta destination' })).toBeVisible();
   await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-web');
   const location = dialog.getByRole('textbox', { name: /^location/ });
+  const refusal = dialog.getByText("Give the table's location as s3://bucket/path,");
   await location.fill('lake/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeVisible();
+  await expect(refusal).toBeVisible();
+  // A table in any object store is taken: S3, Google Cloud Storage or Azure Blob Storage.
+  await location.fill('gs://lake/tables/web');
+  await expect(refusal).toBeHidden();
+  await location.fill('abfss://lake@acct.dfs.core.windows.net/tables/web');
+  await expect(refusal).toBeHidden();
+  await admin.screenshot({ path: test.info().outputPath('delta-location-form.png') });
   await location.fill('s3://lake/tables/web');
-  await expect(dialog.getByText("Give the table's root in S3, as s3://bucket/path.")).toBeHidden();
-  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await expect(refusal).toBeHidden();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   const partitions = dialog.getByRole('group', { name: /^partition by/ }).getByRole('textbox');
   await partitions.fill('host');
   await partitions.press('Enter');
@@ -4106,7 +4341,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
 });
 
 // A10, sources and destinations from a form. A Delta table named in Unity Catalog takes its root and storage
-// credentials from the catalog, so the form asks for the catalog's sign-in and the bucket's region instead.
+// credentials from the catalog, so the form asks for the catalog's sign-in instead. Its region is optional.
 test('A10: a Unity Catalog Delta destination is added from its form and saved as the leader accepts it', async ({
   admin,
   leader,
@@ -4130,7 +4365,6 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.getByRole('combobox', { name: /^table named by/ }).selectOption('unityCatalog');
   await expect(dialog.getByRole('textbox', { name: /^location/ })).toBeHidden();
   await expect(dialog.getByRole('combobox', { name: /^credential/ })).toBeHidden();
-  await expect(dialog.getByText("Name the bucket's region")).toBeVisible();
 
   const workspace = dialog.getByRole('textbox', { name: /^workspace/ });
   await workspace.fill('https://dbc-1234.cloud.databricks.com/browse?o=1234');
@@ -4141,15 +4375,14 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(
     dialog.getByText("Give the workspace's https:// URL and nothing after its host"),
   ).toBeHidden();
-  const table = dialog.getByRole('textbox', { name: /^table/ });
+  const table = dialog.getByRole('textbox', { name: /^default table/ });
   await table.fill('access_log');
-  await expect(dialog.getByText('as catalog.schema.table')).toBeVisible();
+  await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeVisible();
   await table.fill('main.web.access_log');
-  await expect(dialog.getByText('as catalog.schema.table')).toBeHidden();
+  await expect(dialog.getByText('Name the Unity Catalog table by its three parts')).toBeHidden();
   await dialog.getByRole('textbox', { name: /^region/ }).fill('us-west-2');
-  await expect(dialog.getByText("Name the bucket's region")).toBeHidden();
   // A Unity Catalog table's log at its location may be missing, which auto-create makes.
-  await dialog.getByRole('button', { name: /^Table\b/ }).click();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
   await dialog
@@ -4181,6 +4414,74 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await expect(admin.getByRole('button', { name: /^lake-uc\b/ })).toContainText(
     'main.web.access_log',
   );
+});
+
+// A10, sources and destinations from a form. An Iceberg destination asks for its catalog, then how it signs in to
+// the catalog, with an OAuth client's token URL and scope beside its id and secret. How storage is signed in to and
+// reached sits under Advanced, beside the table's settings and the delivery limits.
+test('A10: an Iceberg destination is added from its form and saved as the leader accepts it', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'polaris-secret',
+    custody: 'leader-stored',
+    description: 'the smeltr client of the Polaris catalog',
+    value: 'polaris0123456789',
+  });
+
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Iceberg', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('lake-ice');
+  await dialog
+    .getByRole('textbox', { name: /^catalog/ })
+    .fill('https://polaris.example.com/api/catalog');
+  await dialog.getByRole('textbox', { name: /^warehouse/ }).fill('analytics');
+  await dialog.getByRole('textbox', { name: /^namespace/ }).fill('web');
+  await dialog.getByRole('textbox', { name: /^default table/ }).fill('access_log');
+  await dialog.getByRole('combobox', { name: /^catalog sign-in/ }).selectOption('client');
+  await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr');
+  await dialog
+    .getByRole('combobox', { name: 'client secret source' })
+    .selectOption('polaris-secret');
+  await dialog
+    .getByRole('textbox', { name: /^token URL/ })
+    .fill('https://auth.example.com/oauth2/token');
+  await dialog.getByRole('textbox', { name: /^scope/ }).fill('PRINCIPAL_ROLE:ALL');
+  // Storage is closed away: a catalog that vends credentials needs none of it.
+  await expect(dialog.getByRole('combobox', { name: /^storage credential/ })).toBeHidden();
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await expect(dialog.getByRole('combobox', { name: /^storage credential/ })).toHaveValue(
+    'catalog',
+  );
+  await dialog.getByRole('textbox', { name: /^storage region/ }).fill('eu-west-1');
+  await dialog.screenshot({ path: test.info().outputPath('iceberg-form.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'lake-ice',
+      type: 'iceberg',
+      catalog: 'https://polaris.example.com/api/catalog',
+      warehouse: 'analytics',
+      namespace: 'web',
+      table: 'access_log',
+      clientId: 'smeltr',
+      clientSecret: { secret: 'polaris-secret', version: 1 },
+      tokenUrl: 'https://auth.example.com/oauth2/token',
+      scope: 'PRINCIPAL_ROLE:ALL',
+      region: 'eu-west-1',
+    },
+  ]);
 });
 
 // A10, sources and destinations from a form. An Event Hubs destination asks for its namespace, its default event hub
@@ -5129,4 +5430,35 @@ test("a grok capture is stored at the pipeline's type, and a schema's warning wr
       { name: 'took', type: 'f64' },
       { name: 'at', type: { type: 'datetime', format: '%d/%b/%Y:%H:%M:%S %z' } },
     ]);
+});
+
+// A form longer than its dialog scrolls under the dialog's actions, and a person scrolls to what is there.
+test("a field under a dialog's actions is one a person scrolls to", async ({ admin, leader }) => {
+  await admin.setViewportSize({ width: 1440, height: 900 });
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByText('Advanced', { exact: true }).click();
+  await expect(dialog.getByText('stall after (seconds)')).toBeAttached();
+  expect(await onScreen(admin, false)).toEqual([]);
+});
+
+test('the end of a page is one a person scrolls out from under the Save bar', async ({
+  admin,
+  leader,
+}) => {
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: '+ Add route' }).click();
+  // Refused, the bar grows a line.
+  await expect(admin.getByText('a route names no source')).toBeVisible();
+  await admin.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  // What the page ends with, the route's Exceptions, is wholly above the bar.
+  const exceptions = admin.getByRole('button', { name: /^Exceptions/ });
+  const last = (await exceptions
+    .locator('xpath=ancestor::div[contains(@class,"collapsible")][1]')
+    .boundingBox())!;
+  const bar = (await admin.locator('.save-bar').boundingBox())!;
+  expect(last.y + last.height).toBeLessThanOrEqual(bar.y);
 });

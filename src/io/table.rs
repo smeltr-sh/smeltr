@@ -15,7 +15,6 @@ use std::fmt;
 
 use crate::core::column::DataType;
 use crate::io::parquet::OTHER_KEYS;
-use crate::io::settings::Records;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
 
@@ -107,15 +106,8 @@ pub(crate) fn not_evolved(columns: &[String]) -> String {
     )
 }
 
-/// Why compile refuses a table destination whose routes write different records.
+/// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
-
-/// The one record every route writing to this table writes, which compile guarantees by refusing a table whose routes
-/// write different records. Err when no route writes to it.
-pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String> {
-    (records.and_then(|r| r.values().next()))
-        .ok_or_else(|| "no route writes here, so there is no record to write".into())
-}
 
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
 /// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`); where it holds one of them as a column of

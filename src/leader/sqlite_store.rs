@@ -16,8 +16,8 @@ use super::secrets::{self, EncryptionKey, Sealed, Secret};
 use super::store::{
     AccountError, AlertTold, ApiKeyRecord, AuthSource, ConversationRecord, Custody, EnrollmentCodeRecord, HeldSource,
     Issued, Kept, KeyStanding, KeyState, LocalCredentialRecord, NewApiKey, NewEnrollmentCode, NewKeyAccount,
-    NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretRecord, SecurityEvent, SourceHold, Spend,
-    StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
+    NewLocalUser, OidcIdentityRecord, OidcSignIn, PresentedKey, SecretFormat, SecretRecord, SecurityEvent, SourceHold,
+    Spend, StoreError, StoredValue, Unopenable, UsableEnrollmentCode, UserRecord, WorkerCredentialRecord, WorkerKind,
 };
 use crate::heartbeat::{LedgerEntry, SourceKey};
 use crate::io::Progress;
@@ -474,6 +474,50 @@ pub(crate) const STEPS: &[&str] = &[
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
+    // 21 -- each section of the settings is one JSON value under its own key (`store::StoredSettings`), instead of a
+    // key for each of its fields. Breaking: an older build still reads the keys this step removes, and finds none. A
+    // credential keeps its own key, since it is sealed bound to it. Empty text, and a number that is not one, are left
+    // out, so the default applies.
+    "-- Each key that moves: the section it moves into, its name there, and how its text reads.
+     CREATE TEMP TABLE moved (key TEXT PRIMARY KEY, section TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL);
+     INSERT INTO moved VALUES
+         ('agents.enabled', 'agents', 'enabled', 'bool'), ('agents.provider', 'agents', 'provider', 'text'),
+         ('agents.endpoint', 'agents', 'endpoint', 'text'), ('agents.model', 'agents', 'model', 'text'),
+         ('agents.keep_days', 'agents', 'keepDays', 'number'),
+         ('agents.context_tokens', 'agents', 'contextTokens', 'number'),
+         ('acme.enabled', 'acme', 'enabled', 'bool'), ('acme.directory', 'acme', 'directory', 'text'),
+         ('acme.contact', 'acme', 'contact', 'text'), ('acme.names', 'acme', 'names', 'names'),
+         ('acme.challenge', 'acme', 'challenge', 'text'), ('acme.authority', 'acme', 'authority', 'text'),
+         ('acme.eab_key_id', 'acme', 'eabKeyId', 'text'), ('acme.dns.provider', 'acme', 'dnsProvider', 'text'),
+         ('oidc.enabled', 'oidc', 'enabled', 'bool'), ('oidc.issuer', 'oidc', 'issuer', 'text'),
+         ('oidc.client_id', 'oidc', 'clientId', 'text'), ('oidc.groups_claim', 'oidc', 'groupsClaim', 'text'),
+         ('git.remote.url', 'git.remote', 'url', 'text'), ('git.remote.user', 'git.remote', 'user', 'text'),
+         ('git.remote.poll_seconds', 'git.remote', 'pollSeconds', 'number'),
+         ('git.remote.approve_pushes', 'git.remote', 'approvePushes', 'bool'),
+         ('session.idle_seconds', 'session', 'idleSeconds', 'number'),
+         ('session.absolute_seconds', 'session', 'absoluteSeconds', 'number'),
+         ('updates.check', 'updates', 'check', 'bool'),
+         ('workers.ephemeral_forget_after_seconds', 'workers', 'ephemeralForgetAfterSeconds', 'number');
+     -- Each value as JSON text, put into its section by json(): only a JSON function's own result is kept as JSON.
+     -- The names were comma-separated: each becomes an element of an array, trimmed, and empty ones are dropped. The
+     -- split is made in the value quoted as JSON, in which a comma is never part of an escape, so a name may hold any
+     -- character.
+     INSERT INTO settings (key, value)
+     SELECT m.section, json_group_object(m.name, json(CASE m.kind
+                WHEN 'bool' THEN CASE s.value WHEN 'true' THEN 'true' ELSE 'false' END
+                WHEN 'number' THEN CAST(s.value AS INTEGER)
+                WHEN 'names' THEN (SELECT json_group_array(trim(n.value))
+                    FROM json_each('[' || replace(json_quote(s.value), ',', '\",\"') || ']') AS n WHERE trim(n.value) <> '')
+                ELSE json_quote(s.value) END))
+       FROM settings AS s JOIN moved AS m ON m.key = s.key
+      WHERE s.value <> '' AND (m.kind <> 'number' OR s.value NOT GLOB '*[^0-9]*')
+      GROUP BY m.section;
+     DELETE FROM settings WHERE key IN (SELECT key FROM moved);
+     DROP TABLE moved;",
+    // 22 -- what each stored value is shaped as (`store::SecretFormat`), read from it as it is stored, so a picker
+    // offers a secret only where it can work. Additive: an older build stores a value without it, which reads as
+    // unknown.
+    "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -788,11 +832,12 @@ impl Store {
         name: &str,
         version: i64,
         sealed: &Sealed,
+        format: SecretFormat,
         chain: Option<&str>,
     ) -> Result<(), StoreError> {
         conn.execute(
-            "INSERT INTO secret_versions (name, version, set_at, key_id, nonce, ciphertext)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO secret_versions (name, version, set_at, key_id, nonce, ciphertext, format)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![
                 name,
                 version,
@@ -800,6 +845,7 @@ impl Store {
                 sealed.key_id(),
                 sealed.nonce(),
                 sealed.ciphertext(),
+                format.as_str(),
             ],
         )?;
         if let Some(chain) = chain {
@@ -828,7 +874,10 @@ impl Store {
         }
         // Sealed before the row is written, so a key that cannot be created leaves no half-made secret behind.
         let sealed = match (custody, value) {
-            (Custody::LeaderStored, Some(value)) => Some(self.key_for_sealing()?.seal(name, value.as_bytes())),
+            (Custody::LeaderStored, Some(value)) => Some((
+                self.key_for_sealing()?.seal(name, value.as_bytes()),
+                SecretFormat::of(value),
+            )),
             (Custody::LeaderStored, None) => {
                 return Err(StoreError::invalid(format!(
                     "secret {name:?} is leader-stored, so it needs a value"
@@ -853,9 +902,9 @@ impl Store {
         if inserted == 0 {
             return Err(StoreError::conflict(format!("secret {name:?} already exists")));
         }
-        if let Some(sealed) = &sealed {
+        if let Some((sealed, format)) = &sealed {
             let version = Self::take_version(&tx, name)?.expect("the row this transaction just inserted");
-            Self::insert_version(&tx, name, version, sealed, chain)?;
+            Self::insert_version(&tx, name, version, sealed, *format, chain)?;
         }
         match kept {
             Some(Kept::Issued(issued)) => {
@@ -890,7 +939,7 @@ impl Store {
         let mut tx = Audited(conn.transaction()?, Vec::new());
         let version = Self::take_version(&tx, name)?
             .ok_or_else(|| StoreError::not_found(format!("no leader-stored secret named {name:?}")))?;
-        Self::insert_version(&tx, name, version, &sealed, chain)?;
+        Self::insert_version(&tx, name, version, &sealed, SecretFormat::of(value), chain)?;
         if let Some(event) = event {
             // The version is the store's to take, so the line names it here.
             let target = format!("{} version {version}", event.target);
@@ -1449,7 +1498,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut held =
-            conn.prepare("SELECT name, version, set_at, key_id FROM secret_versions ORDER BY name, version")?;
+            conn.prepare("SELECT name, version, set_at, key_id, format FROM secret_versions ORDER BY name, version")?;
         let mut by_name: std::collections::HashMap<String, Vec<StoredValue>> = std::collections::HashMap::new();
         for row in held.query_map((), |row| {
             Ok((
@@ -1457,15 +1506,17 @@ impl Store {
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })? {
-            let (name, version, set_at, key_id) = row?;
+            let (name, version, set_at, key_id, format) = row?;
             by_name.entry(name).or_default().push(StoredValue {
                 version,
                 set_at,
                 // Compared rather than opened: which key sealed a row is enough to say whether this leader can
                 // produce it, and listing the catalog has no business decrypting anything.
                 usable: key.as_ref().is_some_and(|k| k.key_id() == key_id),
+                format: format.as_deref().and_then(SecretFormat::parse),
             });
         }
 
@@ -3085,6 +3136,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::leader::sessions::Lifetimes;
+    use crate::leader::store::StoredSettings;
 
     /// Its own key file per store: the key is a file, and two tests sharing one would not be independent.
     fn temp_key() -> PathBuf {
@@ -3893,6 +3945,28 @@ mod tests {
         assert!(current.set_at >= before);
     }
 
+    /// Each version is listed with the shape its value had when stored, read then so that listing opens nothing; one
+    /// stored before the shape was read lists none.
+    #[test]
+    fn each_version_lists_the_shape_of_its_value() {
+        let s = store();
+        let format = |s: &Store, name: &str| record(s, name).current().expect("a stored value").format;
+        leader_stored(&s, "token", "hunter2");
+        assert_eq!(format(&s, "token"), Some(SecretFormat::Text));
+
+        let pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI\n-----END PRIVATE KEY-----\n";
+        s.add_secret_version("token", pem, None).unwrap();
+        assert_eq!(format(&s, "token"), Some(SecretFormat::PrivateKey));
+
+        s.create_certificate("leader", "", "chain", pem, None).unwrap();
+        assert_eq!(format(&s, "leader"), Some(SecretFormat::PrivateKey));
+
+        s.conn()
+            .execute("UPDATE secret_versions SET format = NULL", [])
+            .unwrap();
+        assert_eq!(format(&s, "token"), None);
+    }
+
     /// A certificate the leader keeps up to date says how until it is deleted; an uploaded one says nothing.
     #[test]
     fn a_kept_certificate_says_how_until_deleted() {
@@ -4544,7 +4618,7 @@ mod tests {
     #[test]
     fn an_unset_setting_reads_as_the_default() {
         let store = store();
-        assert_eq!(store.setting(Lifetimes::IDLE_KEY).unwrap(), None);
+        assert_eq!(store.setting(<Lifetimes as StoredSettings>::KEY).unwrap(), None);
         assert_eq!(Lifetimes::read(&store).unwrap(), Lifetimes::default());
     }
 
@@ -4552,12 +4626,12 @@ mod tests {
     fn session_timeouts_survive_a_write_and_a_read() {
         let store = store();
         let chosen = Lifetimes::new(Duration::from_secs(15 * 60), Duration::from_secs(8 * 60 * 60)).unwrap();
-        chosen.write(&store, None).unwrap();
+        store.put_settings(&[chosen.entry()], None).unwrap();
         assert_eq!(Lifetimes::read(&store).unwrap(), chosen);
 
         // Writing again replaces rather than duplicating: the key is the primary key.
         let again = Lifetimes::new(Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)).unwrap();
-        again.write(&store, None).unwrap();
+        store.put_settings(&[again.entry()], None).unwrap();
         assert_eq!(Lifetimes::read(&store).unwrap(), again);
     }
 
@@ -4572,7 +4646,7 @@ mod tests {
             "idle=900s absolute=28800s",
         );
         let chosen = Lifetimes::new(Duration::from_secs(900), Duration::from_secs(28800)).unwrap();
-        let ((), recorded) = recording(|| chosen.write(&store, Some(&event)).unwrap());
+        let ((), recorded) = recording(|| store.put_settings(&[chosen.entry()], Some(&event)).unwrap());
 
         assert_eq!(Lifetimes::read(&store).unwrap(), chosen);
         assert!(
@@ -4615,23 +4689,14 @@ mod tests {
     #[test]
     fn a_stored_pair_that_no_longer_validates_is_reported() {
         let store = store();
-        store
-            .put_settings(
-                &[
-                    (Lifetimes::IDLE_KEY, "86400".to_string()),
-                    (Lifetimes::ABSOLUTE_KEY, "3600".to_string()),
-                ],
-                None,
-            )
-            .unwrap();
+        let stored = |text: &str| store.put_settings(&[("session", text.to_string())], None).unwrap();
+        stored(r#"{"idleSeconds": 86400, "absoluteSeconds": 3600}"#);
         let e = Lifetimes::read(&store).unwrap_err();
         assert!(e.contains("could never be reached"), "{e}");
 
-        store
-            .put_settings(&[(Lifetimes::IDLE_KEY, "half an hour".to_string())], None)
-            .unwrap();
+        stored(r#"{"idleSeconds": "half an hour"}"#);
         let e = Lifetimes::read(&store).unwrap_err();
-        assert!(e.contains("not a number of seconds"), "{e}");
+        assert!(e.starts_with("session: invalid type"), "{e}");
     }
 
     /// Two accounts, both disabled in turn: the second refusal is what proves the count is taken inside the
@@ -5451,6 +5516,106 @@ mod tests {
         assert_eq!(roles, r#"["kept","administrator"]"#);
     }
 
+    /// Step 21 moves each section's keys into one value its type reads, leaves out what was empty or not a number so
+    /// the default applies, and leaves a credential under its own key.
+    #[test]
+    fn the_sections_step_moves_each_setting_into_its_section() {
+        assert!(!super::super::steps::is_additive(STEPS[20]));
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..20]).unwrap();
+        for (key, value) in [
+            ("agents.enabled", "true"),
+            ("agents.provider", "openai"),
+            ("agents.model", "gpt"),
+            ("agents.keep_days", "30"),
+            ("agents.context_tokens", "lots"),
+            ("agents.api_key", "sealed"),
+            ("acme.enabled", "false"),
+            ("acme.names", " a.test, ,b\"c\u{1}.test,"),
+            ("acme.challenge", "dns-01"),
+            ("acme.eab_key_id", "kid"),
+            ("acme.dns.provider", "cloudflare"),
+            ("oidc.enabled", "true"),
+            ("oidc.client_id", "smeltr"),
+            ("oidc.groups_claim", ""),
+            ("git.remote.url", "https://git.test/x.git"),
+            ("git.remote.poll_seconds", "0"),
+            ("git.remote.approve_pushes", "true"),
+            ("session.idle_seconds", "900"),
+            ("session.absolute_seconds", "7200"),
+            ("updates.check", "false"),
+            ("workers.ephemeral_forget_after_seconds", "120"),
+            ("log_levels", "{}"),
+        ] {
+            conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", [key, value])
+                .unwrap();
+        }
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key").unwrap();
+        let stored: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let section = |key: &str| -> serde_json::Value {
+            let (_, value) = stored.iter().find(|(k, _)| k == key).unwrap();
+            serde_json::from_str(value).unwrap()
+        };
+        let keys: Vec<&str> = stored.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "acme",
+                "agents",
+                "agents.api_key",
+                "git.remote",
+                "log_levels",
+                "oidc",
+                "session",
+                "updates",
+                "workers"
+            ]
+        );
+        assert_eq!(
+            section("agents"),
+            serde_json::json!({"enabled": true, "provider": "openai", "model": "gpt", "keepDays": 30})
+        );
+        assert_eq!(
+            section("acme"),
+            serde_json::json!({"enabled": false, "names": ["a.test", "b\"c\u{1}.test"], "challenge": "dns-01",
+                "eabKeyId": "kid", "dnsProvider": "cloudflare"})
+        );
+        assert_eq!(
+            section("oidc"),
+            serde_json::json!({"enabled": true, "clientId": "smeltr"})
+        );
+        assert_eq!(
+            section("git.remote"),
+            serde_json::json!({"url": "https://git.test/x.git", "pollSeconds": 0, "approvePushes": true})
+        );
+        assert_eq!(
+            section("session"),
+            serde_json::json!({"idleSeconds": 900, "absoluteSeconds": 7200})
+        );
+        assert_eq!(section("updates"), serde_json::json!({"check": false}));
+        assert_eq!(
+            section("workers"),
+            serde_json::json!({"ephemeralForgetAfterSeconds": 120})
+        );
+
+        // Each reads as its own type, the default standing in for what was left out.
+        let agents: crate::leader::model::Settings = serde_json::from_value(section("agents")).unwrap();
+        assert_eq!(agents.context, crate::leader::model::Settings::default().context);
+        let acme: crate::leader::acme::Settings = serde_json::from_value(section("acme")).unwrap();
+        assert_eq!(acme.challenge, crate::leader::acme::Challenge::Dns01);
+        let remote: crate::leader::remote::Remote = serde_json::from_value(section("git.remote")).unwrap();
+        assert_eq!(remote.fetch_every(), None);
+        let lifetimes: Lifetimes = serde_json::from_value(section("session")).unwrap();
+        assert_eq!(lifetimes.absolute, Duration::from_secs(7200));
+        serde_json::from_value::<crate::leader::updates::Checking>(section("updates")).unwrap();
+        serde_json::from_value::<crate::leader::forget::Forgetting>(section("workers")).unwrap();
+    }
+
     /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the
     /// store.
     #[test]
@@ -5462,7 +5627,7 @@ mod tests {
             "INSERT INTO security_events (at, actor, action, target, outcome) VALUES (0, 'u_1', 'login', 'ada', 'ok');",
         )
         .unwrap();
-        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..20]).unwrap();
         let tables: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name IN ('security_events', 'security_events_at')",

@@ -12,13 +12,12 @@
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
   import { SectionEditor } from './sectionEditor.svelte';
-  import { sharedConfig, fieldCatalogs, NO_KAFKA_FACTS, type KafkaFacts } from './api';
+  import { sharedConfig, kafkaFacts, NO_KAFKA_FACTS, type KafkaFacts } from './api';
   import ObjectList from './ObjectList.svelte';
   import Field from './Field.svelte';
   import ExceptionsFold from './ExceptionsFold.svelte';
   import { BUILT_IN, lay, overrideCount, problems } from './exceptions';
   import DestinationFields from './DestinationFields.svelte';
-  import SchemaChips from './SchemaChips.svelte';
   import JsonEditPage from './JsonEditPage.svelte';
   import CaptureFlow from './CaptureFlow.svelte';
   import {
@@ -31,10 +30,8 @@
     type FileConfigDto,
     type PipelineDto,
     type RouteDto,
-    type SchemaDto,
-    type SecretDto,
   } from './api';
-  import { holdsSomewhere, mayCapture } from './access';
+  import { mayCapture } from './access';
   import { bundleRoutes } from './routeFlow';
   import { at, typeLabel, writes } from './destinations';
   import NewDestination from './NewDestination.svelte';
@@ -59,17 +56,6 @@
   let routes: RouteDto[] = $state([]);
   let pipelines: PipelineDto[] = $state([]);
   let shared = $state<FileConfigDto | null>(null);
-  /** What an accepts list may name beside the built-ins. */
-  let ownSchemas: SchemaDto[] = $state([]);
-  let sharedSchemas: SchemaDto[] = $state([]);
-  /** The scope's bundle as the leader reads it, which a schema import's pipeline runs in. */
-  let ownConfig: FileConfigDto | null = $state.raw(null);
-  function made(schema: SchemaDto, commit: string | null) {
-    ownSchemas.push(schema);
-    // The schema's save moved the branch past what the page read, so the page's own save is made against the
-    // branch as it now is.
-    editor.readAtCommit = commit;
-  }
   let all = $derived([...destinations, ...sharedDestinations]);
   let refusals = $derived(
     problems(
@@ -103,8 +89,6 @@
       group = config.exceptions;
       routes = config.routes;
       pipelines = config.pipelines;
-      ownSchemas = config.schemas ?? [];
-      ownConfig = config;
       await loadShared();
     },
   });
@@ -113,15 +97,13 @@
   async function loadShared() {
     shared = await sharedConfig();
     sharedDestinations = shared ? shared.destinations : [];
-    sharedSchemas = shared?.schemas ?? [];
   }
 
   void editor.load();
 
   /** What this leader's build can select, for the security section, and the secret catalog. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
-  let secrets: SecretDto[] = $state([]);
-  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
+  void kafkaFacts().then((k) => (kafka = k));
 
   /** Ids the suggestion must not walk into. This scope's alone: the leader refuses a collision with the other
    * subtree, which this page cannot see. */
@@ -225,27 +207,7 @@
             </Field>
             <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
           </div>
-          <DestinationFields {destination} {secrets} {kafka} />
-          <Field field="accepts" label="accepts">
-            {#snippet help()}
-              A pipeline sending here should produce one of these schemas. Review says where one
-              does not; nothing blocks it. Left empty, any pipeline may send here.
-            {/snippet}
-            <div class="accepts">
-              <SchemaChips
-                bind:ids={
-                  () => destination.accepts ?? [],
-                  (ids) => (destination.accepts = ids.length > 0 ? ids : undefined)
-                }
-                shared={sharedSchemas}
-                own={ownSchemas}
-                config={ownConfig}
-                importers={pipelines.map((p) => ({ id: p.id, name: p.name }))}
-                adding="Add a schema it accepts"
-                onmade={made}
-              />
-            </div>
-          </Field>
+          <DestinationFields {destination} {kafka} />
           <ExceptionsFold
             bind:value={destination.exceptions}
             name={destination.id}
@@ -284,7 +246,6 @@
         open={adding !== null}
         from={adding?.from}
         unavailable={unavailable()}
-        {secrets}
         {kafka}
         onadd={add}
         oncancel={() => (adding = null)}
@@ -345,12 +306,5 @@
 
   input {
     font-family: var(--mono);
-  }
-
-  .accepts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem;
-    align-items: center;
   }
 </style>

@@ -16,6 +16,9 @@
 //! must make: a row is only a row when every engine does the same work.
 
 use super::*;
+use crate::clock::{
+    self, Clocked, FIRST_ROWS, Gauge, MOST_WARM, Ran, Speed, Swung, foretold, ran_out_at, seeded, swung,
+};
 
 /// What `just engine-speed` compares. Each runs the image named here, pinned so a rerun runs the same.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -362,7 +365,7 @@ enum Take {
         topic: String,
         group: String,
     },
-    /// The queue at `queue`, announcing objects in the S3 at `url`, both on LocalStack.
+    /// The queue at `queue`, announcing objects in the S3 at `url`, both at that one endpoint.
     Queue { url: String, queue: String },
 }
 
@@ -386,7 +389,7 @@ type Documents = fn(line: &str) -> u64;
 
 /// A corpus: the records a workload's input is made of, record `i` as `line` makes it.
 #[derive(Clone, Copy)]
-struct Records {
+pub(crate) struct Records {
     /// Names its topics.
     name: &'static str,
     line: Line,
@@ -403,7 +406,7 @@ impl Records {
 }
 
 /// A service's JSON log, as `tests/reference/json_app.rs` makes it.
-const APP_LOG: Records = Records {
+pub(crate) const APP_LOG: Records = Records {
     name: "app",
     line,
     json: true,
@@ -730,14 +733,14 @@ fn threads_per_core() -> usize {
     engine_cores()[0].len()
 }
 
-/// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
-/// engine has the same hyperthreads, and none shares a core with the harness.
 /// Every online hardware thread. The harness's setup runs on all of them, since no engine is running during setup.
 fn every_cpu() -> Vec<usize> {
     cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"))
 }
 
-fn cores_by_cpu() -> Vec<Vec<usize>> {
+/// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
+/// engine has the same hyperthreads, and none shares a core with the harness.
+pub(crate) fn cores_by_cpu() -> Vec<Vec<usize>> {
     let cpu = |path: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/{path}")).ok();
     cores_of(&cpu("online").expect("online CPUs"), |n| {
         cpu(&format!("cpu{n}/topology/thread_siblings_list"))
@@ -805,56 +808,21 @@ fn rows() -> u64 {
     env_or("ENGINE_ROWS", 4_000_000)
 }
 
-/// How long a run is timed, from the end of its warm-up.
-const TIMED: Duration = Duration::from_secs(30);
-
-/// Records a finite input holds for the first run of a case and an engine, with no run before it to foretell its speed.
-/// An engine fast enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
-const FIRST_ROWS: u64 = 100_000;
-
-/// The records a finite input holds for a run on `cores`: what [`seeded`] gives at the speed of the engine's last run
-/// of the case, timed or out of input, scaled to these cores, and `FIRST_ROWS` for its first run. A run from S3 reads
-/// at most `rows()`, all the bucket holds.
+/// The records a finite input holds for a run on `cores`: what [`foretold`] gives from the engine's last run of the
+/// case, timed or out of input.
 fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
-    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine).map(|s| {
-        let scaled = |speed: f64| speed * cores as f64 / s.2 as f64;
-        match s.3 {
-            Speed::Timed { rate, warm } => seeded(scaled(rate), warm),
-            Speed::RanOut { reached } => seeded(scaled(reached), MOST_WARM),
-        }
-    });
-    sized(case, last.unwrap_or(FIRST_ROWS))
-}
-
-/// What a run gives the next run of its case and engine to size its input by.
-#[derive(Clone, Copy)]
-enum Speed {
-    /// It was timed at `rate` input records a second, after a warm-up of `warm`.
-    Timed { rate: f64, warm: Duration },
-    /// Its input ran out before its clock stopped, at the fastest speed it `reached`, whose warm-up is not known.
-    RanOut { reached: f64 },
+    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine);
+    sized(case, foretold(last.map(|s| (s.3, s.2)), cores))
 }
 
 /// A case's run of an engine on a given number of cores, and its [`Speed`].
 type Paced<'a> = (Case<'a>, Engine, usize, Speed);
 
-/// The records an engine reads at `speed` input records a second over a warm-up of `warm` plus one `STEADY` window and
-/// `TIMED`, with `SEEDED_MARGIN` more, so that its finite input lasts until its clock stops.
-fn seeded(speed: f64, warm: Duration) -> u64 {
-    (speed * SEEDED_MARGIN * (warm + STEADY + TIMED).as_secs_f64()) as u64
-}
-
-/// The extra share of records a finite input holds beyond what its speed gives over its run, since a run can outlast
-/// or outpace that: each slice ends on the first poll after `SLICE`, and a run on fewer cores than the run it was
-/// scaled from does more on each core than scaling by cores gives.
-const SEEDED_MARGIN: f64 = 1.25;
-
-/// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 never more than the
-/// bucket holds.
+/// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 a whole number of objects.
 fn sized(case: Case, rows: u64) -> u64 {
     let rows = rows.max(CHECK_ROWS);
     if case.1.from == In::S3Sqs {
-        rows.min(self::rows())
+        rows.next_multiple_of(FILE_ROWS)
     } else {
         rows
     }
@@ -865,49 +833,14 @@ fn sized(case: Case, rows: u64) -> u64 {
 fn counted(run: &str, r: Timed) -> Result<Timed, String> {
     match (r.documents, &r.swung) {
         (0, _) => Err(format!("{run} timed no records")),
-        (_, Some(s)) => Err(format!(
-            "{run} is invalid: its timed slice {} ran at {:.0} records/s, {:.0}% of the median slice's {:.0} records/s",
-            s.slice,
-            s.speed,
-            s.speed / s.median * 100.0,
-            s.median
-        )),
+        (_, Some(s)) => Err(s.why(run)),
         _ => Ok(r),
     }
 }
 
-/// The records `run` runs again on, once, after its finite input of `rows` ran out before its clock stopped on try
-/// `tries`: what [`seeded`] gives at the fastest speed it `reached` over the longest warm-up, `MOST_WARM`. It fails on a
-/// second try, or when that many records are no more than `rows`, as from a full S3 bucket.
+/// The records the rerun of `run` holds, as [`clock::again`] gives them.
 fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
-    let more = sized(case, seeded(reached, MOST_WARM));
-    match tries {
-        1 if more > rows => Ok(more),
-        1 => Err(format!(
-            "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
-             {reached:.0} records/s, would not hold more records; from S3, raise ENGINE_ROWS"
-        )),
-        _ => Err(format!(
-            "{run}'s input of {rows} records ran out again before its clock stopped"
-        )),
-    }
-}
-
-/// The speed a run whose input ran out reports: its fastest window (`reached`), or if more, the records it delivered
-/// per second over the whole run (`records` over `took`). An input can run out before its first window starts, as when
-/// one stored object holds it all.
-fn ran_out_at(reached: f64, records: f64, took: Duration) -> f64 {
-    reached.max(records / took.as_secs_f64())
-}
-
-/// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
-enum Ran {
-    Timed(Timed),
-    /// What [`ran_out_at`] gives: the speed of the fastest window, or of the whole run if that is faster, in input
-    /// records a second.
-    RanOut {
-        reached: f64,
-    },
+    clock::again(run, tries, reached, rows, |n| sized(case, n))
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -926,54 +859,6 @@ fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
 /// second, which never runs out, what [`seeded`] gives for that speed and the longest warm-up, if that is more.
 fn grows_to(rows: u64, ceiling: Option<f64>) -> u64 {
     ceiling.map_or(rows, |c| rows.max(seeded(c, MOST_WARM)))
-}
-
-/// Each engine warms for at least this long, and for a tenth of its records if that takes longer: the JVM engines compile
-/// their hot paths as they run.
-const WARM: Duration = Duration::from_secs(20);
-
-/// After `WARM`, an engine warms on until a `STEADY` window delivers within `STEADY_WITHIN` of the window before, or
-/// for `MOST_WARM` in all: a JVM engine on few cores compiles while it competes for them. A plateau the engine leaves
-/// while it is timed makes its run invalid (`SLICE_WITHIN`).
-const STEADY: Duration = Duration::from_secs(5);
-const STEADY_WITHIN: f64 = 0.05;
-const MOST_WARM: Duration = Duration::from_secs(120);
-
-/// Whether `now`, the speed of one `STEADY` window, is within `STEADY_WITHIN` of `before`, the window before it.
-fn steady(before: f64, now: f64) -> bool {
-    before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
-}
-
-/// A run is timed in slices this long, and is invalid when one is more than `SLICE_WITHIN` above or below the median
-/// slice: a stall or a swing would otherwise only lower the run's average.
-const SLICE: Duration = Duration::from_secs(10);
-const SLICE_WITHIN: f64 = 0.2;
-
-/// A timed slice past `SLICE_WITHIN` of the median slice.
-#[derive(Clone, Debug, PartialEq)]
-struct Swung {
-    /// Which slice of the timed run, from 1.
-    slice: usize,
-    /// Its speed and the median slice's, in input records a second.
-    speed: f64,
-    median: f64,
-}
-
-/// The slice of `slices`, each a timed slice's speed, furthest from their median, if it is past `SLICE_WITHIN` of it.
-fn swung(slices: &[f64]) -> Option<Swung> {
-    let mut sorted = slices.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let median = *sorted.get(sorted.len() / 2)?;
-    let off = |s: f64| (s - median).abs() / median;
-    let (i, &speed) = slices
-        .iter()
-        .enumerate()
-        .max_by(|a, b| off(*a.1).total_cmp(&off(*b.1)))?;
-    (median > 0.0 && off(speed) > SLICE_WITHIN).then_some(Swung {
-        slice: i + 1,
-        speed,
-        median,
-    })
 }
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
@@ -1007,16 +892,21 @@ const PASSWORD: &str = RECEIVER_TOKEN;
 /// `bench:connector-speed`, as basic authentication sends it.
 const BASIC: &str = "Basic YmVuY2g6Y29ubmVjdG9yLXNwZWVk";
 
-/// A container the harness started. Removed, with its volumes, when dropped: NiFi's image keeps its repositories in
-/// volumes of their own.
+/// A container. One the harness started is removed, with its volumes, when dropped: NiFi's image keeps its repositories
+/// in volumes of their own.
 struct Container {
     id: String,
     /// The Docker it runs on: another host's (`engine_host`), or this one's.
     host: Option<String>,
+    /// The harness started it, rather than `just live-up`.
+    started: bool,
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
         let _ = docker(self.host.as_deref())
             .args(["rm", "-f", "-v", &self.id])
             .stdout(Stdio::null())
@@ -1037,6 +927,7 @@ impl Container {
         Container {
             id: String::from_utf8(out.stdout).unwrap().trim().to_string(),
             host: host.map(str::to_string),
+            started: true,
         }
     }
 
@@ -1180,6 +1071,12 @@ fn container(host: Option<&str>, run: &str, cpus: &[usize], gb: u64) -> Command 
 /// host and is no longer alive. A harness stopped by a signal never drops its containers, and a broker left running
 /// takes memory and cores from the next run's measurements.
 fn remove_dead_harnesses() {
+    remove_harnesses(|pid| !std::path::Path::new("/proc").join(pid).exists());
+}
+
+/// Removes, with their volumes, the containers on this host's Docker and the engine host's whose harness ran on this
+/// host as the process `gone` names.
+fn remove_harnesses(gone: impl Fn(&str) -> bool) {
     let here = this_host();
     let mut hosts = vec![None, engine_host()];
     hosts.dedup();
@@ -1199,7 +1096,7 @@ fn remove_dead_harnesses() {
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter_map(|(id, harness)| Some((id, harness.strip_prefix(&here)?)))
-            .filter(|(_, pid)| !std::path::Path::new("/proc").join(pid).exists())
+            .filter(|(_, pid)| gone(pid))
             .map(|(id, _)| id)
             .collect();
         if !dead.is_empty() {
@@ -1215,7 +1112,7 @@ fn remove_dead_harnesses() {
 /// The Kafka cluster every Kafka row shares, on the harness's cores: `ENGINE_BROKERS` brokers (1 unless set), the
 /// first also its controller. Their logs are in memory, so a row measures the engine, not the disk, and their CPU is
 /// reported beside each row's.
-struct Broker {
+pub(crate) struct Broker {
     containers: Vec<Container>,
     brokers: String,
     runtime: tokio::runtime::Runtime,
@@ -1328,6 +1225,23 @@ impl Broker {
         broker
     }
 
+    /// The cluster at `brokers`, which the live tests' containers `ids` run: they are left running.
+    pub(crate) fn attach(brokers: &str, ids: &[String]) -> Broker {
+        let kept = |id: &String| Container {
+            id: id.clone(),
+            host: None,
+            started: false,
+        };
+        Broker {
+            containers: ids.iter().map(kept).collect(),
+            brokers: brokers.to_string(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+
     /// Panics with a broker's log once it has stopped.
     fn check(&self, what: &str) {
         for container in &self.containers {
@@ -1347,22 +1261,28 @@ impl Broker {
             .expect("a Kafka admin client")
     }
 
-    fn create(&self, topic: &str) {
+    /// Creates `topic`, unless it is already there.
+    pub(crate) fn create(&self, topic: &str) {
         use rdkafka::admin::{AdminOptions, NewTopic, TopicReplication};
+        use rdkafka::types::RDKafkaErrorCode::TopicAlreadyExists;
         let admin = self.admin();
         let made = self.runtime.block_on(admin.create_topics(
-            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1))],
+            // A topic outlives a run on brokers it shares with others, and `holds` counts records from offset 0.
+            &[NewTopic::new(topic, partitions(), TopicReplication::Fixed(1)).set("retention.ms", "-1")],
             &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
         ));
         for result in made.expect("the broker answers") {
-            result.unwrap_or_else(|(t, e)| panic!("topic {t}: {e}"));
+            match result {
+                Ok(_) | Err((_, TopicAlreadyExists)) => {}
+                Err((t, e)) => panic!("topic {t}: {e}"),
+            }
         }
     }
 
     /// Panics, naming `run`, unless its topics fit the brokers' in-memory logs: `adds` times its `rows` of `records`,
     /// each taking as much of the logs as a record of the corpus's shared topic does. A broker whose log is full stops,
     /// and every run after it fails.
-    fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
+    pub(crate) fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
         let holds = self.holds(&shared);
@@ -1446,7 +1366,7 @@ impl Broker {
     /// Has `group` start at the last `rows` records of `topic`, which holds `records` from record 0, and returns the
     /// number of the first of them. The records the topic lacks are added first. Each partition's offset is committed
     /// for `group`, so an engine in `group` reads from there to the topic's end.
-    fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
+    pub(crate) fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
         use rdkafka::consumer::{CommitMode, Consumer};
         use rdkafka::types::RDKafkaErrorCode::{CoordinatorLoadInProgress, CoordinatorNotAvailable, NotCoordinator};
         let holds = self.holds(topic);
@@ -1502,7 +1422,7 @@ impl Broker {
 
     /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
     /// count short of what the topic holds would give new records numbers already used.
-    fn holds(&self, topic: &str) -> u64 {
+    pub(crate) fn holds(&self, topic: &str) -> u64 {
         use rdkafka::consumer::Consumer;
         let consumer = self.consumer();
         (0..partitions())
@@ -2229,14 +2149,14 @@ fn made(
 
 /// What a run that pulls reads: the first `CHECK_ROWS` records to be checked, or the records a finite input holds.
 #[derive(Clone, Copy)]
-enum Corpus {
+pub(crate) enum Corpus {
     Check,
     Input(u64),
 }
 
 impl Corpus {
     /// The topic that holds it of `records`.
-    fn topic(self, records: Records) -> String {
+    pub(crate) fn topic(self, records: Records) -> String {
         match self {
             Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
             Corpus::Input(_) => format!("{INPUT_TOPIC}-{}", records.name),
@@ -2523,7 +2443,7 @@ fn time(
     rest: &[usize],
     services: &Services,
     rows: u64,
-) -> Ran {
+) -> Ran<Timed> {
     let broker = services.broker.as_ref();
     // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
     // records are seeded once rather than for each run.
@@ -2575,72 +2495,43 @@ fn time(
         }
         std::thread::sleep(delivered.pause());
     };
-    wait_for(
-        &format!("{run} warming"),
-        (warm(rows) as f64 * kept) as u64,
-        count,
-        &mut each,
-    );
-    // A finite input has run out once the engine has delivered all it holds.
-    let left = || count() < most;
-    // The speed `count` grew at over `during`, in input records a second, ending early once the input ran out.
-    let mut speed = |during: Duration| {
-        let (from, at) = (count(), Instant::now());
-        while at.elapsed() < during && left() {
-            std::thread::sleep(Duration::from_millis(100));
-            each();
-        }
-        (count() - from) as f64 / kept / at.elapsed().as_secs_f64()
-    };
-    // An object destination's count moves a whole object at a time, every `STORE_SECS`, and is read once a second, so a
-    // window or a slice of it is no speed to compare: its run warms without the steady check and is timed
-    // without the slice check.
-    let stepped = matches!(ends.give, Give::Store(_));
-    let (mut reached, mut before) = (0.0_f64, None);
-    let mut ran_out = loop {
-        let now = speed(STEADY);
-        reached = reached.max(now);
-        if !left() {
-            break true;
-        }
-        let warmed = began.elapsed() >= WARM && (stepped || before.is_some_and(|b| steady(b, now)));
-        if warmed || began.elapsed() >= MOST_WARM {
-            break false;
-        }
-        before = Some(now);
-    };
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
         (_, Give::Store(store)) => store.container.usage().0,
-        (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().container.usage().0,
+        (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().cpu(),
         _ => b.map_or(0.0, Broker::cpu),
     };
-    let (at, docs, (cpu, _), b_cpu, idle_before) = (
-        Instant::now(),
-        count(),
-        running.container.usage(),
-        peer(broker),
-        idle(rest),
-    );
-    let mut slices: Vec<f64> = Vec::new();
-    while !ran_out && at.elapsed() < TIMED {
-        let now = speed(SLICE);
-        reached = reached.max(now);
-        ran_out = !left();
-        slices.push(now);
-    }
-    let wall = at.elapsed().as_secs_f64();
-    let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
+    let gauge = Gauge {
+        count: &count,
+        kept,
+        most,
+        stepped: matches!(ends.give, Give::Store(_)).then_some(Duration::from_secs(STORE_SECS)),
+        held: None,
+    };
+    let Clocked {
+        warm: warmed,
+        records: docs,
+        wall,
+        swung,
+        ran_out,
+        reached,
+        from: ((cpu, _), b_cpu, idle_before),
+        to: ((cpu_after, peak), b_after, idle_after),
+        ..
+    } = clock::clock(run, warm(rows), &gauge, &mut each, || {
+        (running.container.usage(), peer(broker), idle(rest))
+    });
+    let wall = wall.as_secs_f64();
     let timed = Timed {
         rows_per_sec: docs as f64 / kept / wall,
         cpu: (cpu_after - cpu) / wall,
         peak,
-        broker: (peer(broker) - b_cpu) / wall,
-        harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
+        broker: (b_after - b_cpu) / wall,
+        harness: 1.0 - (idle_after - idle_before) / wall / rest.len() as f64,
         documents: docs,
         seconds: wall,
-        warm: at - began,
-        swung: if stepped { None } else { swung(&slices) },
+        warm: warmed,
+        swung,
         delivered: 0,
         compression: None,
     };
@@ -2696,6 +2587,8 @@ fn speed() {
         );
     }
     remove_dead_harnesses();
+    let me = std::process::id().to_string();
+    let _removing = on_stop(move || remove_harnesses(|harness| harness == me));
     let counts = core_counts();
     let cores = engine_cores();
     let most = *counts.iter().max().unwrap();
@@ -2771,7 +2664,7 @@ fn speed() {
                 (cases.iter()).all(|c| c.1.from != In::S3Sqs || c.0.records.name == records.name),
                 "the bucket holds one corpus"
             );
-            announced::Objects::start(&format!("es-objects-{id}"), &rest, records)
+            announced::Objects::start(&rest, records)
         });
     let services = Services { broker, objects };
 
@@ -3512,74 +3405,114 @@ pub mod entra {
     }
 }
 
-/// The corpus as gzipped objects of `FILE_ROWS` lines each in LocalStack's S3, and for each run an SQS queue of its
-/// own announcing them, as a bucket announces what lands in it. LocalStack, since Vector reaches S3 and SQS at one
-/// endpoint.
+/// The corpus as gzipped objects of `FILE_ROWS` lines each in SeaweedFS, and for each run an SQS queue of its own in
+/// ElasticMQ announcing them, as a bucket announces what lands in it. Both behind one endpoint, since Vector reaches S3
+/// and SQS at one.
 mod announced {
     use super::*;
 
     pub struct Objects {
-        pub container: Container,
+        containers: Vec<Container>,
         /// Where an engine reaches S3 and SQS.
         pub url: String,
+        /// The queues `announce` has made, which are deleted when the services' cores are given back. A panic during a
+        /// push leaves the list whole, so a poisoned lock is read as it is.
+        queues: Arc<std::sync::Mutex<Vec<String>>>,
+        /// What the bucket's objects hold.
+        records: Records,
+        /// How many objects the bucket holds. The count moves only once every object below it is in, so a panic
+        /// during a put leaves the count true, and a poisoned lock is read as it is.
+        filled: std::sync::Mutex<u64>,
+        /// When the run stops, deletes the queues and the bucket and gives the services every core back.
+        _unpinning: crate::OnStop,
     }
 
     const BUCKET: &str = "bench-in";
 
+    /// The URL of `objects`, nginx in front of SeaweedFS and ElasticMQ.
+    const URL: &str = "http://127.0.0.1:8334";
+
+    /// The services `just live-up` runs that serve S3 and SQS at one endpoint, `objects`.
+    const SERVICES: [&str; 3] = ["seaweedfs", "elasticmq", "objects"];
+
     impl Objects {
-        /// Starts LocalStack on `cpus` and puts `records` in its bucket.
-        pub fn start(name: &str, cpus: &[usize], records: Records) -> Objects {
+        /// Pins the S3 and SQS services to `cpus` until it is dropped, and puts `rows()` of `records` in their bucket.
+        pub fn start(cpus: &[usize], records: Records) -> Objects {
             assert_eq!(CHECK_ROWS % FILE_ROWS, 0, "a check reads whole objects");
-            let port = free_port();
-            let mut docker = container(None, name, cpus, env_or("ENGINE_BROKER_MEMORY_GB", 8));
-            // A temporary file for each upload in flight: Docker's default of 1024 refuses puts.
-            docker
-                .args(["--ulimit", "nofile=16384:16384"])
-                .args(["-e", "SERVICES=s3,sqs", "-e", "SQS_ENDPOINT_STRATEGY=off"])
-                .args(["-e", &format!("GATEWAY_LISTEN=127.0.0.1:{port}")])
-                .args(["-e", &format!("LOCALSTACK_HOST=127.0.0.1:{port}")])
-                .arg("localstack/localstack:4.9");
+            let kept = |c: crate::Container| Container {
+                id: c.id,
+                host: None,
+                started: false,
+            };
+            let containers: Vec<Container> = crate::containers(&SERVICES).into_iter().map(kept).collect();
+            let ids: Vec<String> = containers.iter().map(|c| c.id.clone()).collect();
+            pin(&ids, cpus).unwrap_or_else(|e| panic!("{e}"));
+            let queues = Arc::default();
             let objects = Objects {
-                container: Container::run(docker, "the objects", None),
-                url: format!("http://127.0.0.1:{port}"),
+                containers,
+                url: URL.into(),
+                queues: Arc::clone(&queues),
+                records,
+                filled: std::sync::Mutex::new(0),
+                _unpinning: crate::on_stop(move || give_back(&ids, &queues)),
             };
             let deadline = Instant::now() + PATIENCE;
             while stores::fetch("PUT", &format!("{}/{BUCKET}", objects.url), &[], Vec::new()).is_none() {
-                objects.container.check("the objects");
-                assert!(Instant::now() < deadline, "LocalStack never made its bucket");
+                objects.check("the objects");
+                assert!(Instant::now() < deadline, "SeaweedFS never made its bucket");
                 std::thread::sleep(Duration::from_millis(500));
             }
+            while sqs_answer("ListQueues", json!({})).is_none() {
+                objects.check("the objects");
+                assert!(
+                    Instant::now() < deadline,
+                    "ElasticMQ did not answer at {URL} within {PATIENCE:?}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            objects.fill(rows());
+            objects
+        }
+
+        /// Of the first `rows` records, puts the objects that the bucket lacks.
+        fn fill(&self, rows: u64) {
+            let mut filled = self.filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (from, files) = (*filled, rows.div_ceil(FILE_ROWS));
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
-            let files = rows().div_ceil(FILE_ROWS);
             let cpus = every_cpu();
             let writers = cpus.len() as u64;
             std::thread::scope(|scope| {
                 for writer in 0..writers {
-                    let (objects, cpus) = (&objects, &cpus);
+                    let cpus = &cpus;
                     scope.spawn(move || {
                         set_affinity(0, cpus);
-                        for f in (writer..files).step_by(usize::try_from(writers).expect("a count of threads fits")) {
+                        let every = usize::try_from(writers).expect("a count of threads fits");
+                        for f in (from + writer..files).step_by(every) {
+                            crate::enough_disk("filling bench-in");
                             let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
-                                .map(|i| (records.line)(i) + "\n")
+                                .map(|i| (self.records.line)(i) + "\n")
                                 .collect();
                             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                             std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-                            let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
-                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
+                            let url = format!("{}/{BUCKET}/{}", self.url, key(f));
+                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("SeaweedFS takes the corpus");
                         }
                     });
                 }
             });
-            objects
+            *filled = files.max(from);
         }
 
-        /// A queue named for `run`, announcing the objects of the first `rows` records; its URL.
+        /// A queue named for `run`, announcing the objects of the first `rows` records; its URL. It fills the bucket to
+        /// `rows` first.
         pub fn announce(&self, run: &str, rows: u64) -> String {
+            self.fill(rows);
             let created = self.sqs("CreateQueue", json!({"QueueName": run}));
             let queue = created["QueueUrl"]
                 .as_str()
                 .expect("CreateQueue answers its URL")
                 .to_string();
+            (self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).push(queue.clone());
             let objects: Vec<u64> = (0..rows.div_ceil(FILE_ROWS)).collect();
             for ten in objects.chunks(10) {
                 let entries: Vec<Value> = ten
@@ -3604,7 +3537,7 @@ mod announced {
             queue
         }
 
-        /// The most records a second LocalStack hands out as an engine asks: a stand-in for one on the `apart` cores
+        /// The most records the services hand out as an engine asks: a stand-in for one on the `apart` cores
         /// that takes the announcements of its own queue, fetches each object and deletes the announcement, eight at a
         /// time for each of its hyperthreads, and does nothing with what it fetched.
         pub fn ceiling(&self, apart: &[usize], rest: &[usize]) -> f64 {
@@ -3646,21 +3579,84 @@ mod announced {
                 stop.store(true, Ordering::Relaxed);
                 rate
             });
-            // Once every reader is done with it.
-            self.sqs("DeleteQueue", json!({"QueueUrl": queue}));
             rate
         }
 
+        /// Panics with a service's log once it has stopped.
+        pub fn check(&self, what: &str) {
+            for container in &self.containers {
+                container.check(what);
+            }
+        }
+
+        /// CPU seconds the services have used.
+        pub fn cpu(&self) -> f64 {
+            self.containers.iter().map(|c| c.usage().0).sum()
+        }
+
         fn sqs(&self, action: &str, body: Value) -> Value {
-            let target = format!("AmazonSQS.{action}");
-            let headers = [
-                ("x-amz-target", target.as_str()),
-                ("content-type", "application/x-amz-json-1.0"),
-            ];
-            let answer = stores::fetch("POST", &self.url, &headers, body.to_string().into_bytes())
-                .unwrap_or_else(|| panic!("SQS answers {action}"));
+            let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
+            // An action that answers nothing, such as DeleteQueue, may send no body at all.
+            if answer.is_empty() {
+                return Value::Null;
+            }
             serde_json::from_slice(&answer).unwrap()
         }
+    }
+
+    impl Drop for Objects {
+        fn drop(&mut self) {
+            let ids: Vec<String> = self.containers.iter().map(|c| c.id.clone()).collect();
+            give_back(&ids, &self.queues);
+        }
+    }
+
+    /// Deletes `queues` and the bucket, and gives the containers `ids` every core, as `just live-up` started them. It
+    /// prints a failure rather than panicking, because a drop can run during an unwind, where a second panic aborts.
+    fn give_back(ids: &[String], queues: &std::sync::Mutex<Vec<String>>) {
+        for queue in queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            if sqs_answer("DeleteQueue", json!({"QueueUrl": queue})).is_none() {
+                println!("could not delete the queue {queue}");
+            }
+        }
+        if stores::fetch("DELETE", &format!("{URL}/{BUCKET}"), &[], Vec::new()).is_none() {
+            println!("could not delete the bucket {BUCKET}");
+        }
+        if let Err(e) = pin(ids, &every_cpu()) {
+            println!("{e}");
+        }
+    }
+
+    /// Returns ElasticMQ's answer to `action` with `body`, through the objects' endpoint, or `None` when it does not
+    /// answer.
+    fn sqs_answer(action: &str, body: Value) -> Option<Vec<u8>> {
+        let target = format!("AmazonSQS.{action}");
+        let headers = [
+            ("x-amz-target", target.as_str()),
+            ("content-type", "application/x-amz-json-1.0"),
+        ];
+        stores::fetch("POST", URL, &headers, body.to_string().into_bytes())
+    }
+
+    /// Keeps the containers `ids` on `cpus`, as the harness keeps the services it starts.
+    fn pin(ids: &[String], cpus: &[usize]) -> Result<(), String> {
+        let list: Vec<String> = cpus.iter().map(|c| c.to_string()).collect();
+        let out = docker(None)
+            .args(["update", "--cpuset-cpus", &list.join(",")])
+            .args(ids)
+            .output()
+            .map_err(|e| format!("could not run docker: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "the objects stay on their cores: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))
     }
 
     fn key(f: u64) -> String {
@@ -3973,7 +3969,7 @@ mod tests {
 
     /// A finite input holds what the engine's last run of its case gives, scaled to its cores: a timed run's speed
     /// times its warm-up plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds
-    /// `FIRST_ROWS`. One from S3 holds at most `rows()`.
+    /// `FIRST_ROWS`. A run from S3 is sized the same way, past what the bucket was first filled with.
     #[test]
     fn a_finite_input_holds_what_its_engines_last_run_gives() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
@@ -4006,7 +4002,10 @@ mod tests {
             rows_for(&speeds, one, Engine::Smeltr, 2),
             seeded(fast, Duration::from_secs(60))
         );
-        assert_eq!(rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2), rows());
+        assert_eq!(
+            rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2),
+            seeded(fast, Duration::from_secs(60)).next_multiple_of(FILE_ROWS)
+        );
     }
 
     /// A run from a pushed input is checked for what its sender's ceiling gives for the longest warm-up; any other, for
@@ -4018,22 +4017,9 @@ mod tests {
         assert_eq!(grows_to(10_000_000, Some(10_000.0)), 10_000_000);
     }
 
-    /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
-    /// jumped; such a run is invalid.
+    /// A run whose timed slices swung ([`swung`]) is invalid.
     #[test]
-    fn a_run_with_a_slice_past_slice_within_of_the_median_is_invalid() {
-        assert_eq!(swung(&[1_000.0, 1_100.0, 900.0, 1_050.0]), None);
-        assert_eq!(
-            swung(&[1_000.0, 30.0, 1_020.0]),
-            Some(Swung {
-                slice: 2,
-                speed: 30.0,
-                median: 1_000.0
-            })
-        );
-        assert_eq!(swung(&[900.0, 1_000.0, 1_280.0]).map(|s| s.slice), Some(3));
-        assert_eq!(swung(&[]), None);
-        assert_eq!(swung(&[0.0, 0.0, 0.0]), None);
+    fn a_run_whose_slices_swung_is_invalid() {
         let run = Timed {
             rows_per_sec: 1_000.0,
             documents: 30_000,
@@ -4048,30 +4034,21 @@ mod tests {
         );
     }
 
-    /// A window's speed is steady when it is within `STEADY_WITHIN` of the window's before it, and never after a window
-    /// that delivered nothing.
-    #[test]
-    fn an_engine_is_warm_once_a_window_delivers_within_steady_within_of_the_window_before() {
-        assert!(steady(10_000.0, 10_400.0));
-        assert!(steady(10_000.0, 9_600.0));
-        assert!(!steady(10_000.0, 10_600.0));
-        assert!(!steady(0.0, 0.0));
-    }
-
     /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
-    /// fastest speed it reached; it fails when that many records are no more than it had, as from a full S3 bucket, or
-    /// when it ran out on its rerun. A run that timed no records is invalid.
+    /// fastest speed it reached; it fails when that many records are no more than it had, or when it ran out on its
+    /// rerun. A run that timed no records is invalid.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
         let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
+        // A rerun from S3 is sized in whole objects, because a queue announces whole objects.
+        assert_eq!(again("r", 1, 10_000.0, s3, FIRST_ROWS), Ok(1_940_000));
         assert_eq!(again("r", 1, 10_000.0, one, FIRST_ROWS), Ok(1_937_500));
         let why = again("r", 1, 10_000.0, one, 1_937_500).unwrap_err();
         assert!(
             why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
             "{why}"
         );
-        assert!(again("r", 1, 1e9, s3, rows()).is_err());
         let why = again("r", 2, 10_000.0, one, FIRST_ROWS).unwrap_err();
         assert_eq!(
             why,

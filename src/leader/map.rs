@@ -284,7 +284,7 @@ struct Graph {
     poison: Vec<PoisonEdge>,
 }
 
-/// One worker group's own bundle, as `config_api::Reading` reads it: `id` is the group, `raw` its own subtree
+/// One worker group's own bundle, as `api::config::Reading` reads it: `id` is the group, `raw` its own subtree
 /// (never merged with `shared/` -- `build` does that), `at` is where it was read from, for a relative lookup path.
 pub struct GroupBundle {
     pub id: String,
@@ -300,7 +300,7 @@ pub fn visible_groups(groups: Vec<String>, access: &Access) -> Vec<String> {
         .collect()
 }
 
-/// The fleet's map for one branch: `shared` is that branch's `shared/` bundle exactly as `config_api::Reading::raw`
+/// The fleet's map for one branch: `shared` is that branch's `shared/` bundle exactly as `api::config::Reading::raw`
 /// reads it, `shared_at` is where it was read from; `groups` is every worker group the branch holds
 /// (`leader::tree::groups_at`), each with its own subtree read the same way. `warnings` is
 /// `leader::warnings::warnings_snapshot`'s answer for the same moment, and `series_store` is the registry's durable series,
@@ -694,12 +694,11 @@ fn delivered_by(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_file::KafkaDestinationDto;
-    use crate::config_file::KafkaSourceDto;
     use crate::config_file::{
         CURRENT_VERSION, DeliverRuleDto, DestinationDto, DestinationKindDto, FileConfig, PipelineDto, RawBundle,
         RouteDto, SourceDto, SourceKindDto, StepDto,
     };
+    use crate::config_file::{KafkaDestinationDto, KafkaSourceDto};
 
     fn source(id: &str, topic: &str) -> SourceDto {
         SourceDto {
@@ -741,7 +740,7 @@ mod tests {
                 stall_after_secs: Default::default(),
                 props: Default::default(),
             }),
-            accepts: vec![],
+            _accepts: Default::default(),
         }
     }
 

@@ -151,16 +151,16 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   engine not steady after 120 seconds starts the clock anyway. This lets the JVM engines compile their hot paths
   first. The clock runs for 30 seconds, read in 10-second slices. A run with a slice more than 20% above or below the
   median slice is invalid: a stall or a swing would otherwise only lower its average. An S3 or Azure Blob output's
-  count moves a whole object at a time and is read once a second, which no 5- or 10-second window can compare, so
-  its run warms as above without the steady check, and is timed without the slice check. The count of such an output
-  can be up to one object behind at either end of the clock, so a speed can be off by up to 5 of the clock's 30
-  seconds, a sixth.
+  count moves a whole object at a time, which no 5- or 10-second window can compare, so its run warms as above
+  without the steady check, and is timed from one object to the first object 30 or more seconds later, so the clock
+  spans whole intervals. The count is read once a second, so either end of the clock is at most a second late.
 - **Finite inputs.** Kafka, syslog and S3 hold a quarter more than what the same engine's last run of the same
   pipeline and transport delivered over that run's warm-up, one more 5-second window and the clock, scaled to this
   run's cores; the first such run holds 100,000 records. A run whose input runs out before its clock stops runs again
   once. The rerun is sized the same way, from the longest warm-up and the speed the run reached: its fastest window's,
   or the whole run's if that is faster. A run that runs out again is invalid. A case whose last run ran out starts its
-  next round sized that way. From S3, no run reads more than `ENGINE_ROWS` (4,000,000), all the bucket holds.
+  next round sized that way. The S3 bucket starts with `ENGINE_ROWS` records, and a run that needs more fills the bucket
+  to that number first.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.

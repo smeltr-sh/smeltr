@@ -12,28 +12,20 @@
 //!
 //! The remote's credential is a leader setting sealed under the secrets key, and never in a bundle.
 
-use crate::core::time::millis;
-use crate::core::time::now_millis;
+use crate::core::time::{millis, now_millis};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::State;
-
 use crate::lookup::store::{self, Pointer};
 
-use super::envelope::{Envelope, Refusal};
+use super::envelope::Refusal;
 use super::pkt_line::{Packet, line as pkt_line};
 use super::secrets::Secret;
-use super::store::{Actor, SecretSave, Store, StoreError};
+use super::store::{Actor, Store, StoreError, StoredSettings};
 use super::{AppState, blocking, git, run_store, tree};
 
-const URL_KEY: &str = "git.remote.url";
-const USER_KEY: &str = "git.remote.user";
 pub(crate) const TOKEN_KEY: &str = "git.remote.token";
-const POLL_KEY: &str = "git.remote.poll_seconds";
-const APPROVE_KEY: &str = "git.remote.approve_pushes";
 
 /// Where the leader keeps the roots its fetch from the remote trusts, as a PEM file: gix's curl takes them only by
 /// path. Written at every start (`io::trust::write_pem_file`), from the public roots, as the LFS client trusts.
@@ -46,22 +38,46 @@ const DEFAULT_POLL: Duration = Duration::from_secs(60);
 
 /// Its bounds, off aside. Faster than every ten seconds is load on the host for a deploy nobody is waiting on that
 /// closely; slower than a day is a timer nobody would notice running.
-const MIN_POLL: Duration = Duration::from_secs(10);
-const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MIN_POLL: Duration = Duration::from_secs(10);
+pub(crate) const MAX_POLL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The remote this leader follows.
-#[derive(Clone, Debug)]
+/// The remote this leader follows. An empty `url` follows none.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Remote {
     pub url: String,
     pub user: String,
+    #[serde(skip)]
     pub token: Option<Secret>,
-    /// `None` is off: the remote is fetched on Sync now only.
-    pub poll: Option<Duration>,
+    /// Zero is off: the remote is fetched on Sync now only.
+    #[serde(rename = "pollSeconds", with = "crate::core::time::seconds")]
+    pub poll: Duration,
     /// Approve squashes a change here and pushes it to the host's `main`. Off, changes are merged on the host.
     pub approve_pushes: bool,
 }
 
+impl Default for Remote {
+    fn default() -> Self {
+        Remote {
+            url: String::new(),
+            user: String::new(),
+            token: None,
+            poll: DEFAULT_POLL,
+            approve_pushes: false,
+        }
+    }
+}
+
+impl StoredSettings for Remote {
+    const KEY: &'static str = "git.remote";
+}
+
 impl Remote {
+    /// Returns how often the remote is fetched, or `None` when it is off.
+    pub fn fetch_every(&self) -> Option<Duration> {
+        (!self.poll.is_zero()).then_some(self.poll)
+    }
+
     /// The `Authorization` header every request to the host carries, when there is a token. Basic, since that is
     /// what every git host takes a token as.
     fn authorization(&self) -> Option<String> {
@@ -72,21 +88,13 @@ impl Remote {
 
 /// The remote this leader follows, or `None` when there is none.
 pub fn configured(store: &Store) -> Result<Option<Remote>, StoreError> {
-    let Some(url) = store.setting(URL_KEY)?.filter(|url| !url.is_empty()) else {
+    let remote: Remote = StoredSettings::read(store)?;
+    if remote.url.is_empty() {
         return Ok(None);
-    };
-    let poll = match store.setting(POLL_KEY)?.map(|s| s.parse::<u64>()) {
-        None => Some(DEFAULT_POLL),
-        Some(Ok(0)) => None,
-        Some(Ok(seconds)) => Some(Duration::from_secs(seconds)),
-        Some(Err(e)) => return Err(StoreError::failed(format!("{POLL_KEY}: {e}"))),
-    };
+    }
     Ok(Some(Remote {
-        url,
-        user: store.setting(USER_KEY)?.unwrap_or_default(),
         token: store.opened_setting(TOKEN_KEY)?,
-        poll,
-        approve_pushes: store.setting(APPROVE_KEY)?.as_deref() == Some("true"),
+        ..remote
     }))
 }
 
@@ -96,7 +104,7 @@ pub fn configured(store: &Store) -> Result<Option<Remote>, StoreError> {
 /// plain text.
 ///
 /// A backslash is refused, since parsers disagree about whether it ends the host, and so about which host a URL names.
-fn check_url(url: &str, plain: bool) -> Result<(), String> {
+pub(crate) fn check_url(url: &str, plain: bool) -> Result<(), String> {
     if url.contains('\\') {
         return Err(format!("{url:?} holds a backslash; give the URL without one"));
     }
@@ -171,14 +179,6 @@ pub fn sync(repo: &Path, roots: &Path, remote: &Remote) -> Result<Option<String>
     if let Some(from) = git::main_head(repo).filter(|main| *main != head) {
         git::follow(repo, &head).map_err(|e| refused(e.message))?;
         tracing::info!(name: "followed", target: "git", %from, to = %head, "main followed the remote");
-    }
-    // Asked on every sync, not only the one that moved `main`: the fleet stays held until the remote mends it.
-    if let Some(why) = git::worse_than_running(repo, &head).map_err(|e| refused(e.message))?
-        && git::deployed(repo).as_deref() != Some(head.as_str())
-    {
-        return Err(refused(format!(
-            "{why}, so the fleet stays where it runs. Fix it on a branch and approve that, or release it from History"
-        )));
     }
     Ok(Some(head))
 }
@@ -648,7 +648,7 @@ struct Advertised {
 }
 
 /// Where `branch` is on the host, or `None` when the host has no such branch.
-fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, String> {
+pub(crate) fn host_branch(remote: &Remote, branch: &str) -> Result<Option<String>, String> {
     git::check_branch_name(branch).map_err(|e| e.message)?;
     let host = advertised(remote, "git-upload-pack")?;
     Ok(host.refs.get(&format!("refs/heads/{branch}")).cloned())
@@ -882,12 +882,12 @@ pub struct Syncing {
     pub turn: tokio::sync::Mutex<()>,
     state: crate::sync::Mutex<SyncState>,
     /// Wakes the timer when the settings change, so a new interval applies at once.
-    settings_changed: tokio::sync::Notify,
+    pub(crate) settings_changed: tokio::sync::Notify,
     /// Held by whatever pushes a branch, and by whatever changes the remote, so no push lands on a remote it was not
     /// meant for.
-    pushing: tokio::sync::Mutex<()>,
+    pub(crate) pushing: tokio::sync::Mutex<()>,
     /// Why each branch's latest save is not on the host, by branch.
-    pushes: crate::sync::Mutex<std::collections::HashMap<String, PushFailure>>,
+    pub(crate) pushes: crate::sync::Mutex<std::collections::HashMap<String, PushFailure>>,
 }
 
 impl Syncing {
@@ -910,7 +910,7 @@ impl Syncing {
 }
 
 /// Sync now, after any sync already running. Answers what it found; with no remote set, nothing is done.
-async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
+pub(crate) async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
     let _turn = state.remote.turn.lock().await;
     let Some(remote) = run_store(state.store.clone(), configured).await? else {
         return Err(Refusal::conflict("no remote is set"));
@@ -968,7 +968,7 @@ async fn sync_now(state: &AppState) -> Result<SyncState, Refusal> {
 pub async fn poll(state: AppState) {
     loop {
         let every = match run_store(state.store.clone(), configured).await {
-            Ok(remote) => remote.and_then(|remote| remote.poll),
+            Ok(remote) => remote.and_then(|remote| remote.fetch_every()),
             // Tried again on the default interval: a store that could not say is not one that said "no remote".
             Err(e) => {
                 tracing::warn!(name: "settings_unreadable", target: "git", error = %e, "the git remote settings could not be read, so the sync is tried again later");
@@ -1005,7 +1005,7 @@ pub struct PushFailure {
     /// Where the host's branch is, when the push was refused.
     pub host_tip: Option<String>,
     /// When the push failed, unix millis.
-    at: i64,
+    pub(crate) at: i64,
 }
 
 /// How often the leader looks for a save to push. Looking reads the leader's own refs, so it costs the host nothing.
@@ -1029,7 +1029,7 @@ pub async fn push_saves(state: AppState) {
                 continue;
             }
         };
-        let retry = millis(remote.poll.unwrap_or(DEFAULT_POLL));
+        let retry = millis(remote.fetch_every().unwrap_or(DEFAULT_POLL));
         let repo = git::repo_path(&state.data_dir);
         let failures = state.remote.push_failures();
         let now = now_millis();
@@ -1117,7 +1117,7 @@ pub fn push_all(
 }
 
 /// The host's branch has moved past what this leader pushed, so the lease refused the push.
-fn refused_push(branch: &str) -> crate::logs::Noted {
+pub(crate) fn refused_push(branch: &str) -> crate::logs::Noted {
     crate::noted!(
         name: "push_refused", target: "git",
         "the host refused a push: its branch has commits this leader did not push",
@@ -1140,7 +1140,7 @@ fn failed_push(branch: &str, message: String) -> crate::logs::Noted {
 /// Push `tip` to `branch` on the host, or delete it there for `None`, while the host's branch is at `lease`. Lookup
 /// files go to the host's LFS server first, since a branch whose files are not there is no use to a clone. Records
 /// where the host's branch now is.
-fn push_branch(
+pub(crate) fn push_branch(
     repo: &Path,
     remote: &Remote,
     branch: &str,
@@ -1155,77 +1155,6 @@ fn push_branch(
         git::record_host_branch(repo, branch, tip).map_err(|e| e.message)?;
     }
     Ok(pushed)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Overwrite {
-    /// The branch's tip the admin was shown and chose to push. A save since is not pushed unseen.
-    tip: String,
-    /// The host's tip the admin was shown and chose to overwrite; `None` when the host had no such branch.
-    host_tip: Option<String>,
-}
-
-/// Push a branch the host refused over what the host holds, by a lease on what the admin was shown of both: if either
-/// has moved since, this is refused too, and what the admin is shown next is where the host's branch is now.
-pub(crate) async fn overwrite(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<Actor>>,
-    axum::extract::Path(branch): axum::extract::Path<String>,
-    Json(request): Json<Overwrite>,
-) -> Envelope {
-    let actor = actor.map_or_else(Actor::system, |a| a.0);
-    if branch == git::MAIN_BRANCH {
-        return Envelope::refused(Refusal::invalid("main is the remote's, and comes back by fetching"));
-    }
-    let _pushing = state.remote.pushing.lock().await;
-    let remote = match run_store(state.store.clone(), configured).await {
-        Ok(Some(remote)) => remote,
-        Ok(None) => return Envelope::refused(Refusal::conflict("no remote is set")),
-        Err(e) => return Envelope::refused(e),
-    };
-    let repo = git::repo_path(&state.data_dir);
-    let name = branch.clone();
-    // The host's branch was replaced, which no commit of ours records.
-    let event = super::accounts::event_for(&actor, "branch-overwrite", &branch, "ok");
-    let push = super::blocking(move || {
-        if git::branch_tip(&repo, &name).as_deref() != Some(request.tip.as_str()) {
-            return Err(Refusal::conflict(format!(
-                "{name} was saved again since it was shown: look at it again before overwriting"
-            )));
-        }
-        match push_branch(&repo, &remote, &name, Some(&request.tip), request.host_tip.as_deref())
-            .map_err(Refusal::internal)?
-        {
-            git::Pushed::Done => Ok(None),
-            git::Pushed::Refused => host_branch(&remote, &name)
-                .map(|host_tip| Some((request.tip, host_tip)))
-                .map_err(Refusal::internal),
-        }
-    });
-    let pushed = super::accounts::audited(state.store.clone(), push, move |refused| {
-        refused.is_none().then_some(event)
-    });
-    match pushed.await {
-        Ok(None) => {
-            state.remote.pushes.lock().remove(&branch);
-            Envelope::done()
-        }
-        Ok(Some((tip, host_tip))) => {
-            let failed = PushFailure {
-                tip: Some(tip),
-                message: refused_push(&branch),
-                refused: true,
-                host_tip,
-                at: now_millis(),
-            };
-            state.remote.pushes.lock().insert(branch.clone(), failed);
-            Envelope::refused(Refusal::conflict(format!(
-                "{branch} on the remote has moved again since it was shown: look at it again before overwriting it"
-            )))
-        }
-        Err(e) => Envelope::refused(e),
-    }
 }
 
 // -- approving --------------------------------------------------------------
@@ -1289,125 +1218,10 @@ pub fn approve_at(
 
 // -- settings -----------------------------------------------------------------
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteSettingsDto {
-    url: String,
-    user: String,
-    /// Whether a token is stored. The token itself is never sent back.
-    token_set: bool,
-    /// 0 is off.
-    poll_seconds: u64,
-    approve_pushes: bool,
-    min_poll_seconds: u64,
-    max_poll_seconds: u64,
-    sync: SyncState,
-}
-
-#[derive(Default, serde::Serialize)]
-pub(crate) struct RemoteSettings {
-    settings: Option<RemoteSettingsDto>,
-}
-
-impl RemoteSettings {
-    fn answer(state: &AppState, remote: Result<Option<Remote>, Refusal>) -> Envelope<RemoteSettings> {
-        match remote {
-            Ok(remote) => Envelope::ok(RemoteSettings {
-                settings: Some(RemoteSettingsDto {
-                    url: remote.as_ref().map(|r| r.url.clone()).unwrap_or_default(),
-                    user: remote.as_ref().map(|r| r.user.clone()).unwrap_or_default(),
-                    token_set: remote.as_ref().is_some_and(|r| r.token.is_some()),
-                    poll_seconds: remote
-                        .as_ref()
-                        .map_or(DEFAULT_POLL, |r| r.poll.unwrap_or_default())
-                        .as_secs(),
-                    approve_pushes: remote.as_ref().is_some_and(|r| r.approve_pushes),
-                    min_poll_seconds: MIN_POLL.as_secs(),
-                    max_poll_seconds: MAX_POLL.as_secs(),
-                    sync: state.remote.state(),
-                }),
-            }),
-            Err(refusal) => Envelope::refused(refusal),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PutRemoteSettings {
-    /// Empty disconnects the remote.
-    url: String,
-    #[serde(default)]
-    user: String,
-    /// `None` keeps the stored token while the URL stays the same; empty removes it.
-    token: Option<String>,
-    poll_seconds: u64,
-    #[serde(default)]
-    approve_pushes: bool,
-}
-
-/// `GET /api/settings/git-remote`.
-pub(crate) async fn get_settings(State(state): State<AppState>) -> Envelope<RemoteSettings> {
-    let read = run_store(state.store.clone(), configured).await.map_err(Refusal::from);
-    RemoteSettings::answer(&state, read)
-}
-
-/// `PUT /api/settings/git-remote`. Recorded with who set it, in the transaction that sets it. The remote's
-/// credential is sealed before it is stored.
-pub(crate) async fn put_settings(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<Actor>>,
-    Json(request): Json<PutRemoteSettings>,
-) -> Envelope<RemoteSettings> {
-    let actor = actor.map(|a| a.0).unwrap_or_else(Actor::system);
-    let url = request.url.trim().to_string();
-    if !url.is_empty()
-        && let Err(e) = check_url(&url, true)
-    {
-        return RemoteSettings::answer(&state, Err(Refusal::invalid(e)));
-    }
-    let poll = Duration::from_secs(request.poll_seconds);
-    if !poll.is_zero() && !(MIN_POLL..=MAX_POLL).contains(&poll) {
-        return RemoteSettings::answer(
-            &state,
-            Err(Refusal::invalid(format!(
-                "the remote is fetched every {} to {} seconds, or 0 for Sync now only",
-                MIN_POLL.as_secs(),
-                MAX_POLL.as_secs()
-            ))),
-        );
-    }
-    let event = super::accounts::event_for(&actor, "git-remote-change", &url, "ok");
-    // After any sync or push in flight, so what it did is never recorded against a remote it was not about.
-    let _turn = state.remote.turn.lock().await;
-    let _pushing = state.remote.pushing.lock().await;
-    let written = run_store(state.store.clone(), move |s| {
-        let was = s.setting(URL_KEY)?.unwrap_or_default();
-        let mut entries = vec![
-            (URL_KEY, url.clone()),
-            (USER_KEY, request.user.trim().to_string()),
-            (POLL_KEY, poll.as_secs().to_string()),
-            (APPROVE_KEY, request.approve_pushes.to_string()),
-        ];
-        entries.extend(SecretSave::sent(request.token, url != was).entry(s, TOKEN_KEY)?);
-        s.put_settings(&entries, Some(&event))?;
-        Ok((url != was, configured(s)?))
-    })
-    .await
-    .map_err(Refusal::from);
-    if let Ok((moved, _)) = &written {
-        if *moved {
-            forget(&state).await;
-        }
-        state.remote.settings_changed.notify_one();
-    }
-    RemoteSettings::answer(&state, written.map(|(_, remote)| remote))
-}
-
 /// Forget what was found about the remote that was set -- its sync state, its push failures and its branches --
 /// once it is replaced or gone. What was found about one remote says nothing about another. The caller holds the
 /// remote's turn and its pushing lock.
-async fn forget(state: &AppState) {
+pub(crate) async fn forget(state: &AppState) {
     *state.remote.state.lock() = SyncState::default();
     state.remote.pushes.lock().clear();
     let repo = git::repo_path(&state.data_dir);
@@ -1417,27 +1231,14 @@ async fn forget(state: &AppState) {
     state.remote.settings_changed.notify_one();
 }
 
-/// `POST /api/settings/git-remote/sync`: fetch and follow now, without waiting for the timer.
-pub(crate) async fn post_sync(
-    State(state): State<AppState>,
-    actor: Option<axum::Extension<Actor>>,
-) -> Envelope<RemoteSettings> {
-    // A sync that moves nothing signs nothing, so who asked for it is recorded here.
-    let actor = actor.map_or_else(Actor::system, |a| a.0);
-    let event = super::accounts::event_for(&actor, "git-sync", "", "ok");
-    let syncing = state.clone();
-    let sync = async move { sync_now(&syncing).await };
-    if let Err(e) = super::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await {
-        return RemoteSettings::answer(&state, Err(e));
-    }
-    get_settings(State(state)).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::format::bytes_text::BytesForm;
+    use crate::leader::api::remote::{Overwrite, PutRemoteSettings, get_settings, overwrite, post_sync, put_settings};
     use crate::sync::Mutex;
+    use axum::Json;
+    use axum::extract::State;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1642,7 +1443,7 @@ mod tests {
                 url: self.url.clone(),
                 user: "smeltr".to_string(),
                 token: Some(Secret::from(TOKEN.to_string())),
-                poll: None,
+                poll: Duration::ZERO,
                 approve_pushes: false,
             }
         }
@@ -1758,7 +1559,7 @@ mod tests {
             url: "https://git.example.com/smeltr.git".to_string(),
             user: "smeltr".to_string(),
             token: Some(Secret::from("ghp_s3cret".to_string())),
-            poll: None,
+            poll: Duration::ZERO,
             approve_pushes: false,
         };
         let printed = format!("{remote:?}");
@@ -1779,46 +1580,18 @@ mod tests {
         assert_eq!(followed.author_id, None);
     }
 
-    /// `main` follows the host whatever it holds, so a fix can be approved on top of it; the fleet does not move onto
-    /// a group that stops loading, says why on every sync, and moves on with the host's fix.
+    /// `main` and the fleet follow the remote whatever it holds: where a group does not load, its workers refuse it
+    /// and warn, and a fix is approved on top of it.
     #[test]
-    fn a_commit_that_breaks_a_group_moves_main_and_holds_the_fleet() {
+    fn a_commit_that_breaks_a_group_is_followed_and_deployed() {
         let host = Host::start("refused-host");
-        let good = host.commit(&LOADS, "orders");
+        host.commit(&LOADS, "orders");
         let repo = leader("refused");
         sync(&repo, roots(), &host.remote()).unwrap();
         let bad = host.commit(&[("groups/standalone/sources.json", b"[{")], "break it");
-        for _ in 0..2 {
-            let (commit, why) = sync(&repo, roots(), &host.remote()).unwrap_err();
-            assert_eq!(commit.as_deref(), Some(bad.as_str()));
-            assert!(why.contains("\"standalone\""), "{why}");
-            assert_eq!(git::main_head(&repo).as_deref(), Some(bad.as_str()));
-            assert_eq!(git::deployed(&repo).as_deref(), Some(good.as_str()));
-        }
-        let mended = host.commit(&LOADS, "mend it");
-        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(mended.clone())));
-        assert_eq!(git::deployed(&repo).as_deref(), Some(mended.as_str()));
-    }
-
-    /// A group already broken where the fleet runs does not stop the host's fix to another from being followed.
-    #[test]
-    fn a_fix_beside_a_group_already_broken_is_followed() {
-        let host = Host::start("beside-host");
-        host.commit(&LOADS, "orders");
-        let broken = host.commit(&[("groups/other/system.json", b"not json")], "a broken group");
-        let repo = leader("beside");
-        sync(&repo, roots(), &host.remote()).unwrap_err();
-        git::deploy_commit(data_dir(&repo), &broken, &Actor::system()).unwrap();
-
-        let fix = host.commit(
-            &[(
-                "groups/standalone/pipelines/orders.json",
-                br#"{"id":"orders","name":"orders v2","steps":[]}"#,
-            )],
-            "fix standalone",
-        );
-        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(fix.clone())));
-        assert_eq!(git::deployed(&repo).as_deref(), Some(fix.as_str()));
+        assert_eq!(sync(&repo, roots(), &host.remote()), Ok(Some(bad.clone())));
+        assert_eq!(git::main_head(&repo).as_deref(), Some(bad.as_str()));
+        assert_eq!(git::deployed(&repo).as_deref(), Some(bad.as_str()));
     }
 
     #[test]
@@ -2969,6 +2742,15 @@ mod tests {
         }
     }
 
+    /// A save that leaves out its URL or how often to fetch is refused, and the interval is not set to its default.
+    #[test]
+    fn a_save_needs_its_url_and_fetch_interval() {
+        let sent = |body: &str| serde_json::from_str::<PutRemoteSettings>(body).map(|_| ());
+        assert!(sent(r#"{"url": "", "pollSeconds": 0}"#).is_ok());
+        assert!(sent(r#"{"url": ""}"#).is_err());
+        assert!(sent(r#"{"pollSeconds": 0}"#).is_err());
+    }
+
     fn put(url: &str, token: Option<&str>, poll_seconds: u64) -> Json<PutRemoteSettings> {
         Json(PutRemoteSettings {
             url: url.to_string(),
@@ -3078,7 +2860,7 @@ mod tests {
 
         let saved = put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0)).await;
         let settings = saved.settings.as_ref().unwrap();
-        assert!(settings.token_set && settings.poll_seconds == 0);
+        assert!(settings.token_set && settings.remote.poll.is_zero());
         assert!(!saved.to_json().to_string().contains(TOKEN));
 
         // The timer is off, so the host's commit is followed on Sync now, and only then.
@@ -3092,12 +2874,14 @@ mod tests {
         );
         assert_eq!(git::main_head(&repo).as_deref(), Some(commit.as_str()));
 
-        // A commit that does not load is a warning until a sync succeeds.
-        host.commit(&[("groups/standalone/sources.json", b"[{")], "break it");
+        // A remote that cannot be reached is a warning until a sync succeeds.
+        let unreachable = "http://127.0.0.1:9/nothing.git";
         assert!(
-            post_sync(State(state.clone()), None).await.succeeded(),
-            "a sync that reached the remote answers"
+            put_settings(State(state.clone()), None, put(unreachable, Some(TOKEN), 0))
+                .await
+                .succeeded()
         );
+        post_sync(State(state.clone()), None).await;
         let warnings = crate::leader::warnings::warnings_snapshot(&state).await.unwrap();
         assert!(
             warnings
@@ -3106,10 +2890,14 @@ mod tests {
             "{warnings:?}"
         );
 
-        // Mended on the host: the warning clears on the next sync.
-        let mended = host.commit(&LOADS, "mend it");
+        // Reached again: the warning clears on the next sync.
+        assert!(
+            put_settings(State(state.clone()), None, put(&host.url, Some(TOKEN), 0))
+                .await
+                .succeeded()
+        );
         let synced = post_sync(State(state.clone()), None).await.body.settings.unwrap().sync;
-        assert_eq!((synced.remote_head, synced.failure), (Some(mended), None));
+        assert_eq!((synced.remote_head, synced.failure), (Some(commit), None));
 
         // Saving with no token keeps the stored one for the same URL, and forgets it for another.
         assert!(
@@ -3131,12 +2919,11 @@ mod tests {
                 .body
                 .settings
                 .unwrap()
+                .remote
                 .approve_pushes
         );
-        let approving = PutRemoteSettings {
-            approve_pushes: true,
-            ..put(&host.url, None, 0).0
-        };
+        let mut approving = put(&host.url, None, 0).0;
+        approving.approve_pushes = true;
         assert!(
             put_settings(State(state.clone()), None, Json(approving))
                 .await
@@ -3148,6 +2935,7 @@ mod tests {
                 .body
                 .settings
                 .unwrap()
+                .remote
                 .approve_pushes
         );
         let elsewhere = host.url.replace("host.git", "other.git");
@@ -3195,7 +2983,7 @@ mod tests {
             url: "https://203.0.113.7/team/config.git".to_string(),
             user: String::new(),
             token: None,
-            poll: None,
+            poll: Duration::ZERO,
             approve_pushes: false,
         };
         let refused = agent(&public, "http://127.0.0.1:9/x", FETCH_BUDGET, true)

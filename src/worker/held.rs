@@ -109,7 +109,6 @@ impl Held {
             seen: 0,
             resume_from: None,
             keep_headers: false,
-            name: None,
             blocked: false,
             outbox: self.outbox.clone(),
         }
@@ -172,7 +171,7 @@ impl Held {
                 Ok(from) => slot.grant(from),
                 Err(e) => tracing::warn!(
                     name: "ledger_unreadable", target: "pipelines",
-                    subject = %holding.hold.key.source,
+                    source = %holding.hold.key.source,
                     error = %e,
                     "the ledger of a source this worker now holds could not be read, so it is not read until the \
                      supervisor fetches it again"
@@ -406,14 +405,14 @@ fn admitted(key: &SourceKey, mut progress: Progress) -> Progress {
     if cursor_refused {
         tracing::warn!(
             name: "progress_refused", target: "pipelines",
-            subject = %key.source,
+            source = %key.source,
             "a cursor longer than {MAX_CURSOR} bytes was refused, so the source resumes from the one before it"
         );
     }
     if refused > 0 {
         tracing::warn!(
             name: "progress_refused", target: "pipelines",
-            subject = %key.source,
+            source = %key.source,
             refused,
             "ledger entries over {MAX_LEDGER_ITEM} bytes of item or {MAX_LEDGER_ENTRY} of entry were refused, so \
              their items are read again by the next holder"
@@ -438,8 +437,6 @@ pub(crate) struct HeldSource {
     resume_from: Option<Progress>,
     keep_headers: bool,
     blocked: bool,
-    /// The id the author gave the source, handed to each source a grant opens.
-    name: Option<String>,
     outbox: Arc<Outbox>,
 }
 
@@ -469,9 +466,6 @@ impl HeldSource {
         let mut source = (self.open)()?;
         source.resume(from)?;
         source.keep_headers(self.keep_headers);
-        if let Some(name) = &self.name {
-            source.named(name);
-        }
         if self.blocked {
             source.block()?;
         }
@@ -569,13 +563,6 @@ impl Source for HeldSource {
 
     fn take_finished(&mut self) -> u64 {
         self.inner.as_mut().map_or(0, |s| s.take_finished())
-    }
-
-    fn named(&mut self, name: &str) {
-        self.name = Some(name.to_string());
-        if let Some(s) = self.inner.as_mut() {
-            s.named(name);
-        }
     }
 
     fn keep_headers(&mut self, keep: bool) {

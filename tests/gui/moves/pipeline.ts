@@ -86,8 +86,9 @@ export type Model = {
   /** The steps whose card a compile error opened: the editor keeps it open, whatever it remembers, until the card is
    * shown anew or shut. */
   erred: Set<string>;
-  /** The steps a refused save named, whose errors the editor shows in place of the preview's until the next save. */
-  refused: string[] | null;
+  /** The steps the last save named as not compiling, whose errors the editor shows in place of the preview's until the
+   * next save. */
+  saveNamed: string[] | null;
   /** For values nothing has used yet. */
   made: number;
   /** A sample is chosen, so the editor previews the steps on it. */
@@ -112,7 +113,7 @@ export function newModel(): Model {
     saved: [],
     open: new Map(),
     erred: new Set(),
-    refused: null,
+    saveNamed: null,
     made: 0,
     sampled: false,
     paused: null,
@@ -575,22 +576,24 @@ const save: Move = {
   weight: (m) => (dirty(m) ? 3 : 0),
   run: async (j) => {
     const { page, model } = j;
-    const broken = brokenStep(model);
+    // The leader names the steps whose errors the last save did not have, telling errors apart by message alone.
+    const before = new Set([...stepErrors({ ...model, editing: model.saved }).values()].flat());
+    const named = [...stepErrors(model)]
+      .filter(([, messages]) => messages.some((m) => !before.has(m)))
+      .map(([id]) => id);
+    const broken = named[0] ?? null;
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     if (broken) {
-      // The leader keeps its saved pipeline, and the editor its unsaved steps.
+      // The save lands, and the leader names what does not compile.
       const alert = page.getByRole('alert');
       await expect(alert).toBeVisible();
       await alert.locator('..').getByRole('button', { name: 'Dismiss' }).click();
-      await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
-      model.refused = brokenSteps(model);
-      return `save, refused for ${broken}, which does not compile`;
     }
     await expect(page.getByText('Saved.')).toBeVisible();
     model.saved = clone(model.editing);
-    model.refused = null;
+    model.saveNamed = broken ? named : null;
     await expect.poll(() => savedSteps(j.api)).toEqual(model.saved);
-    return 'save';
+    return broken ? `save, which names ${broken}, which does not compile` : 'save';
   },
 };
 
@@ -617,7 +620,7 @@ const reload: Move = {
     j.model.editing = clone(j.model.saved);
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.refused = null;
+    j.model.saveNamed = null;
     return 'reload';
   },
 };
@@ -632,7 +635,7 @@ const leaveAndReturn: Move = {
     // The editor mounts anew, on the sample it last ran over, and its pause was its own.
     j.model.paused = null;
     j.model.erred.clear();
-    j.model.refused = null;
+    j.model.saveNamed = null;
     return 'leave the editor and come back';
   },
 };
@@ -831,17 +834,19 @@ function ranBy(steps: StepModel[], id: string, including: boolean): Set<string> 
   return null;
 }
 
-/** The steps that do not compile, by id, in the editor's order:
- * - a Remove or a Rename that names a field nothing before it makes. The fields it can name are `_raw` and those a
- *   Call before it makes, unless a Rename at the top has taken them since (one inside an if clears them on its rows
- *   and keeps them); the model counts none of an Eval's, a Rename's or a Lookup's, because `pickFields` never names
- *   one;
+/** The steps that do not compile, by id, in the editor's order, each with the messages the leader gives it, as far
+ * as they tell one error from another:
+ * - a Remove or a Rename that names a field nothing before it makes, and no Call in the same if makes, one message
+ *   for each field. The fields it can name are `_raw` and those a Call before it makes, unless a Rename at the top
+ *   has taken them since (one inside an if clears them on its rows and keeps them); the model counts none of an
+ *   Eval's, a Rename's or a Lookup's, because `pickFields` never names one. A Rename's target then has no type, a
+ *   message of its own;
  * - an Unroll inside an if, which compiles only at the top, or one whose array no Call at the top has made since the
  *   last Unroll of it at the top, which leaves an element there. */
-function brokenSteps(model: Model): string[] {
+function stepErrors(model: Model): Map<string, string[]> {
   const all = flat(model.editing);
   const top = new Set(model.editing.map((s) => s.id));
-  const broken: string[] = [];
+  const broken = new Map<string, string[]>();
   for (const s of all) {
     if (!(s.type === 'remove' || s.type === 'unroll' || s.type === 'rename') || s.disabled)
       continue;
@@ -851,13 +856,22 @@ function brokenSteps(model: Model): string[] {
       const last = before.findLast(
         (c) =>
           (c.type === 'call' && c.pipeline === ARRAY_CALLEE) ||
-          (c.type === 'unroll' && top.has(c.id)),
+          // An Unroll that did not compile binds nothing.
+          (c.type === 'unroll' && top.has(c.id) && !broken.has(c.id)),
       );
-      if (!top.has(s.id) || last?.type !== 'call' || !top.has(last.id)) broken.push(s.id);
+      if (!top.has(s.id)) broken.set(s.id, ['an unroll inside an if']);
+      // Not the leader's text: a key that changes with the inputs the leader's message changes with.
+      else if (last?.type !== 'call' || !top.has(last.id))
+        broken.set(s.id, [`unroll ${s.field} after ${last?.type ?? 'nothing'}`]);
       continue;
     }
+    // An if declares every name a step in it writes ahead of it, so a step inside reads one null before it is
+    // written there.
+    const construct = model.editing.find((t) => t.type === 'if' && flat([t]).includes(s));
+    const ahead = flat(construct ? [construct] : []);
     const made = (f: string) => {
       const root = f.split('.')[0];
+      if (ahead.some((c) => c.type === 'call' && !c.disabled && c.pipeline === root)) return true;
       const last = before.findLast(
         (c) =>
           (c.type === 'call' && c.pipeline === root) ||
@@ -865,23 +879,35 @@ function brokenSteps(model: Model): string[] {
       );
       return f === '_raw' || last?.type === 'call';
     };
-    if (!(s.type === 'rename' ? made(s.from) : s.fields.every(made))) broken.push(s.id);
+    if (s.type === 'rename') {
+      if (!made(s.from)) broken.set(s.id, [`${s.from} is not a field`, `${s.to} has no type`]);
+    } else {
+      const unmade = s.fields.filter((f) => !made(f));
+      if (unmade.length)
+        broken.set(
+          s.id,
+          unmade.map((f) => `${f} is not a field`),
+        );
+    }
   }
   return broken;
 }
+
+/** The steps that do not compile, by id, in the editor's order. */
+const brokenSteps = (model: Model): string[] => [...stepErrors(model).keys()];
 
 const brokenStep = (model: Model): string | null => brokenSteps(model)[0] ?? null;
 
 /** The moves that bring the steps' errors anew without changing the steps. */
 const RERUN = new Set(['save', 'discard', 'reload', 'leave-and-return', 'choose-sample']);
 
-/** Notes the cards errors open: each step a standing refused save named, or else each that does not compile, whose
+/** Notes the cards errors open: each step the standing save named, or else each that does not compile, whose
  * error opens its card again each time the errors come anew. They come after a move that changed the steps, from
- * `before`, and after one that brings the preview's answer anew, which a refused save's stand in for. */
+ * `before`, and after one that brings the preview's answer anew, which the errors a save named stand in for. */
 export function noteErrors(model: Model, move: string, before: string) {
   const changed = JSON.stringify(model.editing) !== before;
-  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.refused))) return;
-  for (const id of model.refused ?? brokenSteps(model)) model.erred.add(id);
+  if (!changed && !(RERUN.has(move) && (move === 'save' || !model.saveNamed))) return;
+  for (const id of model.saveNamed ?? brokenSteps(model)) model.erred.add(id);
 }
 
 /** The step the records are paused after: the one ◎ chose, unless a step that does not compile runs by then, and
@@ -979,10 +1005,10 @@ export async function strayCards(page: Page): Promise<string[]> {
   });
 }
 
-/** What the Paused chip says, or null where there is none. */
+/** What the Paused chip says, or null where there is none. One read, because the chip can go between a count and a read. */
 export async function pauseOnScreen(page: Page): Promise<string | null> {
-  const chip = page.getByText(/^◉/);
-  return (await chip.count()) ? (await chip.first().textContent())!.trim() : null;
+  const [text] = await page.getByText(/^◉/).allTextContents();
+  return text?.trim() ?? null;
 }
 
 /** The steps on screen, read from the editor's cards. */

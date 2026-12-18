@@ -35,7 +35,7 @@
     sits between a pipeline and what reads its records.
   </p>
   <WorkflowDiagram kind="schemas" />
-  <p>A pipeline names the schemas it produces. A destination may name the schemas it accepts.</p>
+  <p>A pipeline names the schemas it produces.</p>
 
   <h2 id="why">What schemas get you</h2>
   <ul>
@@ -49,10 +49,6 @@
     </li>
     <li>
       <strong>Reviewers see it too.</strong> A change lists the pipelines that no longer fit their schemas.
-    </li>
-    <li>
-      <strong>Destinations get what they take.</strong> A destination that accepts some schemas flags
-      a route that sends it others.
     </li>
     <li>
       <strong>If you send to Elasticsearch, it gets the right types.</strong> The exported mapping
@@ -202,18 +198,6 @@
     alt="The logins pipeline produces Login. A sample run shows one schema finding, and activity_id as a missing column required by Login."
     caption="The pipeline produces Login. Its rows lack activity_id, which Login requires."
   />
-  <p>
-    A destination can name the schemas it accepts. Open the destination and add them under
-    <strong>accepts</strong>. A route whose pipeline produces none of them is a finding. Leave it
-    empty to accept any pipeline.
-  </p>
-  <ProductScreenshot
-    source="schema-accepts"
-    height={1800}
-    crop={{ x: 510, y: 1267, width: 1300, height: 368 }}
-    alt="An Elasticsearch destination that accepts the login schema."
-    caption="This destination accepts Login. A route whose pipeline does not produce it is a finding."
-  />
 
   <h2 id="fields">Fill in a schema's fields</h2>
   <p>
@@ -253,9 +237,9 @@
   <ProductScreenshot
     source="schema-review"
     height={1800}
-    crop={{ x: 446, y: 410, width: 980, height: 700 }}
-    alt="A change's Schemas tab with two findings for the logins pipeline, and a field Login recommends."
-    caption="Two findings in review: fields Login requires, and a destination that accepts Audit. After them, a field Login recommends."
+    crop={{ x: 446, y: 410, width: 980, height: 520 }}
+    alt="A change's Schemas tab with a finding for the logins pipeline, and a field Login recommends."
+    caption="A finding in review: fields Login requires. Below it, a field Login recommends."
   />
 
   <h2 id="export">Export an Elasticsearch mapping</h2>

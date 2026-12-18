@@ -350,18 +350,17 @@ destination is back, so it is a warning where the other two are failures.
 A source reading fewer records than it normally does warns, and one reading more
 raises info. Its records are judged at four widths, the last 5 minutes, 30 minutes,
 6 hours and 24 hours, and at a fifth, the gap. At each of the four, the usual
-window is the same window near the same time of day on the newest seven days of
-the source's kind that have one, within the last four weeks; a source whose
-weekdays do not differ has one kind. A time of day with fewer than three such
-days has no usual window and is not judged there. The range is the usual window
-scaled by how far that width's learned windows strayed from theirs, a week of
-them for the short widths and four weeks for the long, and widened by the
-source's preset. A width judges a source only where its usual window holds ten
-records, so a busy source is judged at every width and a sparse one at the long
-ones. The gap judges every source that has been watched four weeks and has had a
-quiet spell, whatever its widths do: how long the source has gone without a record,
-against half again the longest quiet spell it made in the past year, or, until a
-year has been watched, the longest so far plus what a year would likely add. A
+window is the same window near the same time of day on recent days of the
+source's kind; a source whose weekdays do not differ has one kind. A time of day
+with too few such days has no usual window and is not judged there. The range is
+the usual window scaled by how far that width's learned windows strayed from
+theirs, and widened by the source's preset. A width judges a source only where
+its usual window holds enough records, so a busy source is judged at every width
+and a sparse one at the long ones. The gap judges every source that has been
+watched long enough and has had a quiet spell, whatever its widths do: how long
+the source has gone without a record, against the longest quiet spell it made in
+the past year, lengthened while it has been watched less than a year, with a
+margin above it so a longer spell can still be learned. A
 source too sparse for any width is judged by the gap alone. A source warns once
 some width reads below its range for as many readings in a row as its preset
 requires, or once its silence passes that limit, and the warning holds until
@@ -444,9 +443,7 @@ field of the source's records, such as a firewall's name, or of its stream key
 (Observability, Streams). The leader sums what workers count in each five-minute
 bucket and writes the bucket once it ends, into a day row for each field and
 each value: the buckets the field was counted in, the buckets the value held a
-record in, and for a watched sender the records it held in each. A bucket's count of
-records takes one to three bytes of the day row, so four weeks of one sender's records
-take 10 to 30 kilobytes.
+record in, and for a watched sender the records it held in each.
 
 ```mermaid
 flowchart LR
@@ -508,9 +505,9 @@ flowchart TD
     stores --> serve[serve]
     serve --> fetch{a worker fetches}
     fetch -->|one major release, or one commit| load{it loads the commit}
-    fetch -->|anything else| keep[refused: it keeps running what it has, and the leader raises WorkerOnAnotherBuild]
+    fetch -->|anything else| keep[refused: it keeps running what it has, and the leader raises On another build]
     load -->|yes| deploy[it takes the deployment]
-    load -->|no: something newer than it knows| hold[it keeps running what it has, and the leader raises WorkerNotDeployingItsTarget]
+    load -->|no: something newer than it knows| hold[it keeps running what it has, and the leader raises Not deploying its target]
     newer[a store a newer build broke] --> refuse[the leader refuses to start, and says why]
 ```
 

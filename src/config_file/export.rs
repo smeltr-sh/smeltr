@@ -91,9 +91,7 @@ pub fn export(
     };
     // The pipeline asked for first: it is what the export is of, and the rest are what it calls.
     file.pipelines.sort_by_key(|p| p.id != pipeline);
-    let schemas: BTreeSet<&String> = (file.pipelines.iter().flat_map(|p| &p.produces))
-        .chain(file.destinations.iter().flat_map(|d| &d.accepts))
-        .collect();
+    let schemas: BTreeSet<&String> = file.pipelines.iter().flat_map(|p| &p.produces).collect();
     file.schemas = (merged.schemas.iter())
         .filter(|s| schemas.contains(&s.id))
         .cloned()

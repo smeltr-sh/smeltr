@@ -15,6 +15,7 @@ use crate::core::tally::TagCounts;
 use crate::core::variant::{self, Encoded, EncodedBuf, Value};
 use crate::format::typed::Failed;
 use crate::ops::timeparse::{is_epoch_count, reads_as_time};
+use crate::plan::config::TimeSource;
 
 /// One parsed value. `Str` borrows from the input when the scanner found nothing to unescape.
 ///
@@ -263,8 +264,14 @@ pub fn decode(v: Encoded<'_>) -> Option<Tag<'_>> {
 }
 
 /// A variant column decoded to `ty` by the declared-type table (`typed::TypedBuilder`): each row that does not fit is
-/// null and returned. A time read with no year takes it from `now`.
-pub(crate) fn decode_column(col: &Column, ty: &DataType, now: i64, pool: &mut BufferPool) -> (Column, Vec<Failed>) {
+/// null and returned. Its datetimes read as `time` says, and one read with no year takes its year from `now`.
+pub(crate) fn decode_column(
+    col: &Column,
+    ty: &DataType,
+    time: Option<&TimeSource>,
+    now: i64,
+    pool: &mut BufferPool,
+) -> (Column, Vec<Failed>) {
     use crate::core::column::Scalar;
     use crate::format::typed::Cell;
     let rows = col.len();
@@ -278,7 +285,7 @@ pub(crate) fn decode_column(col: &Column, ty: &DataType, now: i64, pool: &mut Bu
         (None, Some(v)) if v.validity.is_valid(row) => Some(Cell::Variant(v.get(row))),
         _ => None,
     });
-    crate::format::typed::build(values, rows, ty, now, pool)
+    crate::format::typed::build(values, rows, ty, time, now, pool)
 }
 
 /// Any column as a variant column: each row's value, of its own type. A struct's null field is no key.
@@ -572,7 +579,7 @@ mod tests {
             None,
         ];
         let col = encode_column(&values, &mut pool);
-        let (out, failed) = decode_column(&col, &DataType::I64, 0, &mut pool);
+        let (out, failed) = decode_column(&col, &DataType::I64, None, 0, &mut pool);
         assert_eq!(
             failed,
             vec![(2, Some("\"nope\"".into()))],

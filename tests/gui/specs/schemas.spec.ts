@@ -1,5 +1,5 @@
 // Schemas: a bundle's schemas opened and searched by field, added from the release of ECS or OCSF the leader carries,
-// from an OpenTelemetry signal's records, from a standard's file (ECS, OCSF, a CSV of fields, JSON Schema) or by an importer pipeline, a pipeline's Produces and a destination's accepts, and what review finds
+// from an OpenTelemetry signal's records, from a standard's file (ECS, OCSF, a CSV of fields, JSON Schema) or by an importer pipeline, a pipeline's Produces, and what review finds
 // where rows do not fit.
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { pasted } from '../samples';
@@ -426,53 +426,6 @@ test("a pipeline's Produces is saved with it, and the editor says what its rows 
   expect(saved.pipeline.produces).toEqual(['login']);
 });
 
-test("a destination's accepts is saved with it", async ({ admin, leader, api }) => {
-  await declare(api);
-  await goto(admin, leader, '#/build/destinations');
-  await admin.getByRole('button', { name: '+ Add destination' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
-  await dialog.getByRole('textbox', { name: 'id', exact: true }).fill('search');
-  await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
-  await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
-  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(dialog).toBeHidden();
-  await admin.getByRole('combobox', { name: 'Add a schema it accepts' }).selectOption('audit');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
-
-  const saved = await api.get(`${SHARED}${ON}`);
-  expect(saved.config.destinations[0].accepts).toEqual(['audit']);
-});
-
-test('a destination makes a schema it accepts from its accepts, and the page saves after it', async ({
-  admin,
-  leader,
-  api,
-}) => {
-  await api.put(`${SHARED}/destinations${ON}`, [
-    { id: 'search', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'logs' },
-  ]);
-  await goto(admin, leader, '#/build/destinations');
-  await admin
-    .getByRole('button', { name: /search/ })
-    .first()
-    .click();
-  await admin.getByRole('button', { name: 'Add a schema it accepts' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'ECS', exact: true }).click();
-  await dialog.getByLabel('id', { exact: true }).fill('ecs');
-  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(dialog).toBeHidden({ timeout: 30_000 });
-  await expect(admin.getByRole('link', { name: 'ecs', exact: true })).toBeVisible();
-  await shoot(admin, 'schema-pick-destination');
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
-  const saved = (await api.get(`${SHARED}${ON}`)).config;
-  expect(saved.schemas.map((s: { id: string }) => s.id)).toEqual(['ecs']);
-  expect(saved.destinations[0].accepts).toEqual(['ecs']);
-});
-
 /** Access-log lines, which a new pipeline is proposed a Grok parser for. */
 const ACCESS_LOG = [
   '203.0.113.7 - - [14/Nov/2026:21:02:11 -0500] "GET /index.html HTTP/1.1" 200 5120 "-" "Mozilla/5.0"',
@@ -528,32 +481,6 @@ test("a new route's pipeline makes the schema it produces from Produces, which s
   await expect(admin.getByText('http.response.status_code: i64')).toBeVisible({ timeout: 15_000 });
 });
 
-test("a new route's pipeline starts producing what the route's destinations accept", async ({
-  admin,
-  leader,
-  api,
-}) => {
-  await declare(api);
-  await api.put(`${SHARED}/destinations${ON}`, [
-    {
-      id: 'search',
-      type: 'elasticsearch',
-      url: 'http://127.0.0.1:9',
-      defaultIndex: 'logs',
-      accepts: ['login'],
-    },
-  ]);
-  await makePipeline(admin, leader, api, '#/build/pipelines/new?source=web&to=search');
-  const produces = admin.locator('.produces');
-  await expect(produces.getByRole('link', { name: 'login' })).toBeVisible();
-  // With schemas left to choose, making one is the picker's last choice.
-  await expect(
-    produces.getByRole('combobox', { name: 'Add a schema it produces' }).getByRole('option'),
-  ).toHaveText(['+ add schema', 'audit', '+ New schema…']);
-  await expect(produces.getByRole('status')).toContainText('schema finding', { timeout: 15_000 });
-  await shoot(admin, 'schema-pick-accepted');
-});
-
 // A proposed CSV column is typed from the sample, unless a schema the pipeline produces types it otherwise.
 test("a new pipeline's CSV columns take a produced schema's types over the sample's", async ({
   admin,
@@ -566,20 +493,13 @@ test("a new pipeline's CSV columns take a produced schema's types over the sampl
   await api.put(`${SHARED}/sources${ON}`, [
     { id: 'web', type: 'socketReceiver', framing: 'syslog', port: 6514, allowFrom: ['10.0.0.0/8'] },
   ]);
-  await api.put(`${SHARED}/destinations${ON}`, [
-    {
-      id: 'search',
-      type: 'elasticsearch',
-      url: 'http://127.0.0.1:9',
-      defaultIndex: 'logs',
-      accepts: ['tally'],
-    },
-  ]);
-  await goto(admin, leader, '#/build/pipelines/new?source=web&to=search');
+  await goto(admin, leader, '#/build/pipelines/new?source=web');
   // The dialog grows when its targets arrive, which would move Cancel from under the click.
   await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
   await admin.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
-  await expect(admin.locator('.produces').getByRole('link', { name: 'tally' })).toBeVisible();
+  const produces = admin.locator('.produces');
+  await produces.getByRole('combobox', { name: 'Add a schema it produces' }).selectOption('tally');
+  await expect(produces.getByRole('link', { name: 'tally' })).toBeVisible();
   await admin.getByRole('button', { name: 'Choose a sample' }).click();
   await admin.getByRole('button', { name: 'Add sample' }).click();
   const form = admin.getByRole('dialog');
@@ -699,7 +619,7 @@ test('a schema is imported by a pipeline of the bundle run over an uploaded file
 });
 
 /** On `branch`, in group `default`: a pipeline producing `login` that writes nothing, routed from a metrics source
- * to a destination that accepts only `audit`. */
+ * to a destination. */
 async function arrangeMisfit(api: Api, branch: string) {
   const on = `?branch=${branch}`;
   const DEFAULT = '/api/areas/default';
@@ -717,7 +637,6 @@ async function arrangeMisfit(api: Api, branch: string) {
       type: 'elasticsearch',
       url: 'http://127.0.0.1:9',
       defaultIndex: 'logs',
-      accepts: ['audit'],
     },
   ]);
   await api.put(`${DEFAULT}/routes${on}`, [
@@ -1153,21 +1072,18 @@ test('review lists where the rows do not fit a schema, and the dock counts them 
   await api.openChange('logins', 'Logins as Login');
   await goto(admin, leader, '#/changes/review/logins');
 
-  await expect(admin.getByText('2 schema findings')).toBeVisible({ timeout: 15_000 });
+  await expect(admin.getByText('1 schema finding')).toBeVisible({ timeout: 15_000 });
   await admin.getByRole('tab', { name: /^Schemas/ }).click();
   const panel = admin.getByRole('tabpanel');
   await expect(panel.getByRole('link', { name: 'logins' })).toBeVisible();
   await expect(
     panel.getByText('Login requires activity_id, time and user; the rows lack them.'),
   ).toBeVisible();
-  await expect(
-    panel.getByText('Pipeline logins produces no schema that destination search accepts (Audit).'),
-  ).toBeVisible();
   // A recommended field the rows lack is told after the findings, and not counted with them.
   await expect(
     panel.locator('li').last().getByText('Login recommends src_endpoint; the rows lack it.'),
   ).toBeVisible();
-  await expect(admin.getByRole('tab', { name: /^Schemas/ })).toHaveText(/Schemas\s*2$/);
+  await expect(admin.getByRole('tab', { name: /^Schemas/ })).toHaveText(/Schemas\s*1$/);
   await expect(admin.getByRole('button', { name: 'Approve & deploy' })).toBeEnabled();
   await admin.screenshot({ path: 'results/schemas-review.png' });
 
@@ -1210,10 +1126,6 @@ test("review's pipeline card shows its schema findings, each under the step that
   await expect(
     below.getByText('Login requires activity_id and user; the rows lack them.'),
   ).toBeVisible();
-  await expect(
-    below.getByText('Pipeline logins produces no schema that destination search accepts (Audit).'),
-  ).toBeVisible();
-  await expect(step.getByText('Pipeline logins produces no schema')).toHaveCount(0);
   await expect(card.getByText('Login recommends src_endpoint; the rows lack it.')).toBeVisible();
   await card.scrollIntoViewIfNeeded();
   await admin.screenshot({ path: 'results/schemas-review-card.png' });

@@ -1,5 +1,5 @@
 //! Generated cases against the Iceberg destination, through Apache Iceberg's own REST fixture keeping its tables in
-//! LocalStack's S3, as `just live-up` runs them.
+//! SeaweedFS's S3, as `just live-up` runs SeaweedFS.
 //!
 //! Each seed draws a record, a partitioning, a namespace and table name, the file settings and the batches, and maybe
 //! a table an earlier record made. One or two destinations write the batches at once, so their commits race at the
@@ -11,8 +11,8 @@
 //! - every live data file in the bucket, and every data file in the bucket live;
 //! - a current snapshot whose summary counts every row.
 //!
-//! Point it at `ICEBERG_TEST_CATALOG` and `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
-//! rather than skips.
+//! Point it at `ICEBERG_TEST_CATALOG` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! fails rather than skips.
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -425,11 +425,11 @@ fn live_generated_tables_hold_every_row_once() {
     let Some(catalog) = live::iceberg(name) else {
         return;
     };
-    let Some(s3) = live::s3(name) else {
+    let Some(s3) = live::seaweedfs(name) else {
         return;
     };
-    // The fixture keeps its warehouse in a bucket it does not make. LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    // The fixture does not make its warehouse bucket.
+    live::bucket(&s3, BUCKET);
     let mut expected: Vec<String> = COLUMNS.iter().map(|(n, _)| format!("column {n}")).collect();
     expected.extend(NAMES.iter().map(|n| format!("table {n}")));
     expected.extend(COMPRESSIONS.iter().map(|(_, c)| format!("compression {c}")));
@@ -527,7 +527,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         namespace: namespace.clone(),
         table: case.table.clone(),
         partition_by: case.partition_by.clone(),
-        // The fixture vends LocalStack's address on its own network.
+        // The fixture gives clients SeaweedFS's address as seen from the fixture's own network.
         storage: Some(S3Access {
             region: Some("us-east-1".to_string()),
             endpoint: Some(s3.to_string()),
@@ -565,10 +565,6 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
     if case.earlier.is_none() {
-        let records = smeltr::io::settings::Records::from([(
-            smeltr::io::RecordOf::Route(0),
-            harness::record(&plan(&case.columns)),
-        )]);
         let uncreated = IcebergDestinationConfig {
             changes: TableChanges {
                 auto_create: false,
@@ -576,16 +572,14 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             },
             ..config.clone()
         };
-        let refused = smeltr::io::build_destination(
-            &crate::harness::destination(DestinationKind::Iceberg(uncreated)),
-            &crate::harness::queue_account(),
-            metrics.clone(),
-            &secrets,
-            Some(&records),
-        )
-        .err()
-        .expect("a missing table is refused with auto-create off");
-        assert!(refused.to_string().contains("`auto-create` is off"), "{refused}");
+        let (d, plan) = build(&uncreated, &case.columns);
+        let rows = handed(&plan, has_tags(&case.columns), &case.writers[0][0]);
+        d.prepare(&rows).expect("prepared");
+        let refused = d.send(0, &rows).expect("answered");
+        assert!(
+            refused.len() == rows.len() && refused.iter().all(|r| r.reason.contains("`auto-create` is off")),
+            "a missing table is refused with auto-create off: {refused:?}"
+        );
     }
     if let Some((columns, batch)) = &case.earlier {
         let unpartitioned = IcebergDestinationConfig {
@@ -668,19 +662,8 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
         }
     };
     for batch in batches {
-        let texts: Vec<String> = batch.rows.iter().map(|r| row_json(r, tags)).collect();
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let chunk = harness::cut(plan, &texts);
-        let rows: Vec<OwnedRecord> = (0..texts.len() as u32)
-            .map(|row| OwnedRecord {
-                payload: smeltr::plan::config::Payload::Record,
-                columns: Some(Columns {
-                    chunk: chunk.clone(),
-                    row,
-                }),
-                ..OwnedRecord::default()
-            })
-            .collect();
+        let rows = handed(plan, tags, batch);
+        d.prepare(&rows).expect("opened");
         let refused = d.send(batch.id, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
         waiting.insert(batch.id);
@@ -692,6 +675,24 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
         waiting.is_empty().then_some(())
     })
     .unwrap_or_else(|late| panic!("{late}: batches {waiting:?} have not"));
+}
+
+/// `batch`'s rows as egress hands them over, each of the one route's record type.
+fn handed(plan: &smeltr::plan::compile::Plan, tags: bool, batch: &Batch) -> Vec<OwnedRecord> {
+    let texts: Vec<String> = batch.rows.iter().map(|r| row_json(r, tags)).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let chunk = harness::cut(plan, &texts);
+    (0..texts.len() as u32)
+        .map(|row| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..OwnedRecord::default()
+        })
+        .collect()
 }
 
 /// The value at `path` of `row` in a Parquet file's batch. A column the file has not is null.
@@ -840,7 +841,8 @@ fn verify(
     seen
 }
 
-/// `key`'s URL. Every byte past the unreserved is escaped: LocalStack reads a `+` in a path as a space.
+/// `key`'s URL. Every byte outside the unreserved set is escaped, because an S3 server may read a `+` in a path as a
+/// space.
 fn object_url(s3: &str, key: &str) -> String {
     format!("{s3}/{BUCKET}/{}", escaped(key, b"/"))
 }

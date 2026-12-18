@@ -286,7 +286,7 @@ describe('DemoLeader', () => {
       return new Response(JSON.stringify({ ok: true, errors: [] }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    const schemas = ['made', 'accepted', 'own', 'other'].map((id) => ({ id, fields: [] }));
+    const schemas = ['made', 'own', 'other'].map((id) => ({ id, fields: [] }));
     await leader.answer(
       'PUT',
       at('/api/areas/network/schemas?branch=mine'),
@@ -295,7 +295,6 @@ describe('DemoLeader', () => {
     const editors = { id: 'own', fields: [{ field: 'x' }] };
     const config = {
       pipelines: [{ id: 'p', name: 'p', steps: [], produces: ['made', 'own'] }],
-      destinations: [{ id: 'd', accepts: ['accepted'] }],
       schemas: [editors],
     };
     await leader.answer(
@@ -303,7 +302,51 @@ describe('DemoLeader', () => {
       at('/api/areas/network/preview/pipeline?branch=mine'),
       JSON.stringify({ config: JSON.stringify(config), pipeline: 'p', sample: null }),
     );
-    expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0], schemas[1]]);
+    expect(asked.at(-1)!.group.schemas).toEqual([editors, schemas[0]]);
+  });
+
+  it('narrows the recorded logs by every filter the leader takes', async () => {
+    const r = recording();
+    const row = (id: number, level: string, workerId: string, type: string, message: string) => ({
+      id,
+      atMillis: RECORDED - id,
+      workerId,
+      group: workerId === 'w1' ? 'network' : 'apps',
+      level,
+      class: 'sources',
+      type,
+      service: 'kafka',
+      message,
+      fields: [['destination', { kind: 'str', value: id === 2 ? 'iceberg-1' : 'files-1' }]],
+    });
+    r.answers['/api/logs?limit=200'] = config({
+      rows: [
+        row(3, 'error', 'w1', 'failed', 'broker down'),
+        row(2, 'warn', 'w2', 'cleared', 'broker back'),
+        row(1, 'info', 'w1', 'subscribed', 'joined'),
+      ],
+      nextBefore: 0,
+    });
+    const leader = demoLeader(r, () => RECORDED);
+    const ids = async (query: string) => {
+      const read = await leader.answer('GET', at(`/api/logs?limit=200${query}`), null);
+      const body = read.body as { rows: { id: number }[]; nextBefore: number | null };
+      expect(body.nextBefore).toBeNull();
+      return body.rows.map((row) => row.id);
+    };
+    expect(await ids('')).toEqual([3, 2, 1]);
+    expect(await ids('&level=error,warn')).toEqual([3, 2]);
+    expect(await ids('&worker=w1')).toEqual([3, 1]);
+    expect(await ids('&group=apps')).toEqual([2]);
+    expect(await ids('&service=files')).toEqual([]);
+    expect(await ids('&type=ear')).toEqual([2]);
+    expect(await ids('&type=ear&typeExact=true')).toEqual([]);
+    expect(await ids('&q=broker')).toEqual([3, 2]);
+    expect(await ids('&q=BROKER')).toEqual([3, 2]);
+    expect(await ids(`&sinceMillis=${RECORDED - 2}`)).toEqual([2, 1]);
+    expect(await ids(`&untilMillis=${RECORDED - 3}`)).toEqual([3]);
+    expect(await ids('&destination=iceberg-1')).toEqual([2]);
+    expect(await ids('&source=iceberg-1')).toEqual([]);
   });
 
   it("runs a scope's tests in the service with its bundle, samples and tests", async () => {

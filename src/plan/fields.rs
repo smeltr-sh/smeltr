@@ -704,10 +704,11 @@ pub enum Placement {
     Topic,
     Index,
     Prefix,
+    Table,
 }
 
 impl Placement {
-    pub const ALL: [Placement; 3] = [Placement::Topic, Placement::Index, Placement::Prefix];
+    pub const ALL: [Placement; 4] = [Placement::Topic, Placement::Index, Placement::Prefix, Placement::Table];
 
     /// Its name under `__destination`.
     pub(crate) fn name(self) -> &'static str {
@@ -715,6 +716,7 @@ impl Placement {
             Placement::Topic => "topic",
             Placement::Index => "index",
             Placement::Prefix => "prefix",
+            Placement::Table => "table",
         }
     }
 
@@ -724,6 +726,7 @@ impl Placement {
             Placement::Topic => "__destination.topic",
             Placement::Index => "__destination.index",
             Placement::Prefix => "__destination.prefix",
+            Placement::Table => "__destination.table",
         }
     }
 }

@@ -1,7 +1,7 @@
 // Schemas as the GUI shows them: who uses a schema, a search over their fields, and a schema handed over as a file.
 
 import { fileStem } from './download';
-import type { DestinationDto, ExportFormat, PipelineDto, Requirement, SchemaDto } from './api';
+import type { ExportFormat, PipelineDto, Requirement, SchemaDto } from './api';
 
 /** A field's requirements, in order: what a schema asks of a row, and OCSF's levels. */
 export const REQUIREMENTS: Requirement[] = ['required', 'recommended', 'optional'];
@@ -16,42 +16,18 @@ export const REQUIREMENT_MARK: Record<Requirement, string> = {
 /** The recommended fields a list names before a button shows the rest, so a standard's long list stays short. */
 export const RECOMMENDED_NAMED = 5;
 
-/** The schemas destinations `to` accept, each once, in the order they name them. */
-export function acceptedBy(
-  to: string[],
-  destinations: Pick<DestinationDto, 'id' | 'accepts'>[],
-): string[] {
-  return [
-    ...new Set(destinations.filter((d) => to.includes(d.id)).flatMap((d) => d.accepts ?? [])),
-  ];
-}
-
-/** One object naming a schema: a pipeline producing it, or a destination accepting it. */
-export type User = { kind: 'pipeline' | 'destination'; id: string };
-
-/** Each schema id the pipelines produce and the destinations accept, with what names it, pipelines first. */
-export function usersOf(
+/** Each schema id the pipelines produce, with the ids of the pipelines that produce it. */
+export function producersOf(
   pipelines: Pick<PipelineDto, 'id' | 'produces'>[],
-  destinations: Pick<DestinationDto, 'id' | 'accepts'>[],
-): Map<string, User[]> {
-  const out = new Map<string, User[]>();
-  const add = (schema: string, user: User) => {
-    const list = out.get(schema);
-    if (!list) out.set(schema, [user]);
-    else if (!list.some((u) => u.kind === user.kind && u.id === user.id)) list.push(user);
-  };
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
   for (const p of pipelines)
-    for (const s of p.produces ?? []) add(s, { kind: 'pipeline', id: p.id });
-  for (const d of destinations)
-    for (const s of d.accepts ?? []) add(s, { kind: 'destination', id: d.id });
+    for (const s of p.produces ?? []) {
+      const list = out.get(s);
+      if (!list) out.set(s, [p.id]);
+      else if (!list.includes(p.id)) list.push(p.id);
+    }
   return out;
-}
-
-/** Where a user is edited. */
-export function userHash(user: User): string {
-  return user.kind === 'pipeline'
-    ? `#/build/pipelines/${encodeURIComponent(user.id)}`
-    : `#/build/destinations/${encodeURIComponent(user.id)}`;
 }
 
 /** How many matching fields a match names. */

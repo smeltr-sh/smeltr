@@ -208,10 +208,7 @@ pub fn export(req: &ExportRequest) -> Result<ExportedSchema, String> {
     let document = match req.format {
         ExportFormat::JsonSchema => json_schema::write(&schema),
         ExportFormat::Elasticsearch => {
-            let mapped = (schema.fields.iter())
-                .filter_map(|f| Some((f.keys(), f.elasticsearch.as_ref()?)))
-                .collect();
-            crate::io::elastic_mapping::mapping(&schema.record_type(), &mapped)
+            crate::io::elastic_mapping::mapping(&schema.record_type(), &crate::schema::mapped([&schema]))
         }
     };
     Ok(ExportedSchema { document })
@@ -291,9 +288,9 @@ pub fn from_rows(id: &str, title: &str, rows: &[crate::leader::preview::RowOut])
     })
 }
 
-/// What breaks a schema in `file`, a group's bundle merged with `shared/`: each pipeline's rows against the schemas it
-/// produces, and each destination's accepts against what reaches it. With `base`, only what `file` adds to what breaks
-/// there, field by field; a `base` that does not load takes nothing away. `Err` when `file` does not load.
+/// What breaks a schema in `file`, a group's bundle merged with `shared/`: each pipeline's rows against the schemas the
+/// pipeline produces. With `base`, only what `file` adds to what breaks there, field by field; a `base` that does not
+/// load takes nothing away. `Err` when `file` does not load.
 pub fn findings(
     file: crate::config_file::FileConfig,
     declared_at: &crate::config_file::DeclaredAt,

@@ -621,6 +621,8 @@ pub struct Answer {
     pub status: u16,
     pub head: String,
     pub body: String,
+    /// What failed the exchange, where the sender's write or read did: a timeout or a reset, apart from a close.
+    pub failed: Option<std::io::ErrorKind>,
 }
 
 /// `request` over a new connection to `at`, under TLS where `tls` says. A body larger than fits in the sockets'
@@ -665,22 +667,33 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
     };
     head.extend(b"Connection: close\r\n\r\n");
     let mut answer = Vec::new();
-    if stream.write_all(&head).is_ok() {
+    let mut failed = None;
+    // Notes the first write or read that failed, and answers whether `r` succeeded. A close is no failure: only
+    // `read_exact` meets it as `UnexpectedEof`.
+    let mut note = |r: std::io::Result<()>| {
+        let ok = r.is_ok();
+        failed = failed.or(r
+            .err()
+            .map(|e| e.kind())
+            .filter(|k| *k != std::io::ErrorKind::UnexpectedEof));
+        ok
+    };
+    if note(stream.write_all(&head)) {
         if expect {
             // The interim answer, or the final one given before the body is read.
             let mut byte = [0];
-            while !answer.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+            while !answer.ends_with(b"\r\n\r\n") && note(stream.read_exact(&mut byte)) {
                 answer.push(byte[0]);
             }
             if answer.starts_with(b"HTTP/1.1 100") {
                 answer.clear();
-                let _ = stream.write_all(&body);
+                note(stream.write_all(&body));
             }
         } else {
-            let _ = stream.write_all(&body);
+            note(stream.write_all(&body));
         }
-        let _ = stream.flush();
-        let _ = stream.read_to_end(&mut answer);
+        note(stream.flush());
+        note(stream.read_to_end(&mut answer).map(drop));
     }
     let answer = String::from_utf8_lossy(&answer).to_string();
     let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
@@ -688,5 +701,6 @@ pub fn http(mut stream: impl Read + Write, request: &Request) -> Answer {
         status: answer.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0),
         head: head.to_ascii_lowercase(),
         body: body.to_string(),
+        failed,
     }
 }

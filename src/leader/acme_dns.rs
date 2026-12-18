@@ -27,25 +27,11 @@ use super::acme::{Progress, Prover, Settings, Step};
 use super::secrets::Secret;
 
 /// Which provider publishes the records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[default]
     Cloudflare,
-}
-
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Cloudflare => "cloudflare",
-        }
-    }
-
-    pub(crate) fn parse(text: &str) -> Option<Kind> {
-        match text {
-            "cloudflare" => Some(Kind::Cloudflare),
-            _ => None,
-        }
-    }
 }
 
 /// A TXT record a provider published, with what it takes to remove it.
@@ -894,7 +880,7 @@ mod tests {
                         _ if query.query_type() != RecordType::TXT => {}
                         Some(texts) => {
                             for text in texts {
-                                let data = TXT::from_bytes(text.iter().map(|t| t.as_bytes()).collect());
+                                let data = TXT::try_new(text.iter().map(|t| t.as_bytes())).unwrap();
                                 answer.add_answer(Answer::from_rdata(
                                     Name::from_ascii(&name).unwrap(),
                                     60,

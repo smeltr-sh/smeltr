@@ -286,7 +286,7 @@ flowchart TD
 
 The budget is the worker's open-file limit, less what the worker keeps for
 everything else it holds open: its destinations, its files and its link to the
-leader (`io::connections::Budget`). A container runtime may give a process a soft
+leader. A container runtime may give a process a soft
 open-file limit below its hard one, so a worker raises its soft limit to its
 hard one when it starts. A receiver's own cap, `maxConnections`, is unset
 by default, so one receiver may take the whole budget.
@@ -296,7 +296,7 @@ address's connections. A connection is idle only while the receiver waits to
 read from it, so a receiver that has stopped reading because it cannot take
 more closes none for idleness, and an HTTP receiver closes none while it
 answers one of its requests. An HTTP receiver also closes a connection that has
-not sent a request's headers in a fixed time (`io::receiver::HEADER_READ`),
+not sent a request's headers in a fixed time,
 from connecting or from its last answer, as the leader does, so an idle HTTP/1
 connection is held no longer than that. By default there is no per-sender cap,
 because behind a balancer or NAT every sender comes from one address, and no
@@ -342,7 +342,11 @@ sealed in the leader's store and the bundle holds a name and a version. The
 version is exact: a deployment runs the version its bundle quotes or does not
 run, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
-back; an admin may ask whether a candidate matches, bounded and logged. The
+back; an admin may ask whether a candidate matches, bounded and logged. Each
+version keeps its format beside it -- text, a private key or a service
+account's key -- read from the value as it is stored, so a field offers only
+the secrets that fit it and listing them opens nothing. A value stored before
+its format was read fits every field. The
 secrets encryption key's default place is outside the data directory, so one
 backup cannot carry both. A key given another place belongs outside the data
 directory too; the leader does not check.
@@ -418,7 +422,7 @@ says. A connector naming the entry may present it from either side it is
 usable from, and a worker that could not present a new version refuses to
 restart onto it and keeps presenting the old one. A new version the leader
 stores itself, renewing an entry it keeps, is not checked this way; a worker
-refusing one is raised as WorkerNotDeployingItsTarget, naming why.
+refusing one is raised as Not deploying its target, naming why.
 
 A worker is sent the entry's chain with its key. Before it tears down what it
 runs, it refuses a certificate it could not present the way its bundle

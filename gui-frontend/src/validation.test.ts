@@ -45,6 +45,16 @@ describe('a save through a validation', () => {
     ]);
   });
 
+  it('places what a save that landed broke, as it places a refusal', async () => {
+    const v = new Validation('routes');
+    const res = await v.save(async () => ({
+      ok: true,
+      errors: [on('routes', 'r1', 'source', 'unknown source "gone"')],
+    }));
+    expect(res.ok).toBe(true);
+    expect(v.message('r1', 'source')).toBe('unknown source "gone"');
+  });
+
   it('starts each save clear', async () => {
     const v = new Validation('sources');
     await v.save(async () => refused(on('sources', 'k', 'brokers', 'no brokers')));

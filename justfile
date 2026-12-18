@@ -591,6 +591,7 @@ check-live: check-all live-tests
 [env("SPLUNK_TEST_API", "http://localhost:8089")]
 [env("SPLUNK_TEST_AUTH", "admin:smeltr-live-1")]
 [env("S3_TEST_ENDPOINT", "http://localhost:4566")]
+[env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
 [env("ICEBERG_TEST_CATALOG", "http://localhost:8181")]
 [env("SCHEMA_REGISTRY_TEST_URL", "http://localhost:8082/apis/ccompat/v7")]
 [env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
@@ -616,9 +617,10 @@ check-live: check-all live-tests
 [env("FLUENT_BIT_TEST_IMAGE", "fluent/fluent-bit:3.2.10")]
 [env("TELEMETRYGEN_TEST_IMAGE", "ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.135.0")]
 [env("SYSLOG_SENDER_TEST_IMAGE", "debian:bookworm-slim")]
-[env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:d0a9e379c0c588befb0e427db17ca9731751d281f32c6cb1a90a1277b680bdad")]
+[env("SOCKET_SENDER_TEST_IMAGE", "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7")]
 [env("S2S_FORWARDER_TEST_IMAGE", "splunk/universalforwarder:10.6.0.5@sha256:944fd52a8da3cb5709532a8d8e349732fdccaf6e09c165d1877be7c41f1c88e3")]
 [env("SMELTR_LIVE_TESTS", "required")]
+[env("SMELTR_NO_GUI", "1")]
 live-tests: live-up
     #!/usr/bin/env bash
     # Every line runs, whichever failed before it, so one failure hides no other; the recipe fails at the end.
@@ -754,14 +756,13 @@ thread-scaling:
 bench-log:
     bench/bench-log.sh
 
-# Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated, over
-# the link bench/network describes and over none. Needs a kernel with sch_netem; the services' containers are shaped
-# and kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, `CONNECTOR_ROWS` (1,000,000) sets
-# their size, `CONNECTOR_LINK=bare` runs only the bare link, `CONNECTOR_THREADS=1,2,4` runs each row on each
-# count of cores, a transform thread for each (1 when unset), `CONNECTOR_GZIP` gzips the files the object sources
-# read, `CONNECTOR_PIN=thread` keeps each transform thread alone on its core, and `CONNECTOR_PIN=off` pins nothing,
-# so every thread and service shares every core.
-[doc("Each source and destination timed alone through the worker, over a shaped link and a bare one.")]
+# Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated. The
+# services' containers are kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, and
+# `CONNECTOR_THREADS=2,4,8` runs each row once for each count of hardware threads, in whole cores (one core's when
+# unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
+# (none), `shaped` is the link bench/network describes (it needs a kernel with sch_netem), and `both` runs each row
+# once over each.
+[doc("Each source and destination timed alone through the worker.")]
 [group("dev")]
 [env("KAFKA_TEST_BROKERS", "localhost:19092")]
 [env("ES_TEST_URL", "http://localhost:9200")]
@@ -770,10 +771,9 @@ bench-log:
 [env("SPLUNK_TEST_ACK_TOKEN", "00000000-0000-0000-0000-00000000a0c4")]
 [env("SPLUNK_TEST_API", "http://localhost:8089")]
 [env("SPLUNK_TEST_AUTH", "admin:smeltr-live-1")]
-[env("S3_TEST_ENDPOINT", "http://localhost:4566")]
 [env("SEAWEEDFS_TEST_ENDPOINT", "http://localhost:8333")]
 [env("ICEBERG_TEST_CATALOG", "http://localhost:8181")]
-[env("GCS_TEST_ENDPOINT", "http://localhost:4443")]
+[env("GCS_TEST_ENDPOINT", "http://localhost:4444")]
 [env("AZURE_TEST_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1")]
 [env("AZURE_QUEUE_TEST_ENDPOINT", "http://127.0.0.1:10001/devstoreaccount1")]
 [env("PUBSUB_TEST_ENDPOINT", "http://127.0.0.1:8085")]
@@ -781,20 +781,32 @@ bench-log:
 [env("POSTGRES_TEST_HOST", "127.0.0.1:15432")]
 [env("MYSQL_TEST_HOST", "127.0.0.1:13306")]
 [env("MARIADB_TEST_HOST", "127.0.0.1:13307")]
+[env("EVENT_HUBS_TEST_BROKERS", "localhost:9092")]
+[env("OTEL_COLLECTOR_TEST_ENDPOINT", "http://localhost:4318")]
+[env("REMOTE_WRITE_TEST_URL", "http://localhost:9090/api/v1/write")]
 [env("SMELTR_LIVE_TESTS", "required")]
 [env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
 connector-speed: live-up
     cargo test --profile optimized --test connector-speed -- --ignored --exact speed --nocapture
 
+# `just connector-speed` at 2, 4, 8 and 16 hardware threads. A row fails when its records per thread-second differ by
+# more than 20% from the same connector's at its fewest threads, before the peer or the harness's cores saturate. 16
+# threads need 9 cores.
+[doc("Each source and destination checked to keep its records per thread-second as its threads grow.")]
+[group("dev")]
+connector-scaling:
+    CONNECTOR_THREADS=2,4,8,16 {{just_executable()}} connector-speed
+
 # Smeltr beside Logstash, Vector and NiFi: each engine in a container on the same cores and memory, fed the same
 # records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and
 # `ENGINE_TRANSPORTS` (http, kafka) pick by name,
 # `ENGINE_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (4,000,000) is how
-# many records the harness's Kafka ceiling and the S3 bucket each hold (a run reads a quarter more than its engine's last run delivered over its warm-up and 35 seconds), `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
+# many records the harness's Kafka ceiling and the S3 bucket each start with (a run reads a quarter more than its engine's last run delivered over its warm-up and 35 seconds), `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
 # memory.
 [doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
 [group("dev")]
-engine-speed:
+engine-speed: need-docker
+    docker compose -f tests/live/compose.live.yaml up -d --wait seaweedfs elasticmq objects
     cargo test --profile optimized --test connector-speed -- --ignored --exact engines::speed --nocapture
 
 # Build the benchmarks: they are `test = false` targets, which no check builds.

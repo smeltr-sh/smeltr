@@ -15,8 +15,9 @@
 //! ```
 //!
 //! Each commit carries this writer's transaction, its application a random id per destination start and its version
-//! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. Only tables in
-//! S3, or a store that speaks its API, are written.
+//! a count of its commits, so a commit whose answer was lost is found in the log and not made twice. A table is
+//! written in S3, or a store that speaks its API, in Google Cloud Storage or in Azure Blob Storage, as its location
+//! says.
 
 use crate::core::time::now_millis;
 use crate::sync::Mutex;
@@ -24,7 +25,6 @@ use std::sync::Arc;
 
 use ::parquet::file::metadata::ParquetMetaData;
 use arrow_schema::{Field, Schema as ArrowSchema};
-use object_store::Attributes;
 use serde_json::{Map, Value, json};
 
 use super::checkpoint;
@@ -35,15 +35,16 @@ use super::unity::UnityCatalog;
 use crate::core::column::DataType;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, Layout, Lost, MAX_CONFLICT_RETRIES,
-    ParquetFormat, Partition, Partitioner, Refused,
+    ParquetFormat, Partition, Partitioner, Refused, Reopen, Tables, Target, Writes,
 };
+use crate::io::objects::Location;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, one_record,
-    read, url_encode,
+    Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
+    url_encode,
 };
-use crate::io::vended::Vended;
+use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
 use crate::plan::config::OtherKeys;
@@ -84,9 +85,6 @@ const WRITER_FEATURES: [&str; 19] = [
 /// The domain that holds a row-tracking table's highest row id.
 const ROW_TRACKING: &str = "delta.rowTracking";
 
-/// The schemes of an S3 location.
-const S3_SCHEMES: [&str; 2] = ["s3", "s3a"];
-
 /// A string bound in a file's statistics is cut to this many characters, as Delta's own writer cuts it.
 const STRING_PREFIX: usize = 32;
 
@@ -96,9 +94,9 @@ const INDEXED_COLUMNS: usize = 32;
 /// What a null partition value reads as in a data file's path.
 const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// The destination `config` names. Its table is read, or created from the record when missing, and the record's new
-/// columns are added to it before any file is written. Err is transient: the bucket cannot be reached, or the table
-/// cannot take the record, which a restart asks again.
+/// Returns the destination `config` names, writing its default table and, through Unity Catalog, any other a row
+/// names, each opened when the first row for it arrives, for that row's record type. `Err` when Unity Catalog cannot
+/// be signed in to; a restart tries again.
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
@@ -106,27 +104,75 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
-    let (location, grant) = match &config.unity_catalog {
+    let runtime = objects::runtime()?;
+    // One sign-in for every table the destination opens.
+    let signed_in = config
+        .unity_catalog
+        .as_ref()
+        .map(|table| unity_catalog(d, table, secrets))
+        .transpose()?;
+    let default = config
+        .unity_catalog
+        .as_ref()
+        .map_or(&config.location, |unity| &unity.table);
+    let open = {
+        let (config, d, account, secrets, runtime) = (
+            config.clone(),
+            d.clone(),
+            account.clone(),
+            secrets.clone(),
+            runtime.clone(),
+        );
+        move |table: &str, record: &DataType| {
+            let config = DeltaDestinationConfig {
+                unity_catalog: config.unity_catalog.clone().map(|unity| UnityCatalogTable {
+                    table: table.to_string(),
+                    ..unity
+                }),
+                ..config.clone()
+            };
+            target(&config, &d, &account, record, &secrets, &runtime, signed_in.as_ref())
+        }
+    };
+    let tables = Tables {
+        default: default.clone(),
+        records: records.cloned().unwrap_or_default(),
+        open: Box::new(open),
+    };
+    let files = FileConfig::new(d, config.file_interval, config.in_flight);
+    Ok(FileDestination::new(
+        "delta",
+        &d.name,
+        files,
+        Writes::Tables(tables),
+        runtime,
+        account.clone(),
+    ))
+}
+
+/// The table `config` names, found through `signed_in` when Unity Catalog holds it. It is read, or created from
+/// `record` when missing, and the record's new columns are added to it before any file is written. A rejection is a
+/// table the destination cannot write as it is set up; any other error is transient.
+fn target(
+    config: &DeltaDestinationConfig,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
+    record: &DataType,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    signed_in: Option<&UnityCatalog>,
+) -> Result<Target, IoError> {
+    let (location, grant) = match config.unity_catalog.as_ref().zip(signed_in) {
         None => (config.location.clone(), None),
-        Some(table) => {
-            let (location, grant) = unity_table(d, table, secrets)
-                .map_err(|e| IoError::transient(format!("delta table {}: {e}", table.table)))?;
+        Some((table, signed_in)) => {
+            let (location, grant) = unity_table(signed_in.clone(), table)
+                .map_err(|e| e.prefixed(&format!("delta table {}", table.table)))?;
             (location, Some(grant))
         }
     };
-    let refused = |why: String| IoError::transient(format!("delta table {location}: {why}"));
-    let record = one_record(records).map_err(refused)?;
-    let root = Root::parse(&location).map_err(refused)?;
-    let runtime = objects::runtime()?;
-    let store = objects::s3_bucket(
-        &config.storage,
-        &root.bucket,
-        grant,
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        &runtime,
-    )?;
+    let refused = |why: String| IoError::rejected(format!("delta table {location}: {why}"));
+    let root = Location::parse(&location).map_err(refused)?;
+    let store = root.open(&config.storage, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
     let objects = objects::Objects {
         store: store.clone(),
         runtime: runtime.clone(),
@@ -142,37 +188,27 @@ pub(crate) fn destination(
         &config.other_keys,
         config.changes,
     )
-    .map_err(refused)?;
+    .map_err(|e| e.prefixed(&format!("delta table {location}")))?;
     // The protocol names no codec and no row group's size; a table names its files' size.
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
         .and_then(size_bytes)
         .unwrap_or(config.max_object_bytes);
     let committer = Arc::new(Mutex::new(committer));
-    let files = FileConfig {
-        layout: layout(&committer, record, config).map_err(refused)?,
-        reopen: Some(Box::new({
-            let (table, record, config) = (committer.clone(), record.clone(), config.clone());
-            move || {
-                table.lock().reopen(&config.partition_by)?;
-                layout(&table, &record, &config)
-            }
-        })),
-        commit_interval: config.file_interval,
-        max_file_bytes: file_bytes,
-        take_bytes: ROW_GROUP_BYTES,
-        stall_after: d.stall_after,
-        attributes: Attributes::new(),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    };
-    Ok(FileDestination::new(
-        "delta",
-        &d.name,
-        files,
+    let reopen: Reopen = Box::new({
+        let (table, record, config) = (committer.clone(), record.clone(), config.clone());
+        move || {
+            table.lock().reopen(&config.partition_by)?;
+            layout(&table, &record, &config)
+        }
+    });
+    let layout = layout(&committer, record, config).map_err(refused)?;
+    Ok(Target::new(
+        layout,
+        Some(reopen),
         store,
-        runtime,
         Box::new(committer),
-        account.clone(),
+        file_bytes,
+        ROW_GROUP_BYTES,
     ))
 }
 
@@ -196,31 +232,38 @@ fn layout(
     Ok(Layout { format, partitioner })
 }
 
-/// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
-/// before they expire. Its client is the provider's own: a put may need fresh credentials at any time.
-fn unity_table(
+/// A client of the workspace Unity Catalog `table` is in, signed in to as its service principal.
+fn unity_catalog(
     d: &DestinationConfig,
     table: &UnityCatalogTable,
     secrets: &HeldSecrets,
-) -> Result<(String, objects::CatalogGrant), IoError> {
+) -> Result<UnityCatalog, IoError> {
     let secret = crate::io::held(secrets, &table.client_secret, "the delta destination", "client secret")?;
     // The destination's TLS is for storage: one trusting a private CA would refuse the workspace's certificate.
     let agent = crate::io::http::agent(crate::io::http::agent_config(None, secrets)?);
     // A sign-in and a call each take at most half a stall, so asking for credentials takes at most one.
-    let mut catalog = UnityCatalog::new(
+    Ok(UnityCatalog::new(
         &table.workspace,
         table.client_id.clone(),
         secret,
         agent,
         d.stall_after / 2,
-    );
+    ))
+}
+
+/// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
+/// before they expire. `catalog` is the provider's own: a put may need fresh credentials at any time.
+fn unity_table(
+    mut catalog: UnityCatalog,
+    table: &UnityCatalogTable,
+) -> Result<(String, objects::CatalogGrant), IoError> {
     let found = catalog.table(&table.table)?;
     let first = catalog.credentials(&found.id)?;
     let access_point = first.access_point.clone();
     let catalog = Mutex::new(catalog);
     let id = found.id;
     let first_access_point = access_point.clone();
-    let vended = Vended::new(
+    let credentials = vended(
         "Unity Catalog".to_string(),
         (first.credential, first.expires),
         move || {
@@ -238,37 +281,10 @@ fn unity_table(
         },
     );
     let grant = objects::CatalogGrant {
-        credentials: Arc::new(vended),
+        credentials,
         access_point,
     };
     Ok((found.location, grant))
-}
-
-/// The table's root: a bucket, and the key under it.
-#[derive(Clone, Debug, PartialEq)]
-struct Root {
-    bucket: String,
-    /// Without a slash at either end. Empty for the bucket's root.
-    key: String,
-}
-
-impl Root {
-    fn parse(uri: &str) -> Result<Root, String> {
-        let (_, bucket, key) = objects::s3_uri(uri, &S3_SCHEMES, "a delta table")?;
-        Ok(Root {
-            bucket: bucket.to_string(),
-            key,
-        })
-    }
-
-    /// The key of `name`, relative to the root.
-    fn key(&self, name: &str) -> String {
-        if self.key.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}/{name}", self.key)
-        }
-    }
 }
 
 /// A column the table is partitioned by.
@@ -282,7 +298,7 @@ struct PartitionColumn {
 /// Adds closed files to the table as the log's next commit.
 struct DeltaCommitter {
     log: Log,
-    root: Root,
+    root: Location,
     /// The table as last read or committed.
     snapshot: Snapshot,
     /// The table's id when the destination started: one of another id at the location replaced it.
@@ -397,7 +413,7 @@ impl Committer for DeltaCommitter {
                 if checkpoint::due(&self.snapshot)
                     && let Err(why) = self.checkpoint()
                 {
-                    tracing::warn!(name: "checkpoint_failed", target: "destinations", subject = self.log.subject(), error = %why, version = self.snapshot.version,
+                    tracing::warn!(name: "checkpoint_failed", target: "destinations", destination = self.log.subject(), error = %why, version = self.snapshot.version,
                         "a Delta table could not be checkpointed, so its log is read whole until a checkpoint lands")
                 }
                 Ok(())
@@ -406,7 +422,7 @@ impl Committer for DeltaCommitter {
                 // The conflict may be a lost commit of these files that landed late.
                 self.advance().map_err(CommitError::Transient)?;
                 if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", subject = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
+                    tracing::debug!(name: "commit_found", target: "destinations", destination = self.log.subject(), version = self.snapshot.version, "a commit whose answer was lost had landed");
                     return Ok(());
                 }
                 Err(CommitError::Conflict)
@@ -487,42 +503,50 @@ impl DeltaCommitter {
     /// says, each as far as `changes` allows. Err when the table cannot be written.
     fn open(
         log: Log,
-        root: Root,
+        root: Location,
         partition_by: &[String],
         record: &DataType,
         other_keys: &OtherKeys,
         changes: TableChanges,
-    ) -> Result<DeltaCommitter, String> {
+    ) -> Result<DeltaCommitter, IoError> {
         // Before anything is written for it: a record Parquet cannot hold must leave the log as it was.
-        let arrow = written(record, record, other_keys)?.named().clone();
+        let arrow = written(record, record, other_keys)
+            .map_err(IoError::rejected)?
+            .named()
+            .clone();
         let app_id = uuid();
         let mut snapshot = None;
         let mut failed = None;
         for _ in 0..=MAX_CONFLICT_RETRIES {
-            snapshot = Snapshot::load(&log, &app_id)?;
+            snapshot = Snapshot::load(&log, &app_id).map_err(IoError::transient)?;
             if snapshot.is_some() {
                 break;
             }
             if !changes.auto_create {
-                return Err(NOT_CREATED.into());
+                return Err(IoError::rejected(NOT_CREATED));
             }
+            let created = create(record, other_keys, partition_by).map_err(IoError::rejected)?;
             // Taken or lost, the table is read again: whoever made it, it is there.
-            match log.create(&commit_name(0), create(record, other_keys, partition_by)?.into_bytes()) {
+            match log.create(&commit_name(0), created.into_bytes()) {
                 Ok(true) => {
-                    tracing::info!(name: "table_created", target: "destinations", subject = log.subject(), partition_by = partition_by.len(), "a Delta table was created with the pipeline's record as its schema")
+                    tracing::info!(name: "table_created", target: "destinations", destination = log.subject(), partition_by = partition_by.len(), "a Delta table was created with the pipeline's record as its schema")
                 }
                 Ok(false) => {}
                 Err(e) => failed = Some(e),
             }
         }
-        let mut snapshot = snapshot
-            .ok_or_else(|| format!("the table could not be created: {}", failed.clone().unwrap_or_default()))?;
+        let mut snapshot = snapshot.ok_or_else(|| {
+            IoError::transient(format!(
+                "the table could not be created: {}",
+                failed.clone().unwrap_or_default()
+            ))
+        })?;
         let Evolved {
             schema,
             identities,
             generated,
         } = evolved(&log, &mut snapshot, record, other_keys, &arrow, changes, failed)?;
-        let partitions = partition_columns(&snapshot.metadata, &schema)?;
+        let partitions = partition_columns(&snapshot.metadata, &schema).map_err(IoError::rejected)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
         let sequences = Arc::new(Sequences::new(generated, log.clone()));
@@ -552,7 +576,8 @@ impl DeltaCommitter {
     /// `partition_by`, when it is missing. Err when this writer cannot write it.
     fn reopen(&mut self, partition_by: &[String]) -> Result<(), String> {
         let (log, root) = (self.log.clone(), self.root.clone());
-        *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys, self.changes)?;
+        *self = DeltaCommitter::open(log, root, partition_by, &self.record, &self.other_keys, self.changes)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -616,7 +641,8 @@ impl DeltaCommitter {
             &arrow,
             self.changes,
             None,
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         // Committing the columns reads any commit another writer made first, and the files open now must fit the table as that leaves it.
         if let Err(why) = self.fit() {
             return Err(Refused::Unfit(self.unfit.insert(why).clone()));
@@ -745,21 +771,21 @@ fn evolved(
     arrow: &ArrowSchema,
     changes: TableChanges,
     mut failed: Option<String>,
-) -> Result<Evolved, String> {
+) -> Result<Evolved, IoError> {
     let mut tries = 0;
     let evolved = loop {
-        let (evolved, evolution) = seen(snapshot, record, other_keys, arrow, changes)?;
+        let (evolved, evolution) = seen(snapshot, record, other_keys, arrow, changes).map_err(IoError::rejected)?;
         if evolution.changed.is_empty() {
             break evolved;
         }
         if !changes.evolve_schema {
-            return Err(not_evolved(&evolution.changed));
+            return Err(IoError::rejected(not_evolved(&evolution.changed)));
         }
         if tries > MAX_CONFLICT_RETRIES {
-            return Err(format!(
+            return Err(IoError::transient(format!(
                 "the record's new or wider columns could not be committed: {}",
                 failed.unwrap_or_default()
-            ));
+            )));
         }
         tries += 1;
         let mut metadata = snapshot.metadata.clone();
@@ -775,18 +801,18 @@ fn evolved(
             "ADD COLUMNS"
         };
         let info = line("commitInfo", &snapshot.commit_info(now_millis(), operation));
-        let committed = Action::parse(&info)?;
+        let committed = Action::parse(&info).map_err(IoError::transient)?;
         let body = [info, line("metaData", &metadata)].join("\n");
         // Whether another writer took this version or the answer was lost, the log is read again, and the columns are
         // added or widened if they still need it.
         match log.create(&commit_name(version), body.into_bytes()) {
             Ok(true) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
+                tracing::info!(name: "schema_evolved", target: "destinations", destination = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
                 snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
             }
             taken_or_lost => {
                 failed = taken_or_lost.err();
-                snapshot.advance(log)?;
+                snapshot.advance(log).map_err(IoError::transient)?;
             }
         }
     };
@@ -1064,6 +1090,7 @@ impl Partitioner for DeltaPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         if self.columns.is_empty() {
             return Ok(Partition {
+                table: None,
                 part: 0,
                 path: Vec::new(),
                 values: Vec::new(),
@@ -1101,7 +1128,12 @@ impl Partitioner for DeltaPartitioner {
                 objects::MAX_KEY_BYTES
             ));
         }
-        Ok(Partition { part: 0, path, values })
+        Ok(Partition {
+            table: None,
+            part: 0,
+            path,
+            values,
+        })
     }
 }
 
@@ -1547,6 +1579,7 @@ mod tests {
             other_keys: &OtherKeys,
         ) -> Result<DeltaCommitter, String> {
             self.open_changing(record, partition_by, other_keys, TableChanges::ALL)
+                .map_err(|e| e.to_string())
         }
 
         /// The table opened for `record`, its other keys as `other_keys` says, changed only as `changes` lets it.
@@ -1556,11 +1589,8 @@ mod tests {
             partition_by: &[&str],
             other_keys: &OtherKeys,
             changes: TableChanges,
-        ) -> Result<DeltaCommitter, String> {
-            let root = Root {
-                bucket: "b".into(),
-                key: "tbl".into(),
-            };
+        ) -> Result<DeltaCommitter, IoError> {
+            let root = Location::parse("s3://b/tbl").unwrap();
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
             DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys, changes)
         }
@@ -1654,6 +1684,7 @@ mod tests {
         metadata: Option<Arc<ParquetMetaData>>,
     ) -> DataFile {
         let partition = Partition {
+            table: None,
             part: 0,
             path: path.iter().map(|s| s.to_string()).collect(),
             values: values
@@ -1766,7 +1797,10 @@ mod tests {
         let Err(why) = table.open_changing(&record, &[], &OtherKeys::default(), fixed(false, true)) else {
             panic!("a missing table must be refused with auto-create off");
         };
-        assert!(why.contains("`auto-create` is off"), "{why}");
+        assert!(
+            why.is_rejection() && why.message.contains("`auto-create` is off"),
+            "{why}"
+        );
         assert!(table.commit(0).is_none(), "no table is created");
 
         table.open(&record, &[]).unwrap();
@@ -1774,7 +1808,10 @@ mod tests {
         let Err(why) = table.open_changing(&wider, &[], &OtherKeys::default(), fixed(true, false)) else {
             panic!("a record the table lacks columns of must be refused with evolve schema off");
         };
-        assert!(why.contains("has no columns for: b, c."), "{why}");
+        assert!(
+            why.is_rejection() && why.message.contains("has no columns for: b, c."),
+            "{why}"
+        );
         assert!(table.commit(1).is_none(), "no column is added");
         // A record the table holds every column of is written as before.
         table
@@ -3364,24 +3401,6 @@ mod tests {
         let meta = metadata(&schema, &[("delta.dataSkippingNumIndexedCols", "2")], &["host"]);
         let got = stats(&file, &schema, &meta, &[], 2);
         assert_eq!(got["nullCount"], json!({p("ts"): 0, p("msg"): 0}));
-    }
-
-    #[test]
-    fn a_location_is_an_s3_bucket_and_a_key() {
-        let root = |bucket: &str, key: &str| Root {
-            bucket: bucket.into(),
-            key: key.into(),
-        };
-        assert_eq!(Root::parse("s3://b/a/t/"), Ok(root("b", "a/t")));
-        assert_eq!(Root::parse("s3a://b"), Ok(root("b", "")));
-        let why = Root::parse("s3:///t").unwrap_err();
-        assert!(why.contains("names no bucket"), "{why}");
-        for other in ["gs://b/t", "abfss://b/t", "b/t"] {
-            let why = Root::parse(other).unwrap_err();
-            assert!(why.contains("is not in S3"), "{why}");
-        }
-        assert_eq!(root("b", "").key("x"), "x");
-        assert_eq!(root("b", "a/t").key("x"), "a/t/x");
     }
 }
 

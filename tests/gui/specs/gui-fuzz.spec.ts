@@ -111,13 +111,15 @@ async function signIn(walk: Walk) {
   const { page, who, leader } = walk;
   const on = await screen(page);
   if (on === 'choose-password') {
-    const chosen = `fuzz-chosen-${walk.seed}`;
+    const chosen = `fuzz-chosen-password-${walk.seed}`;
     for (const label of ['New password', 'Confirm new password']) {
       const field = page.getByLabel(label, { exact: true });
       await field.click();
       await field.fill(chosen);
     }
     await page.getByRole('button', { name: 'Change password' }).click();
+    // A refusal here is the fuzzer's own password, and would keep the walk on this screen.
+    await expect(page.getByLabel('New password', { exact: true })).toBeHidden();
     walk.password = chosen;
     return;
   }
@@ -309,6 +311,8 @@ async function next(walk: Walk): Promise<Action> {
   // Somebody signed out stays out longer, so the screens shown in place of a page get walked too.
   const eager = walk.who === 'signed-out' ? walk.rng.chance(4) : !walk.rng.chance(3);
   if ((on === 'sign-in' || on === 'choose-password') && walk.signIns < 4 && eager) return 'sign-in';
+  // Few screens hold a select, so one on screen is chosen from often, or a run of seeds might never choose.
+  if ((await controls(walk.page, 'select')).length > 0 && walk.rng.chance(2)) return 'choose';
   const action = walk.rng.pick(ACTIONS);
   if (action === 'lose-session' && !walk.rng.chance(3)) return 'click';
   return action;

@@ -15,9 +15,10 @@ pub(crate) const IGNORE_ABOVE: u64 = 1024;
 /// What a field says of its own mapping, by its keys from the record's root.
 pub type Mapped<'a> = HashMap<Vec<String>, &'a Map<String, Value>>;
 
-/// `{"mappings": {"properties": ...}}` for a record of type `record`, each field in `mapped` as it says. A field
-/// whose type only the row knows, and that says nothing, is left out, for Elasticsearch to map from the first
-/// document that carries it.
+/// `{"mappings": {"properties": ...}}` for a record of type `record`. Each field takes its mapping from `mapped`,
+/// unless its type has a mapping of its own and cannot be indexed as that mapping, and then takes the type's own. A
+/// field whose type has no mapping of its own and that `mapped` does not name is left out, for Elasticsearch to map
+/// from the first document that carries it.
 pub fn mapping(record: &DataType, mapped: &Mapped) -> Value {
     let properties = field(record, &mut Vec::new(), mapped);
     json!({ "mappings": properties.unwrap_or_else(|| json!({ "properties": {} })) })
@@ -90,7 +91,9 @@ pub(crate) fn refusal(ty: &DataType, said: &Map<String, Value>) -> Option<String
 /// The mapping of the field at `keys`, of type `ty`, where it has one: what it says over its type's own.
 fn field(ty: &DataType, keys: &mut Vec<String>, mapped: &Mapped) -> Option<Value> {
     let own = typed(ty, keys, mapped);
-    let Some(said) = mapped.get(keys.as_slice()) else {
+    // A mapping the field's type cannot be indexed as gives way to the type's own. A type with no mapping of its own
+    // takes the mapping `mapped` gives.
+    let Some(said) = (mapped.get(keys.as_slice())).filter(|said| own.is_none() || refusal(ty, said).is_none()) else {
         return own;
     };
     let says = said.get("type").and_then(Value::as_str);
@@ -224,6 +227,26 @@ mod tests {
             "labels": { "type": "flattened" },
             "attrs": { "type": "flattened" },
             "price": { "type": "scaled_float", "scaling_factor": 100 },
+        } } });
+        assert_eq!(mapping(&record, &mapped), want);
+    }
+
+    /// A mapping the field's type cannot be indexed as gives way to the type's own, and a field whose type only the
+    /// row knows takes the mapping `mapped` gives it.
+    #[test]
+    fn a_mapping_the_type_cannot_hold_gives_way_to_the_types_own() {
+        let record = st(&[("status", DataType::I64), ("message", DataType::Variant)], true);
+        let (ip, text) = (json!({ "type": "ip" }), json!({ "type": "match_only_text" }));
+        let keys = |key: &str| vec![key.to_string()];
+        let mapped: Mapped = [
+            (keys("status"), ip.as_object().unwrap()),
+            (keys("message"), text.as_object().unwrap()),
+        ]
+        .into_iter()
+        .collect();
+        let want = json!({ "mappings": { "properties": {
+            "status": { "type": "long" },
+            "message": { "type": "match_only_text" },
         } } });
         assert_eq!(mapping(&record, &mapped), want);
     }

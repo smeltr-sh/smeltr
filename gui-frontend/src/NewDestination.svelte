@@ -5,12 +5,11 @@
   import NewObject from './NewObject.svelte';
   import DestinationFields from './DestinationFields.svelte';
   import { DESTINATION_TYPES, blankDestination, typeLabel } from './destinations';
-  import type { DestinationDto, KafkaFacts, SecretDto } from './api';
+  import type { DestinationDto, KafkaFacts } from './api';
 
   let {
     open,
     unavailable,
-    secrets,
     kafka,
     from,
     onadd,
@@ -20,7 +19,6 @@
     open: boolean;
     /** Every id the new one may not take. */
     unavailable: string[];
-    secrets: SecretDto[];
     kafka: KafkaFacts;
     /** A destination to copy (`NewObject`). */
     from?: DestinationDto;
@@ -42,6 +40,6 @@
   {oncancel}
 >
   {#snippet fields(draft)}
-    <DestinationFields destination={draft} {secrets} {kafka} />
+    <DestinationFields destination={draft} {kafka} />
   {/snippet}
 </NewObject>

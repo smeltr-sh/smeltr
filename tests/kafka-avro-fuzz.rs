@@ -44,10 +44,6 @@ const LIVE_SEEDS: u64 = 24;
 /// The password a registry that signs in takes, as the leader holds it.
 const PASSWORD: &str = "registry-password";
 
-/// The Event Hubs emulator's published connection string, the same on every install.
-const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
-SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
-
 /// Where a seed writes and reads: a Kafka broker's address, or an Event Hubs namespace's.
 #[derive(Clone, Copy)]
 enum Service<'a> {
@@ -566,7 +562,11 @@ fn secrets() -> HeldSecrets {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
         ("registry".to_string(), 1, PASSWORD.to_string()),
-        ("event-hubs".to_string(), 1, CONNECTION_STRING.to_string()),
+        (
+            "event-hubs".to_string(),
+            1,
+            live::EVENT_HUBS_CONNECTION_STRING.to_string(),
+        ),
     ]);
     secrets
 }

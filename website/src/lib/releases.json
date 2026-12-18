@@ -1,6 +1,144 @@
 [
   {
+    "version": "1.5.0",
+    "date": "2026-12-16",
+    "summary": "Iceberg and Delta destinations write tables in Google Cloud Storage and Azure Blob Storage, and routes that write records of different types can share one destination when each names its own table.",
+    "features": [
+      {
+        "title": "Before you upgrade",
+        "items": [
+          {
+            "text": "Records an exception answer delivers now follow the pipeline's `__destination` fields, as other records do, and a record a destination refuses follows them into its DLQ. Before, both went to the destination's default topic, index, prefix or table, and a record an exception answer delivers had no `__destination.id`. Check where your exception and DLQ destinations now put them.",
+            "prs": [1485]
+          },
+          {
+            "text": "Destinations no longer name the schemas they accept. Review no longer reports a route whose pipeline produces none of them, and a new route's pipeline no longer starts out producing them. A saved `accepts` is dropped the next time the destinations are saved. Schemas are named only by the pipelines that produce them.",
+            "prs": [1492]
+          },
+          {
+            "text": "Smeltr's own log lines name the source, destination or pipeline they are about in a `source`, `destination` or `pipeline` field. Before, the lines that named it did so in `subject`. A receiver's lines name the address that sent to it in `sender`, where they used `subject`. Update any search or route that reads `subject` from Smeltr's own logs.",
+            "prs": [1495]
+          },
+          {
+            "text": "Credentials that start or end with a space or a line break: 1.5.0 sends them without those, so the service refuses the sign-in. Change the credential.",
+            "prs": [1532]
+          }
+        ]
+      },
+      {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "Schemas offer ECS 9.6.0 in place of 9.5.0.",
+            "prs": [1490]
+          },
+          {
+            "text": "An editor adding a sample can now make its source with `+ New source…`, under Source it stands for, without leaving the dialog.",
+            "prs": [1529]
+          },
+          {
+            "text": "A step inside an `if` that reads a field before its branch writes it now gets a warning, because the field is null there.",
+            "prs": [1540]
+          }
+        ]
+      },
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "Iceberg and Delta destinations now write tables in Google Cloud Storage and Azure Blob Storage, as the table's location names them: `gs://bucket/path` or `abfss://container@account.dfs.core.windows.net/path`. In S3, storage is signed with the access key or role the destination names. Without one, and in other clouds, it is signed with the credentials the catalog or Unity Catalog vends for the table, else with the worker host's own. A Delta destination's Unity Catalog table no longer needs `region`, the region of the table's S3 bucket.",
+            "prs": [1478]
+          },
+          {
+            "text": "The Iceberg and Delta destination forms now have one Advanced section, which holds partitioning, storage, the delivery limits and the other table settings. On the Iceberg form, warehouse follows the catalog. Token URL and scope sit with the OAuth client's id and secret. The Iceberg form's region and endpoint are now named storage region and storage endpoint.",
+            "prs": [1488]
+          },
+          {
+            "text": "A table an Iceberg destination creates names its partition fields without the characters a folder name would percent-encode: `day(@timestamp)` writes to `timestamp_day=2026-12-12/`, where it wrote `%40timestamp_day=2026-12-12/`. A table that exists keeps its partition field names. To name them yourself, leave `partition by` empty and add the partition fields to the table with your query engine.",
+            "prs": [1494]
+          },
+          {
+            "text": "A source's or destination's credential is now used without the spaces and line breaks at its start and end, passwords included. A value pasted with its file's last line break now works. A value that is only spaces counts as missing, and the deploy is refused naming it. Before, only a receiver's tokens were trimmed.",
+            "prs": [1532]
+          },
+          {
+            "text": "An Elasticsearch destination's API key can now be the `id:api_key` pair as well as the encoded key. A Splunk destination's HEC token can now start with `Splunk `.",
+            "prs": [1532]
+          },
+          {
+            "text": "When a destination's service refuses its credentials, the error and each refused record now name the secret and version the destination signed in with.",
+            "prs": [1532]
+          },
+          {
+            "text": "A field that takes a secret now lists only the secrets whose value suits it. An administrator can add one there with `+ New secret…`, without leaving the form.",
+            "prs": [1529]
+          }
+        ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "A viewer can now see the lists of secrets and certificates, with each one's name, versions and where it is used. Values stay hidden.",
+            "prs": [1534]
+          }
+        ]
+      },
+      {
+        "title": "Logs",
+        "items": [
+          {
+            "text": "Logs has one search box: type words to find in the messages, or pick a source, destination, pipeline, worker, worker group, class or service from its suggestions. Each line shows the source, destination or pipeline it is about, and clicking it shows only that object's lines.",
+            "prs": [1495]
+          },
+          {
+            "text": "On the map, the Logs button on a source, destination or pipeline opens Logs showing only its lines, including when its issues began and cleared and what its Kafka client logged.",
+            "prs": [1495]
+          }
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "The Branches page offers to start a branch only to people who are editors in at least one area. Before, it offered it to a viewer, whose start was refused.",
+            "prs": [1506]
+          }
+        ]
+      },
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "An Iceberg destination now follows a partition spec that another writer gives its table, such as a partition field added in Trino: by the second commit after the change, it writes its records by the new spec. Before, it kept writing by the spec it started with until its worker restarted.",
+            "prs": [1498]
+          },
+          {
+            "text": "Routes whose pipelines write different records can now deliver to one Iceberg or Delta destination when each sets `__destination.table`: each table takes the record of the rows written to it. The routes that leave `__destination.table` unset write the default table, so they must write the same record. Before, save refused routes that wrote different records to one such destination.",
+            "prs": [1485]
+          },
+          {
+            "text": "A Prometheus receiver now answers a remote_write 2.0 request with how many samples, histograms and exemplars it received, in the `X-Prometheus-Remote-Write-*-Written` headers. Before, it answered without them.",
+            "prs": [1493]
+          }
+        ]
+      },
+      {
+        "title": "Build pipelines",
+        "items": [
+          {
+            "text": "A new route's pipeline picker is disabled until the route has a source, and says to choose a source first. Before, it was enabled with nothing to choose.",
+            "prs": [1505]
+          }
+        ]
+      }
+    ]
+  },
+  {
     "version": "1.4.0",
+    "date": "2026-12-11",
     "summary": "Prometheus destinations send several requests at once, locked tests check each field's type, and workers reading Kafka or writing files stay within their memory limit.",
     "features": [
       {
@@ -21,6 +159,10 @@
           {
             "text": "Log filters on the `source_unreachable` or `source_reachable` type: a source's error is now logged as `source_error`, and its end as `source_error_cleared`. Update filters and searches that match the old types. Lines logged before the upgrade keep the old types, so a filter that spans the upgrade needs both.",
             "prs": [1352]
+          },
+          {
+            "text": "Log filters and alerts on level: a worker that cannot run a new configuration now logs the failure at error, not warn. When the new configuration will not run, it logs `commit_refused`. It may first wait up to 30 seconds, in case a secret the configuration names is still arriving. It logs `not_ready` when its runtime process is not ready within 3 minutes, and `not_started` when it cannot start that process. It logs `restore_refused` when the configuration it ran before will not run either. Update filters and alerts that match these types at warn.",
+            "prs": [1467]
           },
           {
             "text": "Pipelines that read or write `__live`: writing it no longer drops rows, and reading it before writing it no longer compiles. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
@@ -84,7 +226,7 @@
           },
           {
             "text": "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db` and `leader.db`, a 1.3 leader refuses to start with them. Before you upgrade, stop the leader and copy both from its data directory. To roll back, put those copies back; what either recorded since the upgrade is lost, enrolled workers and changed accounts included.",
-            "prs": [1100, 1122]
+            "prs": [1100, 1122, 1463]
           },
           {
             "text": "Scripts that read `GET /api/security-events`: the route is gone. The leader no longer stores security events, and deletes those it stored when it upgrades. To keep them, read `GET /api/security-events` before you upgrade. Each new one is a line in the leader's logs, of class `api` and type `recorded`, with who did it, what they did, to what and the outcome as fields. Read them on the Logs page or with `GET /api/logs?class=api&type=recorded`. To keep them longer than the leader keeps its logs, collect the leader's console output.",
@@ -119,7 +261,7 @@
             "prs": [1216]
           },
           {
-            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, does not load. Saving it shows an error on the step, and deploying it asks first. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
             "prs": [1234, 1235]
           },
           {
@@ -145,6 +287,18 @@
           {
             "text": "Parquet and Avro destinations: a key that a pipeline removes from an incoming object by setting it to `null` is now left out of the files and the Avro schema. Before, it was written as a column that is always null. Update queries and readers that expect it.",
             "prs": [1390]
+          },
+          {
+            "text": "With a git remote, the fleet now follows the remote's `main` even when a worker group does not load there. That group's workers keep running what they ran, and the leader raises the \"Deployed config does not load\" warning. Before, the whole fleet stayed where it was, and the leader raised \"Remote not followed\".",
+            "prs": [1469]
+          },
+          {
+            "text": "Code steps that write a name inside an `if`, a loop or a `catch` with a type other than the one it already has, as in `let l = []; l = [1]; if (c) { l = \"s\"; }`: the step does not load on 1.4.0. Before, it compiled and the name became a variant. After the upgrade the leader starts, but the configuration raises the \"Deployed config does not load\" warning and the pipeline editor marks the step. Running workers keep what they run, and a restarted worker stops processing. Write the name with one type.",
+            "prs": [1471]
+          },
+          {
+            "text": "HTTP receivers: a request whose records would need more memory than the receiver can ever hold for it, such as a body of many blank lines, is now answered 413. Before, it was answered 503, and its sender retried it forever. Send fewer records in each request.",
+            "prs": [1258]
           }
         ]
       },
@@ -158,6 +312,14 @@
           {
             "text": "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
             "prs": [961, 977]
+          },
+          {
+            "text": "The pipeline editor now opens and edits a parser step whose declared objects and arrays nest to any depth, such as an array of objects whose fields are objects, or an array of arrays. Before, it refused to open such a step.",
+            "prs": [1466]
+          },
+          {
+            "text": "A parser step can now declare a `datetime` inside an object or an array, in the pipeline editor or in the configuration. A nested `datetime` is read in the format you give it, or automatically when you give none. Before, a `datetime` could only be one of the parser's own fields.",
+            "prs": [1468]
           },
           {
             "text": "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
@@ -198,6 +360,10 @@
           {
             "text": "Export a pipeline from ⋯ on its row on the Pipelines page. The pipeline editor no longer has an Export button. In the pipeline editor's Fields menu, Export mapping is now Export Elasticsearch mapping, as on the Schemas page.",
             "prs": [1441]
+          },
+          {
+            "text": "In the pipeline editor's Fields menu, Export Elasticsearch mapping maps each field as the schemas the pipeline produces map it, when they agree, so ECS's `message` exports as `match_only_text` rather than `keyword`. A field the pipeline writes as a type that mapping cannot hold keeps its type's mapping.",
+            "prs": [1464]
           }
         ]
       },
@@ -313,11 +479,11 @@
             "prs": [1392]
           },
           {
-            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table is now refused when it is saved. The error names the destination. Before, it was saved and deployed, and each worker refused it and kept running the configuration it ran before.",
+            "text": "A configuration whose routes write records of different types to one Iceberg or Delta table now shows an error on the destination when it is saved. Before, nothing said so until it was deployed, and each worker refused it and kept running the configuration it ran before.",
             "prs": [1385]
           },
           {
-            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. A save is refused when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, a save is also refused when a transform does not fit the field's type. For Delta, it is also refused when the field is `bytes`. The error shows on the destination's `partitionBy`. Before, this was refused only when the destination created its table.",
+            "text": "An Iceberg or Delta destination's `partitionBy` is now checked when the configuration is saved. The save shows an error on `partitionBy` when it names a field the records lack, or a field that is an array or holds nested fields. For Iceberg, it also shows an error when a transform does not fit the field's type. For Delta, it also shows an error when the field is `bytes`. Before, this was refused only when the destination created its table.",
             "prs": [1388]
           },
           {
@@ -327,12 +493,32 @@
           {
             "text": "When another writer changes a Delta destination's table so that the files smeltr wrote no longer fit it, such as a column's default or the table's partitioning, the destination reads the table again and writes the same records to fit it. As on a restart, the destination adds back any column of its records that the other writer dropped. If another table is now at its location, it writes to that table. Before, it retried the same files until it stalled.",
             "prs": [1367]
+          },
+          {
+            "text": "Iceberg destinations, and Delta destinations through Unity Catalog, write each record to the table a pipeline names in `__destination.table`. A record that names none goes to the table the form now labels \"default table\". Auto-create, evolve schema and partition by apply to each such table as to the default table. The destination refuses a record for a table it cannot write, such as a missing one with auto-create off.",
+            "prs": [1448]
+          },
+          {
+            "text": "A receiver's settings are now under TLS, Limits and Advanced. Each of the three marks when its settings differ from the defaults, and counts the errors on its own fields.",
+            "prs": [1087]
+          },
+          {
+            "text": "A Kafka destination now picks the partition for records without a key. Each group of them it sends at once goes to one partition, and the groups spread across the topic's partitions. Before, the Kafka client picked their partition. Records with a key still go where Kafka's `partitioner` property puts them. So does every record when `partitioner` is set to one that is not random.",
+            "prs": [1183]
           }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "A save that breaks the configuration is now saved, and shows what it broke on the fields it is about. Before, it was refused.",
+            "prs": [1469]
+          },
+          {
+            "text": "Approve & deploy now asks first when a worker group does not load the change, as deploying from History does, and deploys it once you say so. The workers in that group keep running what they run. Approve & deploy and History also ask first when groups read one consumer group from different starts.",
+            "prs": [1469]
+          },
           {
             "text": "Messages from the leader and workers now show the names they quote, such as a setting's, as code instead of between backticks. This covers the Issues and Status pages, the error bar, errors shown beside a control, and the map's side panel.",
             "prs": [1351]
@@ -452,6 +638,22 @@
           {
             "text": "In Admin › System › Alerts, saving the Mail server or What each channel gets panel keeps the other panel's unsaved changes. Before, either save discarded them.",
             "prs": [1332]
+          },
+          {
+            "text": "Marking a span Normal or Outage, or choosing a warning preset, is refused when the leader cannot read the marks it stored. Before, the change could erase every other source's marks.",
+            "prs": [1248]
+          },
+          {
+            "text": "A save that runs while the leader repacks its configuration repository keeps every file it commits. Before, the repack could remove a file the new commit names, and the repository was left broken.",
+            "prs": [1330]
+          },
+          {
+            "text": "A lookup table's file pushed to the followed git remote without Git LFS is refused without the leader reading it. Before, the leader read the whole file into memory on every sync, then refused it.",
+            "prs": [1353]
+          },
+          {
+            "text": "A leader whose role and non-loopback address are set only in `smeltr.toml` now reaches its own worker directly when `HTTPS_PROXY` is set. Before, that worker's enrollment and heartbeats, which carry its token, went through the proxy.",
+            "prs": [1307]
           }
         ]
       },
@@ -605,6 +807,38 @@
           {
             "text": "Iceberg tables: a required column that holds only `unknown` fields is refused when the destination starts, since no data file can hold such a column. Before, the destination wrote files without that column.",
             "prs": [1450]
+          },
+          {
+            "text": "A receiver that refuses a request before reading its body, such as with a 404 for a path it does not take, lets the sender read the refusal. Before, the sender could see a reset connection instead, on Windows in particular, and send the request again.",
+            "prs": [1206]
+          },
+          {
+            "text": "An object source reading an SQS, Pub/Sub or Azure Storage queue stops at once when its worker stops it. Before, it could wait up to 20 seconds.",
+            "prs": [1227]
+          },
+          {
+            "text": "A Splunk S2S receiver receives a line of up to `maxRequestBytes` whole when it arrives in many pieces. Before, it could close the connection without logging why, and the forwarder sent the line again, split, with parts of it received twice. A connection that can never fit is now logged as `connection_too_large`.",
+            "prs": [1228]
+          },
+          {
+            "text": "An Elasticsearch destination keeps each bulk request within `maxBulkBytes`, counting each document's action line. Before, many small documents under a long index or id could make a larger request, which the cluster refused with 413 before smeltr split it and sent it again.",
+            "prs": [1305]
+          },
+          {
+            "text": "A Kafka source reading Avro forgets every schema id the registry refused once it has kept 1,024 of them, and asks the registry again when a record names one. Before, it kept each refused id, so records naming many unknown ids grew its memory without bound.",
+            "prs": [1309]
+          },
+          {
+            "text": "A Delta destination writes a due checkpoint right after the commit that makes it due. Before, a slow checkpoint on a large table could leave the next commit no time to retry, and its records were sent again.",
+            "prs": [1322]
+          },
+          {
+            "text": "A Delta destination writes a checkpoint once `delta.checkpointInterval` commits have passed since the newest checkpoint, whoever made them. Before, it could skip a checkpoint when another commit took the version it was due at.",
+            "prs": [1338]
+          },
+          {
+            "text": "A Kafka source logs `assign_failed`, with the reason, when its client cannot take the partitions a rebalance gives it. Before, the failure was not logged.",
+            "prs": [1205]
           }
         ]
       },
@@ -678,6 +912,14 @@
           {
             "text": "When an import keeps “Both, rename imported” for a grok pattern and its new id is not a pattern name, Import refuses it. A pattern name uses only letters, digits and underscores. Before, the leader answered with an internal error.",
             "prs": [1321]
+          },
+          {
+            "text": "In `replaceFirst` and `replaceAll`, `$1` followed by a letter, a digit or `_` means group 1, as in JavaScript: `\"w=12\".replaceAll(/w=(\\d+)/, \"$1px\")` gives `\"12px\"`. Before, it gave `\"\"`.",
+            "prs": [1310]
+          },
+          {
+            "text": "The Move to… dialog says why its preview failed. Before, it could show Loading… without end.",
+            "prs": [1440]
           }
         ]
       },
@@ -699,6 +941,22 @@
           {
             "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
             "prs": [955]
+          },
+          {
+            "text": "The curve25519-dalek library is updated to 5.1.0 for RUSTSEC-2026-0620. Smeltr uses it for SFTP.",
+            "prs": [1138]
+          },
+          {
+            "text": "The cookie library is updated to 0.18.3 for CVE-2026-140014. Smeltr does not build the affected code, but image scanners report it.",
+            "prs": [1217]
+          },
+          {
+            "text": "The serde_json library is updated to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.",
+            "prs": [1429]
+          },
+          {
+            "text": "The lettre library is updated to 0.11.26 for RUSTSEC-2026-0665 to RUSTSEC-2026-0669, and p521 to 0.14.1 for RUSTSEC-2026-0662.",
+            "prs": [1472]
           }
         ]
       }

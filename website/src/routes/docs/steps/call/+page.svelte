@@ -73,8 +73,8 @@
     with a step of the caller.
   </p>
   <p>
-    Saving refuses a Call step that names a pipeline that does not exist. It also refuses a pipeline
-    that calls itself, directly or through other pipelines, and its error names the chain of
+    A Call step that names a pipeline that does not exist is an error when you save. So is a
+    pipeline that calls itself, directly or through other pipelines. Its error names the chain of
     pipelines.
   </p>
 

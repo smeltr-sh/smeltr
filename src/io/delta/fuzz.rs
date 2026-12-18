@@ -1830,7 +1830,9 @@ impl Run {
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
         let opened = match from {
             Some(mut committer) => committer.reopen(&self.partition_by).map(|()| committer),
-            None => (self.table).open_changing(&self.record, &by, &self.other_keys, self.changes),
+            None => (self.table)
+                .open_changing(&self.record, &by, &self.other_keys, self.changes)
+                .map_err(|e| e.to_string()),
         };
         self.harvest()?;
         match opened {

@@ -1,4 +1,4 @@
-// Typed client for the config-bundle REST API (`src/bin/smeltr/config_api.rs`).
+// Typed client for the config-bundle REST API (`src/leader/api/config.rs`).
 // Every handler answers with a JSON body carrying `ok`, on any status, so the
 // status is what says whether a body is an answer or a refusal. A non-JSON body
 // is a framework rejection (a request body the handler could not deserialize).
@@ -582,10 +582,7 @@ type HttpRequestsDto = TlsDto & {
  * shape: the two kinds share only `id`, and the loader rejects unknown
  * fields, so a Kafka field left on an Elasticsearch destination would stop
  * the bundle loading. */
-export type DestinationDto = {
-  /** The schemas a pipeline delivering here should produce one of, by id. Review checks it; nothing refuses. */
-  accepts?: string[];
-} & (
+export type DestinationDto =
   | (TlsDto & {
       id: string;
       type: 'kafka';
@@ -820,8 +817,7 @@ export type DestinationDto = {
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
       } & OtherKeys &
-      TableChanges)
-);
+      TableChanges);
 
 /** Whether a table destination creates its missing table, and adds the record's new fields to it as columns. Absent
  * is on: the config names one only to turn it off. */
@@ -1279,14 +1275,17 @@ function failed(call: Call, e: unknown): unknown {
   return new Reported(errorMessage(e), { cause: e });
 }
 
-/** Reports what `answer` refused, or clears what `call` reported last. */
+/** Reports what `answer` refused, or what a change it made broke, or clears what `call` reported last. */
 function answered(call: Call, answer: unknown): void {
   const body = answer as Record<string, unknown> | null;
   const handled = HANDLED.some((field) => {
     const v = body?.[field];
     return Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null;
   });
-  if (body?.ok === false && Array.isArray(body.errors) && body.errors.length > 0 && !handled) {
+  // A save lands whatever it breaks, and answers what it broke beside the commit.
+  const changed = !SAFE.has(call.key.split(' ')[0]);
+  const shown = body?.ok === false || changed;
+  if (shown && Array.isArray(body?.errors) && body.errors.length > 0 && !handled) {
     errors.report(call, body.errors as ApiError[], body.errors as ApiError[]);
   } else {
     errors.cleared(call);
@@ -1297,7 +1296,7 @@ function answered(call: Call, answer: unknown): void {
  * both sides changed and groups a deploy would not load (each a question the
  * page asks), and a read that came back with files it could not read beside
  * the ones it could (`UnreadableFiles`). */
-const HANDLED = ['conflicts', 'doesNotLoad', 'config', 'samples', 'pipelines'];
+const HANDLED = ['conflicts', 'doesNotLoad', 'startClashes', 'config', 'samples', 'pipelines'];
 
 /** The session ended: the shell shows the sign-in screen, so no page shows it as an error. */
 class SignedOut extends Reported {}
@@ -1685,14 +1684,24 @@ export async function sharedConfig(): Promise<FileConfigDto | null> {
   return (await configAt(currentBranch(), SHARED_SCOPE)).config;
 }
 
-/** The sources a sample of this scope may stand for: its own, then those of `shared/`. */
-export async function sourceIdsInScope(): Promise<string[]> {
+/** The sources a sample of this scope may stand for, by id: its own, then those of `shared/`. With them, this scope's
+ * own and the commit they were read at, which a source added beside them is saved with. */
+export async function sourcesInScope(): Promise<{
+  ids: string[];
+  own: SourceDto[];
+  readAt: string | null;
+}> {
   // Read as `configAt` reads, so the base commit a save is checked against stays where the page read it.
-  const [own, shared] = await Promise.all([
+  const [mine, shared] = await Promise.all([
     configAt(currentBranch(), currentScope()),
     sharedConfig(),
   ]);
-  return [...(own.config?.sources ?? []), ...(shared?.sources ?? [])].map((s) => s.id);
+  const own = mine.config?.sources ?? [];
+  return {
+    ids: [...own, ...(shared?.sources ?? [])].map((s) => s.id),
+    own,
+    readAt: mine.commit ?? null,
+  };
 }
 
 /** A section of a bundle, by its key in `FileConfigDto`. */
@@ -3541,7 +3550,7 @@ export async function liveGroups(): Promise<WorkerGroupDto[]> {
   return groups;
 }
 
-/** A worker group as the repository holds it (`worker_groups_api::WorkerGroupOut`):
+/** A worker group as the repository holds it (`api::worker_groups::WorkerGroupOut`):
  * exists whether or not any thread reports into it. What it runs is not
  * stored: every group runs `main`'s head. */
 export type WorkerGroupDto = {
@@ -3585,14 +3594,14 @@ export type WorkerDto = {
 };
 
 // -- fleet management (`src/leader/mod.rs`, worker groups via
-//    `src/bin/smeltr/worker_groups_api.rs`) --------------------------------
+//    `src/leader/api/worker_groups.rs`) --------------------------------
 //
 // Enrollment codes and revocation act on the fleet itself -- unbranched, and
 // gated by the same operator cookie as everything else under `/api`. A worker
 // group is different: it is a manifest in the config repository (design
 // doc, Control plane), so listing and creating one names the branch,
 // through `branched()` -- never an area, since a group's own id is its area
-// (`worker_groups_api::create_group_in`) and listing reads the whole tree.
+// (`api::worker_groups::create_group_in`) and listing reads the whole tree.
 
 /** What a worker-revoking call answers. */
 export type AdminActionResult = { ok: boolean; errors: ApiError[] };
@@ -4040,7 +4049,13 @@ export type SecretVersionDto = {
    * the fleet cannot obtain, which refuses a deploy the way an unset
    * variable does. */
   usable: boolean;
+  /** What the value is shaped as, read from it when stored (`store::SecretFormat`). Missing for one stored before
+   * the leader read it. */
+  format?: SecretFormat;
 };
+
+/** What a stored value is shaped as, which decides the fields it can fill. */
+export type SecretFormat = 'text' | 'private-key' | 'service-account-key';
 
 /** One catalog row. */
 export type SecretDto = {
@@ -4168,8 +4183,9 @@ export type CertificateDto = {
   kept?: 'issued' | 'acme';
 };
 
-export async function listCertificates(): Promise<CertificateDto[]> {
-  return (await readJson<{ certificates: CertificateDto[] }>('/api/certificates')).certificates;
+export async function listCertificates(weight: Weight = 'bar'): Promise<CertificateDto[]> {
+  return (await readJson<{ certificates: CertificateDto[] }>('/api/certificates', weight))
+    .certificates;
 }
 
 /** `certificate` is PEM, leaf first, ending with its root for a private authority; `privateKey` is its PEM key. */
@@ -5150,6 +5166,10 @@ export interface BranchMutationResult {
   /** Each group that would not load at the commit a deploy was asked for.
    * Nothing was deployed; `deployCommit` with `confirm` deploys it. */
   doesNotLoad?: { group: string; why: string }[];
+  /** Each group that reads a consumer group another group reads from a
+   * different start at the commit a deploy was asked for, and why. Nothing was
+   * deployed; `deployCommit` with `confirm` deploys it. */
+  startClashes?: { group: string; why: string }[];
 }
 
 /** A side of a merge: `main`, or the branch being brought current with it. */
@@ -5375,9 +5395,12 @@ export function reviewChange(
 }
 
 /** Approve: squash-merges onto `main` and deletes the branch. Merging is
- * deploying -- there is no separate deploy step (W5). */
-export function deployChange(branch: string): Promise<BranchMutationResult> {
-  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, undefined, 'severe');
+ * deploying -- there is no separate deploy step (W5). A deploy is
+ * answered with `doesNotLoad` when a group does not load it, and with
+ * `startClashes` when groups read one consumer group from different starts,
+ * unless `confirm`. */
+export function deployChange(branch: string, confirm = false): Promise<BranchMutationResult> {
+  return post(`/api/branches/${encodeURIComponent(branch)}/deploy`, { confirm }, 'severe');
 }
 
 /** Bring a change current with `main`, which a change behind it must be
@@ -5448,15 +5471,17 @@ export function history(limit?: number): Promise<HistoryResult> {
 }
 
 /** Deploy a commit already in `main`'s history. A rollback is this and
- * nothing else (W7); deploying `main`'s head releases a hold. One where a
- * group does not load is refused with `doesNotLoad` unless `confirm`. */
+ * nothing else (W7); deploying `main`'s head releases a hold. A deploy is
+ * answered with `doesNotLoad` when a group does not load it, and with
+ * `startClashes` when groups read one consumer group from different starts,
+ * unless `confirm`. */
 export function deployCommit(commit: string, confirm = false): Promise<BranchMutationResult> {
   return post('/api/main/deploy', { commit, confirm }, 'severe');
 }
 
 // -- accounts ---------------------------------------------------------------
 //
-// The roster and what an administrator does to it (`accounts_api.rs`). Every
+// The roster and what an administrator does to it (`api/accounts.rs`). Every
 // mutation but a rename re-asks for the acting administrator's own password:
 // a session alone is not enough to create an administrator or end somebody's
 // access, which is what stands between a walked-away-from browser and either.
@@ -5586,7 +5611,7 @@ export function deleteAccount(id: string): Promise<object | AccountRefusal> {
 
 // -- roles --------------------------------------------------------------------
 //
-// A role is what holding it gives, and the provider groups that give it (`roles_api.rs`).
+// A role is what holding it gives, and the provider groups that give it (`api/roles.rs`).
 // Administrators only, like the roster.
 
 export interface RoleDto {
@@ -5619,7 +5644,7 @@ export function deleteRole(name: string): Promise<{ ok: boolean; errors: ApiErro
 
 // -- keys ---------------------------------------------------------------------
 //
-// A key account is an account a script calls the API as, with one of its keys (`key_accounts_api.rs`).
+// A key account is an account a script calls the API as, with one of its keys (`api/key_accounts.rs`).
 // Administrators only, like the roster.
 
 /** A key not revoked, expired or not. Never the key itself, which only `createKey` answers. */
@@ -5662,7 +5687,7 @@ export function revokeKey(id: string, key: string): Promise<object | AccountRefu
 
 // -- agents -------------------------------------------------------------------
 //
-// The leader's agent, acting for a person within their agent permissions (`agents_api.rs`).
+// The leader's agent, acting for a person within their agent permissions (`api/agents.rs`).
 
 /** What a person lets their own agent use: up to `default` in each area and the level `areas` names in the ones it
  * names, and with `administrator` the administrator role, when the person holds it. The agent holds the lower of
@@ -5716,24 +5741,17 @@ export interface KafkaFacts {
   tlsProps: Set<string>;
 }
 
-/** What a source's or destination's form picks from: the secret catalog when `withSecrets`, so a credential can be
- * pointed at one the leader holds, and what this leader's build can do with a Kafka client. A failure offers none
- * rather than failing the form: a variable can still be named, no mechanism is offered that the save would refuse,
- * and a property the form lets through is still refused by the save. */
-export async function fieldCatalogs(
-  withSecrets: boolean,
-): Promise<{ secrets: SecretDto[]; kafka: KafkaFacts }> {
-  const [secrets, kafka] = await Promise.all([
-    withSecrets ? listSecrets('quiet').catch((): SecretDto[] => []) : [],
-    getSystemInfo()
-      .then((info) => ({
-        mechanisms: info.saslMechanisms ?? [],
-        reserved: new Map(Object.entries(info.kafkaReserved ?? {})),
-        tlsProps: new Set(info.kafkaTlsProps ?? []),
-      }))
-      .catch(() => NO_KAFKA_FACTS),
-  ]);
-  return { secrets, kafka };
+/** What this leader's build can do with a Kafka client, for a source's or destination's form. A failure offers none
+ * rather than failing the form: no mechanism is offered that the save would refuse, and a property the form lets
+ * through is still refused by the save. */
+export function kafkaFacts(): Promise<KafkaFacts> {
+  return getSystemInfo()
+    .then((info) => ({
+      mechanisms: info.saslMechanisms ?? [],
+      reserved: new Map(Object.entries(info.kafkaReserved ?? {})),
+      tlsProps: new Set(info.kafkaTlsProps ?? []),
+    }))
+    .catch(() => NO_KAFKA_FACTS);
 }
 
 /** What a form knows of Kafka before the leader has answered, or when it cannot. */
@@ -5764,7 +5782,7 @@ export function putSessionSettings(
   return accountCall('/api/settings/sessions', json('PUT', { idleSeconds, absoluteSeconds }));
 }
 
-/** The Single sign-on tab of Admin -> Accounts (`oidc_api.rs`). The client
+/** The Single sign-on tab of Admin -> Accounts (`api/oidc.rs`). The client
  * secret is never sent back, only whether one is stored. */
 export interface OidcSettingsDto {
   enabled: boolean;
@@ -5802,7 +5820,7 @@ export function putOidcSettings(req: {
  * OpenAI's. */
 export type ModelProvider = 'anthropic' | 'openai' | 'openai-compatible';
 
-/** The AI agents tab of Admin -> System (`agent_settings_api.rs`). The API key is never sent back, only whether
+/** The AI agents tab of Admin -> System (`api/agents.rs`). The API key is never sent back, only whether
  * one is stored. */
 export interface AgentSettingsDto {
   enabled: boolean;
@@ -5923,7 +5941,7 @@ export function putCertificate(name: string): Promise<CertificatesDto | AccountR
 }
 
 /** How long a rotation may wait for the fleet, mirroring
- * `certificates_api::MOST_WAIT_HOURS`. The leader is the authority; this
+ * `api::certificates::MOST_WAIT_HOURS`. The leader is the authority; this
  * keeps the input from offering an hour count it would refuse anyway. */
 export const ROTATION_WAIT_HOURS = { min: 1, max: 14 * 24 };
 
@@ -6049,7 +6067,7 @@ export function refused<T extends object>(result: T | AccountRefusal): result is
   return 'status' in result && 'error' in result;
 }
 
-/** One of the caller's conversations with their agent (`chat_api.rs`). */
+/** One of the caller's conversations with their agent (`api/chat.rs`). */
 export interface ConversationSummaryDto {
   id: string;
   title: string;
@@ -6167,7 +6185,7 @@ export function deleteConversation(id: string): Promise<object | AccountRefusal>
 }
 
 // -- schemas ----------------------------------------------------------------
-// A standard's file in, a schema out in an export format (`src/bin/smeltr/schema_api.rs`). A bundle's schemas are its config, saved with `putSchemas`.
+// A standard's file in, a schema out in an export format (`src/leader/api/schema.rs`). A bundle's schemas are its config, saved with `putSchemas`.
 
 export interface ReadSchema {
   ok: boolean;
@@ -6318,7 +6336,7 @@ export function exportSchema(schema: SchemaDto, format: ExportFormat): Promise<E
 export interface SchemaFindingDto {
   group: string;
   pipeline: string;
-  /** The step that wrote the field. Absent for a field no step writes, and for a destination's accepts. */
+  /** The step that wrote the field. Absent for a field no step writes. */
   step?: string;
   message: string;
   /** False for recommended fields the rows lack, which review shows and does not count. */

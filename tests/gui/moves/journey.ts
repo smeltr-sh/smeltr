@@ -608,7 +608,7 @@ const METRICS_STREAM = '__smeltr_metrics';
 
 const routeStream: Move = {
   name: 'route-stream',
-  leadsTo: ['open-change', 'refused-route'],
+  leadsTo: ['open-change', 'broken-route'],
   // A metrics source the fleet runs with no route, so its rows arrive as a stream no route takes, and nothing
   // since has routed it.
   weight: (w) =>
@@ -717,7 +717,7 @@ const ORDER_FIELDS = [
 
 const fillAvro: Move = {
   name: 'fill-avro',
-  leadsTo: ['refused-route'],
+  leadsTo: ['broken-route'],
   weight: (w) =>
     heartbeating(w, 'default').length && !w.editing.sources.some((s) => s.startsWith('avro-'))
       ? 1
@@ -1142,25 +1142,28 @@ const unroutable = (w: World) =>
     w.editing.pipelines.filter((p) => !pipelinesFor(w, s).includes(p)).map((p) => [s, p]),
   );
 
-const refusedRoute: Move = {
-  name: 'refused-route',
-  // On a branch already saved, so the refused save names none.
-  weight: (w) => (w.branch !== null && w.branchSaved && unroutable(w).length ? 1 : 0),
+const brokenRoute: Move = {
+  name: 'broken-route',
+  // Put right through a pipeline that compiles for the same source, so the card keeps one more route.
+  weight: (w) =>
+    w.editing.routes.length < 3 && unroutable(w).some(([s]) => pipelinesFor(w, s).length) ? 1 : 0,
   run: async (j) => {
     const { page, rng, world } = j;
-    const [source, pipeline] = rng.pick(unroutable(world));
-    const before = await configOn(await j.truth(), world.branch!);
-    await startRoute(j, source, pipeline);
-    await page.getByRole('button', { name: 'Save', exact: true }).click();
-    // The leader says why, and the edit stays to be put right or discarded.
+    const [source, pipeline] = rng.pick(
+      unroutable(world).filter(([s]) => pipelinesFor(world, s).length),
+    );
+    const card = await startRoute(j, source, pipeline);
+    // The save lands, and the leader says what it broke.
+    await save(j, unsaved(page));
     await expect(
       page.getByRole('alert').filter({ hasText: '_raw is not a field this source declares' }),
     ).toBeVisible();
-    await expect(page.getByText('Unsaved', { exact: true }).first()).toBeVisible();
-    await page.getByRole('button', { name: 'Discard' }).click();
-    await unsaved(page)();
-    expect(await configOn(await j.truth(), world.branch!)).toEqual(before);
-    return `a route from ${source} through "${pipeline}" is refused`;
+    const fix = rng.pick(pipelinesFor(world, source));
+    await card.getByRole('combobox', { name: 'pipeline' }).last().selectOption({ label: fix });
+    await save(j, unsaved(page));
+    world.editing.routes.push({ source, pipeline: fix, to: null });
+    await editingIsSaved(j);
+    return `a route from ${source} through "${pipeline}" lands, says why, and is put right through "${fix}"`;
   },
 };
 
@@ -1279,15 +1282,19 @@ const deploy: Move = {
   },
 };
 
-/** The routes the fleet runs that carry rows to the sink: from a metrics source, which makes rows of its own,
- * unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the moves add writes. The
- * moves' routes match every row, so only a source's first route takes its rows. */
+/** Whether the map, which draws the branch's routes, draws `source`. */
+const mapped = (w: World, source: string) => w.editing.routes.some((r) => r.source === source);
+
+/** The routes the fleet runs that carry rows to the sink, from a source the map draws: from a metrics source, which
+ * makes rows of its own, unlike a receiver nothing sends to, into an Elasticsearch destination, which every one the
+ * moves add writes. The moves' routes match every row, so only a source's first route takes its rows. */
 const flowing = (w: World) => {
   const routes = w.deploys[w.running].config.routes;
   return routes.filter(
     (r) =>
       r.source.startsWith('src-') &&
       r.to?.startsWith('dst-') &&
+      mapped(w, r.source) &&
       routes.find((first) => first.source === r.source) === r,
   );
 };
@@ -1320,7 +1327,9 @@ const rowsArrive: Move = {
 /** The metrics sources the fleet runs on a route, which the map draws. */
 const routed = (w: World) => [
   ...new Set(
-    w.deploys[w.running].config.routes.map((r) => r.source).filter((s) => s.startsWith('src-')),
+    w.deploys[w.running].config.routes
+      .map((r) => r.source)
+      .filter((s) => s.startsWith('src-') && mapped(w, s)),
   ),
 ];
 
@@ -1441,7 +1450,7 @@ const release: Move = {
   },
 };
 
-type Secret = { name: string; versions: unknown[] };
+type Secret = { name: string; versions: { format?: string }[] };
 
 const addSecret: Move = {
   name: 'add-secret',
@@ -1467,6 +1476,39 @@ const addSecret: Move = {
     expect(JSON.stringify(secrets)).not.toContain(value);
     expect(await page.content()).not.toContain(value);
     return `add secret ${name}`;
+  },
+};
+
+/** Makes a secret from the field that needs it, an Elasticsearch destination's API key, and finds it picked there.
+ * The destination is then cancelled: nothing the moves deploy names a secret (`rotate-secret`). */
+const secretFromField: Move = {
+  name: 'secret-from-field',
+  leadsTo: ['rotate-secret'],
+  weight: (w) => (w.password && w.secrets.size < 2 ? 1 : 0),
+  run: async (j) => {
+    const { page, leader, rng, world } = j;
+    const name = `secret-${world.made++}`;
+    const value = `value-${rng.below(1_000_000_000)}`;
+    await goto(page, leader, '#/build/destinations');
+    await page.getByRole('button', { name: '+ Add destination' }).click();
+    await page.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+    const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
+    await form.getByRole('combobox', { name: /^credential/ }).selectOption('apiKey');
+    const key = form.getByRole('combobox', { name: 'API key source' });
+    await key.selectOption({ label: '+ New secret\u2026' });
+    const add = page.getByRole('dialog', { name: 'new secret' });
+    await add.getByRole('textbox', { name: /^Name\b/ }).fill(name);
+    await add.getByLabel('value', { exact: true }).fill(value);
+    await add.getByRole('button', { name: 'Add' }).click();
+    await expect(add).toBeHidden();
+    await expect(key).toHaveValue(name);
+    await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(form).toBeHidden();
+    world.secrets.set(name, 1);
+    const secrets: Secret[] = await (await j.truth()).get('/api/secrets').then((a) => a.secrets);
+    expect(secrets.find((s) => s.name === name)?.versions.map((v) => v.format)).toEqual(['text']);
+    expect(JSON.stringify(secrets)).not.toContain(value);
+    return `add secret ${name} from an API key field`;
   },
 };
 
@@ -1651,6 +1693,9 @@ const parsedInProduction = (w: World) =>
     .map((r) => r.pipeline)
     .filter((p) => p.endsWith('-parse') && w.editing.pipelines.includes(p));
 
+/** The card of the Parser a capture's pipeline starts with (`src/leader/onboard.rs`). fix-schema-type adds others. */
+const CAPTURE_PARSER = '#step-parse';
+
 const declareFromProduction: Move = {
   name: 'declare-from-production',
   weight: (w) => (heartbeating(w, 'default').length && parsedInProduction(w).length ? 1 : 0),
@@ -1660,14 +1705,15 @@ const declareFromProduction: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     // The editor opens on the steps it opened last, so the Parser may be open already.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     // At its start: on a narrow page the step's controls, arriving on hover, cover the head's middle.
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const suggested = page.getByRole('group', { name: 'Suggested fields' });
+    const suggested = step.getByRole('group', { name: 'Suggested fields' });
     // Shown once a worker's heartbeat has carried what the parser read to the leader. Suggesting again reads again.
     await expect(async () => {
-      await page.getByRole('button', { name: 'Suggest fields' }).click();
+      await step.getByRole('button', { name: 'Suggest fields' }).click();
       await expect(suggested).toContainText('production', { timeout: 2_000 });
     }).toPass({ timeout: 60_000 });
     const offered = suggested
@@ -1719,12 +1765,13 @@ const writeInto: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     // The step's head: once records show, each field's step glyph names the step too.
-    const parser = page.getByRole('button', { name: /^Parser .*as JSON/ });
+    const step = page.locator(CAPTURE_PARSER);
+    const parser = step.getByRole('button', { name: /^Parser .*as JSON/ });
     if ((await parser.getAttribute('aria-expanded')) !== 'true')
       await parser.click({ position: { x: 8, y: 8 } });
-    const box = page.getByRole('textbox', { name: 'write into' });
+    const box = step.getByRole('textbox', { name: 'write into' });
     // Advanced is open where it holds something set.
-    if (!(await box.isVisible())) await page.getByRole('button', { name: /^Advanced/ }).click();
+    if (!(await box.isVisible())) await step.getByRole('button', { name: /^Advanced/ }).click();
     // An object of its own, or the record again: never the one it writes into now, which leaves nothing to save.
     const into = (await box.inputValue()) !== '$' && rng.chance(4) ? '$' : `o${world.made++}`;
     await box.fill(into);
@@ -1732,17 +1779,16 @@ const writeInto: Move = {
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     await editingIsSaved(j);
     const truth = await j.truth();
-    const written: string[] = [];
+    const written: (string | undefined)[] = [];
     for (const scope of ['shared', 'default']) {
       const res = await truth.get(
         `/api/areas/${scope}?branch=${encodeURIComponent(world.branch!)}`,
       );
       for (const p of res.config.pipelines as {
         name: string;
-        steps: { type: string; into: string }[];
+        steps: { id: string; into: string }[];
       }[])
-        if (p.name === pipeline)
-          for (const step of p.steps) if (step.type === 'parser') written.push(step.into);
+        if (p.name === pipeline) written.push(p.steps.find((s) => s.id === 'parse')?.into);
     }
     expect(written, `${pipeline} writes into ${into}`).toEqual([into]);
     return `parse "${pipeline}" into ${into === '$' ? 'the record' : into}`;
@@ -2235,8 +2281,8 @@ const produceSchema: Move = {
   },
 };
 
-/** Opens New schema from the schema picker named `named` (a pipeline's Produces or a destination's accepts), makes a
- * schema with the id `id` from the built-in ECS release, and saves it, naming a branch if the GUI asks for one. */
+/** Opens New schema from the schema picker named `named`, a pipeline's Produces, makes a schema with the id `id` from
+ * the built-in ECS release, and saves it, naming a branch if the GUI asks for one. */
 async function newSchemaFrom(j: Journey, named: string, id: string, listed: string[]) {
   const { page } = j;
   // A picker with no schema left to offer is the New schema button alone, under the picker's name. Until the
@@ -2256,46 +2302,24 @@ async function newSchemaFrom(j: Journey, named: string, id: string, listed: stri
 
 const makeSchemaInPlace: Move = {
   name: 'make-schema-in-place',
-  weight: (w) =>
-    w.password &&
-    w.editing.schemas.length < 2 &&
-    (w.editing.pipelines.length || w.editing.destinations.length)
-      ? 1
-      : 0,
+  weight: (w) => (w.password && w.editing.schemas.length < 2 && w.editing.pipelines.length ? 1 : 0),
   run: async (j) => {
     const { page, leader, rng, world } = j;
     const id = `schema-${world.made++}`;
-    const pipelines = world.editing.pipelines;
-    const destinations = world.editing.destinations;
-    if (pipelines.length && (!destinations.length || rng.chance(2))) {
-      const pipeline = rng.pick(pipelines);
-      await goto(page, leader, '#/build/pipelines');
-      await page.getByRole('link', { name: pipeline, exact: true }).click();
-      const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
-      await newSchemaFrom(
-        j,
-        'Add a schema it produces',
-        id,
-        produced.map((ps) => ps.slice(pipeline.length + 1)),
-      );
-      await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
-      world.editing.produces.push(`${pipeline}:${id}`);
-      await editingIsSaved(j);
-      return `make schema ${id} from what "${pipeline}" produces`;
-    }
-    const destination = rng.pick(destinations);
-    await goto(page, leader, `#/build/destinations/${encodeURIComponent(destination)}`);
-    const on = encodeURIComponent(world.branch ?? 'main');
-    const before = await (await j.truth()).get(`/api/areas/shared?branch=${on}`);
-    const accepts = before.config.destinations.find(
-      (d: { id: string }) => d.id === destination,
-    ).accepts;
-    await newSchemaFrom(j, 'Add a schema it accepts', id, accepts ?? []);
-    await save(j, unsaved(page));
+    const pipeline = rng.pick(world.editing.pipelines);
+    await goto(page, leader, '#/build/pipelines');
+    await page.getByRole('link', { name: pipeline, exact: true }).click();
+    const produced = world.editing.produces.filter((ps) => ps.startsWith(`${pipeline}:`));
+    await newSchemaFrom(
+      j,
+      'Add a schema it produces',
+      id,
+      produced.map((ps) => ps.slice(pipeline.length + 1)),
+    );
+    await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
+    world.editing.produces.push(`${pipeline}:${id}`);
     await editingIsSaved(j);
-    const saved = await savedOn(j, 'destinations', destination);
-    expect(saved.accepts, `${destination} accepts the schema made from it`).toContain(id);
-    return `make schema ${id} from what ${destination} accepts`;
+    return `make schema ${id} from what "${pipeline}" produces`;
   },
 };
 
@@ -2422,6 +2446,47 @@ const pasteSample: Move = {
     await expect(page.getByRole('row', { name: new RegExp(name) })).toBeVisible();
     await editingIsSaved(j);
     return `paste ${name} of ${records} record(s)`;
+  },
+};
+
+/** Pastes a sample that stands for a source made from its own picker. The source is saved there and then, on the
+ * branch being edited, and the sample's form keeps what was typed meanwhile. */
+const sampleForNewSource: Move = {
+  name: 'sample-for-new-source',
+  leadsTo: ['add-route', 'edit-sample'],
+  weight: (w) =>
+    w.password && w.editing.sources.length < 3 && w.editing.samples.length < 2 ? 1 : 0,
+  run: async (j) => {
+    const { page, leader, world } = j;
+    const name = `sample ${world.made++}`;
+    const id = `src-${world.made++}`;
+    await goto(page, leader, '#/build');
+    await page.getByRole('button', { name: 'Add sample' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
+    const dialog = page.getByRole('dialog').filter({ has: page.getByLabel(/^Records/) });
+    await dialog.getByLabel('Name').fill(name);
+    await dialog.getByLabel(/^Records/).fill(JSON.stringify({ id: 0, total: 0 }));
+    const standsFor = dialog.getByLabel(/^Source it stands for/);
+    await standsFor.selectOption({ label: '+ New source\u2026' });
+    const kinds = page.getByRole('dialog', { name: 'add source' });
+    await kinds.getByRole('button', { name: /^Local, each worker/ }).click();
+    await kinds.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+    const form = page.getByRole('dialog', { name: /new smeltr metrics source/ });
+    await form.getByRole('textbox', { name: /^id/ }).fill(id);
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    await nameBranch(j);
+    await expect(form).toBeHidden();
+    await expect(standsFor).toHaveValue(id);
+    await expect(dialog.getByLabel('Name')).toHaveValue(name);
+    world.editing.sources.push(id);
+    await savedWith(j, 'sources', id, { type: 'metrics' });
+    await saveBy(j, dialog.getByRole('button', { name: 'Save sample' }), () =>
+      expect(dialog).toBeHidden(),
+    );
+    world.editing.samples.push(name);
+    await expect(page.getByRole('row', { name: new RegExp(name) })).toContainText(id);
+    await editingIsSaved(j);
+    return `paste ${name}, standing for a new source ${id}`;
   },
 };
 
@@ -2596,25 +2661,20 @@ const REMOVABLES: readonly Removable[] = [
   },
 ];
 
-/** Removes an object of `r`'s kind from its page. One a route still names, the leader refuses to save, and the edit is
- * discarded; this is drawn only on a branch already saved, so the refused save names none. */
+/** Removes an object of `r`'s kind from its page. One a route still names is removed too, the leader says which
+ * route names it, and the routes of each source that does are removed after it. */
 function removeMove(r: Removable): Move {
   const named = (w: World) => r.ids(w).filter((id) => r.routes(w, id).length);
   const free = (w: World) => r.ids(w).filter((id) => !r.routes(w, id).length);
   return {
     name: `remove-${r.kind.replace(' ', '-')}`,
-    weight: (w) =>
-      w.password && (free(w).length || (w.branch !== null && w.branchSaved && named(w).length))
-        ? 1
-        : 0,
+    weight: (w) => (w.password && r.ids(w).length ? 1 : 0),
     run: async (j) => {
       const { page, leader, rng, world } = j;
-      const refused = world.branch !== null && world.branchSaved && named(world).length > 0;
       const id = rng.pick(
-        refused && (!free(world).length || rng.chance(2)) ? named(world) : free(world),
+        named(world).length && (!free(world).length || rng.chance(2)) ? named(world) : free(world),
       );
       const routes = r.routes(world, id);
-      const before = routes.length ? await configOn(await j.truth(), world.branch!) : null;
       await goto(page, leader, r.at);
       if (r.kind === 'lookup table')
         await page.getByRole('button', { name: new RegExp(`^${id}\\b`) }).click();
@@ -2624,29 +2684,32 @@ function removeMove(r: Removable): Move {
         await page.getByRole('button', { name: 'Delete', exact: true }).click();
         const ask = page.getByRole('dialog', { name: 'delete pipeline' });
         const go = ask.getByRole('button', { name: 'Delete' });
-        if (routes.length) await go.click();
-        else await saveBy(j, go, () => expect(ask).toBeHidden());
+        await saveBy(j, go, () => expect(ask).toBeHidden());
       } else {
         await page.getByRole('button', { name: 'Remove', exact: true }).click();
-        if (!routes.length) await save(j, unsaved(page));
-      }
-      if (before) {
-        // The leader says which route names it, and holds what it held.
-        if (r.kind !== 'pipeline')
-          await page.getByRole('button', { name: 'Save', exact: true }).click();
-        await expect(
-          page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
-        ).toBeVisible();
-        if (r.kind !== 'pipeline') {
-          await page.getByRole('button', { name: 'Discard' }).click();
-          await unsaved(page)();
-        }
-        expect(await configOn(await j.truth(), world.branch!)).toEqual(before);
-        return `remove ${r.kind} ${id}, refused while ${routes.length} route(s) name it`;
+        await save(j, unsaved(page));
       }
       r.take(world.editing, id);
+      if (!routes.length) {
+        await editingIsSaved(j);
+        return `remove ${r.kind} ${id}`;
+      }
+      // The leader says which route names it, and the routes of its sources go after it.
+      await expect(
+        page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
+      ).toBeVisible();
+      const sources = [...new Set(routes.map((route) => route.source))];
+      await goto(page, leader, '#/build/routes');
+      for (const source of sources) {
+        await openRowMenu(page, `More actions for ${source}`);
+        await page.getByRole('button', { name: 'Remove', exact: true }).click();
+      }
+      await save(j, unsaved(page));
+      world.editing.routes = world.editing.routes.filter(
+        (route) => !sources.includes(route.source),
+      );
       await editingIsSaved(j);
-      return `remove ${r.kind} ${id}`;
+      return `remove ${r.kind} ${id}, said to break ${routes.length} route(s), then the routes of ${sources.join(', ')}`;
     },
   };
 }
@@ -3309,6 +3372,8 @@ export const PROVIDER_GROUP = 'journey-people';
 export const REVIEW_GROUP = 'journey-reviewers';
 /** A group the provider puts nobody into. */
 const OTHER_GROUP = 'journey-others';
+/** A group no move gives a role, which the provider's person holds alone when they are refused. */
+const STRANGER_GROUP = 'journey-strangers';
 
 const LEVELS = ['viewer', 'editor', 'deployer'] as const;
 
@@ -3639,33 +3704,39 @@ const ssoSignIn: Move = {
   },
 };
 
-/** The provider's person is turned away while their groups give no role, and an administrator reads why. */
+/** The provider's person is turned away while their groups give no role, and an administrator reads why. They hold
+ * only a group no role is given by, so whatever roles the journey has made, nothing lets them in. */
 const refusedSignIn: Move = {
   name: 'refused-sign-in',
-  weight: (w) =>
-    w.sso && !w.refusalSeen && givenBy(w, [PROVIDER_GROUP, REVIEW_GROUP]).length === 0 ? 1 : 0,
+  weight: (w) => (w.sso && !w.refusalSeen ? 1 : 0),
   run: async (j) => {
     const { page, leader, browser, provider, world } = j;
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const groups = provider.person.groups;
+    provider.person.groups = [STRANGER_GROUP];
     try {
       const theirs = await context.newPage();
       await theirs.goto(leader.url);
       await theirs.getByRole('link', { name: 'Sign in with SSO' }).click();
       await expect(theirs.getByText('single sign-on refused that account')).toBeVisible();
     } finally {
+      provider.person.groups = groups;
       await context.close();
     }
     await openAdmin(page, 'Accounts');
     await page.getByRole('link', { name: 'Roles', exact: true }).click();
     await page.getByRole('button', { name: 'Refused sign-ins' }).click();
-    const row = page.getByRole('row').filter({ hasText: 'sign_in_refused' }).first();
+    const row = page
+      .getByRole('row')
+      .filter({ hasText: 'an OIDC sign-in is in no group that has a role' })
+      .first();
     // The leader's own logs reach the page on its next pass, so the page is read again until they do.
     await expect(async () => {
       await page.reload();
       await expect(row).toBeVisible({ timeout: 1000 });
-    }).toPass();
+    }).toPass({ timeout: 60_000 });
     await row.getByRole('button', { name: /^\d+ fields?$/ }).click();
-    await expect(row).toContainText(`${PROVIDER_GROUP}, ${REVIEW_GROUP}`);
+    await expect(row).toContainText(STRANGER_GROUP);
     world.refusalSeen = true;
     return `${provider.person.name} is refused, and the logs name their groups`;
   },
@@ -4013,7 +4084,7 @@ export const MOVES: readonly Move[] = [
   importPipeline,
   addRoute,
   addRouteToNewDestination,
-  refusedRoute,
+  brokenRoute,
   blastRadius,
   openChange,
   comment,
@@ -4023,6 +4094,7 @@ export const MOVES: readonly Move[] = [
   rollBack,
   release,
   addSecret,
+  secretFromField,
   rotateSecret,
   regenerateKey,
   addStep,
@@ -4040,6 +4112,7 @@ export const MOVES: readonly Move[] = [
   makeSchemaInPlace,
   fixSchemaType,
   pasteSample,
+  sampleForNewSource,
   editSample,
   deleteSample,
   ...REMOVABLES.map(removeMove),

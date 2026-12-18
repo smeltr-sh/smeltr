@@ -100,6 +100,9 @@ impl Hec {
 /// channel of its own: Splunk tracks acknowledgements per channel, so each sender's must be its own. The raw endpoint
 /// asks every request for one. Otherwise it carries none, since acknowledgements nobody polls would pile up on it.
 pub fn transport(config: &SplunkHecDestinationConfig, token: &str, agent: &ureq::config::Config) -> Collector {
+    // Splunk's examples write the header as `Splunk <token>`, so a token pasted with `Splunk ` in front is used without
+    // it.
+    let token = token.strip_prefix("Splunk ").unwrap_or(token);
     let mut headers = vec![("Authorization".to_string(), format!("Splunk {token}"))];
     if config.acknowledgement == Acknowledgement::Indexer || config.endpoint == Endpoint::Raw {
         headers.push(("X-Splunk-Request-Channel".to_string(), channel()));

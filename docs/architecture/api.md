@@ -45,11 +45,10 @@ A person holds one of three levels in each area (viewer, editor, deployer), or
 is an administrator ([security.md](security.md), Identity and access). Each
 operator route needs one of: a level in the area its path names, a level in
 at least one area, any account, or an administrator. The gate decides the need
-from the method and path alone, against one table (`policy.rs`), and a route
+from the method and path alone, against one table, and a route
 the table does not name is for administrators. A route whose area is in its
 body or its branch needs a level in at least one area, and its handler checks
-the rest once it knows the area. Each route's need lives in the same row as the
-agent catalog's description of it, so the two cannot drift.
+the rest once it knows the area.
 
 A signed-in person's request may carry a body of up to 1 GiB: a bundle edited
 as JSON, a file to import or preview, a lookup table. The gate refuses a
@@ -77,20 +76,21 @@ path answer the same shape.
 | 405 | wrong method |
 | 409 | the state refuses it: a stale base, a name that exists, another build running |
 | 413 | too large |
+| 415 | the request does not say it is JSON (`Content-Type: application/json`) |
 | 422 | understood, and refused by validation |
 | 429 | throttled; `Retry-After` says when to ask again |
 | 500 | the leader's fault |
+| 502 | a service the leader asked failed |
 | 503 | try later |
 
 The routes that answer bytes are the exceptions: the authority's PEM (open),
 and a lookup file, the ledger stream and the git repository (worker). A failure
 there is a status with no envelope.
 
-An operator request body refuses a field it does not know. An answer may add
-fields. Every answer under `/api/` is `Cache-Control: no-store`, and every
-refusal under it is logged by the layer that shapes them, whether or not the
-route said anything where it failed: a 4xx at debug, a 5xx at error, with
-the method, the path, the status and what was said.
+An answer may add fields. Every answer under `/api/` is `Cache-Control:
+no-store`, and every refusal under it is logged by the layer that shapes them,
+whether or not the route said anything where it failed: a 4xx at debug, a 5xx at
+error, with the method, the path, the status and what was said.
 
 ## Names
 

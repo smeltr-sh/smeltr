@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
-use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
@@ -115,7 +115,7 @@ impl Unwritten {
         }
         tracing::warn!(
             name: "unwritten", target: "destinations",
-            subject = %self.subject,
+            destination = %self.subject,
             kind,
             count,
             error = why(),
@@ -495,7 +495,14 @@ impl Round {
         }
         // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
         for doc in group.sent_index.drain(..) {
-            self.rejections.push(Rejection::of(&[], doc, e.message.clone()));
+            self.rejections.push(Rejection {
+                kind: if e.sign_in_refused() {
+                    RejectionKind::SignInRefused
+                } else {
+                    RejectionKind::Refused
+                },
+                ..Rejection::of(&[], doc, e.message.clone())
+            });
         }
         group.pending.clear();
         Ok(())
@@ -527,7 +534,7 @@ fn in_halves<P: Protocol, T: Transport>(
         return None;
     }
     let half = group.pending.len() / 2;
-    crate::debug_when!(round.said.halved.lock().due(), name: "request_halved", target: "destinations", subject = %round.subject, service = protocol.name(), items = group.pending.len(), "a request the service would not take whole is sent as two halves");
+    crate::debug_when!(round.said.halved.lock().due(), name: "request_halved", target: "destinations", destination = %round.subject, service = protocol.name(), items = group.pending.len(), "a request the service would not take whole is sent as two halves");
     let mut tail = Group {
         route: group.route.clone(),
         part: group.part,
@@ -574,7 +581,7 @@ fn deliver<P: Protocol, T: Transport>(
                     return halves;
                 }
                 // One document whose answer alone is past the bound: refused, since asking again reads the same answer.
-                tracing::debug!(name: "answer_too_large", target: "destinations", subject = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
+                tracing::debug!(name: "answer_too_large", target: "destinations", destination = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
                 let mib = MAX_ANSWER_BYTES >> 20;
                 let why = format!("the answer to one document was larger than {mib} MiB");
                 return round.failed(protocol.name(), group, IoError::rejected(why));
@@ -635,7 +642,7 @@ fn deliver<P: Protocol, T: Transport>(
 
 /// Says, at debug once every [`crate::logs::RELOG_EVERY`], that the service asked to be sent less.
 fn say_throttled<P: Protocol>(protocol: &P, response: &Response, round: &Round) {
-    crate::debug_when!(round.said.throttled.lock().due(), name: "throttled", target: "destinations", subject = %round.subject, service = protocol.name(), status = response.status, asked_wait_secs = response.asked_wait().map(|w| w.as_secs()), "the service asked to be sent less, so the rows go back to egress to be sent again after its wait");
+    crate::debug_when!(round.said.throttled.lock().due(), name: "throttled", target: "destinations", destination = %round.subject, service = protocol.name(), status = response.status, asked_wait_secs = response.asked_wait().map(|w| w.as_secs()), "the service asked to be sent less, so the rows go back to egress to be sent again after its wait");
 }
 
 /// Items bound for one route, in one part.
@@ -1024,7 +1031,8 @@ pub(crate) fn credential(
     secrets: &HeldSecrets,
 ) -> Result<String, IoError> {
     let value = super::held(secrets, reference, what, name)?;
-    // A secret pasted with its trailing newline would fail every request, as no header value.
+    // A header value cannot hold a line break, so one inside the value would fail every request, and only here can
+    // the failure name the secret rather than the request.
     if value.chars().any(|c| c.is_control() && c != '\t') {
         return Err(IoError::transient(format!(
             "{what}'s {name} takes {}, whose value holds a line break or control character",
@@ -1084,16 +1092,41 @@ impl ureq::unversioned::resolver::Resolver for Naming {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().unwrap_or_default();
-        ureq::unversioned::resolver::DefaultResolver::default()
+        let key = format!(
+            "{:?} {host} {:?} {:?}",
+            uri.scheme_str(),
+            uri.port_u16(),
+            config.ip_family()
+        );
+        if let Some((at, addrs)) = RESOLVED.lock().get(&key)
+            && at.elapsed() < RESOLVED_FOR
+        {
+            return Ok(addrs.clone());
+        }
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)
             .map_err(|e| match e {
                 ureq::Error::Io(e) => {
                     ureq::Error::Io(std::io::Error::new(e.kind(), format!("could not resolve {host}: {e}")))
                 }
                 e => e,
-            })
+            })?;
+        let mut resolved = RESOLVED.lock();
+        resolved.retain(|_, (at, _)| at.elapsed() < RESOLVED_FOR);
+        resolved.insert(key, (Instant::now(), addrs.clone()));
+        Ok(addrs)
     }
 }
+
+/// How long a host's addresses are used before it is looked up again, so a host whose addresses change is reached at
+/// the old ones for up to that long. Every request resolves its host, even an address, and ureq's lookup under a
+/// timeout starts a thread for each.
+const RESOLVED_FOR: Duration = Duration::from_secs(30);
+
+/// Each host's addresses and when they were looked up, for every agent in the process. Failures are not kept.
+static RESOLVED: std::sync::LazyLock<
+    Mutex<HashMap<String, (Instant, ureq::unversioned::resolver::ResolvedSocketAddrs)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// `agent_config`'s TLS alone, for a caller that sets the rest of the agent itself.
 fn tls_config(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<ureq::tls::TlsConfig, IoError> {
@@ -1163,6 +1196,43 @@ mod tests {
         // The trailing dot keeps a resolver from trying the name under its search domains, where a wildcard answers.
         let e = agent.get("http://es.nowhere.invalid.:9200/").call().unwrap_err();
         assert!(e.to_string().contains("could not resolve es.nowhere.invalid"), "{e}");
+    }
+
+    /// Returns the addresses `Naming` resolves `url` to.
+    fn named(url: &str) -> Result<Vec<std::net::SocketAddr>, ureq::Error> {
+        let config = ureq::Agent::config_builder().build();
+        let resolved =
+            ureq::unversioned::resolver::Resolver::resolve(&Naming, &url.parse().unwrap(), &config, Default::default());
+        resolved.map(|addrs| addrs.to_vec())
+    }
+
+    /// A host looked up within `RESOLVED_FOR` gets the addresses it got then, and one looked up longer ago is looked
+    /// up again.
+    #[test]
+    fn a_host_is_looked_up_again_only_once_its_addresses_are_old() {
+        let kept: ureq::unversioned::resolver::ResolvedSocketAddrs = {
+            let mut addrs = ureq::unversioned::resolver::Resolver::empty(&Naming);
+            addrs.push("192.0.2.7:9200".parse().unwrap());
+            addrs
+        };
+        let key = |host: &str| {
+            format!(
+                "{:?} {host} {:?} {:?}",
+                Some("http"),
+                Some(9200),
+                ureq::config::IpFamily::Any
+            )
+        };
+        let mut resolved = RESOLVED.lock();
+        resolved.insert(key("fresh.nowhere.invalid."), (Instant::now(), kept.clone()));
+        resolved.insert(key("old.nowhere.invalid."), (Instant::now() - RESOLVED_FOR, kept));
+        drop(resolved);
+        assert_eq!(
+            named("http://fresh.nowhere.invalid.:9200/").unwrap(),
+            ["192.0.2.7:9200".parse().unwrap()]
+        );
+        let e = named("http://old.nowhere.invalid.:9200/").unwrap_err();
+        assert!(e.to_string().contains("could not resolve old.nowhere.invalid"), "{e}");
     }
 
     /// One request as a service got it.
@@ -1361,5 +1431,28 @@ mod tests {
         assert_eq!(b.post("/x", b"[]", Duration::from_secs(5)).unwrap().status, 204);
         assert_eq!(*refusals.lock(), 1, "only the first refusal replaced the token");
         assert_eq!(*seen.lock(), ["token-1", "token-2", "token-1", "token-2"]);
+    }
+
+    /// A request whose sign-in was refused rejects each of its rows as `SignInRefused`, so egress names the credentials
+    /// beside each.
+    #[test]
+    fn a_refused_sign_in_refuses_each_row_as_one() {
+        let mut round = Round::new(Duration::from_secs(1), Arc::from("out"), Arc::default());
+        let mut group = Group {
+            route: String::new(),
+            part: 0,
+            pending: vec![(), ()],
+            sent_index: vec![3, 5],
+            bytes: 0,
+        };
+        round
+            .failed("the cluster", &mut group, IoError::of_status(401, "HTTP 401".into()))
+            .unwrap();
+        let refused: Vec<_> = round.rejections.iter().map(|r| (r.doc, r.kind)).collect();
+        assert_eq!(
+            refused,
+            [(3, RejectionKind::SignInRefused), (5, RejectionKind::SignInRefused)]
+        );
+        assert!(group.pending.is_empty());
     }
 }

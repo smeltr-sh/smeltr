@@ -576,6 +576,10 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
 
   // A second metric in another unit is drawn per second against an axis of its own, and leaves as it came.
   await panel.getByRole('button', { name: '+ Metric' }).click();
+  await expect(panel.getByRole('button', { name: '+ Metric' })).toHaveAttribute(
+    'aria-expanded',
+    'true',
+  );
   await panel.getByPlaceholder('Search metrics').fill('smeltr_rows_polled_total');
   await panel.getByRole('option', { name: /smeltr_rows_polled_total/ }).click();
   await expect(admin).toHaveURL(/metric=smeltr_bytes_polled_total&metric=smeltr_rows_polled_total/);

@@ -890,6 +890,7 @@ fn a_rows_salvage_plan_counts_against_the_budget() {
         .map(|dlq| SalvageTarget {
             dlq: DestId::new(dlq),
             doc_id: Some("k".repeat(1000)),
+            placement: None,
             reached: false,
         })
         .collect();

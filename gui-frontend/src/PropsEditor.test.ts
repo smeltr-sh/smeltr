@@ -42,6 +42,7 @@ describe('the shared editor, on an HTTP destination’s headers', () => {
     props: {
       value,
       literalKey: 'headers',
+      accepts: ['text'],
       labels: {
         literal: 'headers',
         credentials: 'credentials',

@@ -183,11 +183,35 @@ struct Queue {
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
     refusals: OnceLock<Arc<RefusalRing>>,
+    /// The credentials the destination signs in with. Empty when the destination names none. See
+    /// [`Egress::signing_in_with`].
+    signs_in: OnceLock<String>,
     /// The deployment is stopping. See [`Egress::finish`].
     finishing: AtomicBool,
 }
 
 impl Queue {
+    /// Returns `why`, followed by the credentials the destination signed in with when `sign_in_refused` and it names
+    /// any.
+    fn told(&self, why: &str, sign_in_refused: bool) -> String {
+        match self.signs_in.get().filter(|c| sign_in_refused && !c.is_empty()) {
+            Some(credentials) => format!(
+                "{}. The destination signed in with {credentials}",
+                why.trim_end_matches('.')
+            ),
+            None => why.to_string(),
+        }
+    }
+
+    /// Gives the rejection `r` its record from `rows` when the destination returned none, and appends the credentials
+    /// the destination signed in with to the reason when the service refused the sign-in.
+    fn answered(&self, rows: &mut [OwnedRecord], r: &mut Rejection) {
+        if r.record.is_none() {
+            r.record = rows.get_mut(r.doc).map(std::mem::take);
+        }
+        r.reason = self.told(&r.reason, r.kind == crate::io::RejectionKind::SignInRefused);
+    }
+
     fn new(budget: usize, account: Arc<MemoryAccount>, destination: Arc<dyn Destination>) -> Self {
         Queue {
             closed: Mutex::new(false),
@@ -204,6 +228,7 @@ impl Queue {
             finishing: AtomicBool::new(false),
             captures: OnceLock::new(),
             refusals: OnceLock::new(),
+            signs_in: OnceLock::new(),
         }
     }
 
@@ -378,6 +403,14 @@ impl Egress {
         self
     }
 
+    /// Sets the credentials named in the stall log line and in the reason of a record refused when the service refuses
+    /// the sign-in: the secrets and versions the destination signed in with, which the service's answer cannot say. A
+    /// second call changes nothing.
+    pub(crate) fn signing_in_with(self, credentials: String) -> Egress {
+        let _ = self.queue.signs_in.set(credentials);
+        self
+    }
+
     /// Tell `pool` whenever this queue frees room, so a lane waiting for room on this queue is run again without
     /// polling.
     pub fn with_pool(self, pool: Arc<Ready>) -> Egress {
@@ -448,9 +481,6 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
 /// The egress thread: answers for every delivery unit handed over, and hands over again what was not delivered.
 fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     let destination = &*queue.destination;
-    // Lends the destination to every line this thread says while it is kept at trace. It opens once, so a line at
-    // trace names its destination itself too, for when trace is turned on after the thread started.
-    let _span = tracing::trace_span!(target: "destinations", "an egress thread", subject = name).entered();
     // Delivery units to hand over again, each with when: ones that were not delivered, and refused rows kept.
     let mut again: Vec<(Instant, DeliveryUnit)> = Vec::new();
     let mut backoff = RETRY_MIN;
@@ -501,7 +531,8 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
         // A hand-over that failed is this thread's to answer for.
         if !failed_sends.is_empty() {
             for (delivery_unit, e) in failed_sends {
-                note_stall(metrics, id, name, &e, &mut stalled);
+                let why = queue.told(&e.message, e.sign_in_refused());
+                note_stall(metrics, id, name, &why, &mut stalled);
                 again.push(failed(delivery_unit));
             }
             cut_off = false;
@@ -541,7 +572,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                     };
                     tracing::trace!(
                         name: "completed", target: "destinations",
-                        subject = name,
+                        destination = name,
                         batch = owed.delivery_unit.batch,
                         sent_as = c.batch,
                         refused = c.rejections.len(),
@@ -554,7 +585,9 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                         // answers by counting the rows lost.
                         let throttled = undelivered.error.throttled_wait();
                         if throttled.is_none() {
-                            note_stall(metrics, id, name, &undelivered.error, &mut stalled);
+                            let error = &undelivered.error;
+                            let why = queue.told(&error.message, error.sign_in_refused());
+                            note_stall(metrics, id, name, &why, &mut stalled);
                             failures = true;
                         }
                         let rest = remainder(
@@ -612,7 +645,8 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                 }
             }
             Err(e) => {
-                note_stall(metrics, id, name, &e, &mut stalled);
+                let why = queue.told(&e.message, e.sign_in_refused());
+                note_stall(metrics, id, name, &why, &mut stalled);
                 cut_off = false;
                 take_back_all(queue, &mut queue.ledger.lock(), &mut again);
                 queue.sleep_unless_closed(backoff);
@@ -722,9 +756,7 @@ fn finish(
     }
     note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for r in &mut rejections {
-        if r.record.is_none() {
-            r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
-        }
+        queue.answered(&mut delivery_unit.rows, r);
     }
     let mut carried = std::mem::take(&mut delivery_unit.carried);
     let (backoff, shown) = match delivery_unit.held.take() {
@@ -734,7 +766,7 @@ fn finish(
     let holds = queue.holds_refusals.load(Ordering::Relaxed);
     tracing::trace!(
         name: "finished", target: "destinations",
-        subject = name,
+        destination = name,
         batch = delivery_unit.batch,
         rows = delivery_unit.rows.len(),
         refused = rejections.len(),
@@ -742,7 +774,7 @@ fn finish(
     );
     // A row too large for the destination would be refused every time it is sent again: its answer is `Unprocessable`.
     let (kept, passed): (Vec<Rejection>, Vec<Rejection>) = (rejections.into_iter())
-        .partition(|r| holds && r.kind == crate::io::RejectionKind::Refused && r.record.is_some());
+        .partition(|r| holds && r.kind != crate::io::RejectionKind::TooLarge && r.record.is_some());
     carried.extend(passed);
     if kept.is_empty() {
         // Released first: the reader may commit on the acknowledgment, and what it held is free by then.
@@ -821,9 +853,7 @@ fn remainder(
     }
     note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for mut r in rejections {
-        if r.record.is_none() {
-            r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
-        }
+        queue.answered(&mut delivery_unit.rows, &mut r);
         delivery_unit.carried.push(r);
     }
     let rows: Vec<OwnedRecord> = kept
@@ -875,7 +905,7 @@ fn abandon<'a>(units: impl Iterator<Item = &'a DeliveryUnit>) {
 /// Count a failure, mark the destination unhealthy, and log the stall, again every [`crate::logs::RELOG_EVERY`]
 /// while it lasts. This thread owns the client, so it is the only writer of `smeltr_destination_healthy` and
 /// `smeltr_destination_stalls_total`.
-fn note_stall(metrics: &MetricsHandle, id: DestId, name: &str, e: &IoError, stalled: &mut Option<Instant>) {
+fn note_stall(metrics: &MetricsHandle, id: DestId, name: &str, why: &str, stalled: &mut Option<Instant>) {
     let label = id.to_string();
     metrics.incr("smeltr_destination_stalls_total", &[("destination", label.as_str())], 1);
     metrics.gauge("smeltr_destination_healthy", &[("destination", label.as_str())], 0.0);
@@ -883,8 +913,8 @@ fn note_stall(metrics: &MetricsHandle, id: DestId, name: &str, e: &IoError, stal
         *stalled = Some(Instant::now());
         tracing::warn!(
             name: "stalled", target: "destinations",
-            subject = name,
-            error = %e,
+            destination = name,
+            error = why,
             "a destination is stalled: its rows are held here and re-sent until it recovers. Nothing is committed \
              past them, and the sources feeding it stop once this destination's buffer is full."
         );
@@ -908,7 +938,7 @@ fn note_cut_off(
         // nothing. A cut-off stall is told again once its log is due; a failed send's is told by its retries.
         Some(e) if stalled.is_none() || (*cut_off && stall_log_due(*stalled)) => {
             *cut_off = true;
-            note_stall(metrics, id, name, &IoError::transient(e), stalled);
+            note_stall(metrics, id, name, &e, stalled);
         }
         None if *cut_off => {
             *cut_off = false;
@@ -1061,7 +1091,7 @@ fn clear_stall(metrics: &MetricsHandle, id: DestId, name: &str, stalled: &mut Op
     if stalled.take().is_some() {
         tracing::info!(
             name: "recovered", target: "destinations",
-            subject = name,
+            destination = name,
             "a destination recovered"
         );
     }
@@ -1403,5 +1433,48 @@ mod tests {
         );
         queued(&queue, 14);
         assert_eq!(bank.borrowed(), 16, "the unit took what the sender left");
+    }
+
+    /// Only a refusal of the credentials names them, and only when the destination signs in with any.
+    #[test]
+    fn a_refused_sign_in_names_the_secrets_it_was_sent() {
+        let bank = MemoryBank::new(100);
+        let q = queue(100, &bank, 0);
+        assert_eq!(q.told("HTTP 401", true), "HTTP 401", "nothing to name yet");
+        q.signs_in
+            .set("the stored secret \"es-auth\" at version 3".to_string())
+            .unwrap();
+        assert_eq!(
+            q.told("HTTP 401", true),
+            "HTTP 401. The destination signed in with the stored secret \"es-auth\" at version 3"
+        );
+        assert_eq!(
+            q.told("denied.", true),
+            "denied. The destination signed in with the stored secret \"es-auth\" at version 3",
+            "one period between them"
+        );
+        assert_eq!(q.told("HTTP 400", false), "HTTP 400");
+        let unsigned = queue(100, &bank, 0);
+        unsigned.signs_in.set(String::new()).unwrap();
+        assert_eq!(unsigned.told("HTTP 401", true), "HTTP 401");
+    }
+
+    /// A refused sign-in carried past a partial retry names the credentials too, as one in the final answer does.
+    #[test]
+    fn a_refused_sign_in_carried_to_a_retry_names_the_secrets() {
+        let bank = MemoryBank::new(100);
+        let q = queue(100, &bank, 100);
+        q.signs_in.set("the environment variable ES_AUTH".to_string()).unwrap();
+        let unit = delivery_unit(&q, 10);
+        let refused = crate::io::Rejection {
+            kind: crate::io::RejectionKind::SignInRefused,
+            ..crate::io::Rejection::of(&[], 0, "HTTP 401")
+        };
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test");
+        let rest = remainder(&q, &metrics, DestId::new(0), unit, vec![refused], &[]);
+        assert_eq!(
+            rest.carried[0].reason,
+            "HTTP 401. The destination signed in with the environment variable ES_AUTH"
+        );
     }
 }

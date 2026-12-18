@@ -32,6 +32,7 @@ use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::body::Bytes;
@@ -133,17 +134,10 @@ pub(crate) fn open(
         .tokens
         .iter()
         .map(|(name, reference)| {
-            let value = super::held(secrets, reference, "the receiver", &format!("token {name:?}"))?;
-            // A token pasted with its trailing newline would match no request, since no header value holds one.
-            match value.trim() {
-                "" => Err(IoError::transient(format!(
-                    "receiver token {name:?} is empty, which would admit anyone"
-                ))),
-                token => Ok(Admits {
-                    token: token.as_bytes().to_vec(),
-                    acknowledges: acknowledging(name),
-                }),
-            }
+            Ok(Admits {
+                token: super::held(secrets, reference, "the receiver", &format!("token {name:?}"))?.into_bytes(),
+                acknowledges: acknowledging(name),
+            })
         })
         .collect::<Result<Vec<_>, IoError>>()?;
     let shared = Shared::opened(config, bank);
@@ -308,14 +302,8 @@ where
         tokio::net::TcpListener::from_std(listener)
     }
     .map_err(|e| IoError::transient(format!("receiver could not serve {}: {e}", config.listen)))?;
-    let task = runtime.spawn(serve_streams(
-        listener,
-        allow_from,
-        config.connections,
-        tls,
-        shared.clone(),
-        handle,
-    ));
+    let task = runtime
+        .spawn(serve_streams(listener, allow_from, config.connections, tls, shared.clone(), handle).in_current_span());
     Ok(Box::new(ReceiverSource {
         shared,
         serving: Some(Serving::Task(task)),
@@ -372,14 +360,8 @@ pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecret
             };
             let listener = tokio::net::TcpListener::from_std(socket.into()).map_err(unserved)?;
             let limits = config.connections;
-            runtime.spawn(serve_streams(
-                listener,
-                allow_from,
-                limits,
-                tls,
-                shared.clone(),
-                read_to_end,
-            ))
+            runtime
+                .spawn(serve_streams(listener, allow_from, limits, tls, shared.clone(), read_to_end).in_current_span())
         }
     };
     Ok(Box::new(ReceiverSource {
@@ -465,7 +447,7 @@ pub(crate) fn serve_router(
             };
             let mut server = server.acceptor(acceptor).handle(handle.clone());
             bound_header_read(server.http_builder());
-            runtime.spawn(async move { stopped(server.serve(service).await) })
+            runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
         None => axum_server::from_tcp(listener).map(|server| {
             let acceptor = Tapping {
@@ -479,7 +461,7 @@ pub(crate) fn serve_router(
             };
             let mut server = server.acceptor(acceptor).handle(handle.clone());
             bound_header_read(server.http_builder());
-            runtime.spawn(async move { stopped(server.serve(service).await) })
+            runtime.spawn(async move { stopped(server.serve(service).await) }.in_current_span())
         }),
     };
     served
@@ -1082,7 +1064,7 @@ impl Shared {
         if since.is_none_or(|at| at.elapsed() >= crate::logs::RELOG_EVERY) {
             tracing::warn!(
                 name: "receiver_refused", target: "sources",
-                subject = %peer.ip().to_canonical(),
+                sender = %peer.ip().to_canonical(),
                 reason,
                 status = answer.status().as_u16(),
                 refused = *count,
@@ -1943,8 +1925,9 @@ async fn otlp_grpc(
 }
 
 /// A remote_write request: a snappy-compressed `WriteRequest` of 1.0 or 2.0, refused unread when it is sent as
-/// anything else. Its payload is its decompressed body, which transform decodes, so it is answered 202 with no
-/// counts: 2.0 has a sender assume nothing of a 202 that names none.
+/// anything else. Its payload is its decompressed body, which transform decodes, so it is answered 202. A 2.0 one is
+/// answered with what it holds as the scan before it is taken counts it: Prometheus counts a 2.0 write answered with
+/// no counts as failed, though the specification lets a 202 name none.
 async fn prometheus_write(
     State(server): State<Arc<Server>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1962,10 +1945,19 @@ async fn prometheus_write(
         )),
         Ok(_) => Ok(None),
     };
-    let cut =
-        |body, holding: &mut Holding<'_>| prometheus_cut(&server, body, holding, content_type.unwrap_or_default());
+    let written = std::sync::OnceLock::new();
+    let cut = |body, holding: &mut Holding<'_>| {
+        prometheus_cut(&server, body, holding, content_type.unwrap_or_default(), &written)
+    };
     take_in(&server, peer, &headers, named, Incoming::Snappy(body), cut, |outcome| {
-        server.answer(outcome)
+        let delivered = matches!(outcome, Outcome::Delivered | Outcome::Acked(_));
+        let mut answer = server.answer(outcome);
+        if let (true, Some(Some(counts))) = (delivered, written.get()) {
+            for (header, n) in prometheus::WRITTEN.into_iter().zip(*counts) {
+                answer.headers_mut().insert(header, n.into());
+            }
+        }
+        answer
     })
     .await
 }
@@ -1973,11 +1965,13 @@ async fn prometheus_write(
 /// A request decompressed within what the receiver takes, as one payload filed under its content type, refused with 413
 /// where it would hold more decoded than a request decodes within. The snappy header says what decompressing holds
 /// before it starts, so the read budget takes that first, and the inbox counts the request as its decompressed body.
+/// What a 2.0 request holds goes in `written`.
 fn prometheus_cut(
     server: &Server,
     body: Vec<u8>,
     holding: &mut Holding<'_>,
     content_type: &str,
+    written: &std::sync::OnceLock<Option<prometheus::Written>>,
 ) -> Result<Cutter, Box<Response>> {
     let refused = |outcome| Box::new(server.answer(outcome));
     let len = prometheus::decompressed_len(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
@@ -1994,13 +1988,12 @@ fn prometheus_cut(
     holding.hold(body.len() + len).map_err(refused)?;
     let body = prometheus::decompress(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
     // A request that does not read is taken, and decoding notes why.
-    if let Ok(version) = prometheus::readable(Some(content_type))
-        && let Some(why) = prometheus::too_large(&body, version, server.decodes())
-    {
-        let why = format!("{why}; lower max_samples_per_send in this remote_write's queue_config");
-        return Err(Box::new(
-            (StatusCode::PAYLOAD_TOO_LARGE, format!("{why}\n")).into_response(),
-        ));
+    if let Ok(version) = prometheus::readable(Some(content_type)) {
+        let taken = prometheus::taken(&body, version, server.decodes()).map_err(|why| {
+            let why = format!("{why}; lower max_samples_per_send in this remote_write's queue_config");
+            Box::new((StatusCode::PAYLOAD_TOO_LARGE, format!("{why}\n")).into_response())
+        })?;
+        written.get_or_init(|| taken);
     }
     holding.counts(body.len());
     Ok(payload(body, content_type))
@@ -2781,7 +2774,7 @@ impl Held {
                     tracing::warn!(
                         name: "connection_too_large",
                         target: "sources",
-                        subject = %self.remote,
+                        sender = %self.remote,
                         "a connection is closed: what it holds and its next read need {} bytes, and the receiver \
                          holds at most {}",
                         too_large.bytes,
@@ -2803,7 +2796,7 @@ impl Held {
                         tracing::warn!(
                             name: "connection_no_room",
                             target: "sources",
-                            subject = %self.remote,
+                            sender = %self.remote,
                             "a connection is closed: not enough memory for its next read"
                         );
                         return Err(Closed);
@@ -2883,7 +2876,7 @@ async fn serve_datagrams<C>(
         if !admitted {
             tracing::trace!(
                 name: "refused", target: "sources",
-                subject = %peer,
+                sender = %peer,
                 "a datagram is dropped: its address is in none of the receiver's allowFrom networks"
             );
         }
@@ -2979,7 +2972,7 @@ async fn serve_streams<H, F>(
         if !admits(&allow_from, peer) {
             tracing::trace!(
                 name: "refused", target: "sources",
-                subject = %peer,
+                sender = %peer,
                 "a connection is closed: its address is in none of the receiver's allowFrom networks"
             );
             offer_closed(&*shared, &remote, tls.is_some(), &refused(peer));
@@ -2996,35 +2989,38 @@ async fn serve_streams<H, F>(
         };
         let (tls, shared, handle) = (tls.clone(), shared.clone(), handle.clone());
         let tcp = Marked::new(tcp, &place, &open);
-        let abort = tasks.spawn(async move {
-            let (inner, tls): (Box<dyn Stream>, bool) = match tls {
-                None => (Box::new(tcp), false),
-                Some(tls) => match handshake(&tls, tcp).await {
-                    Ok(stream) => (Box::new(stream), true),
-                    Err(e) => {
-                        tracing::trace!(
-                            name: "receiver_handshake_failed", target: "sources",
-                            subject = %peer,
-                            error = %e,
-                            "a sender's TLS handshake failed"
-                        );
-                        offer_closed(&*shared, &remote, true, &format!("TLS handshake failed: {e}"));
-                        return;
-                    }
-                },
-            };
-            let stream = Box::new(Tapped {
-                inner,
-                tap: Some(shared.clone() as Arc<dyn RawTap>),
-                remote: remote.clone(),
-                tls,
-            });
-            handle(Connection {
-                stream,
-                inlet: Inlet { remote, shared },
-            })
-            .await;
-        });
+        let abort = tasks.spawn(
+            async move {
+                let (inner, tls): (Box<dyn Stream>, bool) = match tls {
+                    None => (Box::new(tcp), false),
+                    Some(tls) => match handshake(&tls, tcp).await {
+                        Ok(stream) => (Box::new(stream), true),
+                        Err(e) => {
+                            tracing::trace!(
+                                name: "receiver_handshake_failed", target: "sources",
+                                sender = %peer,
+                                error = %e,
+                                "a sender's TLS handshake failed"
+                            );
+                            offer_closed(&*shared, &remote, true, &format!("TLS handshake failed: {e}"));
+                            return;
+                        }
+                    },
+                };
+                let stream = Box::new(Tapped {
+                    inner,
+                    tap: Some(shared.clone() as Arc<dyn RawTap>),
+                    remote: remote.clone(),
+                    tls,
+                });
+                handle(Connection {
+                    stream,
+                    inlet: Inlet { remote, shared },
+                })
+                .await;
+            }
+            .in_current_span(),
+        );
         open.lock().started(place.id, abort);
     }
 }
@@ -3141,7 +3137,7 @@ impl Said {
                 self.budget
             ),
         };
-        tracing::warn!(name: "receiver_connection_closed", target: "sources", subject = %peer, "{message}");
+        tracing::warn!(name: "receiver_connection_closed", target: "sources", sender = %peer, "{message}");
     }
 
     /// Logs that a connection from `peer` was refused, and returns why.
@@ -3157,7 +3153,7 @@ impl Said {
             budget: self.budget,
         };
         if self.refused[at].due() {
-            tracing::warn!(name: "receiver_connection_refused", target: "sources", subject = %peer, "{refusal}");
+            tracing::warn!(name: "receiver_connection_refused", target: "sources", sender = %peer, "{refusal}");
         }
         refusal
     }
@@ -3361,7 +3357,7 @@ impl Sockets {
                 }
                 Err(e) => tracing::warn!(
                     name: "receiver_not_bound", target: "sources",
-                    subject = %named(listen),
+                    listen = %named(listen),
                     error = %e,
                     "the worker could not hold a receiver's address across deploys; the runtime will try it itself"
                 ),

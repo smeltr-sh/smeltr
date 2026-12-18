@@ -72,12 +72,12 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
 FROM builder AS tests
 RUN arch=$(uname -m) \
     && case $arch in \
-        x86_64) sum=682c21b777c333e96fd532e114d3a5a894e0729ab88d94c0a9f20f8419695428 ;; \
-        aarch64) sum=b2e33d7c72de7ade0ff7b3a948ac37516b24f8a836b7a8870c1f634a94be9de9 ;; \
+        x86_64) sum=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a ;; \
+        aarch64) sum=ca1f81a5b86533eb45ab97e0064aa88e925e53aab9a698ca6331a7cad1f85f07 ;; \
     esac \
     && : "${sum:?no nextest for $arch}" \
     && curl --proto '=https' --tlsv1.2 -sSfL -o /nextest.tar.gz \
-        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.146/cargo-nextest-0.9.146-$arch-unknown-linux-gnu.tar.gz" \
+        "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$arch-unknown-linux-gnu.tar.gz" \
     && echo "$sum  /nextest.tar.gz" | sha256sum -c - \
     && tar -xzf /nextest.tar.gz -C /root/.cargo/bin && rm /nextest.tar.gz
 COPY . .

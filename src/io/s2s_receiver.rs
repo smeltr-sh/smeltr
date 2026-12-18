@@ -258,7 +258,7 @@ impl Handler {
             End::Malformed { at, within, what } => tracing::warn!(
                 name: "malformed",
                 target: "sources",
-                subject = %remote,
+                sender = %remote,
                 forwarder,
                 offset = at,
                 within,
@@ -269,7 +269,7 @@ impl Handler {
             End::Token(why) => tracing::warn!(
                 name: "token_refused",
                 target: "sources",
-                subject = %remote,
+                sender = %remote,
                 forwarder,
                 why,
                 "a forwarder's connection is closed: its token was refused"
@@ -277,14 +277,14 @@ impl Handler {
             End::Silent => tracing::debug!(
                 name: "silent",
                 target: "sources",
-                subject = %remote,
+                sender = %remote,
                 forwarder,
                 "a connection is closed: it did not finish its S2S handshake in time"
             ),
             End::OldProtocol => tracing::warn!(
                 name: "old_protocol",
                 target: "sources",
-                subject = %remote,
+                sender = %remote,
                 forwarder,
                 "a forwarder's connection is closed: it is set to send S2S v3 (enableOldS2SProtocol), and this \
                  receiver reads v4"
@@ -453,7 +453,7 @@ impl Handler {
                             tracing::warn!(
                                 name: "line_cut",
                                 target: "sources",
-                                subject = %inlet.remote,
+                                sender = %inlet.remote,
                                 forwarder,
                                 "a forwarder sent no more of a line for 30 s, and it is cut where it stopped: its file \
                                  stopped mid-line"

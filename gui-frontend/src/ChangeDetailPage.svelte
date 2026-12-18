@@ -45,6 +45,7 @@
   import PageHeader from './PageHeader.svelte';
   import PencilIcon from './PencilIcon.svelte';
   import { ask } from './Confirm.svelte';
+  import { deployAsking } from './deployAnyway';
   import Help from './Help.svelte';
   import ConflictChoices, { UNCHOSEN } from './ConflictChoices.svelte';
   import PushState from './PushState.svelte';
@@ -98,7 +99,6 @@
   /** Which part of the change the left column shows. */
   const TABS = ['conversation', 'saves', 'tests', 'schemas'] as const;
   let tab = $state<(typeof TABS)[number]>('conversation');
-  let dockHeight = $state(0);
   let subtabs = $state<HTMLElement>();
 
   /** Opens a tab from the dock, bringing its row into view: the dock stays put while the page scrolls. */
@@ -391,9 +391,10 @@
       action: heldAt ? 'Approve' : 'Approve & deploy',
     });
     if (!ok) return;
+    const title = `"${loaded.change.title}"`;
     await deploying.run(async () => {
-      const res = await deployChange(branch);
-      if (res.ok) {
+      const res = await deployAsking(title, (confirm) => deployChange(branch, confirm));
+      if (res?.ok) {
         // Approving merged this branch and deleted it, so nothing may stay
         // pointed at it.
         const moved = leaveBranch(branch);
@@ -621,7 +622,6 @@
           />
         </div>
       </div>
-      <div class="dock-room" style:height="{dockHeight}px"></div>
       <ChangeDock
         reviews={reviewState}
         tests={tally}
@@ -637,7 +637,6 @@
         {deployDisabledReason}
         ondeploy={confirmDeploy}
         held={heldAt !== null}
-        bind:height={dockHeight}
       />
     {/if}
   {/if}

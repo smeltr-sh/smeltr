@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use smeltr::heartbeat::{HeartbeatClient, HeartbeatRequest, MetricSampleDto, PartitionRef, ThreadHeartbeat};
+use smeltr::leader::AppState;
+use smeltr::leader::api::ungated_router;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
-use smeltr::leader::{AppState, router};
 
 /// A path under the temp directory that no other test in this binary can
 /// name, for a `data_dir` or a clone destination.
@@ -84,7 +85,7 @@ fn start_leader_with_registry(registry: Arc<Registry>) -> (String, std::path::Pa
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             tx.send(addr.port()).unwrap();
-            axum::serve(listener, router(state)).await.unwrap();
+            axum::serve(listener, ungated_router(state)).await.unwrap();
         });
     });
     let port = rx.recv().expect("leader thread reports its bound port");
@@ -114,7 +115,7 @@ fn a_client_that_never_finishes_its_headers_is_cut_off() {
             let mut server = axum_server::from_tcp(listener).unwrap();
             smeltr::leader::listen::bound(server.http_builder(), std::time::Duration::from_secs(1));
             server
-                .serve(router(app_state(store, data_dir)).into_make_service())
+                .serve(ungated_router(app_state(store, data_dir)).into_make_service())
                 .await
                 .unwrap();
         });
@@ -194,7 +195,7 @@ fn start_leader_tls() -> (String, Vec<u8>) {
             tx.send(addr.port()).unwrap();
             axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                 .unwrap()
-                .serve(router(state).into_make_service())
+                .serve(ungated_router(state).into_make_service())
                 .await
                 .unwrap();
         });
@@ -361,11 +362,11 @@ struct MutationResult {
     ok: bool,
 }
 
-/// Land a bundle on `main` for one group, the way a deploy does. This is also what makes the group exist
-/// (`groups/<id>/system.json` is always among `bundle_files`' output) -- creating one and configuring it are HTTP
-/// calls this router does not serve (`config_api`/`worker_groups_api`, binary-crate only; see `leader::mod` docs),
-/// so the tests here land the commit directly, as `main`'s head is what a worker actually reads. Returns the commit
-/// -- what every worker then runs.
+/// Commits a bundle to `main` for one group, the way a deploy does. This is also what makes the group exist
+/// (`groups/<id>/system.json` is always among `bundle_files`' output). Creating a group and configuring it are HTTP
+/// calls `ungated_router` does not serve (`api::config`, `api::worker_groups`: `api::router` serves them behind the
+/// gate), so the tests here commit directly, as `main`'s head is what a worker actually reads. Returns the commit:
+/// what every worker then runs.
 fn commit_for_group(data_dir: &std::path::Path, group_id: &str, source_id: Option<&str>) -> String {
     let json = match source_id {
         None => r#"{"version":1}"#.to_string(),
@@ -956,7 +957,7 @@ fn beat_status(base: &str, token: &str, worker_id: &str, stopping: bool) -> u16 
     }
 }
 
-fn roster(base: &str) -> Vec<smeltr::leader::WorkerOut> {
+fn roster(base: &str) -> Vec<smeltr::leader::api::status::WorkerOut> {
     let mut listed: serde_json::Value = ureq::get(format!("{base}/api/workers"))
         .call()
         .unwrap()

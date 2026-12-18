@@ -96,10 +96,11 @@
   <dl>
     <dt><strong>A step changes nothing</strong></dt>
     <dd>Check that it is not disabled and that its filter is true on the sample's records.</dd>
-    <dt><strong>Saving refuses the pipeline</strong></dt>
+    <dt><strong>A save shows an error on a step</strong></dt>
     <dd>
-      The message names the step by its id and what it refuses, such as an If condition that is not
-      a bool.
+      The pipeline is saved. The error shows on the step and names what is wrong, such as an If
+      condition that is not a bool. A worker group that does not load it keeps running what it ran,
+      so fix the step before you deploy. Deploy asks you to confirm first.
     </dd>
   </dl>
 

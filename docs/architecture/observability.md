@@ -24,8 +24,7 @@ its own, sees what accumulated since it last committed, and commits only
 once its delivery has landed, so a failed delivery leaves the counts owed.
 A counter that did not move reports 0, so every reader tells an idle
 subject from a silent process: only a process that stopped reporting
-leaves a gap. A reader and an egress thread start their record counters at 0,
-so a subject reports before its first record.
+leaves a gap, and a subject reports before its first record.
 Three consumers, for three audiences: the heartbeat carries metrics to the
 leader for the live view of the fleet, a **smeltr metrics source** turns
 the registry into ordinary records that route through a pipeline to a real
@@ -104,25 +103,21 @@ Every line carries a class and a type, and a service when it talks to one.
 Each is its own field wherever the line goes: the heartbeat, the leader's
 store, the Logs page and the Smeltr logs source.
 
-- The class is the part of Smeltr the line is about, one of a fixed list
-  (`logs::levels`): sources, destinations, pipelines, deploy and so on.
+- The class is the part of Smeltr the line is about, one of a fixed list:
+  sources, destinations, pipelines, deploy and so on.
 - The type is what happened, in snake_case. It never repeats the class, the
   service or the process that logged it, since the process is on every line
   already.
 - The service is the outside service the code that logged it talks to: a
   source's or destination's kind, an ACME authority, an OIDC provider, the git
-  remote. It is looked up from where the line is logged in the code, through one
-  list. A line from code that several services share has no service.
+  remote. A line from code that several services share has no service.
 
-A library's lines are filtered when they are logged, not at a call site, so
-they take their class from where they run. They are the one exception to
-every line having a class and a type that says what happened. librdkafka's get
-the service kafka and the class of the source or destination whose client logged
-them, and the part of librdkafka that logged them in a `facility` field. Any
-other library's line takes the class of the Smeltr span it runs inside.
-Outside any span it has no class, since nothing says which part of Smeltr it
-is about, and the default level applies to it. A library says no type of its
-own, so its line's type is the library's name (`ureq`, `librdkafka`).
+A library's lines are the one exception to every line having a class and a
+type that says what happened. A library's line takes the class of the part of
+Smeltr it runs for; librdkafka's also get the service kafka. When it runs for
+no part of Smeltr it has no class, and the default level applies to it. A
+library says no type of its own, so its line's type is the library's name
+(`ureq`, `librdkafka`).
 
 ### Who reads a line
 
@@ -145,10 +140,7 @@ flowchart LR
 
 On a Kafka source's line, an override for kafka wins over one for sources. A
 process starts at its startup log level and keeps the leader's levels from its
-next heartbeat. A call site of ours is asked once whether it is kept, and
-asked again only when the levels change, so a line below its level costs
-nothing. A library's is asked each time, since the span around it decides its
-class.
+next heartbeat. A line of ours below its level is skipped before it is built.
 
 What bounds output is the call site. A loop that refuses a thousand records
 reports once, with a thousand in a field; occupancy is then a property of the
@@ -174,8 +166,11 @@ line carries how long it held, so a reader of the log alone can see the
 outage whole. A failure that repeats is logged once, with its count, not once
 per retry; what a loop refuses it reports once with a count. A call site
 names a literal class and type with one constant sentence, and what varies
-rides in fields: `subject` names the thing the line is about, `error` carries
-what failed. Every refused answer the leader gives is logged by the layer
+rides in fields: `source`, `destination` or `pipeline` names the object the
+line is about, `subject` names anything else it is about, and `error` carries
+what failed. Every line about an object names it, whoever logs the line: its
+threads, a library its client uses, and its issues' `began` and `cleared` lines.
+Every refused answer the leader gives is logged by the layer
 that shapes it, and every security event by the store, once the change it
 records has committed, so neither depends on the handler remembering to. A
 security event is a `recorded` line of class `api`, and nothing else holds
@@ -186,12 +181,10 @@ the method and path it came by, and logged at warn, so the handler that forgot
 is found. Every request and its answer are logged at trace, with who asked, the
 status and how long it took, and never a body.
 
-A span marks a stretch of work and names what it is about. Every line logged
-inside it carries the span's fields, so a line deep in a commit names its
-source and batch, and the span is logged when it closes, with how long it was
-open. A thing that recurs, such as a failure retried every round, is logged at
-trace each time, and at debug when it starts and every `RELOG_EVERY` while it
-goes on.
+A line names what it is about, so a line deep in a commit names its source and
+batch. A thing that recurs, such as a failure retried every round, is logged at
+trace each time, and at debug when it starts and again while it goes on, often
+enough that its warning lasts while it does.
 
 ## What a heartbeat carries
 
@@ -302,7 +295,7 @@ produced, how many records held each, and as what, and how many of an
 undeclared field's values read as a time: a shape the automatic time reading
 takes, or a count with an epoch's digits. A field all of whose values did is
 proposed as a `datetime`, from a sample or from production alike. The first batch to reach the
-route after the interval tallies, decided with one atomic load, and every
+route after the interval tallies, and every
 other batch runs untouched, so the cost follows the configuration and the
 clock rather than the traffic. A record no route took is keyed on every batch,
 because a stream nothing selects is what those records are: a HEC or S2S
@@ -377,7 +370,7 @@ counts; the newest suggestion is the one served.
 
 The leader keeps every counter and gauge as a series for thirty days, one per
 worker where it names no source, destination or pipeline, finer for the recent past and coarser for
-the old (`leader::series`). Any one of them can be asked of over a window:
+the old. Any one of them can be asked of over a window:
 narrowed by its labels, split by one, and drawn per second or as what each
 minute, hour or day added up to on the reader's clock, and over the same
 window a week before (`GET /api/series`).
@@ -393,10 +386,7 @@ Issues page no longer shows can still be read. Such a line is the issue
 itself, and the catalog's "a worker logged warnings" entry leaves it out.
 A failure a page shows from the leader's own state -- why the last ACME order
 failed, why the remote is not followed, why a save is not on the host, why the
-list of releases was not read -- is logged where it is recorded, by
-construction: the message is held as a `Noted`, which only the line that logs
-it can make, so a stored failure that was never logged does not compile; past
-the store, where one is read back, the guarantee holds by convention. A line
+list of releases was not read -- is logged where it is recorded. A line
 that is a catalog issue's own carries the issue's name, as an issue's lines do,
 so the catalog says it once.
 Every refused API call is logged by the layer that shapes every answer

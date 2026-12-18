@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
-use crate::io::secrets::{NamedCertificate, NamedSecret};
+use crate::io::secrets::{NamedCertificate, NamedSecret, Owner};
 use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
@@ -48,7 +48,7 @@ pub fn load_str(json: &str) -> Result<super::LoadedSystem, LoadError> {
 /// declared, which is what a relative lookup path resolves against.
 pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::LoadedSystem, LoadError> {
     let file: FileConfig = serde_json::from_str(json)?;
-    from_file_config_at(file, declared_at)
+    from_file_config_at(file, declared_at, &Resolved::default())
 }
 
 /// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
@@ -59,10 +59,22 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
-    match super::validate(file, declared_at) {
-        Ok(_) => Vec::new(),
-        Err(LoadError::Validation(errs)) => errs,
-        Err(e) => vec![e.to_string().into()],
+    validated_at(file, declared_at, &Resolved::default())
+        .err()
+        .unwrap_or_default()
+}
+
+/// Returns the topology `file` resolves to, or every problem that stops it. `known` is as
+/// [`super::validate_over`] takes it.
+pub fn validated_at(
+    file: FileConfig,
+    declared_at: &DeclaredAt,
+    known: &Resolved,
+) -> Result<TopologyConfig, Vec<ValidationError>> {
+    match super::validate_over(file, declared_at, known) {
+        Ok(system) => Ok(system.topology),
+        Err(LoadError::Validation(errs)) => Err(errs),
+        Err(e) => Err(vec![e.to_string().into()]),
     }
 }
 
@@ -165,9 +177,47 @@ impl BundleAt {
 /// configuration parsed from a string has none, and so can name no lookup file.
 pub type DeclaredAt = HashMap<String, BundleAt>;
 
+/// A bundle's schemas and grok patterns, each read and checked once. A group runs `shared/` merged with its own
+/// subtree, so a schema `shared/` declares reads the same in every merge: [`super::validate_over`] takes it rather
+/// than reading it again for each group. A pattern can name another, so the checks are taken only by a merge whose
+/// patterns are the same.
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// Each schema by id, or why its fields do not read.
+    schemas: HashMap<String, Result<Arc<Schema>, String>>,
+    /// The patterns checked, by id.
+    patterns: crate::plan::config::GrokPatterns,
+    /// Each grok pattern by id, and what is wrong with it.
+    grok_patterns: HashMap<String, Option<String>>,
+}
+
+/// What `file`'s schemas and grok patterns resolve to on their own. An id declared twice keeps the one the load keeps:
+/// the first schema, the last pattern.
+pub fn resolve(file: &FileConfig) -> Resolved {
+    let patterns: crate::plan::config::GrokPatterns = (file.grok_patterns.iter())
+        .map(|p| (p.id.clone(), p.pattern.clone()))
+        .collect();
+    let mut schemas = HashMap::new();
+    for dto in &file.schemas {
+        (schemas.entry(dto.id.clone())).or_insert_with(|| crate::schema::read(dto).map(Arc::new));
+    }
+    Resolved {
+        schemas,
+        grok_patterns: (patterns.keys())
+            .map(|id| {
+                let checked = crate::format::grok_scan::Matcher::check_pattern(id, &patterns);
+                (id.clone(), checked.err().map(|e| e.to_string()))
+            })
+            .collect(),
+        patterns,
+    }
+}
+
+/// `known` is what [`resolve`] gave for a bundle `file` was merged over, and is taken as it stands for each id it holds.
 pub(crate) fn from_file_config_at(
     file: FileConfig,
     declared_at: &DeclaredAt,
+    known: &Resolved,
 ) -> Result<super::LoadedSystem, LoadError> {
     if file.version != CURRENT_VERSION {
         return Err(LoadError::UnsupportedVersion(file.version));
@@ -208,12 +258,19 @@ pub(crate) fn from_file_config_at(
     required_fields(&file, &mut attributed_errors);
     // Checked here rather than where a grok names one: a pattern no step uses yet is still the bundle's, and the
     // first step to name it should not be the one to find it broken.
-    for (id, e) in crate::format::grok_scan::Matcher::check_shared(&maps.grok_patterns) {
-        ItemErrors::new(&mut attributed_errors, "grokPatterns", &id)
-            .at("pattern")
-            .push(e.to_string());
+    let reused = (known.patterns == maps.grok_patterns).then_some(&known.grok_patterns);
+    for id in maps.grok_patterns.keys() {
+        let refused = reused.and_then(|r| r.get(id)).cloned().unwrap_or_else(|| {
+            let fresh = crate::format::grok_scan::Matcher::check_pattern(id, &maps.grok_patterns);
+            fresh.err().map(|e| e.to_string())
+        });
+        if let Some(e) = refused {
+            ItemErrors::new(&mut attributed_errors, "grokPatterns", id)
+                .at("pattern")
+                .push(e);
+        }
     }
-    let (produces, accepts) = resolve_schemas(&file, &mut attributed_errors);
+    let produces = resolve_schemas(&file, known, &mut attributed_errors);
 
     // References resolved against a map built from duplicate ids would only add secondary errors on top of the real
     // one.
@@ -278,13 +335,6 @@ pub(crate) fn from_file_config_at(
         pipelines,
         pipeline_ids: file.pipelines.iter().map(|p| p.id.clone()).collect(),
         produces,
-        accepts: file
-            .destinations
-            .iter()
-            .zip(accepts)
-            .map(|(d, a)| (maps.destinations[&d.id], a))
-            .filter(|(_, a)| !a.is_empty())
-            .collect(),
         compiled: None,
     };
     // Only once every answer resolves.
@@ -323,13 +373,14 @@ fn impossible_answers_of(system: &super::LoadedSystem) -> Vec<String> {
     errors
 }
 
-/// Each object's schemas, in the file's order.
-type SchemasOf = Vec<Vec<Arc<Schema>>>;
-
-/// The schemas each pipeline produces and each destination accepts, in the file's order, each id resolved against
-/// the ones the bundle declares. A declared schema that does not read, or whose id is another's, and an id that names
-/// no schema, are errors on the item that has it.
-fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> (SchemasOf, SchemasOf) {
+/// The schemas each pipeline produces, in the file's order, each id resolved against the ones the bundle declares. A
+/// declared schema that does not read, or whose id is another's, and an id that names no schema, are errors on the
+/// item that has it.
+fn resolve_schemas(
+    file: &FileConfig,
+    known: &Resolved,
+    attributed: &mut Vec<ValidationError>,
+) -> Vec<Vec<Arc<Schema>>> {
     let mut declared: HashMap<&str, Arc<Schema>> = HashMap::new();
     let mut seen = HashSet::new();
     for dto in &file.schemas {
@@ -338,41 +389,34 @@ fn resolve_schemas(file: &FileConfig, attributed: &mut Vec<ValidationError>) -> 
             errors.push(format!("duplicate schema id {:?}", dto.id));
             continue;
         }
-        match crate::schema::read(dto) {
+        let read = match known.schemas.get(&dto.id) {
+            Some(read) => read.clone(),
+            None => crate::schema::read(dto).map(Arc::new),
+        };
+        match read {
             Ok(schema) => {
-                declared.insert(&dto.id, Arc::new(schema));
+                declared.insert(&dto.id, schema);
             }
             Err(e) => errors.at("fields").push(format!("schema {}'s fields: {e}", dto.id)),
         }
     }
-    // `names` is what the object does with a schema: "produces" or "accepts".
-    let mut resolve =
-        |section: &'static str, id: &str, field: &'static str, names: &str, ids: &[String]| -> Vec<Arc<Schema>> {
-            let mut errors = ItemErrors::new(attributed, section, id);
-            ids.iter()
+    (file.pipelines.iter())
+        .map(|p| {
+            let mut errors = ItemErrors::new(attributed, "pipelines", &p.id);
+            (p.produces.iter())
                 .filter_map(|s| {
                     let found = declared.get(s.as_str()).cloned();
                     if found.is_none() {
-                        errors.at(field).push(format!(
-                            "{} {id:?} {names} schema {s:?}, which does not exist",
-                            &section[..section.len() - 1]
+                        (errors.at("produces")).push(format!(
+                            "pipeline {:?} produces schema {s:?}, which does not exist",
+                            p.id
                         ));
                     }
                     found
                 })
                 .collect()
-        };
-    let produces = file
-        .pipelines
-        .iter()
-        .map(|p| resolve("pipelines", &p.id, "produces", "produces", &p.produces))
-        .collect();
-    let accepts = file
-        .destinations
-        .iter()
-        .map(|d| resolve("destinations", &d.id, "accepts", "accepts", &d.accepts))
-        .collect();
-    (produces, accepts)
+        })
+        .collect()
 }
 
 /// Every credential and every certificate the bundle's connectors name, from the file's own walks: the ones the
@@ -381,24 +425,25 @@ fn named_by(file: &FileConfig) -> (Vec<NamedSecret>, Vec<NamedCertificate>) {
     let sources = file
         .sources
         .iter()
-        .map(|s| (format!("source {:?}", s.id), s.secrets(), s.certificates()));
+        .map(|s| (Owner::Source(s.id.clone()), s.secrets(), s.certificates()));
     let destinations = file
         .destinations
         .iter()
-        .map(|d| (format!("destination {:?}", d.id), d.secrets(), d.certificates()));
+        .map(|d| (Owner::Destination(d.id.clone()), d.secrets(), d.certificates()));
     let mut named = Vec::new();
     let mut certificates = Vec::new();
     for (owner, secrets, named_certificates) in sources.chain(destinations) {
         for (field, reference) in secrets {
             named.push(NamedSecret {
                 reference: to_secret_ref(reference),
-                what: format!("{owner}: {field}"),
+                owner: owner.clone(),
+                field,
             });
         }
         for (_, name) in named_certificates {
             certificates.push(NamedCertificate {
                 name: name.trim().to_string(),
-                what: owner.clone(),
+                what: owner.to_string(),
             });
         }
     }
@@ -506,20 +551,20 @@ pub fn to_byte(s: &str, label: &str) -> Result<u8, String> {
     }
 }
 
-/// A plain `DataType`: every scalar but the three no parser can ever produce (`format::typed::TypedBuilder` has no
-/// case for `DateTime`, `Duration` or `Bytes` -- declaring one bare is
-/// always a column of nulls), plus `Array`/`Struct` recursion. A `datetime` in either spelling is refused here: it is
-/// legal only as a parser's own top-level declared field (`to_declared_fields`), because the conversion it names
-/// replaces one batch slot in place -- nested one level down, there is no slot of its own to convert.
-fn to_data_type(dto: &DataTypeDto) -> Result<DataType, String> {
+/// A declared type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format for
+/// a `datetime` object, and for an object or array the time sources of the datetimes inside it (`TimeSource::Fields`,
+/// `TimeSource::Each`), or none when it holds none. The loader refuses `duration` and `bytes`, since no parser
+/// reads them from text.
+fn to_timed_type(dto: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
+    let scalar = |ty| Ok((ty, None));
     match dto {
         DataTypeDto::Scalar(s) => match s.as_str() {
-            "bool" => Ok(DataType::Bool),
-            "i64" => Ok(DataType::I64),
-            "f64" => Ok(DataType::F64),
-            "str" => Ok(DataType::Str),
-            "variant" => Ok(DataType::Variant),
-            "datetime" => Err(NESTED_DATETIME.to_string()),
+            "bool" => scalar(DataType::Bool),
+            "i64" => scalar(DataType::I64),
+            "f64" => scalar(DataType::F64),
+            "str" => scalar(DataType::Str),
+            "variant" => scalar(DataType::Variant),
+            "datetime" => Ok((DataType::DateTime, Some(TimeSource::Auto))),
             "duration" | "bytes" => Err(format!(
                 "\"{s}\" is not a type a parser can produce -- declaring it is always a column of nulls"
             )),
@@ -532,44 +577,32 @@ fn to_data_type(dto: &DataTypeDto) -> Result<DataType, String> {
                 "unknown type {other:?} (expected bool, i64, f64, str, variant, datetime, or an array/struct object)"
             )),
         },
-        DataTypeDto::Compound(CompoundTypeDto::Array { of }) => Ok(DataType::Array(Box::new(to_data_type(of)?))),
-        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, open }) => {
-            Ok(DataType::Struct(to_fields(fields)?, *open))
+        DataTypeDto::Compound(CompoundTypeDto::DateTime { format }) => {
+            timeparse::check_format(format).map_err(|e| format!("datetime format {format:?}: {e}"))?;
+            Ok((DataType::DateTime, Some(TimeSource::Format(format.clone()))))
         }
-        DataTypeDto::Compound(CompoundTypeDto::DateTime { .. }) => Err(NESTED_DATETIME.to_string()),
+        DataTypeDto::Compound(CompoundTypeDto::Array { of }) => {
+            let (ty, time) = to_timed_type(of)?;
+            let time = time.map(|t| TimeSource::Each(Box::new(t)));
+            Ok((DataType::Array(Box::new(ty)), time))
+        }
+        DataTypeDto::Compound(CompoundTypeDto::Struct { fields, open }) => {
+            let mut times = Vec::new();
+            let fields = fields
+                .iter()
+                .map(|f| {
+                    let (ty, time) = to_timed_type(&f.ty)?;
+                    times.extend(time.map(|t| (f.name.clone(), t)));
+                    Ok((f.name.clone(), ty))
+                })
+                .collect::<Result<_, String>>()?;
+            let time = (!times.is_empty()).then_some(TimeSource::Fields(times));
+            Ok((DataType::Struct(fields, *open), time))
+        }
     }
 }
 
-/// Why a `datetime` nested inside an array or struct is refused.
-const NESTED_DATETIME: &str = "a datetime can't be declared nested inside an array or struct -- only as a parser's \
-                               own top-level field. Declare the text as str here and convert it afterward with \
-                               parseTime";
-
-/// Plain type pairs for a nested position (a declared `Struct`'s fields, recursed into through `to_data_type`) --
-/// never a parser's own top-level `declared` list, which is `to_declared_fields` and carries a time source.
-fn to_fields(fields: &[FieldDto]) -> Result<Vec<(String, DataType)>, String> {
-    fields
-        .iter()
-        .map(|f| Ok((f.name.clone(), to_data_type(&f.ty)?)))
-        .collect()
-}
-
-/// Reads a top-level type, with the time source its text is read by: auto for the bare `"datetime"`, the checked format
-/// for a `datetime` object, and none for any other type, which `to_data_type` reads and refuses as usual.
-fn to_timed_type(ty: &DataTypeDto) -> Result<(DataType, Option<TimeSource>), String> {
-    let time = match ty {
-        DataTypeDto::Scalar(s) if s == "datetime" => TimeSource::Auto,
-        DataTypeDto::Compound(CompoundTypeDto::DateTime { format }) => {
-            timeparse::check_format(format).map_err(|e| format!("datetime format {format:?}: {e}"))?;
-            TimeSource::Format(format.clone())
-        }
-        other => return Ok((to_data_type(other)?, None)),
-    };
-    Ok((DataType::DateTime, Some(time)))
-}
-
-/// A parser step's own `declared` list: like `to_fields`, but a top-level `datetime` is legal here (`to_timed_type`):
-/// the parser pins the field to `Str` and the convert pass after the parse runs `parseTime` over it.
+/// Returns a parser step's own `declared` list, each field with the time source of the datetimes in it (`to_timed_type`).
 fn to_declared_fields(fields: &[FieldDto]) -> Result<Vec<DeclaredField>, String> {
     fields
         .iter()
@@ -666,8 +699,9 @@ fn to_avro_read(kind: &SourceKindDto) -> Option<crate::io::settings::AvroRead> {
 /// Sources in two worker groups that read one topic in one consumer group on the same brokers share its committed
 /// offsets, and each commit carries the start it descends from (`io::kafka`). Given different starts, each deploy of
 /// one moves the partitions to its own start, away from the other's, so the pair is refused on the later group's
-/// source. `groups` are the merged bundles of every worker group, by name, with blank group ids filled with their own.
-pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<ValidationError> {
+/// source, and answered with that source's group. `groups` are the merged bundles of every worker group, by name,
+/// with blank group ids filled with their own.
+pub fn check_shared_group_starts(groups: &[(String, TopologyConfig)]) -> Vec<(String, ValidationError)> {
     let readers: Vec<(&str, &str, &KafkaSourceConfig)> = groups
         .iter()
         .flat_map(|(group, topology)| {
@@ -689,11 +723,13 @@ pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<Va
             .then_some((*other_group, *other_id))
         });
         if let Some((other_group, other_id)) = earlier {
-            ItemErrors::new(&mut errors, "sources", id).at("start").push(format!(
+            let mut error = Vec::new();
+            ItemErrors::new(&mut error, "sources", id).at("start").push(format!(
                 "Sources {id:?} in {group} and {other_id:?} in {other_group} share consumer group {:?} but have \
                  different starts. Give them the same start or separate consumer groups.",
                 kafka.group_id
             ));
+            errors.extend(error.into_iter().map(|e| (group.to_string(), e)));
         }
     }
     errors
@@ -1406,12 +1442,12 @@ mod tests {
                 .unwrap()
         );
         let named = &system.topology.named_secrets;
-        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.what.as_str())).collect();
+        let named: Vec<_> = named.iter().map(|n| (&n.reference, n.field)).collect();
         let key = SecretRef::LeaderStored {
             name: "db".into(),
             version: 2,
         };
-        assert_eq!(named, vec![(&key, r#"source "db": password"#)]);
+        assert_eq!(named, vec![(&key, "password")]);
     }
 
     /// A source on another port reads there, and one naming its kind's own port reads where one naming none does.
@@ -1711,6 +1747,44 @@ mod tests {
         );
     }
 
+    /// The grok problems of `merged` judged over what `shared` resolved to, and judged from scratch.
+    fn grok_problems_over(shared: &str, merged: &str) -> (Vec<String>, Vec<String>) {
+        let known = resolve(&serde_json::from_str(&naming_vendor(shared)).unwrap());
+        let merged: FileConfig = serde_json::from_str(&naming_vendor(merged)).unwrap();
+        let problems = |known: &Resolved| -> Vec<String> {
+            match from_file_config_at(merged.clone(), &DeclaredAt::new(), known) {
+                Err(LoadError::Validation(errors)) => (errors.into_iter())
+                    .filter(|e| e.item.as_ref().is_some_and(|i| i.section == "grokPatterns"))
+                    .map(|e| e.message)
+                    .collect(),
+                _ => vec![],
+            }
+        };
+        (problems(&known), problems(&Resolved::default()))
+    }
+
+    /// A group can give a shared pattern the one it names: the merge compiles, though `shared/` alone does not.
+    #[test]
+    fn a_shared_pattern_naming_one_a_group_declares_compiles_in_the_merge() {
+        let (over, fresh) = grok_problems_over(
+            r#"[{ "id": "VENDOR", "pattern": "%{SITE}" }]"#,
+            r#"[{ "id": "VENDOR", "pattern": "%{SITE}" }, { "id": "SITE", "pattern": "acme" }]"#,
+        );
+        assert_eq!(over, fresh);
+        assert!(over.is_empty(), "{over:?}");
+    }
+
+    /// A group that declares a shared pattern's id again holds the last one, and that is the one checked.
+    #[test]
+    fn a_pattern_a_group_declares_again_is_checked_as_the_merge_holds_it() {
+        let (over, fresh) = grok_problems_over(
+            r#"[{ "id": "VENDOR", "pattern": "acme" }]"#,
+            r#"[{ "id": "VENDOR", "pattern": "acme" }, { "id": "VENDOR", "pattern": "(%{INT}" }]"#,
+        );
+        assert_eq!(over, fresh);
+        assert!(over.iter().any(|m| m.contains("not a valid regex")), "{over:?}");
+    }
+
     #[test]
     fn a_bundle_pattern_with_a_built_ins_name_is_refused_on_its_item() {
         let errors =
@@ -1735,14 +1809,12 @@ mod tests {
 
     // -- schemas ------------------------------------------------------------
 
-    /// A pipeline producing `produces` and a destination accepting `accepts`, with `schemas` as the bundle's own.
-    fn with_schemas(schemas: &str, produces: &str, accepts: &str) -> FileConfig {
+    /// A pipeline producing `produces`, with `schemas` as the bundle's own.
+    fn with_schemas(schemas: &str, produces: &str) -> FileConfig {
         serde_json::from_str(&format!(
             r#"{{
               "version": 1,
               "schemas": {schemas},
-              "destinations": [{{ "id": "d", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
-                                  "accepts": {accepts} }}],
               "pipelines": [{{ "id": "p", "name": "p", "produces": {produces}, "steps": [] }}]
             }}"#
         ))
@@ -1754,19 +1826,46 @@ mod tests {
         { "id": "acme-audit" }
     ]"#;
 
+    /// A group runs `shared/` merged with its own, so `shared/`'s schemas, read once, are the ones the merge holds.
     #[test]
-    fn a_pipeline_and_a_destination_name_declared_schemas() {
+    fn a_merge_takes_the_schemas_shared_already_read() {
+        let shared = with_schemas(LOGIN, r#"["acme-login"]"#);
+        let known = resolve(&shared);
+        let read = known.schemas["acme-login"].as_ref().expect("acme-login reads");
+        let system = from_file_config_at(shared.clone(), &DeclaredAt::new(), &known).unwrap();
+        assert!(
+            Arc::ptr_eq(&system.produces[0][0], read),
+            "the merge reads acme-login again"
+        );
+    }
+
+    #[test]
+    fn a_pipeline_names_declared_schemas() {
         let system = from_file_config_at(
-            with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#, r#"["acme-login"]"#),
+            with_schemas(LOGIN, r#"["acme-audit", "acme-login"]"#),
             &DeclaredAt::new(),
+            &Resolved::default(),
         )
         .unwrap();
         let ids = |s: &[Arc<Schema>]| s.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(system.produced_by(0)), ["acme-audit", "acme-login"]);
-        assert_eq!(
-            system.accepts.values().map(|a| ids(a)).collect::<Vec<_>>(),
-            [["acme-login"]]
-        );
+    }
+
+    /// 1.4.0 saved the schemas a destination accepted. Such a file still loads, whatever it named, and is saved
+    /// without them.
+    #[test]
+    fn a_destinations_accepts_from_1_4_0_is_read_and_dropped() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{
+              "version": 1,
+              "destinations": [{ "id": "d", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
+                                 "accepts": ["nothing"] }]
+            }"#,
+        )
+        .unwrap();
+        assert!(validation_errors(file.clone()).is_empty());
+        let saved = serde_json::to_value(&file).unwrap();
+        assert_eq!(saved["destinations"][0].get("accepts"), None, "{saved}");
     }
 
     /// The one error `file` has, on the item and setting it names.
@@ -1778,27 +1877,25 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_id_that_names_no_schema_is_refused_on_what_names_it() {
-        let (section, id, field, message) = the_error(with_schemas("[]", r#"["acme-login"]"#, "[]"));
+    fn a_schema_id_that_names_no_schema_is_refused_on_the_pipeline() {
+        let (section, id, field, message) = the_error(with_schemas("[]", r#"["acme-login"]"#));
         assert_eq!(
             (section.as_str(), id.as_str(), field),
             ("pipelines", "p", Some("produces"))
         );
         assert!(message.contains("\"acme-login\""), "{message}");
-        let (section, _, field, _) = the_error(with_schemas("[]", "[]", r#"["nothing"]"#));
-        assert_eq!((section.as_str(), field), ("destinations", Some("accepts")));
     }
 
     #[test]
     fn a_declared_schema_that_does_not_read_or_whose_id_is_taken_is_refused_on_its_item() {
         let broken = r#"[{ "id": "mine", "fields": [{ "field": "a", "type": "string" }] }]"#;
-        let (section, id, field, _) = the_error(with_schemas(broken, "[]", "[]"));
+        let (section, id, field, _) = the_error(with_schemas(broken, "[]"));
         assert_eq!(
             (section.as_str(), id.as_str(), field),
             ("schemas", "mine", Some("fields"))
         );
         let twice = r#"[{ "id": "mine" }, { "id": "mine" }]"#;
-        let (_, _, _, message) = the_error(with_schemas(twice, "[]", "[]"));
+        let (_, _, _, message) = the_error(with_schemas(twice, "[]"));
         assert!(message.contains("duplicate schema id"), "{message}");
     }
 
@@ -2073,23 +2170,53 @@ mod tests {
         assert!(err.to_string().contains("column of nulls"), "{err}");
     }
 
-    #[test]
-    fn a_datetime_nested_in_an_array_is_refused() {
-        for ty in [r#""datetime""#, r#"{ "type": "datetime", "format": "%Y" }"#] {
-            let err = load_str(&declaring(&format!(r#"{{ "type": "array", "of": {ty} }}"#))).unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("nested"), "{msg}");
-        }
+    /// Loads a bundle whose parser declares one field of `ty`, and returns that field's time source.
+    fn time_of(ty: &str) -> Option<TimeSource> {
+        let system = load_str(&declaring(ty)).unwrap();
+        let Step::Function(f) = &system.pipelines[0].body[0] else {
+            unreachable!()
+        };
+        let FunctionKind::Parser { declared, .. } = &f.kind else {
+            unreachable!()
+        };
+        declared[0].time_source.clone()
     }
 
     #[test]
-    fn a_datetime_nested_in_a_struct_is_refused() {
+    fn a_datetime_nested_in_an_array_carries_its_format() {
+        let each = |t| TimeSource::Each(Box::new(t));
+        assert_eq!(
+            time_of(r#"{ "type": "array", "of": "datetime" }"#),
+            Some(each(TimeSource::Auto))
+        );
+        let nested = r#"{ "type": "array", "of": { "type": "array", "of": { "type": "datetime", "format": "%Y" } } }"#;
+        assert_eq!(time_of(nested), Some(each(each(TimeSource::Format("%Y".into())))));
+    }
+
+    #[test]
+    fn a_datetime_nested_in_a_struct_carries_its_format() {
+        let ty = r#"{ "type": "struct", "fields": [
+            { "name": "at", "type": "datetime" },
+            { "name": "in", "type": { "type": "struct", "fields": [{ "name": "on", "type": { "type": "datetime", "format": "%d" } }] } }
+        ] }"#;
+        let on = TimeSource::Fields(vec![("on".into(), TimeSource::Format("%d".into()))]);
+        let want = TimeSource::Fields(vec![("at".into(), TimeSource::Auto), ("in".into(), on)]);
+        assert_eq!(time_of(ty), Some(want));
+    }
+
+    #[test]
+    fn a_nested_datetime_format_is_checked() {
         let err = load_str(&declaring(
-            r#"{ "type": "struct", "fields": [{ "name": "at", "type": "datetime" }] }"#,
+            r#"{ "type": "array", "of": { "type": "datetime", "format": "%J" } }"#,
         ))
         .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("nested"), "{msg}");
+        assert!(err.to_string().contains("%J"), "{err}");
+    }
+
+    #[test]
+    fn a_skip_nested_in_an_object_is_refused() {
+        let ty = r#"{ "type": "struct", "fields": [{ "name": "a", "type": "skip" }] }"#;
+        assert!(load_str(&declaring(ty)).is_err());
     }
 
     #[test]
@@ -3405,22 +3532,46 @@ mod tests {
         );
     }
 
+    /// A row names a table, `__destination.table`, only through Unity Catalog: a table at a location has no name.
     #[test]
-    fn a_delta_location_outside_s3_is_refused_at_location() {
+    fn a_delta_destination_reads_the_destination_table_only_through_unity_catalog() {
+        let placement = |fields: serde_json::Value| {
+            let json = serde_json::to_string(&with_delta(fields)).unwrap();
+            let system = load_str(&json).unwrap_or_else(|e| panic!("{e}"));
+            let lake = system.topology.destinations.iter().find(|d| d.name == "lake");
+            lake.expect("the destination loads").kind.placement()
+        };
+        assert_eq!(
+            placement(serde_json::json!({ "location": "s3://lake/tables/web" })),
+            None
+        );
+        let unity = serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({})), "region": "us-east-1" });
+        assert_eq!(placement(unity), Some(crate::plan::fields::Placement::Table));
+    }
+
+    #[test]
+    fn a_delta_location_in_no_object_store_is_refused_at_location() {
         for bad in [
             "",
             "lake/tables/web",
             "https://lake/tables/web",
             "s3://",
             "s3:///tables/web",
+            "abfss://acct.dfs.core.windows.net/web",
         ] {
             let refused = delta_refusals(serde_json::json!({ "location": bad }), "location");
             assert!(
-                refused.iter().any(|m| m.contains("s3://bucket/path")),
+                refused.iter().any(|m| m.contains(&format!("{bad:?}"))),
                 "{bad:?}: {refused:?}"
             );
         }
-        for fine in ["s3://lake/tables/web", "s3a://lake/tables/web", "s3://lake"] {
+        for fine in [
+            "s3://lake/tables/web",
+            "s3a://lake/tables/web",
+            "s3://lake",
+            "gs://lake/tables/web",
+            "abfss://lake@acct.dfs.core.windows.net/tables/web",
+        ] {
             let refused = delta_refusals(serde_json::json!({ "location": fine }), "location");
             assert!(refused.is_empty(), "{fine:?}: {refused:?}");
         }
@@ -3469,7 +3620,10 @@ mod tests {
             serde_json::json!({ "location": "s3://lake/web", "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "location",
         );
-        assert!(both.iter().any(|m| m.contains("not both")), "{both:?}");
+        assert!(
+            both.iter().any(|m| m.contains("Name the table by one of them")),
+            "{both:?}"
+        );
         let neither = delta_refusals(serde_json::json!({}), "location");
         assert!(neither.iter().any(|m| m.contains("names no table")), "{neither:?}");
     }
@@ -3499,15 +3653,12 @@ mod tests {
     }
 
     #[test]
-    fn a_unity_catalog_table_needs_the_region_unity_catalog_does_not_give() {
+    fn a_unity_catalog_table_needs_no_region() {
         let refused = delta_refusals(
             serde_json::json!({ "unityCatalog": unity_catalog(serde_json::json!({})) }),
             "region",
         );
-        assert!(
-            refused.iter().any(|m| m.contains("name the bucket's `region`")),
-            "{refused:?}"
-        );
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     #[test]
@@ -3605,12 +3756,9 @@ mod tests {
         assert_eq!(uc.client_secret, secret);
         assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())
-            .map(|n| (n.reference.clone(), n.what.as_str()))
+            .map(|n| (n.reference.clone(), n.field))
             .collect();
-        assert_eq!(
-            named,
-            vec![(secret, r#"destination "lake": unityCatalog.clientSecret"#)]
-        );
+        assert_eq!(named, vec![(secret, "unityCatalog.clientSecret")]);
     }
 
     /// Steps nest, and a blank field inside an `if` is as broken as one outside it.

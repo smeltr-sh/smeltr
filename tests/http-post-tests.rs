@@ -483,8 +483,8 @@ fn a_redirect_stalls_rather_than_being_followed() {
     );
 }
 
-/// A secret pasted with its trailing newline is no header value: the destination refuses to start, naming the
-/// header and the secret, and never the value.
+/// A secret holding a line break inside it is no header value: the destination refuses to start, naming the header
+/// and the secret, and never the value.
 #[test]
 fn a_credential_holding_a_line_break_is_refused_when_built() {
     let c = HttpDestinationConfig {
@@ -498,7 +498,7 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
         ..config("https://intake.example/", RequestBody::Lines)
     };
     let mut secrets = HeldSecrets::default();
-    secrets.set_stored([("dd".to_string(), 1, "k-123\n".to_string())]);
+    secrets.set_stored([("dd".to_string(), 1, "k-1\n23".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let Err(e) = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
@@ -517,7 +517,7 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
         "{}",
         e.message
     );
-    assert!(!e.message.contains("k-123"), "{}", e.message);
+    assert!(!e.message.contains("k-1"), "{}", e.message);
 }
 
 /// A delivery unit takes its requests' copies of each row at what the row adds to a request: text in a JSON array is

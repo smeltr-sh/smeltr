@@ -27,7 +27,33 @@ pub fn s3(test_name: &str) -> Option<String> {
     service(test_name, "S3_TEST_ENDPOINT", "an S3 emulator (`just live-up`)")
 }
 
-/// The base URL of a live Iceberg REST catalog keeping its tables in the S3 emulator, or `None` to skip this test.
+/// The address of SeaweedFS's S3 endpoint, which uses every core, or `None` to skip this test.
+pub fn seaweedfs(test_name: &str) -> Option<String> {
+    service(test_name, "SEAWEEDFS_TEST_ENDPOINT", "SeaweedFS's S3 (`just live-up`)")
+}
+
+/// Runs `test` against each S3 that `just live-up` runs, LocalStack and then SeaweedFS, and passes it that S3's
+/// endpoint. A test that needs only S3 runs on both, so it catches a difference between the two stores. A store whose
+/// variable is unset is skipped, or fails the test, as `service` decides.
+pub fn each_s3(test_name: &str, mut test: impl FnMut(&str)) {
+    for (store, endpoint) in [("LocalStack", s3(test_name)), ("SeaweedFS", seaweedfs(test_name))] {
+        if let Some(endpoint) = endpoint {
+            println!("{test_name} on {store}");
+            test(&endpoint);
+        }
+    }
+}
+
+/// Makes `bucket` at the S3 endpoint `s3`. A conflict, which means the bucket exists already, counts as success; any
+/// other failure panics.
+pub fn bucket(s3: &str, bucket: &str) {
+    match ureq::put(format!("{s3}/{bucket}")).send_empty() {
+        Ok(_) | Err(ureq::Error::StatusCode(409)) => {}
+        Err(e) => panic!("could not make bucket {bucket}: {e}"),
+    }
+}
+
+/// The base URL of a live Iceberg REST catalog keeping its tables in SeaweedFS, or `None` to skip this test.
 pub fn iceberg(test_name: &str) -> Option<String> {
     service(
         test_name,
@@ -228,6 +254,10 @@ pub fn service(test_name: &str, name: &str, what: &str) -> Option<String> {
 pub fn required() -> bool {
     std::env::var("SMELTR_LIVE_TESTS").is_ok_and(|v| v == "required")
 }
+
+/// The Event Hubs emulator's published connection string, the same on every install.
+pub const EVENT_HUBS_CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
+SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
 
 /// The Kafka endpoint of a live Event Hubs emulator, or `None` to skip this test.
 pub fn event_hubs(test_name: &str) -> Option<String> {

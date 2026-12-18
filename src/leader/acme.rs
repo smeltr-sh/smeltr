@@ -37,26 +37,12 @@ use rustls::pki_types::pem::PemObject;
 use super::acme_dns;
 use super::resolver::Resolver;
 use super::secrets::Secret;
-use super::store::{Kept, Store, StoreError};
+use super::store::{Kept, Store, StoreError, StoredSettings};
 use super::tls::{self, Described};
 use crate::disk::{self, Readers};
 
-pub const ENABLED_KEY: &str = "acme.enabled";
-/// The authority's directory URL.
-pub const DIRECTORY_KEY: &str = "acme.directory";
-/// An email address the authority may write to about the certificate.
-pub const CONTACT_KEY: &str = "acme.contact";
-/// The names the certificate carries, comma-separated.
-pub const NAMES_KEY: &str = "acme.names";
-/// How the authority is to prove the leader holds a name: `tls-alpn-01`, `http-01` or `dns-01`.
-pub const CHALLENGE_KEY: &str = "acme.challenge";
-/// Which provider publishes a DNS-01 record (`acme_dns::Kind`), and Cloudflare's API token, sealed.
-pub const DNS_PROVIDER_KEY: &str = "acme.dns.provider";
+/// Each sealed under its own key: Cloudflare's API token, and the external account binding's HMAC key.
 pub const CLOUDFLARE_TOKEN_KEY: &str = "acme.dns.cloudflare.token";
-/// Roots this leader trusts beyond the platform's, PEM: the authority's own, where it is not publicly trusted.
-pub const AUTHORITY_KEY: &str = "acme.authority";
-/// External account binding, for an authority that asks for one: the key id, and the HMAC key, sealed.
-pub const EAB_KEY_ID_KEY: &str = "acme.eab_key_id";
 pub const EAB_HMAC_KEY: &str = "acme.eab_hmac";
 
 /// Under `tls/`.
@@ -76,8 +62,9 @@ const LISTENER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5
 const DNS_ORDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// How a certificate authority proves the leader holds a name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Challenge {
+    #[default]
     #[serde(rename = "tls-alpn-01")]
     TlsAlpn01,
     #[serde(rename = "http-01")]
@@ -104,51 +91,42 @@ impl Challenge {
             Challenge::Dns01 => "dns-01",
         }
     }
-
-    fn parse(text: &str) -> Option<Challenge> {
-        match text {
-            "tls-alpn-01" => Some(Challenge::TlsAlpn01),
-            "http-01" => Some(Challenge::Http01),
-            "dns-01" => Some(Challenge::Dns01),
-            _ => None,
-        }
-    }
 }
 
 /// The authority this leader orders from, and what it orders.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
+    /// The authority's directory URL.
     pub directory: String,
+    /// An email address the authority may write to about the certificate.
     pub contact: String,
     pub names: Vec<String>,
     pub challenge: Challenge,
+    /// Roots this leader trusts beyond the platform's, PEM: the authority's own, when it is not publicly trusted.
     pub authority: String,
+    /// External account binding, which an authority may ask for.
     pub eab_key_id: String,
+    #[serde(skip)]
     pub eab_hmac: Option<Secret>,
+    /// Which provider publishes a DNS-01 record.
     pub dns_provider: acme_dns::Kind,
+    #[serde(skip)]
     pub cloudflare_token: Option<Secret>,
 }
 
+impl StoredSettings for Settings {
+    const KEY: &'static str = "acme";
+}
+
 impl Settings {
+    /// Returns the settings as stored, with their credentials opened; `Err` when the store cannot be read.
     pub fn read(store: &Store) -> Result<Settings, StoreError> {
         Ok(Settings {
-            enabled: store.setting(ENABLED_KEY)?.as_deref() == Some("true"),
-            directory: store.setting(DIRECTORY_KEY)?.unwrap_or_default(),
-            contact: store.setting(CONTACT_KEY)?.unwrap_or_default(),
-            names: split_names(&store.setting(NAMES_KEY)?.unwrap_or_default()),
-            challenge: store
-                .setting(CHALLENGE_KEY)?
-                .and_then(|c| Challenge::parse(&c))
-                .unwrap_or(Challenge::TlsAlpn01),
-            authority: store.setting(AUTHORITY_KEY)?.unwrap_or_default(),
-            eab_key_id: store.setting(EAB_KEY_ID_KEY)?.unwrap_or_default(),
             eab_hmac: store.opened_setting(EAB_HMAC_KEY)?,
-            dns_provider: store
-                .setting(DNS_PROVIDER_KEY)?
-                .and_then(|p| acme_dns::Kind::parse(&p))
-                .unwrap_or(acme_dns::Kind::Cloudflare),
             cloudflare_token: store.opened_setting(CLOUDFLARE_TOKEN_KEY)?,
+            ..StoredSettings::read(store)?
         })
     }
 }
@@ -159,15 +137,6 @@ pub fn orderable(directory: &str, names: &[String]) -> Result<(), String> {
         return Err("ordering needs the authority's directory URL and at least one name".to_string());
     }
     Ok(())
-}
-
-/// `names` as [`NAMES_KEY`] holds them: trimmed, empties dropped.
-fn split_names(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
 }
 
 /// What the last order left, and when the next is due. Under `tls/acme/state.json`.
@@ -1452,11 +1421,5 @@ mod tests {
             !issuer.0.load(std::sync::atomic::Ordering::SeqCst),
             "the authority was asked"
         );
-    }
-
-    #[test]
-    fn names_are_split_on_commas_and_trimmed() {
-        assert_eq!(split_names(" a.test, ,b.test,"), vec!["a.test", "b.test"]);
-        assert!(split_names("").is_empty());
     }
 }

@@ -39,7 +39,7 @@ mod sample;
 mod test;
 mod upgrade;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core::column::DataType;
@@ -47,6 +47,7 @@ use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::io::settings::{DestinationKind, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
+use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -69,8 +70,9 @@ pub use impact::{Impact, Reached, Reason, pipeline_answers_differ, pipelines_tou
 pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, describe, retain_file};
 pub use links::{Connections, Kind, Links, Object};
 pub use load::{
-    BundleAt, DeclaredAt, ItemRef, LoadError, ValidationError, check_shared_group_starts, fill_default_group_ids,
-    load_str, load_str_at, sql_connection, to_byte, validation_errors, validation_errors_at,
+    BundleAt, DeclaredAt, ItemRef, LoadError, Resolved, ValidationError, check_shared_group_starts,
+    fill_default_group_ids, load_str, load_str_at, resolve, sql_connection, to_byte, validated_at, validation_errors,
+    validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
 pub(crate) use merge::{
@@ -95,7 +97,16 @@ pub const CURRENT_VERSION: u32 = 6;
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
 /// table was declared, which is what a relative lookup path resolves against.
 pub(crate) fn validate(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
-    let mut system = load::from_file_config_at(file, declared_at)?;
+    validate_over(file, declared_at, &Resolved::default())
+}
+
+/// [`validate`] of `file` merged over a bundle whose schemas and grok patterns `known` already resolved.
+pub(crate) fn validate_over(
+    file: FileConfig,
+    declared_at: &load::DeclaredAt,
+    known: &Resolved,
+) -> Result<LoadedSystem, LoadError> {
+    let mut system = load::from_file_config_at(file, declared_at, known)?;
     let compiled = system
         .compile_topology()
         .map_err(|errs| LoadError::Validation(errs.into_iter().map(|e| system.to_validation_error(e)).collect()))?;
@@ -129,8 +140,6 @@ pub struct LoadedSystem {
     pub(crate) pipeline_ids: Vec<String>,
     /// The schemas each pipeline produces, by `PipelineConfig::id`.
     produces: Vec<Vec<Arc<crate::schema::Schema>>>,
-    /// The schemas each destination accepts, for the destinations that name any.
-    accepts: HashMap<DestId, Vec<Arc<crate::schema::Schema>>>,
     /// What `validate` compiled; `None` for a system loaded without validating it.
     pub compiled: Option<CompiledTopology>,
 }
@@ -294,9 +303,8 @@ impl LoadedSystem {
             .cloned()
     }
 
-    /// Where a pipeline's rows break the schemas it produces, and where it delivers to a destination that accepts
-    /// none of them, over every route `compiled` runs it on; and the recommended fields its rows lack, which break
-    /// nothing. A finding never refuses the system.
+    /// Where a pipeline's rows break the schemas it produces, over every route `compiled` runs it on; and the
+    /// recommended fields its rows lack, which break nothing. A finding never refuses the system.
     pub(crate) fn schema_findings(&self, compiled: &CompiledTopology) -> Vec<SchemaFinding> {
         self.schema_findings_beyond(compiled, &[])
     }
@@ -375,48 +383,6 @@ impl LoadedSystem {
                     });
                 }
             }
-            let produces: Vec<&str> = produces.iter().map(|s| s.id.as_str()).collect();
-            for f in self.refused_by_destinations(&pipeline, &produces) {
-                push(f);
-            }
-        }
-        out
-    }
-
-    /// A finding for each destination the routes of pipeline `id` deliver to that accepts none of `produces`, the ids
-    /// of the schemas it produces. Review tells these with the pipeline's own; the pipeline editor's preview with the
-    /// ones it is editing, against the branch's routes.
-    pub fn refused_by_destinations(&self, id: &str, produces: &[&str]) -> Vec<SchemaFinding> {
-        let Some(pipeline) = self.pipeline_ids.iter().position(|p| p == id) else {
-            return Vec::new();
-        };
-        let named = (self.pipelines.iter().find(|p| p.id == pipeline)).map_or(id, |p| p.name.as_str());
-        let mut out: Vec<SchemaFinding> = Vec::new();
-        let delivered = (self.topology.routes.iter())
-            .filter(|route| route.pipeline == pipeline)
-            .flat_map(|route| route.deliver.iter().flat_map(|rule| &rule.to));
-        for dest in delivered {
-            let Some(accepts) = self.accepts.get(dest) else {
-                continue;
-            };
-            if accepts.iter().any(|a| produces.contains(&a.id.as_str())) {
-                continue;
-            }
-            let name = (self.topology.destinations.iter().find(|d| d.id == *dest)).map_or("", |d| d.name.as_str());
-            let titles: Vec<&str> = accepts.iter().map(|a| a.title.as_str()).collect();
-            let found = SchemaFinding {
-                pipeline: id.to_string(),
-                step: None,
-                message: format!(
-                    "Pipeline {named} produces no schema that destination {name} accepts ({}).",
-                    titles.join(", ")
-                ),
-                breaks: true,
-                recommended: None,
-            };
-            if !out.contains(&found) {
-                out.push(found);
-            }
         }
         out
     }
@@ -434,12 +400,18 @@ impl LoadedSystem {
                 records.entry(dest).or_default().insert(of, record.clone());
             }
         };
+        // The routes whose rows go to the table they name rather than the default one. `Placement::Table as usize`
+        // indexes `placement_slots` because `Placement::ALL` lists the placements in declaration order.
+        let mut sets_table = HashSet::new();
         for (r, route) in compiled.routes.iter().enumerate() {
             let Some(plan) = compiled.plan_for(route.source, route.pipeline) else {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
             write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
+            if plan.placement_slots[Placement::Table as usize].is_some() {
+                sets_table.insert(RecordOf::Route(r as u32));
+            }
         }
         // The group's answers deliver a record no pipeline ran on with its source's record type
         // (`runtime::encode::Arrived::form`).
@@ -490,7 +462,7 @@ impl LoadedSystem {
             })
             .collect::<Vec<_>>();
         for d in &parquet {
-            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r)) {
+            if let Some((field, why)) = records.get(&d.id).and_then(|r| d.kind.table_refusal(r, &sets_table)) {
                 errors.push(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name)).on_destination(d.id, field),
                 );
@@ -678,18 +650,16 @@ mod tests {
     }
 
     #[test]
-    fn a_pipelines_schema_findings_are_at_its_steps_and_its_destinations() {
+    fn a_pipelines_schema_findings_are_at_its_steps() {
         let json = r#"{
           "version": 1,
           "sources": [{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }],
           "schemas": [
             { "id": "stamped", "title": "Stamped", "fields": [{ "field": "@timestamp", "type": "datetime" },
                                                                { "field": "message", "type": "str",
-                                                                 "requirement": "recommended" }] },
-            { "id": "login", "title": "Login" }
+                                                                 "requirement": "recommended" }] }
           ],
-          "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t",
-                             "accepts": ["login"] }],
+          "destinations": [{ "id": "out", "type": "kafka", "brokers": "b:9092", "defaultTopic": "t" }],
           "pipelines": [{ "id": "p", "name": "p", "produces": ["stamped"],
                           "steps": [{ "id": "s", "type": "code", "body": "$[\"@timestamp\"] = \"now\";" }] }],
           "routes": [{ "id": "r", "source": "k", "pipeline": "p", "deliver": [{ "to": ["out"] }] }]
@@ -713,12 +683,6 @@ mod tests {
                     None,
                     "Stamped recommends `message`; the rows lack it.".to_string(),
                     false
-                ),
-                (
-                    "p".to_string(),
-                    None,
-                    "Pipeline p produces no schema that destination out accepts (Login).".to_string(),
-                    true
                 ),
             ]
         );
@@ -757,6 +721,45 @@ mod tests {
                     .any(|e| e.message == format!("destination `table`: {}", crate::io::table::MIXED_RECORDS)),
                 "{errors:?}"
             );
+        }
+    }
+
+    /// A route whose pipeline sets `__destination.table` writes the table its rows name, so only the routes writing the
+    /// default table must write one record. A destination that reads no `__destination.table` writes every route to
+    /// its one table.
+    #[test]
+    fn routes_naming_their_tables_may_write_different_records() {
+        let iceberg = r#"{ "id": "table", "type": "iceberg", "catalog": "https://catalog.example/api",
+                           "namespace": "logs", "table": "access" }"#;
+        let delta = r#"{ "id": "table", "type": "delta", "location": "s3://bucket/access" }"#;
+        let system = |table: &str, named: [&str; 2]| {
+            load_str(&format!(
+                r#"{{
+                  "version": 1,
+                  "sources": [{{ "id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" }}],
+                  "destinations": [{table}],
+                  "pipelines": [{{ "id": "str", "name": "str",
+                                   "steps": [{{ "id": "s", "type": "code", "body": "$.a = \"x\"; {}" }}] }},
+                                {{ "id": "i64", "name": "i64",
+                                   "steps": [{{ "id": "s", "type": "code", "body": "$.a = 1; {}" }}] }}],
+                  "routes": [{{ "id": "r1", "source": "k", "pipeline": "str", "deliver": [{{ "to": ["table"] }}] }},
+                             {{ "id": "r2", "source": "k", "pipeline": "i64", "deliver": [{{ "to": ["table"] }}] }}]
+                }}"#,
+                named[0], named[1]
+            ))
+            .unwrap()
+            .compile_topology()
+        };
+        let names = |table: &str| format!(r#"__destination.table = \"{table}\";"#);
+        assert!(system(iceberg, [&names("str"), &names("i64")]).is_ok());
+        assert!(
+            system(iceberg, [&names("str"), ""]).is_ok(),
+            "only `i64` writes the default table"
+        );
+        let mixed = format!("destination `table`: {}", crate::io::table::MIXED_RECORDS);
+        for refused in [system(iceberg, ["", ""]), system(delta, [&names("str"), &names("i64")])] {
+            let errors = refused.expect_err("two records on one table");
+            assert!(errors.iter().any(|e| e.message == mixed), "{errors:?}");
         }
     }
 

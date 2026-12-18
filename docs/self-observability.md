@@ -13,7 +13,7 @@ worker process
                    |          (coalesces repeats)
                    +--> console, unconditional
                    |
-                   +--> SystemLogs source --> any destination
+                   +--> smeltr logs source --> any destination
                    |
                    +--> rollup --> heartbeat --> leader
 
@@ -23,7 +23,7 @@ worker process
 
 ## Logs are a source
 
-Metrics already travel as a `Source`, routed and delivered like customer
+Metrics already travel as a source, routed and delivered like customer
 data. Logs join them, so self-observability has one delivery mechanism
 and smeltr can put its own account of itself anywhere it can put data.
 
@@ -35,13 +35,12 @@ properties differ:
 - Log delivery is at-least-once. Metrics trade a window of counts for
   simplicity, which is the wrong trade for the record of a failure.
 - The buffer outlives any deployment. The metrics registry does not.
-- `poll_batch` honors its timeout, so an idle source costs nothing.
+- An idle source costs nothing.
 
 ## The buffer belongs to the process
 
-Twenty-seven of smeltr's forty-eight log sites emit where no
-deployment exists — during startup, config validation, enrollment, and
-the eleven paths that exit. A process-scoped buffer carries all of them.
+Startup, config validation, enrollment and the paths that exit all log where
+no deployment exists. A process-scoped buffer carries all of them.
 
 The metrics registry moves to the same scope, which is where the design
 doc's Observability already describes it. Counters then survive a redeploy.
@@ -116,8 +115,6 @@ what happened to it; the pushed rollup is what remains.
 
 ## What changes in the existing documents
 
-- The design doc's Observability, "one `Arc<Metrics>` per process",
-  becomes true.
 - The design doc's Observability durability posture is stated per source
   rather than per section: at-least-once for logs, a dropped bucket for
   metrics.
@@ -139,7 +136,7 @@ Bounded storage and coalescing land together. A store without
 coalescing is drowned by the first per-record fault; coalescing without a
 store has nowhere to put what it summarized.
 
-`SystemLogs` follows, after the leader's in-process preview worker is
+The smeltr logs source follows, after the leader's in-process preview worker is
 retired — it emits the same records from a process with no deployment.
 
 The rollup and detail-on-request come last. They are what the GUI reads,

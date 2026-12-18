@@ -30,6 +30,7 @@ use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
 use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
 use crate::leader::store::StoreError;
+use crate::leader::store::StoredSettings;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
 use crate::leader::throughput;
 
@@ -146,6 +147,30 @@ conditions! {
     IssuedCertificateNotRenewed => "issuedCertificateNotRenewed", "Certificate not renewed", CertificatesAndSecrets;
     /// An alert channel did not take the last send (`leader::alerts`).
     AlertChannelFailing => "alertChannelFailing", "Alert channel failing", Leader;
+}
+
+impl Condition {
+    /// The kind of map object every issue of this condition is about, when it is about one.
+    fn object(self) -> Option<SubjectKind> {
+        match self {
+            Condition::SourceBlocked
+            | Condition::SourceRefused
+            | Condition::SourceWaiting
+            | Condition::SourceUnreachable
+            | Condition::LagClimbing
+            | Condition::SourceRowsBelow
+            | Condition::SourceRowsAbove
+            | Condition::SendersBelow
+            | Condition::StreamUnrouted => Some(SubjectKind::Source),
+            Condition::DestinationRefusing | Condition::DestinationUnreachable | Condition::DestinationMemoryBound => {
+                Some(SubjectKind::Destination)
+            }
+            Condition::DeployBreaksSchemas | Condition::DeclaredFieldFailing | Condition::DeclaredFieldGone => {
+                Some(SubjectKind::Pipeline)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A heading the catalog's entries are listed under where a person picks among them, such as the issues an alert
@@ -376,6 +401,27 @@ pub(crate) struct LoggedIssue<'a> {
     pub(crate) subject: &'a str,
     /// The commit a worker is not deploying, for that one issue.
     pub(crate) commit: Option<&'a str>,
+    /// The kind of map object `subject` is, when every issue of its condition is about one.
+    kind: Option<SubjectKind>,
+}
+
+impl LoggedIssue<'_> {
+    /// The span its began and cleared lines are said in, which lends them what names the issue. A subject that is a
+    /// source, a destination or a pipeline goes under the field of its kind, the field every line about that object
+    /// carries, so the issue shows among that object's logs.
+    pub(crate) fn span(&self) -> tracing::Span {
+        let named = |kind| (self.kind == kind).then_some(self.subject);
+        tracing::trace_span!(
+            target: "status", "an issue",
+            issue = self.issue,
+            group = self.group,
+            commit = self.commit,
+            source = named(Some(SubjectKind::Source)),
+            destination = named(Some(SubjectKind::Destination)),
+            pipeline = named(Some(SubjectKind::Pipeline)),
+            subject = named(None),
+        )
+    }
 }
 
 /// A fact for each issue in `issues` that no fact in `clocked` already is, keyed by its condition's name: what lets
@@ -425,27 +471,18 @@ pub(crate) fn date_by_clock(issues: &mut [Warning], starts: &HashMap<FactKey, i6
 
 /// What an issue's log line says of the fact of `condition` about `subject`.
 pub(crate) fn logged_issue(condition: Condition, subject: &str) -> LoggedIssue<'_> {
-    let issue = condition.name();
     let pair = serde_json::from_str::<(&str, &str)>(subject).ok();
-    match (condition, pair) {
-        (Condition::WorkerNotDeployingItsTarget, Some((worker, commit))) => LoggedIssue {
-            issue,
-            group: None,
-            subject: worker,
-            commit: Some(commit),
-        },
-        (_, Some((group, object))) => LoggedIssue {
-            issue,
-            group: Some(group),
-            subject: object,
-            commit: None,
-        },
-        (_, None) => LoggedIssue {
-            issue,
-            group: None,
-            subject,
-            commit: None,
-        },
+    let (group, subject, commit) = match (condition, pair) {
+        (Condition::WorkerNotDeployingItsTarget, Some((worker, commit))) => (None, worker, Some(commit)),
+        (_, Some((group, object))) => (Some(group), object, None),
+        (_, None) => (None, subject, None),
+    };
+    LoggedIssue {
+        issue: condition.name(),
+        group,
+        subject,
+        commit,
+        kind: condition.object(),
     }
 }
 
@@ -2267,8 +2304,9 @@ struct Fold {
 }
 
 enum FoldBy {
-    /// A source or destination, by its author's name, within the group the row was delivered under.
-    Subject,
+    /// A source or destination, by its author's name in the row's field of this name, within the group the row was
+    /// delivered under.
+    Field(&'static str),
     Worker,
 }
 
@@ -2277,7 +2315,7 @@ const FOLDS: &[Fold] = &[
         line: ("destinations", "stalled"),
         condition: Condition::DestinationUnreachable,
         detail: "error",
-        by: FoldBy::Subject,
+        by: FoldBy::Field("destination"),
     },
     Fold {
         line: ("deploy", "commit_refused"),
@@ -2422,8 +2460,8 @@ fn fold_logged_details(out: &mut [Warning], logged: &[Logged]) {
             .iter()
             .filter(|l| l.is(fold.line))
             .filter(|l| match fold.by {
-                FoldBy::Subject => {
-                    l.row.group_id == warning.group && l.field("subject") == Some(warning.subject_id.as_str())
+                FoldBy::Field(field) => {
+                    l.row.group_id == warning.group && l.field(field) == Some(warning.subject_id.as_str())
                 }
                 FoldBy::Worker => l.row.worker_id == warning.subject_id,
             })
@@ -3111,7 +3149,7 @@ pub(crate) async fn catalog(state: &AppState) -> Result<Vec<Warning>, StoreError
         Ok((
             s.key_standing()?,
             s.kept_certificates()?,
-            alerts::channels(s),
+            Vec::<Channel>::read(s),
             marks::Marks::read(s),
         ))
     })
@@ -5352,14 +5390,14 @@ mod tests {
                         NOW - 60_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "search"), ("error", "connection refused")],
+                        &[("destination", "search"), ("error", "connection refused")],
                     ),
                     line_event(
                         1,
                         NOW - 30_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "search"), ("error", "503 unavailable")],
+                        &[("destination", "search"), ("error", "503 unavailable")],
                     ),
                 ],
             )
@@ -5491,7 +5529,7 @@ mod tests {
                         NOW - 50_000,
                         "destinations.stalled",
                         "a destination is stalled",
-                        &[("subject", "es-prod"), ("error", "connection refused")],
+                        &[("destination", "es-prod"), ("error", "connection refused")],
                     ),
                     // No `error` field: the sentence stands in for it.
                     line_event(
@@ -5575,7 +5613,7 @@ mod tests {
                         at,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "search"), ("error", error)],
+                        &[("destination", "search"), ("error", error)],
                     )],
                 )
                 .unwrap();
@@ -5606,14 +5644,14 @@ mod tests {
                         NOW - 50_000,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "search"), ("error", "search refused")],
+                        &[("destination", "search"), ("error", "search refused")],
                     ),
                     line_event(
                         1,
                         NOW - 20_000,
                         "destinations.stalled",
                         "stalled",
-                        &[("subject", "archive"), ("error", "archive refused")],
+                        &[("destination", "archive"), ("error", "archive refused")],
                     ),
                     line_event(
                         2,
@@ -5676,7 +5714,7 @@ mod tests {
                     NOW - 20_000,
                     "destinations.stalled",
                     "stalled",
-                    &[("subject", "search"), ("error", "refused")],
+                    &[("destination", "search"), ("error", "refused")],
                 )],
             )
             .unwrap();

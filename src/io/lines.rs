@@ -380,6 +380,7 @@ mod tests {
 
     fn partition() -> Partition {
         Partition {
+            table: None,
             part: 0,
             path: Vec::new(),
             values: Vec::new(),

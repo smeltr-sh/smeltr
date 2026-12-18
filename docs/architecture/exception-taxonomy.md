@@ -46,7 +46,7 @@ that does not declare the field a bytes destination writes cannot reach it:
 loading refuses the config. A record keeps the
 form each destination down its chain of refusals writes, so a refused record
 reaches a DLQ in that DLQ's own format. An answer that needs what its kind
-does not have is refused at save, naming what is missing:
+does not have is an error at save, naming what is missing:
 
 | kind | ignore | tag | drop | block | deliver |
 |---|---|---|---|---|---|
@@ -108,7 +108,7 @@ batch's failure: a failed batch commits nothing, so one bad record would hold
 the stream. A refused record delivered elsewhere goes once to each
 destination its answer names, and the commit waits for every one of them. A
 destination that refuses it too answers with its own `Refused` answer, so
-refusals chain; a chain that leads back to where it started is refused at
+refusals chain; a chain that leads back to where it started is an error at
 save, since a record refused along it would go round forever.
 
 ## Releasing a block
@@ -138,7 +138,7 @@ because each is a number that must not round into "sent".
 ## Seams
 
 The [runtime stages](runtime-stages.md) carry the exceptions and the
-answers. The [config plane](config-plane.md) refuses at save an answer its
+answers. The [config plane](config-plane.md) names at save an answer its
 kind cannot take, a format a destination does not offer, a deliver answer
 naming no destination, and a chain of refusals that leads back to where it
 started. Every disposition is a counter in the

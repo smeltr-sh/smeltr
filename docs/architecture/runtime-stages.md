@@ -77,17 +77,9 @@ input among workers is one of three things:
 
 Sources of one group and connection share one client, so a worker pays for
 one membership however many sources read through it. The client's thread
-serves only the group: rebalances, commits, pauses and wake-ups. A source has
-a fill queue for each transform thread, and each shard it is assigned forwards
-what it fetched to one fill queue, always the same one. A transform thread
-fills a batch from the fill queues: one thread at a time takes from a fill
-queue. A fill records what each shard read under the batch's id before it lets
-the fill queue go. So a shard's batches commit in order, and threads filling
-from different fill queues never wait on each other. A source nobody fills
-stops fetching once its fill queues are full, keeping what it fetched. A fill
-drops a record of a shard not yet placed, and one past its shard's stop. A fill
-stops at a record naming an Avro schema the source has not asked its registry
-for. The reader asks on its next turn, as it pauses a shard at its stop.
+serves only the group: rebalances, commits, pauses and wake-ups. Transform
+threads fill a source's batches themselves, side by side, and a shard's batches
+commit in order. A source nobody fills stops fetching, keeping what it fetched.
 A shared client sizes what it fetches at once
 to the memory its records were measured to take for each byte fetched. When
 they take more than it was sized for, it stops fetching until every batch its
@@ -146,10 +138,10 @@ One batch fans out to delivery units for each destination it touched, encoded
 once. A capture taps a batch at both ends of transform: as its records
 arrive, and as each route's pipeline finishes its records.
 
-A batch runs through transform in slices sized to the L2 cache one hardware
-thread has to itself, since a pipeline runs each step over all its input
-before the next. A batch stays whole on either side: it is read, delivered
-and committed once, whatever its slices.
+A batch runs through transform in slices sized to fit a thread's cache, since
+a pipeline runs each step over all its input before the next. A batch stays
+whole on either side: it is read, delivered and committed once, whatever its
+slices.
 
 A route selects a pipeline for a source's records. Routes have no order: every
 route sees every record of its source, and a record two routes match runs both
@@ -171,18 +163,17 @@ delivered backs off as a whole.
 Egress paces each destination with BBR (Bottleneck Bandwidth and Round-trip
 propagation time), as the IETF draft
 [draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)
-specifies it, with a batch for a packet and for the send quantum.
-The destination's budget is the congestion window: a delivery unit is handed
-over once the window has room for it, or nothing is in flight. The window is
-four batches or more when the destination's limit allows, and never over the
-limit; a limit under one batch still gives one batch. A delivery
-unit is made before it takes room, so the next one is ready while the last is
-on the wire. An answer that asks to be
-sent less (429, 503, or a full queue) counts as loss. Its rows come back to
-egress as soon as it is answered and go again after the wait the destination
-asked for, so the model hears a throttle within the round trip that drew it, as
-TCP hears a loss. A destination that delivers a batch in order waits a throttle
-out itself, since its rows cannot go back behind those after them.
+specifies it, with a batch for a packet and for the send quantum. The
+destination's budget is the congestion window: a delivery unit is handed over
+once the window has room for it, or nothing is in flight. The window is never
+over the destination's limit; a limit under one batch still gives one batch. A
+delivery unit is made before it takes room, so the next one is ready while the
+last is on the wire. An answer that asks to be sent less (429, 503, or a full
+queue) counts as loss. Its rows come back to egress as soon as it is answered
+and go again after the wait the destination asked for, so the model hears a
+throttle within the round trip that drew it, as TCP hears a loss. A
+destination that delivers a batch in order waits a throttle out itself, since
+its rows cannot go back behind those after them.
 
 Every destination is handed each delivery unit by the transform thread that
 made it, as soon as the budget has room for it. The budget is the only gate. A
@@ -191,9 +182,7 @@ whose schema is not yet registered, is left to the egress thread, which
 prepares it and hands it over. The egress thread answers for what was handed
 over: it polls the destination, gives the pacing model each round trip, gives
 the memory back, reports to the reader, and hands over again what was not
-delivered. A round trip starts when its hand-over
-starts, on whichever thread runs it, so an answer that comes before the
-hand-over returns still measures one.
+delivered.
 
 ```mermaid
 flowchart LR
@@ -230,18 +219,14 @@ one batch, and its queue borrows above it. The records the captures a worker
 serves hold are charged to the sources' bank, above a reserve of the most one
 capture may hold. A delivery unit
 takes one grant for its rows and what sending them holds, so it is queued only
-with room for its own sending.
-`memory_bank` states the bank's rules. Pacing keeps each queue to its share of
+with room for its own sending. Pacing keeps each queue to its share of
 its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer. A file destination is not paced: it commits
-its files when what it holds reaches its share less `COMMIT_ROOM`, and never
-under half its share. Its open files hold their encoded records and their
-codecs' state in half its share, the half its account charges for them, or in
-twice what one file's codecs hold where that is more. Past half its share, they
-hold memory no account charges. While they fill that room,
-the open file holding the most bytes uploads what it has encoded so far, and
-with nothing to upload it is closed early. So many partitions behind a codec
+its files before what it holds fills its share. When its codecs' state needs
+more than its account charges for open files, they hold memory no account
+charges, and an open file uploads what it has encoded so far, or closes early,
+to make room. So many partitions behind a codec
 with a large state are written as more, smaller files.
 
 Transform has one budget of its own, checked on allocation: the memory it

@@ -22,15 +22,13 @@
     setScope,
     putSources,
     type SourceDto,
-    type SecretDto,
-    fieldCatalogs,
+    kafkaFacts,
     NO_KAFKA_FACTS,
     type KafkaFacts,
     getMapMeasurements,
   } from './api';
   import type { Area } from './areas';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
-  import { holdsSomewhere } from './access';
   import { holdings, sourceReadings } from './mapTerms';
   import NewSource from './NewSource.svelte';
   import ObjectList from './ObjectList.svelte';
@@ -101,12 +99,11 @@
 
   /** What this leader's build can select, for the security section, and the secret catalog. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
-  let secrets: SecretDto[] = $state([]);
-  void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
+  void kafkaFacts().then((k) => (kafka = k));
 
   const measured = new Polled(getMapMeasurements, {
-    // As the map does: once per bucket the leader reports (`bucketMillis`).
-    every: (): number => measured.value?.bucketMillis ?? 10_000,
+    // As the map does: once per bucket the leader reports (`bucketMillis`). A refused answer's is 0.
+    every: (): number => (measured.value?.ok ? measured.value.bucketMillis : 10_000),
   });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
    * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
@@ -224,7 +221,6 @@
           </div>
           <SourceFields
             {source}
-            {secrets}
             {kafka}
             {startMoves}
             readAt={editor.readAtCommit}
@@ -259,7 +255,6 @@
         open={adding !== null}
         from={adding?.from}
         unavailable={unavailable()}
-        {secrets}
         {kafka}
         readAt={editor.readAtCommit}
         onsaved={(commit) => (editor.readAtCommit = commit)}

@@ -120,6 +120,7 @@ const OPTIONS: &[&str] = &[
     "secret.workerLocal",
     "secret.workerLocalUnset",
     "secret.lineBreak",
+    "secret.trailingNewline",
     "tls.trustedAuthorities",
     "tls.certificate",
     "inFlight",
@@ -304,11 +305,16 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
                 let name = *rng.pick(HEADER_NAMES);
                 if taken.insert(name.to_ascii_lowercase()) {
                     let secret_name = format!("token-{i}");
-                    let value = if rng.chance(12) {
-                        cov.reach("secret.lineBreak");
-                        "k-123\n"
-                    } else {
-                        rng.pick(SECRET_VALUES)
+                    let value = match rng.below(12) {
+                        0 => {
+                            cov.reach("secret.lineBreak");
+                            "k-1\n23"
+                        }
+                        1 => {
+                            cov.reach("secret.trailingNewline");
+                            "k-123\n"
+                        }
+                        _ => rng.pick(SECRET_VALUES),
                     };
                     stored.insert(secret_name.clone(), value.to_string());
                     credentials.insert(name.to_string(), secret(rng, cov, live, &secret_name));
@@ -1315,7 +1321,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         // A destination naming both an unset variable and a line break is refused for whichever it reads first.
         (Err(e), _, Some((header, _))) if e.message.contains(header.as_str()) && e.message.contains("line break") => {
-            if e.message.contains("k-123") {
+            if e.message.contains("k-1") {
                 return Err(context(format!("the refusal shows the credential: {}", e.message)));
             }
             reached.keep_only(&["secret.lineBreak"]);
@@ -1327,6 +1333,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let credentials: Vec<(String, String)> = (c.credentials.iter())
         .map(|(h, r)| (h.clone(), secrets.value(r).unwrap()))
         .collect();
+    // A value pasted with its trailing newline is sent without it.
+    if credentials.iter().any(|(_, v)| v.ends_with('\n')) {
+        return Err(context("a credential is sent with its trailing newline".to_string()));
+    }
 
     let poison = rng.chance(5);
     let unfit = rng.chance(5);
@@ -1435,6 +1445,7 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocal",
                     "secret.workerLocalUnset",
                     "secret.lineBreak",
+                    "secret.trailingNewline",
                     "requests.several",
                     // Refusing line breaks only keeps rows from the service; the offline fuzzer covers it.
                     "newlines.refuse",

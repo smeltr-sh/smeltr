@@ -362,6 +362,7 @@ pub struct Plan {
     /// Each copy that shares its value's slot under another name, which `provenance` does not see: the slot, the name,
     /// how many slots there were when it was made, and the step that made it.
     pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
+    /// What compiles but looks like a mistake, each naming its step. The preview returns them with its records.
     pub warnings: Vec<CompileError>,
     /// Instruction indices that are row barriers. Declared by the function, never discovered from the data: finding
     /// one at runtime would cost roughly a thousandfold over the vectorized path while looking identical in the config.
@@ -517,6 +518,9 @@ struct Untyped {
     seen: usize,
     /// The last round: a name with no type here is an error.
     last: bool,
+    /// For each `if`, loop or `try` being compiled, outermost first: whether each of `found` had a type where it
+    /// began, by its place.
+    entered: Vec<Vec<bool>>,
 }
 
 /// What a lookup reads, and how: a lookup step's settings, or a `lookup` call's.
@@ -908,31 +912,51 @@ fn auto_time(ty: &DataType) -> Option<TimeSource> {
     (*ty == DataType::DateTime).then_some(TimeSource::Auto)
 }
 
-/// Read each of `fields` (name, type, time source) whose key under `target` `formats` names in that format. `Err` says
-/// which format names no `datetime` field.
+/// Reads each of `fields` (name, type, time source) under `target` in the format `formats` gives it. `Err` says which
+/// format names no `datetime` field, or is not shaped as its field is.
 fn read_formats<'f>(
     target: &str,
-    mut formats: Vec<(String, String)>,
+    mut formats: Vec<(String, TimeSource)>,
     fields: impl Iterator<Item = (&'f str, &'f DataType, &'f mut Option<TimeSource>)>,
 ) -> Result<(), String> {
-    for (name, ty, time_source) in fields {
-        let Some(at) = formats.iter().position(|(key, _)| tree::join(target, key) == name) else {
-            continue;
-        };
-        let (key, format) = formats.swap_remove(at);
-        if *ty != DataType::DateTime {
-            return Err(format!(
-                "`{key}` is {}; only a `datetime` is read in a format",
-                ty.spell()
-            ));
+    let mut fields: Vec<_> = fields.collect();
+    while let Some((key, time)) = formats.pop() {
+        let name = tree::join(target, &key);
+        match (fields.iter_mut().find(|(n, ..)| *n == name), time) {
+            (Some((_, ty, source)), time) => {
+                if !reads_time(ty, &time) {
+                    let shape = match time {
+                        TimeSource::Format(_) => "; only a `datetime` is read in a format",
+                        _ => ", and the formats given for it do not have its shape",
+                    };
+                    return Err(format!("`{key}` is {}{shape}", ty.spell()));
+                }
+                **source = Some(time);
+            }
+            // A dynamic parse declares an object as its leaves, so the object's formats go to them, by their names.
+            (None, TimeSource::Fields(inner)) if !inner.is_empty() => {
+                formats.extend(inner.into_iter().map(|(k, t)| (tree::child(&key, &k), t)));
+            }
+            (None, _) => {
+                return Err(format!(
+                    "`formats` names `{key}`, which is no field this call writes; declare `{key}: datetime` before it"
+                ));
+            }
         }
-        *time_source = Some(TimeSource::Format(format));
     }
-    match formats.first() {
-        Some((key, _)) => Err(format!(
-            "`formats` names `{key}`, which is no field this call writes; declare `{key}: datetime` before it"
-        )),
-        None => Ok(()),
+    Ok(())
+}
+
+/// Returns whether `time` fits a field of `ty`: a format fits a `datetime`, an object's formats fit its fields, and an
+/// array's one value fits its element.
+fn reads_time(ty: &DataType, time: &TimeSource) -> bool {
+    match (ty, time) {
+        (DataType::DateTime, TimeSource::Auto | TimeSource::Format(_)) => true,
+        (DataType::Array(element), TimeSource::Each(time)) => reads_time(element, time),
+        (DataType::Struct(fields, _), TimeSource::Fields(times)) => times
+            .iter()
+            .all(|(key, time)| fields.iter().any(|(k, ty)| k == key && reads_time(ty, time))),
+        _ => false,
     }
 }
 
@@ -1058,15 +1082,13 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
     let mut w = Walk::default();
     walk(body, &mut vec![var], false, false, &mut w)?;
     // A read of the record, of an object above an accumulator or of a path under one reads the accumulator.
-    let overlaps =
-        |a: &str, b: &str| a == b || tree::ancestors(a).any(|x| x == b) || tree::ancestors(b).any(|x| x == a);
     let is_object = |name: &str| matches!(syms.node(name), Some(Node::Object(_)));
     for (i, acc) in w.accs.iter().enumerate() {
         if w.accs[..i].contains(acc)
             || is_object(acc)
             || syms.write_refused(acc).is_some()
-            || w.locals.iter().any(|l| overlaps(l, acc))
-            || w.reads.iter().any(|r| r == tree::ROOT || overlaps(r, acc))
+            || w.locals.iter().any(|l| tree::overlaps(l, acc))
+            || w.reads.iter().any(|r| r == tree::ROOT || tree::overlaps(r, acc))
         {
             return None;
         }
@@ -1963,13 +1985,13 @@ impl Compiler<'_> {
         }
         // A `let` and `name: type = e` are the writes that give a name a type of their own.
         let typed = declares || typed;
-        let (stated, written) = match &value.kind {
-            ExprKind::Check { ty, value: v, .. } if typed => (Some(ty.clone()), &**v),
-            _ => (None, value),
+        let (stated, written, time) = match &value.kind {
+            ExprKind::Check { ty, value: v, time, .. } if typed => (Some(ty.clone()), &**v, time.as_ref()),
+            _ => (None, value, None),
         };
         // A declaration of an object type converts a variant by spreading its keys into the object's fields.
         let parse = ParseCall::of(written).or_else(|| match (&stated, declares) {
-            (Some(DataType::Struct(..)), false) => self.spread_of(written),
+            (Some(DataType::Struct(..)), false) => self.spread_of(written, time),
             _ => None,
         });
         // In a construct's typing pass, a first write of a name inside it, and every write to that name after, bind
@@ -1991,12 +2013,7 @@ impl Compiler<'_> {
                         self.bind_writes(target, writes, true, Here { guard: None, ..here });
                     }
                 }
-                let now = self
-                    .syms
-                    .node(target)
-                    .map(|n| node_type(&self.syms, n))
-                    .unwrap_or(DataType::Null);
-                return self.note_write(target, stated, now);
+                return self.note_write(target, stated, self.bound_type(target));
             }
         }
         // A declaration types every row (Language): inside an `if` or a loop it declares a name of the
@@ -2043,6 +2060,7 @@ impl Compiler<'_> {
                                 ty: ty.clone(),
                                 value: Box::new(value.clone()),
                                 site: Site::Declaration(target.to_string()),
+                                time: None,
                             },
                         );
                         return self.assign(target, &decl, declares, true, here);
@@ -2081,12 +2099,15 @@ impl Compiler<'_> {
         // A write to a name `settle` has not typed yet is taken as it is, and its type noted. A local of the same
         // name, opened inside or after, is another binding and types itself.
         if let Some(i) = self.untyped_found(target) {
+            // Typed before the construct it is in, the name keeps that type there: the write's own type must meet it,
+            // not its blend with the rows it skips. A write of a path under it blends as any write does.
+            let entered = self.untyped.as_ref().and_then(|u| u.entered.last()?.get(i).copied()) == Some(true);
+            let own = match writes.as_slice() {
+                [(Place::Leaf(n), r)] if n == target && entered => Some(self.resolved_ty(r)),
+                _ => None,
+            };
             self.bind_writes(target, writes, declares, here);
-            let now = self
-                .syms
-                .node(target)
-                .map(|n| node_type(&self.syms, n))
-                .unwrap_or(DataType::Null);
+            let now = own.unwrap_or_else(|| self.bound_type(target));
             let found = &mut self.untyped.as_mut().expect("checked above").found[i].3;
             // A write whose type cannot blend with the writes before it leaves the type as they made it, and is
             // refused when the step compiles again with that type.
@@ -2163,13 +2184,13 @@ impl Compiler<'_> {
     }
 
     /// `e` as a spread of a variant, where it names one outside a loop: its keys on each row lay into an object's
-    /// fields as a parse lays them.
-    fn spread_of<'e>(&mut self, e: &'e Expr) -> Option<ParseCall<'e>> {
+    /// fields as a parse lays them, its datetimes read as `time` says.
+    fn spread_of<'e>(&mut self, e: &'e Expr, time: Option<&'e TimeSource>) -> Option<ParseCall<'e>> {
         if self.in_loop() || !matches!(e.kind, ExprKind::Field(_)) {
             return None;
         }
         let ir = resolve(e, &mut self.syms, &mut self.res).ok()?;
-        (ir.ty == DataType::Variant).then(|| ParseCall::variant(e))
+        (ir.ty == DataType::Variant).then(|| ParseCall::variant(e, time))
     }
 
     /// `Object.assign(p, a, …)`, `p` a name or `$`: each source writes `p` in turn. A parse or a variant lays its keys
@@ -2179,7 +2200,7 @@ impl Compiler<'_> {
         let Here { guard, id } = here;
         let root = target == tree::ROOT;
         for source in sources {
-            let call = ParseCall::of(source).or_else(|| self.spread_of(source));
+            let call = ParseCall::of(source).or_else(|| self.spread_of(source, None));
             match (call, self.syms.node(target)) {
                 (Some(call), _) if root => self.parse_call(
                     &call,
@@ -2477,6 +2498,17 @@ impl Compiler<'_> {
     /// stands. `None` means an error was recorded, and each place is bound already so a later read does not report
     /// again.
     fn resolve_writes(&mut self, target: &str, value: &Expr, id: FunctionId) -> Option<Vec<(Place, Resolved)>> {
+        // A copy shares the slot it reads, so no expression reads it.
+        fn copied<'e>(value: &'e Expr, out: &mut Vec<&'e str>) {
+            match &value.kind {
+                ExprKind::Field(name) => out.push(name),
+                ExprKind::Object(entries) => entries.iter().for_each(|(_, v)| copied(v, out)),
+                _ => {}
+            }
+        }
+        let mut names = Vec::new();
+        copied(value, &mut names);
+        names.into_iter().for_each(|n| self.syms.note_read(n));
         let writes = match binding::writes(target, value, &self.syms) {
             Ok(writes) => writes,
             Err(message) => {
@@ -2543,6 +2575,10 @@ impl Compiler<'_> {
     /// scope to put back when the block ends.
     fn bind_writes(&mut self, target: &str, writes: Vec<(Place, Resolved)>, declares: bool, here: Here) {
         let Here { guard, id } = here;
+        if let Some(unwritten) = &mut self.syms.unwritten {
+            let written: Vec<String> = writes.iter().map(|(p, _)| p.to_string()).collect();
+            unwritten.retain(|u| !tree::overlaps(u, target) && !written.iter().any(|w| tree::overlaps(u, w)));
+        }
         let blended = guard.is_some() || self.in_loop();
         let mut writes = self.split_objects(writes, here);
         // `null` over an object nulls its leaves and unclaimed fields, and the name stays the object it was, each leaf
@@ -2967,19 +3003,12 @@ impl Compiler<'_> {
     /// In a construct's typing pass, note each of `names` a parse or a lookup into the record writes first inside the
     /// construct, at its type, so the construct declares it ahead of itself from the record's key (Language).
     fn note_first_writes(&mut self, names: impl Iterator<Item = (String, DataType)>, guard: Option<SlotId>) {
-        if guard.is_none() && !self.in_loop() {
+        if (guard.is_none() && !self.in_loop()) || !matches!(self.pass, Pass::Typing(_)) {
             return;
         }
         let unbound: Vec<(String, DataType)> = names.filter(|(n, _)| self.syms.node(n).is_none()).collect();
-        let Pass::Typing(typing) = &mut self.pass else {
-            return;
-        };
         for (name, ty) in unbound {
-            match typing.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, first)) if first.declared == 0 => first.ty = first.ty.unify(&ty).unwrap_or(DataType::Variant),
-                Some(_) => {}
-                None => typing.push((name, FirstWrite { ty, declared: 0 })),
-            }
+            self.note_write(&name, None, ty);
         }
     }
 
@@ -3882,9 +3911,16 @@ impl Compiler<'_> {
                         || names
                             .iter()
                             .any(|n| self.syms.node(n).is_none() && !tree::is_internal(n));
+                    // Each `if`, loop and `try` notes which names `settle` typed before it; they keep that type inside it.
+                    if let Some(u) = &mut self.untyped {
+                        u.entered.push(u.found.iter().map(|f| !holds_null(&f.3)).collect());
+                    }
                     match first_writes {
                         true => self.construct(here, |c| c.construct_stmt(stmt, here)),
                         false => self.construct_stmt(stmt, here),
+                    }
+                    if let Some(u) = &mut self.untyped {
+                        u.entered.pop();
                     }
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
@@ -3960,6 +3996,8 @@ impl Compiler<'_> {
         };
         self.restore(saved);
         let mut names = Vec::new();
+        // The names declared null ahead of the construct, which a read reaches until a write there takes it off.
+        let mut null_ahead = Vec::new();
         for (name, first) in found {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
             // hold a key of the name, the rows no write runs on keep it, so the name binds, as a variant.
@@ -3992,13 +4030,19 @@ impl Compiler<'_> {
                     ty,
                     value: Box::new(Expr::new(span, prior)),
                     site: Site::Declaration(name.clone()),
+                    time: None,
                 },
             );
             self.assign(&name, &decl, false, true, here);
+            if !keyed {
+                null_ahead.push(name.clone());
+            }
             names.push(name);
         }
         self.pass = Pass::Compiling(names);
+        self.syms.unwritten = Some(null_ahead);
         f(self);
+        self.syms.unwritten = None;
         self.pass = Pass::Outside;
     }
 
@@ -4325,7 +4369,11 @@ impl Compiler<'_> {
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
         self.outer.push(std::mem::take(&mut self.instrs));
         self.loop_firsts.push(self.syms.next_slot());
+        // A loop's body reads what its last trip wrote, so a read ahead of a write there is no mistake; a write there
+        // holds a value after it, on the rows a trip took.
+        let reads = self.syms.read_unwritten.len();
         f(self);
+        self.syms.read_unwritten.truncate(reads);
         self.loop_firsts.pop();
         let saved = self.outer.pop().expect("pushed above");
         std::mem::replace(&mut self.instrs, saved)
@@ -4398,12 +4446,29 @@ impl Compiler<'_> {
             self.emit_under(outer, Op::Eval { ir: cond }, slot, DataType::Bool, f);
             cond = Ir::new(DataType::Bool, span, IrKind::Field(slot));
         }
+        // Each arm starts from what the `if` declared ahead and is not written yet, as the rows it takes do. After the
+        // `if`, a name some arm wrote holds a value on some rows.
+        let start = self.syms.unwritten.clone();
+        let mut left = start.clone();
         for (arm, cond) in [(0, cond.clone()), (1, negate(cond))] {
             if arms[arm] {
+                self.syms.unwritten = start.clone();
                 let mask = self.begin(Region::Block, outer, Some(cond), f);
                 block(self, arm, mask);
                 self.end(mask, f);
+                let after = self.syms.unwritten.take().unwrap_or_default();
+                if let Some(left) = &mut left {
+                    left.retain(|n| after.contains(n));
+                }
             }
+        }
+        self.syms.unwritten = left;
+    }
+
+    /// Warns of each name the steps of `id` read before their branch of an `if` wrote it.
+    fn note_unwritten_reads(&mut self, id: FunctionId) {
+        for name in std::mem::take(&mut self.syms.read_unwritten) {
+            self.warn(id, format!("`{name}` is read here before it is written, so it is null"));
         }
     }
 
@@ -4444,6 +4509,7 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     let cond_ir = (self.expr(cond, *id)).and_then(|ir| self.condition(ir, "an `if` condition", *id));
                     self.in_field(before, "condition");
+                    self.note_unwritten_reads(*id);
                     let Some(cond_ir) = cond_ir else {
                         continue;
                     };
@@ -4514,6 +4580,7 @@ impl Compiler<'_> {
                     if let Some(field) = text_field(&f.kind) {
                         self.in_field(before, field);
                     }
+                    self.note_unwritten_reads(f.id);
                 }
             }
         }
@@ -4688,6 +4755,13 @@ impl Compiler<'_> {
             .found
             .iter()
             .rposition(|(_, n, b, _)| n == name && *b == binding)
+    }
+
+    /// The type the tree holds at `name`; null where it holds nothing.
+    fn bound_type(&self, name: &str) -> DataType {
+        self.syms
+            .node(name)
+            .map_or(DataType::Null, |n| node_type(&self.syms, n))
     }
 
     /// What the tree holds at `name`, for a step's declarations.
@@ -5164,6 +5238,54 @@ mod tests {
             ["the local `x` hides the field `x`"]
         );
         assert_eq!(warnings("let x = 2; y = x + 1"), Vec::<String>::new());
+    }
+
+    /// The warnings of `body` over a record that holds only the fields its source declares.
+    fn closed_warnings(body: &str) -> Vec<String> {
+        let plan = compile(&code_pipeline(body), &SourceMeta::NONE).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        plan.warnings.into_iter().map(|w| w.message).collect()
+    }
+
+    /// An `if` declares what it writes ahead of itself, so a branch that reads a name before it writes it reads null.
+    #[test]
+    fn a_read_before_its_branch_writes_the_name_is_a_warning() {
+        let early = ["`x` is read here before it is written, so it is null"];
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = x; x = 1 }"#), early);
+        // The other branch's write is not on this branch's rows.
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { x = 1 } else { y = x }"#), early);
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { y = x } x = 1 }"#),
+            early
+        );
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { x = 1; y = x }"#),
+            Vec::<String>::new()
+        );
+        // After an inner `if` that wrote it, it holds a value on the rows that `if` took.
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { if (_raw == "b") { x = 1 } y = x }"#),
+            Vec::<String>::new()
+        );
+        // A write before the `if`, in the construct that holds it, is on every row the `if` takes.
+        assert_eq!(
+            closed_warnings(r#"try { x = 1; if (_raw == "a") { y = x } } catch (e) {}"#),
+            Vec::<String>::new()
+        );
+        // An object literal copies what it names.
+        assert_eq!(closed_warnings(r#"if (_raw == "a") { y = {a: x}; x = 1 }"#), early);
+        // A loop reads what its last trip wrote.
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { y = x; x = 1; i = i + 1 } }"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { let i = 0; while (i < 2) { x = 1; i = i + 1 } y = x }"#),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            closed_warnings(r#"if (_raw == "a") { x = 0; let i = 0; while (i < 2) { x = x + 1; i = i + 1 } }"#),
+            Vec::<String>::new()
+        );
     }
 
     /// An unroll copies what it keeps to every row it makes, so a local nothing reads after it is released, not

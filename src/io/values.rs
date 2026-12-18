@@ -316,7 +316,7 @@ fn build(
         Held::Encoded(at) => Some(Cell::Variant(Encoded::check(&bytes[at.clone()]))),
     });
     let now = crate::core::time::DateTime::now().as_micros();
-    let (column, failed) = typed::build(cells, values.len(), ty, now, pool);
+    let (column, failed) = typed::build(cells, values.len(), ty, None, now, pool);
     (column, failed.into_iter().map(|(row, _)| row).collect())
 }
 

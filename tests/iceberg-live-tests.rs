@@ -1,12 +1,12 @@
 //! The Iceberg destination against a real REST catalog: Apache Iceberg's own REST fixture, keeping its tables in
-//! LocalStack's S3, as `just live-up` runs them.
+//! SeaweedFS's S3, as `just live-up` runs SeaweedFS.
 //!
 //! `io::iceberg`'s unit tests cover the catalog protocol and the table's files against a fake catalog and an in-memory
 //! store. This file is the contract with the reference implementation: the destination creates the table, the catalog
 //! takes each commit as a snapshot, and the snapshot's files are in the bucket.
 //!
-//! Point it at `ICEBERG_TEST_CATALOG` and `S3_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
-//! rather than skips.
+//! Point it at `ICEBERG_TEST_CATALOG` and `SEAWEEDFS_TEST_ENDPOINT`. Under `SMELTR_LIVE_TESTS=required` a missing one
+//! fails rather than skips.
 
 use crate::harness;
 use crate::harness::iceberg_read_back::{self, ReadBack};
@@ -43,8 +43,9 @@ fn stored(name: &str) -> SecretRef {
     }
 }
 
-/// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
+/// Opens the table `rows` write, hands them over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
+    d.prepare(&rows).expect("opened");
     let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
     d.finish();
@@ -117,11 +118,11 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let Some(catalog) = live::iceberg("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
         return;
     };
-    let Some(s3) = live::s3("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
+    let Some(s3) = live::seaweedfs("live_rows_are_committed_as_snapshots_of_a_table_it_creates") else {
         return;
     };
-    // The fixture keeps its warehouse in a bucket it does not make. LocalStack answers a bucket made already as made.
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    // The fixture does not make its warehouse bucket.
+    live::bucket(&s3, BUCKET);
     let namespace = unique("smeltr");
     ureq::post(format!("{catalog}/v1/namespaces"))
         .send_json(serde_json::json!({ "namespace": [namespace] }))
@@ -180,6 +181,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
                     chunk: chunk.clone(),
                     row,
                 }),
+                record_of: Some(smeltr::io::RecordOf::Route(0)),
                 ..OwnedRecord::default()
             })
             .collect::<Vec<_>>()
@@ -259,10 +261,10 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let Some(catalog) = live::iceberg(name) else {
         return;
     };
-    let Some(s3) = live::s3(name) else {
+    let Some(s3) = live::seaweedfs(name) else {
         return;
     };
-    ureq::put(format!("{s3}/{BUCKET}")).send_empty().expect("bucket made");
+    live::bucket(&s3, BUCKET);
     let namespace = unique("smeltr");
     ureq::post(format!("{catalog}/v1/namespaces"))
         .send_json(serde_json::json!({ "namespace": [namespace] }))
@@ -340,9 +342,11 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
                 chunk: chunk.clone(),
                 row,
             }),
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
             ..OwnedRecord::default()
         })
         .collect();
+    d.prepare(&rows).expect("opened");
     let refused = d.send(1, &rows).expect("delivered");
     let refused: Vec<(usize, String)> = refused.into_iter().map(|r| (r.doc, r.reason)).collect();
     assert_eq!(

@@ -182,7 +182,7 @@ test('an export is imported, a taken id renamed and a secret matched to one here
   expect(saved.config.sources[0].credentials['sasl.password']).toBe('kafka-fw');
 });
 
-test('only the ticked part of an export is imported, and leaving out what the rest needs is refused', async ({
+test('only the ticked part of an export is imported, and leaving out what the rest needs lands and says so', async ({
   admin,
   api,
   leader,
@@ -217,7 +217,7 @@ test('only the ticked part of an export is imported, and leaving out what the re
   const names = saved.config.pipelines.map((p: { name: string }) => p.name).sort();
   expect(names).toEqual(['Firewall', 'Ours']);
 
-  // With nothing here under that id, the firewall would call a pipeline that does not exist.
+  // With nothing here under that id, the firewall calls a pipeline that does not exist: it lands, and says so.
   await api.delete(`${SHARED}/pipelines/firewall${ON}`);
   await api.delete(`${SHARED}/pipelines/common${ON}`);
   await admin.getByRole('button', { name: 'Import' }).click();
@@ -229,12 +229,13 @@ test('only the ticked part of an export is imported, and leaving out what the re
   });
   await dialog.getByRole('checkbox', { name: 'Import Pipeline Common' }).uncheck();
   await dialog.getByRole('button', { name: 'Import' }).click();
+  await expect(dialog).toBeHidden();
   await expect(
     admin
-      .getByText(/common/)
-      .filter({ hasText: /pipeline/i })
+      .getByRole('alert')
+      .filter({ hasText: /common/ })
       .first(),
   ).toBeVisible();
-  await expect(dialog).toBeVisible();
-  expect((await api.get(`${SHARED}${ON}`)).config.pipelines).toEqual([]);
+  const landed = (await api.get(`${SHARED}${ON}`)).config.pipelines;
+  expect(landed.map((p: { name: string }) => p.name)).toEqual(['Firewall']);
 });

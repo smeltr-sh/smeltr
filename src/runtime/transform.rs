@@ -244,7 +244,7 @@ impl Transform {
         let _span = tracing::trace_span!(
             target: "pipelines",
             "a transform",
-            subject = lane.source_name.as_deref().unwrap_or(&source_label),
+            source = lane.source_name.as_deref().unwrap_or(&source_label),
             batch
         )
         .entered();
@@ -310,7 +310,6 @@ impl Transform {
                         let panic = crate::logs::panic_text(&*panic);
                         tracing::error!(
                             name: "batch_poisoned", target: "pipelines",
-                            subject = lane.source_name.as_deref().unwrap_or(&source_label),
                             rows = row_count,
                             %panic,
                             "a batch made the pipelines panic, so it is answered as unprocessable rather than tried again"
@@ -545,7 +544,6 @@ impl Transform {
         let name = dest_name(&self.destinations, dest);
         tracing::error!(
             name: "record_too_large", target: "pipelines",
-            subject = %self.lanes[lane].source_id,
             destination = name,
             %why,
             "a record is larger than its destination can hold, so it meets the Unprocessable answer rather than waiting forever"
@@ -705,7 +703,7 @@ impl Transform {
                 Err(too_large) => {
                     tracing::error!(
                         name: "salvage_too_large", target: "pipelines",
-                        subject = %dlq,
+                        destination = dest_name(&self.destinations, dlq),
                         %too_large,
                         "refused records are larger than their dead-letter destination can hold, so they are lost"
                     );
@@ -814,7 +812,6 @@ impl Transform {
         if let Some(over) = refusal {
             tracing::error!(
                 name: "records_over_budget", target: "pipelines",
-                subject = %lane.source_id,
                 records = diverted,
                 over = %over,
                 "records do not fit the memory budget on their own, so they are diverted rather than retried forever"
@@ -964,6 +961,12 @@ impl Transform {
                     .topology
                     .plan_for(lane.source_id, pipeline_id)
                     .expect("compile_topology validated every route's pipeline id");
+                // Every line the pipeline logs while it runs, a panic's included, names the pipeline.
+                let pipeline = self
+                    .streams
+                    .as_ref()
+                    .map_or(plan.id_label.as_str(), |s| s.pipeline_id(plan));
+                let _about = tracing::trace_span!(target: "pipelines", "a route", pipeline).entered();
                 let taps = Self::route_taps(
                     &mut self.capture_filters,
                     self.captures.as_deref(),
@@ -1260,6 +1263,12 @@ impl Transform {
                     continue;
                 }
                 let doc_id = row.doc_id_for(target.id).map(str::to_string);
+                // The row's value of the `__destination` field the destination at `slot` reads.
+                let placement_at = |slot: usize| {
+                    self.destinations[slot]
+                        .placement
+                        .and_then(|p| row.placements[p as usize].clone())
+                };
                 // Where a refusal of this row goes, worked out while the row's identities are still here: a refusal
                 // comes back with the acknowledgment, after the columns are gone. Every DLQ down the chain, since a
                 // DLQ that refuses sends it on to its own; one a rule already sent the row to has it, and is left out.
@@ -1270,10 +1279,12 @@ impl Transform {
                         .map(|&dlq| SalvageTarget {
                             dlq,
                             doc_id: row.doc_id_for(dlq).map(str::to_string),
+                            placement: slot_of.get(dlq).copied().flatten().and_then(placement_at),
                             reached: dests.contains(&dlq),
                         })
                         .collect()
                 });
+                let placement = placement_at(slot);
                 // A payload of the source record's bytes, made once per record and shared by its rows.
                 let mut bytes_form = |payload: &Payload| {
                     matches!(payload, Payload::Bytes { .. }).then(|| {
@@ -1314,7 +1325,7 @@ impl Transform {
                         value,
                         payload: payload.clone(),
                         unfit,
-                        placement: target.placement.and_then(|p| row.placements[p as usize].clone()),
+                        placement,
                         doc_id,
                         key: None,
                         salvaged: false,

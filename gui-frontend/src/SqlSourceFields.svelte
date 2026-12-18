@@ -26,7 +26,6 @@
     FIELD_TYPES,
     saveCapture,
     sqlStatement,
-    type SecretDto,
     type SourceDto,
     type SqlColumn,
     type SqlStatementsResult,
@@ -53,12 +52,10 @@
 
   let {
     source,
-    secrets,
     readAt,
     onsaved,
   }: {
     source: SqlSource;
-    secrets: SecretDto[];
     /** The commit the page read its sources at. A sample is saved against it, so its commit follows that one. */
     readAt?: string | null;
     /** Told the sample's commit, which the page's next save is made against: nothing else moved the branch. */
@@ -323,8 +320,8 @@
 </div>
 <Field optional field="password" label="password" group>
   <SecretRefInput
+    accepts={['text']}
     value={source.password}
-    {secrets}
     label="password"
     onchange={(v) => (source.password = v === '' ? undefined : v)}
   />

@@ -18,7 +18,7 @@ every thread running it and the compiler is tested without a runtime.
 ## Every step is code
 
 The compiler has one front end, the code language. It lowers each step to the
-code it stands for as it reaches it (`plan::lower`) and compiles those
+code it stands for as it reaches it and compiles those
 statements under the step's guard, so nothing a step does is done a second
 way, and every compile error names the step the author wrote.
 
@@ -105,14 +105,13 @@ does not declare is a compile error.
 A destination writing bytes writes one field. Loading refuses a config where a
 source reaches such a destination, by its routes, its group's answers to
 unmatched and unprocessable records, or a DLQ chain, and does not declare that
-field as `bytes`. The error names the source, the destination and the field
-(`check_bytes_fields`).
+field as `bytes`. The error names the source, the destination and the field.
 
 ## Compile warnings
 
 A compile warning is code that compiles but is likely a mistake. It never refuses a
 pipeline. Each names its step, as an error does, and the preview returns them
-with its records (`Plan::warnings`):
+with its records:
 
 - a value nothing reads: a local's, and a field's written again or deleted
   before anything reads it. A copy shares its value, so the name given is the
@@ -126,7 +125,7 @@ with its records (`Plan::warnings`):
 
 ## Formatting
 
-The formatter (`expr::pretty`) lays code out in one style. It changes only the
+The formatter lays code out in one style. It changes only the
 space between tokens and the `;` that ends a statement, and keeps every comment.
 It returns no layout whose tree differs from the text's, so formatting never
 changes what code does, and it leaves text that does not parse as written. The

@@ -1019,6 +1019,7 @@ fn an_avro_codec_counts_once_for_each_encoder() {
         crate::io::files::stream_codec_bytes(crate::io::settings::Compression::Zstd(3))
     );
     let partition = crate::io::files::Partition {
+        table: None,
         part: 0,
         path: Vec::new(),
         values: Vec::new(),

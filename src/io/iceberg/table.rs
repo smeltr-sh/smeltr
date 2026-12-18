@@ -15,8 +15,9 @@
 //!   C-->>W: committed, 409: reload and commit again, or lost: look for it before the next commit
 //! ```
 //!
-//! Only tables in S3, or a store that speaks its API, are written. Storage is signed with what the destination names,
-//! else with what the catalog vends, renewed before it expires, else with the host's credentials.
+//! A table is written in S3, or a store that speaks its API, in Google Cloud Storage or in Azure Blob Storage, as its
+//! location says. Storage is signed with what the destination names, else with what the catalog vends, renewed before
+//! it expires, else with the host's credentials.
 
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
@@ -25,10 +26,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use object_store::aws::{AwsCredential, AwsCredentialProvider};
+use object_store::aws::AwsCredential;
+use object_store::azure::AzureCredential;
 use object_store::client::HttpRequestBody;
+use object_store::gcp::GcpCredential;
 use object_store::path::Path;
-use object_store::{Attributes, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::manifest::{self, DataFileEntry, ManifestFile};
@@ -42,27 +45,33 @@ use crate::core::column::DataType;
 use crate::io::IoError;
 use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Layout, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
-    Partition, wait,
+    Partition, Reopen, Tables, Target, Writes, wait,
 };
-use crate::io::objects::{self, Objects, RENEW_BEFORE, Signing};
+use crate::io::objects::{self, Credentials, Location, Objects, RENEW_BEFORE, S3_SCHEMES, Signing, Store};
 use crate::io::parquet;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, one_record};
-use crate::io::vended::Vended;
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved};
+use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
-
-/// The schemes of an S3 location.
-const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
 
 /// The keys a catalog vends S3 credentials under (Iceberg's S3FileIOProperties).
 const ACCESS_KEY_ID: &str = "s3.access-key-id";
 const SECRET_ACCESS_KEY: &str = "s3.secret-access-key";
 const SESSION_TOKEN: &str = "s3.session-token";
 const EXPIRES_AT_MS: &str = "s3.session-token-expires-at-ms";
+
+/// The keys a catalog vends an Azure SAS token under, each followed by the account's address (Iceberg's
+/// AzureProperties).
+const SAS_TOKEN: &str = "adls.sas-token.";
+const SAS_TOKEN_EXPIRES_AT_MS: &str = "adls.sas-token-expires-at-ms.";
+
+/// The keys a catalog vends a Google Cloud OAuth token under (Iceberg's GCPProperties).
+const OAUTH2_TOKEN: &str = "gcs.oauth2.token";
+const OAUTH2_TOKEN_EXPIRES_AT: &str = "gcs.oauth2.token-expires-at";
 
 /// How long vended credentials that name no expiry are kept before they are asked for again: an STS session's
 /// shortest life is 15 minutes.
@@ -77,9 +86,9 @@ fn not_typed(paths: &[String]) -> String {
     )
 }
 
-/// The destination `config` names. Its table is loaded, or created from the record when missing, and the record's
-/// new columns are added to it before any file is written. Err is transient: the catalog cannot be reached, or the
-/// table cannot take the record, which a restart asks again.
+/// Returns the destination `config` names, writing its default table and any other a row names, each opened when the
+/// first row for it arrives, for that row's record type. `Err` when the catalog cannot be signed in to; a restart
+/// tries again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
@@ -87,33 +96,71 @@ pub(crate) fn destination(
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let record = one_record(records).map_err(refused)?;
     let runtime = objects::runtime()?;
-    let mut catalog = catalog(config, d, secrets, &runtime)?;
+    // One sign-in for every table the destination opens.
+    let signed_in = catalog(config, d, secrets, &runtime)?;
+    let open = {
+        let (config, d, account, secrets, runtime) = (
+            config.clone(),
+            d.clone(),
+            account.clone(),
+            secrets.clone(),
+            runtime.clone(),
+        );
+        move |table: &str, record: &DataType| {
+            let config = IcebergDestinationConfig {
+                table: table.to_string(),
+                ..config.clone()
+            };
+            target(&config, &d, &account, record, &secrets, &runtime, &signed_in)
+        }
+    };
+    let tables = Tables {
+        default: config.table.clone(),
+        records: records.cloned().unwrap_or_default(),
+        open: Box::new(open),
+    };
+    let files = FileConfig::new(d, config.file_interval, config.in_flight);
+    Ok(FileDestination::new(
+        "iceberg",
+        &d.name,
+        files,
+        Writes::Tables(tables),
+        runtime,
+        account.clone(),
+    ))
+}
+
+/// The table `config` names, through clients signed in as `signed_in` is. It is loaded, or created from `record` when
+/// missing, and the record's new columns are added to it before any file is written. A rejection is a table the
+/// destination cannot write as it is set up; any other error is transient.
+fn target(
+    config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
+    record: &DataType,
+    secrets: &HeldSecrets,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    signed_in: &Catalog,
+) -> Result<Target, IoError> {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let mut catalog = signed_in.another();
     let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
     let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
-    let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
+    let (data, meta) = places(&location, &loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(
         config,
         &loaded.config,
         &loaded.storage_credentials,
         &data,
         &meta,
-        || self::catalog(config, d, secrets, &runtime),
+        || Ok(signed_in.another()),
     )?;
-    let store = objects::s3_bucket(
-        &access,
-        &location.bucket,
-        credentials.map(|credentials| objects::CatalogGrant {
-            credentials,
-            access_point: None,
-        }),
-        d.tls.as_ref(),
-        d.stall_after,
-        secrets,
-        &runtime,
-    )?;
+    let grant = credentials.map(|credentials| objects::CatalogGrant {
+        credentials,
+        access_point: None,
+    });
+    let store = location.open(&access, grant, d.tls.as_ref(), d.stall_after, secrets, runtime)?;
     let committer = IcebergCommitter::new(
         catalog,
         d,
@@ -128,59 +175,62 @@ pub(crate) fn destination(
         },
     )
     .map_err(refused)?;
-    assemble(config, d, account, record, committer, store, runtime)
+    assemble(config, record, committer, store)
 }
 
-/// The destination writing `record` into the table `committer` commits to, its files into `store`.
+/// The table `committer` commits to, `record`'s rows written into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
-    d: &DestinationConfig,
-    account: &Arc<crate::memory_bank::MemoryAccount>,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<FileDestination, IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
-        .reading(record, &config.other_keys);
+) -> Result<Target, IoError> {
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let settings = WriteSettings::of(&committer.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
+    let reopen: Reopen = Box::new({
+        let (table, record, config) = (committer.clone(), record.clone(), config.clone());
+        move || {
+            table.lock().reopen()?;
+            layout(&table, &record, &config)
+        }
+    });
+    let layout = layout(&committer, record, config).map_err(refused)?;
+    Ok(Target::new(
+        layout,
+        Some(reopen),
+        store,
+        Box::new(committer),
+        settings.file_bytes,
+        settings.row_group_bytes,
+    ))
+}
+
+/// Returns how `record`'s rows become files of the table, as it was last read.
+fn layout(
+    table: &Arc<Mutex<IcebergCommitter>>,
+    record: &DataType,
+    config: &IcebergDestinationConfig,
+) -> Result<Layout, String> {
+    let held = table.lock();
+    let partitioner = TablePartitioner::new(&held.spec, &held.schema)?.reading(record, &config.other_keys);
+    let options = WriteSettings::of(&held.metadata.properties, config).options;
+    drop(held);
     let format = match config.other_keys {
         OtherKeys::Each => {
-            let (table, config, route) = (committer.clone(), config.clone(), record.clone());
+            let (table, config, route) = (table.clone(), config.clone(), record.clone());
             let widen = move |_: usize, widened: &DataType| Ok(table.lock().widen(&config, &route, widened)?);
-            ParquetFormat::widening(&[record], Box::new(widen), settings.options)
+            ParquetFormat::widening(&[record], Box::new(widen), options)
         }
         _ => {
             let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
-            let file_schema = schema.and_then(|s| committer.lock().file_schema(s)).map_err(refused)?;
-            ParquetFormat::new(vec![file_schema], settings.options)
+            ParquetFormat::new(vec![table.lock().file_schema(schema?)?], options)
         }
     };
-    let files = FileConfig {
-        layout: Layout {
-            format: Arc::new(format),
-            partitioner: Arc::new(partitioner),
-        },
-        reopen: None,
-        commit_interval: config.file_interval,
-        max_file_bytes: settings.file_bytes,
-        take_bytes: settings.row_group_bytes,
-        stall_after: d.stall_after,
-        attributes: Attributes::new(),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    };
-    Ok(FileDestination::new(
-        "iceberg",
-        &d.name,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-        account.clone(),
-    ))
+    Ok(Layout {
+        format: Arc::new(format),
+        partitioner: Arc::new(partitioner),
+    })
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.
@@ -277,7 +327,7 @@ fn open(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
     let loaded = match catalog.load_table(&config.namespace, &config.table)? {
         Some(loaded) => loaded,
         None if config.changes.auto_create => create(catalog, subject, config, record)?,
@@ -392,7 +442,7 @@ fn create(
     config: &IcebergDestinationConfig,
     record: &DataType,
 ) -> Result<Loaded, IoError> {
-    let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("creating the iceberg table {}: {why}", config.table));
     let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
@@ -402,7 +452,7 @@ fn create(
         (CODEC.to_string(), codec_name(config.compression).to_string()),
     ]);
     let created = catalog.create_table(&config.namespace, &config.table, &fresh.schema, &spec, &properties)?;
-    tracing::info!(name: "table_created", target: "destinations", subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
+    tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
     Ok(created)
 }
 
@@ -464,7 +514,8 @@ fn evolve(
     record: &DataType,
     mut loaded: Loaded,
 ) -> Result<(Loaded, Schema), IoError> {
-    let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    let refused = |why: String| IoError::rejected(format!("iceberg table {}: {why}", config.table));
+    let failed = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
@@ -503,21 +554,21 @@ fn evolve(
         ];
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
-                tracing::info!(name: "schema_evolved", target: "destinations", subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
+                tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
                 loaded.metadata = committed.metadata
             }
             // Another writer changed the table, or the change's answer was lost: the table as it is now says which.
             Err(CommitFailure::Conflict | CommitFailure::Unknown(_)) => {
                 loaded = catalog
                     .load_table(&config.namespace, &config.table)?
-                    .ok_or_else(|| refused("the table was dropped while its schema was changed".into()))?;
+                    .ok_or_else(|| failed("the table was dropped while its schema was changed".into()))?;
             }
             Err(CommitFailure::Failed(why)) => {
-                return Err(refused(format!("changing the schema for the record: {why}")));
+                return Err(failed(format!("changing the schema for the record: {why}")));
             }
         }
     }
-    Err(refused(format!(
+    Err(failed(format!(
         "its schema kept changing under {} attempts to change it for the record",
         MAX_CONFLICT_RETRIES + 1
     )))
@@ -557,7 +608,7 @@ fn storage(
     data: &Location,
     meta: &Location,
     renewing: impl FnOnce() -> Result<Catalog, IoError>,
-) -> Result<(S3Access, Option<AwsCredentialProvider>), IoError> {
+) -> Result<(S3Access, Option<Credentials>), IoError> {
     let mut access = config.storage.clone().unwrap_or(S3Access {
         region: None,
         endpoint: None,
@@ -565,6 +616,7 @@ fn storage(
         sign_in: AwsSignIn::Host,
     });
     if access.endpoint.is_none()
+        && matches!(data.store, Store::S3(_))
         && let Some(endpoint) = table_config.get("s3.endpoint")
     {
         // The catalog names this endpoint, not the admin, so plain HTTP off this host was never chosen.
@@ -585,7 +637,7 @@ fn storage(
     if !matches!(access.sign_in, AwsSignIn::Host) {
         return Ok((access, None));
     }
-    let (data, meta) = (data.uri(""), meta.uri(""));
+    let (data, meta) = (data.clone(), meta.clone());
     let Some(first) = vended_credential(vended, table_config, &data, &meta)
         .map_err(|why| IoError::transient(format!("iceberg table {}: {why}", config.table)))?
     else {
@@ -609,21 +661,19 @@ fn storage(
         };
         found.ok_or_else(|| "the catalog vended no credentials for the table's storage".to_string())
     };
-    let provider = Vended::new("the catalog".to_string(), first, renew);
-    Ok((access, Some(Arc::new(provider))))
+    Ok((access, Some(vended::vended("the catalog".to_string(), first, renew))))
 }
 
-/// The credentials a catalog vended for the table's `data` and `meta` locations, and when they are to be renewed by:
-/// those whose prefix is the longest that holds both, whichever of `s3`, `s3a` and `s3n` either names, else the
-/// table's config when it vended none. `None` when it vended no keys. Err when it vended credentials and none holds
-/// both.
+/// Returns the credentials the catalog vended for the table's `data` and `meta` locations, and when to renew them: from
+/// the entry whose prefix is the longest that holds both (`s3`, `s3a` and `s3n` count as one), else from the table's
+/// config when it vended none. `None` when it vended no keys; `Err` when it vended credentials and none holds both.
 fn vended_credential(
     vended: &[StorageCredential],
     table_config: &BTreeMap<String, String>,
-    data: &str,
-    meta: &str,
-) -> Result<Option<(Arc<AwsCredential>, SystemTime)>, String> {
-    let within = |location: &str| format!("{}/", s3_scheme(location).trim_end_matches('/'));
+    data: &Location,
+    meta: &Location,
+) -> Result<Option<(Credential, SystemTime)>, String> {
+    let within = |location: &Location| format!("{}/", s3_scheme(&location.uri("")).trim_end_matches('/'));
     let (data_within, meta_within) = (within(data), within(meta));
     let holding = vended
         .iter()
@@ -637,27 +687,53 @@ fn vended_credential(
         None if vended.is_empty() => table_config,
         None => {
             return Err(format!(
-                "the catalog vended no single credential for both the table's data location {data} and its metadata \
-                 location {meta}"
+                "the catalog vended no single credential for both the table's data location {} and its metadata \
+                 location {}",
+                data.uri(""),
+                meta.uri("")
             ));
         }
     };
+    let (credential, expires_at_ms) = match &data.store {
+        Store::S3(_) => {
+            let (Some(key_id), Some(secret_key)) = (properties.get(ACCESS_KEY_ID), properties.get(SECRET_ACCESS_KEY))
+            else {
+                return Ok(None);
+            };
+            let credential = AwsCredential {
+                key_id: key_id.clone(),
+                secret_key: secret_key.clone(),
+                token: properties.get(SESSION_TOKEN).cloned(),
+            };
+            (Credential::Aws(Arc::new(credential)), EXPIRES_AT_MS.to_string())
+        }
+        // Keyed by the account's address, as Iceberg's ADLSFileIO looks them up.
+        Store::Azure { host, .. } => {
+            let Some(token) = properties.get(&format!("{SAS_TOKEN}{host}")) else {
+                return Ok(None);
+            };
+            let pairs =
+                object_store::azure::split_sas(token).map_err(|e| format!("the SAS token the catalog vended: {e}"))?;
+            let credential = Credential::Azure(Arc::new(AzureCredential::SASToken(pairs)));
+            (credential, format!("{SAS_TOKEN_EXPIRES_AT_MS}{host}"))
+        }
+        Store::Gcs(_) => {
+            let Some(token) = properties.get(OAUTH2_TOKEN) else {
+                return Ok(None);
+            };
+            let credential = GcpCredential { bearer: token.clone() };
+            (
+                Credential::Gcp(Arc::new(credential)),
+                OAUTH2_TOKEN_EXPIRES_AT.to_string(),
+            )
+        }
+    };
     let expires = properties
-        .get(EXPIRES_AT_MS)
+        .get(&expires_at_ms)
         .and_then(|ms| ms.parse::<u64>().ok())
         .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
         .unwrap_or_else(|| SystemTime::now() + RENEW_BEFORE + UNDATED_LIFE);
-    let (Some(key_id), Some(secret_key)) = (properties.get(ACCESS_KEY_ID), properties.get(SECRET_ACCESS_KEY)) else {
-        return Ok(None);
-    };
-    Ok(Some((
-        Arc::new(AwsCredential {
-            key_id: key_id.clone(),
-            secret_key: secret_key.clone(),
-            token: properties.get(SESSION_TOKEN).cloned(),
-        }),
-        expires,
-    )))
+    Ok(Some((credential, expires)))
 }
 
 /// `uri` with an S3 scheme written `s3`.
@@ -668,76 +744,29 @@ fn s3_scheme(uri: &str) -> String {
     }
 }
 
-/// An S3 location: its bucket, and the key it names under it.
-#[derive(Clone, Debug, PartialEq)]
-struct Location {
-    scheme: String,
-    bucket: String,
-    /// Without a slash at either end. Empty for the bucket's root.
-    key: String,
+/// Returns where the table's data files go, and where its manifests and manifest lists go: under the table's
+/// `location` unless a property says otherwise.
+fn places(location: &Location, table: &TableMetadata) -> Result<(Location, Location), String> {
+    Ok((
+        within(location, table, "write.data.path", "data")?,
+        within(location, table, "write.metadata.path", "metadata")?,
+    ))
 }
 
-impl Location {
-    fn parse(uri: &str) -> Result<Location, String> {
-        let (scheme, bucket, key) = objects::s3_uri(uri, &S3_SCHEMES, "an iceberg table")?;
-        Ok(Location {
-            scheme: scheme.to_string(),
-            bucket: bucket.to_string(),
-            key,
-        })
+/// Returns where the table keeps one kind of file: the location `property` names, else `default` under the table's
+/// `location`.
+fn within(location: &Location, table: &TableMetadata, property: &str, default: &str) -> Result<Location, String> {
+    let Some(uri) = table.properties.get(property) else {
+        return Ok(location.join(default));
+    };
+    let place = Location::parse(uri)?;
+    if place.store != location.store {
+        return Err(format!(
+            "its {property} {uri:?} is in another store than its location, {:?}",
+            location.uri("")
+        ));
     }
-
-    /// The key `name` under this location.
-    fn key(&self, name: &str) -> String {
-        match (self.key.is_empty(), name.is_empty()) {
-            (true, _) => name.to_string(),
-            (false, true) => self.key.clone(),
-            (false, false) => format!("{}/{name}", self.key),
-        }
-    }
-
-    /// The URI of `name` under this location, as the table's metadata names files.
-    fn uri(&self, name: &str) -> String {
-        format!("{}://{}/{}", self.scheme, self.bucket, self.key(name))
-    }
-
-    /// Where the table's data files go, and where its manifests and manifest lists go.
-    fn places(&self, table: &TableMetadata) -> Result<(Location, Location), String> {
-        Ok((
-            self.within(table, "write.data.path", "data")?,
-            self.within(table, "write.metadata.path", "metadata")?,
-        ))
-    }
-
-    /// Where the table keeps one kind of file: the location `property` names, else `default` under the table's.
-    fn within(&self, table: &TableMetadata, property: &str, default: &str) -> Result<Location, String> {
-        let Some(uri) = table.properties.get(property) else {
-            return Ok(Location {
-                key: self.key(default),
-                ..self.clone()
-            });
-        };
-        let place = Location::parse(uri)?;
-        if place.bucket != self.bucket {
-            return Err(format!(
-                "its {property} {uri:?} is in another bucket than its location's, {}",
-                self.bucket
-            ));
-        }
-        Ok(place)
-    }
-
-    /// The key under this location's bucket of `uri`, a file of the table.
-    fn key_of(&self, uri: &str) -> Result<Path, String> {
-        let file = Location::parse(uri)?;
-        if file.bucket != self.bucket {
-            return Err(format!(
-                "{uri:?} is in another bucket than the table's, {}",
-                self.bucket
-            ));
-        }
-        Path::parse(&file.key).map_err(|e| format!("{uri:?} is no path: {e}"))
-    }
+    Ok(place)
 }
 
 /// Records closed files as the table's next snapshot: a manifest of them, and a manifest list of it and the parent's
@@ -767,6 +796,20 @@ struct IcebergCommitter {
     partition_types: Vec<(Primitive, Transform)>,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
+}
+
+/// Returns the table's default spec, and each of its fields' value type and transform, for files written with
+/// `schema`.
+fn default_spec(
+    metadata: &TableMetadata,
+    schema: &Schema,
+) -> Result<(PartitionSpec, Vec<(Primitive, Transform)>), String> {
+    let spec = metadata
+        .spec()
+        .cloned()
+        .ok_or("the table has no default partition spec")?;
+    let types = partition_types(&spec, schema, &metadata.schemas)?;
+    Ok((spec, types))
 }
 
 /// The longest name a data file takes under the table's data location: a partition's digest folder, then the file.
@@ -806,6 +849,13 @@ impl Committer for IcebergCommitter {
                 return Ok(());
             }
         }
+        // Files written under an earlier spec stay valid in the table; rows written after the table is reopened go by
+        // its current default spec.
+        if self.metadata.default_spec_id != self.spec.spec_id {
+            return Err(CommitError::Unfit(
+                "another writer changed the table's partition spec".into(),
+            ));
+        }
         let snapshot = self.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
         let requirements = [
@@ -839,7 +889,7 @@ impl Committer for IcebergCommitter {
                 self.reload().map_err(CommitError::Transient)?;
                 // The conflict may be a lost commit of these files that landed late.
                 if self.landed() {
-                    tracing::debug!(name: "commit_found", target: "destinations", subject = %self.subject, table = %self.table, "a commit whose answer was lost had landed");
+                    tracing::debug!(name: "commit_found", target: "destinations", destination = %self.subject, table = %self.table, "a commit whose answer was lost had landed");
                     return Ok(());
                 }
                 Err(CommitError::Conflict)
@@ -869,14 +919,10 @@ impl IcebergCommitter {
         schema: Schema,
         objects: Objects,
     ) -> Result<IcebergCommitter, String> {
-        let spec = metadata
-            .spec()
-            .cloned()
-            .ok_or("the table has no default partition spec")?;
-        let partition_types = partition_types(&spec, &schema, &metadata.schemas)?;
+        let (spec, partition_types) = default_spec(&metadata, &schema)?;
         let location = Location::parse(&metadata.location)?;
-        let (data, meta) = location.places(&metadata)?;
-        // Every file would be refused by S3, and its write retried until the destination stalls.
+        let (data, meta) = places(&location, &metadata)?;
+        // Every file would be refused by the store, and its write retried until the destination stalls.
         for (place, what, longest) in [
             (&data, "data", LONGEST_DATA_NAME),
             (&meta, "manifest", LONGEST_META_NAME),
@@ -884,7 +930,7 @@ impl IcebergCommitter {
             if place.key("").len() + 1 + longest > objects::MAX_KEY_BYTES {
                 return Err(format!(
                     "the table keeps its {what} files under {:?}, which leaves no room for a file's name in the {} \
-                     bytes of an S3 key",
+                     bytes of an object's key",
                     place.uri(""),
                     objects::MAX_KEY_BYTES
                 ));
@@ -957,6 +1003,13 @@ impl IcebergCommitter {
         Ok(())
     }
 
+    /// Reads the table as it is now, and partitions the files written from now on by its default spec.
+    fn reopen(&mut self) -> Result<(), String> {
+        self.reload()?;
+        (self.spec, self.partition_types) = default_spec(&self.metadata, &self.schema)?;
+        Ok(())
+    }
+
     /// Writes the manifest and manifest list of a snapshot adding `files` to the current one, and gives the snapshot.
     fn write_snapshot(&self, files: &[DataFile]) -> Result<Snapshot, String> {
         let snapshot_id = snapshot_id();
@@ -1018,7 +1071,7 @@ impl IcebergCommitter {
             .unwrap_or_default();
         Ok(DataFileEntry::added(
             snapshot_id,
-            format!("{}://{}/{}", self.location.scheme, self.location.bucket, file.path),
+            self.location.at(&file.path),
             partition,
             file.record_count as i64,
             file.size_bytes as i64,
@@ -1207,7 +1260,7 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::io::settings::{RecordOf, SecretRef, TableChanges};
+    use crate::io::settings::{SecretRef, TableChanges};
 
     use super::*;
     use crate::io::files::Partition;
@@ -1242,10 +1295,22 @@ mod tests {
         pub(super) token_asks: Vec<String>,
         /// The request line of each call for the catalog's config.
         pub(super) configs: Vec<String>,
+        /// Where a created table is. Empty is `s3://bucket/wh/t`.
+        pub(super) location: String,
     }
 
-    /// A REST catalog on 127.0.0.1 holding one table, under whatever namespace and name it is asked for, in
-    /// `s3://bucket/wh/t`. It hands out the token `fake-token` for any client credentials.
+    impl Fake {
+        /// Where a created table is.
+        pub(super) fn location(&self) -> &str {
+            match self.location.as_str() {
+                "" => "s3://bucket/wh/t",
+                named => named,
+            }
+        }
+    }
+
+    /// A REST catalog on 127.0.0.1 holding one table, under whatever namespace and name it is asked for, in the fake's
+    /// location. It hands out the token `fake-token` for any client credentials.
     pub(super) fn serve(fake: Arc<Mutex<Fake>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1306,8 +1371,9 @@ mod tests {
     }
 
     fn answer(fake: &mut Fake, line: &str, body: Value) -> (u16, Value) {
-        let loaded =
-            |table: &TableMetadata| json!({"metadata-location": "s3://bucket/wh/t/metadata/v.json", "metadata": table});
+        let location = fake.location().to_string();
+        let metadata = format!("{location}/metadata/v.json");
+        let loaded = |table: &TableMetadata| json!({"metadata-location": metadata, "metadata": table});
         let mut words = line.split(' ');
         let method = words.next().unwrap_or_default();
         let path = words.next().unwrap_or_default();
@@ -1330,7 +1396,7 @@ mod tests {
                     next_row_id: None,
                     format_version: 2,
                     table_uuid: "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10".into(),
-                    location: "s3://bucket/wh/t".into(),
+                    location: location.clone(),
                     last_sequence_number: 0,
                     last_column_id: max_id(&serde_json::to_value(&schema).unwrap()),
                     current_schema_id: schema.schema_id,
@@ -1567,6 +1633,7 @@ mod tests {
 
     fn file(committer: &IcebergCommitter, values: &[(&str, &str)], rows: u64) -> DataFile {
         let partition = Partition {
+            table: None,
             part: 0,
             path: values.iter().map(|(n, v)| format!("{n}={v}")).collect(),
             values: values.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
@@ -1736,7 +1803,7 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(false, true), &record) else {
             panic!("a missing table must be refused with auto-create off");
         };
-        assert!(e.message.contains("`auto-create` is off"), "{e}");
+        assert!(e.is_rejection() && e.message.contains("`auto-create` is off"), "{e}");
         assert!(fake.lock().table.is_none(), "no table is created");
 
         committer(&url, &config, &record, &store);
@@ -1744,7 +1811,10 @@ mod tests {
         let Err(e) = open(&mut client(&url), "d", &fixed(true, false), &wider) else {
             panic!("a record the table lacks columns of must be refused with evolve schema off");
         };
-        assert!(e.message.contains("has no columns for: b, c."), "{e}");
+        assert!(
+            e.is_rejection() && e.message.contains("has no columns for: b, c."),
+            "{e}"
+        );
         assert_eq!(
             fake.lock().table.as_ref().unwrap().schemas.len(),
             1,
@@ -2205,20 +2275,6 @@ mod tests {
     }
 
     #[test]
-    fn a_location_is_an_s3_bucket_and_a_key() {
-        let at = Location::parse("s3a://bucket/wh/t/").unwrap();
-        assert_eq!((at.bucket.as_str(), at.key.as_str()), ("bucket", "wh/t"));
-        assert_eq!(at.uri("data/x.parquet"), "s3a://bucket/wh/t/data/x.parquet");
-        assert_eq!(
-            at.key_of("s3a://bucket/wh/t/metadata/m.avro").unwrap().as_ref(),
-            "wh/t/metadata/m.avro"
-        );
-        assert!(at.key_of("s3://other/wh/t/m.avro").is_err());
-        assert!(Location::parse("gs://bucket/t").is_err());
-        assert!(Location::parse("s3:///t").is_err());
-    }
-
-    #[test]
     fn vended_credentials_are_the_longest_prefix_holding_the_table() {
         let credential = |prefix: &str, key: &str| StorageCredential {
             prefix: prefix.into(),
@@ -2233,27 +2289,65 @@ mod tests {
             credential("s3://bucket/wh/t", "long"),
             credential("s3://x/", "x"),
         ];
+        let at = |uri| Location::parse(uri).unwrap();
         let (found, expires) = vended_credential(
             &vended,
             &BTreeMap::new(),
-            "s3a://bucket/wh/t/data",
-            "s3a://bucket/wh/t/metadata",
+            &at("s3a://bucket/wh/t/data"),
+            &at("s3a://bucket/wh/t/metadata"),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(found.key_id, "long");
+        assert!(matches!(found, Credential::Aws(c) if c.key_id == "long"));
         assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(1));
         // Credentials naming no expiry are asked for again.
         let mut undated = credential("s3://bucket/wh/t/", "undated");
         undated.config.remove(EXPIRES_AT_MS);
-        let (_, renew_by) = vended_credential(&[undated], &BTreeMap::new(), "s3://bucket/wh/t", "s3://bucket/wh/t")
+        let table = at("s3://bucket/wh/t");
+        let (_, renew_by) = vended_credential(&[undated], &BTreeMap::new(), &table, &table)
             .unwrap()
             .unwrap();
         assert!(renew_by < SystemTime::now() + RENEW_BEFORE + UNDATED_LIFE + Duration::from_secs(1));
-        assert_eq!(
-            vended_credential(&[], &BTreeMap::new(), "s3://bucket/wh/t/", "s3://bucket/wh/t/"),
+        assert!(matches!(
+            vended_credential(&[], &BTreeMap::new(), &table, &table),
             Ok(None)
-        );
+        ));
+    }
+
+    #[test]
+    fn vended_credentials_are_read_for_the_cloud_the_table_is_in() {
+        let read = |uri: &str, config: &[(&str, &str)]| {
+            let table = Location::parse(uri).unwrap();
+            let config = config.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            vended_credential(&[], &config, &table, &table)
+        };
+        let host = "acct.dfs.core.windows.net";
+        let (sas, expires) = read(
+            &format!("abfss://lake@{host}/wh/t"),
+            &[
+                (&format!("{SAS_TOKEN}{host}"), "sv=2024&sig=abc"),
+                (&format!("{SAS_TOKEN_EXPIRES_AT_MS}{host}"), "2000"),
+                (&format!("{SAS_TOKEN}other.dfs.core.windows.net"), "sig=other"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        let Credential::Azure(sas) = sas else { panic!("{sas:?}") };
+        assert!(matches!(&*sas, AzureCredential::SASToken(pairs) if pairs.contains(&("sig".into(), "abc".into()))));
+        assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(2));
+        // Another account's token signs nothing here.
+        let other = [(&*format!("{SAS_TOKEN}other.dfs.core.windows.net"), "sig=other")];
+        assert!(matches!(read(&format!("abfss://lake@{host}/t"), &other), Ok(None)));
+
+        let gcs = [(OAUTH2_TOKEN, "ya29.t"), (OAUTH2_TOKEN_EXPIRES_AT, "3000")];
+        let (token, expires) = read("gs://lake/wh/t", &gcs).unwrap().unwrap();
+        assert!(matches!(token, Credential::Gcp(t) if t.bearer == "ya29.t"));
+        assert_eq!(expires, UNIX_EPOCH + Duration::from_secs(3));
+        // Keys for S3 sign nothing in another cloud.
+        assert!(matches!(
+            read("gs://lake/t", &[(ACCESS_KEY_ID, "k"), (SECRET_ACCESS_KEY, "s")]),
+            Ok(None)
+        ));
     }
 
     #[test]
@@ -2397,16 +2491,17 @@ mod tests {
             credential("s3://bucket/lake", "lake"),
         ];
         let (data, meta) = ("s3a://bucket/lake/t", "s3://bucket/wh/t/metadata");
-        let (found, _) = vended_credential(&vended, &BTreeMap::new(), data, meta)
+        let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
+        let (found, _) = vended_credential(&vended, &BTreeMap::new(), &data, &meta)
             .unwrap()
             .unwrap();
-        assert_eq!(found.key_id, "bucket");
+        assert!(matches!(found, Credential::Aws(c) if c.key_id == "bucket"));
 
-        let Err(e) = vended_credential(&vended[1..], &BTreeMap::new(), data, meta) else {
+        let Err(e) = vended_credential(&vended[1..], &BTreeMap::new(), &data, &meta) else {
             panic!("credentials holding one location alone must be refused");
         };
         assert!(
-            e.contains("no single credential") && e.contains(data) && e.contains(meta),
+            e.contains("no single credential") && e.contains(&data.uri("")) && e.contains(&meta.uri("")),
             "{e}"
         );
 
@@ -2421,7 +2516,6 @@ mod tests {
             }),
             ..config("http://127.0.0.1:1", &[])
         };
-        let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
         let renewing = || {
             catalog(
                 &config,
@@ -2505,6 +2599,50 @@ mod tests {
         assert!(partition_types(&spec(vec![field("gone", Transform::Identity, 2)]), &current, &schemas).is_err());
     }
 
+    /// Files of the spec the destination opened with are refused as unfit once another writer gives the table a new
+    /// default spec, and the files written after the table is reopened go by the new one.
+    #[test]
+    fn a_spec_another_writer_gives_the_table_is_written_by_once_it_is_reopened() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = config(&url, &["host"]);
+        let mut committer = committer(
+            &url,
+            &config,
+            &st(&[("host", DataType::Str), ("zone", DataType::Str)]),
+            &store,
+        );
+        {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().unwrap();
+            let mut spec = table.partition_specs[0].clone();
+            spec.spec_id = 1;
+            spec.fields[0].source_id = table.schemas[0].fields[1].id;
+            spec.fields[0].name = "zone".into();
+            table.partition_specs.push(spec);
+            table.default_spec_id = 1;
+        }
+
+        // The commit that reads the new spec still succeeds: a table holds files of an earlier spec.
+        committer.commit(&[file(&committer, &[("host", "a")], 3)]).unwrap();
+        let refused = committer.commit(&[file(&committer, &[("host", "b")], 3)]);
+        assert!(
+            matches!(&refused, Err(CommitError::Unfit(why)) if why.contains("partition spec")),
+            "{refused:?}"
+        );
+        committer.reopen().unwrap();
+        committer.commit(&[file(&committer, &[("zone", "z")], 3)]).unwrap();
+        let live: Vec<_> = live_files(&committer).into_iter().map(|e| e.partition).collect();
+        assert_eq!(
+            live,
+            [
+                vec![Some(Literal::String("z".into()))],
+                vec![Some(Literal::String("a".into()))]
+            ]
+        );
+    }
+
     #[test]
     fn a_table_partitioned_void_over_a_dropped_column_takes_commits() {
         let fake = Arc::new(Mutex::new(Fake::default()));
@@ -2559,16 +2697,6 @@ mod tests {
             assert!(e.message.contains(term), "{e}");
         }
         assert!(fake.lock().table.is_none());
-    }
-
-    #[test]
-    fn one_record_is_written_to_a_table() {
-        let a = st(&[("a", DataType::Str)]);
-        let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
-            .into_iter()
-            .collect();
-        assert_eq!(one_record(Some(&records)), Ok(&a));
-        assert!(one_record(None).is_err());
     }
 }
 

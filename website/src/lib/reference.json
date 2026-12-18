@@ -3602,6 +3602,12 @@
       "what": "The Kafka topic or Event Hub a destination writes the record to. Null means the default value for that destination."
     },
     {
+      "name": "__destination.table",
+      "type": "str",
+      "setBy": "pipeline",
+      "what": "The table an Iceberg destination, or a Delta destination through Unity Catalog, writes the record to. For Iceberg, it names a table in the destination's namespace. For Delta, it is the table's three-part name. Null means the destination's default table. The destination refuses a record for a table it cannot write, such as a missing one with `autoCreate` off."
+    },
+    {
       "name": "__destination.index",
       "type": "str",
       "setBy": "pipeline",

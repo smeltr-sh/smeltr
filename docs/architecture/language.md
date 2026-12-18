@@ -49,13 +49,13 @@ Nothing else exists, and a type annotation names one of these but `null`.
 ```text
 bool
 i64 | f64                  overflow fails the record; no u64
-datetime | duration        i64-backed
+datetime | duration        an instant and a span, to the microsecond
 str                        valid UTF-8, always
 bytes                      never text; written as base64
-array<T>                   offsets + a flattened child column
-struct                     named child columns; a shape the compiler knows, and its unclaimed fields, closed or open
+array<T>                   an ordered list of T
+struct                     named fields; a shape the compiler knows, and its unclaimed fields, closed or open
 variant                    a value whose shape only the record knows
-null                       no value; a column of it is Empty
+null                       no value
 ```
 
 Arithmetic on two `i64` yields `i64`, and with an `f64` on either side
@@ -192,7 +192,8 @@ target to the value's type, so `y = 1` declares `y` as `i64`. `null` and
 it in the block blend to, so `let out = []; for (let x of xs) { out =
 push(out, x * 2); }` makes `out` an `array<i64>`. A write whose type cannot blend
 with the writes before it is a compile error: `[]` is an array, so `let l =
-[]; l = "s";` is refused. With no write after it to give one, the first write names the
+[]; l = "s";` is refused. A name so typed before an `if`, a loop or a `try`
+keeps that type inside it, as `let l = [1]` would. With no write after it to give one, the first write names the
 type: `x: i64 = null`, `xs: array<str> = []`. A
 declaration after it of the type it holds restates it and does nothing, so a
 pipeline another calls may declare the fields its caller writes. One of
@@ -214,7 +215,9 @@ unclaimed fields; an open type keeps the value's other keys, and a closed one
 drops each. A name is bound at the top level. A first write inside an `if`
 or a loop binds the name there, typed by every write to it in that
 construct, and null on a record no arm ran: `if (c) x = 1; else x = "1";` makes
-`x` a variant, and a lone `if (c) x = 1;` an `i64`. A declaration inside the
+`x` a variant, and a lone `if (c) x = 1;` an `i64`. The name is declared
+ahead of the construct, so a read inside it that no write there comes before
+reads null, which compiles with a warning. A declaration inside the
 construct states that type instead, once, and the construct's other writes
 keep it; a declaration there of a name bound outside is a compile error, and
 `let` binds the body's own names. Where the record may hold a key of the
@@ -327,17 +330,21 @@ read.
 
 Each function takes `formats`, which maps a `datetime` field it writes to the
 format its text is read in; without one the field is read in any format the
-parser knows. Text the format does not read fails that field on its record, as a
-number that does not parse does. `formats` naming a field that is not a
-`datetime` the call writes is a compile error.
+parser knows. A field that holds an object or an array takes a value with its
+own shape: an object of formats by key, and for an array, a one-element array of
+what each element takes, as in `formats: {Records: [{eventTime: "%d/%m/%Y
+%H:%M"}]}`. Text the format does not read fails that field on its record, as a
+number that does not parse does. `formats` is a compile error when it names a
+field that is not a `datetime` the call writes, or gives a field a value not
+shaped as the field is.
 
 A parser or lookup step is this code. It declares each of its fields where
 the name does not hold that type yet, so two filtered parsers may name one
 field, and a field the name holds at another type is a compile error on the
 step. A `datetime` field with a format is read in it through `formats`, so two
 filtered parsers may read one field in two formats. A key the record may hold
-that no step has typed yet is read as `str` and converted after the step,
-`t: datetime = parseTime(t, format)`.
+that no step has typed yet is converted to the field's declared type, its
+datetimes read in their formats, at any depth.
 
 A lookup's `fields` maps each output to its column, or to its column and its
 default, and an object there holds outputs under its key: `fields: {geo:

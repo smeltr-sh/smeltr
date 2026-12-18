@@ -1,5 +1,6 @@
-//! The object store destinations against each cloud's real API, emulated as `just live-up` runs it: LocalStack for S3,
-//! fake-gcs-server for Google Cloud Storage, Azurite for Azure Blob Storage, and an SFTP server.
+//! The object store destinations against each cloud's real API, emulated as `just live-up` runs it: LocalStack and
+//! SeaweedFS for S3, fake-gcs-server for Google Cloud Storage, Azurite for Azure Blob Storage, and an SFTP server. A
+//! test that needs only S3 runs on both S3 stores; one that needs STS or SQS runs on LocalStack.
 //!
 //! `tests/objects-tests.rs` covers grouping and object contents against an in-memory store. This file is the contract
 //! with each service: the client `build_destination` makes signs and puts through the worker's TLS stack and proxy
@@ -8,8 +9,9 @@
 //! The object sources are here too: SQS/S3 on LocalStack, Queue/Azure Blob on Azurite's queue service, and a listing
 //! of each store and of an SFTP server's directory.
 //!
-//! Point it at `S3_TEST_ENDPOINT`, `GCS_TEST_ENDPOINT`, `AZURE_TEST_ENDPOINT`, `AZURE_QUEUE_TEST_ENDPOINT` and
-//! `SFTP_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
+//! Point it at `S3_TEST_ENDPOINT`, `SEAWEEDFS_TEST_ENDPOINT`, `GCS_TEST_ENDPOINT`, `AZURE_TEST_ENDPOINT`,
+//! `AZURE_QUEUE_TEST_ENDPOINT` and `SFTP_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather
+//! than skips.
 
 use crate::harness;
 use crate::live;
@@ -138,13 +140,6 @@ fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
     assert!(done.rejections.is_empty(), "{:?}", done.rejections);
 }
 
-/// Makes `bucket`. The emulator takes any signature, so this one needs none.
-fn make_bucket(endpoint: &str, bucket: &str) {
-    ureq::put(format!("{endpoint}/{bucket}"))
-        .send_empty()
-        .expect("bucket made");
-}
-
 /// Every key in `bucket`, with its body, unzipped.
 fn objects(endpoint: &str, bucket: &str) -> Vec<(String, String)> {
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
@@ -177,187 +172,184 @@ fn objects(endpoint: &str, bucket: &str) -> Vec<(String, String)> {
 
 #[test]
 fn live_rows_land_as_one_object_per_prefix() {
-    let Some(endpoint) = live::s3("live_rows_land_as_one_object_per_prefix") else {
-        return;
-    };
-    let bucket = unique("smeltr");
-    make_bucket(&endpoint, &bucket);
-    let mut d = open(config(&endpoint, &bucket));
+    live::each_s3("live_rows_land_as_one_object_per_prefix", |endpoint| {
+        let bucket = unique("smeltr");
+        live::bucket(endpoint, &bucket);
+        let mut d = open(config(endpoint, &bucket));
 
-    deliver(
-        d.as_mut(),
-        vec![
-            row(r#"{"n":1}"#, Some("fw/a/")),
-            row(r#"{"n":2}"#, None),
-            row(r#"{"n":3}"#, Some("fw/a/")),
-        ],
-    );
+        deliver(
+            d.as_mut(),
+            vec![
+                row(r#"{"n":1}"#, Some("fw/a/")),
+                row(r#"{"n":2}"#, None),
+                row(r#"{"n":3}"#, Some("fw/a/")),
+            ],
+        );
 
-    let found = objects(&endpoint, &bucket);
-    assert_eq!(found.len(), 2, "{found:?}");
-    let (fw, default): (Vec<_>, Vec<_>) = found.iter().partition(|(k, _)| k.starts_with("fw/a/"));
-    assert_eq!(fw[0].1, "{\"n\":1}\n{\"n\":3}\n");
-    assert!(fw[0].0.ends_with(".ndjson.gz"), "{}", fw[0].0);
-    assert!(
-        default[0].0.starts_with("default/20"),
-        "the year filled in: {}",
-        default[0].0
-    );
-    assert_eq!(default[0].1, "{\"n\":2}\n");
+        let found = objects(endpoint, &bucket);
+        assert_eq!(found.len(), 2, "{found:?}");
+        let (fw, default): (Vec<_>, Vec<_>) = found.iter().partition(|(k, _)| k.starts_with("fw/a/"));
+        assert_eq!(fw[0].1, "{\"n\":1}\n{\"n\":3}\n");
+        assert!(fw[0].0.ends_with(".ndjson.gz"), "{}", fw[0].0);
+        assert!(
+            default[0].0.starts_with("default/20"),
+            "the year filled in: {}",
+            default[0].0
+        );
+        assert_eq!(default[0].1, "{\"n\":2}\n");
+    });
 }
 
 /// A Parquet object lands whole, as a file a Parquet reader opens.
 #[test]
 fn live_a_parquet_object_lands() {
     use parquet::file::reader::{FileReader, SerializedFileReader};
-    let Some(endpoint) = live::s3("live_a_parquet_object_lands") else {
-        return;
-    };
-    let bucket = unique("smeltr");
-    make_bucket(&endpoint, &bucket);
-    let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#]);
-    let record = harness::record(&plan);
-    let mut d = writing(
-        ObjectsDestinationConfig {
-            format: ObjectFormat::Parquet {
-                native_variants: false,
-                other_keys: smeltr::plan::config::OtherKeys::default(),
+    live::each_s3("live_a_parquet_object_lands", |endpoint| {
+        let bucket = unique("smeltr");
+        live::bucket(endpoint, &bucket);
+        let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+        let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#]);
+        let record = harness::record(&plan);
+        let mut d = writing(
+            ObjectsDestinationConfig {
+                format: ObjectFormat::Parquet {
+                    native_variants: false,
+                    other_keys: smeltr::plan::config::OtherKeys::default(),
+                },
+                ..config(endpoint, &bucket)
             },
-            ..config(&endpoint, &bucket)
-        },
-        Some(&record),
-    );
+            Some(&record),
+        );
 
-    let cut = |row: u32| OwnedRecord {
-        payload: smeltr::plan::config::Payload::Record,
-        record_of: Some(smeltr::io::RecordOf::Route(0)),
-        columns: Some(Columns {
-            chunk: chunk.clone(),
-            row,
-        }),
-        ..OwnedRecord::default()
-    };
-    deliver(d.as_mut(), vec![cut(0), cut(1)]);
+        let cut = |row: u32| OwnedRecord {
+            payload: smeltr::plan::config::Payload::Record,
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            columns: Some(Columns {
+                chunk: chunk.clone(),
+                row,
+            }),
+            ..OwnedRecord::default()
+        };
+        deliver(d.as_mut(), vec![cut(0), cut(1)]);
 
-    let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-        .call()
-        .expect("listed")
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-    let key = &listing[listing.find("<Key>").unwrap() + 5..listing.find("</Key>").unwrap()];
-    assert!(key.ends_with(".parquet"), "{key}");
-    let body = ureq::get(format!("{endpoint}/{bucket}/{key}"))
-        .call()
-        .expect("read")
-        .body_mut()
-        .read_to_vec()
-        .unwrap();
-    let path = std::env::temp_dir().join(format!("{bucket}.parquet"));
-    std::fs::write(&path, body).unwrap();
-    let file = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let rows: Vec<String> = file
-        .get_row_iter(None)
-        .unwrap()
-        .map(|r| r.unwrap().to_string())
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            r#"{_raw: "{"n":1}", n: 1, smeltr: null, rest: null}"#,
-            r#"{_raw: "{"n":2}", n: 2, smeltr: null, rest: null}"#
-        ]
-    );
+        let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+            .call()
+            .expect("listed")
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let key = &listing[listing.find("<Key>").unwrap() + 5..listing.find("</Key>").unwrap()];
+        assert!(key.ends_with(".parquet"), "{key}");
+        let body = ureq::get(format!("{endpoint}/{bucket}/{key}"))
+            .call()
+            .expect("read")
+            .body_mut()
+            .read_to_vec()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("{bucket}.parquet"));
+        std::fs::write(&path, body).unwrap();
+        let file = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let rows: Vec<String> = file
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| r.unwrap().to_string())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                r#"{_raw: "{"n":1}", n: 1, smeltr: null, rest: null}"#,
+                r#"{_raw: "{"n":2}", n: 2, smeltr: null, rest: null}"#
+            ]
+        );
+    });
 }
 
 /// An Avro container file lands under a `.avro` key, and a listing that reads Avro reads its rows back: the declared
 /// field typed, the rest of the top level kept.
 #[test]
 fn live_an_avro_object_lands_and_is_read_back() {
-    let Some(endpoint) = live::s3("live_an_avro_object_lands_and_is_read_back") else {
-        return;
-    };
-    let bucket = unique("smeltr-avro");
-    make_bucket(&endpoint, &bucket);
-    let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let record = harness::record(&plan);
-    let mut d = writing(
-        ObjectsDestinationConfig {
-            prefix: "in/".to_string(),
-            format: ObjectFormat::Avro {
-                other_keys: smeltr::plan::config::OtherKeys::default(),
+    live::each_s3("live_an_avro_object_lands_and_is_read_back", |endpoint| {
+        let bucket = unique("smeltr-avro");
+        live::bucket(endpoint, &bucket);
+        let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
+        let record = harness::record(&plan);
+        let mut d = writing(
+            ObjectsDestinationConfig {
+                prefix: "in/".to_string(),
+                format: ObjectFormat::Avro {
+                    other_keys: smeltr::plan::config::OtherKeys::default(),
+                },
+                compression: Compression::Zstd(3),
+                ..config(endpoint, &bucket)
             },
-            compression: Compression::Zstd(3),
-            ..config(&endpoint, &bucket)
-        },
-        Some(&record),
-    );
-    // An Avro row is the record as transform encodes it.
-    let mut env = harness::Env::new();
-    let mut batch = harness::raw_batch(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#], &mut env.pool);
-    let payload = smeltr::plan::config::Payload::Avro {
-        other_keys: smeltr::plan::config::OtherKeys::default(),
-    };
-    let rows = env.run_payloads(&plan, &mut batch, &payload);
-    batch.reclaim(&mut env.pool);
-    let rows = (rows.into_iter())
-        .map(|row| OwnedRecord {
-            record_of: Some(smeltr::io::RecordOf::Route(0)),
-            ..row
-        })
-        .collect();
-    deliver(d.as_mut(), rows);
-    let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-        .call()
-        .expect("listed")
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-    let key = &listing[listing.find("<Key>").unwrap() + 5..listing.find("</Key>").unwrap()];
-    assert!(key.starts_with("in/") && key.ends_with(".avro"), "{key}");
+            Some(&record),
+        );
+        // An Avro row is the record as transform encodes it.
+        let mut env = harness::Env::new();
+        let mut batch = harness::raw_batch(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#], &mut env.pool);
+        let payload = smeltr::plan::config::Payload::Avro {
+            other_keys: smeltr::plan::config::OtherKeys::default(),
+        };
+        let rows = env.run_payloads(&plan, &mut batch, &payload);
+        batch.reclaim(&mut env.pool);
+        let rows = (rows.into_iter())
+            .map(|row| OwnedRecord {
+                record_of: Some(smeltr::io::RecordOf::Route(0)),
+                ..row
+            })
+            .collect();
+        deliver(d.as_mut(), rows);
+        let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+            .call()
+            .expect("listed")
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let key = &listing[listing.find("<Key>").unwrap() + 5..listing.find("</Key>").unwrap()];
+        assert!(key.starts_with("in/") && key.ends_with(".avro"), "{key}");
 
-    let stored = |name: &str| serde_json::json!({ "secret": name, "version": 1 });
-    let json = serde_json::json!({
-        "version": 1,
-        "sources": [{
-            "id": "avro", "type": "s3List", "bucket": bucket, "prefix": "in/", "region": "us-east-1",
-            "endpoint": endpoint, "accessKeyId": stored("key-id"), "secretAccessKey": stored("key"),
-            "format": "avro", "fields": [{ "name": "n", "type": "i64" }],
-        }],
+        let stored = |name: &str| serde_json::json!({ "secret": name, "version": 1 });
+        let json = serde_json::json!({
+            "version": 1,
+            "sources": [{
+                "id": "avro", "type": "s3List", "bucket": bucket, "prefix": "in/", "region": "us-east-1",
+                "endpoint": endpoint, "accessKeyId": stored("key-id"), "secretAccessKey": stored("key"),
+                "format": "avro", "fields": [{ "name": "n", "type": "i64" }],
+            }],
+        });
+        let system = smeltr::config_file::load_str(&json.to_string()).expect("loaded");
+        let loaded = &system.topology.sources[0];
+        let mut secrets = HeldSecrets::default();
+        secrets.set_stored([
+            ("key-id".to_string(), 1, "test".to_string()),
+            ("key".to_string(), 1, "test".to_string()),
+        ]);
+        let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
+        let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
+        let mut source = smeltr::io::build_source(
+            loaded,
+            &registry,
+            &subjects,
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        )
+        .expect("built");
+        source.resume(smeltr::io::Progress::default()).expect("resumed");
+        let records = read(source.as_mut(), 2);
+        let meta = loaded.meta();
+        let rows: Vec<serde_json::Value> = (records.iter())
+            .map(|r| serde_json::from_slice(&meta.record_json(r)).unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                serde_json::json!({ "n": 1, "_raw": r#"{"n":1}"# }),
+                serde_json::json!({ "n": 2, "_raw": r#"{"n":2}"# }),
+            ]
+        );
     });
-    let system = smeltr::config_file::load_str(&json.to_string()).expect("loaded");
-    let loaded = &system.topology.sources[0];
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("key-id".to_string(), 1, "test".to_string()),
-        ("key".to_string(), 1, "test".to_string()),
-    ]);
-    let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(
-        loaded,
-        &registry,
-        &subjects,
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .expect("built");
-    source.resume(smeltr::io::Progress::default()).expect("resumed");
-    let records = read(source.as_mut(), 2);
-    let meta = loaded.meta();
-    let rows: Vec<serde_json::Value> = (records.iter())
-        .map(|r| serde_json::from_slice(&meta.record_json(r)).unwrap())
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            serde_json::json!({ "n": 1, "_raw": r#"{"n":1}"# }),
-            serde_json::json!({ "n": 2, "_raw": r#"{"n":2}"# }),
-        ]
-    );
 }
 
 /// With a role named, the destination asks STS for it with its access key and writes with what comes back.
@@ -367,7 +359,7 @@ fn live_an_assumed_role_writes() {
         return;
     };
     let bucket = unique("smeltr-role");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let mut c = config(&endpoint, &bucket);
     let Cloud::S3(s3) = &mut c.cloud else { unreachable!() };
     s3.access.sign_in = AwsSignIn::Role(AssumedRole {
@@ -518,7 +510,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         return;
     };
     let bucket = unique("smeltr-source");
-    make_bucket(&endpoint, &bucket);
+    live::bucket(&endpoint, &bucket);
     let key = "in/a b.log";
     ureq::put(format!("{endpoint}/{bucket}/in/a%20b.log"))
         .send("one\r\ntwo\nthree")
@@ -591,108 +583,105 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     assert_eq!(crate::harness::object_of(&records[0]), format!("{bucket}/{key}"));
 
     source.commit(&records.ids).expect("committed");
-    // Received and not deleted, it would still count, hidden.
-    let attributes = sqs(
-        &endpoint,
-        "GetQueueAttributes",
-        serde_json::json!({ "QueueUrl": queue, "AttributeNames": ["All"] }),
-    );
-    let count = |name: &str| attributes["Attributes"][name].as_str().unwrap_or("?").to_string();
-    assert_eq!(
-        (
-            count("ApproximateNumberOfMessages"),
-            count("ApproximateNumberOfMessagesNotVisible")
-        ),
-        ("0".to_string(), "0".to_string()),
-        "the message was deleted: {attributes}"
-    );
+    // The commit starts the delete, which runs on a thread of its own. Received and not deleted, the message would
+    // still count, hidden.
+    let mut attributes = serde_json::Value::Null;
+    harness::wait_for("the message to be deleted", Duration::from_secs(10), || {
+        attributes = sqs(
+            &endpoint,
+            "GetQueueAttributes",
+            serde_json::json!({ "QueueUrl": queue, "AttributeNames": ["All"] }),
+        );
+        let zero = |name: &str| attributes["Attributes"][name].as_str() == Some("0");
+        (zero("ApproximateNumberOfMessages") && zero("ApproximateNumberOfMessagesNotVisible")).then_some(())
+    })
+    .unwrap_or_else(|late| panic!("{late}: {attributes}"));
 }
 
 /// A bucket's listing as the queue: the object under the prefix is read, its progress names it, and once committed it
 /// is deleted.
 #[test]
 fn live_a_listed_object_is_read_and_deleted_once_committed() {
-    let Some(endpoint) = live::s3("live_a_listed_object_is_read_and_deleted_once_committed") else {
-        return;
-    };
-    let bucket = unique("smeltr-listing");
-    make_bucket(&endpoint, &bucket);
-    ureq::put(format!("{endpoint}/{bucket}/in/2024-01.log"))
-        .send("one\ntwo")
-        .expect("object put");
-    ureq::put(format!("{endpoint}/{bucket}/other.log"))
-        .send("elsewhere")
-        .expect("object put");
+    live::each_s3("live_a_listed_object_is_read_and_deleted_once_committed", |endpoint| {
+        let bucket = unique("smeltr-listing");
+        live::bucket(endpoint, &bucket);
+        ureq::put(format!("{endpoint}/{bucket}/in/2024-01.log"))
+            .send("one\ntwo")
+            .expect("object put");
+        ureq::put(format!("{endpoint}/{bucket}/other.log"))
+            .send("elsewhere")
+            .expect("object put");
 
-    let config = smeltr::io::settings::ObjectSourceConfig {
-        queue: smeltr::io::settings::ObjectQueue::List {
-            place: smeltr::io::settings::ListPlace::S3 {
-                bucket: bucket.clone(),
-                access: S3Access {
-                    region: Some("us-east-1".to_string()),
-                    endpoint: Some(endpoint.clone()),
-                    auth_endpoint: None,
-                    sign_in: AwsSignIn::Key(AccessKey {
-                        id: stored("key-id"),
-                        secret: stored("key"),
-                    }),
+        let config = smeltr::io::settings::ObjectSourceConfig {
+            queue: smeltr::io::settings::ObjectQueue::List {
+                place: smeltr::io::settings::ListPlace::S3 {
+                    bucket: bucket.clone(),
+                    access: S3Access {
+                        region: Some("us-east-1".to_string()),
+                        endpoint: Some(endpoint.to_string()),
+                        auth_endpoint: None,
+                        sign_in: AwsSignIn::Key(AccessKey {
+                            id: stored("key-id"),
+                            secret: stored("key"),
+                        }),
+                    },
                 },
+                prefix: "in/2024".to_string(),
+                poll_interval: Duration::from_secs(1),
+                start: smeltr::io::settings::ListStart::Everything,
+                read_when: smeltr::io::settings::ReadWhen::Immediately,
+                after_commit: smeltr::io::settings::AfterCommit::Delete,
             },
-            prefix: "in/2024".to_string(),
-            poll_interval: Duration::from_secs(1),
-            start: smeltr::io::settings::ListStart::Everything,
-            read_when: smeltr::io::settings::ReadWhen::Immediately,
-            after_commit: smeltr::io::settings::AfterCommit::Delete,
-        },
-        framing: smeltr::io::framing::Framing::Lines,
-        avro: None,
-        visibility: Duration::from_secs(30),
-    };
-    let mut secrets = HeldSecrets::default();
-    secrets.set_stored([
-        ("key-id".to_string(), 1, "test".to_string()),
-        ("key".to_string(), 1, "test".to_string()),
-    ]);
-    let source = smeltr::io::settings::SourceConfig {
-        encoding: smeltr::format::encoding::Encoding::Auto,
-        ..crate::harness::source(smeltr::io::settings::SourceKind::Objects(config))
-    };
-    let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(
-        &source,
-        &registry,
-        &subjects,
-        &secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
-        &crate::harness::ledgers(),
-    )
-    .expect("built");
-    source.resume(smeltr::io::Progress::default()).expect("resumed");
+            framing: smeltr::io::framing::Framing::Lines,
+            avro: None,
+            visibility: Duration::from_secs(30),
+        };
+        let mut secrets = HeldSecrets::default();
+        secrets.set_stored([
+            ("key-id".to_string(), 1, "test".to_string()),
+            ("key".to_string(), 1, "test".to_string()),
+        ]);
+        let source = smeltr::io::settings::SourceConfig {
+            encoding: smeltr::format::encoding::Encoding::Auto,
+            ..crate::harness::source(smeltr::io::settings::SourceKind::Objects(config))
+        };
+        let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
+        let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
+        let mut source = smeltr::io::build_source(
+            &source,
+            &registry,
+            &subjects,
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            &crate::harness::ledgers(),
+        )
+        .expect("built");
+        source.resume(smeltr::io::Progress::default()).expect("resumed");
 
-    let records = read(source.as_mut(), 2);
-    let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
-    assert_eq!(lines, [&b"one"[..], b"two"]);
-    assert_eq!(
-        crate::harness::object_of(&records[0]),
-        format!("{bucket}/in/2024-01.log")
-    );
+        let records = read(source.as_mut(), 2);
+        let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
+        assert_eq!(lines, [&b"one"[..], b"two"]);
+        assert_eq!(
+            crate::harness::object_of(&records[0]),
+            format!("{bucket}/in/2024-01.log")
+        );
 
-    source.commit(&records.ids).expect("committed");
-    assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
-    // The source deletes what it finished on a thread of its own, started as it tends its messages.
-    let listing = harness::wait_for("the read object to be deleted", Duration::from_secs(10), || {
-        source.keep_membership(Duration::ZERO).expect("kept");
-        let listing = (ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
-            .call()
-            .expect("listed"))
-        .body_mut()
-        .read_to_string()
-        .unwrap();
-        Some(listing).filter(|l| !l.contains("<Key>in/2024-01.log</Key>"))
-    })
-    .unwrap_or_else(|late| panic!("{late}"));
-    assert!(listing.contains("<Key>other.log</Key>"), "{listing}");
+        source.commit(&records.ids).expect("committed");
+        assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
+        // The source deletes what it finished on a thread of its own, started as it tends its messages.
+        let listing = harness::wait_for("the read object to be deleted", Duration::from_secs(10), || {
+            source.keep_membership(Duration::ZERO).expect("kept");
+            let listing = (ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
+                .call()
+                .expect("listed"))
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+            Some(listing).filter(|l| !l.contains("<Key>in/2024-01.log</Key>"))
+        })
+        .unwrap_or_else(|late| panic!("{late}"));
+        assert!(listing.contains("<Key>other.log</Key>"), "{listing}");
+    });
 }
 
 /// `method` on `url` with `headers` and `body`, signed with Azurite's account key: the answer's status, headers and
@@ -829,8 +818,11 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
     );
 
     source.commit(&records.ids).expect("committed");
-    // Received and not deleted, it would still count, hidden.
-    assert_eq!(azure_count(&queue), Some(0), "the message was deleted");
+    // Received and not deleted, it would still count, hidden. The delete runs after the commit returns.
+    harness::wait_for("the message to be deleted", Duration::from_secs(10), || {
+        (azure_count(&queue) == Some(0)).then_some(())
+    })
+    .unwrap_or_else(|late| panic!("{late}: {:?}", azure_count(&queue)));
 }
 
 /// A message naming a blob that is not there comes back after each lapse, and on the receive past `maxDeliveries` it

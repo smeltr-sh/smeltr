@@ -132,7 +132,7 @@ Color is the warning catalog: a node the catalog names takes the error
 color, or the warning color for a warning. Distance from normal is in the
 catalog too: a source reading outside its expected throughput, learned from
 the same time of day over its past weeks, warns, and its panel draws that
-range behind its chart, bucket by bucket (`leader::throughput`). The catalog's held-source and
+range behind its chart, bucket by bucket. The catalog's held-source and
 refusing-destination conditions name what a snapshot most needs spotted: a
 source that should be busy and is not.
 
@@ -382,7 +382,7 @@ before it: the card's source picker offers a new source, as its
 destination picker offers a new destination, and the pipeline picker's new
 pipeline captures from it as from any other.
 
-The leader reads the capture's text (`leader::onboard`) and proposes the step that
+The leader reads the capture's text and proposes the step that
 parses it: a JSON, Key/value or CSV Parser, a Grok Parser on the built-in
 whole-line pattern of a syslog or web access log line, written out so each
 field it fills shows in the step, or for CEF a Code
@@ -474,18 +474,18 @@ in `gui-frontend/STYLE_GUIDE.md`, "Lists".
 ## Errors
 
 Every refusal and failed call reaches the person on its own, without a page
-having to show it. The one function every call goes through reports each
-failure to one store, and one bar under the nav, held at the top as the page
-scrolls, shows what the store holds. An error the leader pins to a field or a
-step shows there, and the bar links to it rather than saying it twice. A
-failure that leaves the person believing something happened that did not, a
-deploy or a rollback, opens a popup first, which collapses into the bar when
-dismissed. An error that belongs to its own control, a rename box or a lookup
-probe, stays beside that control, and its call keeps out of the store.
+having to show it. Every call reports each failure to one store, and one bar
+under the nav, held at the top as the page scrolls, shows what the store
+holds. An error the leader pins to a field or a step shows there, and the bar
+links to it rather than saying it twice. A failure that leaves the person
+believing something happened that did not, a deploy or a rollback, opens a
+popup first, which collapses into the bar when dismissed. An error that
+belongs to its own control, a rename box or a lookup probe, stays beside that
+control, and its call keeps out of the store.
 
 ```mermaid
 flowchart LR
-  C[any call] --> A[apiJson]
+  C[any call] --> A[the API client]
   A -- ok --> X[clears that call's entry]
   A -- refused or failed --> S[(error store)]
   S -- severe --> M[popup] -- dismissed --> B
@@ -506,9 +506,8 @@ flowchart LR
 - The popup is rare on purpose, so dismissing one never becomes a habit.
 - A dialog hides the page's bar, so it shows its own, holding what was
   reported while it was open.
-- Errors are drawn by `ErrorBar`, `InlineError` and `Field` only. A test
-  fails on any other `class="error"`, so a new page cannot put a failure where
-  nobody looks.
+- Only the error components draw an error, and a test holds every page to
+  that, so a new page cannot put a failure where nobody looks.
 
 ## Connections
 
@@ -566,9 +565,9 @@ leader runs the pipeline over the file's records as a preview runs, and each
 row it writes is a field. A field's example shows in its own column when any
 field has one.
 
-A pipeline names what it produces in the editor's Produces row, and a
-destination what it accepts on its own form. Where the records do not fit, the
-editor says so at the step that wrote the field, and gives each field a
+A pipeline names what it produces in the editor's Produces row. Where the
+records do not fit, the editor says so at the step that wrote the field, and
+gives each field a
 schema requires and the records lack a column of its own, with the type to write
 it as, and lists it in the Fields menu. Review lists it under its
 Schemas tab and counts it in the dock, and none of it blocks a save or a
@@ -579,8 +578,8 @@ deploy.
 Every page that affects configuration is backed by the JSON file that is
 actually used. The JSON stays directly editable: every page has a raw sub-page
 showing that section's content. A save reads the current bundle fresh from
-the branch, applies the one change, and lands as long as the full error list
-does not get worse than it already was. Reading is lenient: a read returns
+the branch, applies the one change, lands, and answers the errors it added,
+which the page places on their fields. Reading is lenient: a read returns
 whatever individually parses, with an advisory error list, and is of a commit,
 so nothing can move under it. There is no in-memory copy of the bundle
 between requests. The files are the state.

@@ -158,6 +158,7 @@ fn checked(ty: &DataType, value: Expr, site: Site) -> Expr {
             ty: ty.clone(),
             value: Box::new(value),
             site,
+            time: None,
         },
     }
 }

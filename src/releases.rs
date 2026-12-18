@@ -159,7 +159,7 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "enroll-request.json",
-            serde_json::to_value(crate::leader::enrollment_codes::EnrollRequest {
+            serde_json::to_value(crate::leader::api::enrollment_codes::EnrollRequest {
                 code: "smeltr-1-x-y".to_string(),
                 worker_id: "w1".to_string(),
             })
@@ -167,7 +167,7 @@ fn messages() -> Vec<(&'static str, serde_json::Value)> {
         ),
         (
             "enroll-result.json",
-            serde_json::to_value(crate::leader::enrollment_codes::EnrollResult {
+            serde_json::to_value(crate::leader::api::enrollment_codes::EnrollResult {
                 ok: true,
                 error: None,
                 retry: true,
@@ -197,7 +197,7 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
         }
         "capture-report.json" => serde_json::from_slice::<crate::heartbeat::CaptureReport>(message).map(drop),
         "enroll-request.json" => {
-            serde_json::from_slice::<crate::leader::enrollment_codes::EnrollRequest>(message).map(drop)
+            serde_json::from_slice::<crate::leader::api::enrollment_codes::EnrollRequest>(message).map(drop)
         }
         "enroll-result.json" => serde_json::from_slice::<crate::worker::enroll::EnrollResponse>(message).map(drop),
         _ => panic!("no reader for {name}"),

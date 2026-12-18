@@ -1,6 +1,6 @@
 // Change and deploy (W1-W11) and reading the history (S4): editing on a branch, opening a change, reviewing
 // it, bringing it current, deploying it, closing it, rolling back, and the branch list.
-import { test, expect, addAccount, goto, type Api, type Leader } from '../fleet';
+import { test, expect, addAccount, goto, signInThroughGui, type Api, type Leader } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import type { Page } from '@playwright/test';
 import { historyRow } from '../moves/change';
@@ -124,6 +124,34 @@ test('the branch bar opens a change from a form filled from what changed', async
   await expect(admin.getByRole('heading', { name: 'Add colors for enrichment' })).toBeVisible();
 });
 
+// The leader starts a branch only for an editor somewhere, so only one is offered the form.
+test('a branch is offered to start only to an editor somewhere', async ({
+  api,
+  leader,
+  browser,
+}) => {
+  for (const [role, level] of [
+    ['readers', 'viewer'],
+    ['writers', 'editor'],
+  ])
+    await api.put(`/api/roles/${role}`, { areas: { default: level } });
+  for (const [username, role, offered] of [
+    ['vera', 'readers', 0],
+    ['eddie', 'writers', 1],
+  ] as const) {
+    await (await addAccount(leader, api, username, username, [role])).ctx.dispose();
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    await page.goto(leader.url);
+    await signInThroughGui(page, username, `${username}-chosen-password`);
+    await goto(page, leader, '#/changes');
+    await expect(page.getByRole('heading', { name: 'Branches' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Start a branch' })).toHaveCount(offered);
+    await expect(page.getByPlaceholder('a name for new work')).toHaveCount(offered);
+    await context.close();
+  }
+});
+
 test('a reviewer sees the diff, comments, requests changes and approves', async ({
   admin,
   api,
@@ -224,6 +252,82 @@ test('approving deploys the change as one commit on main and deletes its branch'
   await expect(
     row.getByRole('cell', { name: 'Deployed by: Administrator', exact: true }),
   ).toBeVisible();
+});
+
+test('approving a change where a group does not load asks twice, then deploys it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  // The save lands, though the route names a pipeline nothing holds, so the default group does not load.
+  await api.put('/api/areas/shared/routes?branch=broken', [
+    { id: 'r1', source: 'nothing', pipeline: 'gone' },
+  ]);
+  await api.openChange('broken', 'Route to gone');
+
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await goto(admin, leader, '#/changes/review/broken');
+  await admin.getByRole('button', { name: 'Approve & deploy' }).click();
+  await admin
+    .getByRole('dialog', { name: 'approve & deploy' })
+    .getByRole('button', { name: 'Approve & deploy', exact: true })
+    .click();
+  const first = admin.getByRole('dialog', { name: 'does not load' });
+  await expect(first).toContainText('At "Route to gone", this group does not load: default:');
+  await admin.screenshot({ path: test.info().outputPath('approve-does-not-load.png') });
+  await first.getByRole('button', { name: 'Continue' }).click();
+  const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
+  await expect(anyway).toContainText('The workers in default will refuse "Route to gone"');
+  await admin.screenshot({ path: test.info().outputPath('approve-deploy-anyway.png') });
+  await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
+
+  await expect(admin).not.toHaveURL(/#\/changes\/review/);
+  expect(await branchNames(api)).toEqual([]);
+});
+
+test('approving a change where two groups read one consumer group from different starts asks in its own words', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  for (const [group, start] of [
+    ['east', 'earliest'],
+    ['west', 'latest'],
+  ]) {
+    await api.post('/api/worker-groups?branch=starts', { id: group, name: group });
+    await api.put(`/api/areas/${group}/sources?branch=starts`, [
+      {
+        id: 'k',
+        type: 'kafka',
+        brokers: '127.0.0.1:9',
+        topics: ['t'],
+        groupId: 'g',
+        start: { type: start },
+      },
+    ]);
+  }
+  await api.openChange('starts', 'Two starts');
+
+  await admin.setViewportSize({ width: 1920, height: 1080 });
+  await goto(admin, leader, '#/changes/review/starts');
+  await admin.getByRole('button', { name: 'Approve & deploy' }).click();
+  await admin
+    .getByRole('dialog', { name: 'approve & deploy' })
+    .getByRole('button', { name: 'Approve & deploy', exact: true })
+    .click();
+  const first = admin.getByRole('dialog', { name: 'different starts' });
+  await expect(first).toContainText('different starts');
+  await admin.screenshot({ path: test.info().outputPath('approve-different-starts.png') });
+  await first.getByRole('button', { name: 'Continue' }).click();
+  const anyway = admin.getByRole('dialog', { name: 'deploy anyway' });
+  await expect(anyway).toContainText(
+    'The workers of the groups that share the consumer group will run "Two starts"',
+  );
+  await admin.screenshot({ path: test.info().outputPath('approve-starts-deploy-anyway.png') });
+  await anyway.getByRole('button', { name: 'Deploy anyway' }).click();
+
+  await expect(admin).not.toHaveURL(/#\/changes\/review/);
+  expect(await branchNames(api)).toEqual([]);
 });
 
 test('closing a change with a reason keeps its branch', async ({ admin, api, leader }) => {
@@ -750,4 +854,45 @@ test('a review and History name the first three objects a change touches, and a 
   await rest.click();
   await expect(rest).toHaveCount(0);
   await expect(files).toContainText('schemas');
+});
+
+/** Long enough for a page's loads to answer after a move, to show none of them throws. */
+const SETTLED_MS = 2_000;
+
+test('a session that ends on a branch sends the person to sign in, and nothing on the page throws', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await putTables(api, 'mine', [table('colors')]);
+  await goto(admin, leader, '#/build/lookups');
+  await switchBranch(admin, 'mine');
+  await expect(admin.getByText('1 save, not open for review yet')).toBeVisible();
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+
+  await admin.context().clearCookies();
+  await admin.evaluate(() => (location.hash = '#/admin'));
+  await expect(admin.getByRole('heading', { name: 'Sign in to smeltr' })).toBeVisible();
+  await admin.waitForTimeout(SETTLED_MS);
+  expect(threw).toEqual([]);
+});
+
+test('a session that ends before the branch list opens sends the person to sign in, and nothing on the page throws', async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/build/lookups');
+  const threw: string[] = [];
+  admin.on('pageerror', (e) => threw.push(e.message));
+
+  // The session ends as the list is asked for, so no other read notices it first.
+  await admin.route('**/api/branches', async (route) => {
+    await admin.context().clearCookies();
+    await route.continue({ headers: { ...route.request().headers(), cookie: '' } });
+  });
+  await admin.getByRole('button', { name: /^Branch: / }).click();
+  await expect(admin.getByRole('heading', { name: 'Sign in to smeltr' })).toBeVisible();
+  await admin.waitForTimeout(SETTLED_MS);
+  expect(threw).toEqual([]);
 });

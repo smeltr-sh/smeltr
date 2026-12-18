@@ -54,17 +54,11 @@
     return () => grew.disconnect();
   });
 
-  // The page underneath scrolls past the panel, so nothing is hidden behind it, and whatever is scrolled into view
-  // (a focused field, a link followed to its place) stops above it rather than under it. The page's bottom bars
-  // ride on it through `--agent-panel`.
+  // The page leaves room for the panel at its foot (`app.css`), and the page's bottom bars ride on it.
   $effect(() => {
-    const root = document.documentElement;
-    root.style.setProperty('--agent-panel', `${height * 100}vh`);
-    document.body.style.paddingBottom = root.style.scrollPaddingBottom = 'var(--agent-panel)';
-    return () => {
-      root.style.removeProperty('--agent-panel');
-      document.body.style.paddingBottom = root.style.scrollPaddingBottom = '';
-    };
+    const root = document.documentElement.style;
+    root.setProperty('--agent-panel', `${height * 100}vh`);
+    return () => root.removeProperty('--agent-panel');
   });
 
   function drag(e: PointerEvent) {

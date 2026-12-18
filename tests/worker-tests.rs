@@ -3,6 +3,8 @@
 //! git-fetched bundle, real Kafka records. Needs `KAFKA_TEST_BROKERS`.
 
 use smeltr::core::id::DestId;
+use std::io::BufRead;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Once};
@@ -13,9 +15,10 @@ use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
 };
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
+use smeltr::leader::AppState;
+use smeltr::leader::api::ungated_router;
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
-use smeltr::leader::{AppState, router};
 
 /// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
@@ -219,7 +222,7 @@ fn start_leader_tls() -> (
             axum_server::tls_rustls::from_tcp_rustls(listener, tls)
                 .unwrap()
                 .handle(server_handle)
-                .serve(router(state).into_make_service())
+                .serve(ungated_router(state).into_make_service())
                 .await
                 .unwrap();
         });
@@ -922,7 +925,8 @@ fn standalone_enrolls_its_own_worker() {
     // A fresh install is a fleet that runs: the group its worker was told to serve is on `main` before any change is
     // deployed, so the first thing this leader reports is not a warning about itself (design doc, Control plane).
     let groups = ready["groups"].as_array().expect("groups is a list");
-    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}");
+    let console = console.lock();
+    assert_eq!(groups.len(), 1, "one seeded group and nothing else: {ready}\n{console}");
     assert_eq!(groups[0]["id"], "standalone", "the group the worker named: {ready}");
     assert_eq!(groups[0]["deployed"], true, "seeded onto main, not pending: {ready}");
 }
@@ -1146,11 +1150,16 @@ impl Standalone {
 
     /// Starts one where `reach` says, and signs in to it as its administrator.
     fn start_reaching(name: &str, reach: &Reach) -> Standalone {
+        Standalone::start_from(name, reach, Path::new(env!("CARGO_BIN_EXE_smeltr")))
+    }
+
+    /// Starts `binary` where `reach` says: its worker starts its runtimes from that file.
+    fn start_from(name: &str, reach: &Reach, binary: &Path) -> Standalone {
         install_crypto_provider();
         let data_dir = temp_dir(name);
         let port = free_port(reach.bind.parse().unwrap());
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
+        let mut command = Command::new(binary);
         if let Some(host) = reach.worker {
             command.env("SMELTR_LEADER_URL", format!("https://{host}:{port}"));
         }
@@ -1365,9 +1374,14 @@ fn a_leader_set_in_its_config_file_is_never_reached_through_a_proxy() {
     let proxied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let url: &'static str = Box::leak(format!("http://{}", proxy.local_addr().unwrap()).into_boxed_str());
     let counted = proxied.clone();
+    // Every request counts but a release's check for a newer one, which reaches smeltr.sh through the proxy.
     std::thread::spawn(move || {
-        for _ in proxy.incoming() {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for stream in proxy.incoming().map_while(Result::ok) {
+            let mut request = String::new();
+            let _ = std::io::BufReader::new(stream).read_line(&mut request);
+            if !request.starts_with("CONNECT smeltr.sh:") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
     });
     let reach = Reach {
@@ -1459,6 +1473,38 @@ fn a_commit_that_will_not_start_leaves_the_worker_on_what_it_ran_before() {
             ));
         }
         Ok(())
+    })();
+    standalone.finish(outcome);
+}
+
+/// A worker that cannot start a runtime runs nothing, and says so at error: nothing it is set up to do is done until
+/// someone acts.
+#[test]
+#[cfg(unix)]
+fn a_worker_that_cannot_start_a_runtime_says_so_at_error() {
+    // A copy, so that removing it leaves the worker no file to start a runtime from.
+    let binary = temp_dir("runtime-gone-binary");
+    std::fs::create_dir_all(&binary).unwrap();
+    let binary = binary.join("smeltr");
+    std::fs::copy(env!("CARGO_BIN_EXE_smeltr"), &binary).unwrap();
+    let standalone = Standalone::start_from("runtime-gone", &Reach::LOOPBACK, &binary);
+    let outcome = (|| {
+        standalone
+            .running_runtime(Duration::from_secs(40))
+            .ok_or("the worker never reported a running runtime")?;
+        std::fs::remove_file(&binary).map_err(|e| e.to_string())?;
+        standalone.deploy(
+            &[r#"{"id":"m","type":"metrics","bucketSeconds":1}"#.to_string()],
+            "http://127.0.0.1:1",
+        )?;
+        wait_for("the worker to say it runs nothing", Duration::from_secs(60), || {
+            standalone
+                .console
+                .lock()
+                .contains(" ERROR processes not_started")
+                .then_some(())
+        })
+        .map_err(|late| format!("{late}:\n{}", standalone.console.lock()))
     })();
     standalone.finish(outcome);
 }
@@ -1605,7 +1651,7 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
     };
     let standalone = Standalone::start_reaching("receiver-handover", &reach);
     let outcome = (|| {
-        standalone
+        let (empty, _) = standalone
             .running_runtime(Duration::from_secs(40))
             .ok_or("the worker never reported a running runtime")?;
         let (intake, bodies) = collector("127.0.0.1");
@@ -1634,9 +1680,16 @@ fn a_receiver_answers_a_request_sent_while_its_runtime_was_being_replaced() {
             }
         }
 
-        let (first, runtime) = standalone
-            .running_runtime(Duration::from_secs(10))
-            .ok_or("the worker reported no runtime")?;
+        // The receiver answers before its runtime reports itself ready, and a runtime lost before then refuses its
+        // commit: the one killed is the one the worker reports running the receiver.
+        let (first, runtime) = wait_for(
+            "the worker to report the receiver's runtime",
+            Duration::from_secs(30),
+            || {
+                let now = standalone.incarnation().filter(|&i| i > empty)?;
+                Some((now, runtime_child_of(standalone.process.id())?))
+            },
+        )?;
         kill_outright(runtime);
         wait_for("the killed runtime to be gone", Duration::from_secs(10), || {
             (runtime_child_of(standalone.process.id()) != Some(runtime)).then_some(())

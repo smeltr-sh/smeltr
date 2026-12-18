@@ -15,11 +15,13 @@ import type {
   CaptureStatusDto,
   Lock,
   LockedResult,
+  LogRowDto,
   SampleDto,
   SampleRecordDto,
 } from '../api';
 import { heldTable } from '../capture';
 import { parseCsv } from '../lookups';
+import { fields } from '../logs';
 import { CHANGED_EVENT } from './guide';
 import { bareError } from '../errors.svelte';
 import { SERIES_PART } from './parts';
@@ -49,7 +51,6 @@ export interface Pool {
 }
 type Bundle = Record<string, unknown> & {
   pipelines?: { id: string; steps?: unknown[]; produces?: string[] }[];
-  destinations?: { accepts?: string[] }[];
   schemas?: { id: string }[];
 };
 
@@ -59,7 +60,7 @@ const MOVING_EVERY_MS = 5000;
 /** How long an emulated capture takes to read its pool. */
 const POOL_SPAN_MS = 8000;
 const STORE = 'smeltr-demo';
-/** The leader's own words for a capture it no longer holds (`capture_api::NO_CAPTURE`). */
+/** The leader's own words for a capture it no longer holds (`api::capture::NO_CAPTURE`). */
 const NO_CAPTURE = 'no capture by that id -- it may have been saved, or swept after finishing';
 
 /** `/api/x?b=2&a=1` as `/api/x?a=1&b=2`, the recording's key for it. */
@@ -117,7 +118,7 @@ interface Branch {
   samples: Record<string, Record<string, SampleDto>>;
   /** By scope, then id: each locked test as the leader stores it (`config_file::TestDto`). */
   tests: Record<string, Record<string, TestDto>>;
-  /** Its change, once opened for review, as the leader lists it (`branch_api::ChangeOut`). */
+  /** Its change, once opened for review, as the leader lists it (`api::branch::ChangeOut`). */
   change?: Change;
   /** Oldest first, one for each save: the commit it left and what the scope it changed held there, so a review can
    * show one save at a time. Only that scope, as git keeps only what a commit changed: a whole copy each save would
@@ -140,7 +141,7 @@ interface Earlier {
   tests?: Record<string, TestDto>;
 }
 
-/** A change, as `branch_api::ChangeOut` lists it. */
+/** A change, as `api::branch::ChangeOut` lists it. */
 interface Change {
   state: 'open' | 'closed';
   title: string;
@@ -153,7 +154,7 @@ interface Change {
   authorId?: string;
 }
 
-/** One thing that happened to a change, as `branch_api::TimelineEventOut` writes it. */
+/** One thing that happened to a change, as `api::branch::TimelineEventOut` writes it. */
 interface TimelineEvent {
   kind: string;
   id?: string;
@@ -290,7 +291,7 @@ const UNDONE: Record<string, string> = {
 };
 
 /** `now` with the object `id` as `was` holds it, after the object it followed there, or removed when `was` has none,
- * as the leader's undo puts one back (`config_api::put_back`). `undefined` when neither holds it. */
+ * as the leader's undo puts one back (`api::config::put_back`). `undefined` when neither holds it. */
 export function putBack(
   was: { id: string }[],
   now: { id: string }[],
@@ -841,6 +842,7 @@ export class DemoLeader {
       const records = path.match(/^\/api\/captures\/([^/]+)\/records$/);
       if (records) return this.captureRecords(decodeURIComponent(records[1]));
       if (path === '/api/series' || path === '/api/series/metrics') return this.series(url);
+      if (path === '/api/logs') return this.logs(q);
       const live = this.live(url, branch);
       if (live) return live;
       return this.nearest(url);
@@ -985,6 +987,38 @@ export class DemoLeader {
     return { status: 403, body: { ok: false, errors: [bareError(DEMO_REFUSAL)], results: [] } };
   }
 
+  /** Answers a logs query from the logs the recording read, narrowed by `q` as the leader's `GET /api/logs` narrows
+   * what it stores (`series::logs`). The recording holds one page and every caller asks for at least that many rows,
+   * so the answer is never cut short and offers no cursor. */
+  private async logs(q: URLSearchParams): Promise<Answer> {
+    const page = await this.recorded('/api/logs?limit=200');
+    if (!page) return NOT_RECORDED;
+    const body = page.body as { rows: LogRowDto[] };
+    const levels = (q.get('level') ?? '')
+      .split(',')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const is = (key: string, value?: string | null) => !q.has(key) || q.get(key) === value;
+    const has = (key: string, text: string) =>
+      !q.has(key) || text.toLowerCase().includes(q.get(key)!.toLowerCase());
+    const rows = body.rows.filter(
+      (r) =>
+        (levels.length === 0 || levels.includes(r.level)) &&
+        is('worker', r.workerId) &&
+        is('group', r.group) &&
+        is('class', r.class) &&
+        is('service', r.service) &&
+        ['source', 'pipeline', 'destination'].every(
+          (k) => !q.has(k) || fields(r).some((f) => f.name === k && f.value === q.get(k)),
+        ) &&
+        (q.get('typeExact') === 'true' ? is('type', r.type) : has('type', r.type)) &&
+        has('q', r.message) &&
+        r.atMillis >= Number(q.get('sinceMillis') ?? -Infinity) &&
+        r.atMillis <= Number(q.get('untilMillis') ?? Infinity),
+    );
+    return ok({ ...body, rows, nextBefore: null, nextAfter: null });
+  }
+
   private seriesStore: Promise<SeriesStore | undefined> | undefined;
 
   /** The leader's series reads, asked of every point the fleet stored, moved to now. */
@@ -1047,7 +1081,7 @@ export class DemoLeader {
     return run ? ok({ results }) : ok({ tests });
   }
 
-  /** What locking `lock` on branch `name` holds, as the leader runs it (`test_api::put_test`). */
+  /** What locking `lock` on branch `name` holds, as the leader runs it (`api::test::put_test`). */
   private async lockTest(name: string, scope: string, lock: Lock): Promise<Answer> {
     const branch = this.branch(name) ?? this.state.branches.main;
     return this.ask('/test-lock', {
@@ -1123,7 +1157,7 @@ export class DemoLeader {
     return ok();
   }
 
-  /** `name` opened for review, or opened again after a close, as `branch_api::open_change` opens it. */
+  /** `name` opened for review, or opened again after a close, as `api::branch::open_change` opens it. */
   private open(name: string, req: { title?: string; description?: string }): Answer {
     const branch = name === 'main' ? undefined : this.state.branches[name];
     const q = JSON.stringify(name);
@@ -1302,7 +1336,7 @@ export class DemoLeader {
     return undefined;
   }
 
-  /** What landed between two commits the tab holds, as `branch_api::commit_diff` answers it: every file, and the
+  /** What landed between two commits the tab holds, as `api::branch::commit_diff` answers it: every file, and the
    * text of `path`'s alone when it names one. `undefined` for a commit the tab no longer holds. */
   private async between(
     from: string | null,
@@ -1446,13 +1480,10 @@ export class DemoLeader {
         bareError(`there is no sample ${JSON.stringify(req.sample)} on this branch`),
       ]);
     }
-    // The leader adds the schemas the branch holds that the config names, in `produces` or `accepts`, and does not
+    // The leader adds the schemas the branch holds that the config's pipelines produce and the config does not
     // declare, as `with_branch_schemas` does. The editor declares none.
     const config: Bundle = JSON.parse(req.config);
-    const named = new Set([
-      ...(config.pipelines ?? []).flatMap((p) => p.produces ?? []),
-      ...(config.destinations ?? []).flatMap((d) => d.accepts ?? []),
-    ]);
+    const named = new Set((config.pipelines ?? []).flatMap((p) => p.produces ?? []));
     for (const s of config.schemas ?? []) named.delete(s.id);
     const branchHolds = branch.bundles[scope]?.schemas ?? [];
     config.schemas = [...(config.schemas ?? []), ...branchHolds.filter((s) => named.has(s.id))];

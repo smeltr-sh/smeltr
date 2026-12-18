@@ -1,7 +1,8 @@
 # Connector benchmarks
 
-`just connector-speed` times each source and each destination alone, through the shipped worker on one core, over a
-network link with the latency and loss of a path between cloud regions, and again over no link at all.
+`just connector-speed` times each source and each destination alone, through the shipped worker on one core's hardware
+threads by default, over a bare link. `CONNECTOR_LINK` runs it instead, or as well, over a link with the latency and
+loss of a path between cloud regions.
 A row is one connector, and every other part of its path is a harness end that takes whatever the worker gives it, so
 the row says what that connector sustains, and what held it there.
 
@@ -22,23 +23,39 @@ flowchart LR
 
 - **The worker** is the `smeltr` binary built with the `dist` profile, a leader with its worker inside, deployed
   through its repository as an administrator deploys. Its one pipeline passes records through unchanged.
-- **Cores.** The worker runs as on a host of one core: all its threads on the first core, with that core's
-  hyperthread sibling left idle, and one transform thread (`SMELTR_WORKER_THREAD_LIMIT=1`). The harness and every
-  container share the remaining cores. `CONNECTOR_THREADS=1,2,4` gives the worker that many cores, and a transform
-  thread for each. With `CONNECTOR_PIN=thread`, each transform thread runs alone on its core and the worker's other
-  threads share the harness's cores. With `CONNECTOR_PIN=off`, nothing is pinned and everything shares every core.
+- **Threads.** A row is measured in hardware threads, as a cloud host counts vCPUs, and in whole cores. The worker
+  runs as on a c8i of one core (c8i, an AWS instance type with 2 GiB of memory for each vCPU): all of its threads on
+  both hardware threads of the first core, one transform thread for each (`SMELTR_WORKER_THREAD_LIMIT`), and 2 GiB of
+  memory for each (`SMELTR_WORKER_MEMORY`). The harness and every container share the remaining cores.
+  `CONNECTOR_THREADS=2,4,8` gives the worker that many hardware threads, and each count must be a multiple of the
+  hardware threads in a core.
 - **A source row** seeds its service before the worker starts, then reads it into a sink on this host. Object
-  sources read files of 5,000 lines, gzipped when `CONNECTOR_GZIP` is set.
-- **A receiver row** sends from this host through a relay container. The relay's link is shaped, so the traffic
-  crosses the link once each way, and the worker delivers to a sink on this host.
+  sources read files of 5,000 lines. The Kafka source reads the end of one topic that all its rows share; the topic
+  grows to the largest input any row reads.
+- **A receiver row** sends from the machine running the test through a relay container to the worker, which
+  delivers to a sink on that machine. On the shaped link the relay's link is shaped, so each request and its answer
+  cross the link once.
 - **A destination row** sends to an HTTP receiver on this host, which answers each request once the destination has
-  its records, and writes to the destination's service. Destinations that write files close one every 5 seconds, the
+  its records, and writes to the destination's service. The Prometheus receiver gives the remote write destination its
+  metric records. Destinations that write files close one every 5 seconds, the
   least they allow.
+- **Cleanup.** When a row ends, whether it succeeds or fails, the harness deletes the topic, bucket, container, queue,
+  directory, table or index that the row made. The Kafka source's shared topic is kept on purpose, so later runs do not
+  seed it again.
+- **Services.** A run pauses every live service that none of its rows uses, and unpauses them when it ends, so
+  only the services its rows use share the cores the worker is not on. When the next run starts, it removes a relay that
+  a killed run left and unpauses the services that the killed run left paused.
 - **The corpus** is the `json_app` reference pipeline's lines, about 330 bytes each.
-- **The clock.** The first tenth of a row's records is the warm-up and is not timed. A row moves 1,000,000 records
-  unless `CONNECTOR_ROWS` says otherwise.
-- **Order.** Each row runs on the shaped link and on the bare one, then again in the opposite order. A host that
-  slows as it warms costs both links alike.
+- **The clock.** A row runs on the same clock as the engine benchmark (`tests/clock.rs`). It warms until two windows
+  in a row agree on its speed and the bytes the worker's sources hold have settled, full or empty, then is timed in
+  slices. A source that is still filling its store would otherwise be timed at the speed it fills, which it does not
+  keep once the store is full. A row fails when its slices differ by more than the limit in `tests/clock.rs`. A
+  source's input is sized from the speed of the row before it, and a row whose input runs out before its clock stops
+  runs again on a larger input. A destination that writes files is timed from one commit to a later commit, not in
+  slices, so each timed span covers whole file intervals.
+- **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
+  costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
+  each row on each link in every round.
 
 ## The link
 
@@ -57,31 +74,43 @@ rather than measuring a perfect network.
 
 - **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
   records' bytes as the harness sent or received them.
-- **Transform** is the share of a core the transform thread used. **Busiest other thread** is the worker's busiest
-  thread besides it, by name. **Peer** is the share of a core the service's containers used, as their cgroups count it.
-  That includes the service's own health checks.
-- **Rest** is how busy the harness's cores were, and **Cores** how busy the worker's were.
-- **Bound by** names the one of Transform, Busiest other thread or Peer that reached nine tenths of a core. Failing
-  those it says `host` when Rest was nine tenths busy, and `cores` when Cores was. `waits` means none did: the row
-  waited on round trips, polls or acknowledgements, which is the link's share of the cost.
-- **A file destination** answers a file's records when it closes the file, so the end of a row waits up to 5 seconds
-  after the last record. That makes its rate a floor, closer to the truth the more records the row moves.
+- **records/thread-s** is the records moved for each second of each hardware thread the worker runs on; time the
+  worker spends waiting lowers it. **vs fewest threads** is that as a share of the mean, over both rounds, at the
+  same connector's fewest threads on the same link.
+- **Service cores** is the CPU seconds the service's containers used for each second of the row, so 2.0 means two
+  cores busy. It counts every process they ran, including those that ended during the row.
+- **Bound by** names the resource that saturated, at nine tenths busy. `smeltr` in a label is the worker.
+  `smeltr transform` is the worker's transform threads, on average; `smeltr <thread>` is the worker's busiest other
+  thread; and `<service> thread`, such as `postgres thread`, is the busiest thread in the service's containers. Each
+  of those is measured against one core. Failing those it says `harness cores` when the cores the harness and the
+  services share were busy, and `smeltr cores` when the cores the worker runs on were. `nothing saturated` means no
+  resource did: the row waited on round trips, polls or acknowledgements, which a slower link lengthens. A service
+  that spreads its work over many threads or processes saturates none of them. Its **Service cores** then shows how
+  busy the service was: a value near the cores it can use means the service was the slow side.
 - **A peer that saturates** measures the emulator, not the connector. The services are single-node test fixtures,
-  so a `peer` row says how fast the fixture goes, not how fast the connector can. LocalStack serves S3 from about
-  one core (its S3 rows peaked near 130% of one on a 12-core host), so `s3 list source on seaweedfs` reads the same
-  files from SeaweedFS, which serves S3 on every core.
+  so a `<service> thread` row says how fast the fixture goes, not how fast the connector can. The S3, Delta and
+  Iceberg rows use SeaweedFS, which uses every core.
+
+## Scaling
+
+With more than one count in `CONNECTOR_THREADS`, a row fails when its **vs fewest threads** is more than 20% from 100%.
+A worker that scales moves the same number of records for each second of each hardware thread, within 20%, at any thread
+count. The check stops at the first count at which the peer or the harness's cores saturate, because from there the
+service or the harness sets the speed. `just connector-scaling` runs 2, 4, 8 and 16 threads, one to eight cores.
 
 ## Not covered
 
 - **The S2S receiver.** Only a universal forwarder speaks S2S, and the one in `tests/live/compose.live.yaml` clones to three test
   receivers.
+- **The S3 SQS source.** It takes S3 and SQS at one endpoint, and SeaweedFS has no SQS. The S3 list source's row
+  times how it fetches objects.
 - **The HTTP GET and Okta sources.** They read one page per poll, so a rate measures the poll interval.
-- **The Prometheus remote write destination.** It takes metric records, not log lines.
+- **The Log Analytics destination.** It has no emulator.
 - **The metrics and logs sources.** They cross no network.
 
 ## Results
 
 Run on an Intel Core i7-8650U, 4 cores and 8 threads, Linux Mint 22.3.
 
-| Connector | Link | rows/s | MB/s | Transform | Busiest other thread | Peer | Bound by |
-|---|---|---:|---:|---:|---|---:|---|
+| Connector | Link | Threads | rows/s | MB/s | Bound by |
+|---|---|---:|---:|---:|---|

@@ -25,7 +25,7 @@ it('locks acks at all while a Kafka destination is idempotent, and frees it afte
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const acks = () =>
@@ -55,7 +55,7 @@ function pickFormat(destination: DestinationDto, format: string) {
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const select = [...target.querySelectorAll('select')].find((s) =>
@@ -107,7 +107,7 @@ it('marks an SFTP destination’s stall under the least a sign-in takes', () => 
   const target = document.body.appendChild(document.createElement('div'));
   shown = mount(DestinationFields, {
     target,
-    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+    props: { destination, kafka: NO_KAFKA_FACTS },
   });
   flushSync();
   const stall = target.querySelector<HTMLInputElement>('input[type="number"][min="15"]')!;
@@ -119,4 +119,36 @@ it('marks an SFTP destination’s stall under the least a sign-in takes', () => 
   stall.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
   expect(destination).toMatchObject({ stallAfterSecs: 90 });
+});
+
+it.each<[string, DestinationDto]>([
+  [
+    'an Iceberg destination',
+    { id: 'out', type: 'iceberg', catalog: 'https://c', namespace: 'web', table: 't' },
+  ],
+  [
+    'a Delta destination through Unity Catalog',
+    {
+      id: 'out',
+      type: 'delta',
+      unityCatalog: {
+        workspace: 'https://w',
+        table: 'main.web.t',
+        clientId: 'c',
+        clientSecret: 's',
+      },
+    },
+  ],
+])('names the table of %s its default table, which __destination.table overrides', (_, d) => {
+  const destination = $state<DestinationDto>(d);
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const name = [...target.querySelectorAll('.name')].find(
+    (n) => n.querySelector('span')?.textContent === 'default table',
+  );
+  expect(name?.querySelector('.pop')?.textContent).toContain('__destination.table');
 });

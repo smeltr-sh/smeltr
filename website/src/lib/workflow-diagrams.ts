@@ -438,13 +438,13 @@ export const diagrams = {
   remote: diagram({
     title: 'Follow a Git host',
     description:
-      'A save in the Smeltr UI is a branch on the leader, which the leader pushes to the Git host. The host reviews and merges it to main. The leader fetches main, loads every worker group at it and deploys it only if all of them load. Workers fetch the deployed commit from the leader.',
+      'A save in the Smeltr UI is a branch on the leader, which the leader pushes to the Git host. The host reviews and merges it to main. The leader fetches main and deploys it. Workers fetch the deployed commit from the leader. A worker group that does not load it keeps running what it ran.',
     caption:
       'Branches go out to the host and main comes back. Workers only ever talk to the leader.',
     nodes: {
       gitHost: { title: 'Git host', detail: ['Review, merge to main'] },
       smeltrUi: { title: 'Smeltr UI', detail: ['Save to a branch'] },
-      leader: { title: 'Leader', detail: ['Loads every group,', 'deploys if all load'] },
+      leader: { title: 'Leader', detail: ['Deploys main'] },
       workers: { title: 'Workers', detail: ['Fetch the deployed', 'commit'] },
     },
     labels: { pushBranches: 'push branches', fetchMain: 'fetch main' },

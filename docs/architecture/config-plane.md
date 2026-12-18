@@ -19,15 +19,18 @@ object is keyed by a string id, unique in its scope.
 
 ## Validation
 
-One rule governs the plane: **a save or a deploy never makes the
-configuration worse than it was**. A save is refused, with a reason, when it
-adds an error; a deploy, when it leaves a group not loading that loads in the
-fleet now, or that is new. A person rolling back may confirm a deploy past
-that. Configuration moves in one direction,
+One rule governs the plane: **a problem is said as soon as it is known, and
+the person decides**. A save that adds an error lands and answers with the
+errors it added. Approving a change, or deploying a commit from History, where
+a group does not load asks the person to confirm first; the workers in that
+group refuse it and keep what they run. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
-from the compiler's structures.
+from the compiler's structures. A bundle's problems follow from its files alone, and a
+group's from its own and `shared/`'s, so the leader judges each bundle once for
+what it holds: a save judges only the bundles it changes, against what the
+commit before it already held.
 
 ## Calls, lookup tables and grok patterns
 
@@ -57,22 +60,22 @@ required field, should hold a recommended one, and may hold an optional one. A p
 a declaration spells one, so a schema, a parser's field table and a
 declaration read the same. A bundle declares its schemas as such tables. A
 schema is also read from a file a standard or a spreadsheet gives, each format
-by its own reader: JSON Schema (`schema::json_schema`), ECS's `fields.csv` or
-`ecs_flat.yml` (`schema::ecs`), one class of `ocsf-schema-compiler`'s output,
-cut to as many keys deep, to the requirements and to the profiles asked for (`schema::ocsf`),
+by its own reader: JSON Schema, ECS's `fields.csv` or
+`ecs_flat.yml`, one class of `ocsf-schema-compiler`'s output,
+cut to as many keys deep, to the requirements and to the profiles asked for,
 and a CSV of fields, one row per field, its columns chosen by their place or
-found by the header's names (`schema::csv`). The leader carries one release of
+found by the header's names. The leader carries one release of
 ECS and the releases of OCSF its destinations read, compiled and cut to what
-`schema::ocsf` reads, so each is read without its file (`schema::standard`);
+smeltr reads, so each is read without its file;
 another release is uploaded.
 A schema is also made from one OpenTelemetry signal's records, the fields an
 OTLP receiver gives and an OTLP destination reads, with the `resource` and
-`scope` a record came under (`schema::otlp`). A field is required where the
+`scope` a record came under. A field is required where the
 destination refuses a record without it.
 An imported ECS schema's required fields are required and its core fields
 recommended, unless Elastic Security's requirements are asked for: then the
 fields its field reference requires are required, those it uses recommended
-and the rest optional (`standard::ELASTIC_SECURITY`, kept by hand). An
+and the rest optional. An
 imported OCSF attribute keeps the requirement OCSF gives it. A profile adds
 attributes to the classes and objects that take it, and applies only to a record
 that names it in `metadata.profiles`, so a profile's attributes are read only
@@ -81,7 +84,7 @@ and `metadata.profiles`, whatever depth and requirements it is read at. The
 description of a schema read from an OCSF class names the release, class, depth,
 requirements and profiles it was read with. A recommended field is exported to JSON Schema as a field a record may lack. A type is read as smeltr spells
 it, or by the name a database, a spreadsheet or a standard gives it, from one
-map every reader shares (`schema::named`); a CSV's type the map does not know
+map every reader shares; a CSV's type the map does not know
 is read as the type it is told. Each reader gives the same table, checked as a
 bundle's schema is, and a field may carry an example of a value it holds, which ECS,
 OCSF and the CSV fill. A schema is exported as
@@ -90,9 +93,13 @@ have. A field may say how it maps in Elasticsearch, a piece of mapping laid
 over the one its type has; its `type` is checked at save to be one a value of
 the field's type can be indexed as, and its other parameters are
 Elasticsearch's to check. A pipeline
-names the schemas it produces, and a destination may name the schemas it
-accepts. Both are checked at save to name a schema the group can see. A
-schema is also imported: a pipeline of the bundle run over an uploaded
+names the schemas it produces, and each is checked at save to name a schema the
+group can see. The
+pipeline editor exports a pipeline's Elasticsearch mapping with each field's
+mapping taken from the schemas the pipeline produces, when every one that names
+the field agrees and the type the pipeline writes can be indexed as it.
+Otherwise the field keeps its type's own. A schema is also imported: a pipeline
+of the bundle run over an uploaded
 file's records writes one row per field, `field`, `type`, `requirement`,
 `description` and `elasticsearch`, and the rows are the schema. A file no
 reader takes comes in that way.
@@ -100,9 +107,7 @@ reader takes comes in that way.
 ```mermaid
 flowchart LR
   S[the bundle's schemas] --> P[pipeline produces]
-  S --> D[destination accepts]
   P --> F{records fit?}
-  D --> F
   F -- no --> W[finding: editor, review, deployed commit]
 ```
 
@@ -123,8 +128,7 @@ so a standard's recommended fields inside an object are asked for only where a
 record has that object. A field several schemas name is a misfit only where every
 one of them says so, a field one requires is missing only where every schema
 the pipeline produces requires it, and a field is recommended where every one
-of them requires or recommends it. A route delivering to a destination whose
-accepts names none of what its pipeline produces is a finding of the same kind.
+of them requires or recommends it.
 
 ## Groups and `shared/`
 
@@ -182,7 +186,7 @@ pipelines it calls, however deep, the lookup tables they read, the grok
 patterns they name, however deep, the schemas they produce, and the tests that
 lock any of them, with the samples those tests run over. With routes included, the export adds each
 route that runs the pipeline, its source, the destinations it delivers to and
-those their refusals go to, and the schemas those destinations accept. The exporter can leave out any of these, the
+those their refusals go to. The exporter can leave out any of these, the
 pipeline itself included; a sample goes with the tests that read it. The
 group's own settings stay behind: its exception answers, what only they
 deliver to, and its name. The importing group runs under its own. A lookup file
@@ -213,8 +217,8 @@ An import into a group is compared with what the group runs, `shared/` merged
 with its own, and cannot replace an object `shared/` holds: it keeps the one already there
 or renames the imported one beside it. A lookup table is compared by its file's
 content, not its file's name. It writes the imported objects as one save onto the importer's branch, in
-shared or the chosen group. The save is refused if it adds errors to the
-configuration; otherwise the change is reviewed and deployed like any other. An object identical to one already
+shared or the chosen group, and answers the errors it adds to the configuration, as any save does; the change
+is reviewed and deployed like any other. An object identical to one already
 there is not written again. An id the importing leader holds for a different
 object is a conflict, answered per object, as bringing a change current
 answers one: keep the imported object, keep the one already held, or rename the
@@ -222,7 +226,7 @@ imported one, which rewrites every reference to it inside the import. Each
 secret and certificate an imported source or destination names is matched to
 one the importing leader lists. The importer can leave out any object; one that
 an imported object uses must then already exist where it is imported, or the
-save is refused.
+save names what is missing.
 
 ## Kafka client settings
 
@@ -260,19 +264,19 @@ PEM in the bundle. A worker presents the entry's newest version. A form's
 save refuses a name the list does not hold. A client
 trusts the authorities on top of the public roots, Mozilla's and its host's,
 unless told to trust the authorities alone; a receiver serves the certificate
-and admits by the authorities alone (`io::trust`). One shape for every
+and admits by the authorities alone. One shape for every
 connector, because a connector must not have to know that one kind of client
 reaches TLS through properties and another through a client the code builds.
 TLS a connector also answers by hand, or under a protocol that negotiates no
-TLS, is refused at save time: there is one place each answer comes from, and
+TLS, is an error at save time: there is one place each answer comes from, and
 configuration nothing reads is a lie about what is running.
 
 ## The GUI is sugar over the file, never a second copy
 
 Every page that changes configuration writes the file that is actually used,
-and every save is a commit on a branch. A save is accepted when the bundle's
-error list does not get worse, so a stale reference elsewhere never blocks an
-unrelated fix. The GUI's own design is in [`gui-design.md`](../gui-design.md).
+and every save is a commit on a branch. A save lands and answers only the
+errors it adds, so a stale reference elsewhere is never laid on an unrelated
+fix, and a fix that takes two saves is never stopped at the first. The GUI's own design is in [`gui-design.md`](../gui-design.md).
 
 ## Review moves `main`, unless a git remote owns it
 
@@ -291,19 +295,16 @@ leader's `main`, but for an Approve the host has already taken:
 ```mermaid
 flowchart LR
   H[host main] -- fetch: timer or Sync now --> L{every lookup file<br/>in the store?}
-  L -- no --> X[stays on the last commit followed;<br/>RemoteNotFollowed]
+  L -- no --> X[stays on the last commit followed;<br/>Remote not followed]
   L -- yes --> M[leader main]
-  M --> W{breaks a group<br/>the fleet runs?}
-  W -- no --> P[the pointer too,<br/>unless a rollback holds it]
-  W -- yes --> Y[the pointer stays;<br/>RemoteNotFollowed until a main that does not]
+  M --> P[the pointer too,<br/>unless a rollback holds it]
 ```
 
-Approve keeps the same rule: a group that does not load where the fleet runs
-does not stop a change, and one it would break does. `main` follows the host
-even when the fleet does not, so the fix is approved on top of it, and the
-fleet moves on with the first `main` that breaks nothing it runs. A rollback
-is a person's choice and holds the fleet through approvals and follows alike,
-until `main`'s head is released from History.
+A group that does not load at the `main` followed is its workers' to refuse:
+they keep what they run and raise Not deploying its target, and the fix is
+approved on top of it. A rollback is a person's choice and holds the fleet
+through approvals and follows alike, until `main`'s head is released from
+History.
 
 A lookup file the store lacks is downloaded from the host's Git LFS server, or
 the one the commit's `.lfsconfig` names, and checked against its pointer before

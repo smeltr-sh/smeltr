@@ -20,7 +20,7 @@ export interface AccessDto {
   areas: Record<string, AccessLevel>;
 }
 
-/** What `GET /api/auth/session` answers. Mirrors `auth_api::SessionDto`. */
+/** What `GET /api/auth/session` answers. Mirrors `api::auth::SessionDto`. */
 export interface SessionDto {
   authenticated: boolean;
   userId?: string;
