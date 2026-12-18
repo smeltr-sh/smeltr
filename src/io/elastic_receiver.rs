@@ -7,6 +7,7 @@
 //! nothing. The rest of the request is taken all the same, as Elasticsearch answers each action of a bulk request by
 //! itself. A document line is read no further than its end: only transform reads inside a payload.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -152,11 +153,11 @@ pub(crate) fn read<E: From<Invalid>>(
             // Documents filed alike, as under the index a path names, share what they are filed under.
             let alike = filed
                 .last()
-                .filter(|last| last.iter().map(|(k, text)| (k.as_str(), &text[..])).eq(action.named()));
+                .filter(|last| last.iter().map(|(k, text)| (*k, &text[..])).eq(action.named()));
             filed.push(
-                alike.cloned().unwrap_or_else(|| {
-                    Arc::new(action.named().map(|(k, text)| (k.to_string(), text.to_vec())).collect())
-                }),
+                alike
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(action.named().map(|(k, text)| (k, text.to_vec())).collect())),
             );
         }
     }
@@ -173,26 +174,26 @@ pub(crate) fn read<E: From<Invalid>>(
 }
 
 /// One action of a bulk body: what it names for its document, and its document line when it has one.
-struct Action {
+struct Action<'a> {
     name: &'static str,
-    index: String,
+    index: Cow<'a, str>,
     id: Option<String>,
-    pipeline: Option<String>,
+    pipeline: Option<Cow<'a, str>>,
     document: Option<Range<usize>>,
 }
 
-impl Action {
+impl Action<'_> {
     /// Whether it takes its document: an `update` or `delete` changes a stored one, which a receiver has none of.
     fn takes(&self) -> bool {
         matches!(self.name, "index" | "create")
     }
 
     /// What the action's document is filed under, each key with its text.
-    fn named(&self) -> impl Iterator<Item = (&str, &[u8])> {
+    fn named(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         let named = [
-            (INDEX, Some(&self.index)),
-            (ID, self.id.as_ref()),
-            (PIPELINE, self.pipeline.as_ref()),
+            (INDEX, Some(&*self.index)),
+            (ID, self.id.as_deref()),
+            (PIPELINE, self.pipeline.as_deref()),
         ];
         named
             .into_iter()
@@ -249,7 +250,7 @@ impl Action {
 }
 
 /// `body`'s next action after `lines`, or why the request is refused at it.
-fn next_action(body: &[u8], lines: &mut Lines, defaults: &Defaults) -> Result<Option<Action>, Invalid> {
+fn next_action<'a>(body: &[u8], lines: &mut Lines, defaults: &'a Defaults) -> Result<Option<Action<'a>>, Invalid> {
     let Some((n, line)) = lines.next(body) else {
         return Ok(None);
     };
@@ -264,8 +265,8 @@ fn next_action(body: &[u8], lines: &mut Lines, defaults: &Defaults) -> Result<Op
         Some(Some(text)) => Ok(Some(text)),
         Some(None) => Err(Invalid::malformed(n, &format!("[{key}] is not a string"))),
     };
-    let index = text("_index", meta.index)?
-        .or_else(|| defaults.index.clone())
+    let index = (text("_index", meta.index)?.map(Cow::Owned))
+        .or_else(|| defaults.index.as_deref().map(Cow::Borrowed))
         .ok_or_else(|| Invalid::validation("index is missing"))?;
     if index.len() > INDEX_BYTES {
         return Err(Invalid::validation(&format!(
@@ -273,7 +274,8 @@ fn next_action(body: &[u8], lines: &mut Lines, defaults: &Defaults) -> Result<Op
         )));
     }
     let id = text("_id", meta.id)?;
-    let pipeline = text("pipeline", meta.pipeline)?.or_else(|| defaults.pipeline.clone());
+    let pipeline =
+        (text("pipeline", meta.pipeline)?.map(Cow::Owned)).or_else(|| defaults.pipeline.as_deref().map(Cow::Borrowed));
     let document = match name {
         "delete" => None,
         _ => Some(
@@ -327,9 +329,6 @@ struct Meta {
 /// An action line's action and the metadata it names, or why the request is refused at line `n`.
 fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let not_json = || Invalid::malformed(n, "expected a JSON object");
-    if !is_json(line) {
-        return Err(not_json());
-    }
     let mut r = Reader::new(line).map_err(|_| not_json())?;
     if r.value().map_err(|_| not_json())? != Next::Object {
         return Err(not_json());
@@ -338,7 +337,10 @@ fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let name = r.key().map_err(|_| not_json())?.ok_or_else(one)?;
     let meta = r.raw().map_err(|_| not_json())?;
     if r.key().map_err(|_| not_json())?.is_some() {
-        return Err(one());
+        return Err(if is_json(line) { one() } else { not_json() });
+    }
+    if !r.end() {
+        return Err(not_json());
     }
     let name = ["index", "create", "update", "delete"]
         .into_iter()
@@ -449,11 +451,8 @@ mod tests {
             .collect()
     }
 
-    fn filed(pairs: &[(&str, &str)]) -> Filed {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-            .collect()
+    fn filed(pairs: &[(&'static str, &str)]) -> Filed {
+        pairs.iter().map(|(k, v)| (*k, v.as_bytes().to_vec())).collect()
     }
 
     fn items(answer: &serde_json::Value) -> Vec<(String, serde_json::Value)> {

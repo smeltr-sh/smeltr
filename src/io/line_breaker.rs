@@ -26,7 +26,7 @@ pub const PER_LINE: &str = r"([\r\n]+)";
 /// line ends at `\n`, `\r\n` or a lone `\r`, as an indexer's default `LINE_BREAKER` ends it. A `\r` that is the last
 /// of `bytes` ends its line; one whose `\n` comes in the next chunk leaves that `\n` to start the next.
 pub fn next_line(bytes: &[u8]) -> Option<(usize, usize)> {
-    let end = bytes.iter().position(|&b| b == b'\n' || b == b'\r')?;
+    let end = memchr::memchr2(b'\n', b'\r', bytes)?;
     let next = match bytes[end] {
         b'\r' if bytes.get(end + 1) == Some(&b'\n') => end + 2,
         _ => end + 1,
@@ -64,6 +64,12 @@ impl LineBreaker {
     /// since more could change where it ends. A match of no bytes, and an empty break at the start of `bytes`, are
     /// passed over, as they would cut nothing.
     pub fn next_break(&self, bytes: &[u8], ended: bool) -> Option<(usize, usize)> {
+        // Splunk's default breaks at each run of line ends, which memchr finds faster than the pattern does.
+        if self.0.as_str() == PER_LINE {
+            let end = memchr::memchr2(b'\n', b'\r', bytes)?;
+            let next = end + bytes[end..].iter().take_while(|b| matches!(b, b'\n' | b'\r')).count();
+            return (ended || next < bytes.len()).then_some((end, next));
+        }
         let mut at = 0;
         while at <= bytes.len() {
             let found = self.0.captures_at(bytes, at)?;
@@ -182,6 +188,26 @@ impl Searched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default's breaks are where its pattern breaks, for any bytes, ended or not.
+    #[test]
+    fn the_default_breaks_where_its_pattern_breaks() {
+        let pattern = LineBreaker(Regex::new(r"([\n\r]+)").unwrap());
+        crate::fuzz::run(0..2000, |seed| {
+            let mut rng = crate::fuzz::Rng::seeded(seed);
+            let bytes: Vec<u8> = (0..rng.below(12)).map(|_| *rng.pick(b"a\r\n")).collect();
+            for ended in [false, true] {
+                let (fast, slow) = (
+                    LineBreaker::per_line().next_break(&bytes, ended),
+                    pattern.next_break(&bytes, ended),
+                );
+                if fast != slow {
+                    return Err(format!("{bytes:?} ended {ended}: {fast:?}, the pattern {slow:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
 
     /// The events `bytes` holds, as a stream that ends with them.
     fn events_of(pattern: &str, bytes: &str) -> Vec<String> {
