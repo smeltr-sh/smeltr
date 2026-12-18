@@ -18,6 +18,7 @@
     beneath,
     targets,
     tagField,
+    open,
   }: {
     value: ExceptionsDto | undefined;
     /** What this answers for, for a screen reader. */
@@ -28,12 +29,14 @@
     targets: string[];
     /** The group's tag field, where this layer may name its own. */
     tagField?: string;
+    /** Starts the fold open whether or not it answers anything; without it, it starts open only when it does. */
+    open?: boolean;
   } = $props();
 
   const readOnly = !editable();
 </script>
 
-<Advanced label="Exceptions" modified={overrideCount(value) > 0} {help}>
+<Advanced label="Exceptions" modified={overrideCount(value) > 0} {help} {open}>
   <ExceptionMatrix bind:value {rows} {beneath} {targets} {name} />
   {#if tagField !== undefined}
     <TagField bind:value placeholder={tagField} />
