@@ -1086,10 +1086,7 @@ mod tests {
         variant::put_key(&mut resource, "service.name");
         variant::put_str(&mut resource, "api");
         variant::end(&mut resource, open, 1);
-        let filed = std::sync::Arc::new(vec![
-            ("resource".to_string(), resource.clone()),
-            ("scope.name".to_string(), b"lib".to_vec()),
-        ]);
+        let filed = std::sync::Arc::new(vec![("resource", resource.clone()), ("scope.name", b"lib".to_vec())]);
         let mut b = crate::io::RecordChunkBuilder::new(&[], 0);
         b.push(&[b"a"], &[]);
         b.push(&[b"b"], &[]);
