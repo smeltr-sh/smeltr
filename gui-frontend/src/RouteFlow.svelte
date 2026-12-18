@@ -746,7 +746,7 @@
         }
       },
       skip: skipButtons
-        ? (e) => e.target instanceof Element && !!e.target.closest('button, select, input')
+        ? (e) => e.target instanceof Element && !!e.target.closest('button, input, .pick')
         : undefined,
     };
   }
@@ -767,7 +767,7 @@
         readOnly ||
         !onorderroute ||
         routes.length < 2 ||
-        (e.target instanceof Element && !!e.target.closest('button, select, input')),
+        (e.target instanceof Element && !!e.target.closest('button, input, .pick')),
     };
   }
 
@@ -806,6 +806,7 @@
   <div class="box node-src" data-node="src">
     <PickOrNew
       label="from source"
+      mono
       value={source}
       choices={sourceIds}
       choiceLabel={label}
@@ -850,6 +851,7 @@
     <!-- A new pipeline starts on a capture of the route's source, so it waits for one. -->
     <PickOrNew
       label="pipeline"
+      mono
       value={route.pipeline}
       choices={pipelineIds}
       choiceLabel={pipelineLabel}
@@ -967,6 +969,7 @@
       {/if}
       <PickOrNew
         label="destination"
+        mono
         value={dest}
         choices={destinationIds.includes(dest) ? destinationIds : [dest, ...destinationIds]}
         newLabel={'+ New destination…'}
@@ -1633,13 +1636,9 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .box :global(select),
-  .pill :global(select) {
-    flex: 1 1 0;
-    min-width: 0;
-    font-family: var(--mono);
+  .box :global(.field),
+  .pill :global(.field) {
     font-size: var(--text-label);
-    padding: 4px 8px;
     border: none;
     background: transparent;
   }

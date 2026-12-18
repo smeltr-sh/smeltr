@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { choicesOf, pick } from '../pick';
 
 const ON = '?branch=work';
 const MMDB_FIXTURE = path.join(REPO, 'src/lookup/test-data/test-city.mmdb');
@@ -106,7 +107,7 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: 'Paste' }).click();
   await dialog.getByLabel('Name').fill('orders, an ordinary hour');
-  await dialog.getByLabel(/^Source it stands for/).selectOption('orders-west');
+  await pick(dialog.getByLabel(/^Source it stands for/), 'orders-west');
   await dialog.getByLabel(/^Records/).fill('{"id":1,"total":20}\n{"id":2,"total":35}\n');
   await expect(dialog.getByText('2 records')).toBeVisible();
   await dialog.getByRole('button', { name: 'Save sample' }).click();
@@ -128,7 +129,7 @@ test('A1: a sample stands for a source made from its picker', async ({ admin, le
   await admin.getByRole('dialog').getByRole('button', { name: 'Paste' }).click();
   await dialog.getByLabel('Name').fill('metrics, an ordinary minute');
   await dialog.getByLabel(/^Records/).fill('{"cpu":0.5}\n');
-  await dialog.getByLabel(/^Source it stands for/).selectOption({ label: '+ New source\u2026' });
+  await pick(dialog.getByLabel(/^Source it stands for/), { label: '+ New source\u2026' });
   const made = admin.getByRole('dialog', { name: 'add source' });
   await made.getByRole('button', { name: /^Local, each worker/ }).click();
   await made.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
@@ -588,7 +589,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   await goto(admin, leader, '#/build/routes');
   await admin.getByRole('button', { name: '+ Add route' }).click();
   const card = admin.locator('.flow[data-source="own-metrics"]');
-  await card.getByRole('combobox', { name: 'pipeline' }).selectOption('p');
+  await pick(card.getByRole('combobox', { name: 'pipeline' }), 'p');
   await card.getByRole('button', { name: 'add a destination' }).click();
   await admin.locator('.menu').getByRole('button', { name: 'es-a' }).click();
   await expect(card).toHaveClass(/\bline\b/);
@@ -612,7 +613,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
 
   // A second pipeline, wired from its socket's list.
   await card.getByRole('button', { name: 'add a pipeline' }).click();
-  await card.getByRole('combobox', { name: 'pipeline' }).last().selectOption('q');
+  await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), 'q');
   await card
     .locator('.pipe')
     .last()
@@ -698,7 +699,7 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   await expect(folds).toHaveCount(2);
 
   // An edit that remakes the card leaves its row open.
-  await pipes.first().getByRole('combobox', { name: 'pipeline' }).selectOption('q');
+  await pick(pipes.first().getByRole('combobox', { name: 'pipeline' }), 'q');
   await expect(pipes.first().getByRole('combobox', { name: 'pipeline' })).toHaveValue('q');
   await expect(m1).toContainText('q \u2192 es-a; q \u2192 es-b');
 
@@ -839,14 +840,10 @@ test("A1: a destination is picked on its pill, in the pill's place, and merges w
   await expect.poll(() => pillDests(card)).toEqual(['es-a', 'es-b', 'es-a']);
 
   // The plain line to es-a goes to es-c instead, first as es-a was.
-  await card
-    .locator('.pill')
-    .first()
-    .getByRole('combobox', { name: 'destination' })
-    .selectOption('es-c');
+  await pick(card.locator('.pill').first().getByRole('combobox', { name: 'destination' }), 'es-c');
   await expect.poll(() => pillDests(card)).toEqual(['es-c', 'es-b', 'es-a']);
   // The plain line to es-b, picked as es-c, is the line es-c already has.
-  await pill(card, 'es-b').getByRole('combobox', { name: 'destination' }).selectOption('es-c');
+  await pick(pill(card, 'es-b').getByRole('combobox', { name: 'destination' }), 'es-c');
   await expect.poll(() => pillDests(card)).toEqual(['es-c', 'es-a']);
 
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -980,8 +977,8 @@ test('A1: a route is started before anything else is saved, its source made from
   await expect(save).toBeDisabled();
   // With no pipeline yet, a new one waits on the source's capture: nothing to choose until a source is.
   await expect(pipeline).toBeDisabled();
-  await expect(pipeline).toContainText('choose a source first');
-  await source.selectOption({ label: '+ New source\u2026' });
+  await expect(pipeline).toHaveAttribute('placeholder', 'choose a source first');
+  await pick(source, { label: '+ New source\u2026' });
   const dialog = admin.getByRole('dialog', { name: 'add source' });
   await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
   await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
@@ -1023,9 +1020,9 @@ for (const [what, proposal, note] of [
     await admin.route('**/api/preview/onboard', (r) => r.fulfill({ json: proposal }));
     await goto(admin, leader, '#/build/routes');
     await admin.getByRole('button', { name: '+ Add route' }).click();
-    await admin
-      .getByRole('combobox', { name: 'pipeline' })
-      .selectOption({ label: '+ New pipeline\u2026' });
+    await pick(admin.getByRole('combobox', { name: 'pipeline' }), {
+      label: '+ New pipeline\u2026',
+    });
 
     await captureThree(admin, 'own metrics');
 
@@ -1074,7 +1071,7 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   await expect(source).toHaveValue('own-metrics');
   const pipeline = admin.getByRole('combobox', { name: 'pipeline' });
   await expect(pipeline).toHaveValue('');
-  await pipeline.selectOption({ label: '+ New pipeline\u2026' });
+  await pick(pipeline, { label: '+ New pipeline\u2026' });
 
   // The editor opens on a capture of the source.
   const dialog = admin.getByRole('dialog');
@@ -1093,7 +1090,7 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
 
   // Save comes back to the route, the new pipeline on it.
   await expect(admin).toHaveURL(/#\/build\/routes\?only=/);
-  await expect(pipeline.locator('option:checked')).toHaveText('own-metrics-parse');
+  await expect(pipeline).toHaveValue('own-metrics-parse');
   // The route's raw JSON holds the unsaved route, and its Save comes back to the map as the page's does.
   await admin.getByRole('button', { name: 'Edit JSON' }).click();
   await expect(admin.locator('textarea.json-editor')).toHaveValue(/"pipeline": "pipeline-/);
@@ -2197,7 +2194,7 @@ test('A4: pasted records are held unsaved and route from the source chosen for t
   const saving = admin.getByRole('dialog');
   await saving.getByLabel('Name').fill('pasted errors');
   // Records that name no source are saved standing for the one chosen here.
-  await saving.getByLabel(/^Source it stands for/).selectOption('storefront');
+  await pick(saving.getByLabel(/^Source it stands for/), 'storefront');
   await saving.getByRole('button', { name: 'Save sample' }).click();
   await expect(saving).toHaveCount(0);
   await expect(chip).toContainText('pasted errors');
@@ -3593,7 +3590,7 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   await expect(dialog.getByRole('textbox', { name: /^client id/ })).toBeHidden();
   await dialog.getByRole('combobox', { name: /^sign in/ }).selectOption('serviceApp');
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('0oa1b2c3d4e5f6g7h8i9');
-  await dialog.getByRole('combobox', { name: 'private key source' }).selectOption('okta-key');
+  await pick(dialog.getByRole('combobox', { name: 'private key source' }), 'okta-key');
   await dialog.screenshot({ path: test.info().outputPath('okta-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -3726,7 +3723,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   async function token(name: string, secret: string) {
     await dialog.getByRole('button', { name: '+ token' }).click();
     await dialog.getByRole('textbox', { name: 'token name' }).last().fill(name);
-    await dialog.getByRole('combobox', { name: 'token source' }).last().selectOption(secret);
+    await pick(dialog.getByRole('combobox', { name: 'token source' }).last(), secret);
   }
   async function add() {
     await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4029,7 +4026,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('textbox', { name: /^url/ }).fill('https://api.example.com/v1/events');
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
-  await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
+  await pick(dialog.getByRole('combobox', { name: /source$/ }), 'events-token');
   await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
@@ -4085,9 +4082,7 @@ test('A10: an HTTP API source signs in as an app through its issuer and is saved
   await dialog.getByRole('combobox', { name: /^sign in/ }).selectOption('secret');
   await expect(dialog.getByRole('combobox', { name: 'private key source' })).toBeHidden();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr');
-  await dialog
-    .getByRole('combobox', { name: 'client secret source' })
-    .selectOption('events-client');
+  await pick(dialog.getByRole('combobox', { name: 'client secret source' }), 'events-client');
   await expect(dialog.getByRole('textbox', { name: /^token URL/ })).toBeVisible();
   await dialog.getByRole('combobox', { name: /^token from/ }).selectOption('issuer');
   await expect(dialog.getByRole('textbox', { name: /^token URL/ })).toBeHidden();
@@ -4181,7 +4176,7 @@ test('A10: an SFTP destination is added from its form and saved as the leader ac
   await dialog.getByRole('textbox', { name: /^host(?! key)/ }).fill('sftp.example.com');
   await dialog.getByRole('textbox', { name: /^username/ }).fill('ingest');
   await expect(dialog.getByRole('combobox', { name: /^credential/ })).toHaveValue('password');
-  await dialog.getByRole('combobox', { name: 'password source' }).selectOption('drop-password');
+  await pick(dialog.getByRole('combobox', { name: 'password source' }), 'drop-password');
   await dialog.getByRole('textbox', { name: /^host key/ }).fill(hostKey);
   await dialog.getByRole('textbox', { name: /^directory/ }).fill('/upload');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -4229,9 +4224,9 @@ test('A10: an SFTP password is added from its picker, which offers no private ke
   await dialog.getByRole('button', { name: 'SFTP', exact: true }).click();
   await expect(dialog.getByRole('heading', { name: 'new SFTP destination' })).toBeVisible();
   const password = dialog.getByRole('combobox', { name: 'password source' });
-  await expect(password.getByRole('option')).toHaveText(['none', '+ New secret\u2026']);
+  await expect.poll(() => choicesOf(password)).toEqual(['none', '+ New secret\u2026']);
 
-  await password.selectOption({ label: '+ New secret\u2026' });
+  await pick(password, { label: '+ New secret\u2026' });
   const add = admin.getByRole('dialog', { name: 'new secret' });
   await add.getByRole('textbox', { name: /^Name\b/ }).fill('drop-password');
   await add.getByLabel('value', { exact: true }).fill('drop-box-password');
@@ -4241,9 +4236,9 @@ test('A10: an SFTP password is added from its picker, which offers no private ke
   await expect(password).toHaveValue('drop-password');
 
   await dialog.getByRole('combobox', { name: /^credential/ }).selectOption('privateKey');
-  await expect(
-    dialog.getByRole('combobox', { name: 'private key source' }).getByRole('option'),
-  ).toHaveText(['none', 'drop-key', '+ New secret\u2026']);
+  await expect
+    .poll(() => choicesOf(dialog.getByRole('combobox', { name: 'private key source' })))
+    .toEqual(['none', 'drop-key', '+ New secret\u2026']);
   const secrets = (await api.get('/api/secrets')).secrets;
   expect(secrets.find((s: { name: string }) => s.name === 'drop-password').versions[0].format).toBe(
     'text',
@@ -4278,7 +4273,7 @@ test('A10: an Elasticsearch destination signs in with a username and password', 
   await credential.selectOption('basic');
   await expect(dialog.getByRole('combobox', { name: 'API key source' })).toBeHidden();
   await dialog.getByRole('textbox', { name: /^username/ }).fill('smeltr_writer');
-  await dialog.getByRole('combobox', { name: 'password source' }).selectOption('es-password');
+  await pick(dialog.getByRole('combobox', { name: 'password source' }), 'es-password');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -4379,7 +4374,7 @@ test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
   await dialog.getByRole('button', { name: 'Splunk HEC', exact: true }).click();
   await dialog.getByRole('textbox', { name: /^id$/ }).fill('splunk');
   await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
-  await dialog.getByRole('combobox', { name: 'token source' }).selectOption('hec-token');
+  await pick(dialog.getByRole('combobox', { name: 'token source' }), 'hec-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
   await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
@@ -4512,9 +4507,7 @@ test('A10: a Unity Catalog Delta destination is added from its form and saved as
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('switch', { name: 'auto-create' })).toBeChecked();
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
-  await dialog
-    .getByRole('combobox', { name: 'client secret source' })
-    .selectOption('databricks-secret');
+  await pick(dialog.getByRole('combobox', { name: 'client secret source' }), 'databricks-secret');
   await dialog.screenshot({ path: test.info().outputPath('delta-unity-catalog-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
@@ -4572,9 +4565,7 @@ test('A10: an Iceberg destination is added from its form and saved as the leader
   await dialog.getByRole('textbox', { name: /^default table/ }).fill('access_log');
   await dialog.getByRole('combobox', { name: /^catalog sign-in/ }).selectOption('client');
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr');
-  await dialog
-    .getByRole('combobox', { name: 'client secret source' })
-    .selectOption('polaris-secret');
+  await pick(dialog.getByRole('combobox', { name: 'client secret source' }), 'polaris-secret');
   await dialog
     .getByRole('textbox', { name: /^token URL/ })
     .fill('https://auth.example.com/oauth2/token');
@@ -4637,9 +4628,7 @@ test('A10: an Event Hubs destination is added from its form and saved as the lea
   await dialog.getByRole('textbox', { name: /^id/ }).fill('alerts-hub');
   await dialog.getByRole('textbox', { name: /^namespace/ }).fill('acme-logs');
   await dialog.getByRole('textbox', { name: /^default event hub/ }).fill('alerts');
-  await dialog
-    .getByRole('combobox', { name: 'connection string source' })
-    .selectOption('event-hubs-send');
+  await pick(dialog.getByRole('combobox', { name: 'connection string source' }), 'event-hubs-send');
   await dialog.getByText('Delivery', { exact: true }).click();
   const compression = dialog.getByRole('combobox', { name: /^compression/ });
   await expect(compression.locator('option')).toHaveText(['none', 'gzip']);
@@ -4705,9 +4694,10 @@ test('A10: an Event Hubs destination signs in as a service principal or the host
   await expect(dialog.getByRole('combobox', { name: 'connection string source' })).toBeHidden();
   await dialog.getByRole('textbox', { name: /^tenant id/ }).fill('acme.onmicrosoft.us');
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
-  await dialog
-    .getByRole('combobox', { name: 'client secret source' })
-    .selectOption('event-hubs-principal');
+  await pick(
+    dialog.getByRole('combobox', { name: 'client secret source' }),
+    'event-hubs-principal',
+  );
   await dialog.getByText('Delivery', { exact: true }).click();
   await dialog
     .getByRole('textbox', { name: /^auth endpoint/ })
@@ -4800,10 +4790,7 @@ test('A10: an HTTP destination is added from its form, its secret header as a cr
 
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).last().fill('Authorization');
-  await dialog
-    .getByRole('combobox', { name: /source$/ })
-    .last()
-    .selectOption('intake-token');
+  await pick(dialog.getByRole('combobox', { name: /source$/ }).last(), 'intake-token');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -4959,10 +4946,7 @@ test('A10: a Prometheus remote_write destination is added from its form, its Aut
 
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).last().fill('Authorization');
-  await dialog
-    .getByRole('combobox', { name: /source$/ })
-    .last()
-    .selectOption('prom-write-token');
+  await pick(dialog.getByRole('combobox', { name: /source$/ }).last(), 'prom-write-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   // Requests go side by side, as every request destination's do.
   await dialog.getByRole('spinbutton', { name: /^starting concurrency/ }).fill('8');
@@ -5019,10 +5003,7 @@ test('A10: an OTLP destination is added from its form, sending spans gzipped, it
 
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).last().fill('Authorization');
-  await dialog
-    .getByRole('combobox', { name: /source$/ })
-    .last()
-    .selectOption('otlp-token');
+  await pick(dialog.getByRole('combobox', { name: /source$/ }).last(), 'otlp-token');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
   // gzip's level starts at its default, and the label shows the level the slider is at.
@@ -5094,9 +5075,7 @@ test('A10: a Log Analytics workspace destination is added from its form, signed 
   await credential.selectOption('servicePrincipal');
   await dialog.getByRole('textbox', { name: /^tenant id/ }).fill('acme.onmicrosoft.com');
   await dialog.getByRole('textbox', { name: /^client id/ }).fill('smeltr-writer');
-  await dialog
-    .getByRole('combobox', { name: 'client secret source' })
-    .selectOption('law-principal');
+  await pick(dialog.getByRole('combobox', { name: 'client secret source' }), 'law-principal');
   await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
   await expect(dialog.getByRole('textbox', { name: /^auth endpoint/ })).toBeVisible();
   await dialog.screenshot({ path: test.info().outputPath('log-analytics-destination-form.png') });

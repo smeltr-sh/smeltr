@@ -19,6 +19,10 @@
     label,
     placeholder,
     mono = false,
+    picker = false,
+    disabled = false,
+    invalid = false,
+    pinned = () => false,
     before,
     after,
     option,
@@ -38,6 +42,13 @@
     placeholder: string;
     /** The text is code. */
     mono?: boolean;
+    /** The box picks one of its items rather than searching: it has no search mark and no clear button. */
+    picker?: boolean;
+    disabled?: boolean;
+    /** Marks the box `aria-invalid`. The caller draws the mark. */
+    invalid?: boolean;
+    /** An item that stays at the list's bottom edge while the rest scroll under it. */
+    pinned?: (item: T) => boolean;
     /** Inside the box, ahead of the text: what already narrows the search. */
     before?: Snippet;
     /** Inside the box, after the text. */
@@ -87,7 +98,7 @@
 
 <div class="search-wrap" class:list={!items}>
   <label class="field" bind:this={field}>
-    <span aria-hidden="true">⌕</span>
+    {#if !picker}<span aria-hidden="true">⌕</span>{/if}
     {@render before?.()}
     <input
       bind:this={input}
@@ -99,8 +110,10 @@
       aria-controls={items ? `${id}-list` : undefined}
       aria-autocomplete={items ? 'list' : undefined}
       aria-activedescendant={shown && picks[active] ? `${id}-${active}` : undefined}
-      aria-label={label}
+      aria-label={label || undefined}
+      aria-invalid={invalid}
       {placeholder}
+      {disabled}
       autocomplete="off"
       spellcheck="false"
       onfocus={() => (open = true)}
@@ -115,7 +128,7 @@
       {onkeydown}
     />
     {@render after?.()}
-    {#if query}
+    {#if query && !picker}
       <CrossButton
         label="Clear the search"
         onclick={() => {
@@ -149,6 +162,7 @@
             role="option"
             aria-selected={index === active}
             class:highlighted={index === active}
+            class:pinned={pinned(item)}
             onclick={() => pick(item)}
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
             onmouseenter={() => (active = index)}
@@ -226,6 +240,37 @@
 
   .suggestions li.highlighted {
     background: color-mix(in srgb, var(--ink) 12%, var(--panel));
+  }
+
+  /* Rows fade out above a pinned item while more are below it: the fade shows only while the list scrolls, and
+     stops at its end. */
+  .suggestions li.pinned {
+    position: sticky;
+    bottom: -0.25rem;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+
+  .suggestions li.pinned::before {
+    opacity: 0;
+    content: '';
+    position: absolute;
+    inset: auto 0 100% 0;
+    height: 1.5rem;
+    background: linear-gradient(transparent, var(--panel));
+    pointer-events: none;
+    animation: more-below linear both;
+    animation-timeline: scroll();
+  }
+
+  @keyframes more-below {
+    from,
+    95% {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
   }
 
   .section {

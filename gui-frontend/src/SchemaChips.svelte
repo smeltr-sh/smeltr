@@ -89,11 +89,12 @@
     font-size: var(--text-note);
   }
 
-  :global(select.schema-add) {
-    width: auto;
+  :global(.schema-add .field) {
     border-color: transparent;
     background: none;
-    color: var(--accent);
     font-size: var(--text-note);
+  }
+  :global(.schema-add input::placeholder) {
+    color: var(--accent);
   }
 </style>

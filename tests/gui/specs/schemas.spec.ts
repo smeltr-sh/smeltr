@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import type { Page } from '@playwright/test';
 import { test, expect, goto, type Api, type Leader } from '../fleet';
+import { pick } from '../pick';
 
 const ON = '?branch=work';
 const SHARED = '/api/areas/shared';
@@ -412,7 +413,7 @@ test("a pipeline's Produces is saved with it, and the editor says what its rows 
   await api.put(`${SHARED}/pipelines/logins${ON}`, { id: 'logins', name: 'logins', steps: [] });
   await goto(admin, leader, '#/build/pipelines/logins');
   const produces = admin.locator('.produces');
-  await produces.getByRole('combobox', { name: 'Add a schema it produces' }).selectOption('login');
+  await pick(produces.getByRole('combobox', { name: 'Add a schema it produces' }), 'login');
   await expect(produces.getByRole('link', { name: 'login' })).toBeVisible();
   await expect(produces.getByRole('status')).toHaveText('1 schema finding', { timeout: 15_000 });
   await expect(
@@ -498,7 +499,7 @@ test("a new pipeline's CSV columns take a produced schema's types over the sampl
   await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
   await admin.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   const produces = admin.locator('.produces');
-  await produces.getByRole('combobox', { name: 'Add a schema it produces' }).selectOption('tally');
+  await pick(produces.getByRole('combobox', { name: 'Add a schema it produces' }), 'tally');
   await expect(produces.getByRole('link', { name: 'tally' })).toBeVisible();
   await admin.getByRole('button', { name: 'Choose a sample' }).click();
   await admin.getByRole('button', { name: 'Add sample' }).click();

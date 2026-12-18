@@ -16,6 +16,7 @@
     label,
     invalid = false,
     empty = 'nothing to choose yet',
+    mono = false,
     class: className,
   }: {
     value: string;
@@ -37,59 +38,61 @@
     /** Why there is nothing to choose, said in place of the placeholder while the picker has neither a choice nor
      * `onnew`, and is disabled. */
     empty?: string;
+    /** The choices are code. */
+    mono?: boolean;
     class?: string;
   } = $props();
 
   type Item = { value: string; text: string; section?: string };
+  /** No id is ever this, since it is not a word. */
   const NEW = '\u0000new';
-  const uid = $props.id();
+  const id = $props.id();
 
   let nothing = $derived(choices.length === 0 && !onnew);
+  /** What the box says while no one types in it: the choice, or the choice of nothing. */
   let shown = $derived(value ? choiceLabel(value) : (none ?? ''));
   let query = $state('');
-  let typing = $state(false);
   $effect(() => {
-    if (!typing) query = shown;
+    query = shown;
   });
   let items: Item[] = $derived.by(() => {
-    const q = typing ? query.trim().toLowerCase() : '';
+    // Text other than the choice shown is a person's, and narrows the list.
+    const q = query === shown ? '' : query.trim().toLowerCase();
     const all = [
       ...(none !== undefined ? [{ value: '', text: none || placeholder }] : []),
       ...choices.map((c) => ({ value: c, text: choiceLabel(c) })),
-    ].filter((it) => !q || it.text.toLowerCase().includes(q) || it.value.toLowerCase().includes(q));
+    ].filter((c) => `${c.text}\n${c.value}`.toLowerCase().includes(q));
     return onnew ? [...all, { value: NEW, text: newLabel ?? '' }] : all;
   });
 </script>
 
+<!-- Focused, the text is selected, so typing replaces it and narrows the list. -->
 <div
   class="pick {className ?? ''}"
-  class:nothing
-  aria-invalid={invalid}
-  onfocusin={(e) => {
-    if (e.target instanceof HTMLInputElement) e.target.select();
-  }}
-  oninput={() => (typing = true)}
+  data-why={nothing ? empty : undefined}
+  onfocusin={(e) => e.target instanceof HTMLInputElement && e.target.select()}
 >
   <SearchBox
     bind:query
     {items}
-    id="pick-{uid}"
+    {id}
     label={label ?? ''}
     placeholder={nothing ? empty : placeholder}
-    mono
-    onpick={(it) => {
-      typing = false;
+    {mono}
+    picker
+    disabled={nothing}
+    {invalid}
+    pinned={(c) => c.value === NEW}
+    onpick={(c) => {
       query = shown;
-      if (it.value === NEW) onnew?.();
-      else onpick(it.value);
+      if (c.value === NEW) onnew?.();
+      else onpick(c.value);
       return true;
     }}
-    onleave={() => {
-      typing = false;
-      query = shown;
-    }}
+    onleave={() => (query = shown)}
   >
-    {#snippet option(it)}<span class:new={it.value === NEW}>{it.text}</span>{/snippet}
+    {#snippet option(c)}<span class:new={c.value === NEW} data-value={c.value}>{c.text}</span
+      >{/snippet}
     {#snippet after()}<span class="caret" aria-hidden="true">&#9662;</span>{/snippet}
   </SearchBox>
 </div>
@@ -100,16 +103,8 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .pick :global(.field) {
-    border-color: transparent;
-    background: transparent;
-  }
-  .pick :global(.field > span[aria-hidden]:first-child) {
-    display: none;
-  }
-  /* A pick is cleared by picking, not by the search's clear button. */
-  .pick :global(.field > button) {
-    display: none;
+  .pick:has(:global(input:disabled)) {
+    opacity: 0.6;
   }
   .caret {
     color: var(--dim);
@@ -117,35 +112,5 @@
   }
   .new {
     color: var(--accent);
-  }
-  /* "+ New …" stays in reach at the list's bottom edge however long the list. */
-  :global(.suggestions li:has(.new)) {
-    position: sticky;
-    bottom: -0.25rem;
-    background: var(--panel);
-    border-top: 1px solid var(--border);
-    border-radius: 0;
-    margin: 0 -0.25rem;
-    padding-inline: 0.75rem;
-  }
-  /* Rows fade out above it while more are below, and stop fading at the end of the list. */
-  :global(.suggestions li:has(.new))::before {
-    content: '';
-    position: absolute;
-    inset: auto 0 100% 0;
-    height: 1.5rem;
-    background: linear-gradient(transparent, var(--panel));
-    pointer-events: none;
-    animation: pick-more linear both;
-    animation-timeline: scroll();
-  }
-  @keyframes -global-pick-more {
-    from,
-    95% {
-      opacity: 1;
-    }
-    to {
-      opacity: 0;
-    }
   }
 </style>

@@ -266,7 +266,7 @@
     help="A route selects on a source, so a sample with none runs through a pipeline but not through a route."
   >
     <PickOrNew
-      class="mono"
+      mono
       value={source}
       choices={sources}
       none=""

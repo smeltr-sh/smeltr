@@ -115,6 +115,7 @@
   {#if choices}
     <PickOrNew
       class="chip-draft"
+      mono
       value=""
       choices={offered}
       {choiceLabel}
@@ -187,6 +188,12 @@
     font-family: var(--mono);
     font-size: var(--text-label);
     padding: 0.15rem 0.2rem;
+  }
+
+  .token-field :global(.chip-draft .field) {
+    border: none;
+    background: none;
+    padding: 0;
   }
 
   .token-field :global(.chip-draft:focus) {
