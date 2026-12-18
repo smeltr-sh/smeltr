@@ -124,21 +124,28 @@
     bottom: -0.25rem;
     background: var(--panel);
     border-top: 1px solid var(--border);
-    /* A shadow while rows are left below it, gone at the end of the list. */
+    border-radius: 0;
+    margin: 0 -0.25rem;
+    padding-inline: 0.75rem;
+  }
+  /* Rows fade out above it while more are below, and stop fading at the end of the list. */
+  :global(.suggestions li:has(.new))::before {
+    content: '';
+    position: absolute;
+    inset: auto 0 100% 0;
+    height: 1.5rem;
+    background: linear-gradient(transparent, var(--panel));
+    pointer-events: none;
     animation: pick-more linear both;
     animation-timeline: scroll();
   }
   @keyframes -global-pick-more {
     from,
     95% {
-      box-shadow: 0 -14px 14px -8px rgba(0, 0, 0, 0.35);
+      opacity: 1;
     }
     to {
-      box-shadow: none;
+      opacity: 0;
     }
-  }
-  .nothing {
-    opacity: 0.6;
-    pointer-events: none;
   }
 </style>
