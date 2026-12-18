@@ -1,0 +1,6 @@
+pattern,verdict,reason
+\.acme\.internal$,internal,company domain
+"^[a-z0-9]{12,}\.(top|xyz|click)$",suspicious,generated name
+(^|\.)(cloudbox|paste\.anon)\.example$,data-exfil-risk,file sharing
+(^|\.)(osvendor|langrepo)\.example$,trusted,software update
+\.example$,external,internet

@@ -1,0 +1,281 @@
+// The benchmarks page's reading of `static/benchmarks/results.json`, the file `just engine-speed` writes
+// (`tests/engines/results.rs`). Every number the page shows is derived here from that file's rounds.
+import results from '../../static/benchmarks/results.json';
+
+export interface Round {
+  threads: number;
+  round: number;
+  failed: string | null;
+  records_per_sec?: number;
+  threads_used?: number;
+  peak_bytes?: number;
+  service_cores?: number;
+  harness_busy?: number;
+  documents?: number;
+  seconds?: number;
+  delivered?: number;
+}
+
+export interface Row {
+  pipeline: string;
+  transport: string;
+  engine: string;
+  check_failed: string | null;
+  runs: Round[];
+  published: Record<string, string>;
+}
+
+export interface Host {
+  machine: string | null;
+  cpu: string | null;
+  threads: number | null;
+  memory_bytes: number | null;
+  kernel: string | null;
+  os: string | null;
+  docker: string | null;
+}
+
+export interface Results {
+  complete: boolean;
+  commit: string;
+  changed: boolean;
+  finished_unix_s: number;
+  settings: Record<string, string>;
+  threads_per_core: number;
+  engine_host: Host;
+  harness_host: Host;
+  kafka_image: string;
+  engines: { engine: string; image: string }[];
+  ceilings: { input: string; pipeline: string; records_per_sec: number }[];
+  pipelines: { name: string; record_bytes: number }[];
+  rows: Row[];
+  /** Present when the page merges several runs of the harness: which thread counts each gave, and its settings. */
+  sources?: Source[];
+}
+
+export interface Source {
+  file: string;
+  transport: string;
+  threads: number[];
+  commit: string;
+  settings: Record<string, string>;
+  /** What of the file the page leaves out, and why. */
+  note?: string;
+}
+
+// The file is the harness's, whose types `tests/engines/results.rs` declares; JSON's inferred literal types cannot
+// say a field may be null.
+export const RESULTS = results as unknown as Results;
+
+/** A row's runs at one thread count: its rounds, and the median round by records a second, the slower of the middle
+ * two when the rounds are even, so a point never shows the faster of two. */
+export interface Point {
+  threads: number;
+  rounds: Round[];
+  median: Round;
+}
+
+/** A row's points, by thread count; a thread count where any round failed has none. */
+export function points(row: Row): Point[] {
+  const counts = [...new Set(row.runs.map((r) => r.threads))].sort((a, b) => a - b);
+  return counts.flatMap((threads) => {
+    const rounds = row.runs.filter((r) => r.threads === threads);
+    if (rounds.some((r) => r.failed !== null)) return [];
+    const sorted = [...rounds].sort((a, b) => a.records_per_sec! - b.records_per_sec!);
+    return [{ threads, rounds, median: sorted[Math.floor((sorted.length - 1) / 2)] }];
+  });
+}
+
+/** What a line can show of a point. A measure with a spread draws the slowest and fastest rounds as a whisker. */
+export interface Measure {
+  label: string;
+  of: (r: Round) => number;
+  spread?: boolean;
+}
+
+const ceiling = (row: Row) =>
+  RESULTS.ceilings.find((c) => c.pipeline === row.pipeline && c.input === row.transport)
+    ?.records_per_sec;
+
+export const MEASURES: Record<string, Measure> = {
+  rps: { label: 'records/s', of: (r) => r.records_per_sec!, spread: true },
+  perThread: {
+    label: 'records/s per thread used',
+    of: (r) => r.records_per_sec! / r.threads_used!,
+    spread: true,
+  },
+  memory: { label: 'peak memory (MiB)', of: (r) => r.peak_bytes! / 2 ** 20 },
+};
+
+/** A line: one engine running one pipeline over one transport, showing one measure. */
+export interface Line {
+  engine: string;
+  pipeline: string;
+  transport: string;
+  measure: string;
+}
+
+/** The point the run panel shows: a line, by its place among the lines, at a thread count. */
+export type Picked = { line: number; threads: number };
+
+export const rowOf = (l: Pick<Line, 'engine' | 'pipeline' | 'transport'>) =>
+  RESULTS.rows.find(
+    (r) => r.engine === l.engine && r.pipeline === l.pipeline && r.transport === l.transport,
+  );
+
+/** The rows the page leads with: smeltr's, on the pipeline that does the most to each record, over Kafka. */
+export const FEATURED = { engine: 'smeltr', pipeline: 'suricata', transport: 'kafka' };
+
+export const engines = () => [...new Set(RESULTS.rows.map((r) => r.engine))];
+export const transports = () => [...new Set(RESULTS.rows.map((r) => r.transport))];
+
+/** Whether a point ran above 70% of the harness's ceiling (`HEADROOM`), so the harness may have set its speed. */
+export function harnessBound(row: Row, p: Point): boolean {
+  const c = ceiling(row);
+  return c !== undefined && p.median.records_per_sec! > 0.7 * c;
+}
+
+/** The commits smeltr ran at, over `transport` or over any. */
+export function smeltrCommits(transport?: string): string[] {
+  const sources = (RESULTS.sources ?? [RESULTS]).filter(
+    (s) => !transport || !('transport' in s) || s.transport === transport,
+  );
+  return [...new Set(sources.map((s) => s.commit.slice(0, 7)))];
+}
+
+/** An engine's name and version; smeltr's version is its commit over `transport`, where that is one commit. */
+export function engineLabel(engine: string, transport?: string): string {
+  const name = ENGINE_NAMES[engine] ?? engine;
+  if (engine === 'smeltr') {
+    const commits = smeltrCommits(transport);
+    return commits.length === 1 ? `${name} ${commits[0]}` : name;
+  }
+  const tag = RESULTS.engines
+    .find((e) => e.engine === engine)
+    ?.image.split(':')[1]
+    ?.split('-')[0];
+  return tag ? `${name} ${tag}` : name;
+}
+
+export const ENGINE_NAMES: Record<string, string> = {
+  smeltr: 'smeltr',
+  vector: 'Vector',
+  logstash: 'Logstash',
+  nifi: 'NiFi',
+  'nifi-groovy': 'NiFi Groovy',
+};
+
+export const PIPELINE_NAMES: Record<string, string> = {
+  passthrough: 'Passthrough',
+  json_app: 'JSON app logs',
+  suricata: 'Suricata EVE',
+};
+
+export const TRANSPORT_NAMES: Record<string, string> = { kafka: 'Kafka', http: 'HTTP' };
+
+export const describe = (l: Pick<Line, 'engine' | 'pipeline' | 'transport'>) =>
+  `${ENGINE_NAMES[l.engine] ?? l.engine} · ${PIPELINE_NAMES[l.pipeline] ?? l.pipeline} · ${TRANSPORT_NAMES[l.transport] ?? l.transport}`;
+
+/** Ready-made views, each only where the results hold its rows. */
+export function presets(): Record<string, Line[]> {
+  const { pipeline } = FEATURED;
+  const has = (l: Line) => rowOf(l) !== undefined;
+  const every = (transport: string, measure: string) =>
+    engines().map((engine) => ({ engine, pipeline, transport, measure }));
+  const over = (t: string) => TRANSPORT_NAMES[t] ?? t;
+  // Kafka first: the page leads with it.
+  const ts = transports().sort(
+    (a, b) => Number(b === FEATURED.transport) - Number(a === FEATURED.transport),
+  );
+  const all: Record<string, Line[]> = Object.fromEntries([
+    ...ts.map((t) => [`Records/s over ${over(t)}`, every(t, 'rps')]),
+    ...ts.map((t) => [`Records/s per thread used over ${over(t)}`, every(t, 'perThread')]),
+    ...ts.map((t) => [`Peak memory over ${over(t)}`, every(t, 'memory')]),
+  ]);
+  return Object.fromEntries(
+    Object.entries(all)
+      .map(([name, lines]) => [name, lines.filter(has)] as const)
+      .filter(([, lines]) => lines.length > 1),
+  );
+}
+
+/** A file smeltr ran with, as deployed, and the page of the GUI a reader pastes it into. */
+export interface Deployed {
+  file: string;
+  name: string;
+  pasteInto: string;
+}
+
+/** The files smeltr's row was deployed with, in the order a reader loads them into their own smeltr. */
+export function deployed(row: Row): Deployed[] {
+  return [
+    {
+      file: 'deployed-lookup-tables.json',
+      name: 'lookup-tables.json',
+      pasteInto: 'Build › Lookup Tables › Edit JSON',
+    },
+    {
+      file: 'deployed-sources.json',
+      name: 'sources.json',
+      pasteInto: 'Build › Sources › Edit JSON',
+    },
+    {
+      file: 'deployed-destinations.json',
+      name: 'destinations.json',
+      pasteInto: 'Build › Destinations › Edit JSON',
+    },
+    {
+      file: `deployed-pipelines-${row.pipeline}.json`,
+      name: `pipelines/${row.pipeline}.json`,
+      pasteInto: 'Build › Pipelines › Edit JSON',
+    },
+    { file: 'deployed-routes.json', name: 'routes.json', pasteInto: 'Build › Routes › Edit JSON' },
+  ].filter((d) => d.file in row.published);
+}
+
+/** The published files that are an engine's own configuration, not samples of what it took and made. */
+export function configFiles(row: Row): string[] {
+  const samples = new Set(['sent.ndjson', 'expected.ndjson', 'made.ndjson']);
+  return Object.keys(row.published).filter((f) => !samples.has(f) && !f.startsWith('deployed-'));
+}
+
+/** A row's sample: each record sent, beside the record every engine must deliver for it, or null for one it drops. */
+export function samples(row: Row): { sent: unknown; expected: unknown }[] {
+  const lines = (f: string) =>
+    (row.published[f] ?? '')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+  const expected = lines('expected.ndjson');
+  return lines('sent.ndjson').map((sent, i) => ({ sent, expected: expected[i] ?? null }));
+}
+
+/** The commands that rerun one point of the sweep, from the settings it ran with. */
+export function rerun(l: Pick<Line, 'engine' | 'pipeline' | 'transport'>, threads: number): string {
+  const source = RESULTS.sources?.find(
+    (s) => s.transport === l.transport && s.threads.includes(threads),
+  );
+  const ran = source?.settings ?? RESULTS.settings;
+  // A run times what the engine's run before it made in 30 seconds, so a rerun runs the thread counts before it too.
+  const counts = (ran.ENGINE_THREADS ?? String(threads))
+    .split(',')
+    .filter((t) => Number(t) <= threads);
+  const settings: Record<string, string> = {
+    ...ran,
+    ENGINES: l.engine,
+    ENGINE_PIPELINES: l.pipeline,
+    ENGINE_TRANSPORTS: l.transport,
+    ENGINE_THREADS: counts.join(','),
+  };
+  // The engine host's address was the run's own; a reader names theirs, on the same scheme and port.
+  if (settings.ENGINE_DOCKER_HOST)
+    settings.ENGINE_DOCKER_HOST = settings.ENGINE_DOCKER_HOST.replace(
+      /^(\w+:\/\/)[^:/]+/,
+      '$1<engine host>',
+    );
+  const vars = Object.entries(settings).map(([k, v]) => `${k}=${v}`);
+  return `git checkout ${source?.commit ?? RESULTS.commit}\n${vars.join(' \\\n')} \\\njust engine-speed`;
+}
+
+export const SOURCE = 'https://github.com/smeltr-sh/smeltr';
+export const at = (path: string) => `${SOURCE}/blob/${RESULTS.commit}/${path}`;
