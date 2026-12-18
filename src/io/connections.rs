@@ -1,9 +1,10 @@
 //! The connections a receiver holds open, held to its `ConnectionLimits`. Each connection's stream is wrapped so it
 //! marks when the receiver began to wait on it for a read. A connection is idle while the receiver
 //! waits on it and it sends nothing; one the receiver is busy with, or has stopped reading while it is full, is not.
-//! At the cap, a new connection takes the place of the one idle longest, if that one has been idle at least
-//! [`EVICTABLE_AFTER`]; otherwise the new one is closed. So a quiet sender keeps its connection as long as there is
-//! room, and a sender that opens connections and leaves them idle cannot take the room every other sender needs.
+//! At the cap, a new connection takes the place of one that has answered and waits only for its sender to close, or
+//! else of the one idle longest, if that one has been idle at least [`EVICTABLE_AFTER`]; otherwise the new one is
+//! closed. So a quiet sender keeps its connection as long as there is room, and a sender that opens connections and
+//! leaves them idle cannot take the room every other sender needs.
 //!
 //! A sender that sends a little before each connection has idled [`EVICTABLE_AFTER`] keeps every place it takes. Only
 //! `maxConnectionsPerSender` stops it, and it is unset by default, since a balancer or NAT in front of the workers
@@ -84,6 +85,8 @@ impl Open {
 #[derive(Default)]
 struct Shut {
     closed: AtomicBool,
+    /// The receiver has shut its side and waits only for the sender to close, so the connection gives way at once.
+    answered: AtomicBool,
     waiting: Mutex<Option<Waker>>,
 }
 
@@ -366,18 +369,22 @@ impl Connections {
         self.remove(id);
     }
 
-    /// The connection, of `peer`'s where given, that has been idle longest, and how long.
+    /// The connection, of `peer`'s where given, that gives way first, and how long it has been idle: one that has
+    /// answered, else the one idle longest.
     fn idlest(&self, peer: Option<IpAddr>) -> Option<(u64, Duration)> {
         let (&id, _) = (self.open.iter())
             .filter(|(_, o)| peer.is_none_or(|p| o.peer == p))
-            .min_by_key(|(_, o)| o.idle_since())?;
+            .min_by_key(|(_, o)| (!o.shut.answered.load(Ordering::Relaxed), o.idle_since()))?;
         Some((id, self.idle_for(id)?))
     }
 
-    /// How long connection `id` has been idle.
+    /// How long connection `id` has been idle, for giving way: forever once it has answered.
     fn idle_for(&self, id: u64) -> Option<Duration> {
-        let since = self.open.get(&id)?.idle_since();
-        Some(Duration::from_millis(self.now().saturating_sub(since)))
+        let open = self.open.get(&id)?;
+        if open.shut.answered.load(Ordering::Relaxed) {
+            return Some(Duration::MAX);
+        }
+        Some(Duration::from_millis(self.now().saturating_sub(open.idle_since())))
     }
 
     /// Closes the connection, of `peer`'s where given, that has been idle longest, if it has been idle for
@@ -523,6 +530,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if self.lingering.is_none() {
             std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            // A new connection that finds the cap full need not wait for this one's task to read the sender's close.
+            self.shut.answered.store(true, Ordering::Relaxed);
             self.lingering = Some(Box::pin(tokio::time::sleep(LINGER)));
         }
         let mut dropped = [0u8; 4096];
@@ -737,6 +746,23 @@ mod tests {
         assert_eq!(a.lock().open.len(), 1);
         assert_eq!(b.lock().open.len(), 2);
         assert_eq!(budget.held.load(Ordering::Relaxed), 3);
+    }
+
+    /// A sender that closes and connects again at once finds its cap held by connections already answered, whose
+    /// tasks have not yet read its close. Each gives way to the new one.
+    #[tokio::test]
+    async fn a_connection_that_has_answered_gives_way_at_once() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncWriteExt;
+        let c = alone(limits(10, Some(1)));
+        let place = admit(&c, ip(1)).1.unwrap();
+        let (receivers, _senders) = tokio::io::duplex(64);
+        let mut answered = Marked::new(receivers, &place, &c);
+        // Its side shut, it lingers for the sender's close.
+        assert!(answered.shutdown().now_or_never().is_none());
+        let (closed, admitted) = admit(&c, ip(1));
+        assert_eq!(closed, vec![(ip(1), Closed::ForNewFromSender)]);
+        assert!(admitted.is_ok());
     }
 
     /// A receiver that ends gives up its connections' places in the budget.
