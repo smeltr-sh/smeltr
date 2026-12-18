@@ -191,7 +191,6 @@
     validation,
     onLoaded: async (config, res) => {
       loadedConfig = config;
-      for (const r of config.routes) if (overrideCount(r.exceptions) > 0) answering.add(r.id);
       await manifestEditor.adoptRead(res);
       sourceIds = config.sources.map((s) => s.id);
       pipelineIds = config.pipelines.map((p) => p.id);
@@ -214,10 +213,13 @@
   let sourceCards = $derived(new Map(cards(routes).map((c) => [c.source, c])));
   /** The sources whose rows are open. It holds sources, not cards, because the cards are made anew on every edit. */
   const opened = new SvelteSet<string>();
-  /** The routes whose own Exceptions show under their card: those that answer anything when read, and those asked
+  /** The routes whose own Exceptions show under their card: those that answer anything, and those asked
    * for from their pipeline's menu. Once shown they stay shown, so a reset does not close the fold while a person is
    * using it. */
   const answering = new SvelteSet<string>();
+  $effect(() => {
+    for (const r of routes) if (overrideCount(r.exceptions) > 0) answering.add(r.id);
+  });
   // A link to one route opens its card.
   $effect(() => {
     if (only?.length !== 1) return;

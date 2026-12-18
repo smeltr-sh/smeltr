@@ -688,6 +688,14 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   await expect(folds).toHaveCount(2);
   await expect(m1.getByRole('radio', { name: 'parse: tag' }).first()).toBeVisible();
 
+  // An answer of its own, unsaved, still shows once the page is left and the edit comes back with it.
+  await m1.getByRole('radio', { name: 'parse: drop' }).first().click();
+  await goto(admin, leader, '#/build/sources');
+  await goto(admin, leader, '#/build/routes');
+  await expect(admin.getByText('Unsaved', { exact: true })).toBeVisible();
+  await m1.getByRole('button', { name: /^m1/ }).click();
+  await expect(folds).toHaveCount(2);
+
   // An edit that remakes the card leaves its row open.
   await pipes.first().getByRole('combobox', { name: 'pipeline' }).selectOption('q');
   await expect(pipes.first().getByRole('combobox', { name: 'pipeline' })).toHaveValue('q');
