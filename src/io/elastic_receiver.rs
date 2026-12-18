@@ -147,17 +147,11 @@ pub(crate) fn read<E: From<Invalid>>(
         }
         actions += 1;
         errors |= !action.takes();
-        if let Some(document) = action.document.clone().filter(|_| action.takes()) {
+        if let Some((document, under)) = action.taken() {
             framed.push(&body[document]);
             // Documents filed alike, as under the index a path names, share what they are filed under.
-            let alike = filed
-                .last()
-                .filter(|last| last.iter().map(|(k, text)| (k.as_str(), &text[..])).eq(action.named()));
-            filed.push(
-                alike.cloned().unwrap_or_else(|| {
-                    Arc::new(action.named().map(|(k, text)| (k.to_string(), text.to_vec())).collect())
-                }),
-            );
+            let shared = filed.last().filter(|last| ***last == under).cloned();
+            filed.push(shared.unwrap_or_else(|| Arc::new(under)));
         }
     }
     if actions == 0 {
@@ -187,16 +181,13 @@ impl Action {
         matches!(self.name, "index" | "create")
     }
 
-    /// What the action's document is filed under, each key with its text.
-    fn named(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        let named = [
-            (INDEX, Some(&self.index)),
-            (ID, self.id.as_ref()),
-            (PIPELINE, self.pipeline.as_ref()),
-        ];
-        named
-            .into_iter()
-            .filter_map(|(key, text)| Some((key, text?.as_bytes())))
+    /// The document it takes, and what that is filed under.
+    fn taken(self) -> Option<(Range<usize>, Filed)> {
+        let document = self.document.clone().filter(|_| self.takes())?;
+        let mut filed = vec![(INDEX.to_string(), self.index.into_bytes())];
+        filed.extend(self.id.map(|id| (ID.to_string(), id.into_bytes())));
+        filed.extend(self.pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
+        Some((document, filed))
     }
 
     /// Appends its item, `{"<action>":{...}}`, to `out`, with its fields as `filter` keeps them.
