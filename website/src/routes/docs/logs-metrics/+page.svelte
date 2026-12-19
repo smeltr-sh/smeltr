@@ -101,7 +101,7 @@
   <ol>
     <li>Select the worker group and work on a branch.</li>
     <li>
-      Open Build → Sources, choose <strong>+ Add source</strong>, choose
+      Open Build → Routes, choose <strong>+ Add source</strong>, choose
       <strong>Local, each worker</strong>, and then <strong>smeltr logs</strong> or
       <strong>smeltr metrics</strong>. Its settings are on the
       <a href="/docs/sources/logs#settings">Smeltr logs</a> and

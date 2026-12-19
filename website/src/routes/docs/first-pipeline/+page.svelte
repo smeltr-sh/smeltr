@@ -6,8 +6,8 @@
 
   const sections = [
     { id: 'prepare', title: '1. Prepare two Kafka topics' },
-    { id: 'route', title: '2. Start a route' },
-    { id: 'source', title: '3. Add the source' },
+    { id: 'source', title: '2. Add the source' },
+    { id: 'route', title: '3. Start a route' },
     { id: 'pipeline', title: '4. Capture and parse records' },
     { id: 'transform', title: '5. Transform the records' },
     { id: 'destination', title: '6. Add the destination' },
@@ -96,22 +96,16 @@ PY`;
   <p>Send three records to the input topic, so there is something to capture:</p>
   <pre><code>{seed}</code></pre>
 
-  <h2 id="route">2. Start a route</h2>
+  <h2 id="source">2. Add the source</h2>
   <p>
     A route takes records from a source, runs them through a pipeline, and delivers them to
-    destinations. You'll make all three from the route itself.
+    destinations. You'll add the source first, then make the pipeline and the destination from its
+    route.
   </p>
   <p>
     In Smeltr, select your test worker group and open <strong>Build</strong>. It opens on Routes.
-    Choose <strong>+ Add route</strong>. The new route shows <strong>from source</strong>,
-    <strong>pipeline</strong> and <strong>destination</strong>.
-  </p>
-
-  <h2 id="source">3. Add the source</h2>
-  <p>
-    In <strong>from source</strong>, choose <strong>+ New source…</strong>. Choose
-    <strong>Pull, all workers</strong>, then Kafka. Fill in the settings below and choose
-    <strong>Add</strong>.
+    Choose <strong>+ Add source</strong>. Choose <strong>Pull, all workers</strong>, then Kafka.
+    Fill in the settings below and choose <strong>Add</strong>.
   </p>
   <div class="table-scroll">
     <table>
@@ -124,9 +118,15 @@ PY`;
     </table>
   </div>
   <p>
-    On the first save, name the branch <code>tutorial-first-pipeline</code> and choose
-    <strong>Edit on this branch</strong>. Smeltr saves your edits there until you deploy them to
-    <code>main</code>.
+    Smeltr saves the source when you add it. On that first save, name the branch
+    <code>tutorial-first-pipeline</code> and choose <strong>Edit on this branch</strong>. Smeltr
+    saves your edits there until you deploy them to <code>main</code>.
+  </p>
+
+  <h2 id="route">3. Start a route</h2>
+  <p>
+    In the source's row, choose <strong>+ Add route</strong>. The new route shows
+    <strong>from source</strong>, <strong>pipeline</strong> and <strong>destination</strong>.
   </p>
 
   <h2 id="pipeline">4. Capture and parse records</h2>

@@ -86,8 +86,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     source="otlp-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 424, width: 1664, height: 1152 }}
-    alt="The OTLP receiver form on the Sources page: id otel-logs, port 4318, signal logs, no tokens yet."
-    caption="The same source in the Sources page's add dialog, before you add its token and certificate."
+    alt="The OTLP receiver form in the add source dialog: id otel-logs, port 4318, signal logs, no tokens yet."
+    caption="The same source in the add source dialog, before you add its token and certificate."
   />
   <p>Takes traces on the same port, from the same senders:</p>
   <pre><code>{@html highlight(json(examples.otlpTracesSource))}</code></pre>

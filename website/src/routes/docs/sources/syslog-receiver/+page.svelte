@@ -100,7 +100,7 @@ log { source(s_src); destination(d_smeltr); };`;
   <p>
     It is a <a href="/docs/sources/socket-receiver">socket receiver</a> whose <code>framing</code>
     is
-    <code>syslog</code>. The Sources page lists it as a syslog receiver.
+    <code>syslog</code>. The Routes page lists it as a syslog receiver.
   </p>
 
   <h2 id="example">Example</h2>
@@ -114,8 +114,8 @@ log { source(s_src); destination(d_smeltr); };`;
     source="syslog-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 286, width: 1664, height: 1428 }}
-    alt="The syslog receiver form on the Sources page: id network-syslog, port 6514, transport tcp, allow from 10.20.0.0/16 and 192.168.1.20."
-    caption="The same source in the Sources page's add dialog, before you pick its certificate."
+    alt="The syslog receiver form in the add source dialog: id network-syslog, port 6514, transport tcp, allow from 10.20.0.0/16 and 192.168.1.20."
+    caption="The same source in the add source dialog, before you pick its certificate."
   />
 
   <h2 id="before-you-start">Before you start</h2>

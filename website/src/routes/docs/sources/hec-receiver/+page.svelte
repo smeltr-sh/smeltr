@@ -73,8 +73,8 @@ service:
     source="hec-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
-    alt="The HEC receiver form on the Sources page: id otel-logs, port 8088, no tokens yet."
-    caption="The same source in the Sources page's add dialog, before you add its token and certificate."
+    alt="The HEC receiver form in the add source dialog: id otel-logs, port 8088, no tokens yet."
+    caption="The same source in the add source dialog, before you add its token and certificate."
   />
   <p>A sender posts an event like this:</p>
   <pre><code>{curl}</code></pre>
