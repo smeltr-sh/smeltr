@@ -746,7 +746,7 @@
         }
       },
       skip: skipButtons
-        ? (e) => e.target instanceof Element && !!e.target.closest('button, input, .pick')
+        ? (e) => e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')
         : undefined,
     };
   }
@@ -767,7 +767,7 @@
         readOnly ||
         !onorderroute ||
         routes.length < 2 ||
-        (e.target instanceof Element && !!e.target.closest('button, input, .pick')),
+        (e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')),
     };
   }
 
@@ -1636,6 +1636,10 @@
     display: flex;
     flex: 1 1 0;
     min-width: 0;
+  }
+  .box :global(.pick-or-new),
+  .pill :global(.pick-or-new) {
+    flex: 1 1 0;
   }
   .box :global(.field),
   .pill :global(.field) {

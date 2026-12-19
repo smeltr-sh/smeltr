@@ -68,7 +68,7 @@
 
 <!-- Focused, the text is selected, so typing replaces it and narrows the list. -->
 <div
-  class="pick {className ?? ''}"
+  class="pick-or-new {className ?? ''}"
   data-why={nothing ? empty : undefined}
   onfocusin={(e) => e.target instanceof HTMLInputElement && e.target.select()}
 >
@@ -98,12 +98,11 @@
 </div>
 
 <style>
-  .pick {
+  .pick-or-new {
     display: flex;
-    flex: 1 1 0;
     min-width: 0;
   }
-  .pick:has(:global(input:disabled)) {
+  .pick-or-new:has(:global(input:disabled)) {
     opacity: 0.6;
   }
   .caret {

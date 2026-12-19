@@ -140,7 +140,7 @@ async function signIn(walk: Walk) {
 }
 
 /** What a person chooses from: a select, or a searchable picker (`PickOrNew`). */
-const CHOICES = 'select, .pick [role="combobox"]';
+const CHOICES = 'select, .pick-or-new [role="combobox"]';
 
 /** The controls of the layer a person can reach now: an open dialog or popover if there is one, else the page. */
 async function controls(page: Page, selector: string): Promise<number[]> {
