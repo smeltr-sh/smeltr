@@ -50,13 +50,13 @@ test('W12: a fresh leader is set up, changed, reviewed and deployed from the GUI
   await page.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
   await page.getByRole('textbox', { name: /^id/ }).fill('own-metrics');
   await page.getByRole('spinbutton', { name: /^bucket seconds/ }).fill('1');
-  // Saved on Add. A new browser opens on main, so the first save asks for a branch to edit on.
   await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  // A new browser opens on main, so the first save asks for a branch to edit on.
   const prompt = page.getByRole('dialog', { name: 'branch required' });
   await prompt.getByLabel('branch to edit on').fill('metrics-into-search');
   await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
-  // The add dialog closes once the save has landed.
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await saved();
 
   // A destination: the fake Elasticsearch.
   await goto(page, leader, '#/build/destinations');

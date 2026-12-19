@@ -544,10 +544,8 @@ const addSource: Move = {
     const form = page.getByRole('dialog', { name: /new smeltr metrics source/ });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
     await form.getByRole('spinbutton', { name: /^bucket seconds/ }).fill(String(seconds));
-    // Saved on Add.
-    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
-      expect(form).toBeHidden(),
-    );
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
     await savedWith(j, 'sources', id, { bucketSeconds: seconds });
@@ -769,10 +767,8 @@ const fillAvro: Move = {
       typed && f.name === 'total' ? { ...f, type: 'str' } : f,
     );
 
-    // Saved on Add.
-    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
-      expect(form).toBeHidden(),
-    );
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    await save(j, unsaved(page));
     world.editing.sources.push(id);
     await editingIsSaved(j);
     const saved = await savedOn(j, 'sources', id);
@@ -1814,11 +1810,8 @@ const addReceiver: Move = {
     await page.getByRole('button', { name: 'Syslog receiver', exact: true }).click();
     const form = page.getByRole('dialog', { name: /new Syslog receiver source/ });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    // Saved on Add, then edited in its settings.
-    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
-      expect(form).toBeHidden(),
-    );
-    world.editing.sources.push(id);
+    // The receiver is added, edited in its settings, and saved with those edits.
+    await form.getByRole('button', { name: 'Add', exact: true }).click();
     await openSettings(page, id);
     // A receiver admits only the networks it is given; a port of its own keeps it off the others'.
     await page
@@ -1831,6 +1824,7 @@ const addReceiver: Move = {
       .fill('127.0.0.0/8');
     await page.keyboard.press('Enter');
     await save(j, unsaved(page));
+    world.editing.sources.push(id);
     await editingIsSaved(j);
     await savedWith(j, 'sources', id, { port, allowFrom: ['127.0.0.0/8'] });
     return `add syslog receiver ${id} on port ${port}`;
