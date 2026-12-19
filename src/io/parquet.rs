@@ -371,14 +371,9 @@ impl Schema {
     /// Why `columns`' row cannot be written, when a value of it is one a column its table holds narrower cannot hold.
     pub(crate) fn unfit(&self, columns: &Columns) -> Option<String> {
         let written = self.written.as_ref().filter(|_| self.narrowed)?;
-        let batch = &columns.chunk.batch;
-        let Kind::Struct(own) = &self.own.kind else {
-            unreachable!("Schema::new takes only a struct")
-        };
-        (own.fields.iter().zip(written.fields())).find_map(|((name, node), to)| {
-            let column = batch.column_by_name(name)?;
-            unfit_at(column, node, to.data_type(), columns.row as usize, &|| name.into())
-        })
+        let root: ArrayRef = Arc::new(StructArray::from(columns.chunk.batch.clone()));
+        let to = Arrow::Struct(written.fields().clone());
+        unfit_at(&root, &self.own, &to, columns.row as usize, &String::new)
     }
 
     /// Whether `columns` were cut to this schema, so they can be written by a writer opened on it.
@@ -962,8 +957,21 @@ fn unfit_at(array: &ArrayRef, node: &Node, to: &Arrow, i: usize, path: &dyn Fn()
     }
     match (&node.kind, to) {
         (Kind::Struct(s), Arrow::Struct(fields)) => (s.fields.iter().zip(fields)).find_map(|((name, node), to)| {
-            let child = array.as_struct().column_by_name(name)?;
-            unfit_at(child, node, to.data_type(), i, &|| at(&path(), name))
+            let parent = array.as_struct();
+            let path = || at(&path(), name);
+            match (parent.column_by_name(name), to.data_type()) {
+                (Some(child), to) => unfit_at(child, node, to, i, &path),
+                // Under `each`, a key's value is in its struct's other keys until the file is written (`expanded`).
+                (None, Arrow::Map(entries, _)) => {
+                    let keys = parent.column_by_name(OTHER_KEYS)?.as_string::<i32>();
+                    let keys = RowKeys::parse(keys.is_valid(i).then(|| keys.value(i))?)?;
+                    // A key that holds null takes the column's default, as a row that lacks it does.
+                    let value =
+                        variant::member(keys.get(), name).filter(|v| !matches!(variant::read(*v), Value::Null))?;
+                    map_unfit(value, entries, &path)
+                }
+                (None, _) => None,
+            }
         }),
         (Kind::List(element, _), Arrow::List(to)) => {
             let list = array.as_list::<i32>();
@@ -974,7 +982,7 @@ fn unfit_at(array: &ArrayRef, node: &Node, to: &Arrow, i: usize, path: &dyn Fn()
         }
         // A map takes the other keys only when its values are strings, which hold any text, so no row is refused.
         (Kind::Text, Arrow::Map(..)) => None,
-        (_, Arrow::Map(entries, _)) => map_unfit(node, array, i, entries, path),
+        (_, Arrow::Map(entries, _)) => map_unfit(map_object(node, array, i).get(), entries, path),
         _ if array.data_type() == to => None,
         _ => misfit(array, i, to).map(|why| format!("{} {why}", path())),
     }
@@ -1124,17 +1132,16 @@ fn map_value(entries: &Field) -> &Field {
     &fields[1]
 }
 
-/// Returns why value `i` of `array`, cut to `node`, cannot be held by a map column of `entries`, naming the value by
-/// `path`: it is no object, or a member is one the map's values cannot hold. `None` when it can be held.
-fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
-    let object = map_object(node, array, i);
-    if !variant::is_object(object.get()) {
+/// Returns why `object`, a row's value as a variant (`map_object`), cannot be held by a map column of `entries`, naming
+/// the value by `path`: it is no object, or a member is one the map's values cannot hold. `None` when it can be held.
+fn map_unfit(object: Encoded<'_>, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
+    if !variant::is_object(object) {
         let mut doc = Vec::new();
-        json::write_variant(object.get(), &mut doc);
+        json::write_variant(object, &mut doc);
         let text = String::from_utf8_lossy(&doc);
         return Some(format!("{} is {text}: a map column takes an object", path()));
     }
-    let members = map_members(object.get());
+    let members = map_members(object);
     let values: Vec<Option<Encoded<'_>>> = members.iter().map(|(_, v)| Some(*v)).collect();
     let (_, unfit) = map_values(&values, map_value(entries));
     let (e, why) = unfit.first()?;
@@ -2707,6 +2714,44 @@ mod tests {
         (map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize)
             .map(|e| (keys.value(e).to_string(), value(map.values(), e)))
             .collect()
+    }
+
+    /// Under `each`, a key's value is in its struct's other keys until the file is written, and a map column of that
+    /// key checks it there: a row whose key is no object is unfit, one that lacks it or holds null is not, and an object
+    /// is written as the map's entries.
+    #[test]
+    fn a_map_column_checks_a_key_in_the_other_keys() {
+        use arrow_array::cast::AsArray;
+        let record = st(&[("a", DataType::Str)], true);
+        let widened = st(&[("a", DataType::Str), ("m", DataType::Variant)], true);
+        let schema = Schema::new(&record).unwrap();
+        let keys = StringArray::from(vec![r#"{"m":7}"#, r#"{"m":{"k":"v"}}"#, "{}", r#"{"m":null}"#]);
+        let batch = RecordBatch::try_new(
+            schema.arrow().clone(),
+            vec![Arc::new(StringArray::from(vec!["x"; 4])), Arc::new(keys)],
+        )
+        .unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| Columns {
+            chunk: chunk.clone(),
+            row,
+        };
+        let value = Field::new("value", Arrow::Utf8, true);
+        let written = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", Arrow::Utf8, true),
+            Field::new("m", map_of(value), true),
+        ]));
+        let each = schema.with_keys(&widened).unwrap().with_written(written);
+        assert_eq!(
+            each.unfit(&row(0)).as_deref(),
+            Some("m is 7: a map column takes an object")
+        );
+        assert_eq!(each.unfit(&row(1)), None);
+        assert_eq!(each.unfit(&row(2)), None);
+        assert_eq!(each.unfit(&row(3)), None);
+        let batch = written_file(&each, &row(1));
+        let text = |v: &ArrayRef, e: usize| v.as_string::<i32>().value(e).to_string();
+        assert_eq!(entries(batch.column(1), 0, text), [("k".to_string(), "v".to_string())]);
     }
 
     /// A duration is held as its microseconds, so a map of longs takes it as a long column does.
