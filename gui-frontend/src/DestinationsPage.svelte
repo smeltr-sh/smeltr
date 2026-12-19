@@ -125,11 +125,7 @@
   }
 </script>
 
-{#if editor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if editor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && !editor.loading && !editor.loadFailed}
   <JsonEditPage
     title="Edit JSON — Destinations"
     initialText={JSON.stringify(destinations, null, 2)}
@@ -138,140 +134,144 @@
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Destinations" />
+    {#if editor.loading}
+      <p class="dim">Loading…</p>
+    {:else if !editor.loadFailed}
+      <PageHeader title="Destinations" />
 
-    <div class="form">
-      <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
+      <div class="form">
+        <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
 
-      {#if editor.moved}
-        <HeldEdit
-          what="destinations"
-          rows={editor.moved.rows}
-          onrestore={() => editor.restoreHeld()}
-          ondiscard={() => editor.dropHeld()}
-        />
-      {/if}
+        {#if editor.moved}
+          <HeldEdit
+            what="destinations"
+            rows={editor.moved.rows}
+            onrestore={() => editor.restoreHeld()}
+            ondiscard={() => editor.dropHeld()}
+          />
+        {/if}
 
-      {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => editor.save()}
-        />
-      {/if}
+        {#if editor.conflict}
+          <SaveConflictPanel
+            conflict={editor.conflict}
+            onDiscard={() => location.reload()}
+            onRetry={() => editor.save()}
+          />
+        {/if}
 
-      <ObjectList
-        items={destinations}
-        shared={sharedDestinations}
-        noun="destination"
-        {validation}
-        idOf={(d) => d.id}
-        typeOf={(d) => d.type}
-        typeLabel={(t) => typeLabel(t as DestinationDto['type'])}
-        columns={[
-          { key: 'writes', label: 'writes to', value: writes },
-          { key: 'at', label: 'at', value: at },
-          // Only where some row has one: a column empty all the way down is room the others need.
-          ...(destinations.some((d) => overrideCount(d.exceptions) > 0)
-            ? [
-                {
-                  key: 'exceptions',
-                  label: 'exceptions',
-                  value: (d: DestinationDto) => overrideCount(d.exceptions) || null,
-                  width: '7rem',
-                },
-              ]
-            : []),
-        ]}
-        anchor={(d) => `destination-${encodeURIComponent(d.id)}`}
-        {highlight}
-        {only}
-        onduplicate={(d) => (adding = { from: d })}
-        empty="No destinations yet."
-      >
-        {#snippet toolbar()}
-          <button type="button" class="primary" onclick={() => (adding = {})}
-            >+ Add destination</button
-          >
-        {/snippet}
-        {#snippet extra()}
-          <button type="button" onclick={() => (location.hash = '#/build/destinations/json')}
-            >Edit JSON&hellip;</button
-          >
-        {/snippet}
-        {#snippet body(destination)}
-          <Connections kind="destination" id={destination.id} />
-          <div class="pair">
-            <Field required field="id" label="id">
-              <input type="text" bind:value={destination.id} />
-            </Field>
-            <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
-          </div>
-          <DestinationFields {destination} {kafka} />
-          <ExceptionsFold
-            bind:value={destination.exceptions}
-            name={destination.id}
-            rows={['Refused']}
-            beneath={lay(BUILT_IN, group)}
-            targets={all.map((x) => x.id).filter((x) => x !== destination.id)}
-          >
-            {#snippet help()}What happens to a record this destination refuses.{/snippet}
-          </ExceptionsFold>
-        {/snippet}
-        {#snippet rowActions(destination, i)}
-          {#if captureGroup}{@render captureButton(destination.id, captureGroup)}{/if}
-          {#if areas.length > 1}
-            <button
-              type="button"
-              class="pick"
-              onclick={() => (moving = { part: 'destination', id: destination.id })}
-              >Move to&hellip;</button
+        <ObjectList
+          items={destinations}
+          shared={sharedDestinations}
+          noun="destination"
+          {validation}
+          idOf={(d) => d.id}
+          typeOf={(d) => d.type}
+          typeLabel={(t) => typeLabel(t as DestinationDto['type'])}
+          columns={[
+            { key: 'writes', label: 'writes to', value: writes },
+            { key: 'at', label: 'at', value: at },
+            // Only where some row has one: a column empty all the way down is room the others need.
+            ...(destinations.some((d) => overrideCount(d.exceptions) > 0)
+              ? [
+                  {
+                    key: 'exceptions',
+                    label: 'exceptions',
+                    value: (d: DestinationDto) => overrideCount(d.exceptions) || null,
+                    width: '7rem',
+                  },
+                ]
+              : []),
+          ]}
+          anchor={(d) => `destination-${encodeURIComponent(d.id)}`}
+          {highlight}
+          {only}
+          onduplicate={(d) => (adding = { from: d })}
+          empty="No destinations yet."
+        >
+          {#snippet toolbar()}
+            <button type="button" class="primary" onclick={() => (adding = {})}
+              >+ Add destination</button
             >
-          {/if}
-          <button type="button" class="pick remove" onclick={() => removeDestination(i)}
-            >Remove</button
-          >
-        {/snippet}
-        {#snippet sharedActions(destination)}
-          {@render captureButton(destination.id, SHARED_SCOPE)}
-          <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
-               write from here carries the new one. -->
-          <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
-            >Edit in shared/</button
-          >
-        {/snippet}
-      </ObjectList>
+          {/snippet}
+          {#snippet extra()}
+            <button type="button" onclick={() => (location.hash = '#/build/destinations/json')}
+              >Edit JSON&hellip;</button
+            >
+          {/snippet}
+          {#snippet body(destination)}
+            <Connections kind="destination" id={destination.id} />
+            <div class="pair">
+              <Field required field="id" label="id">
+                <input type="text" bind:value={destination.id} />
+              </Field>
+              <Field label="type"><span class="fixed">{typeLabel(destination.type)}</span></Field>
+            </div>
+            <DestinationFields {destination} {kafka} />
+            <ExceptionsFold
+              bind:value={destination.exceptions}
+              name={destination.id}
+              rows={['Refused']}
+              beneath={lay(BUILT_IN, group)}
+              targets={all.map((x) => x.id).filter((x) => x !== destination.id)}
+            >
+              {#snippet help()}What happens to a record this destination refuses.{/snippet}
+            </ExceptionsFold>
+          {/snippet}
+          {#snippet rowActions(destination, i)}
+            {#if captureGroup}{@render captureButton(destination.id, captureGroup)}{/if}
+            {#if areas.length > 1}
+              <button
+                type="button"
+                class="pick"
+                onclick={() => (moving = { part: 'destination', id: destination.id })}
+                >Move to&hellip;</button
+              >
+            {/if}
+            <button type="button" class="pick remove" onclick={() => removeDestination(i)}
+              >Remove</button
+            >
+          {/snippet}
+          {#snippet sharedActions(destination)}
+            {@render captureButton(destination.id, SHARED_SCOPE)}
+            <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
+                 write from here carries the new one. -->
+            <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
+              >Edit in shared/</button
+            >
+          {/snippet}
+        </ObjectList>
 
-      <NewDestination
-        open={adding !== null}
-        from={adding?.from}
-        unavailable={unavailable()}
-        {kafka}
-        onadd={add}
-        oncancel={() => (adding = null)}
-      />
-      <MoveDialog
-        bind:moving
-        bind:areas
-        dirty={editor.isDirty}
-        readAt={editor.readAtCommit}
-        onmoved={() => void editor.load()}
-      />
-
-      {#if capturing !== null && captureGroup}
-        <CaptureFlow
-          target={{ kind: 'destination', ...capturing, group: captureGroup }}
-          oncancel={() => (capturing = null)}
+        <NewDestination
+          open={adding !== null}
+          from={adding?.from}
+          unavailable={unavailable()}
+          {kafka}
+          onadd={add}
+          oncancel={() => (adding = null)}
         />
-      {/if}
-      <SaveBar
-        dirty={editor.isDirty}
-        saving={editor.saving}
-        {refusals}
-        onsave={() => void editor.save()}
-        ondiscard={() => editor.discard()}
-      />
-    </div>
+        <MoveDialog
+          bind:moving
+          bind:areas
+          dirty={editor.isDirty}
+          readAt={editor.readAtCommit}
+          onmoved={() => void editor.load()}
+        />
+
+        {#if capturing !== null && captureGroup}
+          <CaptureFlow
+            target={{ kind: 'destination', ...capturing, group: captureGroup }}
+            oncancel={() => (capturing = null)}
+          />
+        {/if}
+        <SaveBar
+          dirty={editor.isDirty}
+          saving={editor.saving}
+          {refusals}
+          onsave={() => void editor.save()}
+          ondiscard={() => editor.discard()}
+        />
+      </div>
+    {/if}
   </SectionShell>
 {/if}
 

@@ -123,11 +123,7 @@
   let total = $derived(patterns.length + sharedPatterns.length + builtins.length);
 </script>
 
-{#if editor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if editor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && !editor.loading && !editor.loadFailed}
   <JsonEditPage
     title="Edit JSON — Grok patterns"
     initialText={JSON.stringify(patterns, null, 2)}
@@ -136,182 +132,186 @@
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Grok patterns">
-      {#snippet help()}
-        A named pattern any grok step in {inShared ? 'any worker group' : 'this group'} can use as
-        <code>%{'{'}NAME{'}'}</code>.
-      {/snippet}
-    </PageHeader>
-    <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/grok" ariaLabel="Resources" />
+    {#if editor.loading}
+      <p class="dim">Loading…</p>
+    {:else if !editor.loadFailed}
+      <PageHeader title="Grok patterns">
+        {#snippet help()}
+          A named pattern any grok step in {inShared ? 'any worker group' : 'this group'} can use as
+          <code>%{'{'}NAME{'}'}</code>.
+        {/snippet}
+      </PageHeader>
+      <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/grok" ariaLabel="Resources" />
 
-    <div>
-      <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
+      <div>
+        <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
 
-      {#if editor.moved}
-        <HeldEdit
-          what="grok patterns"
-          rows={editor.moved.rows}
-          onrestore={() => editor.restoreHeld()}
-          ondiscard={() => editor.dropHeld()}
-        />
-      {/if}
-
-      {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => editor.save()}
-        />
-      {/if}
-
-      <OnlyNotice {narrowing} ids={[...patterns, ...sharedPatterns].map((p) => p.id)} />
-
-      <div class="toolbar">
-        <SearchBox
-          bind:query={q}
-          placeholder="Search {count(total, 'pattern')}"
-          label="Search patterns"
-        />
-        <span class="grow"></span>
-        {#if !readOnly}
-          <button type="button" class="primary" onclick={add}>+ Add pattern</button>
-          <button type="button" onclick={() => (location.hash = '#/build/grok/json')}>
-            Edit JSON&hellip;
-          </button>
+        {#if editor.moved}
+          <HeldEdit
+            what="grok patterns"
+            rows={editor.moved.rows}
+            onrestore={() => editor.restoreHeld()}
+            ondiscard={() => editor.dropHeld()}
+          />
         {/if}
-      </div>
 
-      <table class="readings">
-        <thead>
-          <tr>
-            <th class="name">Name</th>
-            <th>Pattern</th>
-            <!-- Names a column whose head would otherwise be an empty cell. -->
-            <th class="act"><span class="visually-hidden">Remove</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#if sharedPatterns.length > 0}
-            <tr class="bandrow"
-              ><td class="whole" colspan="3">from shared/ &mdash; every group may name these</td
-              ></tr
-            >
-            {#each sharedPatterns as p (p.id)}
-              {#if shown(p.id, p.pattern)}
-                <tr class="fixed fromshared">
-                  <td class="name mono"
-                    ><span class="shared-dot" title="from shared/"></span>{p.id}</td
-                  >
-                  <td class="mono">{p.pattern}</td>
-                  <td class="act">
-                    <EditInShared hash="#/build/grok" />
+        {#if editor.conflict}
+          <SaveConflictPanel
+            conflict={editor.conflict}
+            onDiscard={() => location.reload()}
+            onRetry={() => editor.save()}
+          />
+        {/if}
+
+        <OnlyNotice {narrowing} ids={[...patterns, ...sharedPatterns].map((p) => p.id)} />
+
+        <div class="toolbar">
+          <SearchBox
+            bind:query={q}
+            placeholder="Search {count(total, 'pattern')}"
+            label="Search patterns"
+          />
+          <span class="grow"></span>
+          {#if !readOnly}
+            <button type="button" class="primary" onclick={add}>+ Add pattern</button>
+            <button type="button" onclick={() => (location.hash = '#/build/grok/json')}>
+              Edit JSON&hellip;
+            </button>
+          {/if}
+        </div>
+
+        <table class="readings">
+          <thead>
+            <tr>
+              <th class="name">Name</th>
+              <th>Pattern</th>
+              <!-- Names a column whose head would otherwise be an empty cell. -->
+              <th class="act"><span class="visually-hidden">Remove</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#if sharedPatterns.length > 0}
+              <tr class="bandrow"
+                ><td class="whole" colspan="3">from shared/ &mdash; every group may name these</td
+                ></tr
+              >
+              {#each sharedPatterns as p (p.id)}
+                {#if shown(p.id, p.pattern)}
+                  <tr class="fixed fromshared">
+                    <td class="name mono"
+                      ><span class="shared-dot" title="from shared/"></span>{p.id}</td
+                    >
+                    <td class="mono">{p.pattern}</td>
+                    <td class="act">
+                      <EditInShared hash="#/build/grok" />
+                    </td>
+                  </tr>
+                {/if}
+              {/each}
+              <tr class="bandrow"><td class="whole" colspan="3">this group</td></tr>
+            {/if}
+
+            {#each patterns as p, n (n)}
+              <ValidationItem
+                id={p.id}
+                open={() => {
+                  q = '';
+                  narrowing.widen();
+                }}
+              >
+                <tr hidden={ownShown[n] === false} onfocusin={() => (focused = p)}>
+                  <td class="name">
+                    <Field
+                      required
+                      bare
+                      field="id"
+                      label="name"
+                      error={grokNameProblem(p.id, taken(n))}
+                    >
+                      <input type="text" placeholder="NAME" bind:value={p.id} />
+                    </Field>
                   </td>
+                  <td>
+                    <Field required bare field="pattern" label="pattern">
+                      <ValidatedField
+                        ariaLabel={(p.id || 'unnamed') + ' pattern'}
+                        placeholder={'%{WORD:vendor},%{GREEDYDATA:rest}'}
+                        bind:value={p.pattern}
+                        autocomplete="grok"
+                        grokNamed={sharedGrokSuggestions(others(n))}
+                        wrap
+                      />
+                    </Field>
+                  </td>
+                  <td class="act">
+                    {#if !readOnly}
+                      <RowMenu label="More actions for {p.id || 'unnamed'}">
+                        {#if areas.length > 1 && p.id}
+                          <button
+                            type="button"
+                            class="pick"
+                            onclick={() => (moving = { part: 'grokPattern', id: p.id })}
+                            >Move to&hellip;</button
+                          >
+                        {/if}
+                        <button
+                          type="button"
+                          class="pick remove"
+                          onclick={() => patterns.splice(n, 1)}>Remove</button
+                        >
+                      </RowMenu>
+                    {/if}
+                  </td>
+                </tr>
+                {#if ownShown[n] !== false && p.id && (focused === p || (narrowing.ids?.length === 1 && narrowing.ids[0] === p.id))}
+                  <tr class="connections">
+                    <td colspan="3"><Connections kind="grokPattern" id={p.id} /></td>
+                  </tr>
+                {/if}
+              </ValidationItem>
+            {/each}
+            {#if patterns.length === 0}
+              <tr
+                ><td colspan="3" class="dim">
+                  {inShared
+                    ? 'No shared grok patterns yet.'
+                    : "No grok patterns of this group's own yet."}
+                </td></tr
+              >
+            {/if}
+
+            {#if !narrowing.ids}<tr class="bandrow"><td class="whole" colspan="3">built-in</td></tr
+              >{/if}
+            {#each builtins as b (b.id)}
+              {#if shown(b.id, b.pattern)}
+                <tr class="fixed" title={b.about}>
+                  <td class="name mono">{b.id}</td>
+                  {#if b.pattern}
+                    <td class="mono tokens">{@html highlightGrok(b.pattern)}</td>
+                  {:else}
+                    <td class="dim">{b.about}</td>
+                  {/if}
+                  <td class="act"></td>
                 </tr>
               {/if}
             {/each}
-            <tr class="bandrow"><td class="whole" colspan="3">this group</td></tr>
-          {/if}
-
-          {#each patterns as p, n (n)}
-            <ValidationItem
-              id={p.id}
-              open={() => {
-                q = '';
-                narrowing.widen();
-              }}
-            >
-              <tr hidden={ownShown[n] === false} onfocusin={() => (focused = p)}>
-                <td class="name">
-                  <Field
-                    required
-                    bare
-                    field="id"
-                    label="name"
-                    error={grokNameProblem(p.id, taken(n))}
-                  >
-                    <input type="text" placeholder="NAME" bind:value={p.id} />
-                  </Field>
-                </td>
-                <td>
-                  <Field required bare field="pattern" label="pattern">
-                    <ValidatedField
-                      ariaLabel={(p.id || 'unnamed') + ' pattern'}
-                      placeholder={'%{WORD:vendor},%{GREEDYDATA:rest}'}
-                      bind:value={p.pattern}
-                      autocomplete="grok"
-                      grokNamed={sharedGrokSuggestions(others(n))}
-                      wrap
-                    />
-                  </Field>
-                </td>
-                <td class="act">
-                  {#if !readOnly}
-                    <RowMenu label="More actions for {p.id || 'unnamed'}">
-                      {#if areas.length > 1 && p.id}
-                        <button
-                          type="button"
-                          class="pick"
-                          onclick={() => (moving = { part: 'grokPattern', id: p.id })}
-                          >Move to&hellip;</button
-                        >
-                      {/if}
-                      <button
-                        type="button"
-                        class="pick remove"
-                        onclick={() => patterns.splice(n, 1)}>Remove</button
-                      >
-                    </RowMenu>
-                  {/if}
-                </td>
-              </tr>
-              {#if ownShown[n] !== false && p.id && (focused === p || (narrowing.ids?.length === 1 && narrowing.ids[0] === p.id))}
-                <tr class="connections">
-                  <td colspan="3"><Connections kind="grokPattern" id={p.id} /></td>
-                </tr>
-              {/if}
-            </ValidationItem>
-          {/each}
-          {#if patterns.length === 0}
-            <tr
-              ><td colspan="3" class="dim">
-                {inShared
-                  ? 'No shared grok patterns yet.'
-                  : "No grok patterns of this group's own yet."}
-              </td></tr
-            >
-          {/if}
-
-          {#if !narrowing.ids}<tr class="bandrow"><td class="whole" colspan="3">built-in</td></tr
-            >{/if}
-          {#each builtins as b (b.id)}
-            {#if shown(b.id, b.pattern)}
-              <tr class="fixed" title={b.about}>
-                <td class="name mono">{b.id}</td>
-                {#if b.pattern}
-                  <td class="mono tokens">{@html highlightGrok(b.pattern)}</td>
-                {:else}
-                  <td class="dim">{b.about}</td>
-                {/if}
-                <td class="act"></td>
-              </tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
-      <MoveDialog
-        bind:moving
-        bind:areas
-        dirty={editor.isDirty}
-        readAt={editor.readAtCommit}
-        onmoved={() => void editor.load()}
-      />
-      <SaveBar
-        dirty={editor.isDirty}
-        saving={editor.saving}
-        onsave={() => void editor.save()}
-        ondiscard={() => editor.discard()}
-      />
-    </div>
+          </tbody>
+        </table>
+        <MoveDialog
+          bind:moving
+          bind:areas
+          dirty={editor.isDirty}
+          readAt={editor.readAtCommit}
+          onmoved={() => void editor.load()}
+        />
+        <SaveBar
+          dirty={editor.isDirty}
+          saving={editor.saving}
+          onsave={() => void editor.save()}
+          ondiscard={() => editor.discard()}
+        />
+      </div>
+    {/if}
   </SectionShell>
 {/if}
 

@@ -5584,3 +5584,29 @@ test('the end of a page is one a person scrolls out from under the Save bar', as
   const bar = (await admin.locator('.save-bar').boundingBox())!;
   expect(last.y + last.height).toBeLessThanOrEqual(bar.y);
 });
+
+// The scope chip is the page's: a page keeps one shell while it loads and once it has, so the chip's menu opened
+// during the load is still open, and still picks, after it.
+test('the scope menu opened while a page loads still picks once it has loaded', async ({
+  admin,
+  leader,
+}) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await admin.route('**/api/areas/shared?*', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByText('Loading…')).toBeVisible();
+  await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
+  const option = admin.getByRole('button', { name: /^default\b/ });
+  await expect(option).toBeVisible();
+  release();
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await expect(option).toBeVisible();
+  await option.click();
+  await expect(
+    admin.getByRole('button', { name: 'Worker group default', exact: true }),
+  ).toBeVisible();
+});

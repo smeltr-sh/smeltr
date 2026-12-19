@@ -125,11 +125,7 @@
   }
 </script>
 
-{#if editor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if editor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && !editor.loading && !editor.loadFailed}
   <JsonEditPage
     title="Edit JSON — Sources"
     initialText={JSON.stringify(sources, null, 2)}
@@ -138,143 +134,149 @@
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Sources" />
+    {#if editor.loading}
+      <p class="dim">Loading…</p>
+    {:else if !editor.loadFailed}
+      <PageHeader title="Sources" />
 
-    <div class="form">
-      <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
+      <div class="form">
+        <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
 
-      {#if editor.moved}
-        <HeldEdit
-          what="sources"
-          rows={editor.moved.rows}
-          onrestore={() => editor.restoreHeld()}
-          ondiscard={() => editor.dropHeld()}
-        />
-      {/if}
-
-      {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => editor.save()}
-        />
-      {/if}
-
-      <ObjectList
-        items={sources}
-        shared={sharedSources}
-        noun="source"
-        {validation}
-        idOf={(s) => s.id}
-        {typeOf}
-        typeLabel={(t) => typeLabel(t as SourceType)}
-        columns={[
-          { key: 'reads', label: 'reads', value: reads },
-          {
-            key: 'from',
-            label: 'from',
-            value: (s) =>
-              s.type === 'kafka'
-                ? s.brokers
-                : s.type === 'eventHubs'
-                  ? s.namespace
-                  : s.type === 'sftp'
-                    ? s.host
-                    : s.type === 'oktaLogs'
-                      ? s.org
-                      : isSql(s)
-                        ? s.host
-                        : '',
-          },
-          {
-            key: 'worker',
-            label: 'worker',
-            // Readings carry no source type, so a source that took a single-worker source's id is shown none of its
-            // holder.
-            value: (s) =>
-              SOURCE_KIND[s.type] === 'pullOne'
-                ? holdings(readings.get(s.id) ?? [], currentScope() === SHARED_SCOPE)
-                : '',
-          },
-        ]}
-        anchor={(s) => `source-${encodeURIComponent(s.id)}`}
-        {highlight}
-        {only}
-        onduplicate={(s) => (adding = { from: s })}
-        empty="No sources yet."
-      >
-        {#snippet toolbar()}
-          <button type="button" class="primary" onclick={() => (adding = {})}>+ Add source</button>
-        {/snippet}
-        {#snippet extra()}
-          <button type="button" onclick={() => (location.hash = '#/build/sources/json')}
-            >Edit JSON&hellip;</button
-          >
-        {/snippet}
-        {#snippet body(source)}
-          <Connections kind="source" id={source.id} />
-          <div class="pair">
-            <Field required field="id" label="id">
-              <input type="text" bind:value={source.id} />
-            </Field>
-            <Field label="type"><span class="fixed">{typeLabel(typeOf(source))}</span></Field>
-          </div>
-          <SourceFields
-            {source}
-            {kafka}
-            {startMoves}
-            readAt={editor.readAtCommit}
-            onsaved={(commit) => (editor.readAtCommit = commit)}
+        {#if editor.moved}
+          <HeldEdit
+            what="sources"
+            rows={editor.moved.rows}
+            onrestore={() => editor.restoreHeld()}
+            ondiscard={() => editor.dropHeld()}
           />
-        {/snippet}
-        {#snippet rowActions(source, i)}
-          {#if areas.length > 1}
-            <button
-              type="button"
-              class="pick"
-              onclick={() =>
-                (moving = {
-                  part: 'source',
-                  id: source.id,
-                  pullOne: SOURCE_KIND[source.type] === 'pullOne',
-                })}>Move to&hellip;</button
-            >
-          {/if}
-          <button type="button" class="pick remove" onclick={() => removeSource(i)}>Remove</button>
-        {/snippet}
-        {#snippet sharedActions()}
-          <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
-               write from here carries the new one. -->
-          <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
-            >Edit in shared/</button
-          >
-        {/snippet}
-      </ObjectList>
+        {/if}
 
-      <NewSource
-        open={adding !== null}
-        from={adding?.from}
-        unavailable={unavailable()}
-        {kafka}
-        readAt={editor.readAtCommit}
-        onsaved={(commit) => (editor.readAtCommit = commit)}
-        onadd={add}
-        oncancel={() => (adding = null)}
-      />
-      <MoveDialog
-        bind:moving
-        bind:areas
-        dirty={editor.isDirty}
-        readAt={editor.readAtCommit}
-        onmoved={() => void editor.load()}
-      />
-      <SaveBar
-        dirty={editor.isDirty}
-        saving={editor.saving}
-        onsave={() => void editor.save()}
-        ondiscard={() => editor.discard()}
-      />
-    </div>
+        {#if editor.conflict}
+          <SaveConflictPanel
+            conflict={editor.conflict}
+            onDiscard={() => location.reload()}
+            onRetry={() => editor.save()}
+          />
+        {/if}
+
+        <ObjectList
+          items={sources}
+          shared={sharedSources}
+          noun="source"
+          {validation}
+          idOf={(s) => s.id}
+          {typeOf}
+          typeLabel={(t) => typeLabel(t as SourceType)}
+          columns={[
+            { key: 'reads', label: 'reads', value: reads },
+            {
+              key: 'from',
+              label: 'from',
+              value: (s) =>
+                s.type === 'kafka'
+                  ? s.brokers
+                  : s.type === 'eventHubs'
+                    ? s.namespace
+                    : s.type === 'sftp'
+                      ? s.host
+                      : s.type === 'oktaLogs'
+                        ? s.org
+                        : isSql(s)
+                          ? s.host
+                          : '',
+            },
+            {
+              key: 'worker',
+              label: 'worker',
+              // Readings carry no source type, so a source that took a single-worker source's id is shown none of its
+              // holder.
+              value: (s) =>
+                SOURCE_KIND[s.type] === 'pullOne'
+                  ? holdings(readings.get(s.id) ?? [], currentScope() === SHARED_SCOPE)
+                  : '',
+            },
+          ]}
+          anchor={(s) => `source-${encodeURIComponent(s.id)}`}
+          {highlight}
+          {only}
+          onduplicate={(s) => (adding = { from: s })}
+          empty="No sources yet."
+        >
+          {#snippet toolbar()}
+            <button type="button" class="primary" onclick={() => (adding = {})}>+ Add source</button
+            >
+          {/snippet}
+          {#snippet extra()}
+            <button type="button" onclick={() => (location.hash = '#/build/sources/json')}
+              >Edit JSON&hellip;</button
+            >
+          {/snippet}
+          {#snippet body(source)}
+            <Connections kind="source" id={source.id} />
+            <div class="pair">
+              <Field required field="id" label="id">
+                <input type="text" bind:value={source.id} />
+              </Field>
+              <Field label="type"><span class="fixed">{typeLabel(typeOf(source))}</span></Field>
+            </div>
+            <SourceFields
+              {source}
+              {kafka}
+              {startMoves}
+              readAt={editor.readAtCommit}
+              onsaved={(commit) => (editor.readAtCommit = commit)}
+            />
+          {/snippet}
+          {#snippet rowActions(source, i)}
+            {#if areas.length > 1}
+              <button
+                type="button"
+                class="pick"
+                onclick={() =>
+                  (moving = {
+                    part: 'source',
+                    id: source.id,
+                    pullOne: SOURCE_KIND[source.type] === 'pullOne',
+                  })}>Move to&hellip;</button
+              >
+            {/if}
+            <button type="button" class="pick remove" onclick={() => removeSource(i)}>Remove</button
+            >
+          {/snippet}
+          {#snippet sharedActions()}
+            <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
+                 write from here carries the new one. -->
+            <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
+              >Edit in shared/</button
+            >
+          {/snippet}
+        </ObjectList>
+
+        <NewSource
+          open={adding !== null}
+          from={adding?.from}
+          unavailable={unavailable()}
+          {kafka}
+          readAt={editor.readAtCommit}
+          onsaved={(commit) => (editor.readAtCommit = commit)}
+          onadd={add}
+          oncancel={() => (adding = null)}
+        />
+        <MoveDialog
+          bind:moving
+          bind:areas
+          dirty={editor.isDirty}
+          readAt={editor.readAtCommit}
+          onmoved={() => void editor.load()}
+        />
+        <SaveBar
+          dirty={editor.isDirty}
+          saving={editor.saving}
+          onsave={() => void editor.save()}
+          ondiscard={() => editor.discard()}
+        />
+      </div>
+    {/if}
   </SectionShell>
 {/if}
 
