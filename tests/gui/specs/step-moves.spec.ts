@@ -192,6 +192,22 @@ for (const id of ['b', 'a', 'd', 't2', 'e1', 'i', 'j']) {
   });
 }
 
+test('settling after a drop waits for the preview the drop asks for, however long the page was quiet', async ({
+  admin: page,
+  api,
+  leader,
+}) => {
+  // Settled, so the page has been quiet for longer than settling asks before the drop starts the preview's delay.
+  await arrange(page, api, leader);
+  let previews = 0;
+  page.on('response', (r) => {
+    if (new URL(r.url()).pathname.endsWith('/preview/pipeline')) previews++;
+  });
+  await drag(page, 'a', () => gapPoint(page, { owner: null }, 4));
+  await settled(page);
+  expect(previews).toBeGreaterThan(0);
+});
+
 test('a press that moves before it is held, or a drag Esc ends, moves nothing', async ({
   admin: page,
   api,

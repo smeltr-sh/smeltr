@@ -13,6 +13,10 @@
           {
             "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
             "prs": [1586]
+          },
+          {
+            "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
+            "prs": [1592]
           }
         ]
       },
@@ -63,6 +67,10 @@
           {
             "text": "An Iceberg destination now writes to a table's `uuid` and `fixed` columns. A `uuid` column takes a string that spells a UUID with hyphens, such as `f79c3e09-677c-4bbd-a479-3f349cb785e7`. A `fixed` column takes bytes of its length. A row whose value does not fit is refused. The table may be partitioned by such a column, by identity or by `bucket`. Before, the destination refused to start when the record wrote such a column or the table was partitioned by one.",
             "prs": [1587]
+          },
+          {
+            "text": "Iceberg and Delta destinations now write to a table's map columns that have string keys. Such a column takes a struct or a variant, with one entry for each of its fields that holds a value. A map of strings holds each value as its JSON text, with a string's own quotes left off. A map of any other type reads each value as a field of that type does. A row whose value is not an object, or holds a value the map can't hold, is refused. Before, the destination refused to start when the record wrote such a column.",
+            "prs": [1592]
           }
         ]
       },

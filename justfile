@@ -394,9 +394,9 @@ stable: need-rust
 # so at one per CPU a quarter of the machine sits idle. just has no arithmetic, so each shell doubles it.
 test_threads := if os_family() == "windows" { `set /a %NUMBER_OF_PROCESSORS% * 2` } else { `echo $(( $(getconf _NPROCESSORS_ONLN) * 2 ))` }
 
-# The profiling suites `Cargo.toml` marks `test = false`: `measure` runs
+# The profiling suites `Cargo.toml` marks `test = false`: their own recipes run
 # them, so the check builds none of them, but clippy still reads them.
-profiling := "--test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile"
+profiling := "--test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile --test thread-scaling --test connector-speed"
 
 # Clippy builds into a `target/` of its own, inside the one every checkout shares, so it runs
 # beside the test build rather than queue on that build's lock: a minute off `check-all`, for

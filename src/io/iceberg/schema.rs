@@ -1,14 +1,16 @@
 //! The table's schema from the route's record.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a string column, a variant a string, a time `timestamptz`. Every column is optional, since
-//! every Parquet column the writer writes is.
+//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamptz`. Every
+//! column is optional, since every Parquet column the writer writes is.
 //!
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
 //! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`), or a string or bytes it holds as a `uuid`
-//! or a `fixed`, as `parquet::narrows` says, is written as that type. An `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
-//! column in the table. A column the table has and the record lacks is written with its write default, or null
+//! or a `fixed`, as `parquet::narrows` says, is written as that type. A map column of string keys takes a struct, a
+//! variant or the other keys, each member an entry (`table::fills_map`). An `unknown` column takes the field's type; a
+//! field it holds as another type is refused, and the user renames the field in the pipeline or the column in the
+//! table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
 use std::sync::Arc;
@@ -27,8 +29,8 @@ use parquet::basic::LogicalType;
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
-use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group, written_type};
-use crate::io::table::{Kind, parse_date, parse_timestamp, uuid_bytes};
+use crate::io::parquet::{WriteDefault, at, columns, narrows, other_keys_columns, variant_group, written_type};
+use crate::io::table::{Kind, fills_map, parse_date, parse_timestamp, uuid_bytes};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -63,6 +65,7 @@ pub(crate) fn table_schema(
             "the record is of type {record}, and a table's schema is a struct"
         ));
     };
+    let other_keys_columns = other_keys_columns(record, other_keys);
     let record = written_type(record, other_keys)?;
     let DataType::Struct(fields, _) = &record else {
         unreachable!("`written_type` keeps a struct a struct")
@@ -73,10 +76,11 @@ pub(crate) fn table_schema(
             let mut ids = Ids {
                 last: 0,
                 version,
+                other_keys_columns,
                 added: Vec::new(),
                 typed: Vec::new(),
             };
-            let fields = ids.fresh_fields(&columns);
+            let fields = ids.fresh_fields(&columns, "");
             Ok(Evolution {
                 schema: Schema {
                     kind: StructTag,
@@ -93,6 +97,7 @@ pub(crate) fn table_schema(
             let mut ids = Ids {
                 last: last_column_id,
                 version,
+                other_keys_columns,
                 added: Vec::new(),
                 typed: Vec::new(),
             };
@@ -202,6 +207,10 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
             (primitive_arrow(p).expect("a variant's group"), WriteDefault::Written)
         }
         (other, Type::Primitive(p)) => (narrow(p).unwrap_or_else(|| other.clone()), WriteDefault::Written),
+        (_, Type::Map(_)) => (
+            column(field.name(), ty, true, id, path)?.data_type().clone(),
+            WriteDefault::Written,
+        ),
         (other, _) => (other.clone(), WriteDefault::Written),
     };
     Ok((
@@ -518,6 +527,8 @@ fn primitive(t: &DataType) -> Primitive {
 struct Ids {
     last: i32,
     version: u8,
+    /// The paths of the record's columns of other keys (`parquet::other_keys_columns`).
+    other_keys_columns: Vec<String>,
     /// The paths of the columns `evolve_fields` added.
     added: Vec<String>,
     /// The paths of the `unknown` columns `evolve_type` gave the record's type.
@@ -532,7 +543,7 @@ impl Ids {
 
     /// New fields for `columns`. A struct's fields take their ids before any field's children do, as Iceberg's
     /// `TypeUtil.assignFreshIds` assigns them.
-    fn fresh_fields(&mut self, columns: &[(String, DataType)]) -> Vec<NestedField> {
+    fn fresh_fields(&mut self, columns: &[(String, DataType)], path: &str) -> Vec<NestedField> {
         let ids: Vec<i32> = columns.iter().map(|_| self.next()).collect();
         columns
             .iter()
@@ -541,26 +552,34 @@ impl Ids {
                 id,
                 name: name.clone(),
                 required: false,
-                field_type: self.fresh_type(t),
+                field_type: self.fresh_type(t, &at(path, name)),
                 doc: None,
                 other: Default::default(),
             })
             .collect()
     }
 
-    fn fresh_type(&mut self, t: &DataType) -> Type {
+    /// The type of a new column at `path` for the record's `t`. A column of other keys is a map of strings.
+    fn fresh_type(&mut self, t: &DataType, path: &str) -> Type {
         match t {
             DataType::Array(element) => {
                 let element_id = self.next();
                 Type::List(ListType {
                     element_id,
                     element_required: false,
-                    element: Box::new(self.fresh_type(element)),
+                    element: Box::new(self.fresh_type(element, &format!("{path}[]"))),
                 })
             }
             DataType::Struct(fields, _) => Type::Struct(StructType {
-                fields: self.fresh_fields(&columns(fields)),
+                fields: self.fresh_fields(&columns(fields), path),
             }),
+            DataType::Str if self.other_keys_columns.iter().any(|c| c == path) => {
+                let (key, value) = (self.next(), self.next());
+                Type::Map(serde_json::json!({
+                    "type": "map", "key-id": key, "key": "string",
+                    "value-id": value, "value-required": false, "value": "string",
+                }))
+            }
             DataType::Variant if self.version >= VARIANT_VERSION => Type::Primitive(Primitive::Other("variant".into())),
             t => Type::Primitive(primitive(t)),
         }
@@ -608,13 +627,27 @@ impl Ids {
                     id,
                     name: name.clone(),
                     required: false,
-                    field_type: self.fresh_type(t),
+                    field_type: self.fresh_type(t, &at(path, name)),
                     doc: None,
                     other: Default::default(),
                 });
             }
         }
         Ok(fields)
+    }
+
+    /// Whether the map column `map` at `path`, of string keys and primitive values, takes the record's `t`
+    /// (`table::fills_map`).
+    fn fills(&self, map: &serde_json::Value, t: &DataType, path: &str) -> bool {
+        let (Some(Type::Primitive(Primitive::String)), Some(Type::Primitive(v))) =
+            (map_part(map, "key"), map_part(map, "value"))
+        else {
+            return false;
+        };
+        v.kind().is_some()
+            && fills_map(t, path, &self.other_keys_columns, v == Primitive::String, |t| {
+                takes(&v, t)
+            })
     }
 
     fn evolve_type(&mut self, table: &Type, record: &DataType, path: &str) -> Result<Type, String> {
@@ -634,18 +667,10 @@ impl Ids {
             // (https://iceberg.apache.org/spec/#schema-evolution).
             (Type::Primitive(Primitive::Other(name)), t) if name == "unknown" => {
                 self.typed.push(path.to_string());
-                Ok(self.fresh_type(t))
+                Ok(self.fresh_type(t, path))
             }
-            (Type::Primitive(p), t)
-                if !matches!(t, DataType::Array(_) | DataType::Struct(..))
-                    && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
-                    // A uuid and a fixed[16] share a Parquet type, so `narrows` alone would let a string into a fixed
-                    // column and bytes into a uuid column. This refuses both: a uuid column takes only a string, and a
-                    // fixed column only bytes.
-                    && !matches!((p, t), (Primitive::Fixed(_), DataType::Str) | (Primitive::Uuid, DataType::Bytes)) =>
-            {
-                Ok(table.clone())
-            }
+            (Type::Primitive(p), t) if takes(p, t) => Ok(table.clone()),
+            (Type::Map(map), t) if self.fills(map, t, path) => Ok(table.clone()),
             _ => Err(format!(
                 "{path} is {table} in the table, and the record writes {} there as {}; rename the field in the \
                  pipeline or the column in the table",
@@ -654,6 +679,16 @@ impl Ids {
             )),
         }
     }
+}
+
+/// Returns whether a column of `p` takes the record's leaf `t`: `p` is its type, or holds it narrower (`narrows`).
+fn takes(p: &Primitive, t: &DataType) -> bool {
+    !matches!(t, DataType::Array(_) | DataType::Struct(..))
+        && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
+        // A uuid and a fixed[16] share a Parquet type, so `narrows` alone would let a string into a fixed column and
+        // bytes into a uuid column. This refuses both: a uuid column takes only a string, and a fixed column only
+        // bytes.
+        && !matches!((p, t), (Primitive::Fixed(_), DataType::Str) | (Primitive::Uuid, DataType::Bytes))
 }
 
 /// The Iceberg type's name the record's type is written as.
@@ -739,6 +774,12 @@ mod tests {
         Type::Struct(StructType { fields })
     }
 
+    /// A map of strings to strings, its key and its value of the ids given.
+    fn strings(key: i32, value: i32) -> Type {
+        Type::Map(serde_json::json!({"type": "map", "key-id": key, "key": "string",
+            "value-id": value, "value-required": false, "value": "string"}))
+    }
+
     /// `{ts: datetime, http: {status: i64, hdrs: array<str>}, tags: array<{k: str, ...}>, raw: bytes, v: variant}`
     fn record() -> DataType {
         st(
@@ -760,7 +801,7 @@ mod tests {
     fn a_new_table_takes_the_record_with_ids_a_level_at_a_time() {
         let e = table_schema(&record(), &OtherKeys::default(), None, 0, 2).unwrap();
         assert_eq!(e.schema.schema_id, 0);
-        assert_eq!(e.last_column_id, 11);
+        assert_eq!(e.last_column_id, 13);
         assert_eq!(
             e.schema.fields,
             vec![
@@ -780,7 +821,7 @@ mod tests {
                         9,
                         strukt(vec![
                             field(10, "k", prim(Primitive::String)),
-                            field(11, OtherKeys::COLUMN, prim(Primitive::String)),
+                            field(11, OtherKeys::COLUMN, strings(12, 13)),
                         ])
                     )
                 ),
@@ -924,7 +965,7 @@ mod tests {
             *tags.element,
             strukt(vec![
                 field(10, "k", prim(Primitive::String)),
-                field(11, OtherKeys::COLUMN, prim(Primitive::String)),
+                field(11, OtherKeys::COLUMN, strings(12, 13)),
                 field(23, "n", prim(Primitive::Double)),
             ])
         );
@@ -1328,13 +1369,65 @@ mod tests {
         assert_eq!(e.schema.fields[1].field_type, map);
     }
 
+    /// A map column of string keys takes a struct whose fields' values fit its values, a variant, an open struct
+    /// whose other keys are checked row by row, or, in a map of strings, the other keys' column. Any other is refused.
+    #[test]
+    fn a_map_column_takes_a_struct_a_variant_or_the_other_keys() {
+        let map = |key: &str, value: &str| {
+            Type::Map(serde_json::json!({"type": "map", "key-id": 90, "key": key,
+                "value-id": 91, "value-required": false, "value": value}))
+        };
+        let table = |ty: Type| Schema {
+            kind: StructTag,
+            schema_id: 0,
+            identifier_field_ids: Vec::new(),
+            fields: vec![field(1, "m", ty)],
+        };
+        let open = st(&[("m", st(&[("a", DataType::I64)], true))], false);
+        let closed = |t: DataType| st(&[("m", st(&[("a", t)], false))], false);
+        let variant = st(&[("m", DataType::Variant)], false);
+        let other_keys = st(&[("a", DataType::I64)], true);
+        let rest = |ty: Type| Schema {
+            fields: vec![field(1, "a", prim(Primitive::Long)), field(2, OtherKeys::COLUMN, ty)],
+            ..table(prim(Primitive::Long))
+        };
+        let evolve = |record: &DataType, current: &Schema| {
+            table_schema(record, &OtherKeys::default(), Some(current), 91, 2).map(|e| e.changed)
+        };
+        for (record, current) in [
+            (&open, table(map("string", "long"))),
+            (&closed(DataType::I64), table(map("string", "int"))),
+            (&closed(DataType::Str), table(map("string", "uuid"))),
+            (&closed(DataType::Bytes), table(map("string", "string"))),
+            (&variant, table(map("string", "double"))),
+            (&other_keys, rest(map("string", "string"))),
+        ] {
+            assert_eq!(evolve(record, &current), Ok(Vec::new()), "{record}");
+        }
+        for (record, current) in [
+            (&closed(DataType::Str), table(map("string", "long"))),
+            (&closed(DataType::Bytes), table(map("string", "uuid"))),
+            (&variant, table(map("long", "string"))),
+            (&variant, table(map("string", "decimal(10,2)"))),
+            (&other_keys, rest(map("string", "long"))),
+            (&st(&[("m", DataType::Str)], false), table(map("string", "string"))),
+        ] {
+            let why = evolve(record, &current).unwrap_err();
+            assert!(why.contains("is map in the table"), "{record}: {why}");
+        }
+    }
+
     #[test]
     fn the_arrow_schema_carries_each_fields_id() {
         let record = record();
         let parquet = crate::io::parquet::Schema::new(&record).unwrap();
         let table = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
         let labelled = with_field_ids(parquet.named(), &table).unwrap().0;
-        assert!(labelled.contains(parquet.named()));
+        // Each field as the record's, but the other keys a map.
+        for name in ["ts", "http", "raw", "v"] {
+            let own = parquet.named().field_with_name(name).unwrap();
+            assert!(labelled.field_with_name(name).unwrap().contains(own), "{name}");
+        }
         let id = |f: &Field| {
             f.metadata()
                 .get(PARQUET_FIELD_ID_META_KEY)
@@ -1362,6 +1455,17 @@ mod tests {
         assert_eq!(
             (id(tags), id(element), id(&tag[0]), id(&tag[1])),
             (Some(3), Some(9), Some(10), Some(11))
+        );
+        let Arrow::Map(entries, false) = tag[1].data_type() else {
+            panic!("the other keys are a map")
+        };
+        let Arrow::Struct(entry) = entries.data_type() else {
+            panic!("a map's entries are a struct")
+        };
+        assert_eq!((id(&entry[0]), id(&entry[1])), (Some(12), Some(13)));
+        assert_eq!(
+            (entry[0].data_type(), entry[1].data_type()),
+            (&Arrow::Utf8, &Arrow::Utf8)
         );
         assert_eq!(id(labelled.field_with_name("v").unwrap()), Some(5));
     }

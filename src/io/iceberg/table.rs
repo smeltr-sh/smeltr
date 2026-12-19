@@ -1476,7 +1476,7 @@ mod tests {
             Value::Object(map) => map
                 .iter()
                 .map(|(k, v)| match (k.as_str(), v.as_i64()) {
-                    ("id" | "element-id", Some(id)) => id as i32,
+                    ("id" | "element-id" | "key-id" | "value-id", Some(id)) => id as i32,
                     _ => max_id(v),
                 })
                 .max()
