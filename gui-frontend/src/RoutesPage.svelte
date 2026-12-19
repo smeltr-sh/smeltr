@@ -215,16 +215,13 @@
     put: putSources,
     validation,
   });
-  /** The sources as the leader last stored them, not as they are on screen. */
-  let savedSources = $derived<SourceDto[]>(
-    sourcesEditor.saved ? JSON.parse(sourcesEditor.saved) : [],
-  );
-  /** The ids that a source added or renamed here cannot take: the ids on screen, and the saved ids, because an Add or a
-   * rename saves beside the saved sources. */
-  let takenIds = $derived([...sourceIds, ...savedSources.map((s) => s.id)]);
   /** Each saved stream source's start, by id. A start that differs from it moves the source when deployed. */
   let savedStarts = $derived(
-    new Map(savedSources.filter(isStream).map((s) => [s.id, JSON.stringify(s.start ?? null)])),
+    new Map(
+      (sourcesEditor.saved ? (JSON.parse(sourcesEditor.saved) as SourceDto[]) : [])
+        .filter(isStream)
+        .map((s) => [s.id, JSON.stringify(s.start ?? null)]),
+    ),
   );
   const startMoves = (s: StreamSource): boolean =>
     savedStarts.has(s.id) && savedStarts.get(s.id) !== JSON.stringify(s.start ?? null);
@@ -311,18 +308,12 @@
   /** A source being added (`NewSource`): from the toolbar, a copy of `from` when there is one; from a route card,
    * `place` makes it that card's. */
   let adding = $state<{ from?: SourceDto; place?: (source: string) => void } | null>(null);
-  /** Saves `made` when it is added, beside the sources as last saved, as a destination made from a card is saved. A
-   * new pipeline for its route opens on a capture of `made`, which reads `made` from the branch. Unsaved edits to the
-   * other sources stay unsaved. */
-  async function addSource(made: SourceDto): Promise<void> {
-    const asked = adding;
-    const own = await saveAlone(savedSources, made, putSources);
-    if (own === null) return;
+  /** Adds `made`, unsaved like every other edit here, to the card that asked for it, or as a row of its own. */
+  function addSource(made: SourceDto) {
     sources.push(made);
-    sourcesEditor.settled(own, JSON.stringify(own));
-    if (asked?.place) asked.place(made.id);
+    if (adding?.place) adding.place(made.id);
     else highlight = made.id;
-    if (adding === asked) adding = null;
+    adding = null;
   }
   /** A route on `source`. Its pipeline and destinations are left to be chosen: the first of each would read as a
    * choice nobody made. Its id is minted, never counted, because the route's durable history is keyed by it
@@ -402,27 +393,14 @@
     unwired.delete(source);
     opened.delete(source);
   }
-  /** Renames source `from` to `to`, on its routes too, so its row stays one row. The rename is saved at once, as Add
-   * is, on the sources and routes as last saved, so the branch holds every source id on screen. Other edits stay
-   * unsaved. */
-  async function renameSource(from: string, to: string) {
+  /** Renames source `from` to `to`, on its routes too, so its row stays one row. */
+  function renameSource(from: string, to: string) {
     const s = own(from);
     if (s) s.id = to;
     for (const r of routes) if (r.source === from) r.source = to;
     moveCard(from, to);
     opened.delete(from);
     validation.renamed(from, to);
-    const saved = {
-      sources: savedSources.map((source) => (source.id === from ? { ...source, id: to } : source)),
-      routes: (JSON.parse(routesEditor.saved) as RouteDto[]).map((r) =>
-        r.source === from ? { ...r, source: to } : r,
-      ),
-    };
-    const res = await validation.save(() => putSourcesAndRoutes(saved, routesEditor.readAtCommit));
-    if (!res.ok) return;
-    sourcesEditor.settled(saved.sources, JSON.stringify(saved.sources));
-    routesEditor.settled(saved.routes, JSON.stringify(saved.routes));
-    editors.readAtCommit = res.commit ?? null;
   }
   /** A card whose routes moved from source `from` to `to` is `to`'s now, or part of it: it stays open there, with
    * what was brought onto it. */
@@ -708,7 +686,7 @@
                   <div class="pair">
                     <IdField
                       id={mine.id}
-                      taken={takenIds.filter((id) => id !== mine.id)}
+                      taken={sourceIds.filter((id) => id !== mine.id)}
                       onrename={(to) => renameSource(mine.id, to)}
                     />
                     <Field label="type"><span class="fixed">{typeLabel(typeOf(mine))}</span></Field>
@@ -823,7 +801,7 @@
     <NewSource
       open={adding !== null}
       from={adding?.from}
-      unavailable={takenIds}
+      unavailable={sourceIds}
       {kafka}
       readAt={editors.readAtCommit}
       onsaved={(commit) => (editors.readAtCommit = commit)}

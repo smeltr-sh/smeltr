@@ -740,18 +740,17 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   await id.press('Tab');
   await expect(admin.locator('#route-card-metrics-a')).toContainText('p \u2192 es-a');
   await expect(admin.locator('#route-card-m1')).toHaveCount(0);
-  // Each save leaves the routes naming only sources that exist, so no error is left on the page. A rename is saved
-  // at once.
-  const saved = async () => {
+  // Each save leaves the routes naming only sources that exist, so no error is left on the page.
+  const save = async () => {
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
     await expect(admin.getByRole('alert')).toHaveCount(0);
   };
-  await saved();
+  await save();
 
   await openRowMenu(admin, 'More actions for m2');
   await admin.getByRole('button', { name: 'Remove', exact: true }).click();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await saved();
+  await save();
   const { config } = await api.get(`/api/areas/shared${ON}`);
   expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['metrics-a']);
   expect(config.routes).toEqual([expect.objectContaining({ id: 'r1', source: 'metrics-a' })]);
@@ -1054,12 +1053,11 @@ test("A1: a destination two of one pipeline's lines reach has a pill for each", 
     .toEqual([{ to: ['es-a'] }, { when: '_raw == "x"', to: [] }]);
 });
 
-// A1, a fresh install starts in Build on Routes, where a source is added and saved there and then, and a route
+// A fresh install starts in Build on Routes. A source is added there, unsaved like any edit there, and a route is
 // started on it.
-test('A1: a source is added on Routes and saved at once, and a route started on it waits for its pipeline', async ({
+test('A1: a source is added on Routes, and a route started on it waits for its pipeline', async ({
   admin,
   leader,
-  api,
 }) => {
   await goto(admin, leader, '#/status');
   await admin.getByRole('link', { name: 'Build', exact: true }).click();
@@ -1070,11 +1068,7 @@ test('A1: a source is added on Routes and saved at once, and a route started on 
   await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
   await admin.getByRole('dialog').getByRole('button', { name: 'Add', exact: true }).click();
   await expect(admin.getByRole('dialog')).toBeHidden();
-  // Saved there and then, as a destination made from a route card is.
-  const config = await api.get(`/api/areas/shared${ON}`);
-  expect(config.config.sources).toContainEqual(
-    expect.objectContaining({ id: 'metrics-1', type: 'metrics' }),
-  );
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   await expect(admin.getByRole('button', { name: /^metrics-1\b/ })).toContainText('not routed yet');
 
   await routeFrom(admin, 'metrics-1');
@@ -2082,8 +2076,8 @@ test('A2: a field shown from the Fields menu stays shown on a sample that would 
   await expect(head).toHaveCount(1);
 });
 
-// A route preview runs the sources on screen, so a source renamed on the Routes page is still read by its routes.
-test('A4: a route preview runs a source renamed on the Routes page', async ({
+// A route preview runs the sources on screen, so a source renamed and not yet saved is still read by its routes.
+test('A4: a route preview runs a source renamed on the Routes page and not yet saved', async ({
   admin,
   leader,
   api,
@@ -2094,6 +2088,7 @@ test('A4: a route preview runs a source renamed on the Routes page', async ({
   const id = admin.getByRole('textbox', { name: 'id', exact: true });
   await id.fill('shop');
   await id.press('Tab');
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   const sent = admin.waitForRequest((r) => r.url().includes('/preview/routes'));
   await goto(admin, leader, '#/build/routes/sample');
   const config = JSON.parse(
@@ -2103,12 +2098,13 @@ test('A4: a route preview runs a source renamed on the Routes page', async ({
   expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
 });
 
-// A renamed source is saved at once, as an added one is, so a new pipeline on it captures it under its new id, and
-// the route still being made stays unsaved.
-test('A1: a source renamed on Routes is saved at once, and a new route on it makes its pipeline from a capture', async ({
+// A new pipeline is made from a capture of its route's source as the Routes page holds it, so a source renamed and
+// not yet saved is captured under its new id, and nothing is saved on the way.
+test('A1: a new route on a source renamed and not yet saved makes its pipeline from a capture of it', async ({
   admin,
   leader,
   api,
+  fleet,
 }) => {
   await api.put(`/api/areas/shared/sources${ON}`, [
     { id: 'm1', type: 'metrics', bucketSeconds: 10 },
@@ -2120,18 +2116,12 @@ test('A1: a source renamed on Routes is saved at once, and a new route on it mak
   await api.put(`/api/areas/shared/routes${ON}`, [
     { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
   ]);
+  await fleet.startWorker(leader, api, 'default', 'w1');
   await goto(admin, leader, '#/build/routes');
   await openSettings(admin, 'm1');
   const id = admin.getByRole('textbox', { name: 'id', exact: true });
   await id.fill('m9');
   await id.press('Tab');
-  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toHaveCount(0);
-  const stored = async () => (await api.get(`/api/areas/shared${ON}`)).config;
-  await expect
-    .poll(async () => (await stored()).sources.map((s: { id: string }) => s.id))
-    .toEqual(['m9']);
-  expect((await stored()).routes.map((r: { source: string }) => r.source)).toEqual(['m9']);
-
   await routeFrom(admin, 'm9');
   await pick(admin.getByRole('combobox', { name: 'pipeline' }).last(), {
     label: '+ New pipeline\u2026',
@@ -2139,34 +2129,12 @@ test('A1: a source renamed on Routes is saved at once, and a new route on it mak
   const dialog = admin.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('source:m9');
   await expect(admin.getByRole('alert')).toHaveCount(0);
-  expect((await stored()).routes.map((r: { id: string }) => r.id)).toEqual(['r1']);
-});
-
-// A source removed and not yet saved still holds its id against a new or renamed source, because Add and a rename
-// save against the sources as last saved.
-test('A1: a source added or renamed on Routes cannot take the id of one removed and not yet saved', async ({
-  admin,
-  leader,
-  api,
-}) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
-  ]);
-  await goto(admin, leader, '#/build/routes');
-  await openRowMenu(admin, 'More actions for m1');
-  await admin.getByRole('button', { name: 'Remove', exact: true }).click();
-  await admin.getByRole('button', { name: '+ Add source' }).click();
-  const dialog = admin.getByRole('dialog');
-  await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
-  await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
-  await dialog.getByRole('textbox', { name: 'id', exact: true }).fill('m1');
-  await expect(dialog.getByRole('alert')).toHaveText('m1 is taken');
-  await admin.keyboard.press('Escape');
-
-  await openSettings(admin, 'm2');
-  await admin.getByRole('textbox', { name: 'id', exact: true }).fill('m1');
-  await expect(admin.getByText('m1 is taken')).toBeVisible();
+  const { config } = await api.get(`/api/areas/shared${ON}`);
+  expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['m1']);
+  expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['m1']);
+  await expect(dialog.getByRole('combobox', { name: /^Worker group/ })).toHaveValue('default');
+  await captureThree(admin, 'm9 metrics');
+  await expect(admin.getByText('3 of 3 records read as JSON')).toBeVisible();
 });
 
 test('A4: a route preview shows each output row, the route it matched and the destinations it reaches', async ({
@@ -3720,6 +3688,8 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -3772,6 +3742,8 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   await dialog.screenshot({ path: test.info().outputPath('okta-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -3940,6 +3912,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await add();
 
   await admin.screenshot({ path: test.info().outputPath('receiver-rows.png') });
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4207,6 +4180,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4267,6 +4241,7 @@ test('A10: an HTTP API source signs in as an app through its issuer and is saved
   await dialog.screenshot({ path: test.info().outputPath('http-api-sign-in-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4308,6 +4283,7 @@ test('A10: an HTTP API source POSTs a JSON body and is saved as the leader accep
   await dialog.screenshot({ path: test.info().outputPath('http-api-post-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -5432,6 +5408,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);

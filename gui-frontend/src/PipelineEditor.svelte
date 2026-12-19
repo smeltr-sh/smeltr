@@ -92,6 +92,7 @@
     type GrokPatternDto,
     type SchemaDto,
     type FileConfigDto,
+    type SourceDto,
     type LookupTableDto,
     type PipelineDto,
     type Connected,
@@ -115,7 +116,7 @@
   import { Standings } from './standings.svelte';
   import SaveConflictPanel from './SaveConflict.svelte';
   import HeldEdit from './HeldEdit.svelte';
-  import { hold, verdictFor, drop } from './edits';
+  import { hold, verdictFor, drop, heldFor } from './edits';
   import type { ChangeRow } from './diff';
   import AddSampleDialog from './AddSampleDialog.svelte';
   import LockTestDialog from './LockTestDialog.svelte';
@@ -1286,6 +1287,13 @@
       ...(making.condition ? { filter: making.condition } : {}),
     },
   );
+  /** The route's source as the Routes page holds it while it is not saved, so the capture reads the source on screen. */
+  let editedSource = $derived(
+    making &&
+      (JSON.parse(heldFor('sources')?.value ?? '[]') as SourceDto[]).find(
+        (s) => s.id === making.source,
+      ),
+  );
   /** The source a capture from the sample menu starts on: the first of the pipeline's sources the person may
    * capture. When set, the dialog uses it in place of the route's source. */
   let captureAt = $state<ReturnType<typeof sourceTarget> | null>(null);
@@ -1815,6 +1823,7 @@
       open={capturing || adding || savingOutput !== null || savingInput}
       start={capturing ? 'capture' : savingOutput ? 'output' : savingInput ? 'input' : undefined}
       target={captureAt ?? captureTarget}
+      editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
       onuse={useCapture}
       output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
       input={savingInput && choices.held ? choices.held : undefined}

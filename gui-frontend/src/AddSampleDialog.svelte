@@ -48,6 +48,7 @@
     open,
     start,
     target,
+    editing,
     onuse,
     output,
     input,
@@ -59,6 +60,8 @@
     start?: SampleWay;
     /** What a capture starts on (`CaptureFlow`). */
     target?: ComponentProps<typeof CaptureFlow>['target'];
+    /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
+    editing?: ComponentProps<typeof CaptureFlow>['editing'];
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -369,6 +372,7 @@
 {#if open && way === 'capture'}
   <CaptureFlow
     {target}
+    {editing}
     {onuse}
     {oncancel}
     onback={start ? undefined : () => pick(null)}
