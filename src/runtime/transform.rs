@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::core::RowSet;
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::ctx::Ctx;
@@ -943,7 +944,7 @@ impl Transform {
             let mut masks = masks.into_iter().peekable();
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
-            let mut delivered: HashSet<(usize, DestId)> = HashSet::new();
+            let mut delivered: RowSet<(usize, DestId)> = RowSet::default();
             let kept = self.topology.kept_bytes(&lane.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
@@ -1223,7 +1224,7 @@ impl Transform {
         docs: Encoded,
         route: usize,
         arrived: &Arrived,
-        delivered: &mut HashSet<(usize, DestId)>,
+        delivered: &mut RowSet<(usize, DestId)>,
     ) {
         // Destination id -> position in `destinations`, so the per-row loop visits only the destinations a row goes
         // to. `id == index` is not assumed: the caller may hold any subset, in any order. Ids are allocated densely at

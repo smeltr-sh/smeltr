@@ -15,8 +15,20 @@ pub mod variant;
 /// here: the seed is random, and the map holds one batch's keys at most.
 pub(crate) type RowMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
+/// [`RowMap`]'s set: for one batch, added to once per row.
+pub(crate) type RowSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
+
 #[cfg(test)]
 mod tests {
+    /// Adding a key says whether it is new, as transform asks whether a row's bytes went to a destination yet.
+    #[test]
+    fn a_row_set_says_whether_a_key_is_new() {
+        let mut set: super::RowSet<(usize, u32)> = super::RowSet::default();
+        assert!(set.insert((3, 1)), "a first key was not new");
+        assert!(!set.insert((3, 1)), "a repeated key was new");
+        assert!(set.insert((3, 2)), "another key was not new");
+    }
+
     /// A key stored owned is found by a borrowed form of it, as the JSON writer finds a pattern by a slice.
     #[test]
     fn a_row_map_finds_an_owned_key_by_a_borrowed_one() {
