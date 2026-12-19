@@ -253,7 +253,7 @@ fn line(i: u64) -> String {
 /// What a row's worker runs between its source and its destination.
 struct Pipeline {
     steps: Value,
-    /// Documents it delivers for each record it reads.
+    /// Records it delivers for each record it reads.
     kept: f64,
 }
 
@@ -1131,7 +1131,7 @@ struct Counts<'a> {
     records: &'a dyn Fn() -> u64,
     /// Their bytes.
     bytes: &'a dyn Fn() -> u64,
-    /// Documents delivered for each record read.
+    /// Records delivered for each record read.
     kept: f64,
     /// For a sender that must be refused while it is timed, the requests refused so far: a sender never refused set
     /// the row's speed.
@@ -1173,8 +1173,8 @@ fn timed(
         counts.refused.is_none() || c.to.2 > c.from.2,
         "{run}: the receiver took every request, so the requests in flight set its speed"
     );
-    // A row's speed counts the records read. json_app drops some, so the documents delivered are divided by `kept` to
-    // give the records read.
+    // A row's speed counts the records read. json_app drops some, so the records delivered are divided by `kept` to give
+    // the records read.
     let read = (c.records as f64 / counts.kept).round() as u64;
     Ran::Timed(c.to.0.since(&c.from.0, read, c.to.1 - c.from.1, c.warm))
 }
