@@ -23,6 +23,16 @@ pub(crate) const HEALTH_PATH: &str = "/services/collector/health";
 /// `fields` is in `core::variant`'s encoding.
 pub(crate) type Filed = Vec<(String, Vec<u8>)>;
 
+/// Appends `under` to `filed`, which holds one entry for each row. When the previous row's `Filed` equals `under`, the
+/// new entry shares it, so rows filed alike share one `Filed`.
+pub(crate) fn file_under(filed: &mut Vec<Arc<Filed>>, under: Filed) {
+    let shared = match filed.last() {
+        Some(previous) if **previous == under => Arc::clone(previous),
+        _ => Arc::new(under),
+    };
+    filed.push(shared);
+}
+
 /// The keys of [`Filed`] that are text, as the envelope and the raw endpoint's query name them.
 pub(crate) const NAMED: [&str; 4] = ["host", "source", "sourcetype", "index"];
 pub(crate) const TIME: &str = "time";
@@ -429,6 +439,26 @@ pub(crate) fn channel(header: Option<&[u8]>, query: Option<&str>) -> Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row filed like the previous row shares the previous row's `Filed`; a row filed differently, and the first row,
+    /// get a `Filed` of their own.
+    #[test]
+    fn a_row_filed_as_the_previous_shares_its_filed() {
+        let under = |host: &str| vec![("host".to_string(), host.as_bytes().to_vec())];
+        let mut filed = Vec::new();
+        file_under(&mut filed, under("a"));
+        file_under(&mut filed, under("a"));
+        file_under(&mut filed, under("b"));
+        assert!(
+            Arc::ptr_eq(&filed[0], &filed[1]),
+            "a repeat shares the previous row's `Filed`"
+        );
+        assert!(
+            !Arc::ptr_eq(&filed[1], &filed[2]),
+            "a changed row does not share the previous row's `Filed`"
+        );
+        assert_eq!(*filed[2], under("b"), "a changed row holds what it was filed under");
+    }
 
     fn all(body: &str) -> Result<Vec<(String, Filed)>, Invalid> {
         let (framed, filed) = Events::new(body.as_bytes().to_vec())?.into_parts();
