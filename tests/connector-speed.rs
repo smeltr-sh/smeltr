@@ -1131,6 +1131,8 @@ struct Counts<'a> {
     records: &'a dyn Fn() -> u64,
     /// Their bytes.
     bytes: &'a dyn Fn() -> u64,
+    /// Documents delivered for each record read.
+    kept: f64,
     /// For a sender that must be refused while it is timed, the requests refused so far: a sender never refused set
     /// the row's speed.
     refused: Option<&'a dyn Fn() -> u64>,
@@ -1144,13 +1146,12 @@ fn timed(
     peer: &[Container],
     rows: u64,
     most: u64,
-    kept: f64,
     counts: &Counts,
     stepped: Option<Duration>,
 ) -> Ran<Measured> {
     let gauge = Gauge {
         count: counts.records,
-        kept,
+        kept: counts.kept,
         most,
         stepped,
         held: Some(&|| worker.held()),
@@ -1189,10 +1190,11 @@ fn time_source(run: &str, decl: Value, rows: u64, raw: bool, case: &Case, cores:
     let counts = Counts {
         records: &|| sink.rows(),
         bytes: &|| sink.bytes(),
+        kept: pipeline.kept,
         refused: None,
     };
     let most = (rows as f64 * pipeline.kept).round() as u64;
-    timed(run, &worker, &peer, rows, most, pipeline.kept, &counts, None)
+    timed(run, &worker, &peer, rows, most, &counts, None)
 }
 
 /// Requests in flight to a file destination: more rows than it writes in `FILE_SECS`, since it answers a file's rows
@@ -1235,9 +1237,10 @@ fn time_destination(
     let counts = Counts {
         records: &|| sender.acked(),
         bytes: &|| sender.bytes(),
+        kept: 1.0,
         refused: files.then_some(&busy),
     };
-    timed(run, &worker, &peer, rows, u64::MAX, 1.0, &counts, stepped)
+    timed(run, &worker, &peer, rows, u64::MAX, &counts, stepped)
 }
 
 /// Sends the corpus through a relay to a receiver on this host and delivers it to a sink on this host.
@@ -1287,9 +1290,10 @@ fn time_receiver(
     let counts = Counts {
         records: &|| sink.rows(),
         bytes: &|| sink.bytes(),
+        kept: pipeline.kept,
         refused: None,
     };
-    timed(run, &worker, &peer, rows, most, pipeline.kept, &counts, None)
+    timed(run, &worker, &peer, rows, most, &counts, None)
 }
 
 /// A container that relays connections from a port on this host to a receiver on this host, so a sender here
