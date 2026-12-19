@@ -1740,10 +1740,6 @@ export async function undoChanges(
   return result;
 }
 
-export function putSources(sources: SourceDto[], base?: string | null): Promise<MutationResult> {
-  return configJson(inArea('/sources'), json('PUT', sources), { base });
-}
-
 export function putDestinations(
   destinations: DestinationDto[],
   base?: string | null,
@@ -1767,18 +1763,13 @@ export async function describeCertificates(
     : { error: answer.errors.map((e) => e.message).join('; ') };
 }
 
-export function putRoutes(routes: RouteDto[], base?: string | null): Promise<MutationResult> {
-  return configJson(inArea('/routes'), json('PUT', routes), { base });
-}
-
-/** The sources and the routes in one commit, with the group's manifest when it is given. A `null` for `exceptions` in
- * the manifest leaves the built-in answers. Refused for `shared/` when a manifest is given: the manifest is a group's
- * own. */
+/** Any of the sources, the routes and a group's `exceptions` setting, in one commit. A part left out stays as it is;
+ * a `null` `exceptions` gives the built-in answers. `shared/` takes no `exceptions`. */
 export function putSourcesAndRoutes(
   saved: {
-    sources: SourceDto[];
-    routes: RouteDto[];
-    manifest?: { exceptions: ExceptionsDto | null };
+    sources?: SourceDto[];
+    routes?: RouteDto[];
+    exceptions?: ExceptionsDto | null;
   },
   base?: string | null,
 ): Promise<MutationResult> {

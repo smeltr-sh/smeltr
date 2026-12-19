@@ -76,10 +76,8 @@
     SHARED_SCOPE,
     setScope,
     getMapMeasurements,
-    putRoutes,
     putSourcesAndRoutes,
     putDestinations,
-    putSources,
     kafkaFacts,
     NO_KAFKA_FACTS,
     type KafkaFacts,
@@ -196,24 +194,34 @@
   /** A save's errors on a source's settings, and on a route's condition and its rules' `when`, drawn on them by
    * `RouteFlow`. */
   const validation = provideValidation('sources', 'routes');
-  /** The group's answers: a file of its own, whose save sends the sources and the routes with it (`SectionEditors`). */
-  const manifestEditor: SectionEditor<ExceptionsDto | undefined> = new SectionEditor('manifest', {
-    get: () => exceptions,
-    set: (value) => (exceptions = value),
-    pick: (config) => withCategories(config.exceptions),
-    put: (value, readAtCommit) => {
-      const manifest = manifestEditor.isDirty ? { exceptions: value ?? null } : undefined;
-      return putSourcesAndRoutes({ sources, routes, manifest }, readAtCommit);
+  /** The page's one save, used by the sources, routes and exceptions editors: all three in one commit. */
+  const putPage = (_: unknown, readAtCommit: string | null) =>
+    putSourcesAndRoutes(
+      {
+        sources,
+        routes,
+        exceptions: exceptionsEditor.isDirty ? (exceptions ?? null) : undefined,
+      },
+      readAtCommit,
+    );
+  /** The group's exceptions: a file of its own, saved with the sources and the routes (`SectionEditors`). */
+  const exceptionsEditor: SectionEditor<ExceptionsDto | undefined> = new SectionEditor(
+    'exceptions',
+    {
+      get: () => exceptions,
+      set: (value) => (exceptions = value),
+      pick: (config) => withCategories(config.exceptions),
+      put: putPage,
+      validation,
+      text: (value) => JSON.stringify(value ?? null),
+      parse: (text) => JSON.parse(text) ?? undefined,
     },
-    validation,
-    text: (value) => JSON.stringify(value ?? null),
-    parse: (text) => JSON.parse(text) ?? undefined,
-  });
+  );
   const sourcesEditor = new SectionEditor<SourceDto[]>('sources', {
     get: () => sources,
     set: (value) => (sources = value),
     pick: (config) => config.sources,
-    put: putSources,
+    put: putPage,
     validation,
   });
   /** Each saved stream source's start, by id. A start that differs from it moves the source when deployed. */
@@ -233,7 +241,7 @@
     get: () => routes,
     set: (value) => (routes = value.map(withRules)),
     pick: (config) => config.routes,
-    put: putRoutes,
+    put: putPage,
     validation,
     onLoaded: async (config) => {
       loadedConfig = config;
@@ -249,7 +257,7 @@
       unwired.clear();
     },
   });
-  const editors = new SectionEditors(manifestEditor, sourcesEditor, routesEditor);
+  const editors = new SectionEditors(exceptionsEditor, sourcesEditor, routesEditor);
 
   /** One card for each source, holding every route that reads that source (`routeFlow.ts`), by its source. */
   let sourceCards = $derived(new Map(cards(routes).map((c) => [c.source, c])));
@@ -577,12 +585,12 @@
       />
     {/if}
 
-    {#if manifestEditor.moved}
+    {#if exceptionsEditor.moved}
       <HeldEdit
         what="the exception answers"
         rows={[]}
-        onrestore={() => manifestEditor.restoreHeld()}
-        ondiscard={() => manifestEditor.dropHeld()}
+        onrestore={() => exceptionsEditor.restoreHeld()}
+        ondiscard={() => exceptionsEditor.dropHeld()}
       />
     {/if}
 

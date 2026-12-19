@@ -281,7 +281,7 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/areas/shared/stats",
     "/api/areas/shared",
     "/api/areas/shared/pipelines",
-    "/api/areas/shared/sources",
+    "/api/areas/shared/sources-and-routes",
     "/api/areas/shared/samples",
     "/api/areas/shared/tests",
     "/api/branches",
@@ -958,10 +958,10 @@ fn a_connector_names_only_a_certificate_the_list_holds() {
         (200, &serde_json::Value::Bool(true)),
         "{created}"
     );
-    let receiver = serde_json::json!([{"id": "hook", "type": "httpReceiver", "port": 9443, "certificate": "receiver",
-                                              "tokens": {"t": "HOOK_TOKEN"}}]);
+    let receiver = serde_json::json!({"sources": [{"id": "hook", "type": "httpReceiver", "port": 9443,
+                                                   "certificate": "receiver", "tokens": {"t": "HOOK_TOKEN"}}]});
 
-    let (_, refused) = leader.put_as(&op, "/api/areas/west/sources?branch=work", receiver.clone());
+    let (_, refused) = leader.put_as(&op, "/api/areas/west/sources-and-routes?branch=work", receiver.clone());
     assert_eq!(refused["ok"], false, "{refused}");
     assert!(
         refused["errors"][0]["message"]
@@ -974,7 +974,7 @@ fn a_connector_names_only_a_certificate_the_list_holds() {
     let upload = serde_json::json!({"kind": "supplied", "name": "receiver", "certificate": certificate, "privateKey": private_key});
     let (_, listed) = leader.post_as(&op, "/api/certificates", upload);
     assert_eq!(listed["ok"], true, "{listed}");
-    let (_, saved) = leader.put_as(&op, "/api/areas/west/sources?branch=work", receiver);
+    let (_, saved) = leader.put_as(&op, "/api/areas/west/sources-and-routes?branch=work", receiver);
     assert_eq!(saved["ok"], true, "{saved}");
 }
 
@@ -1932,8 +1932,8 @@ fn approving_what_does_not_load_asks_first_and_deploys_on_confirm() {
     assert_eq!(status, 200, "{created}");
     let (status, saved) = leader.put_as(
         &op,
-        "/api/areas/west/routes?branch=work",
-        serde_json::json!([{ "id": "r1", "source": "nothing", "pipeline": "gone" }]),
+        "/api/areas/west/sources-and-routes?branch=work",
+        serde_json::json!({ "routes": [{ "id": "r1", "source": "nothing", "pipeline": "gone" }] }),
     );
     assert_eq!(status, 200, "{saved}");
     assert!(
@@ -1969,9 +1969,9 @@ fn approving_a_start_clash_asks_first_and_deploys_on_confirm() {
         assert_eq!(status, 200, "{created}");
         let (status, saved) = leader.put_as(
             &op,
-            &format!("/api/areas/{group}/sources?branch=work"),
-            serde_json::json!([{ "id": "k", "type": "kafka", "brokers": "127.0.0.1:9", "topics": ["t"],
-                                 "groupId": "g", "start": { "type": start } }]),
+            &format!("/api/areas/{group}/sources-and-routes?branch=work"),
+            serde_json::json!({ "sources": [{ "id": "k", "type": "kafka", "brokers": "127.0.0.1:9", "topics": ["t"],
+                                              "groupId": "g", "start": { "type": start } }] }),
         );
         assert_eq!(status, 200, "{saved}");
     }
@@ -3580,7 +3580,7 @@ fn dana(groups: &[&str]) -> Person {
 
 /// A source to save, which every scope accepts.
 fn a_source() -> serde_json::Value {
-    serde_json::json!([{ "id": "storefront", "type": "logs" }])
+    serde_json::json!({ "sources": [{ "id": "storefront", "type": "logs" }] })
 }
 
 /// A viewer reads their group and nothing else, and changes nothing in it.
@@ -3594,7 +3594,7 @@ fn a_viewer_reads_their_group_and_saves_nothing() {
     let (status, body) = leader.get_as(&viewer.session, "/api/areas/east");
     assert_eq!(status, 403, "read a group no role gives: {body}");
 
-    let (status, body) = leader.put_as(&viewer, "/api/areas/west/sources?branch=dana", a_source());
+    let (status, body) = leader.put_as(&viewer, "/api/areas/west/sources-and-routes?branch=dana", a_source());
     assert_eq!(status, 403, "a viewer saved: {body}");
     let (status, body) = leader.get_as(&viewer.session, "/api/accounts");
     assert_eq!(status, 403, "a viewer read the roster: {body}");
@@ -3606,10 +3606,10 @@ fn an_editor_saves_in_their_group_and_does_not_deploy() {
     let (leader, _op, provider) = with_west_roles("oidc-editor");
     let editor = provider_account(&leader, &provider, &["smeltr-west-edit"]);
 
-    let (status, body) = leader.put_as(&editor, "/api/areas/west/sources?branch=dana", a_source());
+    let (status, body) = leader.put_as(&editor, "/api/areas/west/sources-and-routes?branch=dana", a_source());
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["ok"], true, "{body}");
-    let (status, body) = leader.put_as(&editor, "/api/areas/east/sources?branch=dana", a_source());
+    let (status, body) = leader.put_as(&editor, "/api/areas/east/sources-and-routes?branch=dana", a_source());
     assert_eq!(status, 403, "saved in a group no role gives: {body}");
     let (status, body) = leader.post_as(
         &editor,
@@ -3636,7 +3636,11 @@ fn an_editor_saves_in_their_group_and_does_not_deploy() {
 
 /// `branch` saved in west and opened for review, as `who`.
 fn open_a_change(leader: &Leader, who: &Operator, branch: &str) {
-    let (status, body) = leader.put_as(who, &format!("/api/areas/west/sources?branch={branch}"), a_source());
+    let (status, body) = leader.put_as(
+        who,
+        &format!("/api/areas/west/sources-and-routes?branch={branch}"),
+        a_source(),
+    );
     assert_eq!(status, 200, "{body}");
     let (status, body) = leader.post_as(
         who,
@@ -3730,7 +3734,7 @@ fn a_group_change_at_the_provider_reaches_a_signed_in_person() {
     provider.becomes(dana(&["smeltr-west-edit"]));
     eventually("the editor role arriving", || {
         leader
-            .put_as(&dana_now, "/api/areas/west/sources?branch=dana", a_source())
+            .put_as(&dana_now, "/api/areas/west/sources-and-routes?branch=dana", a_source())
             .0
             == 200
     });
@@ -3834,7 +3838,7 @@ fn an_account_holding_no_role_reaches_no_operator_route() {
         let (status, body) = leader.get_as(&nobody.session, route);
         assert_eq!(status, 403, "{route} answered someone holding nothing: {body}");
     }
-    let (status, body) = leader.put_as(&nobody, "/api/areas/west/sources?branch=dana", a_source());
+    let (status, body) = leader.put_as(&nobody, "/api/areas/west/sources-and-routes?branch=dana", a_source());
     assert_eq!(status, 403, "{body}");
 }
 
