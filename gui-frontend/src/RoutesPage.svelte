@@ -347,10 +347,7 @@
   }
 
   /** The pipeline editor, making a pipeline for `route`, and back to it. */
-  async function newPipeline(route: RouteDto) {
-    // A capture reads only the saved sources, so a source not saved yet is saved first.
-    const unsaved = own(route.source) && !savedSources.some((s) => s.id === route.source);
-    if (unsaved && !(await save())) return;
+  function newPipeline(route: RouteDto) {
     const making = { source: route.source, condition: route.condition ?? undefined, group };
     location.hash = newPipelineHash(making, routeBackHash(route.id, back, group));
   }
@@ -402,14 +399,27 @@
     unwired.delete(source);
     opened.delete(source);
   }
-  /** `from` is now `to`, on its routes too, so its row stays one row. */
-  function renameSource(from: string, to: string) {
+  /** Renames source `from` to `to`, on its routes too, so its row stays one row. The rename is saved at once, as Add
+   * is, on the sources and routes as last saved, so the branch holds every source id on screen. Other edits stay
+   * unsaved. */
+  async function renameSource(from: string, to: string) {
     const s = own(from);
     if (s) s.id = to;
     for (const r of routes) if (r.source === from) r.source = to;
     moveCard(from, to);
     opened.delete(from);
     validation.renamed(from, to);
+    const saved = {
+      sources: savedSources.map((source) => (source.id === from ? { ...source, id: to } : source)),
+      routes: (JSON.parse(routesEditor.saved) as RouteDto[]).map((r) =>
+        r.source === from ? { ...r, source: to } : r,
+      ),
+    };
+    const res = await validation.save(() => putSourcesAndRoutes(saved, routesEditor.readAtCommit));
+    if (!res.ok) return;
+    sourcesEditor.settled(saved.sources, JSON.stringify(saved.sources));
+    routesEditor.settled(saved.routes, JSON.stringify(saved.routes));
+    editors.readAtCommit = res.commit ?? null;
   }
   /** A card whose routes moved from source `from` to `to` is `to`'s now, or part of it: it stays open there, with
    * what was brought onto it. */
