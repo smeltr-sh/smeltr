@@ -20,7 +20,7 @@ serving TLS needs `SMELTR_DEV_API=https://127.0.0.1:4000 npm run dev` on top of 
 ## Layout
 
 - `App.svelte`: nav, hash router, theme tokens.
-- One page component per section: `SourcesPage`, `DestinationsPage`,
+- One page component per section: `DestinationsPage`,
   `RoutesPage`, `LookupTablesPage`, `PipelinesListPage`, `PipelineEditor`,
   `ClusterPage`. Each config page is sugar over one JSON file in the
   bundle and has a raw-JSON view (`JsonEditPage`).
