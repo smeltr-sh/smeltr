@@ -3,6 +3,7 @@
 import { test as base, expect, goto, signInThroughGui, signedIn } from '../fleet';
 import { FakeElasticsearch } from '../sinks';
 import { pick } from '../pick';
+import { routeFrom } from '../moves/routes';
 
 // The sink is stopped after the fleet, so the worker never spends its shutdown failing to reach it.
 const test = base.extend<{ es: FakeElasticsearch }>({
@@ -77,7 +78,7 @@ test('W12: a fresh leader is set up, changed, reviewed and deployed from the GUI
 
   // A route from the source, through the pipeline, to the destination.
   await goto(page, leader, '#/build/routes');
-  await page.getByRole('button', { name: '+ Add route' }).click();
+  await routeFrom(page, 'own-metrics');
   await expect(page.getByRole('combobox', { name: 'from source' })).toHaveValue('own-metrics');
   await pick(page.getByRole('combobox', { name: 'pipeline' }), { label: 'pass through' });
   await page.getByRole('button', { name: 'add a destination' }).click();

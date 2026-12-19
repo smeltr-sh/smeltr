@@ -17,6 +17,7 @@ import {
   withPipeline,
   trail,
   type Route,
+  editorForHeld,
 } from './nav';
 import { load, signedOut } from './session';
 
@@ -30,7 +31,7 @@ describe('parseRoute', () => {
     });
     expect(parseRoute('#/map')).toEqual({ tab: 'map', page: 'graph' });
     expect(parseRoute('#/build')).toEqual({ tab: 'build', page: 'samples' });
-    expect(parseRoute('#/build/sources')).toEqual({ tab: 'build', page: 'sources', json: false });
+    expect(parseRoute('#/build/sources')).toEqual({ tab: 'build', page: 'routes', json: false });
     expect(parseRoute('#/build/destinations/json')).toEqual({
       tab: 'build',
       page: 'destinations',
@@ -226,7 +227,7 @@ describe('parseRoute', () => {
   it('reads a node focus id under sources or destinations, distinct from json', () => {
     expect(parseRoute('#/build/sources/orders-west')).toEqual({
       tab: 'build',
-      page: 'sources',
+      page: 'routes',
       json: false,
       focus: 'orders-west',
     });
@@ -238,8 +239,19 @@ describe('parseRoute', () => {
     });
     expect(parseRoute('#/build/sources/json')).toEqual({
       tab: 'build',
-      page: 'sources',
-      json: true,
+      page: 'routes',
+      json: 'sources',
+    });
+    expect(parseRoute('#/build/sources?only=a')).toEqual({
+      tab: 'build',
+      page: 'routes',
+      json: false,
+      only: ['a'],
+    });
+    expect(parseRoute('#/build/routes/json')).toEqual({
+      tab: 'build',
+      page: 'routes',
+      json: 'routes',
     });
   });
 
@@ -453,9 +465,9 @@ describe('trail', () => {
   });
 
   it('names a page that is simply at its section too, unlinked -- shown even though the rail already says it', () => {
-    expect(trail({ tab: 'build', page: 'sources', json: false })).toEqual([
+    expect(trail({ tab: 'build', page: 'destinations', json: false })).toEqual([
       { label: 'Build', hash: '#/build/routes' },
-      { label: 'Sources', hash: undefined },
+      { label: 'Destinations', hash: undefined },
     ]);
     expect(trail({ tab: 'changes', page: 'history' })).toEqual([
       { label: 'Branches', hash: '#/changes' },
@@ -500,7 +512,7 @@ describe('editorFor', () => {
   it('sends a section file to its page, in the shared scope', () => {
     expect(editorFor('shared/sources.json')).toEqual({
       scope: 'shared',
-      hash: '#/build/sources',
+      hash: '#/build/routes',
     });
   });
 
@@ -540,6 +552,13 @@ describe('editorFor', () => {
 
   it('has no page for a file it does not know', () => {
     expect(editorFor('groups/west/lookups/geoip.mmdb')).toBeNull();
+  });
+});
+
+describe('editorForHeld', () => {
+  it('opens the Routes page for each of its files', () => {
+    for (const file of ['sources', 'routes', 'exceptions'])
+      expect(editorForHeld(file)).toBe('#/build/routes');
   });
 });
 

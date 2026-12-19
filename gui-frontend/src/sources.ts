@@ -156,6 +156,15 @@ export function isStream(s: SourceDto): s is StreamSource {
   return s.type === 'kafka' || s.type === 'eventHubs';
 }
 
+/** What a source reads from, for the types that name a place: its brokers, namespace, host or org. */
+export function readsFrom(s: SourceDto): string {
+  if (s.type === 'kafka') return s.brokers;
+  if (s.type === 'eventHubs') return s.namespace;
+  if (s.type === 'sftp' || isSql(s)) return s.host;
+  if (s.type === 'oktaLogs') return s.org;
+  return '';
+}
+
 /** What a source reads, as its row says it. */
 export function reads(s: SourceDto): string {
   if (s.type === 'kafka') return s.topics.join(', ');

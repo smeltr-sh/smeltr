@@ -81,7 +81,6 @@ export type Route =
   // `focus` is a map node's own way in: which card to land on and
   // highlight, distinct from `json`, which replaces the whole page.
   // `only` narrows a list to the objects an editor's Connections linked to (`connections.ts`).
-  | { tab: 'build'; page: 'sources'; json: boolean; focus?: string; only?: string[] }
   | { tab: 'build'; page: 'destinations'; json: boolean; focus?: string; only?: string[] }
   | { tab: 'build'; page: 'samples' }
   | { tab: 'build'; page: 'tests'; only?: string[] }
@@ -98,7 +97,8 @@ export type Route =
   | {
       tab: 'build';
       page: 'routes';
-      json: boolean;
+      json: false | 'sources' | 'routes';
+      focus?: string;
       sampling?: boolean;
       only?: string[];
       make?: Making;
@@ -279,7 +279,6 @@ const SECTIONS: Partial<Record<Tab, SectionItem[]>> = {
   ],
   build: [
     { label: 'Routes', hash: '#/build/routes' },
-    { label: 'Sources', hash: '#/build/sources' },
     { label: 'Pipelines', hash: '#/build/pipelines' },
     { label: 'Destinations', hash: '#/build/destinations' },
     { label: 'Resources', hash: '#/build' },
@@ -358,7 +357,6 @@ const SECTION_OF: Record<Route['page'], string | null> = {
   metrics: 'Metrics',
   logs: 'Logs',
   graph: null,
-  sources: 'Sources',
   destinations: 'Destinations',
   samples: 'Resources',
   tests: 'Resources',
@@ -396,7 +394,6 @@ export function section(route: Route): { items: SectionItem[]; here: string } | 
  * chip has nothing to say there. A display rule only: hiding the chip on these pages does not change the
  * stored scope, which still applies to the next authoring page. */
 const SCOPED_PAGES: ReadonlySet<Route['page']> = new Set([
-  'sources',
   'destinations',
   'samples',
   'tests',
@@ -540,7 +537,13 @@ export function parseRoute(hash: string): Route {
       }
       // `json` is a reserved word at this slot (as it is for every other
       // raw-JSON page); anything else there is a map node's focus id.
-      if (parts[1] === 'sources' || parts[1] === 'destinations') {
+      // The Routes page edits the sources too: `sources/` is its way in to one of them, or to their raw JSON.
+      if (parts[1] === 'sources') {
+        const json = parts[2] === 'json' && 'sources';
+        const at = parts[2] && !json ? { focus: decodeURIComponent(parts[2]) } : only(search);
+        return { tab: 'build', page: 'routes', json, ...at };
+      }
+      if (parts[1] === 'destinations') {
         const page = parts[1];
         if (parts[2] === 'json') return { tab: 'build', page, json: true };
         if (parts[2])
@@ -561,7 +564,7 @@ export function parseRoute(hash: string): Route {
         return {
           tab: 'build',
           page: 'routes',
-          json: json(2),
+          json: json(2) && 'routes',
           ...(parts[2] === 'sample' ? { sampling: true } : {}),
           ...only(search),
           ...(make ? { make } : {}),
@@ -771,17 +774,17 @@ export function editorForHeld(file: string): string | null {
 
 /** The pages `edits.ts` names a file after. */
 const HELD_PAGES: Record<string, string> = {
-  sources: 'sources',
+  sources: 'routes',
   destinations: 'destinations',
   routes: 'routes',
-  manifest: 'routes',
+  exceptions: 'routes',
   lookups: 'lookups',
   grok: 'grok',
   schemas: 'schemas',
 };
 
 const SECTION_PAGES: Record<string, string> = {
-  'sources.json': 'sources',
+  'sources.json': 'routes',
   'destinations.json': 'destinations',
   'routes.json': 'routes',
   'lookup-tables.json': 'lookups',

@@ -173,17 +173,9 @@
     "delay": 2500
   },
   {
-    "name": "12-sources",
-    "hash": "#/build/sources",
-    "scope": "network",
-    "branch": "work",
-    "themes": ["light", "dark"],
-    "delay": 2500
-  },
-  {
     "name": "12a-source-kafka-form",
     "site": "kafka-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -202,7 +194,7 @@
   {
     "name": "12b-source-s3-sqs-form",
     "site": "s3-sqs-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -225,7 +217,7 @@
   {
     "name": "12c-source-azure-blob-queue-form",
     "site": "azure-blob-queue-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -249,7 +241,7 @@
   {
     "name": "12d-source-gcs-pubsub-form",
     "site": "gcs-pubsub-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -272,7 +264,7 @@
   {
     "name": "12e-source-event-hubs-form",
     "site": "event-hubs-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -297,7 +289,7 @@
   {
     "name": "12f-source-http-api-form",
     "site": "http-api-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -322,7 +314,7 @@
   {
     "name": "12g-source-okta-form",
     "site": "okta-logs-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -343,7 +335,7 @@
   {
     "name": "12h-source-hec-receiver-form",
     "site": "hec-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -361,7 +353,7 @@
   {
     "name": "12i-source-s2s-receiver-form",
     "site": "s2s-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -385,7 +377,7 @@
   {
     "name": "12j-source-otlp-receiver-form",
     "site": "otlp-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -403,7 +395,7 @@
   {
     "name": "12k-source-syslog-receiver-form",
     "site": "syslog-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -425,7 +417,7 @@
   {
     "name": "12l-source-http-receiver-form",
     "site": "http-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -445,7 +437,7 @@
   {
     "name": "12m-source-s3-list-form",
     "site": "s3-list-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -467,7 +459,7 @@
   {
     "name": "12n-source-gcs-list-form",
     "site": "gcs-list-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -489,7 +481,7 @@
   {
     "name": "12o-source-azure-blob-list-form",
     "site": "azure-blob-list-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -512,7 +504,7 @@
   {
     "name": "12p-source-sftp-form",
     "site": "sftp-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -543,7 +535,7 @@
   {
     "name": "12q-source-metrics-form",
     "site": "metrics-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -561,7 +553,7 @@
   {
     "name": "12r-source-logs-form",
     "site": "logs-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -579,7 +571,7 @@
   {
     "name": "12s-source-prometheus-receiver-form",
     "site": "prometheus-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -597,7 +589,7 @@
   {
     "name": "12t-source-elastic-receiver-form",
     "site": "elastic-receiver-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -614,7 +606,7 @@
   {
     "name": "12u-source-postgres-form",
     "site": "postgres-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
@@ -640,7 +632,7 @@
   {
     "name": "12v-source-mysql-form",
     "site": "mysql-source-form",
-    "hash": "#/build/sources",
+    "hash": "#/build/routes",
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],

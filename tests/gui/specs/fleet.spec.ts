@@ -15,7 +15,7 @@ type Bundle = {
   destinations?: unknown[];
   pipelines?: Pipeline[];
   routes?: unknown[];
-  manifest?: unknown;
+  exceptions?: unknown;
 };
 
 // Sinks are set up before the fleet and torn down after it, so a worker never spends its shutdown failing to
@@ -55,9 +55,9 @@ async function deploy(
     const [at, q] = [`/api/areas/${scope}`, query(branch)];
     if (b.destinations) await api.put(`${at}/destinations?${q}`, b.destinations);
     for (const p of b.pipelines ?? []) await api.put(`${at}/pipelines/${p.id}?${q}`, p);
-    if (b.sources) await api.put(`${at}/sources?${q}`, b.sources);
-    if (b.routes) await api.put(`${at}/routes?${q}`, b.routes);
-    if (b.manifest) await api.put(`${at}/manifest?${q}`, b.manifest);
+    const { sources, routes, exceptions } = b;
+    if (sources || routes || exceptions)
+      await api.put(`${at}/sources-and-routes?${q}`, { sources, routes, exceptions });
   }
   await api.openChange(branch, branch);
   await api.deploy(branch);
@@ -857,7 +857,7 @@ test('rows that do not come out are put down to a route or a step', async ({
   await deploy(api, 'attribution', ['east'], {
     east: {
       ...metricsTo(es.url, trim, { condition: '_raw.includes("smeltr_rows")' }),
-      manifest: { exceptions: { kinds: { Unmatched: 'drop' } } },
+      exceptions: { kinds: { Unmatched: 'drop' } },
     },
   });
   await fleet.startWorker(leader, api, 'east', 'east-1');
@@ -918,7 +918,7 @@ test('each group runs a configuration of its own', async ({ admin, api, fleet, l
 
   // A source in one group does not exist in the other.
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: 'east east — live' }).click();
   await expect(admin.getByText('own-metrics').first()).toBeVisible();

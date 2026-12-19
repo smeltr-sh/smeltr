@@ -435,9 +435,17 @@ const ACCESS_LOG = [
 
 /** A new pipeline for a route from `web`, opened at `hash`, on pasted access-log lines in place of a capture. */
 async function makePipeline(admin: Page, leader: Leader, api: Api, hash: string) {
-  await api.put(`${SHARED}/sources${ON}`, [
-    { id: 'web', type: 'socketReceiver', framing: 'syslog', port: 6514, allowFrom: ['10.0.0.0/8'] },
-  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'web',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
   await goto(admin, leader, hash);
   // The dialog grows when its targets arrive, which would move Cancel from under the click.
   await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
@@ -491,9 +499,17 @@ test("a new pipeline's CSV columns take a produced schema's types over the sampl
   await api.put(`${SHARED}/schemas${ON}`, [
     { id: 'tally', fields: [{ field: 'code', type: 'str' }] },
   ]);
-  await api.put(`${SHARED}/sources${ON}`, [
-    { id: 'web', type: 'socketReceiver', framing: 'syslog', port: 6514, allowFrom: ['10.0.0.0/8'] },
-  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'web',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
   await goto(admin, leader, '#/build/pipelines/new?source=web');
   // The dialog grows when its targets arrive, which would move Cancel from under the click.
   await expect(admin.getByRole('dialog').getByLabel('Capture target')).toBeVisible();
@@ -625,7 +641,9 @@ async function arrangeMisfit(api: Api, branch: string) {
   const on = `?branch=${branch}`;
   const DEFAULT = '/api/areas/default';
   await api.put(`${DEFAULT}/schemas${on}`, [LOGIN, AUDIT]);
-  await api.put(`${DEFAULT}/sources${on}`, [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }]);
+  await api.put(`${DEFAULT}/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`${DEFAULT}/pipelines/logins${on}`, {
     id: 'logins',
     name: 'logins',
@@ -640,9 +658,17 @@ async function arrangeMisfit(api: Api, branch: string) {
       defaultIndex: 'logs',
     },
   ]);
-  await api.put(`${DEFAULT}/routes${on}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'logins', deliver: [{ to: ['search'] }] },
-  ]);
+  await api.put(`${DEFAULT}/sources-and-routes${on}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'logins',
+        deliver: [{ to: ['search'] }],
+      },
+    ],
+  });
 }
 
 /** A fixture's path, for an upload. */
@@ -1251,16 +1277,18 @@ test('review names five fields a schema recommends and the rows lack, and a butt
       fields: wide.map((field) => ({ field, type: 'str', requirement: 'recommended' })),
     },
   ]);
-  await api.put(`${DEFAULT}/sources${on}`, [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }]);
+  await api.put(`${DEFAULT}/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`${DEFAULT}/pipelines/conns${on}`, {
     id: 'conns',
     name: 'conns',
     steps: [],
     produces: ['conn'],
   });
-  await api.put(`${DEFAULT}/routes${on}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'conns', deliver: [] },
-  ]);
+  await api.put(`${DEFAULT}/sources-and-routes${on}`, {
+    routes: [{ id: 'r1', source: 'm1', condition: null, pipeline: 'conns', deliver: [] }],
+  });
   await api.openChange('conns', 'Connections');
   await admin.setViewportSize({ width: 1920, height: 1080 });
   await goto(admin, leader, '#/changes/review/conns');

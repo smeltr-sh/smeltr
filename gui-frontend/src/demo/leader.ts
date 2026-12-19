@@ -231,16 +231,24 @@ export const WAKING_EVENT = 'smeltr-demo:waking';
 const unreachable = (message: string, status: number): Answer =>
   refused(status, [bareError(message)]);
 
-/** The sections a bundle stores as one file each, by the path within an area the GUI writes them at: the section's
- * key in a bundle, and its file. */
-const SECTIONS: Record<string, [string, string]> = {
-  '/sources': ['sources', 'sources.json'],
-  '/destinations': ['destinations', 'destinations.json'],
-  '/routes': ['routes', 'routes.json'],
-  '/lookups': ['lookupTables', 'lookup-tables.json'],
-  '/grok-patterns': ['grokPatterns', 'grok-patterns.json'],
+/** Maps each section a bundle keeps in one file to that file's name, by the section's key. */
+const FILES: Record<string, string> = {
+  sources: 'sources.json',
+  destinations: 'destinations.json',
+  routes: 'routes.json',
+  exceptions: 'system.json',
+  lookupTables: 'lookup-tables.json',
+  grokPatterns: 'grok-patterns.json',
   // One file per schema; a save is told as the directory that holds them.
-  '/schemas': ['schemas', 'schemas'],
+  schemas: 'schemas',
+};
+
+/** Maps the path within an area that a PUT writes to onto the section it replaces whole. */
+const SECTIONS: Record<string, string> = {
+  '/destinations': 'destinations',
+  '/lookups': 'lookupTables',
+  '/grok-patterns': 'grokPatterns',
+  '/schemas': 'schemas',
 };
 
 /** The kind of object each section of an area's path holds, as the service names it. */
@@ -603,11 +611,11 @@ export class DemoLeader {
   }
 
   /** Commit `edit` to `scope` of `name` once the service says a save would take what it leaves, with the subject the
-   * leader's save of the same kind writes. */
+   * leader's save of the same kind writes. `paths` lists every file the edit changes. */
   private async write(
     name: string,
     scope: string,
-    path: string,
+    paths: string | string[],
     subject: string,
     edit: (bundle: Bundle, held: Held) => void,
   ): Promise<Answer> {
@@ -646,8 +654,10 @@ export class DemoLeader {
       commit: branch.commit,
       parent,
     });
-    const file = `${scope === SHARED ? SHARED : `groups/${scope}`}/${path}`;
-    if (!branch.touches.includes(file)) branch.touches.push(file);
+    for (const path of [paths].flat()) {
+      const file = `${scope === SHARED ? SHARED : `groups/${scope}`}/${path}`;
+      if (!branch.touches.includes(file)) branch.touches.push(file);
+    }
     this.save();
     return ok({ commit: branch.commit });
   }
@@ -849,11 +859,25 @@ export class DemoLeader {
     }
 
     if (method === 'PUT' && within !== undefined && SECTIONS[within]) {
-      const [section, file] = SECTIONS[within];
+      const section = SECTIONS[within];
       const items = json();
-      return this.write(name, scope, file, `edit ${section}`, (b) => {
+      return this.write(name, scope, FILES[section], `edit ${section}`, (b) => {
         b[section] = items;
       });
+    }
+    if (method === 'PUT' && within === '/sources-and-routes') {
+      // A part left out stays as it is; a `null` `exceptions` gives the built-in answers.
+      const parts = Object.entries(json()).filter(([, value]) => value !== undefined);
+      const given = parts.map(([part]) => part);
+      return this.write(
+        name,
+        scope,
+        given.map((part) => FILES[part]),
+        `edit ${given.join(' and ')}`,
+        (b) => {
+          for (const [part, value] of parts) b[part] = value ?? undefined;
+        },
+      );
     }
     const pipeline = within?.match(/^\/pipelines\/([^/]+)$/);
     if (pipeline && (method === 'PUT' || method === 'DELETE')) {
@@ -1403,10 +1427,7 @@ export class DemoLeader {
         ),
       ]);
     }
-    const file =
-      section === 'pipelines'
-        ? `pipelines/${id}.json`
-        : Object.values(SECTIONS).find(([key]) => key === section)![1];
+    const file = section === 'pipelines' ? `pipelines/${id}.json` : FILES[section];
     return this.write(name, scope, file, `undo changes to ${noun} ${back.name}`, (b) => {
       b[section] = back.objects;
     });
