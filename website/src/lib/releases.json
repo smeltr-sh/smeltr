@@ -1,11 +1,15 @@
 [
   {
     "version": "1.5.1",
-    "summary": "The Routes page lists its routes in a table you can search and sort, as the Sources and Destinations pages do.",
+    "summary": "The Routes page now holds your sources and their routes, in a table you can search and sort.",
     "features": [
       {
         "title": "Before you upgrade",
         "items": [
+          {
+            "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
+            "prs": [1580]
+          },
           {
             "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
             "prs": [1586]
@@ -20,7 +24,7 @@
             "prs": [1568]
           },
           {
-            "text": "A closed row on the Sources or Destinations page now says how many save errors it holds, as a row on the Routes page does. Before, only the Routes page said it.",
+            "text": "A closed row on the Destinations page now says how many save errors it holds, as a row on the Routes page does. Before, only the Routes page said it.",
             "prs": [1568]
           },
           {
@@ -30,6 +34,14 @@
           {
             "text": "You can now type to narrow the list in the dropdowns that choose a route's source, pipeline or destination, a sample's source, a schema to add, or a secret. Their + New… choice stays at the bottom while you scroll. Before, these were plain dropdowns.",
             "prs": [1572]
+          },
+          {
+            "text": "The Sources page is now part of the Routes page. Every source has a row there, whether it is routed or not. A row opens on the source's routes, with its settings folded above them. Removing a source removes its routes, and renaming a source renames it in its routes. A source added from a route now waits for Save, as every other edit on the page does. Before, sources had a page of their own, and a source with no route was not on the Routes page.",
+            "prs": [1580]
+          },
+          {
+            "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. `shared/`'s pipelines are listed among the group's own, and a `shared/` pipeline's name opens it in `shared/`. Before, `shared/`'s pipelines were listed under a heading of their own, and the list had no search.",
+            "prs": [1595]
           }
         ]
       },
@@ -55,12 +67,27 @@
         "title": "Run a fleet",
         "items": [
           {
-            "text": "Each worker now records six metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`: what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
-            "prs": [1582]
+            "text": "Each worker now records metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`. They include what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
+            "prs": [1582, 1585]
           },
           {
             "text": "Status → Metrics now shows a metric whose name has `_ratio` in it as a percent, on its axis and in its table. `smeltr_destination_pace_headroom_ratio` is one. Before, it showed the fraction as a number from 0 to 1.",
             "prs": [1582]
+          },
+          {
+            "text": "Issues now warns when a worker's CPU use averages 90% or more of its limit over 5 minutes. The warning says to add workers to its group or give it more CPU.",
+            "prs": [1585]
+          }
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "On Status → Metrics, a counter's Average now covers only the part of the window its series has points in. Before, it covered the whole window, so a worker that started or stopped partway through read low.",
+            "prs": [1589]
           }
         ]
       }

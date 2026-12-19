@@ -55,6 +55,20 @@ describe('a save through a validation', () => {
     expect(v.message('r1', 'source')).toBe('unknown source "gone"');
   });
 
+  it('places the errors of every section it saves, and no other', async () => {
+    const v = new Validation('sources', 'routes');
+    await v.save(async () =>
+      refused(
+        on('sources', 'k', 'brokers', 'no brokers'),
+        on('routes', 'r1', 'condition', 'bad condition'),
+        on('destinations', 'd', 'url', 'no url'),
+      ),
+    );
+    expect(v.message('k', 'brokers')).toBe('no brokers');
+    expect(v.message('r1', 'condition')).toBe('bad condition');
+    expect(v.message('d', 'url')).toBeNull();
+  });
+
   it('starts each save clear', async () => {
     const v = new Validation('sources');
     await v.save(async () => refused(on('sources', 'k', 'brokers', 'no brokers')));

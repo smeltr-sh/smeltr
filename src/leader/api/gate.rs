@@ -910,7 +910,7 @@ mod tests {
         fn router(auth: Auth) -> Router {
             Router::new()
                 .route("/api/areas/:area", get(reached))
-                .route("/api/areas/:area/sources", put(reached))
+                .route("/api/areas/:area/sources-and-routes", put(reached))
                 .route("/api/accounts", get(reached))
                 .route_layer(axum::middleware::from_fn_with_state(auth, require_principal))
         }
@@ -996,7 +996,7 @@ mod tests {
             let (status, body) = ask(at, &auth, &viewer, "GET", "/api/areas/payments").await;
             assert_eq!((status, body.as_str()), (200, "reached"));
 
-            let (status, body) = ask(at, &auth, &viewer, "PUT", "/api/areas/payments/sources").await;
+            let (status, body) = ask(at, &auth, &viewer, "PUT", "/api/areas/payments/sources-and-routes").await;
             assert_eq!(status, 403, "{body}");
             assert!(body.contains("this needs editor in payments"), "{body}");
 
@@ -1044,7 +1044,12 @@ mod tests {
                 ask(at, &auth, &person, "GET", "/api/accounts").await,
                 (200, "reached".to_string())
             );
-            assert_eq!(ask(at, &auth, &person, "PUT", "/api/areas/search/sources").await.0, 200);
+            assert_eq!(
+                ask(at, &auth, &person, "PUT", "/api/areas/search/sources-and-routes")
+                    .await
+                    .0,
+                200
+            );
         }
 
         /// A change that wrote nothing of its own is recorded by the gate, under the way it came in. One that
@@ -1124,13 +1129,13 @@ mod tests {
             let agent = serve_by_agent(auth.clone()).await;
 
             assert_eq!(
-                ask(direct, &auth, &person, "PUT", "/api/areas/payments/sources")
+                ask(direct, &auth, &person, "PUT", "/api/areas/payments/sources-and-routes")
                     .await
                     .0,
                 200
             );
             assert_eq!(ask(agent, &auth, &person, "GET", "/api/areas/payments").await.0, 200);
-            let (status, body) = ask(agent, &auth, &person, "PUT", "/api/areas/payments/sources").await;
+            let (status, body) = ask(agent, &auth, &person, "PUT", "/api/areas/payments/sources-and-routes").await;
             assert_eq!(status, 403, "{body}");
             assert!(body.contains("this needs editor in payments"), "{body}");
 
@@ -1148,7 +1153,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                ask(agent, &auth, &person, "PUT", "/api/areas/payments/sources").await.0,
+                ask(agent, &auth, &person, "PUT", "/api/areas/payments/sources-and-routes")
+                    .await
+                    .0,
                 200
             );
             assert_eq!(

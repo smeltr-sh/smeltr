@@ -25,6 +25,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The CPU time a worker used between two samples, and the wall time between them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CpuUsed {
+    /// The CPU time used.
+    pub(crate) time: Duration,
+    /// The wall time that CPU time was measured over.
+    pub(crate) over: Duration,
+}
+
 /// One sample.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct ResourceUsage {
@@ -34,9 +43,9 @@ pub(crate) struct ResourceUsage {
     /// `None` on the first sample of a process's life: a rate needs a previous reading, and
     /// reporting zero would say "idle" about a worker that has simply just started.
     pub(crate) cpu_percent: Option<f64>,
-    /// The CPU time behind `cpu_percent`: what was used since the previous sample. `None` exactly when
-    /// `cpu_percent` is.
-    pub(crate) cpu_used: Option<Duration>,
+    /// The CPU time behind `cpu_percent`: what was used since the previous sample, and over how long. `None` exactly
+    /// when `cpu_percent` is.
+    pub(crate) cpu_used: Option<CpuUsed>,
     /// How many cores `cpu_percent` is a percentage of: a container's own quota where one was
     /// found, every core the host has otherwise. Fractional under a quota, which is what a k8s
     /// `cpu: 500m` limit is.
@@ -117,15 +126,16 @@ impl Sampler {
             if *prev_source != cpu.source {
                 return None;
             }
-            let elapsed = cpu.at.saturating_duration_since(*prev_at).as_secs_f64();
-            if elapsed <= 0.0 || cpu.limit_cores <= 0.0 {
+            let over = cpu.at.saturating_duration_since(*prev_at);
+            if over.is_zero() || cpu.limit_cores <= 0.0 {
                 return None;
             }
             // A tree's total falls when a process leaves it without a parent in the tree to carry
             // its time on: always on Windows, on Linux an orphan adopted outside the tree. Such a
             // total starts over rather than reading as idle.
             let used = time.checked_sub(*prev_time)?;
-            Some((used, (used.as_secs_f64() / elapsed / cpu.limit_cores * 100.0).max(0.0)))
+            let percent = (used.as_secs_f64() / over.as_secs_f64() / cpu.limit_cores * 100.0).max(0.0);
+            Some((CpuUsed { time: used, over }, percent))
         });
         let (cpu_used, cpu_percent) = cpu_rate.unzip();
         let cpu_limited = cpu.limited;
@@ -1857,7 +1867,7 @@ mod tests {
         assert_eq!(rate(11, 2), Some(100.0), "and the next reading measures from there");
     }
 
-    /// `cpu_used` is the CPU time that `cpu_percent` is a rate of.
+    /// `cpu_used` is the CPU time that `cpu_percent` is a rate of, and the time it was taken over.
     #[test]
     fn the_cpu_time_used_is_what_the_rate_was_taken_of() {
         let start = Instant::now();
@@ -1879,7 +1889,11 @@ mod tests {
             (usage.cpu_used, usage.cpu_percent)
         };
         assert_eq!(sample(10, 0), (None, None), "a rate needs a previous reading");
-        assert_eq!(sample(13, 2), (Some(Duration::from_secs(3)), Some(75.0)));
+        let used = CpuUsed {
+            time: Duration::from_secs(3),
+            over: Duration::from_secs(2),
+        };
+        assert_eq!(sample(13, 2), (Some(used), Some(75.0)));
     }
 
     /// The two builders below feed the counter-identity tests, which are Linux's alone.

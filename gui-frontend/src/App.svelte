@@ -621,11 +621,6 @@
         {@const MapPage = pages.graph}
         <MapPage stats={route.stats} q={route.q} />
       {/if}
-    {:else if route.page === 'sources'}
-      {#if pages.sources}
-        {@const SourcesPage = pages.sources}
-        <SourcesPage showJson={route.json} focus={route.focus} only={route.only} />
-      {/if}
     {:else if route.page === 'destinations'}
       {#if pages.destinations}
         {@const DestinationsPage = pages.destinations}
@@ -667,6 +662,7 @@
         <RoutesPage
           showJson={route.json}
           sampling={route.sampling}
+          focus={route.focus}
           only={route.only}
           make={route.make}
           chose={route.chose}
