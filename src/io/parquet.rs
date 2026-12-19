@@ -1153,21 +1153,20 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
         .collect();
     let values: Vec<Option<Encoded<'_>>> = rows.iter().flatten().map(|(_, v)| Some(*v)).collect();
     let (values, _) = map_values(&values, map_value(entries));
-    let held: Vec<bool> = (0..values.len()).map(|e| values.is_valid(e)).collect();
-    let mut at = held.iter();
-    let lengths: Vec<usize> = (rows.iter())
+    let held = BooleanArray::from_iter((0..values.len()).map(|e| Some(values.is_valid(e))));
+    let mut kept = held.values().iter();
+    let keys: Vec<Vec<&str>> = (rows.iter())
         .map(|members| {
             members
                 .iter()
-                .filter(|_| *at.next().expect("a value per member"))
-                .count()
+                .filter(|_| kept.next().expect("a value per member"))
+                .map(|(key, _)| *key)
+                .collect()
         })
         .collect();
-    let keys: StringArray = (rows.iter().flatten().zip(&held))
-        .filter(|(_, held)| **held)
-        .map(|((key, _), _)| Some(*key))
-        .collect();
-    let values = arrow_select::filter::filter(&values, &BooleanArray::from(held)).expect("a mask of its length");
+    let lengths = keys.iter().map(Vec::len);
+    let keys: StringArray = keys.iter().flatten().map(Some).collect();
+    let values = arrow_select::filter::filter(&values, &held).expect("a mask of its length");
     let Arrow::Struct(fields) = entries.data_type() else {
         unreachable!("a map's entries are a struct of its key and its value")
     };
@@ -2781,10 +2780,7 @@ mod tests {
             narrow.unfit(&row(1)).as_deref(),
             Some("m.a is 1099511627776, which a 32-bit integer column cannot hold")
         );
-        assert_eq!(
-            narrow.unfit(&row(2)).as_deref(),
-            Some(r#"m.c is "y", which is no i64"#)
-        );
+        assert_eq!(narrow.unfit(&row(2)).as_deref(), Some(r#"m.c is "y", which is no i64"#));
         assert_eq!(
             narrow.unfit(&row(3)).as_deref(),
             Some("v is 7, which a map column cannot hold: a map takes an object")
