@@ -5446,6 +5446,23 @@ test('A10: the Sources page names the worker that holds a listing source', async
   await expect(row).toContainText(/held by w1, last heard \d+s ago/, { timeout: 60_000 });
 });
 
+// A list says each row's type even when every row is of one type; the type chips show only when there is a type to
+// pick between.
+test('A10: the Sources page shows the type column with one type of source, and no type chips', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'own-logs', type: 'logs', minLevel: 'info' },
+    { id: 'more-logs', type: 'logs', minLevel: 'warn' },
+  ]);
+  await goto(admin, leader, '#/build/sources');
+  await expect(admin.getByRole('button', { name: /^own-logs\b/ })).toContainText('smeltr logs');
+  await expect(admin.getByRole('button', { name: 'type', exact: true })).toBeVisible();
+  await expect(admin.getByRole('group', { name: 'Type' })).toHaveCount(0);
+});
+
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
 // source a file sets to trace shows the debug it reads.
 test('A10: a logs source never offers trace, and one set to trace shows debug', async ({
