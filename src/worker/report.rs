@@ -334,14 +334,14 @@ pub(crate) fn record_memory_gauge(registry: &Metrics, process: &str) -> u64 {
     bytes
 }
 
-/// What this worker spends against what it is allowed (`usage`), in its supervisor's `registry`, so an admin can
-/// look back over it. Each figure is there twice: as it is, and as a fraction of the worker's own limit, so workers
+/// Records `usage`, what this worker spends against what it may spend, in its supervisor's `registry`, so an admin
+/// can look back over it. Each figure is there twice: as it is, and as a fraction of the worker's own limit, so workers
 /// given different limits read on one scale. CPU is a counter rather than a gauge of its rate, because the leader
 /// keeps a gauge's highest value in each bucket and a counter's sum, and only the sum shows a worker that sits idle.
 pub(crate) fn record_resource_metrics(registry: &Metrics, usage: &crate::resources::ResourceUsage) {
     if let Some(used) = usage.cpu_used {
         registry.incr_seconds("smeltr_worker_cpu_seconds_total", &[], used.as_secs_f64());
-        // `cpu_used` is only ever measured against more than zero cores.
+        // `cpu_limit_cores` is above zero whenever `cpu_used` is `Some`, so this divides safely.
         registry.incr_seconds(
             "smeltr_worker_cpu_usage_total",
             &[],

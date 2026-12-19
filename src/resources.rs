@@ -1857,7 +1857,7 @@ mod tests {
         assert_eq!(rate(11, 2), Some(100.0), "and the next reading measures from there");
     }
 
-    /// What the counters in the registry add up is the very time `cpu_percent` was a rate of.
+    /// The counters in the registry add up to the CPU time that `cpu_percent` is a rate of.
     #[test]
     fn the_cpu_time_used_is_what_the_rate_was_taken_of() {
         let start = Instant::now();
