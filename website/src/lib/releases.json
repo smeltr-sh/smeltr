@@ -9,6 +9,10 @@
           {
             "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
             "prs": [1580]
+          },
+          {
+            "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
+            "prs": [1586]
           }
         ]
       },
@@ -38,6 +42,15 @@
           {
             "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. `shared/`'s pipelines are listed among the group's own, and a `shared/` pipeline's name opens it in `shared/`. Before, `shared/`'s pipelines were listed under a heading of their own, and the list had no search.",
             "prs": [1595]
+          }
+        ]
+      },
+      {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none gets statistics for its first 100 columns and none for the rest. This keeps the manifests of a table with many columns small. Before, every column got statistics, with a string's bounds cut to 16 characters, whatever the table set.",
+            "prs": [1586]
           }
         ]
       },

@@ -14,7 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    Datum, Literal, ManifestStatus, PartitionField, PrimitiveLiteral, PrimitiveType, TableMetadata, Transform, Type,
+    DataFile, Datum, Literal, ManifestStatus, PartitionField, PrimitiveLiteral, PrimitiveType, TableMetadata,
+    Transform, Type,
 };
 use iceberg::table::Table;
 use iceberg::transform::create_transform_function;
@@ -57,6 +58,9 @@ pub struct LiveFile {
     pub first_row_id: Option<i64>,
     /// One value for each field of the table's default partition spec, in its order.
     pub partition: Vec<Option<Literal>>,
+    /// The file's entry as `iceberg` reads it, its column statistics included. `None` when smeltr's own reader stood
+    /// in for the manifests.
+    pub entry: Option<DataFile>,
 }
 
 /// A table as `iceberg` reads it.
@@ -161,6 +165,7 @@ pub fn read(
             snapshot_id: entry.snapshot_id(),
             first_row_id: entry.data_file().first_row_id(),
             partition,
+            entry: Some(entry.data_file().clone()),
         });
     }
     Ok(ReadBack { metadata, files, gaps })
@@ -327,6 +332,7 @@ fn our_files(
                 snapshot_id: entry.snapshot_id,
                 first_row_id: entry.first_row_id,
                 partition,
+                entry: None,
             };
             if let Some(twice) = files.insert(entry.file_path, file) {
                 return Err(format!(
