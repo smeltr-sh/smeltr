@@ -5,18 +5,16 @@
 <script lang="ts">
   import Button, { BUSY } from './Button.svelte';
   import { reported } from './errors.svelte';
-  import EditInShared from './EditInShared.svelte';
-  import OnlyNotice from './OnlyNotice.svelte';
-  import { Narrowing } from './narrowing.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import { ask } from './Confirm.svelte';
-  import SortButton from './SortButton.svelte';
-  import { TableSort } from './sort.svelte';
+  import ObjectList from './ObjectList.svelte';
   import { NOT_IN_DEMO, editable } from './access';
   import {
     sharedConfig,
+    setScope,
+    SHARED_SCOPE,
     listPipelines,
     listTests,
     deletePipeline,
@@ -25,10 +23,8 @@
   } from './api';
   import { narrowedHash } from './connections';
   import { count } from './time';
-  import TestIcon from './TestIcon.svelte';
   import ExportDialog from './ExportDialog.svelte';
   import ImportDialog from './ImportDialog.svelte';
-  import RowMenu from './RowMenu.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
 
@@ -37,6 +33,8 @@
   // just carries a name nothing opens against, same as it would look up.
   let { sample = '', only }: { sample?: string; only?: string[] } = $props();
 
+  // ObjectList shows a pipeline's menu even to a person who cannot edit, for Export, so `readOnly` hides the other
+  // actions from them.
   const readOnly = !editable();
 
   /** The hash this pipeline's row should link to: `sample`, if carried,
@@ -79,20 +77,6 @@
 
   /** Pipeline `id`'s tests: each that runs it, its own and the end-to-end ones whose records it takes. */
   const testIdsOf = (id: string) => tests.filter((t) => t.pipelines.includes(id)).map((t) => t.id);
-
-  // One sort for both bands: each band sorts within itself, so the shared rows stay under their own heading.
-  const pipelineSort = new TableSort<'name' | 'steps' | 'tests'>();
-  const pipelineColumns = {
-    name: (p: PipelineDto) => p.name,
-    steps: (p: PipelineDto) => p.steps.length,
-    tests: (p: PipelineDto) => testIdsOf(p.id).length,
-  };
-  const narrowing = new Narrowing(() => only);
-  const kept = (p: PipelineDto) => narrowing.keeps(p.id);
-  let sortedPipelines = $derived(pipelineSort.apply(pipelines.filter(kept), pipelineColumns));
-  let sortedSharedPipelines = $derived(
-    pipelineSort.apply(sharedPipelines.filter(kept), pipelineColumns),
-  );
 
   async function load() {
     void loadTests();
@@ -151,112 +135,69 @@
     </p>
   {/if}
 
-  <OnlyNotice {narrowing} ids={[...pipelines, ...sharedPipelines].map((p) => p.id)} />
-
-  {#if !readOnly}
-    <div class="toolbar">
-      <a class="btn primary" href={newPipelineHash}>+ Add pipeline</a>
-      <Button type="button" disabled={NOT_IN_DEMO} onclick={() => (importing = true)}>Import</Button
-      >
-    </div>
-  {/if}
-
   <UnreadableFiles problems={bundleProblems} onchanged={load} />
 
   {#if loading}
     <p class="dim">Loading…</p>
-  {:else if loadFailed}
-    <!-- The error bar says why. -->
-  {:else if pipelines.length === 0}
-    {#if sample && !readOnly}
-      <p class="dim">
-        No pipelines yet. <a href={newPipelineHash}>Create one</a> to run <strong>{sample}</strong>
-        through it.
-      </p>
-    {:else}
-      <p class="dim">No pipelines yet.</p>
-    {/if}
-  {:else}
-    <div class="table-wrap">
-      <table class="readings">
-        <thead>
-          <tr>
-            <th aria-sort={pipelineSort.aria('name')}
-              ><SortButton sort={pipelineSort} key="name">Name</SortButton></th
-            >
-            <th aria-sort={pipelineSort.aria('steps')}
-              ><SortButton sort={pipelineSort} key="steps">Steps</SortButton></th
-            >
-            <th aria-sort={pipelineSort.aria('tests')}
-              ><SortButton sort={pipelineSort} key="tests">Tests</SortButton></th
-            >
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#if sortedSharedPipelines.length > 0}
-            <tr class="bandrow"
-              ><td class="whole" colspan="4"
-                >from shared/ &mdash; every worker group can call or route to these</td
-              ></tr
-            >
-            {#each sortedSharedPipelines as p (p.id)}
-              <tr class="fromshared">
-                <td><span class="shared-dot" title="from shared/"></span>{p.name}</td>
-                <td class="dim" data-label="Steps">{p.steps.length}</td>
-                <td></td>
-                <td class="row-actions">
-                  <EditInShared hash="#/build/pipelines" />
-                </td>
-              </tr>
-            {/each}
-            <tr class="bandrow"><td class="whole" colspan="4">this worker group</td></tr>
-          {/if}
-          {#each sortedPipelines as p (p.id)}
-            {@const ids = testIdsOf(p.id)}
-            <tr>
-              <td><a href={pipelineHash(p.id)}>{p.name}</a></td>
-              <td class="dim" data-label="Steps">{p.steps.length}</td>
-              <td data-label="Tests">
-                {#if ids.length === 0}
-                  <span class="dim">none</span>
-                {:else}
-                  <a class="glyphed" href={narrowedHash('#/build/tests', ids)}
-                    ><TestIcon />{count(ids.length, 'test')}</a
-                  >
-                {/if}
-              </td>
-              <td class="row-actions">
-                <RowMenu label="More actions for {p.name || p.id}">
-                  <Button
-                    type="button"
-                    class="pick"
-                    disabled={NOT_IN_DEMO}
-                    onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
-                  >
-                  {#if !readOnly && areas.length > 1}
-                    <button
-                      type="button"
-                      class="pick"
-                      onclick={() =>
-                        (moving = { part: 'pipeline', id: p.id, name: p.name || p.id })}
-                      >Move to&hellip;</button
-                    >
-                  {/if}
-                  {#if !readOnly}
-                    <Button
-                      class="pick remove"
-                      onclick={() => remove(p.id, p.name)}
-                      disabled={deletingId === p.id ? BUSY : ''}>Delete</Button
-                    >
-                  {/if}
-                </RowMenu>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+  {:else if !loadFailed}
+    <ObjectList
+      items={pipelines}
+      shared={sharedPipelines}
+      noun="pipeline"
+      idLabel="name"
+      idOf={(p) => p.id}
+      nameOf={(p) => p.name || p.id}
+      href={(p) => pipelineHash(p.id)}
+      columns={[
+        { key: 'steps', label: 'steps', value: (p) => p.steps.length },
+        {
+          key: 'tests',
+          label: 'tests',
+          value: (p) => testIdsOf(p.id).length,
+          text: (p) => (testIdsOf(p.id).length ? count(testIdsOf(p.id).length, 'test') : 'none'),
+          href: (p) =>
+            testIdsOf(p.id).length ? narrowedHash('#/build/tests', testIdsOf(p.id)) : undefined,
+        },
+      ]}
+      anchor={(p) => `pipeline-${encodeURIComponent(p.id)}`}
+      {only}
+      empty="No pipelines yet."
+    >
+      {#snippet toolbar()}
+        <a class="btn primary" href={newPipelineHash}>+ Add pipeline</a>
+        <Button type="button" disabled={NOT_IN_DEMO} onclick={() => (importing = true)}
+          >Import</Button
+        >
+      {/snippet}
+      {#snippet rowActions(p)}
+        <Button
+          type="button"
+          class="pick"
+          disabled={NOT_IN_DEMO}
+          onclick={() => (exporting = { id: p.id, name: p.name || p.id })}>Export</Button
+        >
+        {#if !readOnly && areas.length > 1}
+          <button
+            type="button"
+            class="pick"
+            onclick={() => (moving = { part: 'pipeline', id: p.id, name: p.name || p.id })}
+            >Move to&hellip;</button
+          >
+        {/if}
+        {#if !readOnly}
+          <Button
+            class="pick remove"
+            onclick={() => remove(p.id, p.name)}
+            disabled={deletingId === p.id ? BUSY : ''}>Delete</Button
+          >
+        {/if}
+      {/snippet}
+      {#snippet sharedActions()}
+        <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
+          >Edit in shared/</button
+        >
+      {/snippet}
+    </ObjectList>
   {/if}
 </SectionShell>
 <ExportDialog
@@ -276,18 +217,9 @@
 />
 
 <style>
-  /* What `shared/` gave this group: listed, because the group runs it, and not this page's to change. */
-  tr.fromshared td {
-    color: var(--dim);
-  }
-
   .sample-banner {
     font-size: var(--text-body);
     color: var(--ink);
     margin: 1rem 0 0;
-  }
-
-  .toolbar {
-    margin: 1.2rem 0;
   }
 </style>

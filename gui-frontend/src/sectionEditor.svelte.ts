@@ -10,8 +10,8 @@
  * life (`edits.ts`), and the save with the two refusals a save can meet -- a
  * message, or a branch that moved (`SaveConflict`).
  *
- * A page that writes two files makes two of these, and syncs `readAtCommit`
- * between them when one save moves the branch the other saves against.
+ * A page that writes several files makes one of these for each, and saves them
+ * in one commit through `SectionEditors`.
  */
 
 import { onDestroy } from 'svelte';
@@ -97,7 +97,7 @@ export class SectionEditor<T> extends Baseline<T> {
     let pending: (() => void) | null = null;
     $effect(() => {
       pending = null;
-      if (this.loading || this.loadFailed || this.moved) return;
+      if (!this.loaded || this.moved) return;
       const held = opts.held;
       if (!held) {
         hold(file, { value: this.text, baseline: this.saved, readAtCommit: this.readAtCommit });
@@ -117,20 +117,28 @@ export class SectionEditor<T> extends Baseline<T> {
   }
 
   async load(): Promise<void> {
+    await this.loadAlong([]);
+  }
+
+  /** Loads this file, and each of `rest` from the same read. */
+  async loadAlong(rest: Section[]): Promise<void> {
     this.bundleProblems = [];
-    await this.loadWith(async () => this.adoptRead(await getConfig()));
+    await this.loadWith(async () => {
+      const res = await getConfig();
+      if (!(await this.adoptRead(res))) return false;
+      for (const e of rest) await e.adoptRead(res);
+      return true;
+    });
   }
 
   /** Takes this file out of a config read, with the held edit and the rest the
-   * page reads from it. False when the read carried no config. A page that
-   * writes two files loads through one editor and adopts the same read into the
-   * other from `onLoaded`. */
+   * page reads from it. False when the read carried no config. */
   async adoptRead(res: GetConfigResult): Promise<boolean> {
     if (!res.config) return false;
     this.put(this.#opts.pick(res.config));
     this.readAtCommit = res.commit ?? null;
     this.adoptHeld();
-    if (!res.ok) this.bundleProblems = res.errors.map((e) => e.message);
+    this.bundleProblems = res.ok ? [] : res.errors.map((e) => e.message);
     await this.#opts.onLoaded?.(res.config, res);
     // The page shows once what `onLoaded` reads is in. This also ends the load of an editor filled from another's
     // read; such an editor runs no `load` of its own.
@@ -211,16 +219,98 @@ export class SectionEditor<T> extends Baseline<T> {
     }
   }
 
+  /** What is on screen now. When a save that sent this file beside another succeeds at `commit`, this is what is saved
+   * at `commit`. */
+  sending(): (commit: string | null) => void {
+    const value = this.#opts.get();
+    const sent = this.#text(value);
+    return (commit) => {
+      this.settled(value, sent);
+      this.readAtCommit = commit;
+    };
+  }
+
   /** Backs the "Edit JSON" page of a file that is a list. */
   saveFromJson<U>(this: SectionEditor<U[]>, text: string): Promise<JsonSaveResult> {
-    return saveArrayFromJson<U>(
-      text,
-      this.#opts.what ?? this.file,
-      (items) => this.#opts.put(items, this.readAtCommit),
-      (items, res) => {
+    return saveArrayFromJson<U>(text, this.#opts.what ?? this.file, async (items) => {
+      const res = await this.#opts.put(items, this.readAtCommit);
+      if (res.ok) {
         this.put(items);
         this.readAtCommit = res.commit ?? null;
-      },
-    );
+      }
+      return res.ok;
+    });
+  }
+}
+
+/** What `SectionEditors` asks of each file, whatever its value. */
+type Section = Pick<
+  SectionEditor<unknown>,
+  | 'loading'
+  | 'loadFailed'
+  | 'isDirty'
+  | 'saving'
+  | 'conflict'
+  | 'readAtCommit'
+  | 'adoptRead'
+  | 'loadAlong'
+  | 'discard'
+  | 'save'
+  | 'sending'
+>;
+
+/** The files one page writes, saved in one commit by the first file's `put`, which sends them all. One read fills
+ * them all. */
+export class SectionEditors {
+  readonly all: Section[];
+
+  constructor(...all: Section[]) {
+    this.all = all;
+  }
+
+  get loading(): boolean {
+    return this.all.some((e) => e.loading);
+  }
+  get loadFailed(): boolean {
+    return this.all.some((e) => e.loadFailed);
+  }
+  get isDirty(): boolean {
+    return this.all.some((e) => e.isDirty);
+  }
+  get saving(): boolean {
+    return this.all.some((e) => e.saving);
+  }
+  get conflict(): SaveConflict | null {
+    return this.all.find((e) => e.conflict)?.conflict ?? null;
+  }
+  get readAtCommit(): string | null {
+    return this.all[0].readAtCommit;
+  }
+  /** Called when a write made beside these, such as a dialog's, has moved the branch. */
+  set readAtCommit(commit: string | null) {
+    for (const e of this.all) e.readAtCommit = commit;
+  }
+
+  async load(): Promise<void> {
+    const [first, ...rest] = this.all;
+    for (const e of rest) e.loading = true;
+    await first.loadAlong(rest);
+    for (const e of rest) {
+      e.loadFailed = first.loadFailed;
+      e.loading = false;
+    }
+  }
+
+  discard(): void {
+    for (const e of this.all) e.discard();
+  }
+
+  /** True when the files were saved; a refusal saves none of them. */
+  async save(): Promise<boolean> {
+    const [first, ...rest] = this.all;
+    const landing = rest.map((e) => e.sending());
+    if (!(await first.save())) return false;
+    for (const land of landing) land(first.readAtCommit);
+    return true;
   }
 }

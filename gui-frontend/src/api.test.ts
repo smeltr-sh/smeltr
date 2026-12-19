@@ -8,7 +8,7 @@ import {
   mintEnrollmentCode,
   uploadLookupFile,
   getConfig,
-  putSources,
+  putSourcesAndRoutes,
   overwriteBranch,
   bringCurrent,
   MAIN_BRANCH,
@@ -325,7 +325,7 @@ describe('the commit a write is judged against', () => {
   it('is the last read, for a write whose own read it was', async () => {
     serve('c1');
     await getConfig();
-    await putSources([]);
+    await putSourcesAndRoutes({ sources: [] });
     expect(baseSent()).toBe('c1');
   });
 
@@ -334,14 +334,14 @@ describe('the commit a write is judged against', () => {
     await getConfig();
     serve('c2');
     await getConfig();
-    await putSources([], 'c1');
+    await putSourcesAndRoutes({ sources: [] }, 'c1');
     expect(baseSent()).toBe('c1');
   });
 
   it('is absent when the caller says the edit is against no commit', async () => {
     serve('c1');
     await getConfig();
-    await putSources([], null);
+    await putSourcesAndRoutes({ sources: [] }, null);
     expect(baseSent()).toBe(null);
   });
 
@@ -350,7 +350,7 @@ describe('the commit a write is judged against', () => {
   it('falls back to the last read when the caller passes nothing', async () => {
     serve('c1');
     await getConfig();
-    await putSources([], undefined);
+    await putSourcesAndRoutes({ sources: [] }, undefined);
     expect(baseSent()).toBe('c1');
   });
 });
@@ -418,7 +418,7 @@ describe('what a call that succeeded answers beside it', () => {
 
   it('is shown after a save', async () => {
     answering(['unknown source "gone"']);
-    await putSources([]);
+    await putSourcesAndRoutes({ sources: [] });
     expect(
       errors.entries.some((e) => e.errors.some((x) => x.message === 'unknown source "gone"')),
     ).toBe(true);

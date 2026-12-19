@@ -124,9 +124,11 @@ export function described(name: string, labels: string[] = []): { group: string;
 }
 
 /** Returns the unit `name` counts in, as its name says; '' when it says none. A `_ratio` is a fraction from 0 to 1, and
- * a counter of a ratio adds up fractions, so its rate is a fraction too. */
-export function unitOf(name: string): 'ratio' | 'bytes' | 'seconds' | 'rows' | '' {
+ * a counter of a ratio adds up fractions, so its rate is a fraction too. CPU seconds are counted in cores, since their
+ * rate is the number of cores kept busy. */
+export function unitOf(name: string): 'ratio' | 'cores' | 'bytes' | 'seconds' | 'rows' | '' {
   if (name.includes('_ratio')) return 'ratio';
+  if (name.includes('_cores') || name.includes('cpu_seconds')) return 'cores';
   if (name.includes('bytes')) return 'bytes';
   if (name.includes('seconds')) return 'seconds';
   if (name.includes('rows')) return 'rows';

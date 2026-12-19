@@ -35,8 +35,8 @@
     source="logs-source-form"
     height={2000}
     crop={{ x: 608, y: 756, width: 1664, height: 488 }}
-    alt="The smeltr logs form on the Sources page: id worker-logs, min level info."
-    caption="The same source in the Sources page's add dialog, as it is added."
+    alt="The smeltr logs form in the add source dialog: id worker-logs, min level info."
+    caption="The same source in the add source dialog, as it is added."
   />
 
   <h2 id="settings">Settings</h2>

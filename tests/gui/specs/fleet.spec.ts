@@ -15,7 +15,7 @@ type Bundle = {
   destinations?: unknown[];
   pipelines?: Pipeline[];
   routes?: unknown[];
-  manifest?: unknown;
+  exceptions?: unknown;
 };
 
 // Sinks are set up before the fleet and torn down after it, so a worker never spends its shutdown failing to
@@ -55,9 +55,9 @@ async function deploy(
     const [at, q] = [`/api/areas/${scope}`, query(branch)];
     if (b.destinations) await api.put(`${at}/destinations?${q}`, b.destinations);
     for (const p of b.pipelines ?? []) await api.put(`${at}/pipelines/${p.id}?${q}`, p);
-    if (b.sources) await api.put(`${at}/sources?${q}`, b.sources);
-    if (b.routes) await api.put(`${at}/routes?${q}`, b.routes);
-    if (b.manifest) await api.put(`${at}/manifest?${q}`, b.manifest);
+    const { sources, routes, exceptions } = b;
+    if (sources || routes || exceptions)
+      await api.put(`${at}/sources-and-routes?${q}`, { sources, routes, exceptions });
   }
   await api.openChange(branch, branch);
   await api.deploy(branch);
@@ -614,6 +614,53 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
     timeout: 30_000,
   });
   await shoot(admin, panel, 'metrics-ratio-gauge');
+
+  // CPU seconds read as a rate in cores kept busy, and as a total in seconds.
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_worker_cpu_seconds_total&by=worker&windowMinutes=15',
+  );
+  await expect(
+    table.getByRole('row', { name: /^east-1\s+[\d.]+ s(\s+[\d.]+ cores){2}$/ }),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(panel.getByText('cores', { exact: true })).toBeVisible();
+  await shoot(admin, panel, 'metrics-cores');
+});
+
+test("a counter's average counts only the time its series existed", async ({ admin, leader }) => {
+  const pointMillis = 10_000;
+  const fromMillis = Date.now() - 90 * pointMillis;
+  // Five a second for ten points, well inside the window.
+  const points = Array.from({ length: 10 }, (_, i) => [fromMillis + (70 + i) * pointMillis, 5]);
+  await admin.route('**/api/series/metrics', (r) =>
+    r.fulfill({
+      json: {
+        metrics: [{ name: 'smeltr_rows_polled_total', counter: true, labels: { group: ['late'] } }],
+      },
+    }),
+  );
+  await admin.route('**/api/series?*', (r) =>
+    r.fulfill({
+      json: {
+        metric: 'smeltr_rows_polled_total',
+        counter: true,
+        draw: 'perSecond',
+        pointMillis,
+        fromMillis,
+        series: [{ name: 'late', values: ['late'], points }],
+      },
+    }),
+  );
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_rows_polled_total&by=group&windowMinutes=15',
+  );
+  const table = admin.getByRole('region', { name: 'Metric' }).getByRole('table');
+  await expect(table.getByRole('row', { name: /^late\s+500\s+5\/s\s+5\/s$/ })).toBeVisible({
+    timeout: 20_000,
+  });
 });
 
 test('a source blocked by rows no route takes says which, since when, why and what to do', async ({
@@ -810,7 +857,7 @@ test('rows that do not come out are put down to a route or a step', async ({
   await deploy(api, 'attribution', ['east'], {
     east: {
       ...metricsTo(es.url, trim, { condition: '_raw.includes("smeltr_rows")' }),
-      manifest: { exceptions: { kinds: { Unmatched: 'drop' } } },
+      exceptions: { kinds: { Unmatched: 'drop' } },
     },
   });
   await fleet.startWorker(leader, api, 'east', 'east-1');
@@ -871,7 +918,7 @@ test('each group runs a configuration of its own', async ({ admin, api, fleet, l
 
   // A source in one group does not exist in the other.
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: 'east east — live' }).click();
   await expect(admin.getByText('own-metrics').first()).toBeVisible();

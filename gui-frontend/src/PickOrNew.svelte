@@ -107,6 +107,10 @@
     color: var(--dim);
     font-size: 0.8em;
   }
+  /* An inert picker never opens, so it shows no sign of a list. */
+  :global([inert]) .caret {
+    visibility: hidden;
+  }
   .new {
     color: var(--accent);
   }

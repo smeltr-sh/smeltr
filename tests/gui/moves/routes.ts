@@ -19,3 +19,25 @@ export function pillDests(card: Locator): Promise<string[]> {
     .locator('.pill')
     .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.dest ?? ''));
 }
+
+/** Source `id`'s row on the Routes page, opened where it is closed. */
+async function openRow(page: Page, id: string): Promise<Locator> {
+  const row = page.locator(`[id="route-card-${encodeURIComponent(id)}"]`);
+  const head = row.getByRole('button', { name: new RegExp(`^${id}\\b`) }).first();
+  if ((await head.getAttribute('aria-expanded')) !== 'true') await head.click();
+  return row;
+}
+
+/** Opens source `id`'s row and the settings folded inside it. */
+export async function openSettings(page: Page, id: string) {
+  await (await openRow(page, id)).getByRole('button', { name: /^settings\b/ }).click();
+}
+
+/** Opens source `id`'s row and starts a route on it: its first, or one more on its card. */
+export async function routeFrom(page: Page, id: string) {
+  const row = await openRow(page, id);
+  const first = row.getByRole('button', { name: '+ Add route', exact: true });
+  await (
+    (await first.count()) ? first : row.getByRole('button', { name: 'add a pipeline' }).first()
+  ).click();
+}

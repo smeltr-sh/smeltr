@@ -45,8 +45,8 @@
     source="okta-logs-source-form"
     height={2100}
     crop={{ x: 608, y: 538, width: 1664, height: 1024 }}
-    alt="The Okta System Log form on the Sources page: id okta-audit, org https://acme.okta.com, sign in as a service app, client id 0oa1b2c3d4e5f6g7h8i9."
-    caption="The same source in the Sources page's add dialog, before you pick its private key."
+    alt="The Okta System Log form in the add source dialog: id okta-audit, org https://acme.okta.com, sign in as a service app, client id 0oa1b2c3d4e5f6g7h8i9."
+    caption="The same source in the add source dialog, before you pick its private key."
   />
   <p>The same source, signing in with an API token instead:</p>
   <pre><code>{@html highlight(json(examples.oktaTokenSource))}</code></pre>

@@ -1,16 +1,32 @@
 <!--
-  Routes page: `routes.json`, read through `GET /api/areas/:area` and written
-  with `PUT /api/areas/:area/routes`, plus the raw-JSON page. Routes are unordered: each
-  sees every row of its source (`topology::route_masks`), so a row two
-  routes match runs both.
+  Routes page: every source, each row opening to the source's settings and the routes that read it, plus the
+  raw-JSON pages of `sources.json` and `routes.json`. Routes are unordered: each sees every row of its source
+  (`topology::route_masks`), so a row two routes match runs both.
 
-  The Exceptions at the foot are the group's `exceptions`, in its manifest, so saving them writes
-  `system.json` rather than this page's own file. Each route's own Exceptions lay over them and save with the
-  routes. A destination made from a route card is saved to `destinations.json` on Add.
+  It writes three files, read through `GET /api/areas/:area` and saved in one commit (`SectionEditors`), since a
+  route names its source: `sources.json`, the group's `exceptions` in its manifest (`system.json`), and
+  `routes.json`. Each route's own Exceptions take precedence over the group's and save with the routes. A
+  destination made from a route card is saved to `destinations.json` on Add.
 -->
 <script lang="ts">
   import ObjectList from './ObjectList.svelte';
-  import { typeLabel, typeOf, type SourceType } from './sources';
+  import {
+    isStream,
+    reads,
+    readsFrom,
+    typeLabel,
+    typeOf,
+    type SourceType,
+    type StreamSource,
+  } from './sources';
+  import Collapsible from './Collapsible.svelte';
+  import Connections from './Connections.svelte';
+  import Field from './Field.svelte';
+  import IdField from './IdField.svelte';
+  import SourceFields from './SourceFields.svelte';
+  import { SOURCE_KIND } from './sourceKinds';
+  import { holdings, sourceReadings } from './mapTerms';
+  import { Polled } from './poll.svelte';
   import MoveDialog, { type MoveTarget } from './MoveDialog.svelte';
   import type { Area } from './areas';
   // A link can open a new route (`make`, from the map), and a pipeline made for one comes back to it (`chose`):
@@ -24,8 +40,6 @@
   //
   // The new route is held unsaved (`edits.ts`) while the pipeline is made, as any edit here is.
   import EditInShared from './EditInShared.svelte';
-  import OnlyNotice from './OnlyNotice.svelte';
-  import { Narrowing } from './narrowing.svelte';
   import UnreadableFiles from './UnreadableFiles.svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import SectionShell from './SectionShell.svelte';
@@ -35,7 +49,7 @@
   import HeldEdit from './HeldEdit.svelte';
   import Advanced from './Advanced.svelte';
   import RouteFlow from './RouteFlow.svelte';
-  import { bundleRoutes, cards, CHOOSE, unchosen, type Card } from './routeFlow';
+  import { bundleRoutes, cards, CHOOSE, unchosen } from './routeFlow';
   import JsonEditPage from './JsonEditPage.svelte';
   import RoutePreview from './RoutePreview.svelte';
   import ExceptionMatrix from './ExceptionMatrix.svelte';
@@ -60,10 +74,10 @@
     sharedConfig,
     currentScope,
     SHARED_SCOPE,
-    putRoutes,
-    putManifest,
+    setScope,
+    getMapMeasurements,
+    putSourcesAndRoutes,
     putDestinations,
-    putSources,
     kafkaFacts,
     NO_KAFKA_FACTS,
     type KafkaFacts,
@@ -79,12 +93,14 @@
   import { mintRouteId } from './ids';
   import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type OpenTest } from './nav';
   import SecondaryTabs from './SecondaryTabs.svelte';
-  import { SectionEditor } from './sectionEditor.svelte';
+  import { SectionEditor, SectionEditors } from './sectionEditor.svelte';
+  import { saveArrayFromJson } from './page';
   import { provideValidation } from './validation.svelte';
 
   let {
     showJson = false,
     sampling = false,
+    focus,
     only,
     make,
     chose,
@@ -92,9 +108,13 @@
     back,
     test,
   }: {
-    showJson?: boolean;
+    /** The file the raw-JSON page edits, when that page is the one shown. */
+    showJson?: false | 'sources' | 'routes';
     /** The Route a sample tab (`ROUTES_TABS`). */
     sampling?: boolean;
+    /** A source's own way in from the map (design doc "The map"): the row to open and mark. */
+    focus?: string;
+    /** The sources, or the routes by the sources they read, the list is narrowed to. */
     only?: string[];
     /** A new route to open, taking this. */
     make?: Making;
@@ -107,14 +127,11 @@
     /** A test to open on in the Route a sample tab. */
     test?: OpenTest;
   } = $props();
-  const narrowing = new Narrowing(() => only);
-  const kept = (id: string) => narrowing.keeps(id);
-
   let routes: RouteDto[] = $state([]);
+  let sources: SourceDto[] = $state([]);
   // The bundle as read, kept whole so a route preview can be run against the
   // routes on screen rather than against what was last saved.
   let loadedConfig = $state<FileConfigDto | null>(null);
-  let sourceIds: string[] = $state([]);
   /** What each exception does to its row, under each route's own: the group's manifest, not `routes.json`. Every
    * category answered (`withCategories`). */
   let exceptions = $state<ExceptionsDto | undefined>(undefined);
@@ -145,8 +162,6 @@
   });
   /** Puts a destination being made from a route card where the card asked for it (`RouteFlow`). */
   let placing = $state<((dest: string) => void) | null>(null);
-  /** Makes a source being made from a route card that card's (`RouteFlow`). */
-  let sourcing = $state<((source: string) => void) | null>(null);
   /** What a destination made here may name: the catalogs. */
   let kafka: KafkaFacts = $state(NO_KAFKA_FACTS);
   const GROUP_ROWS = CATEGORIES.flatMap((c) => [c, ...kindsOf(c)]);
@@ -160,39 +175,76 @@
   /** `shared/`'s bundle, whose routes this group runs too. Never saved from here: the page writes its own scope. */
   let shared = $state<FileConfigDto | null>(null);
   let sharedRoutes = $derived(shared?.routes ?? []);
+  let sharedSources = $derived(shared?.sources ?? []);
+  /** The group's own first: a route should start on something the group owns rather than on a fleet-wide object it
+   * merely draws on. */
+  let sourceIds = $derived([...sources, ...sharedSources].map((s) => s.id));
+  const sourceOf = (id: string) => [...sources, ...sharedSources].find((s) => s.id === id);
+  /** The rows of this group: its own sources, then the `shared/` sources, then any source that a route of this group
+   * or of `shared/` reads and nothing declares, so every route the group runs shows under its source. */
+  let rows = $derived([
+    ...new Set([...sourceIds, ...[...routes, ...sharedRoutes].map((r) => r.source)]),
+  ]);
   let bundled = $derived(
     bundleRoutes({ routes, pipelines: loadedConfig?.pipelines ?? [] }, shared),
   );
   /** Each route's `routeName`, by id. */
   let routeNames = $derived(new Map(bundled.map((r) => [r.id, r.name])));
   let refusals = $derived([...unchosen(routes), ...problems(exceptions, bundled, destinations)]);
-  // This page writes two files (`edits.ts`): the routes, and the manifest's
-  // answers. The manifest write lands first and can land alone, so a
-  // half-landed save keeps what is still unsaved rather than dropping all.
-  /** The group's answers: a file of its own, read with the routes (`load`) and saved before them (`save`). */
-  const manifestEditor = new SectionEditor<ExceptionsDto | undefined>('manifest', {
-    get: () => exceptions,
-    set: (value) => (exceptions = value),
-    pick: (config) => withCategories(config.exceptions),
-    put: (value, readAtCommit) => putManifest({ exceptions: value ?? null }, readAtCommit),
-    text: (value) => JSON.stringify(value ?? null),
-    parse: (text) => JSON.parse(text) ?? undefined,
+  /** A save's errors on a source's settings, and on a route's condition and its rules' `when`, drawn on them by
+   * `RouteFlow`. */
+  const validation = provideValidation('sources', 'routes');
+  /** The page's one save, used by the sources, routes and exceptions editors: all three in one commit. */
+  const putPage = (_: unknown, readAtCommit: string | null) =>
+    putSourcesAndRoutes(
+      {
+        sources,
+        routes,
+        exceptions: exceptionsEditor.isDirty ? (exceptions ?? null) : undefined,
+      },
+      readAtCommit,
+    );
+  /** The group's exceptions: a file of its own, saved with the sources and the routes (`SectionEditors`). */
+  const exceptionsEditor: SectionEditor<ExceptionsDto | undefined> = new SectionEditor(
+    'exceptions',
+    {
+      get: () => exceptions,
+      set: (value) => (exceptions = value),
+      pick: (config) => withCategories(config.exceptions),
+      put: putPage,
+      validation,
+      text: (value) => JSON.stringify(value ?? null),
+      parse: (text) => JSON.parse(text) ?? undefined,
+    },
+  );
+  const sourcesEditor = new SectionEditor<SourceDto[]>('sources', {
+    get: () => sources,
+    set: (value) => (sources = value),
+    pick: (config) => config.sources,
+    put: putPage,
+    validation,
   });
-  /** A save's errors on a route's condition and its rules' `when`, drawn on them by `RouteFlow`. */
-  const validation = provideValidation('routes');
+  /** Each saved stream source's start, by id. A start that differs from it moves the source when deployed. */
+  let savedStarts = $derived(
+    new Map(
+      (sourcesEditor.saved ? (JSON.parse(sourcesEditor.saved) as SourceDto[]) : [])
+        .filter(isStream)
+        .map((s) => [s.id, JSON.stringify(s.start ?? null)]),
+    ),
+  );
+  const startMoves = (s: StreamSource): boolean =>
+    savedStarts.has(s.id) && savedStarts.get(s.id) !== JSON.stringify(s.start ?? null);
   /** Asks the engine what may follow a dot in a route's expression, over the routes as they are being written. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({ config: JSON.stringify({ ...loadedConfig, routes }), at, text, dot });
+    afterDot({ config: JSON.stringify({ ...loadedConfig, sources, routes }), at, text, dot });
   const routesEditor = new SectionEditor<RouteDto[]>('routes', {
     get: () => routes,
     set: (value) => (routes = value.map(withRules)),
     pick: (config) => config.routes,
-    put: putRoutes,
+    put: putPage,
     validation,
-    onLoaded: async (config, res) => {
+    onLoaded: async (config) => {
       loadedConfig = config;
-      await manifestEditor.adoptRead(res);
-      sourceIds = config.sources.map((s) => s.id);
       pipelineIds = config.pipelines.map((p) => p.id);
       pipelineNames = Object.fromEntries(config.pipelines.map((p) => [p.id, p.name]));
       sharedPipelineIds = new Set();
@@ -205,9 +257,7 @@
       unwired.clear();
     },
   });
-  let isDirty = $derived(routesEditor.isDirty || manifestEditor.isDirty);
-  let saving = $derived(routesEditor.saving || manifestEditor.saving);
-  let conflict = $derived(manifestEditor.conflict ?? routesEditor.conflict);
+  const editors = new SectionEditors(exceptionsEditor, sourcesEditor, routesEditor);
 
   /** One card for each source, holding every route that reads that source (`routeFlow.ts`), by its source. */
   let sourceCards = $derived(new Map(cards(routes).map((c) => [c.source, c])));
@@ -220,11 +270,14 @@
   $effect(() => {
     for (const r of routes) if (overrideCount(r.exceptions) > 0) answering.add(r.id);
   });
-  // A link to one route opens its card.
+  /** The row to show and mark: the one the map landed on, then the one just added. */
+  // Follows the route, which can move to another row without remounting the page.
+  let highlight = $derived(focus);
+  // A link to one source, or to one route, opens its row.
   $effect(() => {
     if (only?.length !== 1) return;
-    const r = routes.find((r) => r.id === only[0]);
-    if (r) opened.add(r.source);
+    const source = routes.find((r) => r.id === only[0])?.source ?? only[0];
+    if (rows.includes(source)) opened.add(source);
   });
   const readOnly = !editable();
   /** The route being moved into another area (`MoveDialog`), by id. */
@@ -240,29 +293,36 @@
     loadedConfig
       ? {
           ...loadedConfig,
+          sources,
           routes,
           exceptions,
         }
       : null,
   );
 
-  /** One read fills both editors, and the manifest's waits on the whole of it. */
-  async function load() {
-    manifestEditor.loading = true;
-    await routesEditor.load();
-    manifestEditor.loadFailed = routesEditor.loadFailed;
-    manifestEditor.loading = false;
-  }
+  const load = () => editors.load();
   void load().then(arrive);
   void kafkaFacts().then((k) => (kafka = k));
 
-  /** A new route starts on a source no route reads yet, so it opens a card of its own; once every source has one, it
-   * starts with no source. */
-  function addRoute() {
-    narrowing.widen();
-    const source = sourceIds.find((s) => !routes.some((r) => r.source === s)) ?? '';
-    opened.add(source);
-    routes.push(newRoute(source));
+  const measured = new Polled(getMapMeasurements, {
+    // As the map does: once per bucket the leader reports (`bucketMillis`). A refused answer's is 0.
+    every: (): number => (measured.value?.ok ? measured.value.bucketMillis : 10_000),
+  });
+  /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under
+   * `shared/`, which runs in every group, each group's. Best-effort: a page without readings still edits. */
+  let readings = $derived(
+    Map.groupBy(sourceReadings(measured.value?.nodes ?? [], currentScope()), (n) => n.id),
+  );
+
+  /** A source being added (`NewSource`): from the toolbar, a copy of `from` when there is one; from a route card,
+   * `place` makes it that card's. */
+  let adding = $state<{ from?: SourceDto; place?: (source: string) => void } | null>(null);
+  /** Adds `made`, unsaved like every other edit here, to the card that asked for it, or as a row of its own. */
+  function addSource(made: SourceDto) {
+    sources.push(made);
+    if (adding?.place) adding.place(made.id);
+    else highlight = made.id;
+    adding = null;
   }
   /** A route on `source`. Its pipeline and destinations are left to be chosen: the first of each would read as a
    * choice nobody made. Its id is minted, never counted, because the route's durable history is keyed by it
@@ -272,7 +332,7 @@
   }
   /** Acts on what the link asked, then takes it off the link, so a reload or Back does not do it twice. */
   function arrive() {
-    if (routesEditor.loadFailed || readOnly) return;
+    if (editors.loadFailed || readOnly) return;
     let id: string | undefined;
     if (make) {
       const route = newRoute(make.source, make.condition ?? null);
@@ -316,21 +376,40 @@
     const i = routes.indexOf(route);
     if (i >= 0) routes.splice(i, 1);
   }
-  /** What was brought onto a card goes with it, so a new route on the same source starts clean. */
-  /** Opens `MoveDialog` to move every route of `card` to another area, with the least they take. */
-  function moveToArea(card: Card) {
-    const [first, ...rest] = card.routes;
+  const own = (source: string) => sources.find((s) => s.id === source);
+  /** Opens `MoveDialog` to move `source`, when it is this group's own, and every route that reads it to another
+   * area, with the least they take. */
+  function moveToArea(source: string) {
+    const s = own(source);
+    const reading = sourceCards.get(source)?.routes ?? [];
+    const parts = [
+      ...(s ? [{ part: 'source' as const, id: s.id }] : []),
+      ...reading.map((r) => ({ part: 'route' as const, id: r.id })),
+    ];
+    const [first, ...also] = parts;
     moving = {
-      part: 'route',
-      id: first.id,
-      name: card.routes.map((r) => routeNames.get(r.id) ?? r.id).join(', '),
-      also: rest.map((r) => ({ part: 'route', id: r.id })),
+      ...first,
+      name: s ? undefined : reading.map((r) => routeNames.get(r.id) ?? r.id).join(', '),
+      pullOne: s && SOURCE_KIND[s.type] === 'pullOne',
+      also,
     };
   }
-  function removeCard(card: Card) {
-    card.routes.forEach(removeRoute);
-    unwired.delete(card.source);
-    opened.delete(card.source);
+  /** Removes `source`, when it is this group's own, and every route that reads it, with the destinations added to its
+   * card and not yet wired, if any. */
+  function removeSource(source: string) {
+    sources = sources.filter((s) => s.id !== source);
+    routes = routes.filter((r) => r.source !== source);
+    unwired.delete(source);
+    opened.delete(source);
+  }
+  /** Renames source `from` to `to`, on its routes too, so its row stays one row. */
+  function renameSource(from: string, to: string) {
+    const s = own(from);
+    if (s) s.id = to;
+    for (const r of routes) if (r.source === from) r.source = to;
+    moveCard(from, to);
+    opened.delete(from);
+    validation.renamed(from, to);
   }
   /** A card whose routes moved from source `from` to `to` is `to`'s now, or part of it: it stays open there, with
    * what was brought onto it. */
@@ -356,9 +435,7 @@
       ...shared.pipelines.map((x) => x.id),
       ...shared.destinations.map((x) => x.id),
     ]);
-    // The group's own first: these lists are also where a new route takes its defaults from, and a route should
-    // start on something the group owns rather than on a fleet-wide object it merely draws on.
-    sourceIds = [...sourceIds, ...shared.sources.map((x) => x.id)];
+    // The group's own first, as `sourceIds`.
     pipelineIds = [...pipelineIds, ...shared.pipelines.map((x) => x.id)];
     pipelineNames = {
       ...Object.fromEntries(shared.pipelines.map((p) => [p.id, p.name])),
@@ -380,7 +457,7 @@
     const own = [...($state.snapshot(list) as O[]), made];
     const res = await put(own, routesEditor.readAtCommit);
     if (!res.ok) return null;
-    routesEditor.readAtCommit = manifestEditor.readAtCommit = res.commit ?? null;
+    editors.readAtCommit = res.commit ?? null;
     return own;
   }
 
@@ -396,18 +473,6 @@
     destinationIds = [...destinationIds, made.id];
     place?.(made.id);
     if (placing === place) placing = null;
-  }
-
-  /** A source made from a route card, saved on its own and made that card's. */
-  async function addSource(made: SourceDto): Promise<void> {
-    if (!loadedConfig) return;
-    const place = sourcing;
-    const own = await saveAlone(loadedConfig.sources, made, putSources);
-    if (own === null) return;
-    loadedConfig.sources = own;
-    sourceIds = [...sourceIds, made.id];
-    place?.(made.id);
-    if (sourcing === place) sourcing = null;
   }
 
   /** Returns one line for a route, from its pipeline on and in the direction it runs: the pipeline, an arrow, the
@@ -431,12 +496,16 @@
     return fromShared.has(id) ? `${id} \u2014 shared` : id;
   }
 
-  function sourceType(id: string): string {
-    const s = [...(loadedConfig?.sources ?? []), ...(shared?.sources ?? [])].find(
-      (x) => x.id === id,
-    );
-    return s ? typeOf(s) : '';
-  }
+  /** A column's text for source `id`, or nothing when nothing declares it. */
+  const cell = (text: (s: SourceDto) => string) => (id: string) => {
+    const s = sourceOf(id);
+    return s ? text(s) : '';
+  };
+  /** The routes that read `source`: this group's, then `shared/`'s. */
+  const routesOf = (source: string) => [
+    ...(sourceCards.get(source)?.routes ?? []),
+    ...sharedRoutes.filter((r) => r.source === source),
+  ];
 
   function pipelineLabel(id: string): string {
     if (!id) return CHOOSE.pipeline;
@@ -448,33 +517,20 @@
     return { ...r, deliver: r.deliver ?? [] };
   }
 
-  function discard() {
-    routesEditor.discard();
-    manifestEditor.discard();
-  }
+  const save = () => editors.save();
 
-  async function save(): Promise<boolean> {
-    // A refusal from the write not made this time would otherwise stay on screen.
-    for (const editor of [routesEditor, manifestEditor]) {
-      editor.conflict = null;
-    }
-    // The manifest is not `routes.json`, so editing it is a commit of its own. It goes first: a refusal there
-    // leaves the routes as they were, which is what this page still shows.
-    if (manifestEditor.isDirty) {
-      if (!(await manifestEditor.save())) return false;
-      // This write moved the branch on, so the routes write is against what it
-      // produced rather than what this page loaded.
-      routesEditor.readAtCommit = manifestEditor.readAtCommit ?? routesEditor.readAtCommit;
-    }
-    if (!(await routesEditor.save())) return false;
-    manifestEditor.readAtCommit = routesEditor.readAtCommit;
-    return true;
-  }
-
-  async function saveFromJson(text: string) {
-    const res = await routesEditor.saveFromJson(text);
+  /** Sets the page's sources or routes, as `file` says, to the items in `text`, then saves the whole page in one commit. */
+  async function saveFromJson(file: 'sources' | 'routes', text: string) {
+    const res = await saveArrayFromJson<unknown>(text, file, async (items) => {
+      const before = [sources, routes] as const;
+      if (file === 'sources') sources = items as SourceDto[];
+      else routes = (items as RouteDto[]).map(withRules);
+      const saved = await editors.save();
+      // The leader refused the save, so the page goes back to what it was: the refused items may break it when drawn.
+      if (!saved) [sources, routes] = before;
+      return saved;
+    });
     if (res.ok) {
-      manifestEditor.readAtCommit = routesEditor.readAtCommit;
       // The JSON is now the whole truth: a destination left unwired on a card is not in it.
       unwired.clear();
       if (back) location.hash = back;
@@ -489,268 +545,346 @@
   }
 </script>
 
-{#if routesEditor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if routesEditor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && !editors.loading && !editors.loadFailed}
   <JsonEditPage
-    title="Edit JSON — Routes"
-    initialText={JSON.stringify(routes, null, 2)}
+    title={showJson === 'sources' ? 'Edit JSON — Sources' : 'Edit JSON — Routes'}
+    initialText={JSON.stringify(showJson === 'sources' ? sources : routes, null, 2)}
     backHash={here('#/build/routes')}
-    onSave={saveFromJson}
+    onSave={(text) => saveFromJson(showJson, text)}
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Routes">
-      {#snippet help()}
-        Routes have no order: a record two routes match runs through both. Drag from a socket to
-        create a path in the route. Click on the path to remove it.
-      {/snippet}
-    </PageHeader>
-    <UnreadableFiles problems={routesEditor.bundleProblems} onchanged={load} />
-    <SecondaryTabs
-      tabs={ROUTES_TABS}
-      active={sampling ? ROUTES_TABS[1].hash : ROUTES_TABS[0].hash}
-      ariaLabel="Routes"
-    />
-
-    {#if routesEditor.moved}
-      <HeldEdit
-        what="routes"
-        rows={routesEditor.moved.rows}
-        onrestore={() => routesEditor.restoreHeld()}
-        ondiscard={() => routesEditor.dropHeld()}
+    {#if editors.loading}
+      <p class="dim">Loading…</p>
+    {:else if !editors.loadFailed}
+      <PageHeader title="Routes">
+        {#snippet help()}
+          Routes have no order: a record two routes match runs through both. Drag from a socket to
+          create a path in the route. Click on the path to remove it.
+        {/snippet}
+      </PageHeader>
+      <UnreadableFiles problems={sourcesEditor.bundleProblems} onchanged={load} />
+      <SecondaryTabs
+        tabs={ROUTES_TABS}
+        active={sampling ? ROUTES_TABS[1].hash : ROUTES_TABS[0].hash}
+        ariaLabel="Routes"
       />
-    {/if}
 
-    {#if manifestEditor.moved}
-      <HeldEdit
-        what="the exception answers"
-        rows={[]}
-        onrestore={() => manifestEditor.restoreHeld()}
-        ondiscard={() => manifestEditor.dropHeld()}
-      />
-    {/if}
-
-    {#if conflict}
-      <SaveConflictPanel
-        {conflict}
-        onDiscard={() => location.reload()}
-        onRetry={() => saveAndReturn()}
-      />
-    {/if}
-
-    {#if sampling}
-      <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {test} />
-    {:else}
-      <OnlyNotice {narrowing} ids={[...sharedRoutes, ...routes].map((r) => r.id)} />
-
-      {#if sharedRoutes.some((r) => kept(r.id))}
-        <div class="band uppercase-label">from shared/ &mdash; every worker group runs these</div>
-        {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
-          <div class="rest fromshared">
-            <span class="rest-meta"
-              ><span class="shared-dot" title="from shared/"
-              ></span>{`${route.source || CHOOSE.source} \u2192 ${onward(route)}`}</span
-            >
-            <span class="rest-gap"></span>
-            <EditInShared hash="#/build/routes" />
-          </div>
-        {/each}
-        <div class="band uppercase-label">this worker group</div>
+      {#if sourcesEditor.moved}
+        <HeldEdit
+          what="sources"
+          rows={sourcesEditor.moved.rows}
+          onrestore={() => sourcesEditor.restoreHeld()}
+          ondiscard={() => sourcesEditor.dropHeld()}
+        />
       {/if}
 
-      <ObjectList
-        items={[...sourceCards.values()]
-          .filter((c) => c.routes.some((r) => kept(r.id)))
-          .map((c) => c.source)}
-        noun="source"
-        idLabel="source"
-        idOf={(source) => source || CHOOSE.source}
-        typeOf={sourceType}
-        typeLabel={(t) => typeLabel(t as SourceType)}
-        columns={[
-          {
-            key: 'routes',
-            label: 'pipeline \u2192 destination',
-            value: (source) => (sourceCards.get(source)?.routes ?? []).map(onward).join('; '),
-          },
-        ]}
-        anchor={(source) => `route-card-${encodeURIComponent(source)}`}
-        {opened}
-        {validation}
-        errorIds={(source) => sourceCards.get(source)?.routes.map((r) => r.id) ?? []}
-        empty="No routes yet."
-      >
-        {#snippet toolbar()}
-          <button type="button" class="primary" data-guide="add-route" onclick={addRoute}>
-            + Add route
-          </button>
-        {/snippet}
-        {#snippet extra()}
-          <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
-            >Edit JSON&hellip;</button
-          >
-        {/snippet}
-        {#snippet rowActions(source)}
-          {@const card = sourceCards.get(source)}
-          {#if card}
-            {#if areas.length > 1}
-              <button type="button" class="pick" onclick={() => moveToArea(card)}
-                >Move to&hellip;</button
-              >
-            {/if}
-            <button type="button" class="pick remove" onclick={() => removeCard(card)}
-              >Remove</button
+      {#if routesEditor.moved}
+        <HeldEdit
+          what="routes"
+          rows={routesEditor.moved.rows}
+          onrestore={() => routesEditor.restoreHeld()}
+          ondiscard={() => routesEditor.dropHeld()}
+        />
+      {/if}
+
+      {#if exceptionsEditor.moved}
+        <HeldEdit
+          what="the exception answers"
+          rows={[]}
+          onrestore={() => exceptionsEditor.restoreHeld()}
+          ondiscard={() => exceptionsEditor.dropHeld()}
+        />
+      {/if}
+
+      {#if editors.conflict}
+        <SaveConflictPanel
+          conflict={editors.conflict}
+          onDiscard={() => location.reload()}
+          onRetry={() => saveAndReturn()}
+        />
+      {/if}
+
+      {#if sampling}
+        <RoutePreview config={previewConfig} dirty={editors.isDirty} sources={sourceIds} {test} />
+      {:else}
+        <ObjectList
+          items={rows}
+          fromShared={(source) => !own(source) && sharedSources.some((s) => s.id === source)}
+          noun="source"
+          idLabel="source"
+          idOf={(source) => source || CHOOSE.source}
+          typeOf={cell(typeOf)}
+          typeLabel={(t) => typeLabel(t as SourceType)}
+          columns={[
+            {
+              key: 'routes',
+              label: 'pipeline \u2192 destination',
+              value: (source) => routesOf(source).map(onward).join('; ') || 'not routed yet',
+            },
+            { key: 'reads', label: 'reads', value: cell(reads) },
+            {
+              key: 'worker',
+              label: 'worker',
+              // Readings carry no source type, so a source that took a single-worker source's id is shown none of its
+              // holder.
+              value: cell((s) =>
+                SOURCE_KIND[s.type] === 'pullOne'
+                  ? holdings(readings.get(s.id) ?? [], inShared)
+                  : '',
+              ),
+            },
+          ]}
+          anchor={(source) => `route-card-${encodeURIComponent(source)}`}
+          {highlight}
+          only={only?.map(
+            (id) => [...routes, ...sharedRoutes].find((r) => r.id === id)?.source ?? id,
+          )}
+          {opened}
+          {validation}
+          errorIds={(source) => [
+            source,
+            ...(sourceCards.get(source)?.routes.map((r) => r.id) ?? []),
+          ]}
+          onduplicate={(source) => (adding = { from: sourceOf(source) })}
+          empty="No sources yet."
+        >
+          {#snippet toolbar()}
+            <button
+              type="button"
+              class="primary"
+              data-guide="add-source"
+              onclick={() => (adding = {})}
             >
-          {/if}
-        {/snippet}
-        {#snippet sharedActions()}{/snippet}
-        {#snippet body(source)}
-          {@const card = sourceCards.get(source)}
-          {#if card}
-            <RouteFlow
-              routes={card.routes}
-              {askAt}
-              {sourceIds}
-              {pipelineIds}
-              {destinationIds}
-              {label}
-              {pipelineLabel}
-              unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
-              bind:extras={() => unwired.get(source) ?? [], (v) => unwired.set(source, v)}
-              onaddroute={readOnly ? undefined : () => addBranch(source)}
-              onremoveroute={removeRoute}
-              onorderroute={readOnly ? undefined : shiftRoute}
-              onmoveroute={(to) => opened.add(to)}
-              onsource={(to) => moveCard(source, to)}
-              onnewdest={readOnly ? undefined : (place) => (placing = place)}
-              onnewpipeline={readOnly ? undefined : newPipeline}
-              onnewsource={readOnly ? undefined : (place) => (sourcing = place)}
-              onexceptions={(route) => answering.add(route.id)}
-            />
-            {#each card.routes.filter((r) => answering.has(r.id)) as route (route.id)}
-              {#if card.routes.length > 1}
-                <span class="branch-name" class:unchosen={!route.pipeline}
-                  >{route.pipeline ? routeNames.get(route.id) : pipelineLabel(route.pipeline)}</span
+              + Add source
+            </button>
+          {/snippet}
+          {#snippet extra()}
+            <button type="button" onclick={() => (location.hash = here('#/build/sources/json'))}
+              >Edit sources JSON&hellip;</button
+            >
+            <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
+              >Edit routes JSON&hellip;</button
+            >
+          {/snippet}
+          {#snippet rowActions(source)}
+            {#if !own(source) && !sourceCards.has(source)}
+              {@render sharedActions(source)}
+            {:else}
+              {#if areas.length > 1}
+                <button type="button" class="pick" onclick={() => moveToArea(source)}
+                  >Move to&hellip;</button
                 >
               {/if}
-              <ExceptionsFold
-                bind:value={route.exceptions}
-                name={routeNames.get(route.id) ?? route.id}
-                rows={ROUTE_ROWS}
-                beneath={groupAnswers}
-                targets={destinationIds}
-                tagField={exceptions?.tagField ?? TAG_FIELD}
-                open
+              <button type="button" class="pick remove" onclick={() => removeSource(source)}
+                >Remove</button
+              >
+            {/if}
+          {/snippet}
+          {#snippet sharedActions()}
+            <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
+                 write from here carries the new one. -->
+            <button type="button" class="pick" onclick={() => setScope(SHARED_SCOPE)}
+              >Edit in shared/</button
+            >
+          {/snippet}
+          {#snippet body(source)}
+            {@const card = sourceCards.get(source)}
+            {@const declared = sourceOf(source)}
+            {#if declared}
+              {@const mine = own(source)}
+              <div class="settings">
+                <Collapsible variant="card">
+                  {#snippet summary()}<span class="uppercase-label">settings</span>
+                    <span class="dim">
+                      {[readsFrom(declared), reads(declared)].filter((t) => t !== '').join(' · ')}
+                    </span>{/snippet}
+                  {#if mine}
+                    <Connections kind="source" id={mine.id} />
+                    <div class="pair">
+                      <IdField
+                        id={mine.id}
+                        taken={sourceIds.filter((id) => id !== mine.id)}
+                        onrename={(to) => renameSource(mine.id, to)}
+                      />
+                      <Field label="type"
+                        ><span class="fixed">{typeLabel(typeOf(mine))}</span></Field
+                      >
+                    </div>
+                    <SourceFields
+                      source={mine}
+                      {kafka}
+                      {startMoves}
+                      readAt={editors.readAtCommit}
+                      onsaved={(commit) => (editors.readAtCommit = commit)}
+                    />
+                  {:else}
+                    <EditInShared hash="#/build/routes" />
+                  {/if}
+                </Collapsible>
+              </div>
+            {/if}
+            {#if card}
+              <RouteFlow
+                routes={card.routes}
+                {askAt}
+                {sourceIds}
+                {pipelineIds}
+                {destinationIds}
+                {label}
+                {pipelineLabel}
+                unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
+                bind:extras={() => unwired.get(source) ?? [], (v) => unwired.set(source, v)}
+                onaddroute={readOnly ? undefined : () => addBranch(source)}
+                onremoveroute={removeRoute}
+                onorderroute={readOnly ? undefined : shiftRoute}
+                onmoveroute={(to) => opened.add(to)}
+                onsource={(to) => moveCard(source, to)}
+                onnewdest={readOnly ? undefined : (place) => (placing = place)}
+                onnewpipeline={readOnly ? undefined : newPipeline}
+                onnewsource={readOnly ? undefined : (place) => (adding = { place })}
+                onexceptions={(route) => answering.add(route.id)}
               />
-            {/each}
-          {/if}
-        {/snippet}
-      </ObjectList>
+              {#each card.routes.filter((r) => answering.has(r.id)) as route (route.id)}
+                {#if card.routes.length > 1}
+                  <span class="branch-name" class:unchosen={!route.pipeline}
+                    >{route.pipeline
+                      ? routeNames.get(route.id)
+                      : pipelineLabel(route.pipeline)}</span
+                  >
+                {/if}
+                <ExceptionsFold
+                  bind:value={route.exceptions}
+                  name={routeNames.get(route.id) ?? route.id}
+                  rows={ROUTE_ROWS}
+                  beneath={groupAnswers}
+                  targets={destinationIds}
+                  tagField={exceptions?.tagField ?? TAG_FIELD}
+                  open
+                />
+              {/each}
+            {:else if !readOnly}
+              <button
+                type="button"
+                class="first-route"
+                data-guide="add-route"
+                onclick={() => addBranch(source)}>+ Add route</button
+              >
+            {/if}
+            {@const theirs = sharedRoutes.filter((r) => r.source === source)}
+            {#if theirs.length > 0}
+              <div class="shared-card">
+                <span class="shared-dot" title="from shared/"></span><EditInShared
+                  hash="#/build/routes"
+                />
+                <RouteFlow
+                  routes={theirs}
+                  fixed
+                  {askAt}
+                  {sourceIds}
+                  {pipelineIds}
+                  {destinationIds}
+                  {label}
+                  {pipelineLabel}
+                  unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
+                />
+              </div>
+            {/if}
+          {/snippet}
+        </ObjectList>
 
-      {#if !inShared}
-        <Advanced
-          label="Exceptions"
-          modified={answersModified}
-          bind:open={() => answersOpen, (v) => (answersOpen = !!v || groupRefusals.length > 0)}
-        >
-          {#snippet help()}The answer every route in this worker group gives each exception, unless
-            the route overrides it.{/snippet}
-          <ExceptionMatrix
-            bind:value={exceptions}
-            rows={GROUP_ROWS}
-            beneath={BUILT_IN}
-            fixed
-            targets={destinationIds}
-            name="group"
-          />
-          <TagField bind:value={exceptions} placeholder={TAG_FIELD} />
-        </Advanced>
+        {#if !inShared}
+          <Advanced
+            label="Exceptions"
+            modified={answersModified}
+            bind:open={() => answersOpen, (v) => (answersOpen = !!v || groupRefusals.length > 0)}
+          >
+            {#snippet help()}The answer every route in this worker group gives each exception,
+              unless the route overrides it.{/snippet}
+            <ExceptionMatrix
+              bind:value={exceptions}
+              rows={GROUP_ROWS}
+              beneath={BUILT_IN}
+              fixed
+              targets={destinationIds}
+              name="group"
+            />
+            <TagField bind:value={exceptions} placeholder={TAG_FIELD} />
+          </Advanced>
+        {/if}
       {/if}
-    {/if}
-    <NewDestination
-      open={placing !== null}
-      unavailable={destinationIds}
-      {kafka}
-      onadd={addDestination}
-      oncancel={() => (placing = null)}
-    />
-    <NewSource
-      open={sourcing !== null}
-      unavailable={sourceIds}
-      {kafka}
-      readAt={routesEditor.readAtCommit}
-      onsaved={(commit) => (routesEditor.readAtCommit = manifestEditor.readAtCommit = commit)}
-      onadd={addSource}
-      oncancel={() => (sourcing = null)}
-    />
+      <NewDestination
+        open={placing !== null}
+        unavailable={destinationIds}
+        {kafka}
+        onadd={addDestination}
+        oncancel={() => (placing = null)}
+      />
+      <NewSource
+        open={adding !== null}
+        from={adding?.from}
+        unavailable={sourceIds}
+        {kafka}
+        readAt={editors.readAtCommit}
+        onsaved={(commit) => (editors.readAtCommit = commit)}
+        onadd={addSource}
+        oncancel={() => (adding = null)}
+      />
 
-    <MoveDialog
-      bind:moving
-      bind:areas
-      dirty={isDirty}
-      readAt={routesEditor.readAtCommit}
-      onmoved={() => void load()}
-    />
-    <SaveBar
-      dirty={isDirty}
-      {saving}
-      {refusals}
-      onsave={() => void saveAndReturn()}
-      ondiscard={discard}
-    />
+      <MoveDialog
+        bind:moving
+        bind:areas
+        dirty={editors.isDirty}
+        readAt={editors.readAtCommit}
+        onmoved={() => void load()}
+      />
+      <SaveBar
+        dirty={editors.isDirty}
+        saving={editors.saving}
+        {refusals}
+        onsave={() => void saveAndReturn()}
+        ondiscard={() => editors.discard()}
+      />
+    {/if}
   </SectionShell>
 {/if}
 
 <style>
-  /* A read-only row: what `shared/` gave this group, or the `everything else` answer. */
-  .rest {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.6rem;
-    border: 1px solid var(--border);
+  /* As wide as a form reads well, not as wide as the route card below it. */
+  .settings {
+    max-width: var(--width-prose);
+    margin: 0 0 0.8rem;
+  }
+
+  /* Marks a route that `shared/` declares, as a `shared/` row is marked in a list (`ObjectList`). */
+  .shared-card {
+    border: 1px dashed var(--border);
     border-radius: var(--radius);
-    background: var(--panel);
     padding: 0.5rem 0.7rem;
-    margin-bottom: 0.5rem;
+    margin-top: 0.8rem;
+  }
+  /* The body lays its parts out in a column, which would stretch this across the row. */
+  .first-route {
+    align-self: flex-start;
   }
 
-  .rest-meta {
+  .fixed {
+    display: block;
+    padding: 0.3rem 0;
     font-family: var(--mono);
-    font-size: var(--text-micro);
-    color: var(--dim);
+    font-size: var(--text-label);
   }
 
-  .rest-gap {
-    flex: 1;
-  }
-
-  /* `shared/`'s own: shown, because the group runs them, and not editable here -- the scope chip at the rail
-     head names what this page writes, and it does not name `shared/`. */
-  .rest.fromshared {
-    background: none;
-    border-style: dashed;
-  }
-
-  .rest.fromshared .rest-meta {
-    color: var(--dim);
-  }
-
-  .band {
+  /* A choice and the value it asks for, side by side: the value has no
+     meaning without the choice above it. */
+  .pair {
     display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    margin: 1rem 0 0.5rem;
+    gap: 0.8rem;
+    align-items: flex-start;
   }
 
-  .band::after {
-    content: '';
+  .pair > :global(*) {
     flex: 1;
-    height: 1px;
-    background: var(--border);
   }
 
   .branch-name {

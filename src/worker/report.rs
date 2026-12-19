@@ -339,8 +339,9 @@ pub(crate) fn record_memory_gauge(registry: &Metrics, process: &str) -> u64 {
 /// given different limits read on one scale. CPU is a counter rather than a gauge of its rate, because the leader
 /// keeps a gauge's highest value in each bucket and a counter's sum, and only the sum shows a worker that sits idle.
 pub(crate) fn record_resource_metrics(registry: &Metrics, usage: &crate::resources::ResourceUsage) {
-    if let Some(used) = usage.cpu_used {
+    if let Some(crate::resources::CpuUsed { time: used, over }) = usage.cpu_used {
         registry.incr_seconds("smeltr_worker_cpu_seconds_total", &[], used.as_secs_f64());
+        registry.incr_seconds("smeltr_worker_cpu_measured_seconds_total", &[], over.as_secs_f64());
         // `cpu_limit_cores` is above zero whenever `cpu_used` is `Some`, so this divides safely.
         registry.incr_seconds(
             "smeltr_worker_cpu_usage_ratio_total",
@@ -855,7 +856,10 @@ mod tests {
         let registry = Metrics::new();
         let usage = |cpu_secs: Option<u64>| crate::resources::ResourceUsage {
             cpu_percent: cpu_secs.map(|_| 0.0),
-            cpu_used: cpu_secs.map(std::time::Duration::from_secs),
+            cpu_used: cpu_secs.map(|secs| crate::resources::CpuUsed {
+                time: std::time::Duration::from_secs(secs),
+                over: std::time::Duration::from_secs(2),
+            }),
             cpu_limit_cores: 2.0,
             memory_used_bytes: 256,
             memory_limit_bytes: Some(1024),
@@ -870,6 +874,7 @@ mod tests {
             resource_metrics(&registry),
             std::collections::BTreeMap::from([
                 ("smeltr_worker_cpu_seconds_total", FloatCounter(4.0)),
+                ("smeltr_worker_cpu_measured_seconds_total", FloatCounter(4.0)),
                 ("smeltr_worker_cpu_usage_ratio_total", FloatCounter(2.0)),
                 ("smeltr_worker_cpu_limit_cores", Gauge(2.0)),
                 ("smeltr_worker_memory_bytes", Gauge(256.0)),

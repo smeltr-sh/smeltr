@@ -45,8 +45,8 @@
     source="kafka-source-form"
     height={2600}
     crop={{ x: 608, y: 348, width: 1664, height: 1904 }}
-    alt="The Kafka form on the Sources page: id events-in, broker localhost:9092, topic smeltr-events-in."
-    caption="The same source in the Sources page's add dialog."
+    alt="The Kafka form in the add source dialog: id events-in, broker localhost:9092, topic smeltr-events-in."
+    caption="The same source in the add source dialog."
   />
 
   <h2 id="before-you-start">Before you start</h2>

@@ -1,4 +1,4 @@
-//! What an SQL source runs, for the Sources page to show before anything runs.
+//! What an SQL source runs, for the Routes page to show before anything runs.
 //!
 //! The leader builds the statement text with the same `io::sql::statement` a poll runs, and opens no connection.
 
@@ -37,7 +37,7 @@ pub struct Statements {
 const OWN_ORDER: &str = "Take the ORDER BY out before you save: Run reads it, but smeltr orders the rows itself, \
                          by the column you choose under how rows are found.";
 
-/// How many rows Run reads, as the Sources page asks for them.
+/// How many rows Run reads, as the Routes page asks for them.
 const RUN_ROWS: u32 = 20;
 
 #[derive(Debug, PartialEq, serde::Serialize)]

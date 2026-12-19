@@ -41,7 +41,7 @@ async function signedOut(browser: Browser): Promise<Page> {
 test('the sign-in form takes typing on every page', async ({ admin, leader, browser }) => {
   const pages = await everyPage(admin, leader);
   // An authoring page is one only an editor may change, which nobody signed out is.
-  expect(pages).toContain('#/build/sources');
+  expect(pages).toContain('#/build/routes');
 
   const page = await signedOut(browser);
   for (const hash of pages) {
