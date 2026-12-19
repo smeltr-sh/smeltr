@@ -53,7 +53,7 @@
         "items": [
           {
             "text": "On Status → Metrics, a counter's Average now covers only the part of the window its series has points in. Before, it covered the whole window, so a worker that started or stopped partway through read low.",
-            "prs": []
+            "prs": [1589]
           }
         ]
       }
