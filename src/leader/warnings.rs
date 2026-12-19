@@ -1704,9 +1704,12 @@ const SUSTAINED_GAP_BUCKETS: usize = 3;
 /// long there has no room left for a burst.
 const CPU_HIGH: f64 = 0.9;
 
-/// The counter of how much of its CPU limit each worker uses: a ten-second bucket of it adds up the share used in that
-/// time (`worker::report::record_resource_metrics`).
+/// The counter of how much of its CPU limit each worker uses (`worker::report::record_resource_metrics`).
 const CPU_USAGE_METRIC: &str = "smeltr_worker_cpu_usage_ratio_total";
+
+/// The counter of the wall time that CPU use was measured over. A heartbeat carries both counters' increases for the
+/// same span, so a bucket's two increases cover the same time, however late the heartbeat came.
+const CPU_MEASURED_METRIC: &str = "smeltr_worker_cpu_measured_seconds_total";
 
 /// Each series of `metric` over the last [`SUSTAINED_FOR`] before `now_ms`, in ten-second buckets, with its labels. A
 /// store that cannot answer reads as no series, so nothing is called sustained.
@@ -1765,20 +1768,16 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
 /// a worker's work needs more CPU than it has: more workers in its group to share it, or more CPU for this one.
 fn workers_cpu_high(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
-    let bucket_ms = Tier::TenSeconds.bucket_ms();
+    let measured: HashMap<_, _> = sustained_series(store, CPU_MEASURED_METRIC, now_ms)
+        .into_iter()
+        .collect();
+    let total = |points: &SubjectPoints| points.iter().map(|(_, value)| value).sum::<f64>();
     sustained_series(store, CPU_USAGE_METRIC, now_ms)
         .into_iter()
-        .filter_map(|(labels, mut points)| {
-            // Drops the bucket still filling: it holds only part of its ten seconds, so it would pull the mean down.
-            points.retain(|(at, _)| at + bucket_ms <= now_ms);
+        .filter_map(|(labels, points)| {
+            let over = measured.get(&labels).filter(|over| sustained(over))?;
             let (group, worker_id) = (label(&labels, "group")?, label(&labels, "worker")?);
-            if !sustained(&points) {
-                return None;
-            }
-            // A heartbeat that follows missed buckets carries their CPU time too, so the time used is shared over
-            // every bucket from the first to the last, not only over those that arrived.
-            let span = Duration::from_millis((points.last()?.0 + bucket_ms - points.first()?.0).unsigned_abs());
-            let share = points.iter().map(|(_, used)| used).sum::<f64>() / span.as_secs_f64();
+            let share = total(&points) / total(over);
             (share >= CPU_HIGH).then(|| Warning::new(Condition::WorkerCpuHigh, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Warning, points.first().map(|(at, _)| *at), format!(
                     "worker {worker_id} has used {:.0}% of its CPU for {} minutes; add workers to worker group {group:?} \
                      or give it more CPU",
@@ -6631,15 +6630,16 @@ mod tests {
 
     /// A store holding worker "w1"'s CPU usage, the share of its limit used in each ten-second bucket, the last at
     /// `last`, added up as the worker's counter adds it.
-    fn store_with_cpu(shares: &[f64], last: i64) -> RegistryStore {
+    /// Each bucket holds the share of its CPU limit a worker used and the seconds that share was measured over; the
+    /// last bucket is at `last`. A bucket of no seconds is one no heartbeat reached.
+    fn store_with_cpu(buckets: &[(f64, f64)], last: i64) -> RegistryStore {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
         let key = serde_json::to_string(&[("group", "g"), ("worker", "w1")]).unwrap();
-        let first = last - (shares.len() as i64 - 1) * 10_000;
-        // A NaN share is a bucket no heartbeat reached.
-        for (i, share) in shares.iter().enumerate().filter(|(_, share)| !share.is_nan()) {
-            store
-                .record_delta(CPU_USAGE_METRIC, &key, first + i as i64 * 10_000, share * 10.0)
-                .unwrap();
+        let first = last - (buckets.len() as i64 - 1) * 10_000;
+        for (i, (share, secs)) in buckets.iter().enumerate().filter(|(_, (_, secs))| *secs > 0.0) {
+            let at = first + i as i64 * 10_000;
+            store.record_delta(CPU_USAGE_METRIC, &key, at, share * secs).unwrap();
+            store.record_delta(CPU_MEASURED_METRIC, &key, at, *secs).unwrap();
         }
         store
     }
@@ -6648,10 +6648,10 @@ mod tests {
     fn a_worker_near_its_cpu_limit_for_five_minutes_is_raised() {
         let now = 1_000_000_000;
         // Busy throughout, with short dips.
-        let mut shares = vec![0.95; 30];
-        shares[4] = 0.7;
-        shares[20] = 0.8;
-        let warnings = workers_cpu_high(Some(&store_with_cpu(&shares, now)), now);
+        let mut buckets = vec![(0.95, 10.0); 30];
+        buckets[4].0 = 0.7;
+        buckets[20].0 = 0.8;
+        let warnings = workers_cpu_high(Some(&store_with_cpu(&buckets, now)), now);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].condition, Condition::WorkerCpuHigh);
         assert_eq!(warnings[0].severity, Severity::Warning);
@@ -6668,39 +6668,39 @@ mod tests {
     #[test]
     fn the_bucket_still_filling_does_not_pull_a_busy_worker_below_the_limit() {
         let now = 1_000_000_000;
-        let mut shares = vec![0.91; 30];
-        shares[29] = 0.455;
-        assert_eq!(workers_cpu_high(Some(&store_with_cpu(&shares, now)), now).len(), 1);
+        let mut buckets = vec![(0.91, 10.0); 30];
+        buckets[29].1 = 5.0;
+        assert_eq!(workers_cpu_high(Some(&store_with_cpu(&buckets, now)), now).len(), 1);
     }
 
     #[test]
     fn cpu_time_a_late_heartbeat_carries_is_shared_over_the_buckets_it_missed() {
         let now = 1_000_000_000;
-        let mut shares = vec![0.85; 30];
-        shares[10..12].fill(f64::NAN);
-        shares[12] = 0.85 * 3.0;
-        assert!(workers_cpu_high(Some(&store_with_cpu(&shares, now)), now).is_empty());
+        let mut buckets = vec![(0.85, 10.0); 30];
+        buckets[10..12].fill((0.0, 0.0));
+        buckets[12].1 = 30.0;
+        assert!(workers_cpu_high(Some(&store_with_cpu(&buckets, now)), now).is_empty());
     }
 
     #[test]
     fn a_worker_with_room_a_burst_or_too_little_time_is_not_raised() {
         let now = 1_000_000_000;
         assert!(
-            workers_cpu_high(Some(&store_with_cpu(&[0.85; 30], now)), now).is_empty(),
+            workers_cpu_high(Some(&store_with_cpu(&[(0.85, 10.0); 30], now)), now).is_empty(),
             "below the share"
         );
-        let mut burst = vec![0.2; 30];
-        burst[25..].fill(1.0);
+        let mut burst = vec![(0.2, 10.0); 30];
+        burst[25..].fill((1.0, 10.0));
         assert!(
             workers_cpu_high(Some(&store_with_cpu(&burst, now)), now).is_empty(),
             "a burst"
         );
         assert!(
-            workers_cpu_high(Some(&store_with_cpu(&[1.0; 26], now)), now).is_empty(),
+            workers_cpu_high(Some(&store_with_cpu(&[(1.0, 10.0); 26], now)), now).is_empty(),
             "less than five minutes"
         );
         assert!(
-            workers_cpu_high(Some(&store_with_cpu(&[1.0; 30], now - 60_000)), now).is_empty(),
+            workers_cpu_high(Some(&store_with_cpu(&[(1.0, 10.0); 30], now - 60_000)), now).is_empty(),
             "a worker that went silent a minute ago"
         );
     }
