@@ -717,10 +717,10 @@ struct MappedField {
     fields: Vec<MappedField>,
 }
 
-/// The table's name mapping in `properties` with an entry for each column `evolution` adds, those whose ids are above
-/// `last`, the table's last column id before it, as Iceberg's `SchemaUpdate` updates it. `None` when `evolution` adds
-/// no column, or the table has no mapping, or has one that does not parse, which is left as it is with a warning
-/// naming `table`, as Iceberg leaves it.
+/// Returns the table's name mapping in `properties` with an entry added for each column `evolution` adds, those whose
+/// ids are above `last`, the table's last column id before it, as Iceberg's `SchemaUpdate` does. `None` when
+/// `evolution` adds no column or the table has no mapping. A mapping that does not parse is left as it is, with a
+/// warning naming `table`, and gives `None`, as Iceberg leaves it.
 pub(crate) fn name_mapping(
     properties: &BTreeMap<String, String>,
     evolution: &Evolution,
@@ -738,9 +738,9 @@ pub(crate) fn name_mapping(
     Some(serde_json::to_string(&mapping).expect("a name mapping serializes"))
 }
 
-/// Gives `mapping` an entry for each of `columns` whose id is above `last`, everything it holds included, and the
-/// same for what each column `mapping` already maps holds. A new entry's name is taken off any other entry of
-/// `mapping`, so that a name maps to one id.
+/// Adds to `mapping` an entry for each of `columns` whose id is above `last`, with the columns that entry holds. For a
+/// column `mapping` already maps, adds the entries for what it holds the same way. A new entry's name is removed from
+/// every other entry of `mapping`, so a name maps to one id.
 fn map_added(mapping: &mut Vec<MappedField>, columns: Vec<(i32, String, Type)>, last: i32) {
     for (id, name, ty) in columns {
         if id > last {

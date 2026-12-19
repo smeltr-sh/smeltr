@@ -1559,15 +1559,15 @@ fn merged_as_asked(
     }
 }
 
-/// A name mapping of `columns` and of every column they hold, at any depth, each under its name.
+/// Returns a name mapping of `columns` and of every column they hold, at any depth, each under its name.
 fn mapping_of(columns: Vec<(i32, String, Type)>) -> serde_json::Value {
     (columns.into_iter())
         .map(|(id, name, ty)| serde_json::json!({"field-id": id, "names": [name], "fields": mapping_of(ty.held())}))
         .collect()
 }
 
-/// Err naming a column of `columns`, or one they hold at any depth, that `mapping` does not map by its name to its
-/// id, or whose name it maps to more than one id.
+/// Returns `Err` naming a column of `columns`, or one they hold at any depth, that `mapping` does not map to its id by
+/// its name, or whose name it maps to more than one id. `Ok` otherwise.
 fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
     mapping: &[F],
     columns: Vec<(i32, String, Type)>,
@@ -1962,7 +1962,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
-    // The table's last column id when a name mapping was set on it.
+    // The table's last column id at the time a name mapping was set on it; `None` while it has none.
     let mut mapped_at = None;
     if existing {
         reached.push("existing table".into());
@@ -2320,7 +2320,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             }
             commit_each = true;
         }
-        // As an engine that imported files without field ids set it: a name for each column. By the seed, not a draw.
+        // The mapping an engine that imported files without field ids would set: one entry for each column, by its
+        // name. The seed decides it; it is not drawn.
         if seed.is_multiple_of(3) {
             let mut fake = fake.lock();
             let table = fake.table.as_mut().ok_or("the earlier table was not made")?;

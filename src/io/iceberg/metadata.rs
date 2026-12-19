@@ -112,7 +112,7 @@ impl<'de> Deserialize<'de> for StructTag {
 }
 
 impl Schema {
-    /// The schema's columns, as `Type::held` gives a struct's.
+    /// Returns the schema's columns, each with its id, its name and its type (`Type::held`).
     pub(crate) fn held(&self) -> Vec<(i32, String, Type)> {
         held(&self.fields)
     }
@@ -185,7 +185,7 @@ impl Type {
     }
 }
 
-/// `fields`, each with its id, its name and its type.
+/// Returns `fields`, each with its id, its name and its type.
 fn held(fields: &[NestedField]) -> Vec<(i32, String, Type)> {
     (fields.iter())
         .map(|f| (f.id, f.name.clone(), f.field_type.clone()))
