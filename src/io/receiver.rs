@@ -1002,17 +1002,13 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
         }
         Cutter::Events(events) => {
             let (framed, under) = events.into_parts();
-            filed.extend(under.into_iter().map(Arc::new));
+            filed = under;
             framed
         }
-        Cutter::Documents(mut documents) => Framed::of(|out| {
-            while let Some((record, under)) = documents.next_record() {
-                out.push(record);
-                // Documents filed alike, as under the index a path names, share what they are filed under.
-                let shared = filed.last().filter(|last| ***last == under).cloned();
-                filed.push(shared.unwrap_or_else(|| Arc::new(under)));
-            }
-        }),
+        Cutter::Documents(documents) => {
+            filed = documents.filed;
+            documents.framed
+        }
         Cutter::Each(cuts) => Framed::of(|out| {
             for i in 0..cuts.len() {
                 out.push(cuts.record(i));
@@ -2011,7 +2007,7 @@ fn otlp_cut(server: &Server, signal: Signal, body: Vec<u8>, wire: Wire) -> Resul
 
 /// `body` as one payload, filed under `content_type`, by which transform decodes it.
 fn payload(body: Vec<u8>, content_type: &str) -> Cutter {
-    let filed = vec![(hec::CONTENT_TYPE.to_string(), content_type.as_bytes().to_vec())];
+    let filed = vec![(hec::CONTENT_TYPE, content_type.as_bytes().to_vec())];
     Cutter::Filed(Framed::of(|out| out.push(&body)), Arc::new(filed))
 }
 
@@ -3707,7 +3703,7 @@ mod tests {
     #[test]
     fn a_poll_counts_what_each_record_is_filed_under() {
         let shared = Shared::default();
-        let filed = vec![("host".to_string(), vec![b'h'; 1000])];
+        let filed = vec![("host", vec![b'h'; 1000])];
         let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         assert!(matches!(
             shared.admit(
@@ -3727,7 +3723,7 @@ mod tests {
     #[test]
     fn an_inbox_holds_what_a_requests_lines_share_once() {
         let shared = Shared::default();
-        let filed = vec![("host".to_string(), vec![b'h'; 1000])];
+        let filed = vec![("host", vec![b'h'; 1000])];
         let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         let charge = shared.account.grant();
         assert!(matches!(

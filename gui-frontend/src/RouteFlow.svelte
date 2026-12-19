@@ -50,6 +50,7 @@
     removeDest,
     setPlain,
     spots,
+    setDest,
     tidy,
     type Spot,
     toggle,
@@ -75,6 +76,7 @@
     onnewdest,
     onnewpipeline,
     onnewsource,
+    onexceptions,
     askAt,
   }: {
     /** The card's routes: every route of one source. */
@@ -111,6 +113,8 @@
     /** Offered last among the sources, where the caller can make one there and then. The caller hands the new
      * source's id to `place`, which makes it the card's. */
     onnewsource?: (place: (source: string) => void) => void;
+    /** Called to show `route`'s own Exceptions under the card. */
+    onexceptions?: (route: RouteDto) => void;
   } = $props();
 
   let source = $derived(routes[0]?.source ?? '');
@@ -151,14 +155,13 @@
   function bring(dest: string) {
     if (!onCard.includes(dest)) extras = [...extras, dest];
   }
-  /** Takes a pill off: under a pipeline, that pipeline stops sending to it; brought on and unwired, it leaves the
-   * card. */
-  function takeOff(spot: Spot) {
+  /** Points a pill at `to`: what fed it feeds `to` instead, in its place. With no `to`, the pill comes off: under a
+   * pipeline, that pipeline stops sending to it; brought on and unwired, it leaves the card. */
+  function setPill(spot: Spot, to?: string) {
     const route = routes[spot.at];
-    const rule = typeof spot.via === 'number' ? route?.deliver?.[spot.via] : undefined;
-    if (rule) toggle(rule, spot.dest, false);
-    else if (route) setPlain(route, spot.dest, false);
-    extras = extras.filter((d) => d !== spot.dest);
+    if (route) setDest(route, spot, to, boxed);
+    else if (to) extras = extras.map((d) => (d === spot.dest ? to : d));
+    if (unsent(routes, spot.dest)) extras = extras.filter((d) => d !== spot.dest);
   }
   /** Moves a pill among its pipeline's until it has taken the place of the pill at `target`. */
   function moveTo(spot: Spot, target: number) {
@@ -743,7 +746,7 @@
         }
       },
       skip: skipButtons
-        ? (e) => e.target instanceof Element && !!e.target.closest('button, select, input')
+        ? (e) => e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')
         : undefined,
     };
   }
@@ -764,7 +767,7 @@
         readOnly ||
         !onorderroute ||
         routes.length < 2 ||
-        (e.target instanceof Element && !!e.target.closest('button, select, input')),
+        (e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')),
     };
   }
 
@@ -803,6 +806,7 @@
   <div class="box node-src" data-node="src">
     <PickOrNew
       label="from source"
+      mono
       value={source}
       choices={sourceIds}
       choiceLabel={label}
@@ -847,6 +851,7 @@
     <!-- A new pipeline starts on a capture of the route's source, so it waits for one. -->
     <PickOrNew
       label="pipeline"
+      mono
       value={route.pipeline}
       choices={pipelineIds}
       choiceLabel={pipelineLabel}
@@ -857,7 +862,7 @@
       onnew={route.source && onnewpipeline ? () => onnewpipeline(route) : undefined}
       onpick={(pipeline) => (route.pipeline = pipeline)}
     />
-    {#if !readOnly && routes.length > 1}
+    {#if !readOnly}
       <button
         type="button"
         class="ib"
@@ -962,7 +967,15 @@
             )}
         ></button>
       {/if}
-      <span class="name">{dest}</span>
+      <PickOrNew
+        label="destination"
+        mono
+        value={dest}
+        choices={destinationIds.includes(dest) ? destinationIds : [dest, ...destinationIds]}
+        newLabel={'+ New destination…'}
+        onnew={onnewdest && (() => newDest((d) => setPill(spot, d)))}
+        onpick={(d) => setPill(spot, d)}
+      />
       {#if !readOnly && cardSpots.length > 1}
         <button
           type="button"
@@ -977,7 +990,7 @@
             )}>&#8943;</button
         >
       {:else if !readOnly}
-        <CrossButton removes label="stop sending to {dest}" onclick={() => takeOff(spot)} />
+        <CrossButton removes label="stop sending to {dest}" onclick={() => setPill(spot)} />
       {/if}
     </div>
     {#if !destinationIds.includes(dest)}
@@ -1243,6 +1256,18 @@
       >
         <span class="k">&#8644;</span>move to another source&hellip;
       </button>
+      {#if onexceptions}
+        <button
+          type="button"
+          onclick={() => {
+            const r = route;
+            closeMenu(true);
+            onexceptions(r);
+          }}
+        >
+          <span class="k"></span>exceptions&hellip;
+        </button>
+      {/if}
       <button
         type="button"
         onclick={() => {
@@ -1288,7 +1313,7 @@
         onclick={() => {
           const sp = spot;
           closeMenu(true);
-          takeOff(sp);
+          setPill(sp);
         }}
       >
         <span class="k"><CrossIcon /></span>remove this destination
@@ -1388,9 +1413,10 @@
   .flowwrap {
     overflow-x: auto;
   }
-  /* A field's suggestions hang below the card, so the card stops clipping while one is being typed in. Only a
-     field: a pressed button takes focus too, and the card scrolled back under the pointer moves the release off it. */
-  .flowwrap:has(:global(:is(input, textarea):focus)) {
+  /* A condition's suggestions hang below the card, so the card stops clipping while a condition is being typed. Only a
+     condition: a picker's list floats over the page and needs no room, and anything else that takes focus, such as a
+     pressed button, would scroll the card back under the pointer and move the release off it. */
+  .flowwrap:has(:global(.expr :is(input, textarea):focus)) {
     overflow: visible;
   }
   .flow {
@@ -1611,12 +1637,13 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .box :global(select) {
+  .box :global(.pick-or-new),
+  .pill :global(.pick-or-new) {
     flex: 1 1 0;
-    min-width: 0;
-    font-family: var(--mono);
+  }
+  .box :global(.field),
+  .pill :global(.field) {
     font-size: var(--text-label);
-    padding: 4px 8px;
     border: none;
     background: transparent;
   }
@@ -1642,12 +1669,6 @@
     padding: 0 6px 0 16px;
     touch-action: none;
     cursor: grab;
-  }
-  .pill .name {
-    flex: 1 1 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .flow.dragging .pill,
   .flow.dragging .pipe,

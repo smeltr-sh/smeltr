@@ -130,8 +130,8 @@ impl Cuts {
     }
 
     fn append(&mut self, other: Cuts) {
-        for (record, filed) in other {
-            self.push(&record, Some(&filed));
+        for i in 0..other.len() {
+            self.push(other.record(i), other.filed(i));
         }
     }
 
@@ -805,7 +805,7 @@ fn filed(event: &Event) -> Result<Filed, String> {
         if let Some(value) = value.as_deref().map(|v| v.strip_prefix(prefix).unwrap_or(v))
             && !value.is_empty()
         {
-            filed.push((key.to_string(), value.to_vec()));
+            filed.push((key, value.to_vec()));
         }
     }
     let mut index = None;
@@ -841,7 +841,7 @@ fn filed(event: &Event) -> Result<Filed, String> {
     }
     match index {
         Some(Scalar::Text(index)) if index.as_bytes() != DEFAULT_INDEX => {
-            filed.push(("index".to_string(), index.into_bytes()));
+            filed.push(("index", index.into_bytes()));
         }
         Some(Scalar::Text(_)) | None => {}
         Some(other) => return Err(format!("an index of {}, which is not a name", other.json())),
@@ -853,7 +853,7 @@ fn filed(event: &Event) -> Result<Filed, String> {
             .checked_add(subsecond)
     });
     if let Some(micros) = micros {
-        filed.push((hec::TIME.to_string(), micros.to_string().into_bytes()));
+        filed.push((hec::TIME, micros.to_string().into_bytes()));
     }
     if !fields.is_empty() {
         let mut encoded = Vec::new();
@@ -872,7 +872,7 @@ fn filed(event: &Event) -> Result<Filed, String> {
             }
         }
         variant::end(&mut encoded, open, fields.len());
-        filed.push((hec::FIELDS.to_string(), encoded));
+        filed.push((hec::FIELDS, encoded));
     }
     Ok(filed)
 }
@@ -1788,8 +1788,8 @@ mod tests {
 
     #[test]
     fn records_cut_from_one_chunk_cost_their_bytes_and_one_filed_set() {
-        let filed = Arc::new(vec![("host".to_string(), b"web-1".to_vec())]);
-        let other = Arc::new(vec![("host".to_string(), b"web-2".to_vec())]);
+        let filed = Arc::new(vec![("host", b"web-1".to_vec())]);
+        let other = Arc::new(vec![("host", b"web-2".to_vec())]);
         let mut cuts = Cuts::default();
         for record in [&b"a"[..], b"bc", b"d"] {
             cuts.push(record, Some(&filed));
@@ -1873,7 +1873,7 @@ mod tests {
         let raw = br#"r9,1,"a,""b"" c""#;
         let event = decoded(&[0x13, 6, b'q', b'u', b'o', b't', b'e', b'd', 6, 9], 1, raw);
         let got = filed(&event).unwrap();
-        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1);
+        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| *k == hec::FIELDS).unwrap().1);
         let member = crate::core::variant::member(encoded, "quoted").unwrap();
         assert_eq!(
             format!("{:?}", crate::core::variant::read(member)),
@@ -1905,7 +1905,7 @@ mod tests {
         let event = decoded(&fields.concat(), fields.len() as u64, raw);
         let got = filed(&event).unwrap();
         let text = |key: &str| {
-            let value = &got.iter().find(|(k, _)| k == key)?.1;
+            let value = &got.iter().find(|(k, _)| *k == key)?.1;
             Some(String::from_utf8(value.clone()).unwrap())
         };
         assert_eq!(text("host").as_deref(), Some("web-1"));
@@ -1913,7 +1913,7 @@ mod tests {
         assert_eq!(text("sourcetype").as_deref(), Some("access"));
         assert_eq!(text("index").as_deref(), Some("main"));
         assert_eq!(text("time").as_deref(), Some("1700000000123000"));
-        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| k == hec::FIELDS).unwrap().1);
+        let encoded = crate::core::variant::Encoded::check(&got.iter().find(|(k, _)| *k == hec::FIELDS).unwrap().1);
         let read = |key: &str| {
             let member = crate::core::variant::member(encoded, key)?;
             Some(format!("{:?}", crate::core::variant::read(member)))
@@ -1933,7 +1933,7 @@ mod tests {
         }
 
         let default = decoded(&text_field("_MetaData:Index", "default"), 1, b"x");
-        assert!(filed(&default).unwrap().iter().all(|(k, _)| k != "index"));
+        assert!(filed(&default).unwrap().iter().all(|(k, _)| *k != "index"));
         let unknown = decoded(&[0x0b, 1, b'k', 70], 1, b"x");
         assert!(filed(&unknown).unwrap_err().contains("dictionary entry 70"));
         let unknown_key = decoded(&[0x42, 70, 1], 1, b"x");

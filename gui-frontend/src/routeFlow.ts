@@ -258,6 +258,18 @@ export function moveDest(route: RouteDto, k: number, by: number, boxed = gated):
   rebuild(route, list, plains);
 }
 
+/** Re-points what feeds pill `spot` of `route` to `to`, or cuts that line when `to` is absent. When the pill's box
+ * or the pipeline's plain lines already send to `to`, the two lines become one. */
+export function setDest(route: RouteDto, spot: Spot, to?: string, boxed = gated): void {
+  const deliver = route.deliver ?? [];
+  for (const rule of spot.via === 'p' ? deliver.filter((r) => !boxed(r)) : [deliver[spot.via]]) {
+    const i = rule.to.indexOf(spot.dest);
+    if (i < 0) continue;
+    if (to === undefined || rule.to.includes(to)) rule.to.splice(i, 1);
+    else rule.to[i] = to;
+  }
+}
+
 /** A plain rule that sends nowhere says nothing once the route has another rule. */
 function dropEmptyPlain(route: RouteDto): void {
   const deliver = route.deliver ?? [];

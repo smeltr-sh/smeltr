@@ -4,43 +4,22 @@
   the last chip. `comma` false leaves a comma in the draft, for values that
   hold one. Every edit hands the parent a new list, so a binding through a
   getter and setter sees it.
-
-  Given `choices`, the values are picked rather than typed: the draft is a
-  picker of the choices not yet chosen, a chip is not renamed, and `onnew`
-  adds a last choice that has the caller make one.
 -->
 <script lang="ts">
-  import PickOrNew from './PickOrNew.svelte';
   import RemovableChip from './RemovableChip.svelte';
 
   let {
     values = $bindable([]),
     placeholder = '',
     comma = true,
-    choices,
-    choiceLabel = (v) => v,
-    label,
-    newLabel,
-    onnew,
     required = false,
   }: {
     values: string[];
     placeholder?: string;
     comma?: boolean;
-    choices?: string[];
-    /** A chosen value's text, and its choice's. */
-    choiceLabel?: (v: string) => string;
-    /** The picker's name, for a screen reader. */
-    label?: string;
-    /** The text of the choice that runs `onnew`. */
-    newLabel?: string;
-    onnew?: () => void;
     /** As `PasswordField`'s, said of the input a new value is typed in. */
     required?: boolean;
   } = $props();
-
-  /** What the picker offers: each choice once, none already chosen. */
-  let offered = $derived([...new Set(choices ?? [])].filter((c) => !values.includes(c)));
 
   let draft = $state('');
   let editingIndex = $state<number | null>(null);
@@ -99,41 +78,23 @@
       />
     {:else}
       <RemovableChip removeLabel="remove {v}" onremove={() => removeAt(i)}>
-        {#if choices}
-          <span class="chip-label">{choiceLabel(v)}</span>
-        {:else}
-          <button
-            type="button"
-            class="chip-label"
-            onclick={() => startEdit(i)}
-            aria-label="rename {v}">{v}</button
-          >
-        {/if}
+        <button
+          type="button"
+          class="chip-label"
+          onclick={() => startEdit(i)}
+          aria-label="rename {v}">{v}</button
+        >
       </RemovableChip>
     {/if}
   {/each}
-  {#if choices}
-    <PickOrNew
-      class="chip-draft"
-      value=""
-      choices={offered}
-      {choiceLabel}
-      placeholder={values.length === 0 ? placeholder : ''}
-      {newLabel}
-      {onnew}
-      {label}
-      onpick={(v) => (values = [...values, v])}
-    />
-  {:else}
-    <input
-      class="chip-draft"
-      bind:value={draft}
-      placeholder={values.length === 0 ? placeholder : ''}
-      aria-required={required || undefined}
-      onkeydown={onDraftKeydown}
-      onblur={commitDraft}
-    />
-  {/if}
+  <input
+    class="chip-draft"
+    bind:value={draft}
+    placeholder={values.length === 0 ? placeholder : ''}
+    aria-required={required || undefined}
+    onkeydown={onDraftKeydown}
+    onblur={commitDraft}
+  />
 </div>
 
 <style>
@@ -177,8 +138,7 @@
     font-size: var(--text-label);
   }
 
-  /* The draft is this field's input, or `PickOrNew`'s picker. */
-  .token-field :global(.chip-draft) {
+  .token-field .chip-draft {
     flex: 1;
     min-width: 5rem;
     background: none;
@@ -189,7 +149,7 @@
     padding: 0.15rem 0.2rem;
   }
 
-  .token-field :global(.chip-draft:focus) {
+  .token-field .chip-draft:focus {
     outline: none;
   }
 </style>
