@@ -1413,7 +1413,7 @@
   .flowwrap {
     overflow-x: auto;
   }
-  /* A condition's suggestions hang below the card, so the card stops clipping while one is being typed in. Only a
+  /* A condition's suggestions hang below the card, so the card stops clipping while a condition is being typed. Only a
      condition: a picker's list floats over the page and needs no room, and anything else that takes focus, such as a
      pressed button, would scroll the card back under the pointer and move the release off it. */
   .flowwrap:has(:global(.expr :is(input, textarea):focus)) {

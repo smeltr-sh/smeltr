@@ -38,7 +38,7 @@
     /** Why there is nothing to choose, said in place of the placeholder while the picker has neither a choice nor
      * `onnew`, and is disabled. */
     empty?: string;
-    /** The choices are code. */
+    /** The choices are shown as code. */
     mono?: boolean;
     class?: string;
   } = $props();
@@ -49,14 +49,14 @@
   const id = $props.id();
 
   let nothing = $derived(choices.length === 0 && !onnew);
-  /** What the box says while no one types in it: the choice, or the choice of nothing. */
+  /** What the box shows while no one types in it: the chosen item, or the label for choosing nothing. */
   let shown = $derived(value ? choiceLabel(value) : (none ?? ''));
   let query = $state('');
   $effect(() => {
     query = shown;
   });
   let items: Item[] = $derived.by(() => {
-    // Text other than the choice shown is a person's, and narrows the list.
+    // Text that differs from `shown` was typed by a person, and narrows the list.
     const q = query === shown ? '' : query.trim().toLowerCase();
     const all = [
       ...(none !== undefined ? [{ value: '', text: none || placeholder }] : []),

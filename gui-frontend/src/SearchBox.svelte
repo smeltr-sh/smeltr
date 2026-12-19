@@ -45,7 +45,7 @@
     /** The box picks one of its items rather than searching: it has no search mark and no clear button. */
     picker?: boolean;
     disabled?: boolean;
-    /** Marks the box `aria-invalid`. The caller draws the mark. */
+    /** Sets `aria-invalid` on the box. The caller draws the invalid style. */
     invalid?: boolean;
     /** An item that stays at the list's bottom edge while the rest scroll under it. */
     pinned?: (item: T) => boolean;
@@ -242,8 +242,8 @@
     background: color-mix(in srgb, var(--ink) 12%, var(--panel));
   }
 
-  /* Rows fade out above a pinned item while more are below it: the fade shows only while the list scrolls, and
-     stops at its end. */
+  /* Rows fade out above a pinned item while more rows are scrolled out of sight below. The fade is gone once the list
+     is scrolled to its end. */
   .suggestions li.pinned {
     position: sticky;
     bottom: -0.25rem;
