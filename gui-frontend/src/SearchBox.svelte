@@ -165,7 +165,7 @@
             class:highlighted={index === active}
             class:pinned={pinned(item)}
             onclick={(e) => {
-              // A label the box sits in would pass the click on to the box, and open the list again.
+              // A label around the box would pass this click on to the box, which would open the list again.
               e.preventDefault();
               pick(item);
             }}
