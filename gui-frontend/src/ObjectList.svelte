@@ -229,8 +229,8 @@
   const holds =
     (item: T): Attachment<HTMLElement> =>
     (el) => {
-      const down = (e: PointerEvent) =>
-        bands &&
+      const down = (e: PointerEvent) => {
+        if (!bands) return;
         hold(e, el, 'a, .actions', {
           lift: (at) => (carried = { item, at }),
           aim: (at) => {
@@ -247,6 +247,7 @@
             target = null;
           },
         });
+      };
       el.addEventListener('pointerdown', down);
       return () => el.removeEventListener('pointerdown', down);
     };
