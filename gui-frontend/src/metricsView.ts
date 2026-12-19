@@ -123,8 +123,10 @@ export function described(name: string, labels: string[] = []): { group: string;
   return fits ? { group: fits.group, what: fits.what } : { group: 'Other', what: '' };
 }
 
-/** What `name` counts in, by what its name says. */
-export function unitOf(name: string): 'bytes' | 'seconds' | 'rows' | '' {
+/** Returns the unit `name` counts in, as its name says; '' when it says none. A `_ratio` is a fraction from 0 to 1, and
+ * a counter of a ratio adds up fractions, so its rate is a fraction too. */
+export function unitOf(name: string): 'ratio' | 'bytes' | 'seconds' | 'rows' | '' {
+  if (name.includes('_ratio')) return 'ratio';
   if (name.includes('bytes')) return 'bytes';
   if (name.includes('seconds')) return 'seconds';
   if (name.includes('rows')) return 'rows';

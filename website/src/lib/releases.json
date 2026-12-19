@@ -50,6 +50,19 @@
             "prs": [1576]
           }
         ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "Each worker now records six metrics of its CPU and memory, `smeltr_worker_cpu_*` and `smeltr_worker_memory_*`: what it uses, its limit, and the fraction of that limit in use. The fractions put workers with different limits on one scale. Chart them by worker on Status → Metrics, over up to 30 days, to see which workers run near their limit and which sit idle. Before, only the Status page showed each worker's CPU and memory, and only as it was at that moment.",
+            "prs": [1582]
+          },
+          {
+            "text": "Status → Metrics now shows a metric whose name has `_ratio` in it as a percent, on its axis and in its table. `smeltr_destination_pace_headroom_ratio` is one. Before, it showed the fraction as a number from 0 to 1.",
+            "prs": [1582]
+          }
+        ]
       }
     ]
   },
