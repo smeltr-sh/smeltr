@@ -113,17 +113,18 @@ impl<'r> Writer<'r> {
         out.clear();
         let words = self.words;
         let pattern = |row: usize| row * words..(row + 1) * words;
+        let this = &self.patterns[pattern(row)];
         let index = match self.last {
             // Rows of one pattern come in runs, so a row with the same pattern as the last row needs no lookup.
-            Some((previous, index)) if self.patterns[pattern(previous)] == self.patterns[pattern(row)] => index,
-            _ => match self.by_pattern.get(&self.patterns[pattern(row)]) {
+            Some((previous, index)) if self.patterns[pattern(previous)] == *this => index,
+            _ => match self.by_pattern.get(this) {
                 Some(&index) => index,
                 None => {
                     let mut program = Program::new();
                     compile(&self.view.root, None, false, &self.view.leaves, row, 1, &mut program);
                     let index = self.programs.len();
                     self.programs.push(program);
-                    self.by_pattern.insert(self.patterns[pattern(row)].into(), index);
+                    self.by_pattern.insert(this.into(), index);
                     index
                 }
             },
