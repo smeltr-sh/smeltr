@@ -22,7 +22,10 @@ flowchart LR
 ## What a row runs
 
 - **The worker** is the `smeltr` binary built with the `dist` profile, a leader with its worker inside, deployed
-  through its repository as an administrator deploys. Its one pipeline passes records through unchanged.
+  through its repository as an administrator deploys. Its one pipeline is the `json_app` reference pipeline when
+  each record holds a line of the corpus in `_raw`, and passes records through unchanged otherwise (a table's rows, a
+  syslog message, an OTLP log, a metric sample). A row counts the records it reads, including the ones `json_app`
+  drops.
 - **Threads.** A row is measured in hardware threads, as a cloud host counts vCPUs, and in whole cores. The worker
   runs as on a c8i of one core (c8i, an AWS instance type with 2 GiB of memory for each vCPU): all of its threads on
   both hardware threads of the first core, one transform thread for each (`SMELTR_WORKER_THREAD_LIMIT`), and 2 GiB of
