@@ -99,6 +99,19 @@ it('keeps Escape to itself while its list is open, even with nothing matching', 
   expect([escape.defaultPrevented, box.getAttribute('aria-expanded')]).toEqual([true, 'false']);
 });
 
+it('keeps its choice on Enter, as the list opens with it highlighted', () => {
+  const picked: string[] = [];
+  const box = open({
+    value: 'b',
+    none: 'none',
+    choices: ['a', 'b'],
+    onpick: (v: string) => picked.push(v),
+  });
+  box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  flushSync();
+  expect(picked).toEqual(['b']);
+});
+
 it('puts back its choice when left with text typed', () => {
   const box = open({ value: 'a', choices: ['a', 'b'], onpick: () => {} });
   type(box, 'zz');

@@ -23,6 +23,7 @@
     disabled = false,
     invalid = false,
     pinned = () => false,
+    chosen = () => false,
     before,
     after,
     option,
@@ -49,6 +50,8 @@
     invalid?: boolean;
     /** An item that stays at the list's bottom edge while the rest scroll under it. */
     pinned?: (item: T) => boolean;
+    /** The item the box holds now. It is highlighted while it is listed, so Enter keeps it. */
+    chosen?: (item: T) => boolean;
     /** Inside the box, ahead of the text: what already narrows the search. */
     before?: Snippet;
     /** Inside the box, after the text. */
@@ -60,9 +63,9 @@
   let input: HTMLInputElement | undefined = $state();
   let field: HTMLLabelElement | undefined = $state();
   let open = $state(false);
-  let active = $state(0);
 
   let picks = $derived((items ?? []).filter(pickable));
+  let active = $derived(Math.max(0, picks.findIndex(chosen)));
   let shown = $derived(open && (items?.length ?? 0) > 0);
 
   function pick(item: T) {

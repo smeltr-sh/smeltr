@@ -80,6 +80,7 @@
     disabled={nothing}
     {invalid}
     pinned={(c) => c.value === NEW}
+    chosen={(c) => c.value === value}
     onpick={(c) => {
       query = shown;
       if (c.value === NEW) onnew?.();
