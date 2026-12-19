@@ -1718,12 +1718,11 @@ fn sustained_series(store: &RegistryStore, metric: &str, now_ms: i64) -> Vec<(Ve
         .collect()
 }
 
-/// Returns the mean of `points` when at most [`SUSTAINED_GAP_BUCKETS`] of the ten-second buckets of [`SUSTAINED_FOR`]
-/// are missing from them, and `None` otherwise: a reading that has not lasted the whole span is not sustained.
-fn sustained_mean(points: &[(i64, f64)]) -> Option<f64> {
+/// Returns whether at most [`SUSTAINED_GAP_BUCKETS`] of the ten-second buckets of [`SUSTAINED_FOR`] are missing from
+/// `points`: a reading that has not lasted the whole span is not sustained.
+fn sustained(points: &[(i64, f64)]) -> bool {
     let buckets = (millis(SUSTAINED_FOR) / Tier::TenSeconds.bucket_ms()) as usize;
-    (!points.is_empty() && points.len() + SUSTAINED_GAP_BUCKETS >= buckets)
-        .then(|| points.iter().map(|(_, value)| value).sum::<f64>() / points.len() as f64)
+    !points.is_empty() && points.len() + SUSTAINED_GAP_BUCKETS >= buckets
 }
 
 /// Every (group, destination) whose link measured near enough its share of the pool, on the mean of the last
@@ -1749,7 +1748,8 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
             let (group, destination) = (label(&labels, "group")?, label(&labels, "destination")?);
             let moving = delivered.get(&(group.to_string(), destination.to_string()))?;
             let read: Vec<(i64, f64)> = points.into_iter().filter(|(at, _)| moving.contains(at)).collect();
-            if sustained_mean(&read)? >= MEMORY_BOUND_HEADROOM {
+            let headroom = read.iter().map(|(_, headroom)| headroom).sum::<f64>() / read.len() as f64;
+            if !sustained(&read) || headroom >= MEMORY_BOUND_HEADROOM {
                 return None;
             }
             Some(Warning::new(Condition::DestinationMemoryBound, SubjectKind::Destination, destination.to_string(), Some(group.to_string()), Severity::Info, read.first().map(|(at, _)| *at), format!(
@@ -1766,14 +1766,19 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
 fn workers_cpu_high(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let bucket_ms = Tier::TenSeconds.bucket_ms();
-    let bucket_secs = Duration::from_millis(bucket_ms.unsigned_abs()).as_secs_f64();
     sustained_series(store, CPU_USAGE_METRIC, now_ms)
         .into_iter()
         .filter_map(|(labels, mut points)| {
             // Drops the bucket still filling: it holds only part of its ten seconds, so it would pull the mean down.
             points.retain(|(at, _)| at + bucket_ms <= now_ms);
             let (group, worker_id) = (label(&labels, "group")?, label(&labels, "worker")?);
-            let share = sustained_mean(&points)? / bucket_secs;
+            if !sustained(&points) {
+                return None;
+            }
+            // A heartbeat that follows missed buckets carries their CPU time too, so the time used is shared over
+            // every bucket from the first to the last, not only over those that arrived.
+            let span = Duration::from_millis((points.last()?.0 + bucket_ms - points.first()?.0).unsigned_abs());
+            let share = points.iter().map(|(_, used)| used).sum::<f64>() / span.as_secs_f64();
             (share >= CPU_HIGH).then(|| Warning::new(Condition::WorkerCpuHigh, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Warning, points.first().map(|(at, _)| *at), format!(
                     "worker {worker_id} has used {:.0}% of its CPU for {} minutes; add workers to worker group {group:?} \
                      or give it more CPU",
@@ -6630,7 +6635,8 @@ mod tests {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
         let key = serde_json::to_string(&[("group", "g"), ("worker", "w1")]).unwrap();
         let first = last - (shares.len() as i64 - 1) * 10_000;
-        for (i, share) in shares.iter().enumerate() {
+        // A NaN share is a bucket no heartbeat reached.
+        for (i, share) in shares.iter().enumerate().filter(|(_, share)| !share.is_nan()) {
             store
                 .record_delta(CPU_USAGE_METRIC, &key, first + i as i64 * 10_000, share * 10.0)
                 .unwrap();
@@ -6665,6 +6671,15 @@ mod tests {
         let mut shares = vec![0.91; 30];
         shares[29] = 0.455;
         assert_eq!(workers_cpu_high(Some(&store_with_cpu(&shares, now)), now).len(), 1);
+    }
+
+    #[test]
+    fn cpu_time_a_late_heartbeat_carries_is_shared_over_the_buckets_it_missed() {
+        let now = 1_000_000_000;
+        let mut shares = vec![0.85; 30];
+        shares[10..12].fill(f64::NAN);
+        shares[12] = 0.85 * 3.0;
+        assert!(workers_cpu_high(Some(&store_with_cpu(&shares, now)), now).is_empty());
     }
 
     #[test]
