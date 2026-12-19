@@ -614,6 +614,18 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
     timeout: 30_000,
   });
   await shoot(admin, panel, 'metrics-ratio-gauge');
+
+  // CPU seconds read as a rate in cores kept busy, and as a total in seconds.
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_worker_cpu_seconds_total&by=worker&windowMinutes=15',
+  );
+  await expect(
+    table.getByRole('row', { name: /^east-1\s+[\d.]+ s(\s+[\d.]+ cores){2}$/ }),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(panel.getByText('cores', { exact: true })).toBeVisible();
+  await shoot(admin, panel, 'metrics-cores');
 });
 
 test("a counter's average counts only the time its series existed", async ({ admin, leader }) => {
