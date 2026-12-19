@@ -94,10 +94,6 @@
       query = '';
     }
   }
-
-  $effect(() => {
-    if (active >= picks.length) active = 0;
-  });
 </script>
 
 <div class="search-wrap" class:list={!items}>
