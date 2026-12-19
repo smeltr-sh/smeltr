@@ -11,7 +11,7 @@
  * message, or a branch that moved (`SaveConflict`).
  *
  * A page that writes several files makes one of these for each, and saves them
- * in order through `SectionEditors`.
+ * in one commit through `SectionEditors`.
  */
 
 import { onDestroy } from 'svelte';
@@ -219,6 +219,17 @@ export class SectionEditor<T> extends Baseline<T> {
     }
   }
 
+  /** What is on screen now. When a save that sent this file beside another succeeds at `commit`, this is what is saved
+   * at `commit`. */
+  sending(): (commit: string | null) => void {
+    const value = this.#opts.get();
+    const sent = this.#text(value);
+    return (commit) => {
+      this.settled(value, sent);
+      this.readAtCommit = commit;
+    };
+  }
+
   /** Backs the "Edit JSON" page of a file that is a list. */
   saveFromJson<U>(this: SectionEditor<U[]>, text: string): Promise<JsonSaveResult> {
     return saveArrayFromJson<U>(
@@ -246,10 +257,11 @@ type Section = Pick<
   | 'loadAlong'
   | 'discard'
   | 'save'
+  | 'sending'
 >;
 
-/** The files one page writes, in the order they save: each may name what one before it declares, so it is saved
- * after that one. One read fills them all, and each save moves the branch the next one saves against. */
+/** The files one page writes, saved in one commit by the first file's `put`, which sends them all. One read fills
+ * them all. */
 export class SectionEditors {
   readonly all: Section[];
 
@@ -294,17 +306,12 @@ export class SectionEditors {
     for (const e of this.all) e.discard();
   }
 
-  /** Saves each file with unsaved changes, in order. True when every file was saved; a refusal stops the rest, so what
-   * is still unsaved stays on screen. */
+  /** True when the files were saved; a refusal saves none of them. */
   async save(): Promise<boolean> {
-    // A refusal from a write not made this time would otherwise stay on screen.
-    for (const e of this.all) e.conflict = null;
-    for (const e of this.all) {
-      if (!e.isDirty) continue;
-      const before = e.readAtCommit;
-      if (!(await e.save())) return false;
-      this.readAtCommit = e.readAtCommit ?? before;
-    }
+    const [first, ...rest] = this.all;
+    const landing = rest.map((e) => e.sending());
+    if (!(await first.save())) return false;
+    for (const land of landing) land(first.readAtCommit);
     return true;
   }
 }

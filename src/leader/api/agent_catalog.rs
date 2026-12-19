@@ -75,6 +75,12 @@ pub const CATALOG: &[Route] = &[
     },
     Route {
         method: "PUT",
+        path: "/api/areas/:area/sources-and-routes",
+        what: "Replace the area's whole sources and routes lists in one commit, and a group's manifest when `manifest` is given. Query: branch.",
+        body: "{ sources: as PUT sources takes, routes: as PUT routes takes, manifest?: as PUT manifest takes }",
+    },
+    Route {
+        method: "PUT",
         path: "/api/areas/:area/grok-patterns",
         what: "Replace the area's named grok patterns on a branch. Query: branch.",
         body: "{ id: string, pattern: string }[]",

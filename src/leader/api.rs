@@ -96,6 +96,10 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
         // it holds the certificate named.
         .route("/api/areas/:area/sources", put(config::put_sources))
+        .route(
+            "/api/areas/:area/sources-and-routes",
+            put(config::put_sources_and_routes),
+        )
         .route("/api/areas/:area/destinations", put(config::put_destinations))
         .route("/api/areas/:area/moves", post(moves::move_objects))
         .route("/api/areas/:area/preview/moves", post(moves::preview_move))

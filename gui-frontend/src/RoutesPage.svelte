@@ -3,10 +3,10 @@
   raw-JSON pages of `sources.json` and `routes.json`. Routes are unordered: each sees every row of its source
   (`topology::route_masks`), so a row two routes match runs both.
 
-  It writes three files, read through `GET /api/areas/:area` and saved in this order (`SectionEditors`), since each
-  may name what one before it declares: `sources.json`, the group's `exceptions` in its manifest (`system.json`),
-  and `routes.json`. Each route's own Exceptions lay over the group's and save with the routes. A destination made
-  from a route card is saved to `destinations.json` on Add.
+  It writes three files, read through `GET /api/areas/:area` and saved in one commit (`SectionEditors`), since a
+  route names its source: `sources.json`, the group's `exceptions` in its manifest (`system.json`), and
+  `routes.json`. Each route's own Exceptions take precedence over the group's and save with the routes. A
+  destination made from a route card is saved to `destinations.json` on Add.
 -->
 <script lang="ts">
   import ObjectList from './ObjectList.svelte';
@@ -77,7 +77,7 @@
     setScope,
     getMapMeasurements,
     putRoutes,
-    putManifest,
+    putSourcesAndRoutes,
     putDestinations,
     putSources,
     kafkaFacts,
@@ -192,21 +192,22 @@
   /** Each route's `routeName`, by id. */
   let routeNames = $derived(new Map(bundled.map((r) => [r.id, r.name])));
   let refusals = $derived([...unchosen(routes), ...problems(exceptions, bundled, destinations)]);
-  // This page writes two files (`edits.ts`): the routes, and the manifest's
-  // answers. The manifest write lands first and can land alone, so a
-  // half-landed save keeps what is still unsaved rather than dropping all.
-  /** The group's answers: a file of its own, read with the routes (`load`) and saved before them (`save`). */
-  const manifestEditor = new SectionEditor<ExceptionsDto | undefined>('manifest', {
-    get: () => exceptions,
-    set: (value) => (exceptions = value),
-    pick: (config) => withCategories(config.exceptions),
-    put: (value, readAtCommit) => putManifest({ exceptions: value ?? null }, readAtCommit),
-    text: (value) => JSON.stringify(value ?? null),
-    parse: (text) => JSON.parse(text) ?? undefined,
-  });
   /** A save's errors on a source's settings, and on a route's condition and its rules' `when`, drawn on them by
    * `RouteFlow`. */
   const validation = provideValidation('sources', 'routes');
+  /** The group's answers: a file of its own, whose save sends the sources and the routes with it (`SectionEditors`). */
+  const manifestEditor: SectionEditor<ExceptionsDto | undefined> = new SectionEditor('manifest', {
+    get: () => exceptions,
+    set: (value) => (exceptions = value),
+    pick: (config) => withCategories(config.exceptions),
+    put: (value, readAtCommit) => {
+      const manifest = manifestEditor.isDirty ? { exceptions: value ?? null } : undefined;
+      return putSourcesAndRoutes({ sources, routes, manifest }, readAtCommit);
+    },
+    validation,
+    text: (value) => JSON.stringify(value ?? null),
+    parse: (text) => JSON.parse(text) ?? undefined,
+  });
   const sourcesEditor = new SectionEditor<SourceDto[]>('sources', {
     get: () => sources,
     set: (value) => (sources = value),
@@ -247,7 +248,7 @@
       unwired.clear();
     },
   });
-  const editors = new SectionEditors(sourcesEditor, manifestEditor, routesEditor);
+  const editors = new SectionEditors(manifestEditor, sourcesEditor, routesEditor);
 
   /** One card for each source, holding every route that reads that source (`routeFlow.ts`), by its source. */
   let sourceCards = $derived(new Map(cards(routes).map((c) => [c.source, c])));

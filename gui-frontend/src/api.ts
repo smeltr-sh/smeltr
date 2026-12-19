@@ -1771,14 +1771,18 @@ export function putRoutes(routes: RouteDto[], base?: string | null): Promise<Mut
   return configJson(inArea('/routes'), json('PUT', routes), { base });
 }
 
-/** The group's manifest. A `null` leaves the built-in answers. Refused in `shared/`: the manifest is a group's own. */
-export function putManifest(
-  manifest: {
-    exceptions: ExceptionsDto | null;
+/** The sources and the routes in one commit, with the group's manifest when it is given. A `null` for `exceptions` in
+ * the manifest leaves the built-in answers. Refused for `shared/` when a manifest is given: the manifest is a group's
+ * own. */
+export function putSourcesAndRoutes(
+  saved: {
+    sources: SourceDto[];
+    routes: RouteDto[];
+    manifest?: { exceptions: ExceptionsDto | null };
   },
   base?: string | null,
 ): Promise<MutationResult> {
-  return configJson(inArea('/manifest'), json('PUT', manifest), { base });
+  return configJson(inArea('/sources-and-routes'), json('PUT', saved), { base });
 }
 
 export function putGrokPatterns(
