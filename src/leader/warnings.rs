@@ -1765,10 +1765,13 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
 /// a worker's work needs more CPU than it has: more workers in its group to share it, or more CPU for this one.
 fn workers_cpu_high(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
-    let bucket_secs = Duration::from_millis(Tier::TenSeconds.bucket_ms().unsigned_abs()).as_secs_f64();
+    let bucket_ms = Tier::TenSeconds.bucket_ms();
+    let bucket_secs = Duration::from_millis(bucket_ms.unsigned_abs()).as_secs_f64();
     sustained_series(store, CPU_USAGE_METRIC, now_ms)
         .into_iter()
-        .filter_map(|(labels, points)| {
+        .filter_map(|(labels, mut points)| {
+            // Drops the bucket still filling: it holds only part of its ten seconds, so it would pull the mean down.
+            points.retain(|(at, _)| at + bucket_ms <= now_ms);
             let (group, worker_id) = (label(&labels, "group")?, label(&labels, "worker")?);
             let share = sustained_mean(&points)? / bucket_secs;
             (share >= CPU_HIGH).then(|| Warning::new(Condition::WorkerCpuHigh, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Warning, points.first().map(|(at, _)| *at), format!(
@@ -6654,6 +6657,14 @@ mod tests {
             "{}",
             warnings[0].message
         );
+    }
+
+    #[test]
+    fn the_bucket_still_filling_does_not_pull_a_busy_worker_below_the_limit() {
+        let now = 1_000_000_000;
+        let mut shares = vec![0.91; 30];
+        shares[29] = 0.455;
+        assert_eq!(workers_cpu_high(Some(&store_with_cpu(&shares, now)), now).len(), 1);
     }
 
     #[test]
