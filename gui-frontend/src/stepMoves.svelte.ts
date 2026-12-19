@@ -7,25 +7,10 @@
 import { getContext, setContext, tick } from 'svelte';
 import type { Attachment } from 'svelte/attachments';
 import { moveStep, placeOf, stepAside, type Step } from './pipeline';
-import { glideCards, lessMotion } from './glide';
+import { glideCards } from './glide';
+import { hold, type Point } from './heldDrag';
 
 const CONTEXT = Symbol('step moves');
-
-/** How long a press holds a step before it picks it up, so a click or a slip of the mouse never moves one. */
-const HOLD_MS = 400;
-/** How far the pointer may wander during the hold before the press is a click or a scroll instead. */
-const SLOP_PX = 5;
-/** How near the edge of the steps' scrolling box the pointer must be for the dragged step to scroll it, toward a gap
- * out of sight. */
-const EDGE_PX = 48;
-
-/** The box that scrolls `el`: its nearest ancestor that scrolls up and down, or the page. */
-function scroller(el: Element | null): Element {
-  for (let at = el?.parentElement; at; at = at.parentElement)
-    if (/auto|scroll/.test(getComputedStyle(at).overflowY) && at.scrollHeight > at.clientHeight)
-      return at;
-  return document.scrollingElement ?? document.documentElement;
-}
 
 /** Where a dropped step goes: before the step at `index` of `list`, or at its end. */
 export type Drop = { list: Step[]; index: number };
@@ -130,147 +115,54 @@ export class StepMoves {
     };
   }
 
-  /** Makes an element the handle of `step`: a press on it held still for `HOLD_MS` picks the step up, and from then
-   * the pointer drags it until release drops it or Esc puts it back. `step` returns null where this handle moves
-   * nothing. */
+  /** Makes an element the handle of `step`: holding it picks the step up to drag it (`hold`). `step` returns null
+   * when this handle moves nothing. */
   holds(step: () => Step | null): Attachment<HTMLElement> {
     return (el) => {
       const down = (e: PointerEvent) => {
         const s = step();
-        if (s) this.#press(e, s);
+        if (s) hold(e, el.closest('.card'), 'input, textarea, select, .controls', this.#drag(s));
       };
       el.addEventListener('pointerdown', down);
       return () => el.removeEventListener('pointerdown', down);
     };
   }
 
-  #press(e: PointerEvent, step: Step) {
-    if (e.button !== 0 || (e.target as Element).closest('input, textarea, select, .controls'))
-      return;
-    const start = { x: e.clientX, y: e.clientY };
-    // The card presses in as the hold runs, and springs back if the press ends first.
-    const card = (e.currentTarget as Element).closest<HTMLElement>('.card');
-    const pressing = lessMotion()
-      ? null
-      : card?.animate([{ transform: 'none' }, { transform: 'scale(0.98)' }], {
-          duration: HOLD_MS,
-          easing: 'ease-in',
-        });
-    const timer = setTimeout(() => {
-      pressing?.cancel();
-      this.#pickUp(step, start);
-    }, HOLD_MS);
-    const wander = (m: PointerEvent) => {
-      if (Math.hypot(m.clientX - start.x, m.clientY - start.y) > SLOP_PX) quit();
-    };
-    // A long touch opens no menu while it holds or drags the step.
-    const menu = (c: Event) => c.preventDefault();
-    const quit = () => {
-      if (pressing?.playState === 'running') pressing.reverse();
-      clearTimeout(timer);
-      removeEventListener('pointermove', wander);
-      removeEventListener('pointerup', quit);
-      removeEventListener('pointercancel', quit);
-      removeEventListener('contextmenu', menu, true);
-    };
-    addEventListener('contextmenu', menu, true);
-    addEventListener('pointermove', wander);
-    addEventListener('pointerup', quit);
-    addEventListener('pointercancel', quit);
-  }
-
-  #pickUp(step: Step, at: { x: number; y: number }) {
-    // An open step, or an If with its branches, opens a gap only as tall as its head, so the list it is dragged over
-    // stays short.
-    const card = document.getElementById(`step-${step.id}`);
-    const head = card?.querySelector(':scope > .card-head');
-    this.height =
-      card && head
-        ? head.getBoundingClientRect().height + card.offsetHeight - card.clientHeight
-        : 0;
-    this.dragging = step;
-    this.at = at;
-    this.over = null;
-    // The press ends in a click on the step's head, which would open or close it.
-    const swallow = (c: MouseEvent) => {
-      c.stopPropagation();
-      c.preventDefault();
-    };
-    // A finger that drags a held step moves the step, not the page: the browser would take the move for a scroll
-    // and cancel the drag.
-    const pan = (t: TouchEvent) => t.preventDefault();
-    // A step picked up near an edge scrolls nothing until the pointer sets off.
-    let setOff = false;
-    const aim = () => {
-      const over = this.#dropAt(this.at.x, this.at.y);
-      if (over?.list !== this.over?.list || over?.index !== this.over?.index) this.over = over;
-    };
-    const move = (m: PointerEvent) => {
-      setOff ||= Math.hypot(m.clientX - at.x, m.clientY - at.y) > SLOP_PX;
-      this.at = { x: m.clientX, y: m.clientY };
-      aim();
-    };
-    const box = scroller(document.elementFromPoint(at.x, at.y));
-    // Each frame, the drop is read again, because the steps under a still pointer move as they scroll and as the gaps
-    // open and close; at the edges the loop also scrolls.
-    const follow = () => {
-      aim();
-      const view =
-        box === document.scrollingElement
-          ? { top: 0, bottom: innerHeight }
-          : box.getBoundingClientRect();
-      const y = this.at.y;
-      const by =
-        y < view.top + EDGE_PX
-          ? y - view.top - EDGE_PX
-          : y > view.bottom - EDGE_PX
-            ? y - view.bottom + EDGE_PX
+  #drag(step: Step) {
+    return {
+      lift: (at: Point) => {
+        // An open step, or an If with its branches, opens a gap only as tall as its head, so the list it is dragged
+        // over stays short.
+        const card = document.getElementById(`step-${step.id}`);
+        const head = card?.querySelector(':scope > .card-head');
+        this.height =
+          card && head
+            ? head.getBoundingClientRect().height + card.offsetHeight - card.clientHeight
             : 0;
-      if (setOff && by !== 0) box.scrollBy(0, by / 4);
-      frame = requestAnimationFrame(follow);
+        this.dragging = step;
+        this.at = at;
+        this.over = null;
+      },
+      aim: (at: Point) => {
+        this.at = at;
+        const over = this.#dropAt(at.x, at.y);
+        if (over?.list !== this.over?.list || over?.index !== this.over?.index) this.over = over;
+      },
+      land: (drop: boolean) => {
+        // From the chip, the step glides to where it drops, or back where it was, and unfolds from the height of the
+        // gap it had.
+        const to = drop ? this.over : null;
+        const chip = document.querySelector('.carried-chip')?.getBoundingClientRect();
+        void this.#glideMoved(
+          step,
+          new DOMRect(chip?.x ?? this.at.x, chip?.y ?? this.at.y, chip?.width ?? 0, this.height),
+          0.4,
+          () => to !== null && moveStep(this.#steps(), step, to.list, to.index),
+        );
+        this.dragging = null;
+        this.over = null;
+      },
     };
-    let frame = requestAnimationFrame(follow);
-    const end = (drop: boolean) => {
-      // From the chip, the step glides to where it drops, or back where it was, and unfolds from the height of the
-      // gap it had.
-      const to = drop ? this.over : null;
-      const chip = document.querySelector('.carried-chip')?.getBoundingClientRect();
-      void this.#glideMoved(
-        step,
-        new DOMRect(chip?.x ?? at.x, chip?.y ?? at.y, chip?.width ?? 0, this.height),
-        0.4,
-        () => to !== null && moveStep(this.#steps(), step, to.list, to.index),
-      );
-      this.dragging = null;
-      this.over = null;
-      cancelAnimationFrame(frame);
-      removeEventListener('touchmove', pan);
-      removeEventListener('pointermove', move);
-      removeEventListener('pointerup', up);
-      removeEventListener('pointercancel', cancel);
-      removeEventListener('keydown', key, true);
-      setTimeout(() => removeEventListener('click', swallow, true));
-      root.removeProperty('user-select');
-      root.removeProperty('-webkit-user-select');
-    };
-    const up = () => end(true);
-    const cancel = () => end(false);
-    const key = (k: KeyboardEvent) => {
-      if (k.key !== 'Escape') return;
-      k.stopPropagation();
-      end(false);
-    };
-    addEventListener('touchmove', pan, { passive: false });
-    addEventListener('pointermove', move);
-    addEventListener('pointerup', up);
-    addEventListener('pointercancel', cancel);
-    addEventListener('keydown', key, true);
-    addEventListener('click', swallow, true);
-    // The press that picked the step up would select the text it is dragged over.
-    getSelection()?.removeAllRanges();
-    const root = document.documentElement.style;
-    root.setProperty('user-select', 'none');
-    root.setProperty('-webkit-user-select', 'none');
   }
 
   /** Where `step` is, as a screen reader says it after a move: its place in its list, and the branch and If that

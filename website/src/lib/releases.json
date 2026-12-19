@@ -46,6 +46,10 @@
           {
             "text": "You can now file sources, pipelines and destinations under folders, from Folder… in a row's ⋯ menu. A list shows a band for each folder, in order of name. Fold a band to hide its rows. In a worker group, `shared/`'s rows are in bands of their own, named `shared/` and `shared/` followed by the folder. A folder change on the Routes or Destinations page waits for Save, as every other edit there does. On the Pipelines page it is saved at once.",
             "prs": [1596]
+          },
+          {
+            "text": "You can also file a row by holding it until it lifts, then dragging it onto a folder's band. Drop it on no folder to take it out of its folder.",
+            "prs": []
           }
         ]
       },

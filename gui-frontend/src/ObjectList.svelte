@@ -32,6 +32,9 @@
   import ErrorCount from './ErrorCount.svelte';
   import EditInShared from './EditInShared.svelte';
   import FolderDialog from './FolderDialog.svelte';
+  import CarriedChip from './CarriedChip.svelte';
+  import { hold, type Point } from './heldDrag';
+  import type { Attachment } from 'svelte/attachments';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -213,6 +216,40 @@
   });
   const folded = new SvelteSet<string>();
   let filing = $state<T | null>(null);
+  /** Returns whether a person may file the row `item` at `i`: it is one of this scope's rows, in a list that can
+   * file. */
+  const filable = (item: T, i: number) => i >= 0 && !!onfolder && !readOnly && !fromShared(item);
+  /** The row being dragged into a band, and where the pointer is; null when no row is. */
+  let carried = $state<{ item: T; at: Point } | null>(null);
+  /** The folder of this scope's band the carried row would drop into; null when it is over none. */
+  let target = $state<string | null>(null);
+
+  /** Makes an element the handle of `item`: holding it picks the row up, and dropping it on one of this scope's
+   * bands files it there (`hold`). */
+  const holds =
+    (item: T): Attachment<HTMLElement> =>
+    (el) => {
+      const down = (e: PointerEvent) =>
+        bands &&
+        hold(e, el, 'a, .actions', {
+          lift: (at) => (carried = { item, at }),
+          aim: (at) => {
+            carried = { item, at };
+            const head = document
+              .elementFromPoint(at.x, at.y)
+              ?.closest('.collapsible.band')
+              ?.querySelector<HTMLElement>(':scope > .head [data-folder]');
+            target = head?.dataset.folder ?? null;
+          },
+          land: (drop) => {
+            if (drop && target !== null && target !== folderIn(item)) onfolder?.(item, target);
+            carried = null;
+            target = null;
+          },
+        });
+      el.addEventListener('pointerdown', down);
+      return () => el.removeEventListener('pointerdown', down);
+    };
 
   const template = $derived(
     [
@@ -293,7 +330,7 @@
     {#if onduplicate}
       <button type="button" class="pick" onclick={() => onduplicate(item)}>Duplicate</button>
     {/if}
-    {#if i >= 0 && onfolder && !readOnly && !fromShared(item)}
+    {#if filable(item, i)}
       <button type="button" class="pick" onclick={() => (filing = item)}>Folder&hellip;</button>
     {/if}
     {#if i < 0}{@render sharedActions(item)}{:else}{@render rowActions(item, i)}{/if}
@@ -328,7 +365,10 @@
             (v) => (v ? folded.delete(bandKey(band)) : folded.add(bandKey(band)))
           }
         >
-          {#snippet summary()}<span class="band"
+          {#snippet summary()}<span
+              class="band"
+              class:drop-here={!band.shared && target === band.folder}
+              data-folder={band.shared ? undefined : band.folder}
               >{#if band.shared}<span class="shared-dot" title="from shared/"
                 ></span>{/if}{#if !band.shared && !band.folder}<em>{NO_FOLDER}</em
                 >{:else}{band.name}{/if}
@@ -356,6 +396,9 @@
   }}
   oncancel={() => (filing = null)}
 />
+{#if carried}
+  <CarriedChip at={carried.at}><span class="ellipsis">{nameOf(carried.item)}</span></CarriedChip>
+{/if}
 
 {#snippet rows(list: Row[])}
   {#each list as { item, i } (item)}
@@ -379,7 +422,13 @@
         {/each}
       </span>
     {/snippet}
-    <div class="row" class:highlight={highlight === id} id={anchor(item)}>
+    <div
+      class="row"
+      class:highlight={highlight === id}
+      class:carried={carried?.item === item}
+      id={anchor(item)}
+      {@attach filable(item, i) && holds(item)}
+    >
       {#if i < 0 || href}
         <Collapsible variant="row" fixed>
           {#snippet summary()}{@render cells()}{/snippet}
@@ -493,5 +542,24 @@
 
   .band {
     font-weight: 600;
+  }
+
+  /* The band a carried row would drop into. */
+  :global(.collapsible.band:has(> .head .drop-here)) {
+    position: relative;
+  }
+
+  /* Drawn over the band's rows, which would hide the band's own outline. */
+  :global(.collapsible.band:has(> .head .drop-here))::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border: 2px solid var(--accent);
+    pointer-events: none;
+  }
+
+  .row.carried {
+    opacity: 0.35;
   }
 </style>
