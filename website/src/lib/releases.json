@@ -24,7 +24,7 @@
           },
           {
             "text": "The Sources page is now part of the Routes page. Every source has a row there, whether it is routed or not. A row opens on the source's routes, with its settings folded above them. A source is now saved as soon as you add it. Removing a source removes its routes, and renaming a source renames it in its routes. Before, sources had a page of their own, and a source added there waited for Save. A source with no route was not on the Routes page.",
-            "prs": []
+            "prs": [1580]
           }
         ]
       }
