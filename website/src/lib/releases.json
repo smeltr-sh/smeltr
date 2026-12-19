@@ -23,6 +23,15 @@
             "prs": [1572]
           }
         ]
+      },
+      {
+        "title": "Logs",
+        "items": [
+          {
+            "text": "Object storage, Iceberg and Delta destinations now log `committed`, the line written when their files are committed, at debug. Before, they logged it at info. Update filters and alerts that match this type at info.",
+            "prs": [1576]
+          }
+        ]
       }
     ]
   },
