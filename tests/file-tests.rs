@@ -640,8 +640,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Named {
     }
 }
 
-/// The levels of the events named `name` that destinations log while the second batch forces the commit.
-fn logged_while_the_second_batch_forces_the_commit(name: &str) -> Vec<tracing::Level> {
+/// The name and level of each event destinations log while `run` runs.
+fn logged(run: impl FnOnce()) -> Vec<(String, tracing::Level)> {
     let events = Arc::new(Mutex::new(Vec::new()));
     // The writer logs on its own thread, which only a global subscriber hears.
     let installed = tracing::subscriber::set_global_default(tracing_subscriber::layer::SubscriberExt::with(
@@ -652,8 +652,12 @@ fn logged_while_the_second_batch_forces_the_commit(name: &str) -> Vec<tracing::L
         installed.is_ok(),
         "another test set the global subscriber: run this test by itself"
     );
-    the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
-    let events = events.lock();
+    run();
+    events.lock().clone()
+}
+
+/// The levels of the events named `name` among `events`.
+fn levels(events: &[(String, tracing::Level)], name: &str) -> Vec<tracing::Level> {
     events
         .iter()
         .filter(|(n, _)| n == name)
@@ -661,22 +665,40 @@ fn logged_while_the_second_batch_forces_the_commit(name: &str) -> Vec<tracing::L
         .collect()
 }
 
+fn the_second_batch_forces_an_unpartitioned_commit() {
+    the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
+}
+
 /// A commit forced by the records held is logged, so an administrator can see why a destination's files come out small.
 #[test]
 fn a_commit_forced_by_the_records_held_is_logged() {
-    assert_eq!(
-        logged_while_the_second_batch_forces_the_commit("committed_for_room").len(),
-        1
-    );
+    let events = logged(the_second_batch_forces_an_unpartitioned_commit);
+    assert_eq!(levels(&events, "committed_for_room").len(), 1);
 }
 
-/// Each commit is logged at debug: a destination commits every interval, so at info its lines would crowd out the rest.
+/// Each commit is logged at debug: a destination commits every interval, so at info its lines would crowd out the rest,
+/// and a commit that ends no warning logs nothing at info.
 #[test]
 fn a_commit_is_logged_at_debug() {
-    assert_eq!(
-        logged_while_the_second_batch_forces_the_commit("committed"),
-        vec![tracing::Level::DEBUG]
-    );
+    let events = logged(the_second_batch_forces_an_unpartitioned_commit);
+    assert_eq!(levels(&events, "committed"), vec![tracing::Level::DEBUG]);
+    assert!(levels(&events, "recovered").is_empty());
+}
+
+/// A commit that lands after the `commit_failed` warning logs `recovered` at info, so the warning is seen to end.
+#[test]
+fn a_commit_that_lands_after_a_failure_logs_recovered() {
+    let events = logged(|| {
+        let schema = raw_schema();
+        let mut t = table(
+            config(&schema, Arc::new(Unpartitioned)),
+            &[Answer::Transient, Answer::Ok],
+        );
+        assert!(t.deliver(1, &rows(&schema, &["a"])).is_empty());
+        assert_eq!(t.completed(1), vec![1]);
+    });
+    assert_eq!(levels(&events, "commit_failed"), vec![tracing::Level::WARN]);
+    assert_eq!(levels(&events, "recovered"), vec![tracing::Level::INFO]);
 }
 
 /// Codecs larger than the share raise only the room for open files, not the commit: egress hands over no more than
