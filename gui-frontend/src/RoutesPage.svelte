@@ -758,12 +758,10 @@
           {/if}
           {@const theirs = sharedRoutes.filter((r) => r.source === source)}
           {#if theirs.length > 0}
-            <div class="from-shared">
+            <div class="shared-card">
               <span class="shared-dot" title="from shared/"></span><EditInShared
                 hash="#/build/routes"
               />
-            </div>
-            <div class="shared-card">
               <RouteFlow
                 routes={theirs}
                 fixed
@@ -842,18 +840,14 @@
     margin: 0 0 0.8rem;
   }
 
-  /* The body lays its parts out in a column, which would stretch this across the row. */
-  .from-shared {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    margin-top: 0.8rem;
-  }
   /* Marks a route that `shared/` declares, as a `shared/` row is marked in a list (`ObjectList`). */
   .shared-card {
     border: 1px dashed var(--border);
     border-radius: var(--radius);
+    padding: 0.5rem 0.7rem;
+    margin-top: 0.8rem;
   }
+  /* The body lays its parts out in a column, which would stretch this across the row. */
   .first-route {
     align-self: flex-start;
   }
