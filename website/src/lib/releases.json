@@ -43,6 +43,10 @@
           {
             "text": "Status → Metrics now shows a metric whose name has `_ratio` in it as a percent, on its axis and in its table. `smeltr_destination_pace_headroom_ratio` is one. Before, it showed the fraction as a number from 0 to 1.",
             "prs": [1582]
+          },
+          {
+            "text": "Issues now warns when a worker's CPU use averages 90% or more of its limit over 5 minutes. The warning says to add workers to its group or give it more CPU.",
+            "prs": [1585]
           }
         ]
       }
