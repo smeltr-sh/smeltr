@@ -1086,10 +1086,7 @@ mod tests {
         variant::put_key(&mut resource, "service.name");
         variant::put_str(&mut resource, "api");
         variant::end(&mut resource, open, 1);
-        let filed = std::sync::Arc::new(vec![
-            ("resource".to_string(), resource.clone()),
-            ("scope.name".to_string(), b"lib".to_vec()),
-        ]);
+        let filed = std::sync::Arc::new(vec![("resource", resource.clone()), ("scope.name", b"lib".to_vec())]);
         let mut b = crate::io::RecordChunkBuilder::new(&[], 0);
         b.push(&[b"a"], &[]);
         b.push(&[b"b"], &[]);
@@ -1126,7 +1123,7 @@ mod tests {
 
     /// A payload of `body`, sent as `content_type`.
     fn payload(body: &str, content_type: &str) -> SourceRecord {
-        let filed = vec![(hec::CONTENT_TYPE.into(), content_type.as_bytes().to_vec())];
+        let filed = vec![(hec::CONTENT_TYPE, content_type.as_bytes().to_vec())];
         let mut b = crate::io::RecordChunkBuilder::new(&[], body.len());
         b.push(&[body.as_bytes()], &[]);
         hec::with_filed(b.into_chunk(), &[std::sync::Arc::new(filed)])

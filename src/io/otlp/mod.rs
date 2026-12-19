@@ -716,22 +716,16 @@ impl Cursor {
 fn filed(resource: Option<&Resource>, scope: Option<&InstrumentationScope>) -> Filed {
     let mut filed = Filed::new();
     if let Some(resource) = resource.filter(|r| !r.attributes.is_empty()) {
-        filed.push((
-            RESOURCE.to_string(),
-            variant_of(|out| put_pairs(out, &resource.attributes)),
-        ));
+        filed.push((RESOURCE, variant_of(|out| put_pairs(out, &resource.attributes))));
     }
     if let Some(scope) = scope {
         for (key, text) in [(SCOPE_NAME, &scope.name), (SCOPE_VERSION, &scope.version)] {
             if !text.is_empty() {
-                filed.push((key.to_string(), text.clone().into_bytes()));
+                filed.push((key, text.clone().into_bytes()));
             }
         }
         if !scope.attributes.is_empty() {
-            filed.push((
-                SCOPE_ATTRIBUTES.to_string(),
-                variant_of(|out| put_pairs(out, &scope.attributes)),
-            ));
+            filed.push((SCOPE_ATTRIBUTES, variant_of(|out| put_pairs(out, &scope.attributes))));
         }
     }
     filed
@@ -873,14 +867,14 @@ mod testing {
     }
 
     pub(crate) fn filed_as(filed: &Filed, key: &str) -> Option<Value> {
-        filed.iter().find(|(k, _)| k == key).map(|(_, v)| shown(v))
+        filed.iter().find(|(k, _)| *k == key).map(|(_, v)| shown(v))
     }
 
     /// The scope a record is filed under, as one object of what it names.
     pub(crate) fn scope_of(filed: &Filed) -> Option<Value> {
         let mut scope = Map::new();
         for (key, value) in filed {
-            match key.as_str() {
+            match *key {
                 SCOPE_NAME | SCOPE_VERSION => scope.insert(
                     key["scope.".len()..].into(),
                     String::from_utf8(value.clone()).unwrap().into(),

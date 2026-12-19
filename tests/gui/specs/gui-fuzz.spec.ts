@@ -139,6 +139,9 @@ async function signIn(walk: Walk) {
   await signInThroughGui(page, leader.username, walk.password);
 }
 
+/** What a person chooses from: a select, or a searchable picker (`PickOrNew`). */
+const CHOICES = 'select, .pick-or-new [role="combobox"]';
+
 /** The controls of the layer a person can reach now: an open dialog or popover if there is one, else the page. */
 async function controls(page: Page, selector: string): Promise<number[]> {
   return page.locator(selector).evaluateAll((els) => {
@@ -235,23 +238,28 @@ async function step(walk: Walk, action: Action): Promise<string | Nothing> {
       return `type "${text.slice(0, 20)}" into ${label}`;
     }
     case 'choose': {
-      const all = page.locator('select');
-      const usable = await controls(page, 'select');
+      const all = page.locator(CHOICES);
+      const usable = await controls(page, CHOICES);
       const i = rng.index(usable.length);
       const target = i === undefined ? undefined : all.nth(usable[i]);
-      const options = target
-        ? await target
-            .locator('option')
-            .evaluateAll((os) =>
-              os.flatMap((o, i) => ((o as HTMLOptionElement).disabled ? [] : [i])),
-            )
-        : [];
-      const o = rng.index(options.length);
       if (target === undefined) return { nothing: 'choose: nothing to choose' };
+      // A picker lists its options once it is opened.
+      const select = await target.evaluate((e) => e.tagName === 'SELECT');
+      if (!select) await target.click();
+      const options = select
+        ? target.locator('option')
+        : page.locator(`[id="${await target.getAttribute('aria-controls')}"] [role="option"]`);
+      const enabled = await options.evaluateAll((os) =>
+        os.flatMap((o, i) => ((o as HTMLOptionElement).disabled ? [] : [i])),
+      );
+      const o = rng.index(enabled.length);
       if (o === undefined) return { nothing: 'choose: no option' };
-      const index = options[o];
-      await target.selectOption({ index }, { timeout: 5_000 }).catch(async (e) => {
-        // A choice can redraw the page and take the select with it; a select still there refused the choice.
+      const index = enabled[o];
+      const choose = select
+        ? target.selectOption({ index }, { timeout: 5_000 })
+        : options.nth(index).click({ timeout: 5_000 });
+      await choose.catch(async (e) => {
+        // A choice can redraw the page and take the control with it; one still there refused the choice.
         if (await target.isVisible()) walk.problems.push(`choose option ${index}: ${e.message}`);
       });
       return `choose option ${index} of ${await describe(target)}`;
@@ -311,8 +319,8 @@ async function next(walk: Walk): Promise<Action> {
   // Somebody signed out stays out longer, so the screens shown in place of a page get walked too.
   const eager = walk.who === 'signed-out' ? walk.rng.chance(4) : !walk.rng.chance(3);
   if ((on === 'sign-in' || on === 'choose-password') && walk.signIns < 4 && eager) return 'sign-in';
-  // Few screens hold a select, so one on screen is chosen from often, or a run of seeds might never choose.
-  if ((await controls(walk.page, 'select')).length > 0 && walk.rng.chance(2)) return 'choose';
+  // Few screens hold a choice, so one on screen is chosen from often, or a run of seeds might never choose.
+  if ((await controls(walk.page, CHOICES)).length > 0 && walk.rng.chance(2)) return 'choose';
   const action = walk.rng.pick(ACTIONS);
   if (action === 'lose-session' && !walk.rng.chance(3)) return 'click';
   return action;

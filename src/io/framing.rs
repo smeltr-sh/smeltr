@@ -511,7 +511,7 @@ impl Framer {
                 self.discarding = Discarding::Octets(left);
                 (discarded, left == 0)
             }
-            Discarding::Line => match rest.iter().position(|&b| b == b'\n') {
+            Discarding::Line => match memchr::memchr(b'\n', rest) {
                 Some(lf) => (lf + 1, true),
                 None => (rest.len(), false),
             },

@@ -8,12 +8,13 @@
 //! itself. A document line is read no further than its end: only transform reads inside a payload.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 
+use super::framing::Framed;
 use crate::format::json::{json_string_len, write_json_string};
 use crate::format::json_scan::{Next, Reader};
 
@@ -66,24 +67,10 @@ impl Invalid {
     }
 }
 
-/// The documents of a bulk body that are taken, one at a time as each is cut. `read` has checked every line, so none
-/// is refused here.
+/// The taken documents of a bulk body, each framed as sent and paired with what it is filed under, in order.
 pub(crate) struct Documents {
-    body: Vec<u8>,
-    lines: Lines,
-    defaults: Defaults,
-}
-
-impl Documents {
-    /// The next taken document, as sent, and what it is filed under.
-    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Filed)> {
-        while let Some(action) = next_action(&self.body, &mut self.lines, &self.defaults).expect("a body read whole") {
-            if let Some((document, filed)) = action.taken() {
-                return Some((&self.body[document], filed));
-            }
-        }
-        None
-    }
+    pub(super) framed: Framed,
+    pub(super) filed: Vec<Arc<Filed>>,
 }
 
 /// The fields of a bulk answer that a request's `filter_path` keeps: all of them when it names none, or names a path
@@ -144,6 +131,7 @@ pub(crate) fn read<E: From<Invalid>>(
 ) -> Result<(Documents, Answer), E> {
     hold(ITEM_BYTES)?;
     let (mut lines, mut items, mut actions, mut errors) = (Lines::default(), Vec::with_capacity(ITEM_BYTES), 0, false);
+    let (mut framed, mut filed) = (Framed::default(), Vec::<Arc<Filed>>::new());
     let keeps = filter.keeps(&["items"]);
     while let Some(action) = next_action(&body, &mut lines, &defaults)? {
         let id = action.id.as_deref().map_or(0, json_string_len);
@@ -159,6 +147,10 @@ pub(crate) fn read<E: From<Invalid>>(
         }
         actions += 1;
         errors |= !action.takes();
+        if let Some((document, under)) = action.taken() {
+            framed.push(&body[document]);
+            super::hec::file_under(&mut filed, under);
+        }
     }
     if actions == 0 {
         return Err(Invalid::validation("no requests added").into());
@@ -169,8 +161,7 @@ pub(crate) fn read<E: From<Invalid>>(
         errors: filter.keeps(&["errors"]).then_some(errors),
         items,
     };
-    let lines = Lines::default();
-    Ok((Documents { body, lines, defaults }, answer))
+    Ok((Documents { framed, filed }, answer))
 }
 
 /// One action of a bulk body: what it names for its document, and its document line when it has one.
@@ -191,9 +182,9 @@ impl Action {
     /// The document it takes, and what that is filed under.
     fn taken(self) -> Option<(Range<usize>, Filed)> {
         let document = self.document.clone().filter(|_| self.takes())?;
-        let mut filed = vec![(INDEX.to_string(), self.index.into_bytes())];
-        filed.extend(self.id.map(|id| (ID.to_string(), id.into_bytes())));
-        filed.extend(self.pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
+        let mut filed = vec![(INDEX, self.index.into_bytes())];
+        filed.extend(self.id.map(|id| (ID, id.into_bytes())));
+        filed.extend(self.pipeline.map(|p| (PIPELINE, p.into_bytes())));
         Some((document, filed))
     }
 
@@ -206,10 +197,14 @@ impl Action {
             (None, true) => write_json_string(generated_id().as_bytes(), &mut id),
             (None, false) => id.extend_from_slice(b"null"),
         }
-        let error = format!(
-            "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] actions \
+        let error = if self.takes() {
+            String::new()
+        } else {
+            format!(
+                "{{\"type\":\"illegal_argument_exception\",\"reason\":\"a receiver takes [index] and [create] actions \
              only: it holds no stored document to {name}\"}}"
-        );
+            )
+        };
         let fields: &[(&str, &[u8])] = match self.takes() {
             true => &[
                 ("_index", &index),
@@ -228,7 +223,9 @@ impl Action {
                 ("error", error.as_bytes()),
             ],
         };
-        out.extend_from_slice(format!(r#"{{"{name}":{{"#).as_bytes());
+        out.extend_from_slice(b"{\"");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\":{");
         let kept = fields.iter().filter(|(key, _)| filter.keeps(&["items", name, key]));
         for (n, (key, value)) in kept.enumerate() {
             out.extend_from_slice(if n == 0 { b"\"" } else { b",\"" });
@@ -296,10 +293,7 @@ impl Lines {
     fn next(&mut self, body: &[u8]) -> Option<(usize, Range<usize>)> {
         while self.at < body.len() {
             let start = self.at;
-            let end = body[start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(body.len(), |i| start + i);
+            let end = memchr::memchr(b'\n', &body[start..]).map_or(body.len(), |i| start + i);
             self.at = end + 1;
             self.n += 1;
             if !body[start..end].trim_ascii().is_empty() {
@@ -322,9 +316,6 @@ struct Meta {
 /// An action line's action and the metadata it names, or why the request is refused at line `n`.
 fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let not_json = || Invalid::malformed(n, "expected a JSON object");
-    if !is_json(line) {
-        return Err(not_json());
-    }
     let mut r = Reader::new(line).map_err(|_| not_json())?;
     if r.value().map_err(|_| not_json())? != Next::Object {
         return Err(not_json());
@@ -333,7 +324,10 @@ fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let name = r.key().map_err(|_| not_json())?.ok_or_else(one)?;
     let meta = r.raw().map_err(|_| not_json())?;
     if r.key().map_err(|_| not_json())?.is_some() {
-        return Err(one());
+        return Err(if is_json(line) { one() } else { not_json() });
+    }
+    if !r.end() {
+        return Err(not_json());
     }
     let name = ["index", "create", "update", "delete"]
         .into_iter()
@@ -433,19 +427,19 @@ mod tests {
         super::read(body, defaults, &Filter::of(None), |_| Ok(()))
     }
 
-    fn records(documents: &mut Documents) -> Vec<(String, Filed)> {
-        let mut records = Vec::new();
-        while let Some((record, filed)) = documents.next_record() {
-            records.push((String::from_utf8(record.to_vec()).unwrap(), filed));
-        }
+    fn records(documents: Documents) -> Vec<(String, Filed)> {
+        let records = documents
+            .framed
+            .payloads()
+            .into_iter()
+            .map(|record| String::from_utf8(record).unwrap());
         records
+            .zip(documents.filed.iter().map(|filed| Filed::clone(filed)))
+            .collect()
     }
 
-    fn filed(pairs: &[(&str, &str)]) -> Filed {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-            .collect()
+    fn filed(pairs: &[(&'static str, &str)]) -> Filed {
+        pairs.iter().map(|(k, v)| (*k, v.as_bytes().to_vec())).collect()
     }
 
     fn items(answer: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
@@ -473,9 +467,9 @@ mod tests {
             "{\"index\":{\"_index\":\"logs\"}}\n",
             "[1,2]\n",
         );
-        let (mut documents, items_) = read(body.as_bytes().to_vec(), defaults()).unwrap();
+        let (documents, items_) = read(body.as_bytes().to_vec(), defaults()).unwrap();
         assert_eq!(
-            records(&mut documents),
+            records(documents),
             vec![
                 ("{\"msg\":\"one\"}".to_string(), filed(&[("index", "logs"), (ID, "a")])),
                 ("{\"msg\":\"two\"}".to_string(), filed(&[("index", "logs")])),
@@ -512,25 +506,37 @@ mod tests {
     #[test]
     fn reads_crlf_blank_lines_and_a_last_line_without_a_newline() {
         let body = b"\r\n{\"index\":{\"_index\":\"i\"}}\r\n\r\n  \n{\"a\":1}\r\n\n{\"create\":{\"_index\":\"i\"}}\r\n{\"b\":2}";
-        let (mut documents, _) = read(body.to_vec(), defaults()).unwrap();
-        let records: Vec<_> = records(&mut documents).into_iter().map(|(r, _)| r).collect();
+        let (documents, _) = read(body.to_vec(), defaults()).unwrap();
+        let records: Vec<_> = records(documents).into_iter().map(|(r, _)| r).collect();
         assert_eq!(records, ["{\"a\":1}", "{\"b\":2}"]);
+    }
+
+    #[test]
+    fn documents_filed_alike_share_what_they_are_filed_under() {
+        let body = b"{\"index\":{\"_index\":\"a\"}}\n{}\n{\"index\":{\"_index\":\"a\"}}\n{}\n{\"create\":{\"_index\":\"b\"}}\n{}\n";
+        let (documents, _) = read(body.to_vec(), defaults()).unwrap();
+        let [a, also, b] = &documents.filed[..] else {
+            panic!("three documents")
+        };
+        assert!(Arc::ptr_eq(a, also));
+        assert!(!Arc::ptr_eq(also, b));
+        assert_eq!(**b, filed(&[(INDEX, "b")]));
     }
 
     #[test]
     fn a_record_is_its_document_line_as_sent() {
         let document = "{ \"b\" : 2,\t\"a\": [1, 2.50, \"\\u00e9\"] }";
         let body = format!("{{\"index\":{{\"_index\":\"i\"}}}}\n{document}\n");
-        let (mut documents, _) = read(body.into_bytes(), defaults()).unwrap();
-        assert_eq!(documents.next_record().unwrap().0, document.as_bytes());
-        assert!(documents.next_record().is_none());
+        let (documents, _) = read(body.into_bytes(), defaults()).unwrap();
+        let records: Vec<_> = records(documents).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(records, [document]);
     }
 
     #[test]
     fn delete_has_no_document_line() {
         let body = b"{\"delete\":{\"_index\":\"i\",\"_id\":\"1\"}}\n{\"index\":{\"_index\":\"i\"}}\n{\"a\":1}\n";
-        let (mut documents, items) = read(body.to_vec(), defaults()).unwrap();
-        assert_eq!(records(&mut documents).len(), 1);
+        let (documents, items) = read(body.to_vec(), defaults()).unwrap();
+        assert_eq!(records(documents).len(), 1);
         let answer = serde_json::from_slice::<serde_json::Value>(&items.json(Duration::ZERO)).unwrap();
         let actions: Vec<_> = self::items(&answer).into_iter().map(|(a, _)| a).collect();
         assert_eq!(actions, ["delete", "index"]);
@@ -717,9 +723,9 @@ mod tests {
             "{\"index\":{}}\n{\"a\":1}\n",
             "{\"index\":{\"_index\":\"own\",\"pipeline\":\"own-pipe\",\"_id\":\"x\",\"routing\":\"r\",\"_type\":\"_doc\"}}\n{\"a\":2}\n",
         );
-        let (mut documents, items) = read(body.as_bytes().to_vec(), defaults).unwrap();
+        let (documents, items) = read(body.as_bytes().to_vec(), defaults).unwrap();
         assert_eq!(
-            records(&mut documents),
+            records(documents),
             vec![
                 (
                     "{\"a\":1}".to_string(),
@@ -740,9 +746,9 @@ mod tests {
     #[test]
     fn generated_ids_are_distinct_and_shaped_as_elasticsearchs() {
         let body = "{\"index\":{\"_index\":\"i\"}}\n{}\n".repeat(100);
-        let (mut documents, items) = read(body.into_bytes(), defaults()).unwrap();
+        let (documents, items) = read(body.into_bytes(), defaults()).unwrap();
         assert!(
-            records(&mut documents)
+            records(documents)
                 .iter()
                 .all(|(_, filed)| filed == &self::filed(&[("index", "i")]))
         );
