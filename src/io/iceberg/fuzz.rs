@@ -1368,10 +1368,11 @@ fn file_rows(bytes: Vec<u8>, leaves: &[(String, &str)]) -> Result<Vec<BTreeMap<S
     Ok(rows)
 }
 
-/// Err when the entry `file`, as `iceberg` reads it, does not carry the statistics the table's
-/// `write.metadata.metrics.*` properties ask of each column the record writes: none, counts without bounds, or a
-/// string's lower bound the least of `rows` cut to the mode's length. The fuzzer sets a default mode, a count of 0 or
-/// one column's mode, on tables of fewer than 100 columns, so no count of columns decides a mode here.
+/// Returns `Err` when the entry `file`, as `iceberg` reads it, lacks the statistics the table's
+/// `write.metadata.metrics.*` properties ask for each column of `leaves`: none for `none`; counts without bounds for
+/// `counts`; and, for a string, a lower bound that is the least of `rows`, cut to the mode's length. The fuzzer sets a
+/// default mode, a count of 0 or one column's mode, on tables of fewer than 100 columns, so the 100-column limit never
+/// decides a mode here.
 fn metrics_as_asked(
     file: &iceberg::spec::DataFile,
     rows: &[BTreeMap<String, Val>],

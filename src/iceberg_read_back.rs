@@ -58,7 +58,7 @@ pub struct LiveFile {
     pub first_row_id: Option<i64>,
     /// One value for each field of the table's default partition spec, in its order.
     pub partition: Vec<Option<Literal>>,
-    /// The file's entry as `iceberg` reads it, its column statistics included; `None` where smeltr's own reader stood
+    /// The file's entry as `iceberg` reads it, its column statistics included. `None` when smeltr's own reader stood
     /// in for the manifests.
     pub entry: Option<DataFile>,
 }

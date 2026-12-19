@@ -4,6 +4,15 @@
     "summary": "The Routes page lists its routes in a table you can search and sort, as the Sources and Destinations pages do.",
     "features": [
       {
+        "title": "Before you upgrade",
+        "items": [
+          {
+            "text": "Iceberg tables with more than 100 columns and no metrics settings: columns past the 100th no longer get statistics. Readers then have no statistics on those columns to skip files by. To keep statistics on every column, set `write.metadata.metrics.default` to `truncate(16)`. To keep them on one column, set that column's own mode.",
+            "prs": []
+          }
+        ]
+      },
+      {
         "title": "Build pipelines",
         "items": [
           {
@@ -25,20 +34,20 @@
         ]
       },
       {
+        "title": "Sources and destinations",
+        "items": [
+          {
+            "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none gets statistics for its first 100 columns and none for the rest. This keeps the manifests of a table with many columns small. Before, every column got statistics, with a string's bounds cut to 16 characters, whatever the table set.",
+            "prs": []
+          }
+        ]
+      },
+      {
         "title": "Logs",
         "items": [
           {
             "text": "Object storage, Iceberg and Delta destinations now log `committed`, the line written when their files are committed, at debug. Before, they logged it at info. A commit that lands after a `commit_failed` warning also logs `recovered` at info. Update filters and alerts that match `committed` at info.",
             "prs": [1576]
-          }
-        ]
-      },
-      {
-        "title": "Destinations",
-        "items": [
-          {
-            "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none takes statistics for its first 100 columns and none for the rest, so a table that gains a column for each new key keeps its manifests small. To keep statistics for a later column, set its mode or raise the count. Before, every column took statistics, a string's cut to 16 characters, whatever the table set.",
-            "prs": []
           }
         ]
       }

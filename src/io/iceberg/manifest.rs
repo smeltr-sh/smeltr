@@ -35,19 +35,20 @@ pub(crate) const TARGET_SIZE_BYTES: u64 = 8 * 1024 * 1024;
 /// are merged.
 pub(crate) const MIN_COUNT_TO_MERGE: usize = 100;
 
-/// The code points of a string bound, and the bytes of a binary one, where the table sets no metrics mode.
+/// The code points of a string bound, and the bytes of a binary one, when the table sets no metrics mode.
 const TRUNCATE_LENGTH: usize = 16;
 
 const DEFAULT_MODE: &str = "write.metadata.metrics.default";
 const COLUMN_MODE: &str = "write.metadata.metrics.column.";
 const MAX_INFERRED: &str = "write.metadata.metrics.max-inferred-column-defaults";
 
-/// How many columns take `truncate(16)` where the table sets no default mode; the rest take `none`.
+/// How many columns take the default truncate mode when the table sets no default mode; the rest take `none`.
 const MAX_INFERRED_COLUMNS: usize = 100;
 
 /// How much of a column's statistics a manifest entry carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MetricsMode {
+    /// No statistics.
     None,
     /// Sizes and counts, without bounds.
     Counts,
@@ -70,7 +71,7 @@ impl MetricsMode {
                 if !digits.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                // Iceberg reads the length as a Java int, which a positive one fits.
+                // Iceberg reads the length as a Java int, so a length above `i32::MAX` names no mode.
                 let length = digits.parse::<i32>().ok().filter(|n| *n > 0)?;
                 MetricsMode::Truncate(usize::try_from(length).ok()?)
             }
@@ -98,13 +99,13 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     /// The modes the columns of `schema` take from `properties`. A mode that does not parse is ignored, with a warning
-    /// naming `table`, as Iceberg ignores it; so is a count that is not one.
+    /// naming `table`, as Iceberg ignores it; a count that does not parse is ignored too, without a warning.
     pub(crate) fn of(properties: &BTreeMap<String, String>, schema: &Schema, table: &str) -> Metrics {
         let parsed = |key: &str, value: &str| {
             let mode = MetricsMode::parse(value);
             if mode.is_none() {
                 tracing::warn!(name: "write", target: "destinations", table, key, value,
-                    "the table sets a metrics mode Iceberg has not, and it is ignored");
+                    "the table sets a metrics mode that Iceberg does not define, so it is ignored");
             }
             mode
         };
@@ -139,9 +140,9 @@ impl Metrics {
     }
 }
 
-/// The bytes a data file of a table with `properties` keeps of each string's and binary's min and max in its footer,
-/// so that no bound its longest metrics mode asks is cut there: `None`, whole, where a column's mode is `full`, and
-/// never fewer than Parquet's default.
+/// Returns the bytes a data file's footer keeps of each string's and binary's min and max, enough that no bound a
+/// metrics mode in `properties` asks for is cut there, and never fewer than Parquet's default. Returns `None`, meaning
+/// whole, when a column's mode is `full` or a length overflows.
 pub(crate) fn statistics_length(properties: &BTreeMap<String, String>) -> Option<usize> {
     let default = DEFAULT_STATISTICS_TRUNCATE_LENGTH?;
     (properties.iter())
@@ -151,9 +152,9 @@ pub(crate) fn statistics_length(properties: &BTreeMap<String, String>) -> Option
         .try_fold(default, |longest, length| Some(longest.max(length.checked_mul(4)?)))
 }
 
-/// Names each column of `parts` and what they hold in `names`, by its full name as Iceberg gives it, and puts each
-/// primitive one in `order`, in the order Iceberg counts them against `max-inferred-column-defaults`: the columns of
-/// `parts`, then what each holds.
+/// Records in `names` the full name, as Iceberg gives it, of each column of `parts` and of everything they hold, and in
+/// `order` the primitive columns, in the order Iceberg counts them against `max-inferred-column-defaults`: the columns
+/// of `parts` first, then what each holds.
 fn columns(parts: Vec<(i32, String, Type)>, names: &mut HashMap<i32, String>, order: &mut Vec<i32>) {
     for (id, name, ty) in &parts {
         names.insert(*id, name.clone());
@@ -166,8 +167,8 @@ fn columns(parts: Vec<(i32, String, Type)>, names: &mut HashMap<i32, String>, or
     }
 }
 
-/// The columns `ty`, the type of the column `name`, holds directly: a struct's fields, a list's element, a map's key
-/// and value. Each is given with its id, its full name and its type.
+/// Returns the columns that `ty`, the type of the column `name`, holds directly: a struct's fields, a list's element, a
+/// map's key and value. Each comes with its id, its full name and its type.
 fn held(ty: &Type, name: &str) -> Vec<(i32, String, Type)> {
     let under = |part: &str| format!("{name}.{part}");
     match ty {
@@ -176,7 +177,8 @@ fn held(ty: &Type, name: &str) -> Vec<(i32, String, Type)> {
             .map(|f| (f.id, under(&f.name), f.field_type.clone()))
             .collect(),
         Type::List(l) => vec![(l.element_id, under("element"), (*l.element).clone())],
-        // A map is kept as the table wrote it; a part that does not read takes no place.
+        // A map is held as the table's own JSON, and its key and value are read from it. A key or value that does
+        // not parse is skipped: it has no name and takes no place in the count.
         Type::Map(map) => [("key", "key-id"), ("value", "value-id")]
             .into_iter()
             .filter_map(|(part, id)| {
@@ -328,9 +330,9 @@ struct FieldSummary {
     upper_bound: Option<Vec<u8>>,
 }
 
-/// Column statistics from a Parquet footer, as much of each column's as `metrics` gives it. A leaf without an Iceberg
-/// field id is skipped; a leaf inside a list or a map has sizes and counts but no bounds, and so does one whose row
-/// groups do not all carry min and max.
+/// Returns column statistics from a Parquet footer, each column's as `metrics` allows. A leaf without an Iceberg field
+/// id is skipped; a leaf inside a list or a map has sizes and counts but no bounds, and so does a leaf whose row groups
+/// do not all carry min and max.
 pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metrics) -> Stats {
     let mut types = HashMap::new();
     bounded_types(&schema.fields, &mut types);
@@ -380,7 +382,7 @@ fn bounded_types(fields: &[NestedField], into: &mut HashMap<i32, Primitive>) {
     }
 }
 
-/// `bound` serialized, a string or a binary cut to `length`.
+/// Returns `bound` serialized, with a string or a binary cut to `length`.
 fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> Option<Vec<u8>> {
     match bound {
         Bound::Boolean(b) => Some(vec![b as u8]),
