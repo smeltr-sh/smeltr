@@ -390,8 +390,8 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> 
         Bound::Long(v) => Some(v.to_le_bytes().to_vec()),
         Bound::Float(v) => Some(v.to_le_bytes().to_vec()),
         Bound::Double(v) => Some(v.to_le_bytes().to_vec()),
-        // Iceberg cuts only a string's or a binary's bound. A uuid's or a fixed's that the footer cut is no value of
-        // the column, and the file has no bound for it.
+        // Only a string's or a binary's bound is cut. A uuid's or a fixed's bound that the footer cut is no value of
+        // the column, so the file has no bound for it.
         Bound::Bytes(bytes) if matches!(ty, Primitive::Uuid | Primitive::Fixed(_)) => {
             (*ty == Primitive::Fixed(bytes.len()) || *ty == Primitive::Uuid && bytes.len() == 16).then_some(bytes)
         }
@@ -863,7 +863,8 @@ fn avro_primitive(ty: &Primitive, field_id: i32) -> Result<Json, String> {
         Primitive::Timestamptz => json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true}),
         Primitive::String => json!("string"),
         Primitive::Binary => json!("bytes"),
-        // Each fixed is named for its field, so no two collide and none is a reference, which `iceberg` cannot read.
+        // Each fixed is named for its field, so no two collide and none is a reference to an earlier one, which `iceberg`
+        // cannot read.
         Primitive::Uuid => json!({"type": "fixed", "name": format!("f{field_id}"), "size": 16, "logicalType": "uuid"}),
         Primitive::Fixed(n) => json!({"type": "fixed", "name": format!("f{field_id}"), "size": n}),
         Primitive::Other(name) => {
@@ -1414,7 +1415,7 @@ mod tests {
         assert_eq!(ours.partition[1], Some(Literal::String("web-1".into())));
     }
 
-    /// A manifest partitioned by uuids and a fixed: smeltr reads their values, and `iceberg` a fixed's.
+    /// A manifest partitioned by uuids and a fixed: smeltr reads their values, and `iceberg` reads a fixed's.
     #[test]
     fn uuid_and_fixed_partition_values_read_back() {
         let (schema, spec, types, entry) = uuid_and_fixed();
@@ -1448,8 +1449,8 @@ mod tests {
         );
     }
 
-    /// `iceberg` still reads a uuid's Avro value as a string, where Java and smeltr write its 16 bytes as the spec
-    /// has it; the release that reads it fails this, and `iceberg_read_back`'s `Gap::UuidPartition` goes.
+    /// `iceberg` still reads a uuid's Avro value as a string, while Java and smeltr write its 16 bytes as the spec says.
+    /// When an `iceberg` release reads it, this test fails and `Gap::UuidPartition` goes.
     #[test]
     fn iceberg_cannot_yet_read_a_uuid_partition_value() {
         let (schema, spec, types, entry) = uuid_and_fixed();

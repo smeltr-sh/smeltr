@@ -55,7 +55,7 @@ pub(crate) fn value(sql: &str, kind: &Kind) -> Option<ArrayRef> {
         ),
         Kind::String => Arc::new(StringArray::from(vec![string(sql)?])),
         Kind::Binary => Arc::new(BinaryArray::from(vec![hex(sql)?.as_slice()])),
-        // Iceberg's alone.
+        // Only Iceberg has uuid and fixed columns, so a Delta default is never one.
         Kind::Uuid | Kind::Fixed(_) => return None,
     })
 }

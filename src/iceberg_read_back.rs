@@ -43,8 +43,8 @@ pub enum Gap {
     TwoTimes,
     /// A truncated number whose floor is below its type's minimum, which Java wraps and `iceberg` overflows on.
     TruncateWraps,
-    /// A partition field of uuids, whose values a manifest holds as the spec's 16 bytes and `iceberg` reads as a
-    /// string, so it refuses to read the manifest; smeltr reads the manifests.
+    /// A partition field of uuids. A manifest holds its values as the spec's 16 bytes, but `iceberg` reads them as a
+    /// string and refuses the manifest, so smeltr reads the manifests itself.
     UuidPartition,
 }
 

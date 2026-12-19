@@ -970,7 +970,7 @@ pub(crate) fn misfit(array: &ArrayRef, i: usize, to: &Arrow) -> Option<String> {
         }
         Arrow::FixedSizeBinary(n) => match fixed_bytes(array, i) {
             None => Some(format!(
-                "is {:?}, which a uuid column cannot hold",
+                "is {:?}, which a uuid column cannot hold: write a uuid as 8-4-4-4-12 hex digits",
                 array.as_string::<i32>().value(i)
             )),
             Some(b) => (b.len() != *n as usize)
@@ -980,8 +980,9 @@ pub(crate) fn misfit(array: &ArrayRef, i: usize, to: &Arrow) -> Option<String> {
     }
 }
 
-/// Value `i` of `array`, a record's string or bytes, as the bytes a uuid or a fixed column holds: a string's are the
-/// UUID it spells, None where it spells none.
+/// Returns value `i` of `array`, a record's string or bytes, as the bytes a uuid or a fixed column holds: a string
+/// becomes the 16 bytes of the UUID it spells, and bytes stay as they are, whatever their length, which the caller
+/// checks. Returns `None` when the string spells no UUID.
 pub(crate) fn fixed_bytes(array: &ArrayRef, i: usize) -> Option<Vec<u8>> {
     use arrow_array::cast::AsArray;
     match array.data_type() {
@@ -2337,7 +2338,7 @@ mod tests {
     }
 
     /// A record's string a uuid column holds as the 16 bytes it spells, and its bytes a fixed column holds as they are:
-    /// a row is unfit where they do not fit.
+    /// a row is unfit when they do not fit.
     #[test]
     fn a_uuid_or_a_fixed_column_holds_a_records_string_or_bytes() {
         use crate::core::column::Column;
@@ -2377,7 +2378,7 @@ mod tests {
         );
         assert_eq!(
             narrow.unfit(&row(2)).as_deref(),
-            Some("u is \"not a uuid\", which a uuid column cannot hold")
+            Some("u is \"not a uuid\", which a uuid column cannot hold: write a uuid as 8-4-4-4-12 hex digits")
         );
 
         let mut w = FileWriter::open(&narrow, &Compression::None.into());

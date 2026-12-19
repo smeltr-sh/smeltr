@@ -41,9 +41,9 @@ pub(crate) enum Kind {
     Timestamptz,
     String,
     Binary,
-    /// Iceberg's, held as its 16 bytes, big-endian.
+    /// An Iceberg uuid, held as its 16 bytes, big-endian.
     Uuid,
-    /// Iceberg's bytes of this length.
+    /// An Iceberg fixed column of bytes of this length.
     Fixed(usize),
 }
 
@@ -206,14 +206,15 @@ pub(crate) fn signed_parts(s: &str, want: usize) -> Option<Vec<i64>> {
     Some(parts)
 }
 
-/// The 16 bytes of `text`, a UUID as `f79c3e09-677c-4bbd-a479-3f349cb785e7` spells one, its digits in either case.
+/// Returns the 16 bytes of the UUID that `text` spells, in the 8-4-4-4-12 form of `f79c3e09-677c-4bbd-a479-3f349cb785e7`,
+/// its digits in either case. Returns `None` when `text` is not in that form.
 pub(crate) fn uuid_bytes(text: &str) -> Option<Vec<u8>> {
     let dashes = text.char_indices().filter(|(_, c)| *c == '-').map(|(i, _)| i);
     (text.len() == 36 && dashes.eq([8, 13, 18, 23])).then_some(())?;
     BytesForm::Hex.bytes(text.replace('-', "").as_bytes())
 }
 
-/// `bytes`, a UUID's 16, as `f79c3e09-677c-4bbd-a479-3f349cb785e7`.
+/// Returns `bytes`, a UUID's 16, as text in that form.
 pub(crate) fn uuid_text(bytes: &[u8]) -> String {
     let hex = BytesForm::Hex.text(bytes);
     format!(
@@ -297,7 +298,7 @@ pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) 
         }
         (Kind::String, Arrow::Utf8) => Literal::String(column.as_string::<i32>().value(at).to_string()),
         (Kind::Binary, Arrow::Binary) => Literal::Binary(column.as_binary::<i32>().value(at).to_vec()),
-        // A column's default.
+        // A column's default arrives as fixed-size bytes.
         (Kind::Uuid | Kind::Fixed(_), Arrow::FixedSizeBinary(_)) => {
             Literal::Binary(column.as_fixed_size_binary().value(at).to_vec())
         }
@@ -547,7 +548,7 @@ mod tests {
         assert_eq!(read(&strings, 0, &Kind::Uuid, &names), Ok(Some(Literal::Binary(uuid))));
         assert_eq!(
             read(&strings, 1, &Kind::Uuid, &names),
-            Err("v is \"f79c3e09677c4bbda4793f349cb785e7\", which a uuid column cannot hold".into())
+            Err("v is \"f79c3e09677c4bbda4793f349cb785e7\", which a uuid column cannot hold: write a uuid as 8-4-4-4-12 hex digits".into())
         );
         let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![&[1u8, 2][..], &[1, 2, 3][..]]));
         assert_eq!(

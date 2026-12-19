@@ -7,7 +7,7 @@
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
 //! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`), or a string or bytes it holds as a `uuid`
-//! or a `fixed`, as `parquet::narrows` says, is written as that type; an `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
+//! or a `fixed`, as `parquet::narrows` says, is written as that type. An `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
 //! column in the table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
@@ -396,8 +396,8 @@ fn column(name: &str, ty: &Type, nullable: bool, id: i32, path: &str) -> Result<
     Ok(with_metadata(annotated(Field::new(name, data_type, nullable), ty), id))
 }
 
-/// `field`, a column of `ty`, marked Parquet's UUID type where it is a uuid, which a bare fixed[16] would be Iceberg's
-/// fixed.
+/// Returns `field`, a column of `ty`, marked with Parquet's UUID type when `ty` is a uuid: a bare fixed[16] would be
+/// Iceberg's fixed.
 fn annotated(field: Field, ty: &Type) -> Field {
     match ty {
         Type::Primitive(Primitive::Uuid) => field.with_extension_type(Uuid),
@@ -639,7 +639,7 @@ impl Ids {
             (Type::Primitive(p), t)
                 if !matches!(t, DataType::Array(_) | DataType::Struct(..))
                     && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
-                    // A fixed[16] is a uuid's Parquet type too, and only a uuid column takes a string.
+                    // A fixed[16] has a uuid's Parquet type too, but only a uuid column takes a string.
                     && !matches!((p, t), (Primitive::Fixed(_), DataType::Str)) =>
             {
                 Ok(table.clone())
