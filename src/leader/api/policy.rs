@@ -188,13 +188,7 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
             Method::GET | Method::HEAD | Method::PUT | Method::DELETE,
             ["pipelines", _] | ["tests", _] | ["files", _, ..],
         ) => read,
-        (
-            Method::PUT,
-            [
-                "sources" | "sources-and-routes" | "destinations" | "routes" | "lookups" | "grok-patterns" | "schemas"
-                | "manifest",
-            ],
-        )
+        (Method::PUT, ["sources-and-routes" | "destinations" | "lookups" | "grok-patterns" | "schemas"])
         | (Method::POST, ["undo"] | ["lookups", "upload"] | ["test-runs"] | ["imports"]) => Level::Editor,
         // In the area moved from. The one moved to is in the body, and the handler judges it (`move_objects`).
         (Method::POST, ["moves"] | ["preview", "moves"]) => Level::Editor,
@@ -333,11 +327,8 @@ mod tests {
     #[test]
     fn a_config_write_needs_editor_in_its_area() {
         for (method, path) in [
-            (Method::PUT, "/api/areas/payments/sources"),
             (Method::PUT, "/api/areas/payments/destinations"),
-            (Method::PUT, "/api/areas/payments/routes"),
             (Method::PUT, "/api/areas/payments/sources-and-routes"),
-            (Method::PUT, "/api/areas/payments/manifest"),
             (Method::PUT, "/api/areas/payments/lookups"),
             (Method::PUT, "/api/areas/payments/grok-patterns"),
             (Method::PUT, "/api/areas/payments/pipelines/p1"),

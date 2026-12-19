@@ -39,12 +39,6 @@ pub const CATALOG: &[Route] = &[
     },
     Route {
         method: "PUT",
-        path: "/api/areas/:area/sources",
-        what: "Replace the area's whole sources list on a branch. Query: branch.",
-        body: "SourceDto[] (each { id, type, ...kind fields }, as GET /api/areas/:area returns sources)",
-    },
-    Route {
-        method: "PUT",
         path: "/api/areas/:area/destinations",
         what: "Replace the area's whole destinations list on a branch. Query: branch.",
         body: "DestinationDto[] (each { id, exceptions?, type, ...kind fields }, as GET /api/areas/:area returns them)",
@@ -69,15 +63,9 @@ pub const CATALOG: &[Route] = &[
     },
     Route {
         method: "PUT",
-        path: "/api/areas/:area/routes",
-        what: "Replace the area's whole routes list on a branch. Query: branch.",
-        body: "{ id, source, condition?, pipeline, deliver?: { when?, to: string[] }[], exceptions?: OnException }[]",
-    },
-    Route {
-        method: "PUT",
         path: "/api/areas/:area/sources-and-routes",
-        what: "Replace the area's whole sources and routes lists in one commit, and a group's manifest when `manifest` is given. Query: branch.",
-        body: "{ sources: as PUT sources takes, routes: as PUT routes takes, manifest?: as PUT manifest takes }",
+        what: "Replace any of the area's sources list, its routes list and, in a group, its `exceptions` setting, in one commit on a branch. A part left out stays as it is; give at least one. `exceptions: null` restores the built-in answers, and `shared` takes no `exceptions`. Query: branch.",
+        body: "{ sources?: SourceDto[] (each { id, type, ...kind fields }, as GET /api/areas/:area returns sources), routes?: { id, source, condition?, pipeline, deliver?: { when?, to: string[] }[], exceptions?: OnException }[], exceptions?: { categories?: {[k]: answer}, kinds?: {[k]: answer}, tagField?: string } | null }",
     },
     Route {
         method: "PUT",
@@ -120,12 +108,6 @@ pub const CATALOG: &[Route] = &[
         path: "/api/areas/:area/lookups",
         what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
         body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
-    },
-    Route {
-        method: "PUT",
-        path: "/api/areas/:area/manifest",
-        what: "Set a group's answer to every exception kind (refused for shared). Query: branch.",
-        body: "{ exceptions?: { categories?: {[k]: answer}, kinds?: {[k]: answer}, tagField?: string } | null }",
     },
     Route {
         method: "GET",

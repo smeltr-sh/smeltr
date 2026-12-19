@@ -422,15 +422,17 @@ test('a receiver names a certificate from the list, and replacing the certificat
     certificate: fullChain(pki),
     privateKey: pki.privateKey,
   });
-  await api.put('/api/areas/shared/sources?branch=work', [
-    {
-      id: 'firewalls',
-      type: 'socketReceiver',
-      framing: 'syslog',
-      port: 6514,
-      allowFrom: ['10.0.0.0/8'],
-    },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [
+      {
+        id: 'firewalls',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
   const sources = async () => (await api.get('/api/areas/shared?branch=work')).config.sources;
 
   await goto(admin, leader, '#/build/sources');
@@ -537,9 +539,9 @@ test('the leader issues a certificate for the names given, and a receiver presen
   const leaf = issued!.chain[0];
   expect(Math.floor((leaf.notAfterMillis - leaf.notBeforeMillis) / 86_400_000)).toBe(730);
 
-  await api.put('/api/areas/shared/sources?branch=work', [
-    { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [{ id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } }],
+  });
   await goto(admin, leader, '#/build/sources');
   await openSettings(admin, 'hook');
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
@@ -718,9 +720,9 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   leader,
 }) => {
   await agentsOn(api);
-  await api.put('/api/areas/shared/sources?branch=work', [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();

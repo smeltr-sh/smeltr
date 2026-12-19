@@ -303,7 +303,7 @@ async fn reached() -> &'static str {
 fn routes(auth: Auth) -> Router {
     Router::new()
         .route("/api/areas/:area", get(reached))
-        .route("/api/areas/:area/sources", put(reached))
+        .route("/api/areas/:area/sources-and-routes", put(reached))
         .route(
             "/api/accounts",
             get(api::accounts::list_accounts).post(api::accounts::create_account),
@@ -989,7 +989,12 @@ async fn probe(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cove
     // What it asks, what that needs (none is an administrator), and what it is answered once let in.
     let (method, target, need, answered) = match rng.below(4) {
         0 => ("GET", format!("/api/areas/{area}"), Some(Level::Viewer), 200),
-        1 => ("PUT", format!("/api/areas/{area}/sources"), Some(Level::Editor), 200),
+        1 => (
+            "PUT",
+            format!("/api/areas/{area}/sources-and-routes"),
+            Some(Level::Editor),
+            200,
+        ),
         2 => ("GET", "/api/accounts".to_string(), None, 200),
         // Only an administrator makes a key: anyone else is refused before the account is looked for.
         _ => ("POST", "/api/accounts/u_nobody/keys".to_string(), None, 404),

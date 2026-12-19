@@ -101,7 +101,9 @@ test('A1: a pasted sample is saved under its name and is there to come back to',
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'orders-west', type: 'logs' }]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders-west', type: 'logs' }],
+  });
   await goto(admin, leader, '#/build');
   await expect(admin.getByRole('heading', { name: 'Samples' })).toBeVisible();
   await admin.getByRole('button', { name: 'Add sample' }).click();
@@ -158,7 +160,9 @@ test('A1: a sample whose sources could not be read offers no new source', async 
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'orders-west', type: 'logs' }]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders-west', type: 'logs' }],
+  });
   await goto(admin, leader, '#/build');
   await expect(admin.getByRole('heading', { name: 'Samples' })).toBeVisible();
   await admin.route(/\/api\/areas\/shared\?branch=/, (route) =>
@@ -280,9 +284,9 @@ test("A1: a capture from smeltr's own metrics source, read by a worker, is saved
   api,
   fleet,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
 
   await goto(admin, leader, '#/build');
@@ -309,9 +313,9 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   fleet,
   browser,
 }) => {
-  await api.put('/api/areas/shared/sources?branch=arrive', [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=arrive', {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await api.put('/api/areas/shared/pipelines/tidy?branch=arrive', {
     id: 'tidy',
     name: 'tidy',
@@ -404,9 +408,9 @@ test('A1: a viewer runs a pipeline over a capture without saving it', async ({
   fleet,
   browser,
 }) => {
-  await api.put('/api/areas/shared/sources?branch=arrive', [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=arrive', {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await api.put('/api/areas/shared/pipelines/tidy?branch=arrive', {
     id: 'tidy',
     name: 'tidy',
@@ -415,15 +419,17 @@ test('A1: a viewer runs a pipeline over a capture without saving it', async ({
   await api.put('/api/areas/shared/destinations?branch=arrive', [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put('/api/areas/shared/routes?branch=arrive', [
-    {
-      id: 'r1',
-      source: 'own-metrics',
-      condition: null,
-      pipeline: 'tidy',
-      deliver: [{ to: ['es-a'] }],
-    },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=arrive', {
+    routes: [
+      {
+        id: 'r1',
+        source: 'own-metrics',
+        condition: null,
+        pipeline: 'tidy',
+        deliver: [{ to: ['es-a'] }],
+      },
+    ],
+  });
   await api.openChange('arrive', 'Tidy own metrics');
   await api.deploy('arrive');
   await fleet.startWorker(leader, api, 'default', 'w1');
@@ -493,9 +499,9 @@ test('A1: an editor runs a pipeline over a capture without saving it, then saves
   fleet,
   admin,
 }) => {
-  await api.put('/api/areas/shared/sources?branch=arrive', [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=arrive', {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await api.put('/api/areas/shared/pipelines/tidy?branch=arrive', {
     id: 'tidy',
     name: 'tidy',
@@ -504,15 +510,17 @@ test('A1: an editor runs a pipeline over a capture without saving it, then saves
   await api.put('/api/areas/shared/destinations?branch=arrive', [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put('/api/areas/shared/routes?branch=arrive', [
-    {
-      id: 'r1',
-      source: 'own-metrics',
-      condition: null,
-      pipeline: 'tidy',
-      deliver: [{ to: ['es-a'] }],
-    },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=arrive', {
+    routes: [
+      {
+        id: 'r1',
+        source: 'own-metrics',
+        condition: null,
+        pipeline: 'tidy',
+        deliver: [{ to: ['es-a'] }],
+      },
+    ],
+  });
   await api.openChange('arrive', 'Tidy own metrics');
   await api.deploy('arrive');
   await fleet.startWorker(leader, api, 'default', 'w1');
@@ -574,9 +582,9 @@ test('A1: a route card turns at a second destination, takes conditions on its li
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 10 }],
+  });
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, {
       id,
@@ -648,28 +656,32 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+      { id: 'm2', type: 'metrics', bucketSeconds: 10 },
+    ],
+  });
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-    {
-      id: 'r2',
-      source: 'm1',
-      condition: null,
-      pipeline: 'q',
-      deliver: [{ to: ['es-b'] }],
-      exceptions: { kinds: { Unmatched: 'drop' } },
-    },
-    { id: 'r3', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-b'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+      {
+        id: 'r2',
+        source: 'm1',
+        condition: null,
+        pipeline: 'q',
+        deliver: [{ to: ['es-b'] }],
+        exceptions: { kinds: { Unmatched: 'drop' } },
+      },
+      { id: 'r3', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-b'] }] },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   const m1 = admin.locator('#route-card-m1');
   const m2 = admin.locator('#route-card-m2');
@@ -718,18 +730,22 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+      { id: 'm2', type: 'metrics', bucketSeconds: 10 },
+    ],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-    { id: 'r2', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+      { id: 'r2', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await openSettings(admin, 'm1');
   const id = admin.getByRole('textbox', { name: 'id', exact: true });
@@ -763,7 +779,9 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   api,
 }) => {
   const metrics = (id: string) => ({ id, type: 'metrics', bucketSeconds: 10 });
-  await api.put(`/api/areas/shared/sources${ON}`, [metrics('m1'), metrics('m2'), metrics('m3')]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [metrics('m1'), metrics('m2'), metrics('m3')],
+  });
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
@@ -776,9 +794,11 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
     pipeline,
     deliver: [{ to: ['es-a'] }],
   });
-  await api.put(`/api/areas/shared/routes${ON}`, [route('s1', 'm1', 'q'), route('s2', 'm2', 'q')]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [route('s1', 'm1', 'q'), route('s2', 'm2', 'q')],
+  });
   await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
-  await api.put(`/api/areas/west/routes${ON}`, [route('w1', 'm1', 'p')]);
+  await api.put(`/api/areas/west/sources-and-routes${ON}`, { routes: [route('w1', 'm1', 'p')] });
   await goto(admin, leader, '#/build/routes');
   await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
   await admin.reload();
@@ -820,19 +840,23 @@ test('A1: one route of a card moves to another source and opens on its card', as
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+      { id: 'm2', type: 'metrics', bucketSeconds: 10 },
+    ],
+  });
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-    { id: 'r2', source: 'm1', condition: null, pipeline: 'q', deliver: [{ to: ['es-a'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+      { id: 'r2', source: 'm1', condition: null, pipeline: 'q', deliver: [{ to: ['es-a'] }] },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -862,17 +886,25 @@ test('A1: a destination keeps its place when a condition is added on its line, a
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a', 'es-b'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'p',
+        deliver: [{ to: ['es-a', 'es-b'] }],
+      },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -904,9 +936,9 @@ test("A1: a destination is picked on its pill, in the pill's place, and merges w
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(
     `/api/areas/shared/destinations${ON}`,
@@ -917,15 +949,17 @@ test("A1: a destination is picked on its pill, in the pill's place, and merges w
       defaultIndex: x,
     })),
   );
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    {
-      id: 'r1',
-      source: 'm1',
-      condition: null,
-      pipeline: 'p',
-      deliver: [{ to: ['es-a', 'es-b'] }, { when: '_raw == "x"', to: ['es-a'] }],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'p',
+        deliver: [{ to: ['es-a', 'es-b'] }, { when: '_raw == "x"', to: ['es-a'] }],
+      },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -950,19 +984,27 @@ test('A1: a destination two pipelines send to has a pill under each, and a pipel
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-    { id: 'r2', source: 'm1', condition: null, pipeline: 'q', deliver: [{ to: ['es-b', 'es-a'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+      {
+        id: 'r2',
+        source: 'm1',
+        condition: null,
+        pipeline: 'q',
+        deliver: [{ to: ['es-b', 'es-a'] }],
+      },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -983,17 +1025,25 @@ test("A1: a condition's suggestions show over the destinations below it", async 
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a', 'es-b'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'p',
+        deliver: [{ to: ['es-a', 'es-b'] }],
+      },
+    ],
+  });
   // Tall enough that the list opens down, over the pills, rather than above the box.
   await admin.setViewportSize({ width: 1440, height: 1400 });
   await goto(admin, leader, '#/build/routes');
@@ -1018,22 +1068,24 @@ test("A1: a destination two of one pipeline's lines reach has a pill for each", 
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    {
-      id: 'r1',
-      source: 'm1',
-      condition: null,
-      pipeline: 'p',
-      deliver: [{ to: ['es-a'] }, { when: '_raw == "x"', to: ['es-a'] }],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'p',
+        deliver: [{ to: ['es-a'] }, { when: '_raw == "x"', to: ['es-a'] }],
+      },
+    ],
+  });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -1100,9 +1152,9 @@ for (const [what, proposal, note] of [
   ],
 ] as const) {
   test(`A1: a capture whose records ${what} says so`, async ({ admin, leader, api, fleet }) => {
-    await api.put(`/api/areas/shared/sources${ON}`, [
-      { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-    ]);
+    await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+      sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+    });
     await fleet.startWorker(leader, api, 'default', 'w1');
     await admin.route('**/api/preview/onboard', (r) => r.fulfill({ json: proposal }));
     await goto(admin, leader, '#/build/routes');
@@ -1126,15 +1178,15 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   fleet,
 }) => {
   // Deployed, so a worker runs it and reports the rows no route takes.
-  await api.put(`/api/areas/shared/sources?branch=arrive`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes?branch=arrive`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await api.openChange('arrive', 'Read own metrics');
   await api.deploy('arrive');
   // The browser's branch, from what is deployed.
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 2 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 2 }],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
 
   // Once the worker reports rows no route takes, the map draws the source, and its panel lists the stream they
@@ -1215,9 +1267,17 @@ test('A1: a capture of a Kafka source starts where it is asked to', async ({
   api,
   fleet,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['orders'], groupId: 'orders' },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'orders',
+        type: 'kafka',
+        brokers: '127.0.0.1:9',
+        topics: ['orders'],
+        groupId: 'orders',
+      },
+    ],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
 
   await goto(admin, leader, '#/build');
@@ -1255,9 +1315,11 @@ test('A1: a receiver is captured as sent, warned of, and downloaded', async ({
   fleet,
 }) => {
   const port = await freePort();
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'firewall', type: 'socketReceiver', framing: 'syslog', port, allowFrom: ['127.0.0.1'] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'firewall', type: 'socketReceiver', framing: 'syslog', port, allowFrom: ['127.0.0.1'] },
+    ],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
 
   await goto(admin, leader, '#/build');
@@ -1326,7 +1388,9 @@ test('A1: a capture from the pipeline page can target a destination', async ({
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'storefront', type: 'logs' }]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'storefront', type: 'logs' }],
+  });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-web', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'web' },
   ]);
@@ -1959,21 +2023,23 @@ test('A2: a sample pasted or captured from the Sample menu is saved and run', as
     name: 'orders',
     records: ORDERS,
   });
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    {
-      id: 'r1',
-      source: 'own-metrics',
-      condition: null,
-      pipeline: 'orders',
-      deliver: [{ to: ['es-a'] }],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'own-metrics',
+        condition: null,
+        pipeline: 'orders',
+        deliver: [{ to: ['es-a'] }],
+      },
+    ],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
 
   await goto(admin, leader, '#/build/pipelines/orders');
@@ -2000,7 +2066,9 @@ test('A2: a sample pasted or captured from the Sample menu is saved and run', as
 /** A source, destinations and a `web` pipeline routed from one to them: every record to `es-web`, a server error
  * to `kafka-alerts` too. `es-dlq` is there for an exception answer to name. */
 async function webRoutes(api: Api, sampleRecords: string[]) {
-  await api.put(`/api/areas/shared/sources${ON}`, [{ id: 'storefront', type: 'logs' }]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'storefront', type: 'logs' }],
+  });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-web', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'web' },
     { id: 'kafka-alerts', type: 'kafka', brokers: '127.0.0.1:9', defaultTopic: 'alerts' },
@@ -2012,15 +2080,17 @@ async function webRoutes(api: Api, sampleRecords: string[]) {
     source: 'storefront',
     records: sampleRecords,
   });
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    {
-      id: 'web',
-      source: 'storefront',
-      condition: null,
-      pipeline: 'web',
-      deliver: [{ to: ['es-web'] }, { when: 'status >= 500', to: ['kafka-alerts'] }],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      {
+        id: 'web',
+        source: 'storefront',
+        condition: null,
+        pipeline: 'web',
+        deliver: [{ to: ['es-web'] }, { when: 'status >= 500', to: ['kafka-alerts'] }],
+      },
+    ],
+  });
 }
 
 // A4, the whole trip.
@@ -2136,16 +2206,18 @@ test('A1: a new route on a source renamed and not yet saved makes its pipeline f
   api,
   fleet,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${ON}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+    ],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
   await goto(admin, leader, '#/build/routes');
   await openSettings(admin, 'm1');
@@ -3664,9 +3736,9 @@ test('E8: a Kafka source is moved to now by changing its start, and the page say
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['orders'] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['orders'] }],
+  });
   await goto(admin, leader, '#/build/sources');
   await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await openSettings(admin, 'orders');
@@ -4007,16 +4079,18 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
     tokens: { uf: { secret: 'forwarder-token', version: 1 } },
     sourcetypes: { java_app: { lineBreaker: '([\\r\\n]+)\\d{4}-' } },
   };
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    s2s,
-    {
-      id: 'firewalls',
-      type: 'socketReceiver',
-      framing: 'syslog',
-      port: 6514,
-      allowFrom: ['10.0.0.0/8'],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      s2s,
+      {
+        id: 'firewalls',
+        type: 'socketReceiver',
+        framing: 'syslog',
+        port: 6514,
+        allowFrom: ['10.0.0.0/8'],
+      },
+    ],
+  });
 
   await goto(admin, leader, '#/build/sources');
   const forwarders = admin.getByRole('button', { name: /^forwarders\b/ });
@@ -4088,16 +4162,18 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    {
-      id: 'meters',
-      type: 'socketReceiver',
-      port: 9000,
-      allowFrom: ['10.0.0.0/8'],
-      framing: 'lengthPrefix',
-      lengthPrefix: { offset: 2, bytes: 2 },
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'meters',
+        type: 'socketReceiver',
+        port: 9000,
+        allowFrom: ['10.0.0.0/8'],
+        framing: 'lengthPrefix',
+        lengthPrefix: { offset: 2, bytes: 2 },
+      },
+    ],
+  });
 
   await goto(admin, leader, '#/build/sources');
   const meters = admin.getByRole('button', { name: /^meters\b/ });
@@ -5578,16 +5654,18 @@ test('A10: the Routes page names the worker that holds a listing source', async 
   fleet,
 }) => {
   const branch = 'listing';
-  await api.put(`/api/areas/shared/sources?branch=${branch}`, [
-    {
-      id: 'landing',
-      type: 's3List',
-      bucket: 'landing-zone',
-      region: 'us-east-1',
-      endpoint: 'http://127.0.0.1:1',
-      afterCommit: 'delete',
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes?branch=${branch}`, {
+    sources: [
+      {
+        id: 'landing',
+        type: 's3List',
+        bucket: 'landing-zone',
+        region: 'us-east-1',
+        endpoint: 'http://127.0.0.1:1',
+        afterCommit: 'delete',
+      },
+    ],
+  });
   await api.openChange(branch, 'Read the landing bucket');
   await api.deploy(branch);
   const w1 = await fleet.startWorker(leader, api, 'default', 'w1');
@@ -5608,10 +5686,12 @@ test('A10: the Sources page shows the type column and the type chips with one ty
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-logs', type: 'logs', minLevel: 'info' },
-    { id: 'more-logs', type: 'logs', minLevel: 'warn' },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [
+      { id: 'own-logs', type: 'logs', minLevel: 'info' },
+      { id: 'more-logs', type: 'logs', minLevel: 'warn' },
+    ],
+  });
   await goto(admin, leader, '#/build/sources');
   await expect(admin.getByRole('button', { name: /^own-logs\b/ })).toContainText('smeltr logs');
   await expect(admin.getByRole('button', { name: 'type', exact: true })).toBeVisible();
@@ -5625,9 +5705,9 @@ test('A10: a logs source never offers trace, and one set to trace shows debug', 
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-logs', type: 'logs', minLevel: 'trace' },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-logs', type: 'logs', minLevel: 'trace' }],
+  });
   await goto(admin, leader, '#/build/sources');
   const row = admin.getByRole('button', { name: /^own-logs\b/ });
   await expect(row).toContainText('debug and above');
@@ -5646,9 +5726,9 @@ test('A1: a capture shows every record it holds, each opening on its fields', as
   leader,
   fleet,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await fleet.startWorker(leader, api, 'default', 'w1');
   await goto(admin, leader, '#/build');
   await admin.getByRole('button', { name: 'Add sample' }).click();
@@ -5748,9 +5828,9 @@ test('the end of a page is one a person scrolls out from under the Save bar', as
   leader,
   api,
 }) => {
-  await api.put(`/api/areas/shared/sources${ON}`, [
-    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [{ id: 'own-metrics', type: 'metrics', bucketSeconds: 1 }],
+  });
   await admin.setViewportSize({ width: 390, height: 844 });
   await goto(admin, leader, '#/build/routes');
   await routeFrom(admin, 'own-metrics');

@@ -33,7 +33,7 @@
     kafkaFacts,
     NO_KAFKA_FACTS,
     putSample,
-    putSources,
+    putSourcesAndRoutes,
     recordsFromText,
     sourcesInScope,
     saveCapture,
@@ -193,7 +193,7 @@
   async function addSource(made: SourceDto) {
     if (own === null) return;
     const all = [...own, made];
-    const res = await putSources(all, readAt);
+    const res = await putSourcesAndRoutes({ sources: all }, readAt);
     if (!res.ok) return;
     own = all;
     readAt = res.commit ?? null;
