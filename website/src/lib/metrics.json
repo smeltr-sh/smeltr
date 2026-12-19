@@ -512,6 +512,13 @@
   },
   {
     "group": "Worker",
+    "name": "smeltr_worker_cpu_measured_seconds_total",
+    "kind": "counter",
+    "labels": [],
+    "what": "Seconds of wall time over which the worker's CPU use was measured. Divide the increase of `smeltr_worker_cpu_seconds_total` or `smeltr_worker_cpu_usage_ratio_total` by this counter's increase over the same period to get the average rate over exactly the time measured."
+  },
+  {
+    "group": "Worker",
     "name": "smeltr_worker_cpu_limit_cores",
     "kind": "gauge",
     "labels": [],
