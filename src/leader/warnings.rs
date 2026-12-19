@@ -28,7 +28,7 @@ use crate::leader::deploy_checks::{FailingTest, Findings};
 use crate::leader::marks::{Mark, Marks, Was};
 use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
-use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
+use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, SubjectPoints, Tier};
 use crate::leader::store::StoreError;
 use crate::leader::store::StoredSettings;
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
@@ -126,6 +126,7 @@ conditions! {
     WorkerOnAnotherBuild => "workerOnAnotherBuild", "On another build", Deploys;
     WorkerOnAnotherRelease => "workerOnAnotherRelease", "On another release", Deploys;
     WorkerMemoryHigh => "workerMemoryHigh", "Memory near its limit", Workers;
+    WorkerCpuHigh => "workerCpuHigh", "CPU near its limit", Workers;
     AuthorityExpiring => "authorityExpiring", "Authority expiring", CertificatesAndSecrets;
     AuthorityAging => "authorityAging", "Authority running out", CertificatesAndSecrets;
     CertificateExpiring => "certificateExpiring", "Certificate expiring", CertificatesAndSecrets;
@@ -1682,9 +1683,9 @@ fn trailing_climb(points: &[(i64, f64)]) -> (usize, i64) {
     (points.len() - start, points[start].0)
 }
 
-/// How long a paced destination must run near its share of the pool before [`destinations_memory_bound`] says so:
-/// long enough that a burst filling it is not the reason.
-const MEMORY_BOUND_FOR: Duration = Duration::from_secs(5 * 60);
+/// How long a reading must hold before [`destinations_memory_bound`] or [`workers_cpu_high`] says so: long enough that
+/// a burst is not the reason.
+const SUSTAINED_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// How far a paced destination's link stood below its share of the pool, as a share of it (`Pacing::headroom`),
 /// averaged over time, as egress reports it.
@@ -1694,30 +1695,47 @@ const PACE_HEADROOM_METRIC: &str = "smeltr_destination_pace_headroom_ratio";
 /// counts as running at its share.
 const MEMORY_BOUND_HEADROOM: f64 = 0.1;
 
-/// The ten-second buckets of [`MEMORY_BOUND_FOR`] a destination may deliver nothing in and still be judged. A
-/// destination that stops delivering keeps its last reading, so one that stalled must not be called bound.
-const MEMORY_BOUND_IDLE_BUCKETS: usize = 3;
+/// The ten-second buckets of [`SUSTAINED_FOR`] a reading may be missing from and still be judged sustained. A
+/// destination that stops delivering keeps its last reading, so one that stalled must not be called bound, and a
+/// worker that stopped or went silent adds no buckets, so it is judged no more.
+const SUSTAINED_GAP_BUCKETS: usize = 3;
+
+/// The share of its CPU limit at which a worker is raised, held for [`SUSTAINED_FOR`]: a worker that has spent that
+/// long there has no room left for a burst.
+const CPU_HIGH: f64 = 0.9;
+
+/// How much of its CPU limit each worker uses, a counter whose ten-second bucket adds up the share used over it
+/// (`worker::report::record_resource_metrics`).
+const CPU_USAGE_METRIC: &str = "smeltr_worker_cpu_usage_ratio_total";
+
+/// Each series of `metric` over the last [`SUSTAINED_FOR`] before `now_ms`, in ten-second buckets, with its labels. A
+/// store that cannot answer reads as no series, so nothing is called sustained.
+fn sustained_series(store: &RegistryStore, metric: &str, now_ms: i64) -> Vec<(Vec<(String, String)>, SubjectPoints)> {
+    (store.series_since(metric, Tier::TenSeconds, now_ms - millis(SUSTAINED_FOR)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(key, points)| Some((subject_labels(&key)?, points)))
+        .collect()
+}
+
+/// The mean of `points`, when they cover all of [`SUSTAINED_FOR`]'s ten-second buckets but at most
+/// [`SUSTAINED_GAP_BUCKETS`]: a reading that has not lasted the whole span is not sustained.
+fn sustained_mean(points: &[(i64, f64)]) -> Option<f64> {
+    let buckets = (millis(SUSTAINED_FOR) / Tier::TenSeconds.bucket_ms()) as usize;
+    (!points.is_empty() && points.len() + SUSTAINED_GAP_BUCKETS >= buckets)
+        .then(|| points.iter().map(|(_, value)| value).sum::<f64>() / points.len() as f64)
+}
 
 /// Every (group, destination) whose link measured near enough its share of the pool, on the mean of the last
-/// [`MEMORY_BOUND_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it
+/// [`SUSTAINED_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it
 /// (`runtime::egress::pacing::Pacing::headroom`): its workers' memory, more likely than its link, is what bounds it. A
 /// model cannot measure past the memory it has, so it cannot be sure, and the sentence says so. An Info: nothing is
 /// wrong. Only buckets the destination delivered in are read, and it must have delivered in nearly all of them, so a
 /// destination that stalled or stopped reporting is not called bound.
 fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
-    let bucket = Tier::TenSeconds.bucket_ms();
-    let buckets = (millis(MEMORY_BOUND_FOR) / bucket) as usize;
-    let since = now_ms - millis(MEMORY_BOUND_FOR);
-    let Ok(series) = store.series_since(PACE_HEADROOM_METRIC, Tier::TenSeconds, since) else {
-        return Vec::new();
-    };
     let mut delivered: HashMap<(String, String), HashSet<i64>> = HashMap::new();
-    for (key, points) in store
-        .series_since(super::BYTES_DELIVERED_METRIC, Tier::TenSeconds, since)
-        .unwrap_or_default()
-    {
-        let Some(labels) = subject_labels(&key) else { continue };
+    for (labels, points) in sustained_series(store, super::BYTES_DELIVERED_METRIC, now_ms) {
         if let (Some(group), Some(destination)) = (label(&labels, "group"), label(&labels, "destination")) {
             delivered
                 .entry((group.to_string(), destination.to_string()))
@@ -1725,24 +1743,39 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
                 .extend(points.iter().filter(|(_, bytes)| *bytes > 0.0).map(|(at, _)| *at));
         }
     }
-    series
+    sustained_series(store, PACE_HEADROOM_METRIC, now_ms)
         .into_iter()
-        .filter_map(|(subject_key, points)| {
-            let labels = subject_labels(&subject_key)?;
+        .filter_map(|(labels, points)| {
             let (group, destination) = (label(&labels, "group")?, label(&labels, "destination")?);
             let moving = delivered.get(&(group.to_string(), destination.to_string()))?;
             let read: Vec<(i64, f64)> = points.into_iter().filter(|(at, _)| moving.contains(at)).collect();
-            if read.len() + MEMORY_BOUND_IDLE_BUCKETS < buckets {
-                return None;
-            }
-            let mean = read.iter().map(|(_, headroom)| headroom).sum::<f64>() / read.len() as f64;
-            if mean >= MEMORY_BOUND_HEADROOM {
+            if sustained_mean(&read)? >= MEMORY_BOUND_HEADROOM {
                 return None;
             }
             Some(Warning::new(Condition::DestinationMemoryBound, SubjectKind::Destination, destination.to_string(), Some(group.to_string()), Severity::Info, read.first().map(|(at, _)| *at), format!(
                     "destination {destination} in worker group {group:?} has run for {} minutes with its buffer as large as \
                      its workers' memory allows; if it should move faster, give its workers more memory",
-                    MEMORY_BOUND_FOR.as_secs() / 60
+                    SUSTAINED_FOR.as_secs() / 60
+                )))
+        })
+        .collect()
+}
+
+/// Every worker that has used at least [`CPU_HIGH`] of its CPU limit, on the mean of the last [`SUSTAINED_FOR`]. Its
+/// work needs more CPU than it has: more workers in its group to share it, or more CPU for this one.
+fn workers_cpu_high(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
+    let Some(store) = store else { return Vec::new() };
+    let bucket_secs = Duration::from_millis(Tier::TenSeconds.bucket_ms().unsigned_abs()).as_secs_f64();
+    sustained_series(store, CPU_USAGE_METRIC, now_ms)
+        .into_iter()
+        .filter_map(|(labels, points)| {
+            let (group, worker_id) = (label(&labels, "group")?, label(&labels, "worker")?);
+            let share = sustained_mean(&points)? / bucket_secs;
+            (share >= CPU_HIGH).then(|| Warning::new(Condition::WorkerCpuHigh, SubjectKind::Worker, worker_id.to_string(), Some(group.to_string()), Severity::Warning, points.first().map(|(at, _)| *at), format!(
+                    "worker {worker_id} has used {:.0}% of its CPU for {} minutes; add workers to worker group {group:?} \
+                     or give it more CPU",
+                    share * 100.0,
+                    SUSTAINED_FOR.as_secs() / 60
                 )))
         })
         .collect()
@@ -2598,6 +2631,7 @@ pub(crate) fn derive(
         crate::version::RELEASE,
     ));
     out.extend(workers_memory_high(snapshot, heartbeat_interval));
+    out.extend(workers_cpu_high(series_store, now_ms));
     out.extend(authority_expiring(snapshot, credentials, now_ms));
     out.extend(declared_fields_drifted(series_store, now_ms));
     out.extend(streams_unrouted(series_store, now_ms, deployed));
@@ -6584,6 +6618,64 @@ mod tests {
             destinations_memory_bound(Some(&store), now).len(),
             1,
             "a quiet moment is not a stall"
+        );
+    }
+
+    /// A store holding worker "w1"'s CPU usage, the share of its limit used in each ten-second bucket, the last at
+    /// `last`, added up as the worker's counter adds it.
+    fn store_with_cpu(shares: &[f64], last: i64) -> RegistryStore {
+        let store = RegistryStore::open(Path::new(":memory:")).unwrap();
+        let key = serde_json::to_string(&[("group", "g"), ("worker", "w1")]).unwrap();
+        let first = last - (shares.len() as i64 - 1) * 10_000;
+        for (i, share) in shares.iter().enumerate() {
+            store
+                .record_delta(CPU_USAGE_METRIC, &key, first + i as i64 * 10_000, share * 10.0)
+                .unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn a_worker_near_its_cpu_limit_for_five_minutes_is_raised() {
+        let now = 1_000_000_000;
+        // Busy throughout, with the dips a burst leaves behind it.
+        let mut shares = vec![0.95; 30];
+        shares[4] = 0.7;
+        shares[20] = 0.8;
+        let warnings = workers_cpu_high(Some(&store_with_cpu(&shares, now)), now);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].condition, Condition::WorkerCpuHigh);
+        assert_eq!(warnings[0].severity, Severity::Warning);
+        assert_eq!(warnings[0].subject_id, "w1");
+        assert_eq!(warnings[0].group.as_deref(), Some("g"));
+        assert_eq!(warnings[0].since_millis, Some(now - 29 * 10_000));
+        assert!(
+            warnings[0].message.contains("used 94% of its CPU"),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn a_worker_with_room_a_burst_or_too_little_time_is_not_raised() {
+        let now = 1_000_000_000;
+        assert!(
+            workers_cpu_high(Some(&store_with_cpu(&[0.85; 30], now)), now).is_empty(),
+            "below the share"
+        );
+        let mut burst = vec![0.2; 30];
+        burst[25..].fill(1.0);
+        assert!(
+            workers_cpu_high(Some(&store_with_cpu(&burst, now)), now).is_empty(),
+            "a burst"
+        );
+        assert!(
+            workers_cpu_high(Some(&store_with_cpu(&[1.0; 26], now)), now).is_empty(),
+            "less than five minutes"
+        );
+        assert!(
+            workers_cpu_high(Some(&store_with_cpu(&[1.0; 30], now - 60_000)), now).is_empty(),
+            "a worker that went silent a minute ago"
         );
     }
 
