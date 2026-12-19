@@ -124,6 +124,8 @@ const COVERED: &[&str] = &[
     "narrowed timestamp",
     "narrowed nested",
     "narrowed uuid",
+    "map of a struct",
+    "map of a variant",
     "row unfit for a narrowed column",
     "partition narrowed int",
     "partition narrowed float",
@@ -498,8 +500,31 @@ fn narrowed(v: &Val, narrow: &str) -> Option<Val> {
         ("date", Val::Micros(us)) => Val::Long(us.div_euclid(crate::ops::civil::MICROS_PER_DAY)),
         ("timestamp", v) => v.clone(),
         ("uuid", Val::Str(s)) => Val::Str(uuid_text(&uuid_bytes(s)?)),
+        // A map of strings' value: the string itself, or any other value's text.
+        ("text", Val::Str(s)) => Val::Str(s.clone()),
+        ("text", Val::Long(n)) => Val::Str(n.to_string()),
+        // A variant's members become a map of strings: a variant with no text is null, a member with no text is left
+        // out, and a variant that is no object is refused.
+        ("map", Val::Variant(b)) => {
+            let v = variant::Encoded::check(b);
+            if !json::write_variant(v, &mut Vec::new()) {
+                return Some(Val::Null);
+            }
+            let Value::Object(entries) = variant::read(v) else {
+                return None;
+            };
+            Val::Str(map_text(entries.filter_map(|(key, v)| {
+                let mut doc = Vec::new();
+                json::write_variant(v, &mut doc).then(|| (key.to_string(), json::as_string(&doc).into_owned()))
+            })))
+        }
         (narrow, v) => unreachable!("{v:?} in a column held as {narrow}"),
     })
+}
+
+/// A map of strings' entries as one string, to compare.
+fn map_text(entries: impl Iterator<Item = (String, String)>) -> String {
+    entries.map(|(key, value)| format!("{key}={value};")).collect()
 }
 
 /// Strings that break paths and escapes.
@@ -1313,9 +1338,23 @@ fn write_default(field: &NestedField) -> Val {
 }
 
 /// The value at `path` of `row` in a Parquet file's batch.
-fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Result<Val, String> {
+fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> Result<Val, String> {
     let mut array: &dyn Array = columns;
     for name in path.split('.') {
+        // A map of strings' value, by its key.
+        if let Some(map) = array.as_map_opt() {
+            let keys = map.keys().as_string::<i32>();
+            let entries = map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize;
+            match entries
+                .clone()
+                .find(|&e| keys.value(e) == name)
+                .filter(|_| map.is_valid(row))
+            {
+                Some(e) => (array, row) = (map.values().as_ref(), e),
+                None => return Ok(Val::Null),
+            }
+            continue;
+        }
         let s = array.as_struct_opt().ok_or(format!("{path} is under no struct"))?;
         if s.is_null(row) {
             return Ok(Val::Null);
@@ -1329,7 +1368,15 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Resul
         return Ok(Val::Null);
     }
     Ok(match kind {
-        "str" => Val::Str(array.as_string::<i32>().value(row).to_string()),
+        "str" | "text" => Val::Str(array.as_string::<i32>().value(row).to_string()),
+        "map" => {
+            let map = array.as_map();
+            let (keys, values) = (map.keys().as_string::<i32>(), map.values().as_string::<i32>());
+            let entries = map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize;
+            Val::Str(map_text(
+                entries.map(|e| (keys.value(e).to_string(), values.value(e).to_string())),
+            ))
+        }
         // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
             Some(v) => {
@@ -1393,7 +1440,8 @@ fn metrics_as_asked(
             .get(&format!("write.metadata.metrics.{key}"))
             .map(String::as_str)
     };
-    for (leaf, kind) in leaves {
+    // A map's own id names no column of a file: its key's and its value's do.
+    for (leaf, kind) in leaves.iter().filter(|(_, kind)| *kind != "map") {
         let Some(field) = schema.field_by_name(leaf) else {
             continue;
         };
@@ -1536,8 +1584,13 @@ fn check_table(
         reached.push(format!("iceberg gap {gap:?}"));
     }
     let theirs = read.metadata.current_schema();
-    for (leaf, _) in leaves {
-        if theirs.field_by_name(leaf).is_none() {
+    for (leaf, kind) in leaves {
+        // A map's value is named by its key, which no schema names.
+        let column = match *kind {
+            "text" => leaf.rsplit_once('.').map_or(&**leaf, |(map, _)| map),
+            _ => leaf,
+        };
+        if theirs.field_by_name(column).is_none() {
             return Err(format!("the table's schema has no column {leaf}"));
         }
     }
@@ -1928,6 +1981,24 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     "datetime" if (seed / 2).is_multiple_of(2) => (field, name.to_string(), (Primitive::Date, "date")),
                     "datetime" => (field, name.to_string(), (Primitive::Timestamp, "timestamp")),
                     "str" if rng.chance(4) => (field, name.to_string(), (Primitive::Uuid, "uuid")),
+                    // As a map of strings, which takes each field's or member's text.
+                    "struct" | "variant" if rng.chance(3) => {
+                        let (key, value) = (table.last_column_id + 1, table.last_column_id + 2);
+                        table.last_column_id = value;
+                        field.field_type = Type::Map(serde_json::json!({"type": "map", "key-id": key,
+                            "key": "string", "value-id": value, "value-required": false, "value": "string"}));
+                        match *kind {
+                            "struct" => {
+                                narrow.insert(format!("{name}.region"), "text");
+                                narrow.insert(format!("{name}.zone"), "text");
+                            }
+                            _ => {
+                                narrow.insert(name.to_string(), "map");
+                            }
+                        }
+                        reached.push(format!("map of a {kind}"));
+                        continue;
+                    }
                     "struct" => {
                         let Type::Struct(s) = &mut field.field_type else {
                             return Err(format!("{name} is no struct in the earlier table"));
