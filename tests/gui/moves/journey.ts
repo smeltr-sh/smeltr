@@ -595,7 +595,7 @@ async function routeFromMap(
   // A new pipeline is offered a name no other pipeline has.
   let named = pipeline;
   for (let n = 2; world.editing.pipelines.includes(named); n += 1) named = `${pipeline}-${n}`;
-  await save(j, () => expect(picker.locator('option:checked')).toHaveText(named));
+  await save(j, () => expect(picker).toHaveValue(named));
   world.editing.pipelines.push(named);
   world.editing.parses.push(named);
   const to = world.editing.destinations.length ? j.rng.pick(world.editing.destinations) : null;

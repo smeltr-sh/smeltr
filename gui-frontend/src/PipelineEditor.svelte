@@ -206,7 +206,8 @@
   // yet been set for the id now in the URL, which would otherwise read as
   // dirty -- backward, and specifically for a pipeline nothing has
   // touched yet.
-  let isDirty = $derived(!loading && !loadFailed && editSignature !== savedSignature);
+  let loaded = $derived(!loading && !loadFailed);
+  let isDirty = $derived(loaded && editSignature !== savedSignature);
   // A brand new pipeline that nothing has touched yet is not dirty (its
   // edit and saved signatures already match), but it has never been
   // written either -- an empty pipeline is a real, useful pass-through
@@ -277,7 +278,7 @@
   // hand. The label is the name box, since the key holds an id.
   $effect(() => {
     // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (loading || loadFailed || moved) return;
+    if (!loaded || moved) return;
     hold(FILE, {
       ...snapshotFor(pipelineName, steps, produces),
       baseline: savedSignature,
@@ -1573,11 +1574,7 @@
   {/if}
 {/snippet}
 
-{#if loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && loaded}
   <JsonEditPage
     title={`Edit JSON — ${pipelineName}`}
     help={`The pipeline as the editor holds it, unsaved edits included, in the form of pipelines/${id}.json.`}
@@ -1589,266 +1586,274 @@
   />
 {:else}
   <SectionShell>
-    <header class="head">
-      <input
-        id="pipeline-name"
-        class="title"
-        type="text"
-        bind:value={pipelineName}
-        aria-label="pipeline name"
-        disabled={readOnly}
-      />
-      {#if !readOnly}
-        <label class="edit-name" for="pipeline-name" title="Edit pipeline name"
-          ><PencilIcon /></label
-        >
-      {/if}
-      {#if changedOnBranch}<span class="changed-badge">changed on this branch</span>{/if}
-      <span class="grow"></span>
-      {#if changedOnBranch && !readOnly}
-        {#if isDirty || neverSaved}<span class="dim">Save or discard your edits first.</span>{/if}
-        <Button
+    {#if loading}
+      <p class="dim">Loading…</p>
+    {:else if !loadFailed}
+      <header class="head">
+        <input
+          id="pipeline-name"
+          class="title"
+          type="text"
+          bind:value={pipelineName}
+          aria-label="pipeline name"
+          disabled={readOnly}
+        />
+        {#if !readOnly}
+          <label class="edit-name" for="pipeline-name" title="Edit pipeline name"
+            ><PencilIcon /></label
+          >
+        {/if}
+        {#if changedOnBranch}<span class="changed-badge">changed on this branch</span>{/if}
+        <span class="grow"></span>
+        {#if changedOnBranch && !readOnly}
+          {#if isDirty || neverSaved}<span class="dim">Save or discard your edits first.</span>{/if}
+          <Button
+            type="button"
+            disabled={undoBusy
+              ? BUSY
+              : isDirty
+                ? SAVE_FIRST
+                : neverSaved
+                  ? 'Save the pipeline first.'
+                  : ''}
+            onclick={undoPipeline}>{undoBusy ? 'Undoing…' : 'Undo changes'}</Button
+          >
+        {/if}
+        <button
           type="button"
-          disabled={undoBusy
-            ? BUSY
-            : isDirty
-              ? SAVE_FIRST
-              : neverSaved
-                ? 'Save the pipeline first.'
-                : ''}
-          onclick={undoPipeline}>{undoBusy ? 'Undoing…' : 'Undo changes'}</Button
+          onclick={() =>
+            (location.hash = making
+              ? newPipelineHash(making, back, true)
+              : `#/build/pipelines/${encodeURIComponent(id)}/json`)}
         >
-      {/if}
-      <button
-        type="button"
-        onclick={() =>
-          (location.hash = making
-            ? newPipelineHash(making, back, true)
-            : `#/build/pipelines/${encodeURIComponent(id)}/json`)}
-      >
-        Raw JSON
-      </button>
-    </header>
-    <InlineError message={undoError} />
+          Raw JSON
+        </button>
+      </header>
+      <InlineError message={undoError} />
 
-    {#if id !== 'new'}<Connections kind="pipeline" {id} />{/if}
-    <PipelineProduces
-      bind:produces
-      shared={sharedSchemas}
-      own={ownSchemas}
-      config={ownConfig}
-      importers={otherPipelines.map((p) => ({ id: p.id, name: p.name }))}
-      onmade={(schema) => ownSchemas.push(schema)}
-      findings={result?.ok ? (result.schema_findings ?? 0) : undefined}
-      {readOnly}
-    />
-
-    {#if moved}
-      {@const held = moved.value}
-      <HeldEdit
-        what="this pipeline"
-        rows={moved.rows}
-        onrestore={() => {
-          const draft = JSON.parse(held) as Draft;
-          pipelineName = draft.pipelineName;
-          steps = draft.steps;
-          produces = draft.produces ?? [];
-          moved = null;
-        }}
-        ondiscard={() => {
-          // Clean again, so the effect above forgets the record.
-          moved = null;
-        }}
+      {#if id !== 'new'}<Connections kind="pipeline" {id} />{/if}
+      <PipelineProduces
+        bind:produces
+        shared={sharedSchemas}
+        own={ownSchemas}
+        config={ownConfig}
+        importers={otherPipelines.map((p) => ({ id: p.id, name: p.name }))}
+        onmade={(schema) => ownSchemas.push(schema)}
+        findings={result?.ok ? (result.schema_findings ?? 0) : undefined}
+        {readOnly}
       />
-    {/if}
 
-    {#if conflict}
-      <SaveConflictPanel {conflict} onDiscard={() => location.reload()} onRetry={() => save()} />
-    {/if}
+      {#if moved}
+        {@const held = moved.value}
+        <HeldEdit
+          what="this pipeline"
+          rows={moved.rows}
+          onrestore={() => {
+            const draft = JSON.parse(held) as Draft;
+            pipelineName = draft.pipelineName;
+            steps = draft.steps;
+            produces = draft.produces ?? [];
+            moved = null;
+          }}
+          ondiscard={() => {
+            // Clean again, so the effect above forgets the record.
+            moved = null;
+          }}
+        />
+      {/if}
 
-    <div
-      class="columns"
-      style={`grid-template-columns: ${stepsWidth === null ? `minmax(${STEPS_MIN}px, 1fr)` : `${stepsWidth}px`} 11px minmax(0, 1fr)`}
-    >
-      <section class="editor">
-        {#if proposed}<p class="proposed">{proposed}</p>{/if}
-        <div class="builder">
-          <StepList
-            {steps}
-            errorsByStep={stepListErrors}
-            {warningsByStep}
-            {pipelineIds}
-            {pipelineNames}
-            {sharedPipelineIds}
-            {sharedLookupTableIds}
-            {lookupTables}
-            {grokPatterns}
-            parsedFields={lastGoodResult?.parsed_fields}
-            fixes={lastGoodResult?.fixes}
-            parseInput={parseInputFor(sampleRows[0])}
-            pausedAt={pause?.step ?? null}
-            ran={pause?.run ?? null}
-            counts={stepCounts}
-            onCount={(step, kind) =>
-              records?.addChip(
-                kind === 'dropped'
-                  ? { kind: 'droppedBy', step: step.id }
-                  : { kind: 'failedAt', step: step.id },
-              )}
-            {onPause}
-            onPropose={readOnly ? undefined : proposeFields}
-            proposal={openProposal}
-            {askAt}
-            {recordBefore}
+      {#if conflict}
+        <SaveConflictPanel {conflict} onDiscard={() => location.reload()} onRetry={() => save()} />
+      {/if}
+
+      <div
+        class="columns"
+        style={`grid-template-columns: ${stepsWidth === null ? `minmax(${STEPS_MIN}px, 1fr)` : `${stepsWidth}px`} 11px minmax(0, 1fr)`}
+      >
+        <section class="editor">
+          {#if proposed}<p class="proposed">{proposed}</p>{/if}
+          <div class="builder">
+            <StepList
+              {steps}
+              errorsByStep={stepListErrors}
+              {warningsByStep}
+              {pipelineIds}
+              {pipelineNames}
+              {sharedPipelineIds}
+              {sharedLookupTableIds}
+              {lookupTables}
+              {grokPatterns}
+              parsedFields={lastGoodResult?.parsed_fields}
+              fixes={lastGoodResult?.fixes}
+              parseInput={parseInputFor(sampleRows[0])}
+              pausedAt={pause?.step ?? null}
+              ran={pause?.run ?? null}
+              counts={stepCounts}
+              onCount={(step, kind) =>
+                records?.addChip(
+                  kind === 'dropped'
+                    ? { kind: 'droppedBy', step: step.id }
+                    : { kind: 'failedAt', step: step.id },
+                )}
+              {onPause}
+              onPropose={readOnly ? undefined : proposeFields}
+              proposal={openProposal}
+              {askAt}
+              {recordBefore}
+            />
+          </div>
+
+          <PipelineFindings
+            warnings={unplacedWarnings.map((w) => w.message)}
+            recommended={[...recommendedBySchema].map(([schema, missing]) => ({
+              schema,
+              fields: missing.map((m) => m.path),
+            }))}
           />
+
+          {#if !readOnly}
+            <div class="run-row">
+              <Button type="button" onclick={run} disabled={running ? BUSY : ''}>
+                {running ? 'Running…' : 'Run now'}
+              </Button>
+              <label class="inline-checkbox">
+                <Toggle bind:checked={autoRun} ariaLabel="recompute as I type" />
+                <span class="field-name">recompute as I type</span>
+              </label>
+            </div>
+          {/if}
+
+          {#if badLookupTables.length > 0}
+            <InlineError>
+              can't save: unknown lookup table(s) {badLookupTables.join(', ')} -- pick from the dropdown
+              above or add them on the <a href="#/build/lookups">Lookup Tables</a> page
+            </InlineError>
+          {/if}
+          {#if saveMessage}<p class="save-message">{saveMessage}</p>{/if}
+          <InlineError
+            message={unnamed && pipelineName.trim() === '' ? 'the pipeline needs a name' : ''}
+          />
+          <InlineError message={requestError} />
+        </section>
+
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="divider"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize the columns"
+          onpointerdown={drag}
+          ondblclick={snap}
+        >
+          <span class="grip" aria-hidden="true">&#8596;</span>
         </div>
 
-        <PipelineFindings
-          warnings={unplacedWarnings.map((w) => w.message)}
-          recommended={[...recommendedBySchema].map(([schema, missing]) => ({
-            schema,
-            fields: missing.map((m) => m.path),
-          }))}
-        />
-
-        {#if !readOnly}
-          <div class="run-row">
-            <Button type="button" onclick={run} disabled={running ? BUSY : ''}>
-              {running ? 'Running…' : 'Run now'}
-            </Button>
-            <label class="inline-checkbox">
-              <Toggle bind:checked={autoRun} ariaLabel="recompute as I type" />
-              <span class="field-name">recompute as I type</span>
-            </label>
-          </div>
-        {/if}
-
-        {#if badLookupTables.length > 0}
-          <InlineError>
-            can't save: unknown lookup table(s) {badLookupTables.join(', ')} -- pick from the dropdown
-            above or add them on the <a href="#/build/lookups">Lookup Tables</a> page
-          </InlineError>
-        {/if}
-        {#if saveMessage}<p class="save-message">{saveMessage}</p>{/if}
-        <InlineError
-          message={unnamed && pipelineName.trim() === '' ? 'the pipeline needs a name' : ''}
-        />
-        <InlineError message={requestError} />
-      </section>
-
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        class="divider"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize the columns"
-        onpointerdown={drag}
-        ondblclick={snap}
-      >
-        <span class="grip" aria-hidden="true">&#8596;</span>
+        <RecordsPane
+          bind:this={records}
+          {pipelineId}
+          test={opened && {
+            test: opened.test,
+            ready: !!result?.ok && lastSample === opened.sample && !pause,
+            differences: judged === opened.test ? result?.verdict?.differences : undefined,
+          }}
+          {steps}
+          {signature}
+          {sampleRows}
+          {selectedSample}
+          {lastSample}
+          {result}
+          {lastGoodResult}
+          {gridRows}
+          {attribution}
+          {stepNumbers}
+          {pause}
+          {pauseRun}
+          declared={{ before: sampleDeclared, after: runDeclared }}
+          {lockBlocked}
+          onlock={readOnly ? undefined : goLockTest}
+          {relocking}
+          onsaveoutput={readOnly ? undefined : (rows) => (savingOutput = rows)}
+          {outputOf}
+          saveinput={!readOnly &&
+          choices.held &&
+          heldSession(selectedSample) === choices.held.session
+            ? { records: heldCount(choices.held), onsave: () => (savingInput = true) }
+            : undefined}
+          onjump={(step) => (jumpToStepId = step.id)}
+          onassign={readOnly ? undefined : assignField}
+          preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
+        >
+          {#snippet head()}<InlineError message={proposeError} />{/snippet}
+          {#snippet sampleMenu()}
+            <SampleMenu
+              samples={choices.samples}
+              selected={selectedSample}
+              {lastUsed}
+              records={selectedSample && lastGoodResult && lastSample === selectedSample
+                ? lastGoodResult.rows.length
+                : null}
+              tests={tests
+                .filter((t) => t.pipeline === pipelineId)
+                .map((t) => ({ id: t.id, name: t.name, sample: t.sample }))}
+              standings={standings.of}
+              test={relocking ? opened!.test : ''}
+              ontest={openTest}
+              held={choices.menuHeld}
+              onpick={(id) => {
+                if (opened) addressTest();
+                opened = undefined;
+                // The test's own sample has run already: closing the test leaves its records on screen.
+                if (id === selectedSample) records?.clearFind();
+                else void chooseSample(id);
+              }}
+              onadd={addSample}
+            />
+          {/snippet}
+          {#snippet stage()}{@render stageChips()}{/snippet}
+        </RecordsPane>
       </div>
-
-      <RecordsPane
-        bind:this={records}
-        {pipelineId}
-        test={opened && {
-          test: opened.test,
-          ready: !!result?.ok && lastSample === opened.sample && !pause,
-          differences: judged === opened.test ? result?.verdict?.differences : undefined,
-        }}
-        {steps}
-        {signature}
-        {sampleRows}
-        {selectedSample}
-        {lastSample}
-        {result}
-        {lastGoodResult}
-        {gridRows}
-        {attribution}
-        {stepNumbers}
-        {pause}
-        {pauseRun}
-        declared={{ before: sampleDeclared, after: runDeclared }}
-        {lockBlocked}
-        onlock={readOnly ? undefined : goLockTest}
+      <LockTestDialog
+        open={locking !== null}
         {relocking}
-        onsaveoutput={readOnly ? undefined : (rows) => (savingOutput = rows)}
-        {outputOf}
-        saveinput={!readOnly && choices.held && heldSession(selectedSample) === choices.held.session
-          ? { records: heldCount(choices.held), onsave: () => (savingInput = true) }
-          : undefined}
-        onjump={(step) => (jumpToStepId = step.id)}
-        onassign={readOnly ? undefined : assignField}
-        preview={(steps, sample, filter) => fetchPreview(steps, sample, { filter })}
-      >
-        {#snippet head()}<InlineError message={proposeError} />{/snippet}
-        {#snippet sampleMenu()}
-          <SampleMenu
-            samples={choices.samples}
-            selected={selectedSample}
-            {lastUsed}
-            records={selectedSample && lastGoodResult && lastSample === selectedSample
-              ? lastGoodResult.rows.length
-              : null}
-            tests={tests
-              .filter((t) => t.pipeline === pipelineId)
-              .map((t) => ({ id: t.id, name: t.name, sample: t.sample }))}
-            standings={standings.of}
-            test={relocking ? opened!.test : ''}
-            ontest={openTest}
-            held={choices.menuHeld}
-            onpick={(id) => {
-              if (opened) addressTest();
-              opened = undefined;
-              // The test's own sample has run already: closing the test leaves its records on screen.
-              if (id === selectedSample) records?.clearFind();
-              else void chooseSample(id);
-            }}
-            onadd={addSample}
-          />
-        {/snippet}
-        {#snippet stage()}{@render stageChips()}{/snippet}
-      </RecordsPane>
-    </div>
-    <LockTestDialog
-      open={locking !== null}
-      {relocking}
-      name={relocking ? (tests.find((t) => t.id === opened?.test)?.name ?? '') : ''}
-      fields={locking?.fields.length ?? 0}
-      rows={locking?.rows.length ?? 0}
-      onlock={lockShown}
-      oncancel={() => (locking = null)}
-    />
-    <AddSampleDialog
-      open={capturing || adding || savingOutput !== null || savingInput}
-      start={capturing ? 'capture' : savingOutput ? 'output' : savingInput ? 'input' : undefined}
-      target={captureAt ?? captureTarget}
-      editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
-      onuse={useCapture}
-      output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
-      input={savingInput && choices.held ? choices.held : undefined}
-      oncancel={() => {
-        capturing = false;
-        adding = false;
-        savingOutput = null;
-        savingInput = false;
-        captureAt = null;
-      }}
-      onsaved={readOnly
-        ? undefined
-        : savingOutput
-          ? savedOutput
-          : savingInput
-            ? savedInput
-            : captured}
-    />
+        name={relocking ? (tests.find((t) => t.id === opened?.test)?.name ?? '') : ''}
+        fields={locking?.fields.length ?? 0}
+        rows={locking?.rows.length ?? 0}
+        onlock={lockShown}
+        oncancel={() => (locking = null)}
+      />
+      <AddSampleDialog
+        open={capturing || adding || savingOutput !== null || savingInput}
+        start={capturing ? 'capture' : savingOutput ? 'output' : savingInput ? 'input' : undefined}
+        target={captureAt ?? captureTarget}
+        editing={captureAt || !editedSource ? undefined : { source: editedSource, maxMatches: 100 }}
+        onuse={useCapture}
+        output={savingOutput ? () => outputOf(savingOutput!.rows, savingOutput!.fields) : undefined}
+        input={savingInput && choices.held ? choices.held : undefined}
+        oncancel={() => {
+          capturing = false;
+          adding = false;
+          savingOutput = null;
+          savingInput = false;
+          captureAt = null;
+        }}
+        onsaved={readOnly
+          ? undefined
+          : savingOutput
+            ? savedOutput
+            : savingInput
+              ? savedInput
+              : captured}
+      />
+    {/if}
   </SectionShell>
-  <SaveBar
-    dirty={isDirty || neverSaved}
-    {saving}
-    onsave={save}
-    ondiscard={isDirty ? discard : undefined}
-  />
+  {#if loaded}
+    <SaveBar
+      dirty={isDirty || neverSaved}
+      {saving}
+      onsave={save}
+      ondiscard={isDirty ? discard : undefined}
+    />
+  {/if}
 {/if}
 
 <style>

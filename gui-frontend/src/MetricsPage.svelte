@@ -334,21 +334,24 @@
   function amountIn(u: string, value: number): string {
     if (u === 'bytes') return bytes(value);
     if (u === 'ratio') return percent(value);
+    if (u === 'cores') return `${value.toFixed(2)} cores`;
     if (u === 'seconds') return `${value.toFixed(value < 10 ? 2 : 0)} s`;
     return value >= 100 || Number.isInteger(value)
       ? Math.round(value).toLocaleString()
       : value.toFixed(2);
   }
-  /** A counter's rate in unit `u`. A ratio counter's rate is a fraction, shown as a percent, not an amount per
-   * second. */
-  const rateIn = (u: string, v: number) => (u === 'ratio' ? percent(v) : `${amountIn(u, v)}/s`);
-  /** A counter's total in unit `u`. A ratio counter adds up seconds spent at the whole limit. */
-  const totalIn = (u: string, v: number) => amountIn(u === 'ratio' ? 'seconds' : u, v);
+  /** Returns whether a counter in unit `u` has a rate in `u` itself rather than `u` per second, and a total in
+   * seconds: a ratio counter's rate is the fraction in use and its total the seconds at the whole limit; a cores
+   * counter's rate is the cores kept busy and its total the CPU seconds. */
+  const rateIsUnit = (u: string) => u === 'ratio' || u === 'cores';
+  /** A counter's rate in unit `u`. */
+  const rateIn = (u: string, v: number) => (rateIsUnit(u) ? amountIn(u, v) : `${amountIn(u, v)}/s`);
+  /** A counter's total in unit `u`. */
+  const totalIn = (u: string, v: number) => amountIn(rateIsUnit(u) ? 'seconds' : u, v);
   /** The axis `series` are drawn against, in unit `u`: what a drawn value is divided by, what the axis is labelled,
    * and how a drawn value reads. */
   function axisOf(u: string, series: Drawn[]) {
-    // A ratio counter's rate is a fraction, but what it adds up to in a bar is seconds spent at the whole limit.
-    if (u === 'ratio' && answer?.counter && totals) u = 'seconds';
+    if (rateIsUnit(u) && answer?.counter && totals) u = 'seconds';
     const peak = Math.max(
       0,
       ...(totals
@@ -367,7 +370,7 @@
     return {
       size: scale.size,
       label:
-        !answer?.counter || u === 'ratio'
+        !answer?.counter || rateIsUnit(u)
           ? scale.unit
           : totals
             ? `${scale.unit || 'count'} per ${barWord}`
@@ -463,13 +466,17 @@
     all.map((s) => {
       const values = s.points.filter((v): v is number => v !== null);
       const total = totals ? s.total : s.total * pointSeconds;
+      // A counter reports a point every heartbeat while it exists, so its first and last points are when it began and
+      // stopped, and its average leaves out the time it did not exist.
+      const lived =
+        s.points.findLastIndex((v) => v !== null) - s.points.findIndex((v) => v !== null) + 1;
       return {
         name: s.name,
         // A series folded into Other has no slot of its own, so it takes Other's tone.
         tone: toneOf(shown.find((d) => d.name === s.name)?.slot ?? null),
         u: unitOf(metricOf.get(s.name) ?? ''),
         total,
-        average: answer?.counter ? total / Math.max(1, count * pointSeconds) : average(values),
+        average: answer?.counter ? total / Math.max(1, lived * pointSeconds) : average(values),
         highest: values.length
           ? Math.max(...values) / (answer?.counter && totals ? pointSeconds : 1)
           : 0,

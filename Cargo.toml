@@ -169,6 +169,8 @@ zstd = { version = "0.14", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 snap = { version = "1", default-features = false }
+# This is the hasher of the maps and sets a batch uses once per row (`core::FoldHashMap`, `core::FoldHashSet`).
+foldhash = { version = "0.2", default-features = false, features = ["std"] }
 # Prometheus orders exemplars of one time and value by their labels' xxhash64.
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
