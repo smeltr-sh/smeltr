@@ -755,6 +755,50 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   expect(config.routes).toEqual([expect.objectContaining({ id: 'r1', source: 'metrics-a' })]);
 });
 
+// A group runs `shared/`'s routes too: each shows, read-only, in its source's row, beside the group's own.
+test("shared/'s routes show read-only in their source's row, beside the group's own", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const metrics = (id: string) => ({ id, type: 'metrics', bucketSeconds: 10 });
+  await api.put(`/api/areas/shared/sources${ON}`, [metrics('m1'), metrics('m2')]);
+  for (const id of ['p', 'q'])
+    await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
+  ]);
+  const route = (id: string, source: string, pipeline: string) => ({
+    id,
+    source,
+    condition: null,
+    pipeline,
+    deliver: [{ to: ['es-a'] }],
+  });
+  await api.put(`/api/areas/shared/routes${ON}`, [route('s1', 'm1', 'q'), route('s2', 'm2', 'q')]);
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/routes${ON}`, [route('w1', 'm1', 'p')]);
+  await goto(admin, leader, '#/build/routes');
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await admin.reload();
+
+  // m1 holds west's own route, editable, and shared/'s, which nothing in its card changes.
+  await admin.getByRole('button', { name: /^m1/ }).first().click();
+  const m1 = admin.locator('.flow[data-source="m1"]');
+  await expect(m1).toHaveCount(2);
+  await expect(m1.first()).not.toHaveAttribute('inert');
+  await expect(m1.last()).toHaveAttribute('inert');
+  // Inert takes its fields out of the accessibility tree, so they are found by position.
+  await expect(m1.last().locator('input').nth(1)).toHaveValue(/^q\b/);
+
+  // m2 holds only shared/'s route: its row still opens on it, and its row menu offers only Edit in shared/.
+  await admin.getByRole('button', { name: /^m2/ }).first().click();
+  await expect(admin.locator('.flow[data-source="m2"]')).toHaveAttribute('inert');
+  await openRowMenu(admin, 'More actions for m2');
+  await expect(admin.getByRole('button', { name: 'Edit in shared/', exact: true })).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
+});
+
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits
 // back one route at a time.
 test('A1: one route of a card moves to another source and opens on its card', async ({
