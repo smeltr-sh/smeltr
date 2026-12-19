@@ -35,6 +35,26 @@ describe('SectionEditor', () => {
     await loaded;
     expect([editor!.loading, editor!.isDirty]).toEqual([false, false]);
   });
+
+  it("drops a read's problems when the next read has none", async () => {
+    let editor: Editor | undefined;
+    page = mount(Probe, {
+      target: document.body,
+      props: { onLoaded: async () => {}, made: (e: Editor) => (editor = e) },
+    });
+    api.getConfig
+      .mockResolvedValueOnce({
+        ok: false,
+        errors: [{ message: 'bad file' }],
+        config: {},
+        commit: 'c1',
+      })
+      .mockResolvedValueOnce({ ok: true, errors: [], config: {}, commit: 'c2' });
+    await editor!.adoptRead(await api.getConfig());
+    expect(editor!.bundleProblems).toEqual(['bad file']);
+    await editor!.adoptRead(await api.getConfig());
+    expect(editor!.bundleProblems).toEqual([]);
+  });
 });
 
 describe('SectionEditors', () => {
