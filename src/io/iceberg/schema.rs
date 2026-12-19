@@ -727,7 +727,9 @@ pub(crate) fn name_mapping(
     last: i32,
     table: &str,
 ) -> Option<String> {
-    (evolution.last_column_id > last).then_some(())?;
+    if evolution.last_column_id <= last {
+        return None;
+    }
     let mut mapping: Vec<MappedField> = serde_json::from_str(properties.get(NAME_MAPPING)?)
         .inspect_err(|why| {
             tracing::warn!(name: "write", target: "destinations", table, %why,
