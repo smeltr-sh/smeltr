@@ -740,17 +740,18 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   await id.press('Tab');
   await expect(admin.locator('#route-card-metrics-a')).toContainText('p \u2192 es-a');
   await expect(admin.locator('#route-card-m1')).toHaveCount(0);
-  // Each save leaves the routes naming only sources that exist, so no error is left on the page.
-  const save = async () => {
-    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  // Each save leaves the routes naming only sources that exist, so no error is left on the page. A rename is saved
+  // at once.
+  const saved = async () => {
     await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
     await expect(admin.getByRole('alert')).toHaveCount(0);
   };
-  await save();
+  await saved();
 
   await openRowMenu(admin, 'More actions for m2');
   await admin.getByRole('button', { name: 'Remove', exact: true }).click();
-  await save();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await saved();
   const { config } = await api.get(`/api/areas/shared${ON}`);
   expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['metrics-a']);
   expect(config.routes).toEqual([expect.objectContaining({ id: 'r1', source: 'metrics-a' })]);
@@ -2081,8 +2082,8 @@ test('A2: a field shown from the Fields menu stays shown on a sample that would 
   await expect(head).toHaveCount(1);
 });
 
-// A route preview runs the sources on screen, so a source renamed and not yet saved is still read by its routes.
-test('A4: a route preview runs a source renamed on the Routes page and not yet saved', async ({
+// A route preview runs the sources on screen, so a source renamed on the Routes page is still read by its routes.
+test('A4: a route preview runs a source renamed on the Routes page', async ({
   admin,
   leader,
   api,
@@ -2093,7 +2094,6 @@ test('A4: a route preview runs a source renamed on the Routes page and not yet s
   const id = admin.getByRole('textbox', { name: 'id', exact: true });
   await id.fill('shop');
   await id.press('Tab');
-  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   const sent = admin.waitForRequest((r) => r.url().includes('/preview/routes'));
   await goto(admin, leader, '#/build/routes/sample');
   const config = JSON.parse(
@@ -2103,9 +2103,9 @@ test('A4: a route preview runs a source renamed on the Routes page and not yet s
   expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
 });
 
-// A new pipeline is made from a capture of its route's source, and a capture reads sources as saved, so a source
-// renamed and not yet saved is saved on the way.
-test('A1: a new pipeline on a source renamed and not yet saved captures it under its new id', async ({
+// A renamed source is saved at once, as an added one is, so a new pipeline on it captures it under its new id, and
+// the route still being made stays unsaved.
+test('A1: a source renamed on Routes is saved at once, and a new route on it makes its pipeline from a capture', async ({
   admin,
   leader,
   api,
@@ -2125,11 +2125,21 @@ test('A1: a new pipeline on a source renamed and not yet saved captures it under
   const id = admin.getByRole('textbox', { name: 'id', exact: true });
   await id.fill('m9');
   await id.press('Tab');
-  await pick(admin.getByRole('combobox', { name: 'pipeline' }), { label: '+ New pipeline\u2026' });
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toHaveCount(0);
+  const stored = async () => (await api.get(`/api/areas/shared${ON}`)).config;
+  await expect
+    .poll(async () => (await stored()).sources.map((s: { id: string }) => s.id))
+    .toEqual(['m9']);
+  expect((await stored()).routes.map((r: { source: string }) => r.source)).toEqual(['m9']);
+
+  await routeFrom(admin, 'm9');
+  await pick(admin.getByRole('combobox', { name: 'pipeline' }).last(), {
+    label: '+ New pipeline\u2026',
+  });
   const dialog = admin.getByRole('dialog');
   await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('source:m9');
-  const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.sources.map((s: { id: string }) => s.id)).toEqual(['m9']);
+  await expect(admin.getByRole('alert')).toHaveCount(0);
+  expect((await stored()).routes.map((r: { id: string }) => r.id)).toEqual(['r1']);
 });
 
 // A source removed and not yet saved still holds its id against a new source, because Add saves against the sources
