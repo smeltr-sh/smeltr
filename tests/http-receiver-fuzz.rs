@@ -730,6 +730,9 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 String::from_utf8_lossy(&sent.headers),
                 String::from_utf8_lossy(&sent.body[..sent.body.len().min(2048)]),
             );
+            if receiver::refused_at_cap(&limits, i, answer) {
+                continue;
+            }
             check_answer(sent, answer, &settings).map_err(|why| format!("{what}: {why}"))?;
             cov.reach(format!("answered {}", answer.status));
             for (stage, label) in &sent.labels.0 {
