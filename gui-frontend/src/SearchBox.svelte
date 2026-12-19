@@ -50,7 +50,8 @@
     invalid?: boolean;
     /** An item that stays at the list's bottom edge while the rest scroll under it. */
     pinned?: (item: T) => boolean;
-    /** The item the box holds now. It is highlighted while it is listed, so Enter keeps it. */
+    /** Whether `item` is the one the box holds now. The list highlights that item while it is listed, so Enter keeps it;
+     * when it is not listed, the first row is highlighted. */
     chosen?: (item: T) => boolean;
     /** Inside the box, ahead of the text: what already narrows the search. */
     before?: Snippet;
