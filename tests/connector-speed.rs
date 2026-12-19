@@ -1178,8 +1178,8 @@ fn timed(
 /// Reads what `decl` seeded and delivers it to a sink on this host. `raw` says each record holds its line in `_raw`.
 fn time_source(run: &str, decl: Value, rows: u64, raw: bool, case: &Case, cores: &Cores) -> Ran<Measured> {
     let sink = Sink::start();
-    let worker = Smeltr::start(run, cores);
     let pipeline = pipeline(raw, rows);
+    let worker = Smeltr::start(run, cores);
     worker.deploy(
         decl,
         json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
@@ -1200,9 +1200,8 @@ fn time_source(run: &str, decl: Value, rows: u64, raw: bool, case: &Case, cores:
 const FILE_SENDERS: usize = 1024;
 
 /// Sends the corpus to `feed`, a receiver on this host, over and over, and writes it to `decl` through a pipeline of
-/// `steps`. A destination that
-/// answers rows only when it commits its files is timed from one commit to a later one, so the clock spans whole
-/// intervals: timed from a request, it would count the wait for a commit.
+/// `steps`. A destination that answers rows only when it commits its files is timed from one commit to a later one, so
+/// the clock spans whole intervals: timed from a request, it would count the wait for a commit.
 fn time_destination(
     run: &str,
     decl: Value,
@@ -1252,9 +1251,9 @@ fn time_receiver(
 ) -> Ran<Measured> {
     let sink = Sink::start();
     let port = free_port();
-    let worker = Smeltr::start(run, cores);
     // A syslog record is the whole message, not a line in `_raw`.
     let pipeline = pipeline(matches!(sending, Sending::Requests(_)), rows);
+    let worker = Smeltr::start(run, cores);
     worker.deploy(
         declare(port),
         json!({"id": "out", "type": "http", "url": format!("http://127.0.0.1:{}/", sink.port)}),
