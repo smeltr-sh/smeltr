@@ -5880,6 +5880,75 @@ test("A10: a source and a pipeline are filed under a new folder, bands list by n
   await expect(admin.getByRole('button', { name: 'Folder…' })).toHaveCount(0);
 });
 
+// A10, folders by dragging: a row held until it is picked up and dropped on a band is filed there, as Folder… files it.
+test("A10: a row dragged onto a band is filed there, and shared/'s bands take none", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const metrics = (id: string, folder?: string) => ({
+    id,
+    type: 'metrics',
+    bucketSeconds: 10,
+    ...(folder ? { folder } : {}),
+  });
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [metrics('m-lon', 'emea'), metrics('m-syd')],
+  });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, {
+    id: 'tidy',
+    name: 'tidy',
+    folder: 'cleanup',
+    steps: [],
+  });
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/fw${ON}`, {
+    id: 'fw',
+    name: 'fw',
+    folder: 'net',
+    steps: [],
+  });
+  await api.put(`/api/areas/west/pipelines/dns${ON}`, { id: 'dns', name: 'dns', steps: [] });
+  const bandHead = (name: RegExp) => admin.getByRole('button', { name });
+  /** Holds `row` until it is picked up, then drags it over the band head `name`. */
+  const carry = async (row: string, name: RegExp) => {
+    const r = (await admin.locator('.collapsible.row', { hasText: row }).boundingBox())!;
+    await admin.mouse.move(r.x + r.width * 0.6, r.y + r.height / 2);
+    await admin.mouse.down();
+    await expect(admin.locator('.carried-chip')).toHaveText(row);
+    const b = (await bandHead(name).boundingBox())!;
+    await admin.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 8 });
+  };
+  const folderOf = async (kind: 'sources' | 'pipelines', id: string, area = 'shared') =>
+    (await api.get(`/api/areas/${area}${ON}`)).config[kind].find((o: { id: string }) => o.id === id)
+      .folder;
+
+  // Routes: m-syd dropped on emea is filed there, and saved only with the page.
+  await goto(admin, leader, '#/build/routes');
+  await carry('m-syd', /^emea \d+$/);
+  await expect(admin.locator('.band.drop-here')).toHaveText('emea 1');
+  await admin.mouse.up();
+  await expect(admin.locator('.carried-chip')).toHaveCount(0);
+  await expect(admin.locator('span.band')).toHaveText(['emea 2']);
+  expect(await folderOf('sources', 'm-syd')).toBeUndefined();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(() => folderOf('sources', 'm-syd')).toBe('emea');
+
+  // Pipelines in west: a shared/ band is no place to drop.
+  await goto(admin, leader, '#/build/pipelines');
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await admin.reload();
+  await carry('dns', /shared\/cleanup \d+$/);
+  await expect(admin.locator('.band.drop-here')).toHaveCount(0);
+  await admin.mouse.up();
+  await expect(admin.locator('span.band')).toHaveText(['net 1', 'no folder 1', 'shared/cleanup 1']);
+  // A drop on "no folder" takes fw out of its folder, saved at once.
+  await carry('fw', /^no folder \d+$/);
+  await admin.mouse.up();
+  await expect(admin.locator('span.band')).toHaveText(['no folder 2', 'shared/cleanup 1']);
+  await expect.poll(() => folderOf('pipelines', 'fw', 'west')).toBeUndefined();
+});
+
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
 // source a file sets to trace shows the debug it reads.
 test('A10: a logs source never offers trace, and one set to trace shows debug', async ({

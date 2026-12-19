@@ -17,10 +17,10 @@
   import { editable } from './access';
   import TypeCatalog, { type CatalogType } from './TypeCatalog.svelte';
   import { STEP_GLYPHS } from './stepGlyphs';
-  import { glideTo, lessMotion } from './glide';
-  import { scale } from 'svelte/transition';
+  import { glideTo } from './glide';
   import { stepMoves } from './stepMoves.svelte';
   import StepGlyph from './StepGlyph.svelte';
+  import CarriedChip from './CarriedChip.svelte';
 
   let {
     steps,
@@ -176,15 +176,10 @@
   <div class="visually-hidden" aria-live="polite">{moves.said}</div>
 {/if}
 {#if outermost && moves.dragging}
-  <div
-    class="carried-chip"
-    in:scale={{ start: 0.9, duration: lessMotion() ? 0 : 150 }}
-    style:left="{moves.at.x + 12}px"
-    style:top="{moves.at.y + 12}px"
-  >
+  <CarriedChip at={moves.at}>
     <StepGlyph type={moves.dragging.type} />
     <span class="ellipsis">{stepSummary(moves.dragging, pipelineNames)}</span>
-  </div>
+  </CarriedChip>
 {/if}
 
 <Dialog open={addingAt !== null} title="add step" wide oncancel={() => (addingAt = null)}>
@@ -296,23 +291,6 @@
     .dragging .add-row {
       transition: none;
     }
-  }
-
-  /* The dragged step, beside the pointer. */
-  .carried-chip {
-    position: fixed;
-    z-index: 100;
-    pointer-events: none;
-    display: flex;
-    gap: 0.4rem;
-    align-items: center;
-    max-width: 20rem;
-    padding: 0.3rem 0.6rem;
-    background: var(--field);
-    border: 1px solid var(--accent);
-    border-radius: var(--radius);
-    box-shadow: 0 6px 18px oklch(0% 0 0 / 0.18);
-    font-size: var(--text-label);
   }
 
   .add-row button,
