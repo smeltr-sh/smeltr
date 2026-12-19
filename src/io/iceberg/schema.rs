@@ -6,8 +6,8 @@
 //!
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
-//! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`, as `parquet::narrows` says) is written as
-//! that type; an `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
+//! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`), or a string or bytes it holds as a `uuid`
+//! or a `fixed`, as `parquet::narrows` says, is written as that type; an `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
 //! column in the table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
