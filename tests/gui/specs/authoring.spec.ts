@@ -2103,6 +2103,35 @@ test('A4: a route preview runs a source renamed on the Routes page and not yet s
   expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
 });
 
+// A new pipeline is made from a capture of its route's source, and a capture reads sources as saved, so a source
+// renamed and not yet saved is saved on the way.
+test('A1: a new pipeline on a source renamed and not yet saved captures it under its new id', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
+  ]);
+  await api.put(`/api/areas/shared/routes${ON}`, [
+    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+  ]);
+  await goto(admin, leader, '#/build/routes');
+  await openSettings(admin, 'm1');
+  const id = admin.getByRole('textbox', { name: 'id', exact: true });
+  await id.fill('m9');
+  await id.press('Tab');
+  await pick(admin.getByRole('combobox', { name: 'pipeline' }), { label: '+ New pipeline\u2026' });
+  const dialog = admin.getByRole('dialog');
+  await expect(dialog.getByRole('combobox', { name: /^Capture target/ })).toHaveValue('source:m9');
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.sources.map((s: { id: string }) => s.id)).toEqual(['m9']);
+});
+
 // A source removed and not yet saved still holds its id against a new source, because Add saves against the sources
 // as last saved.
 test('A1: a source added on Routes cannot take the id of one removed and not yet saved', async ({
