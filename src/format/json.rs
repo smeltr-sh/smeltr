@@ -750,47 +750,37 @@ fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
     let mut clean = 0; // start of the run of bytes that need no escape
     let mut i = 0;
     while i < s.len() {
-        // Eight bytes at a time while none of them is a quote, a backslash or a control character: most of a
-        // document is such runs, and one word test settles eight bytes.
+        // Eight bytes at a time. A word with no byte to escape is written whole. In a word with one, the lowest flagged
+        // byte is the first byte to escape, so writing resumes there.
         if i + 8 <= s.len() {
-            let word = u64::from_le_bytes(s[i..i + 8].try_into().expect("eight bytes"));
-            if !has_byte_needing_escape(word) {
+            let flagged = needing_escape(u64::from_le_bytes(s[i..i + 8].try_into().expect("eight bytes")));
+            if flagged == 0 {
                 i += 8;
                 continue;
             }
+            i += (flagged.trailing_zeros() / 8) as usize;
         }
         let b = s[i];
-        let escaped = match short_escape(b) {
-            Some(byte) => [b'\\', byte],
+        match short_escape(b) {
+            Some(byte) => {
+                out.extend_from_slice(&s[clean..i]);
+                out.extend_from_slice(&[b'\\', byte]);
+            }
             None if b < 0x20 => {
                 out.extend_from_slice(&s[clean..i]);
                 write!(out, "\\u{b:04x}").unwrap();
-                i += 1;
-                clean = i;
-                continue;
             }
             None => {
                 i += 1;
                 continue;
             }
-        };
-        out.extend_from_slice(&s[clean..i]);
-        out.extend_from_slice(&escaped);
+        }
         i += 1;
         clean = i;
     }
     out.extend_from_slice(&s[clean..]);
 }
 
-/// Whether any byte of `word` is `"`, `\` or below 0x20. The classic word-at-a-time test: a byte equal to `x` is
-/// found as a zero in `word ^ x`, and a zero byte in `v` sets the top bit of that byte in
-/// `(v - 0x01..) & !v & 0x80..`; a byte below 0x20 sets the top bit of `(v - 0x20..)` where `v`'s own top bit is clear.
-///
-/// The error is one-sided, which is what makes it safe to skip eight bytes on a `false`. A borrow out of one byte can
-/// light the byte above it, so the answer is sometimes yes where it should be no, and that costs one skipped fast
-/// path. It is never no where it should be yes: a byte needing an escape sets its own high bit in the mask, and the
-/// below-0x20 test holds for any constant up to 0x80.
-#[inline(always)]
 /// Whether no row of `v` holds a byte JSON escapes.
 pub(crate) fn needs_no_escape(v: &VarLen) -> bool {
     let (Some(first), Some(last)) = (v.offsets.first(), v.offsets.last()) else {
@@ -798,16 +788,26 @@ pub(crate) fn needs_no_escape(v: &VarLen) -> bool {
     };
     let bytes = &v.data[*first as usize..*last as usize];
     let (words, rest) = bytes.as_chunks::<8>();
-    let clean = words.iter().all(|w| !has_byte_needing_escape(u64::from_le_bytes(*w)));
+    let clean = words.iter().all(|w| needing_escape(u64::from_le_bytes(*w)) == 0);
     clean && rest.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
 }
 
-fn has_byte_needing_escape(word: u64) -> bool {
+/// Returns the top bit of each byte of `word` that is `"`, `\` or below 0x20, and, when a borrow reaches it, of a byte
+/// above such a byte, as a false positive. The classic word-at-a-time test: a byte equal to `x` is found as a zero in
+/// `word ^ x`, and a zero byte in `v` sets the top bit of that byte in `(v - 0x01..) & !v & 0x80..`; a byte below 0x20
+/// sets the top bit of `(v - 0x20..)` when `v`'s own top bit is clear.
+///
+/// The error is one-sided, which is what makes it safe to skip eight bytes on `0`. A borrow out of one byte can light
+/// the byte above it, so a byte that needs no escape is sometimes flagged, but only above one that does: the lowest
+/// flagged byte always needs one. A byte needing an escape always sets its own top bit, and the test for bytes below
+/// `x` holds for any `x` up to 0x80, so 0x20 is safe.
+#[inline(always)]
+fn needing_escape(word: u64) -> u64 {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let has_zero = |v: u64| v.wrapping_sub(ONES) & !v & HIGHS != 0;
-    let below_space = word.wrapping_sub(0x2020_2020_2020_2020) & !word & HIGHS != 0;
-    below_space || has_zero(word ^ (ONES * u64::from(b'"'))) || has_zero(word ^ (ONES * u64::from(b'\\')))
+    let zeros = |v: u64| v.wrapping_sub(ONES) & !v & HIGHS;
+    let below_space = word.wrapping_sub(0x2020_2020_2020_2020) & !word & HIGHS;
+    below_space | zeros(word ^ (ONES * u64::from(b'"'))) | zeros(word ^ (ONES * u64::from(b'\\')))
 }
 
 // ---------------------------------------------------------------------------
@@ -829,6 +829,35 @@ mod tests {
     use crate::core::id::{SlotId, Slots};
     use crate::format::tag::Tag;
     use crate::plan::tree::{self, Node};
+
+    /// The escaper writes what escaping one byte at a time writes, for any bytes, wherever in a word the bytes to
+    /// escape fall.
+    #[test]
+    fn escaping_a_word_at_a_time_writes_what_a_byte_at_a_time_writes() {
+        let one_at_a_time = |s: &[u8]| {
+            let mut out = Vec::new();
+            for &b in s {
+                match short_escape(b) {
+                    Some(byte) => out.extend_from_slice(&[b'\\', byte]),
+                    None if b < 0x20 => write!(out, "\\u{b:04x}").unwrap(),
+                    None => out.push(b),
+                }
+            }
+            out
+        };
+        crate::fuzz::run(0..20_000, |seed| {
+            let mut rng = crate::fuzz::Rng::seeded(seed);
+            let s: Vec<u8> = (0..rng.below(40))
+                .map(|_| *rng.pick(b"ab \"\\\n\x01\x1f\x7f\xc3\xa9"))
+                .collect();
+            let mut out = Vec::new();
+            write_json_chars(&s, &mut out);
+            match out == one_at_a_time(&s) {
+                true => Ok(()),
+                false => Err(format!("{s:?} wrote {:?}", String::from_utf8_lossy(&out))),
+            }
+        });
+    }
 
     /// `json_string_len` is the length `write_json_string` writes, for every ASCII byte and one non-ASCII character.
     #[test]

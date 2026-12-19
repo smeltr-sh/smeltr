@@ -138,8 +138,8 @@
   type Row = { item: T; i: number };
   const order: Row[] = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    // A chip whose type has gone, or whose chips are hidden, would hide every row with no way back.
-    const wanted = showType && types.some(([t]) => t === chip) ? chip : null;
+    // A remembered chip whose type is no longer in the list is ignored: it would hide every row with no way back.
+    const wanted = types.some(([t]) => t === chip) ? chip : null;
     void [sort.key, sort.dir, items, items.length, shared.length, narrowing.ids];
     return untrack(() => {
       const rows: Row[] = [
@@ -158,11 +158,10 @@
     });
   });
 
-  const showType = $derived(types.length > 1);
   const template = $derived(
     [
       'minmax(10rem, 1.2fr)',
-      ...(showType ? ['8rem'] : []),
+      ...(typeOf ? ['8rem'] : []),
       ...columns.map((c) => c.width ?? 'minmax(6rem, 1fr)'),
     ].join(' '),
   );
@@ -219,7 +218,7 @@
     placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
     label="Search {noun}s"
   />
-  {#if showType}
+  {#if typeOf}
     <Chips
       items={types.map(([type, n]) => ({ key: type, label: label(type), count: n }))}
       bind:value={chip}
@@ -249,7 +248,7 @@
       <div>
         <SortButton {sort} key={ID}>{idLabel}</SortButton>
       </div>
-      {#if showType}
+      {#if typeOf}
         <div>
           <SortButton {sort} key={TYPE}>type</SortButton>
         </div>
@@ -267,7 +266,7 @@
           <span class="cell id ellipsis">
             {#if i < 0}<span class="shared-dot" title="from shared/"></span>{/if}{id}
           </span>
-          {#if showType && typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
+          {#if typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
           {#each columns as c (c.key)}
             <span class="cell ellipsis">{c.text?.(item) ?? c.value(item) ?? ''}</span>
           {/each}
