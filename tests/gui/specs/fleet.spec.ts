@@ -590,8 +590,8 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   await panel.getByRole('button', { name: 'Remove metric smeltr_rows_polled_total' }).click();
   await expect(admin).not.toHaveURL(/metric=smeltr_rows_polled_total/);
 
-  // A ratio reads as a percent of each worker's own limit, and a ratio counter's rate is one too, not one per
-  // second. In totals it adds up seconds spent at the whole limit.
+  // A ratio reads as a percent of each worker's own limit, and a ratio counter's rate is one too, not an amount
+  // per second. In totals it adds up seconds spent at the whole limit.
   await goto(
     admin,
     leader,

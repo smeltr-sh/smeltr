@@ -339,7 +339,8 @@
       ? Math.round(value).toLocaleString()
       : value.toFixed(2);
   }
-  /** A counter's rate in unit `u`. A ratio counter's rate is a fraction, not an amount per second. */
+  /** A counter's rate in unit `u`. A ratio counter's rate is a fraction, shown as a percent, not an amount per
+   * second. */
   const rateIn = (u: string, v: number) => (u === 'ratio' ? percent(v) : `${amountIn(u, v)}/s`);
   /** A counter's total in unit `u`. A ratio counter adds up seconds spent at the whole limit. */
   const totalIn = (u: string, v: number) => amountIn(u === 'ratio' ? 'seconds' : u, v);
