@@ -286,8 +286,8 @@
         <tr><th scope="row"><code>array&lt;T&gt;</code></th><td><code>array</code></td></tr>
         <tr
           ><th scope="row"><code>{'{name: T, ...}'}</code></th><td
-            ><code>struct</code>; an open object's other keys go in a <code>string</code> column
-            named <code>rest</code></td
+            ><code>struct</code>; an open object's other keys go in a column named
+            <code>rest</code>, a map of strings in a new table</td
           ></tr
         >
       </tbody>
