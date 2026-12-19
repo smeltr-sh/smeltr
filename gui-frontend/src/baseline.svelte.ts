@@ -17,8 +17,10 @@ export class Baseline<T> {
   saved = $state('');
   /** What `text` renders of the form now. */
   text = $derived.by(() => this.#text());
-  /** Whether the form is dirty: never while loading or after a failed load. */
-  isDirty = $derived.by(() => !this.loading && !this.loadFailed && this.text !== this.saved);
+  /** Whether a value is on the form: false while loading and after a failed load. */
+  loaded = $derived(!this.loading && !this.loadFailed);
+  /** Whether the form's text differs from the saved value: false until loaded. */
+  isDirty = $derived.by(() => this.loaded && this.text !== this.saved);
 
   /** `show` puts a value on the form; `text` renders the form as it would be saved. */
   constructor(show: (value: T) => void, text: () => string) {

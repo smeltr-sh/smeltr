@@ -97,7 +97,7 @@ export class SectionEditor<T> extends Baseline<T> {
     let pending: (() => void) | null = null;
     $effect(() => {
       pending = null;
-      if (this.loading || this.loadFailed || this.moved) return;
+      if (!this.loaded || this.moved) return;
       const held = opts.held;
       if (!held) {
         hold(file, { value: this.text, baseline: this.saved, readAtCommit: this.readAtCommit });

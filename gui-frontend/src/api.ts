@@ -2956,6 +2956,7 @@ export type WarningCondition =
   | 'workerNotDeployingItsTarget'
   | 'workerOnAnotherBuild'
   | 'workerMemoryHigh'
+  | 'workerCpuHigh'
   | 'authorityExpiring'
   | 'authorityAging'
   | 'enrollmentCodeNamesOutgoingAuthority'
@@ -3060,6 +3061,8 @@ export function conditionLabel(condition: WarningCondition): string {
       return 'On another build';
     case 'workerMemoryHigh':
       return 'Memory near its limit';
+    case 'workerCpuHigh':
+      return 'CPU near its limit';
     case 'authorityExpiring':
       return 'Authority expiring';
     case 'authorityAging':
