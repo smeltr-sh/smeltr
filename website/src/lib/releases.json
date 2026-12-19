@@ -37,7 +37,7 @@
           },
           {
             "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. `shared/`'s pipelines are listed among the group's own, and a `shared/` pipeline's name opens it in `shared/`. Before, `shared/`'s pipelines were listed under a heading of their own, and the list had no search.",
-            "prs": []
+            "prs": [1595]
           }
         ]
       },
