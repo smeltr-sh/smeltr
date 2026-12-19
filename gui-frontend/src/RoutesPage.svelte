@@ -181,13 +181,11 @@
    * merely draws on. */
   let sourceIds = $derived([...sources, ...sharedSources].map((s) => s.id));
   const sourceOf = (id: string) => [...sources, ...sharedSources].find((s) => s.id === id);
-  /** The rows of this group: its own sources, then every other source that a route of this group or of `shared/`
-   * reads, whether a `shared/` source or one nothing declares, so every route the group runs shows under its source. */
+  /** The rows of this group: its own sources, then the `shared/` sources, then any source that a route of this group
+   * or of `shared/` reads and nothing declares, so every route the group runs shows under its source. */
   let rows = $derived([
-    ...new Set([...sources.map((s) => s.id), ...[...routes, ...sharedRoutes].map((r) => r.source)]),
+    ...new Set([...sourceIds, ...[...routes, ...sharedRoutes].map((r) => r.source)]),
   ]);
-  /** The `shared/` sources that no route reads, whether the route is the group's or `shared/`'s. */
-  let sharedRows = $derived(sharedSources.map((s) => s.id).filter((id) => !rows.includes(id)));
   let bundled = $derived(
     bundleRoutes({ routes, pipelines: loadedConfig?.pipelines ?? [] }, shared),
   );
@@ -605,7 +603,6 @@
     {:else}
       <ObjectList
         items={rows}
-        shared={sharedRows}
         noun="source"
         idLabel="source"
         idOf={(source) => source || CHOOSE.source}

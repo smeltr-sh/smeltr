@@ -164,6 +164,33 @@ describe('DemoLeader', () => {
     ]);
   });
 
+  it('saves sources, routes and the manifest in one commit, and marks each file touched', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
+    const leader = demoLeader(recording(), () => RECORDED);
+    const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
+    const routes = [{ id: 'r', source: 'syslog', pipeline: 'p', destinations: ['d'] }];
+    const exceptions = { categories: { math: 'drop' } };
+    const saved = await leader.answer(
+      'PUT',
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources, routes, manifest: { exceptions } }),
+    );
+    const commit = (saved.body as { commit: string }).commit;
+    const mine = await leader.answer('GET', at('/api/areas/network?branch=mine'), null);
+    expect(mine.body).toMatchObject({ commit, config: { sources, routes, exceptions } });
+    const branches = await leader.answer('GET', at('/api/branches'), null);
+    expect((branches.body as { branches: unknown[] }).branches).toMatchObject([
+      {
+        commits: 1,
+        touches: [
+          'groups/network/sources.json',
+          'groups/network/routes.json',
+          'groups/network/system.json',
+        ],
+      },
+    ]);
+  });
+
   it('ends a capture once it holds what it asked for', async () => {
     let now = RECORDED;
     const leader = demoLeader(recording(), () => now);

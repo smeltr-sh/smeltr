@@ -763,7 +763,7 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   api,
 }) => {
   const metrics = (id: string) => ({ id, type: 'metrics', bucketSeconds: 10 });
-  await api.put(`/api/areas/shared/sources${ON}`, [metrics('m1'), metrics('m2')]);
+  await api.put(`/api/areas/shared/sources${ON}`, [metrics('m1'), metrics('m2'), metrics('m3')]);
   for (const id of ['p', 'q'])
     await api.put(`/api/areas/shared/pipelines/${id}${ON}`, { id, name: id, steps: [] });
   await api.put(`/api/areas/shared/destinations${ON}`, [
@@ -798,6 +798,15 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   await openRowMenu(admin, 'More actions for m2');
   await expect(admin.getByRole('button', { name: 'Edit in shared/', exact: true })).toBeVisible();
   await expect(admin.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(0);
+  await admin.keyboard.press('Escape');
+
+  // m3 has no route yet: its row opens, and its first route is west's own.
+  await admin.getByRole('button', { name: /^m3/ }).first().click();
+  // m2's row stays open above, so the last `+ Add route` is m3's.
+  await admin.getByRole('button', { name: '+ Add route', exact: true }).last().click();
+  const m3 = admin.locator('.flow[data-source="m3"]');
+  await expect(m3).toHaveCount(1);
+  await expect(m3).not.toHaveAttribute('inert');
 });
 
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits
@@ -981,6 +990,8 @@ test("A1: a condition's suggestions show over the destinations below it", async 
   await api.put(`/api/areas/shared/routes${ON}`, [
     { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a', 'es-b'] }] },
   ]);
+  // Tall enough that the list opens down, over the pills, rather than above the box.
+  await admin.setViewportSize({ width: 1440, height: 1400 });
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -1169,7 +1180,7 @@ test('A1: a source with no route is routed from the map, its pipeline made from 
   await expect(admin).toHaveURL(/#\/build\/routes\?only=/);
   await expect(pipeline).toHaveValue('own-metrics-parse');
   // The route's raw JSON holds the unsaved route, and its Save comes back to the map as the page's does.
-  await admin.getByRole('button', { name: 'Edit JSON' }).click();
+  await admin.getByRole('button', { name: 'Edit routes JSON\u2026' }).click();
   await expect(admin.locator('textarea.json-editor')).toHaveValue(/"pipeline": "pipeline-/);
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
 

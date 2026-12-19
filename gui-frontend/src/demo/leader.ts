@@ -603,11 +603,11 @@ export class DemoLeader {
   }
 
   /** Commit `edit` to `scope` of `name` once the service says a save would take what it leaves, with the subject the
-   * leader's save of the same kind writes. */
+   * leader's save of the same kind writes. `paths` lists every file the edit changes. */
   private async write(
     name: string,
     scope: string,
-    path: string,
+    paths: string | string[],
     subject: string,
     edit: (bundle: Bundle, held: Held) => void,
   ): Promise<Answer> {
@@ -646,8 +646,10 @@ export class DemoLeader {
       commit: branch.commit,
       parent,
     });
-    const file = `${scope === SHARED ? SHARED : `groups/${scope}`}/${path}`;
-    if (!branch.touches.includes(file)) branch.touches.push(file);
+    for (const path of [paths].flat()) {
+      const file = `${scope === SHARED ? SHARED : `groups/${scope}`}/${path}`;
+      if (!branch.touches.includes(file)) branch.touches.push(file);
+    }
     this.save();
     return ok({ commit: branch.commit });
   }
@@ -853,6 +855,15 @@ export class DemoLeader {
       const items = json();
       return this.write(name, scope, file, `edit ${section}`, (b) => {
         b[section] = items;
+      });
+    }
+    if (method === 'PUT' && within === '/sources-and-routes') {
+      const { sources, routes, manifest } = json();
+      const files = ['sources.json', 'routes.json', ...(manifest ? ['system.json'] : [])];
+      return this.write(name, scope, files, 'edit sources and routes', (b) => {
+        b.sources = sources;
+        b.routes = routes;
+        if (manifest) b.exceptions = manifest.exceptions ?? undefined;
       });
     }
     const pipeline = within?.match(/^\/pipelines\/([^/]+)$/);
