@@ -4,6 +4,10 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 import SecretRefInput from './SecretRefInput.svelte';
 import type { SecretFormat } from './api';
 
+// happy-dom has no popovers; these empty stand-ins let the suggestion list open.
+HTMLElement.prototype.showPopover ??= function () {};
+HTMLElement.prototype.hidePopover ??= function () {};
+
 let administrator = false;
 let mayList = true;
 // Signed in as someone who may list secrets unless a test says not, and an administrator where one says so.
@@ -39,6 +43,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Opens the picker's list, as a person focusing it does, and gives its choices' text. */
+function shownChoices(): string[] {
+  document
+    .querySelector<HTMLInputElement>('[role="combobox"]')!
+    .dispatchEvent(new FocusEvent('focus'));
+  flushSync();
+  return [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent!.trim());
+}
+
 async function options(accepts: SecretFormat[], value?: string): Promise<string[]> {
   vi.stubGlobal(
     'fetch',
@@ -53,10 +66,9 @@ async function options(accepts: SecretFormat[], value?: string): Promise<string[
     target: document.body,
     props: { value, accepts, onchange: () => {} },
   });
-  await vi.waitFor(() => expect(document.querySelectorAll('option').length).toBeGreaterThan(2));
+  await vi.waitFor(() => expect(shownChoices().length).toBeGreaterThan(2));
   await tick();
-  flushSync();
-  return [...document.querySelectorAll('option')].map((o) => o.textContent!.trim());
+  return shownChoices();
 }
 
 // A field that takes text is not offered a key, and a key field is not offered a password. A value whose shape the
@@ -104,11 +116,13 @@ it('offers none of the catalog to someone who may not list it', async () => {
     target: document.body,
     props: { value: undefined, accepts: ['text'], onchange: () => {} },
   });
-  await vi.waitFor(() =>
-    expect([...document.querySelectorAll('option')].map((o) => o.textContent!.trim())).toEqual([
+  await vi.waitFor(() => {
+    const box = document.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    expect([box.disabled, box.placeholder]).toEqual([
+      true,
       'no secrets yet: an administrator adds them',
-    ]),
-  );
+    ]);
+  });
 });
 
 // A value added from a key field that holds text is stored, but the field is not pointed at it, and says why.
@@ -129,10 +143,10 @@ it('picks a new secret only where the field takes its value', async () => {
     target: document.body,
     props: { value: undefined, accepts: ['private-key'], onchange: (v) => picked.push(v) },
   });
-  await vi.waitFor(() => expect(document.querySelectorAll('option').length).toBeGreaterThan(2));
-  const select = document.querySelector('select')!;
-  select.value = [...select.options].find((o) => o.textContent!.includes('New secret'))!.value;
-  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() => expect(shownChoices().length).toBeGreaterThan(2));
+  [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+    .find((o) => o.textContent!.includes('New secret'))!
+    .click();
   flushSync();
   const type = (input: HTMLInputElement, text: string) => {
     input.value = text;

@@ -746,7 +746,7 @@
         }
       },
       skip: skipButtons
-        ? (e) => e.target instanceof Element && !!e.target.closest('button, select, input')
+        ? (e) => e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')
         : undefined,
     };
   }
@@ -767,7 +767,7 @@
         readOnly ||
         !onorderroute ||
         routes.length < 2 ||
-        (e.target instanceof Element && !!e.target.closest('button, select, input')),
+        (e.target instanceof Element && !!e.target.closest('button, input, .pick-or-new')),
     };
   }
 
@@ -806,6 +806,7 @@
   <div class="box node-src" data-node="src">
     <PickOrNew
       label="from source"
+      mono
       value={source}
       choices={sourceIds}
       choiceLabel={label}
@@ -850,6 +851,7 @@
     <!-- A new pipeline starts on a capture of the route's source, so it waits for one. -->
     <PickOrNew
       label="pipeline"
+      mono
       value={route.pipeline}
       choices={pipelineIds}
       choiceLabel={pipelineLabel}
@@ -967,6 +969,7 @@
       {/if}
       <PickOrNew
         label="destination"
+        mono
         value={dest}
         choices={destinationIds.includes(dest) ? destinationIds : [dest, ...destinationIds]}
         newLabel={'+ New destination…'}
@@ -1410,9 +1413,10 @@
   .flowwrap {
     overflow-x: auto;
   }
-  /* A field's suggestions hang below the card, so the card stops clipping while one is being typed in. Only a
-     field: a pressed button takes focus too, and the card scrolled back under the pointer moves the release off it. */
-  .flowwrap:has(:global(:is(input, textarea):focus)) {
+  /* A condition's suggestions hang below the card, so the card stops clipping while a condition is being typed. Only a
+     condition: a picker's list floats over the page and needs no room, and anything else that takes focus, such as a
+     pressed button, would scroll the card back under the pointer and move the release off it. */
+  .flowwrap:has(:global(.expr :is(input, textarea):focus)) {
     overflow: visible;
   }
   .flow {
@@ -1633,13 +1637,13 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .box :global(select),
-  .pill :global(select) {
+  .box :global(.pick-or-new),
+  .pill :global(.pick-or-new) {
     flex: 1 1 0;
-    min-width: 0;
-    font-family: var(--mono);
+  }
+  .box :global(.field),
+  .pill :global(.field) {
     font-size: var(--text-label);
-    padding: 4px 8px;
     border: none;
     background: transparent;
   }
