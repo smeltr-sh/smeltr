@@ -1123,7 +1123,7 @@ mod tests {
 
     /// A payload of `body`, sent as `content_type`.
     fn payload(body: &str, content_type: &str) -> SourceRecord {
-        let filed = vec![(hec::CONTENT_TYPE.into(), content_type.as_bytes().to_vec())];
+        let filed = vec![(hec::CONTENT_TYPE, content_type.as_bytes().to_vec())];
         let mut b = crate::io::RecordChunkBuilder::new(&[], body.len());
         b.push(&[body.as_bytes()], &[]);
         hec::with_filed(b.into_chunk(), &[std::sync::Arc::new(filed)])

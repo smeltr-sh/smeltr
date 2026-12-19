@@ -55,7 +55,7 @@ pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> Record
         filed.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice())
     }
     // Rows filed alike share one `Filed`, so each run of them is read once.
-    let runs = filed.chunk_by(|a, b| Arc::ptr_eq(a, b));
+    let runs = filed.chunk_by(Arc::ptr_eq);
     for (key, name, data_type) in &FILED_AS {
         if !runs.clone().any(|run| at(&run[0], key).is_some()) {
             continue;

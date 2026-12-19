@@ -1001,8 +1001,8 @@ fn cut(records: Cutter, remote: &str) -> Option<(ChunkRows, usize)> {
             framed
         }
         Cutter::Events(events) => {
-            let framed;
-            (framed, filed) = events.into_parts();
+            let (framed, under) = events.into_parts();
+            filed = under;
             framed
         }
         Cutter::Documents(documents) => {
