@@ -13,6 +13,7 @@
   import MetricsChart from './MetricsChart.svelte';
   import { TableSort } from './sort.svelte';
   import { byteUnit, bytes } from './bytes';
+  import { percent } from './focus';
   import RangePicker from './RangePicker.svelte';
   import { chartRange, rangeOfMinutes } from './map';
   import { clockTime } from './time';
@@ -332,14 +333,22 @@
   /** `value` in unit `u`, plain. */
   function amountIn(u: string, value: number): string {
     if (u === 'bytes') return bytes(value);
+    if (u === 'ratio') return percent(value);
     if (u === 'seconds') return `${value.toFixed(value < 10 ? 2 : 0)} s`;
     return value >= 100 || Number.isInteger(value)
       ? Math.round(value).toLocaleString()
       : value.toFixed(2);
   }
+  /** A counter's rate in unit `u`. A ratio counter's rate is a fraction, shown as a percent, not an amount per
+   * second. */
+  const rateIn = (u: string, v: number) => (u === 'ratio' ? percent(v) : `${amountIn(u, v)}/s`);
+  /** A counter's total in unit `u`. A ratio counter adds up seconds spent at the whole limit. */
+  const totalIn = (u: string, v: number) => amountIn(u === 'ratio' ? 'seconds' : u, v);
   /** The axis `series` are drawn against, in unit `u`: what a drawn value is divided by, what the axis is labelled,
    * and how a drawn value reads. */
   function axisOf(u: string, series: Drawn[]) {
+    // A ratio counter's rate is a fraction, but what it adds up to in a bar is seconds spent at the whole limit.
+    if (u === 'ratio' && answer?.counter && totals) u = 'seconds';
     const peak = Math.max(
       0,
       ...(totals
@@ -348,16 +357,22 @@
           )
         : series.flatMap((s) => s.points.map((v) => v ?? 0))),
     );
-    const scale = u === 'bytes' ? byteUnit(peak) : { unit: u === 'seconds' ? 's' : u, size: 1 };
-    const rated = answer?.counter && !totals;
+    // A ratio is drawn in percent, so its axis counts 0 to 100.
+    const scale =
+      u === 'bytes'
+        ? byteUnit(peak)
+        : u === 'ratio'
+          ? { unit: '%', size: 0.01 }
+          : { unit: u === 'seconds' ? 's' : u, size: 1 };
     return {
       size: scale.size,
-      label: !answer?.counter
-        ? scale.unit
-        : totals
-          ? `${scale.unit || 'count'} per ${barWord}`
-          : `${scale.unit || 'count'}/s`,
-      format: (v: number) => `${amountIn(u, v * scale.size)}${rated ? '/s' : ''}`,
+      label:
+        !answer?.counter || u === 'ratio'
+          ? scale.unit
+          : totals
+            ? `${scale.unit || 'count'} per ${barWord}`
+            : `${scale.unit || 'count'}/s`,
+      format: (v: number) => (answer?.counter && !totals ? rateIn : amountIn)(u, v * scale.size),
     };
   }
   let unit = $derived(unitOf(view.metrics[0]));
@@ -736,9 +751,9 @@
                     <span class="mono">{r.name || 'All'}</span></td
                   >
                   {#if answer.counter}
-                    <td class="num">{amountIn(r.u, r.total)}</td>
-                    <td class="num">{amountIn(r.u, r.average)}/s</td>
-                    <td class="num">{amountIn(r.u, r.highest)}/s</td>
+                    <td class="num">{totalIn(r.u, r.total)}</td>
+                    <td class="num">{rateIn(r.u, r.average)}</td>
+                    <td class="num">{rateIn(r.u, r.highest)}</td>
                   {:else}
                     <td class="num">{amountIn(r.u, r.now)}</td>
                     <td class="num">{amountIn(r.u, r.average)}</td>
@@ -749,7 +764,7 @@
             </tbody>
             {#if answer.counter && rows.length > 1 && charted.length === 1}
               <tfoot
-                ><tr><td>Total</td><td class="num">{amountIn(unit, sum)}</td><td></td><td></td></tr
+                ><tr><td>Total</td><td class="num">{totalIn(unit, sum)}</td><td></td><td></td></tr
                 ></tfoot
               >
             {/if}

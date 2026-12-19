@@ -147,5 +147,7 @@ describe('metricsView', () => {
     expect(unitOf('smeltr_bytes_polled_total')).toBe('bytes');
     expect(unitOf('smeltr_tick_poll_seconds_total')).toBe('seconds');
     expect(unitOf('smeltr_commits_total')).toBe('');
+    expect(unitOf('smeltr_worker_memory_usage_ratio')).toBe('ratio');
+    expect(unitOf('smeltr_worker_cpu_usage_ratio_total')).toBe('ratio');
   });
 });
