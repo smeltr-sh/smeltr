@@ -106,7 +106,7 @@ export const TASKS: Task[] = [
   {
     id: 'route',
     text: `Route ${UNROUTED} to its pipeline`,
-    hash: '#/build/routes',
+    hash: `#/build/routes?only=${UNROUTED}`,
     scope: GROUP,
     steps: [
       { on: '#/build/routes', at: guide('add-route') },

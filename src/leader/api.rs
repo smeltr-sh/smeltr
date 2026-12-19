@@ -95,7 +95,10 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         .route("/api/worker-groups/:id/hue", put(worker_groups::set_group_hue))
         // Not on `app` below with the rest of the config routes: saving a connector asks the certificate list whether
         // it holds the certificate named.
-        .route("/api/areas/:area/sources", put(config::put_sources))
+        .route(
+            "/api/areas/:area/sources-and-routes",
+            put(config::put_sources_and_routes),
+        )
         .route("/api/areas/:area/destinations", put(config::put_destinations))
         .route("/api/areas/:area/moves", post(moves::move_objects))
         .route("/api/areas/:area/preview/moves", post(moves::preview_move))
@@ -184,14 +187,12 @@ pub fn router(auth: gate::Auth, state: AppState, certificates: Option<Arc<certif
         )
         .route("/api/preview/certificate", post(config::describe_certificates))
         .route("/api/areas/:area/undo", post(config::undo))
-        .route("/api/areas/:area/routes", put(config::put_routes))
         .route("/api/areas/:area/grok-patterns", put(config::put_grok_patterns))
         .route("/api/areas/:area/schemas", put(config::put_schemas))
         .route("/api/areas/:area/preview/schema-import", post(preview::import_schema))
         .route("/api/preview/schema-read", post(schema::read))
         .route("/api/preview/schema-export", post(schema::export))
         .route("/api/preview/schema-standards", get(schema::standards))
-        .route("/api/areas/:area/manifest", put(config::put_manifest))
         .route("/api/areas/:area/pipelines", get(config::list_pipelines))
         .route(
             "/api/areas/:area/pipelines/:id",

@@ -260,9 +260,9 @@ test('approving a change where a group does not load asks twice, then deploys it
   leader,
 }) => {
   // The save lands, though the route names a pipeline nothing holds, so the default group does not load.
-  await api.put('/api/areas/shared/routes?branch=broken', [
-    { id: 'r1', source: 'nothing', pipeline: 'gone' },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=broken', {
+    routes: [{ id: 'r1', source: 'nothing', pipeline: 'gone' }],
+  });
   await api.openChange('broken', 'Route to gone');
 
   await admin.setViewportSize({ width: 1920, height: 1080 });
@@ -295,16 +295,18 @@ test('approving a change where two groups read one consumer group from different
     ['west', 'latest'],
   ]) {
     await api.post('/api/worker-groups?branch=starts', { id: group, name: group });
-    await api.put(`/api/areas/${group}/sources?branch=starts`, [
-      {
-        id: 'k',
-        type: 'kafka',
-        brokers: '127.0.0.1:9',
-        topics: ['t'],
-        groupId: 'g',
-        start: { type: start },
-      },
-    ]);
+    await api.put(`/api/areas/${group}/sources-and-routes?branch=starts`, {
+      sources: [
+        {
+          id: 'k',
+          type: 'kafka',
+          brokers: '127.0.0.1:9',
+          topics: ['t'],
+          groupId: 'g',
+          start: { type: start },
+        },
+      ],
+    });
   }
   await api.openChange('starts', 'Two starts');
 
@@ -827,14 +829,24 @@ test('a review and History name the first three objects a change touches, and a 
   await api.put(`${D}/schemas${on}`, [
     { id: 'audit', title: 'Audit', fields: [{ field: 'action', type: 'str' }] },
   ]);
-  await api.put(`${D}/sources${on}`, [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }]);
+  await api.put(`${D}/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`${D}/pipelines/logins${on}`, { id: 'logins', name: 'logins', steps: [] });
   await api.put(`${D}/destinations${on}`, [
     { id: 'search', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'logs' },
   ]);
-  await api.put(`${D}/routes${on}`, [
-    { id: 'r1', source: 'm1', condition: null, pipeline: 'logins', deliver: [{ to: ['search'] }] },
-  ]);
+  await api.put(`${D}/sources-and-routes${on}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'logins',
+        deliver: [{ to: ['search'] }],
+      },
+    ],
+  });
   await api.openChange('five-files', 'Touch five files');
 
   await goto(admin, leader, '#/changes/review/five-files');

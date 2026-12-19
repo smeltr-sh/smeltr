@@ -149,5 +149,7 @@ describe('metricsView', () => {
     expect(unitOf('smeltr_commits_total')).toBe('');
     expect(unitOf('smeltr_worker_memory_usage_ratio')).toBe('ratio');
     expect(unitOf('smeltr_worker_cpu_usage_ratio_total')).toBe('ratio');
+    expect(unitOf('smeltr_worker_cpu_seconds_total')).toBe('cores');
+    expect(unitOf('smeltr_worker_cpu_limit_cores')).toBe('cores');
   });
 });

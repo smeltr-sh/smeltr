@@ -34,13 +34,15 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
     steps: [{ type: 'call', id: 'common', pipeline: 'common' }],
   });
   await api.put(`${SHARED}/pipelines/other${ON}`, { id: 'other', name: 'Other', steps: [] });
-  await api.put(`${SHARED}/sources${ON}`, [{ id: 'fw', type: 'metrics', bucketSeconds: 10 }]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [{ id: 'fw', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`${SHARED}/destinations${ON}`, [
     { id: 'out', type: 'kafka', brokers: 'b:9092', defaultTopic: 'out' },
   ]);
-  await api.put(`${SHARED}/routes${ON}`, [
-    { id: 'fw-out', source: 'fw', pipeline: 'firewall', deliver: [{ to: ['out'] }] },
-  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    routes: [{ id: 'fw-out', source: 'fw', pipeline: 'firewall', deliver: [{ to: ['out'] }] }],
+  });
   await api.put(`${SHARED}/samples/lines${ON}`, {
     id: 'lines',
     name: 'lines',
@@ -61,7 +63,7 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
 
   await goto(admin, leader, '#/build/pipelines');
   await admin
-    .getByRole('row', { name: /Firewall/ })
+    .locator('.row', { hasText: 'Firewall' })
     .getByRole('button', { name: /^More actions for/ })
     .click();
   await admin.getByRole('button', { name: 'Export', exact: true }).click();
@@ -122,25 +124,27 @@ test('an export is imported, a taken id renamed and a secret matched to one here
     name: 'Firewall',
     steps: [{ type: 'call', id: 'common', pipeline: 'common' }],
   });
-  await api.put(`${SHARED}/sources${ON}`, [
-    {
-      id: 'fw',
-      type: 'kafka',
-      brokers: 'b:9092',
-      topics: ['fw'],
-      properties: { 'security.protocol': 'SASL_SSL' },
-      credentials: { 'sasl.password': 'FW_PASSWORD' },
-    },
-  ]);
-  await api.put(`${SHARED}/routes${ON}`, [
-    { id: 'fw-out', source: 'fw', pipeline: 'firewall', deliver: [] },
-  ]);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    sources: [
+      {
+        id: 'fw',
+        type: 'kafka',
+        brokers: 'b:9092',
+        topics: ['fw'],
+        properties: { 'security.protocol': 'SASL_SSL' },
+        credentials: { 'sasl.password': 'FW_PASSWORD' },
+      },
+    ],
+  });
+  await api.put(`${SHARED}/sources-and-routes${ON}`, {
+    routes: [{ id: 'fw-out', source: 'fw', pipeline: 'firewall', deliver: [] }],
+  });
   const zip = await admin.request.get(
     `${leader.url}${SHARED}/pipelines/firewall/export${ON}&routes=true`,
   );
   // What the importing leader holds instead: no firewall or its route and source, and a different common.
-  await api.put(`${SHARED}/routes${ON}`, []);
-  await api.put(`${SHARED}/sources${ON}`, []);
+  await api.put(`${SHARED}/sources-and-routes${ON}`, { routes: [] });
+  await api.put(`${SHARED}/sources-and-routes${ON}`, { sources: [] });
   await api.delete(`${SHARED}/pipelines/firewall${ON}`);
   await api.put(`${SHARED}/pipelines/common${ON}`, { id: 'common', name: 'Ours', steps: [] });
   await api.post('/api/secrets', { name: 'kafka-fw', custody: 'worker-local', description: '' });
@@ -172,7 +176,7 @@ test('an export is imported, a taken id renamed and a secret matched to one here
   await dialog.getByLabel('Match for FW_PASSWORD').selectOption('kafka-fw');
   await importButton.click();
   await expect(dialog).toBeHidden();
-  await expect(admin.getByRole('row', { name: /Firewall/ })).toBeVisible();
+  await expect(admin.locator('.row', { hasText: 'Firewall' }).first()).toBeVisible();
 
   const saved = await api.get(`${SHARED}${ON}`);
   const pipelines = saved.config.pipelines.map((p: { id: string }) => p.id).sort();

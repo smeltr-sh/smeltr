@@ -40,7 +40,12 @@ export class Validation {
    * refuses: its errors are about what was sent, not what is on screen. */
   #pending: (() => void)[] | null = null;
 
-  constructor(readonly section: string) {}
+  readonly #sections: string[];
+
+  /** `sections` are the files this page saves, whose errors it places. */
+  constructor(...sections: string[]) {
+    this.#sections = sections;
+  }
 
   /** Runs `request`, a save of this page's section, and puts what it refuses,
    * or what it broke when it landed, on the fields it names, focusing the first. */
@@ -55,7 +60,8 @@ export class Validation {
       if (this.#pending === pending) this.#pending = null;
     }
     if (res.ok && res.errors.length === 0) return res;
-    const ours = (e: ApiError): e is Placed => e.item?.section === this.section && e.field !== null;
+    const ours = (e: ApiError): e is Placed =>
+      this.#sections.includes(e.item?.section ?? '') && e.field !== null;
     this.placed = res.errors.filter(ours);
     this.answered++;
     for (const replay of pending) replay();
@@ -165,8 +171,8 @@ export class Validation {
 }
 
 /** Makes `validation` the one every field below the calling component reads. */
-export function provideValidation(section: string): Validation {
-  return setContext(VALIDATION, new Validation(section));
+export function provideValidation(...sections: string[]): Validation {
+  return setContext(VALIDATION, new Validation(...sections));
 }
 
 /** The item a field below belongs to, by a getter so a renamed id follows. */

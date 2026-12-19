@@ -147,8 +147,8 @@ describe('DemoLeader', () => {
     const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
     const saved = await leader.answer(
       'PUT',
-      at('/api/areas/network/sources?branch=mine'),
-      JSON.stringify(sources),
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: sources }),
     );
     expect(asked).toEqual(['http://service/validate']);
     const commit = (saved.body as { commit: string }).commit;
@@ -162,6 +162,50 @@ describe('DemoLeader', () => {
     expect((branches.body as { branches: unknown[] }).branches).toMatchObject([
       { name: 'mine', head: commit, commits: 1, touches: ['groups/network/sources.json'] },
     ]);
+  });
+
+  it('saves sources, routes and exceptions in one commit, and marks each file it changed', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
+    const leader = demoLeader(recording(), () => RECORDED);
+    const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
+    const routes = [{ id: 'r', source: 'syslog', pipeline: 'p', destinations: ['d'] }];
+    const exceptions = { categories: { math: 'drop' } };
+    const saved = await leader.answer(
+      'PUT',
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources, routes, exceptions }),
+    );
+    const commit = (saved.body as { commit: string }).commit;
+    const mine = await leader.answer('GET', at('/api/areas/network?branch=mine'), null);
+    expect(mine.body).toMatchObject({ commit, config: { sources, routes, exceptions } });
+    const branches = await leader.answer('GET', at('/api/branches'), null);
+    expect((branches.body as { branches: unknown[] }).branches).toMatchObject([
+      {
+        commits: 1,
+        touches: [
+          'groups/network/sources.json',
+          'groups/network/routes.json',
+          'groups/network/system.json',
+        ],
+      },
+    ]);
+  });
+
+  it('leaves a part left out of a save as it is, and marks only the files it changed', async () => {
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
+    const leader = demoLeader(recording(), () => RECORDED);
+    const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
+    const put = (body: object) =>
+      leader.answer(
+        'PUT',
+        at('/api/areas/network/sources-and-routes?branch=mine'),
+        JSON.stringify(body),
+      );
+    await put({ sources, exceptions: { categories: { math: 'drop' } } });
+    await put({ routes: [], exceptions: null });
+    const mine = await leader.answer('GET', at('/api/areas/network?branch=mine'), null);
+    const config = (mine.body as { config: Record<string, unknown> }).config;
+    expect([config.sources, config.routes, config.exceptions]).toEqual([sources, [], undefined]);
   });
 
   it('ends a capture once it holds what it asked for', async () => {
@@ -410,7 +454,11 @@ describe('DemoLeader', () => {
     r.moving['/api/map/measurements?branch=main'] = [{ commit: COMMIT, nodes: [{ id: 'fw' }] }];
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ ok: true, errors: [] })));
     const leader = demoLeader(r, () => RECORDED);
-    await leader.answer('PUT', at('/api/areas/network/sources?branch=mine'), '[]');
+    await leader.answer(
+      'PUT',
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      '{"sources":[]}',
+    );
     const m = await leader.answer('GET', at('/api/map/measurements?branch=mine'), null);
     const branches = await leader.answer('GET', at('/api/branches'), null);
     const head = (branches.body as { branches: { head: string }[] }).branches[0].head;
@@ -431,8 +479,8 @@ describe('DemoLeader', () => {
     const sources = [{ id: 'syslog', type: 'socketReceiver', framing: 'syslog', port: 5514 }];
     const saved = await leader.answer(
       'PUT',
-      at('/api/areas/network/sources?branch=mine'),
-      JSON.stringify(sources),
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: sources }),
     );
     const commit = (saved.body as { commit: string }).commit;
     const now = await leader.answer('GET', at(`/api/areas/network?branch=mine&at=${commit}`), null);
@@ -512,7 +560,11 @@ describe('DemoLeader', () => {
       return new Response(JSON.stringify({ ok: !errors.length, errors }));
     });
     const leader = demoLeader(recording(), () => RECORDED);
-    const saved = await leader.answer('PUT', at('/api/areas/shared/sources?branch=mine'), '[]');
+    const saved = await leader.answer(
+      'PUT',
+      at('/api/areas/shared/sources-and-routes?branch=mine'),
+      '{"sources":[]}',
+    );
     expect(saved.body).toMatchObject({
       ok: false,
       errors: [{ message: 'worker group "network": unknown source "fw"' }],
@@ -606,8 +658,8 @@ describe('DemoLeader', () => {
     const edited = [{ id: 'fw', type: 'kafka', topics: ['other'] }];
     await leader.answer(
       'PUT',
-      at('/api/areas/network/sources?branch=mine'),
-      JSON.stringify(edited),
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: edited }),
     );
     const undo = () =>
       leader.answer(
@@ -643,8 +695,8 @@ describe('DemoLeader', () => {
     const sources = [{ id: 'fw', type: 'kafka', topics: ['other'] }];
     await leader.answer(
       'PUT',
-      at('/api/areas/network/sources?branch=mine'),
-      JSON.stringify(sources),
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: sources }),
     );
     expect(message(await post('open', { title: ' ' }))).toBe(
       'a change needs a title: it is what the deploy commit is called',
@@ -782,8 +834,8 @@ describe('DemoLeader', () => {
     const sources = [{ id: 'fw', type: 'kafka', topics: ['other'] }];
     await leader.answer(
       'PUT',
-      at('/api/areas/network/sources?branch=mine'),
-      JSON.stringify(sources),
+      at('/api/areas/network/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: sources }),
     );
     asked.length = 0;
     await leader.answer(
@@ -824,8 +876,8 @@ describe('DemoLeader', () => {
     const put = (topic: string) =>
       leader.answer(
         'PUT',
-        at('/api/areas/network/sources?branch=mine'),
-        JSON.stringify([{ id: 'fw', type: 'kafka', topics: [topic] }]),
+        at('/api/areas/network/sources-and-routes?branch=mine'),
+        JSON.stringify({ sources: [{ id: 'fw', type: 'kafka', topics: [topic] }] }),
       );
     await put('first');
     await put('second');
@@ -866,14 +918,14 @@ describe('DemoLeader', () => {
     const put = (topic: string) =>
       leader.answer(
         'PUT',
-        at('/api/areas/network/sources?branch=mine'),
-        JSON.stringify([{ id: 'fw', type: 'kafka', topics: [topic] }]),
+        at('/api/areas/network/sources-and-routes?branch=mine'),
+        JSON.stringify({ sources: [{ id: 'fw', type: 'kafka', topics: [topic] }] }),
       );
     await put('first');
     await leader.answer(
       'PUT',
-      at('/api/areas/shared/sources?branch=mine'),
-      JSON.stringify([{ id: 'all', type: 'kafka', topics: ['all'] }]),
+      at('/api/areas/shared/sources-and-routes?branch=mine'),
+      JSON.stringify({ sources: [{ id: 'all', type: 'kafka', topics: ['all'] }] }),
     );
     await put('third');
     const saved = JSON.parse([...kept.values()].at(-1)!) as {

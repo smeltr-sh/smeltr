@@ -3,7 +3,7 @@
 import { test, expect, goto } from '../fleet';
 import type { Page } from '@playwright/test';
 import { openRowMenu } from '../moves/admin';
-import { pill, pillDests } from '../moves/routes';
+import { openSettings, pill, pillDests } from '../moves/routes';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -105,16 +105,18 @@ test('a route a save broke is marked on its condition, which the error bar opens
   leader,
 }) => {
   const on = '?branch=work';
-  await api.put(`/api/areas/shared/sources${on}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${on}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${on}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
   ]);
-  await api.put(`/api/areas/shared/routes${on}`, [
-    { id: 'r1', source: 'm1', condition: 'true', pipeline: 'p', deliver: [{ to: ['es-a'] }] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    routes: [
+      { id: 'r1', source: 'm1', condition: 'true', pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+    ],
+  });
 
   await goto(admin, leader, '#/build/routes');
   const head = admin.getByRole('button', { name: /^m1/ }).first();
@@ -149,13 +151,13 @@ test('a parse error underlines only the text the parser stopped at', async ({
   leader,
 }) => {
   const on = '?branch=work';
-  await api.put(`/api/areas/shared/sources${on}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${on}`, { id: 'p', name: 'p', steps: [] });
-  await api.put(`/api/areas/shared/routes${on}`, [
-    { id: 'r1', source: 'm1', condition: 'true', pipeline: 'p', deliver: [] },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    routes: [{ id: 'r1', source: 'm1', condition: 'true', pipeline: 'p', deliver: [] }],
+  });
 
   await goto(admin, leader, '#/build/routes');
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -173,23 +175,25 @@ test('a refused delivery condition keeps its mark on its own rule as the rules c
   leader,
 }) => {
   const on = '?branch=work';
-  await api.put(`/api/areas/shared/sources${on}`, [
-    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    sources: [{ id: 'm1', type: 'metrics', bucketSeconds: 10 }],
+  });
   await api.put(`/api/areas/shared/pipelines/p${on}`, { id: 'p', name: 'p', steps: [] });
   await api.put(`/api/areas/shared/destinations${on}`, [
     { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
-  await api.put(`/api/areas/shared/routes${on}`, [
-    {
-      id: 'r1',
-      source: 'm1',
-      condition: null,
-      pipeline: 'p',
-      deliver: [{ when: 'true', to: ['es-a'] }, { to: ['es-b'] }],
-    },
-  ]);
+  await api.put(`/api/areas/shared/sources-and-routes${on}`, {
+    routes: [
+      {
+        id: 'r1',
+        source: 'm1',
+        condition: null,
+        pipeline: 'p',
+        deliver: [{ when: 'true', to: ['es-a'] }, { to: ['es-b'] }],
+      },
+    ],
+  });
 
   await goto(admin, leader, '#/build/routes');
   await admin.getByRole('button', { name: /^m1/ }).first().click();
@@ -217,11 +221,11 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
   api,
   leader,
 }) => {
-  await api.put('/api/areas/shared/sources?branch=work', [
-    { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
-  ]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [{ id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } }],
+  });
   await goto(admin, leader, '#/build/sources');
-  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  await openSettings(admin, 'hook');
   const advanced = admin.getByRole('button', { name: /^Advanced\b/ });
   await advanced.click();
   const encoding = admin.getByRole('textbox', { name: 'encoding', exact: true });
@@ -304,7 +308,9 @@ test('a move the leader cannot preview says why in place of its rows', async ({
   leader,
 }) => {
   await api.post('/api/worker-groups?branch=work', { id: 'west', name: 'west', hue: null });
-  await api.put('/api/areas/shared/sources?branch=work', [{ id: 'orders', type: 'logs' }]);
+  await api.put('/api/areas/shared/sources-and-routes?branch=work', {
+    sources: [{ id: 'orders', type: 'logs' }],
+  });
   // The first preview is refused; the next never gets an answer.
   let previews = 0;
   await admin.route('**/api/areas/shared/preview/moves*', (r) =>

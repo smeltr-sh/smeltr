@@ -45,8 +45,8 @@
     source="event-hubs-source-form"
     height={2100}
     crop={{ x: 608, y: 272, width: 1664, height: 1556 }}
-    alt="The Azure Event Hubs form on the Sources page: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
-    caption="The same source in the Sources page's add dialog, before you pick a connection string."
+    alt="The Azure Event Hubs form in the add source dialog: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
+    caption="The same source in the add source dialog, before you pick a connection string."
   />
 
   <h2 id="before-you-start">Before you start</h2>

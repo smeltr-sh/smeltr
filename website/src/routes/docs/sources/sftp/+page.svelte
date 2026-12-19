@@ -46,8 +46,8 @@
     source="sftp-source-form"
     height={3000}
     crop={{ x: 608, y: 392, width: 1664, height: 2216 }}
-    alt="The SFTP form on the Sources page: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
-    caption="The same source in the Sources page's add dialog, before you pick its private key."
+    alt="The SFTP form in the add source dialog: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
+    caption="The same source in the add source dialog, before you pick its private key."
   />
 
   <h2 id="before-you-start">Before you start</h2>
@@ -224,7 +224,7 @@
     the file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
   </p>
   <p>
-    On the Sources page, the <strong>worker</strong> column names the worker holding the source, and
+    On the Routes page, the <strong>worker</strong> column names the worker holding the source, and
     with <code>keep</code> how many files its ledger holds.
   </p>
 

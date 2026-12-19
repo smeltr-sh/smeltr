@@ -70,8 +70,8 @@ job = attributes["job"] as str;`;
     source="prometheus-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
-    alt="The Prometheus receiver form on the Sources page: id prometheus, port 9090, no tokens yet."
-    caption="The same source in the Sources page's add dialog, before you add its token and certificate."
+    alt="The Prometheus receiver form in the add source dialog: id prometheus, port 9090, no tokens yet."
+    caption="The same source in the add source dialog, before you add its token and certificate."
   />
   <p>Prometheus sends to it with a <code>remote_write</code> block like this:</p>
   <pre><code>{prometheus}</code></pre>

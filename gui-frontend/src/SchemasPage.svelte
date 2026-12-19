@@ -146,11 +146,7 @@
   }
 </script>
 
-{#if editor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if editor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title="Edit JSON — Schemas"
     initialText={JSON.stringify(schemas, null, 2)}
@@ -159,161 +155,169 @@
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Schemas">
-      {#snippet help()}
-        A schema is what a pipeline's rows should hold: each field's type, and the fields they
-        should have. A pipeline names the schemas it produces, and the editor and review say where
-        its rows do not fit them.
-      {/snippet}
-    </PageHeader>
-    <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/schemas" ariaLabel="Resources" />
+    {#if editor.loading}
+      <p class="dim">Loading…</p>
+    {:else if !editor.loadFailed}
+      <PageHeader title="Schemas">
+        {#snippet help()}
+          A schema is what a pipeline's rows should hold: each field's type, and the fields they
+          should have. A pipeline names the schemas it produces, and the editor and review say where
+          its rows do not fit them.
+        {/snippet}
+      </PageHeader>
+      <SecondaryTabs tabs={RESOURCES_TABS} active="#/build/schemas" ariaLabel="Resources" />
 
-    <div>
-      <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
+      <div>
+        <UnreadableFiles problems={editor.bundleProblems} onchanged={() => editor.load()} />
 
-      {#if editor.moved}
-        <HeldEdit
-          what="schemas"
-          rows={editor.moved.rows}
-          onrestore={() => editor.restoreHeld()}
-          ondiscard={() => editor.dropHeld()}
-        />
-      {/if}
-
-      {#if editor.conflict}
-        <SaveConflictPanel
-          conflict={editor.conflict}
-          onDiscard={() => location.reload()}
-          onRetry={() => editor.save()}
-        />
-      {/if}
-
-      <div class="toolbar">
-        <SearchBox
-          bind:query={q}
-          placeholder="Search {count(total, 'schema')} and their fields"
-          label="Search schemas"
-        />
-        <span class="grow"></span>
-        {#if !readOnly}
-          <button type="button" class="primary" onclick={() => (adding = true)}>+ Add schema</button
-          >
-          <button type="button" onclick={() => (location.hash = '#/build/schemas/json')}>
-            Edit JSON&hellip;
-          </button>
+        {#if editor.moved}
+          <HeldEdit
+            what="schemas"
+            rows={editor.moved.rows}
+            onrestore={() => editor.restoreHeld()}
+            ondiscard={() => editor.dropHeld()}
+          />
         {/if}
-      </div>
 
-      <table class="readings">
-        <thead>
-          <tr>
-            <th class="name">Name</th>
-            <th class="kind">Fields</th>
-            <th>Description</th>
-            <th class="used">Used by</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each schemas as s, n (n)}
-            <ValidationItem id={s.id} open={() => (q = '')}>
-              <tr hidden={!shown(s.id)}>
-                <td class="name">
-                  <Field
-                    required
-                    bare
-                    field="id"
-                    label="id"
-                    error={idProblem(
-                      s.id,
-                      taken.filter((_, i) => i !== n),
-                    )}
-                  >
-                    <input type="text" class="mono" bind:value={s.id} disabled={readOnly} />
-                  </Field>
-                </td>
-                <td class="kind">
-                  <button
-                    type="button"
-                    class="opener"
-                    aria-label="{s.id || 'unnamed'} fields"
-                    aria-expanded={opened.has(s.id)}
-                    onclick={() => (opened = toggle(opened, s.id))}
-                    >{opened.has(s.id) ? '▾' : '▸'} {count(s.fields.length, 'field')}</button
-                  >
-                </td>
-                <td class="about">
-                  {about(s)}
-                  {@render found(s.id)}
-                </td>
-                <td class="used">
-                  {@render usedBy(users.get(s.id))}
-                  {#if !readOnly}
-                    <RowMenu label="More actions for {s.id || 'unnamed'}">
-                      {#if areas.length > 1 && s.id}
+        {#if editor.conflict}
+          <SaveConflictPanel
+            conflict={editor.conflict}
+            onDiscard={() => location.reload()}
+            onRetry={() => editor.save()}
+          />
+        {/if}
+
+        <div class="toolbar">
+          <SearchBox
+            bind:query={q}
+            placeholder="Search {count(total, 'schema')} and their fields"
+            label="Search schemas"
+          />
+          <span class="grow"></span>
+          {#if !readOnly}
+            <button type="button" class="primary" onclick={() => (adding = true)}
+              >+ Add schema</button
+            >
+            <button type="button" onclick={() => (location.hash = '#/build/schemas/json')}>
+              Edit JSON&hellip;
+            </button>
+          {/if}
+        </div>
+
+        <table class="readings">
+          <thead>
+            <tr>
+              <th class="name">Name</th>
+              <th class="kind">Fields</th>
+              <th>Description</th>
+              <th class="used">Used by</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each schemas as s, n (n)}
+              <ValidationItem id={s.id} open={() => (q = '')}>
+                <tr hidden={!shown(s.id)}>
+                  <td class="name">
+                    <Field
+                      required
+                      bare
+                      field="id"
+                      label="id"
+                      error={idProblem(
+                        s.id,
+                        taken.filter((_, i) => i !== n),
+                      )}
+                    >
+                      <input type="text" class="mono" bind:value={s.id} disabled={readOnly} />
+                    </Field>
+                  </td>
+                  <td class="kind">
+                    <button
+                      type="button"
+                      class="opener"
+                      aria-label="{s.id || 'unnamed'} fields"
+                      aria-expanded={opened.has(s.id)}
+                      onclick={() => (opened = toggle(opened, s.id))}
+                      >{opened.has(s.id) ? '▾' : '▸'} {count(s.fields.length, 'field')}</button
+                    >
+                  </td>
+                  <td class="about">
+                    {about(s)}
+                    {@render found(s.id)}
+                  </td>
+                  <td class="used">
+                    {@render usedBy(users.get(s.id))}
+                    {#if !readOnly}
+                      <RowMenu label="More actions for {s.id || 'unnamed'}">
+                        {#if areas.length > 1 && s.id}
+                          <button
+                            type="button"
+                            class="pick"
+                            onclick={() => (moving = { part: 'schema', id: s.id })}
+                            >Move to&hellip;</button
+                          >
+                        {/if}
                         <button
                           type="button"
-                          class="pick"
-                          onclick={() => (moving = { part: 'schema', id: s.id })}
-                          >Move to&hellip;</button
+                          class="pick remove"
+                          onclick={() => schemas.splice(n, 1)}>Remove</button
                         >
-                      {/if}
-                      <button type="button" class="pick remove" onclick={() => schemas.splice(n, 1)}
-                        >Remove</button
-                      >
-                    </RowMenu>
-                  {/if}
-                </td>
-              </tr>
-              {#if opened.has(s.id) && shown(s.id)}
-                {@render detail(s.id, s)}
-              {/if}
-            </ValidationItem>
-          {/each}
-          {#if schemas.length === 0 && matches === null}
-            <tr><td colspan="4" class="dim">No schemas declared here yet.</td></tr>
-          {/if}
-
-          {#if sharedSchemas.length > 0}
-            <tr class="bandrow"
-              ><td class="whole" colspan="4"
-                >from shared/ &mdash; every worker group may name these</td
-              ></tr
-            >
-            {#each sharedSchemas as s (s.id)}
-              {#if shown(s.id)}
-                {@render row(s.id, `${count(s.fields.length, 'field')} · shared`, about(s), true)}
-                {#if opened.has(s.id)}{@render detail(s.id, s, true)}{/if}
-              {/if}
+                      </RowMenu>
+                    {/if}
+                  </td>
+                </tr>
+                {#if opened.has(s.id) && shown(s.id)}
+                  {@render detail(s.id, s)}
+                {/if}
+              </ValidationItem>
             {/each}
-          {/if}
-        </tbody>
-      </table>
-      {#if matches !== null && matches.size === 0}
-        <p class="dim">No schema or field matches “{q.trim()}”.</p>
-      {/if}
-      <MoveDialog
-        bind:moving
-        bind:areas
-        dirty={editor.isDirty}
-        readAt={editor.readAtCommit}
-        onmoved={() => void editor.load()}
-      />
-      <SaveBar
-        dirty={editor.isDirty}
-        saving={editor.saving}
-        onsave={() => void editor.save()}
-        ondiscard={() => editor.discard()}
-      />
-    </div>
-  </SectionShell>
+            {#if schemas.length === 0 && matches === null}
+              <tr><td colspan="4" class="dim">No schemas declared here yet.</td></tr>
+            {/if}
 
-  <NewSchema
-    open={adding}
-    unavailable={taken}
-    importers={pipelines.map((p) => ({ id: p.id, name: p.name }))}
-    onadd={add}
-    oncancel={() => (adding = false)}
-  />
+            {#if sharedSchemas.length > 0}
+              <tr class="bandrow"
+                ><td class="whole" colspan="4"
+                  >from shared/ &mdash; every worker group may name these</td
+                ></tr
+              >
+              {#each sharedSchemas as s (s.id)}
+                {#if shown(s.id)}
+                  {@render row(s.id, `${count(s.fields.length, 'field')} · shared`, about(s), true)}
+                  {#if opened.has(s.id)}{@render detail(s.id, s, true)}{/if}
+                {/if}
+              {/each}
+            {/if}
+          </tbody>
+        </table>
+        {#if matches !== null && matches.size === 0}
+          <p class="dim">No schema or field matches “{q.trim()}”.</p>
+        {/if}
+        <MoveDialog
+          bind:moving
+          bind:areas
+          dirty={editor.isDirty}
+          readAt={editor.readAtCommit}
+          onmoved={() => void editor.load()}
+        />
+        <SaveBar
+          dirty={editor.isDirty}
+          saving={editor.saving}
+          onsave={() => void editor.save()}
+          ondiscard={() => editor.discard()}
+        />
+      </div>
+    {/if}
+  </SectionShell>
+  {#if editor.loaded}
+    <NewSchema
+      open={adding}
+      unavailable={taken}
+      importers={pipelines.map((p) => ({ id: p.id, name: p.name }))}
+      onadd={add}
+      oncancel={() => (adding = false)}
+    />
+  {/if}
 {/if}
 
 {#snippet row(id: string, kind: string, description: string, fromShared = false)}

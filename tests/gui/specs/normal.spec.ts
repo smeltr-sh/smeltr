@@ -38,14 +38,17 @@ async function deploy(api: Api, url: string, sources: string[]) {
     { id: 'search', type: 'elasticsearch', url, defaultIndex: 'metrics' },
   ]);
   await api.put(`${at}/pipelines/pass?${q}`, { id: 'pass', name: 'pass', steps: [] });
-  await api.put(
-    `${at}/sources?${q}`,
-    sources.map((id) => ({ id, type: 'metrics', bucketSeconds: 60 })),
-  );
-  await api.put(
-    `${at}/routes?${q}`,
-    sources.map((id) => ({ id, source: id, pipeline: 'pass', deliver: [{ to: ['search'] }] })),
-  );
+  await api.put(`${at}/sources-and-routes?${q}`, {
+    sources: sources.map((id) => ({ id, type: 'metrics', bucketSeconds: 60 })),
+  });
+  await api.put(`${at}/sources-and-routes?${q}`, {
+    routes: sources.map((id) => ({
+      id,
+      source: id,
+      pipeline: 'pass',
+      deliver: [{ to: ['search'] }],
+    })),
+  });
   await api.openChange('normal', 'normal');
   await api.deploy('normal');
 }

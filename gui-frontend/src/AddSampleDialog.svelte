@@ -33,7 +33,7 @@
     kafkaFacts,
     NO_KAFKA_FACTS,
     putSample,
-    putSources,
+    putSourcesAndRoutes,
     recordsFromText,
     sourcesInScope,
     saveCapture,
@@ -48,6 +48,7 @@
     open,
     start,
     target,
+    editing,
     onuse,
     output,
     input,
@@ -59,6 +60,8 @@
     start?: SampleWay;
     /** What a capture starts on (`CaptureFlow`). */
     target?: ComponentProps<typeof CaptureFlow>['target'];
+    /** A source not saved yet that the capture reads in place of `target`'s source (`CaptureFlow`). */
+    editing?: ComponentProps<typeof CaptureFlow>['editing'];
     /** What to do with a capture or a paste the leader keeps for the person after Use these records. Without it, a
      * paste is only saved. */
     onuse?: ComponentProps<typeof CaptureFlow>['onuse'];
@@ -185,12 +188,12 @@
     void kafkaFacts().then((k) => (kafka = k));
   }
 
-  /** A source made for the sample, saved with this scope's own as the Sources page would, and picked. A refusal is
-   * the source dialog's error bar's to say, and the dialog stays open. */
+  /** Saves a source made for the sample at once, with this scope's own, and picks it. The leader's refusal shows in the
+   * source dialog's error bar, and the dialog stays open. */
   async function addSource(made: SourceDto) {
     if (own === null) return;
     const all = [...own, made];
-    const res = await putSources(all, readAt);
+    const res = await putSourcesAndRoutes({ sources: all }, readAt);
     if (!res.ok) return;
     own = all;
     readAt = res.commit ?? null;
@@ -369,6 +372,7 @@
 {#if open && way === 'capture'}
   <CaptureFlow
     {target}
+    {editing}
     {onuse}
     {oncancel}
     onback={start ? undefined : () => pick(null)}

@@ -41,8 +41,8 @@
     source="azure-blob-queue-source-form"
     height={2600}
     crop={{ x: 608, y: 380, width: 1664, height: 1840 }}
-    alt="The Azure Blob via Storage queue form on the Sources page: id blob-logs, its queue URL, account acmelogs, framing lines."
-    caption="The same source on the Sources page."
+    alt="The Azure Blob via Storage queue form in the add source dialog: id blob-logs, its queue URL, account acmelogs, framing lines."
+    caption="The same source in the add source dialog."
   />
 
   <h2 id="before-you-start">Before you start</h2>

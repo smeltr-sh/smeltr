@@ -50,7 +50,7 @@
   <h2 id="create">Add a source</h2>
   <ol>
     <li>Select the worker group and work on a branch.</li>
-    <li>Open Build → Sources and choose <strong>+ Add source</strong>.</li>
+    <li>Open Build → Routes and choose <strong>+ Add source</strong>.</li>
     <li>
       Choose how the worker group reads it (<strong>Pull, all workers</strong>,
       <strong>Pull, one worker</strong>, <strong>Push, all workers</strong> or
