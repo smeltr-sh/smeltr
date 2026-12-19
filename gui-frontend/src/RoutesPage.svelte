@@ -489,11 +489,7 @@
   }
 </script>
 
-{#if routesEditor.loading}
-  <SectionShell><p class="dim">Loading…</p></SectionShell>
-{:else if routesEditor.loadFailed}
-  <SectionShell />
-{:else if showJson}
+{#if showJson && routesEditor.loaded}
   <JsonEditPage
     title="Edit JSON — Routes"
     initialText={JSON.stringify(routes, null, 2)}
@@ -502,205 +498,211 @@
   />
 {:else}
   <SectionShell>
-    <PageHeader title="Routes">
-      {#snippet help()}
-        Routes have no order: a record two routes match runs through both. Drag from a socket to
-        create a path in the route. Click on the path to remove it.
-      {/snippet}
-    </PageHeader>
-    <UnreadableFiles problems={routesEditor.bundleProblems} onchanged={load} />
-    <SecondaryTabs
-      tabs={ROUTES_TABS}
-      active={sampling ? ROUTES_TABS[1].hash : ROUTES_TABS[0].hash}
-      ariaLabel="Routes"
-    />
-
-    {#if routesEditor.moved}
-      <HeldEdit
-        what="routes"
-        rows={routesEditor.moved.rows}
-        onrestore={() => routesEditor.restoreHeld()}
-        ondiscard={() => routesEditor.dropHeld()}
+    {#if routesEditor.loading}
+      <p class="dim">Loading…</p>
+    {:else if !routesEditor.loadFailed}
+      <PageHeader title="Routes">
+        {#snippet help()}
+          Routes have no order: a record two routes match runs through both. Drag from a socket to
+          create a path in the route. Click on the path to remove it.
+        {/snippet}
+      </PageHeader>
+      <UnreadableFiles problems={routesEditor.bundleProblems} onchanged={load} />
+      <SecondaryTabs
+        tabs={ROUTES_TABS}
+        active={sampling ? ROUTES_TABS[1].hash : ROUTES_TABS[0].hash}
+        ariaLabel="Routes"
       />
-    {/if}
 
-    {#if manifestEditor.moved}
-      <HeldEdit
-        what="the exception answers"
-        rows={[]}
-        onrestore={() => manifestEditor.restoreHeld()}
-        ondiscard={() => manifestEditor.dropHeld()}
-      />
-    {/if}
-
-    {#if conflict}
-      <SaveConflictPanel
-        {conflict}
-        onDiscard={() => location.reload()}
-        onRetry={() => saveAndReturn()}
-      />
-    {/if}
-
-    {#if sampling}
-      <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {test} />
-    {:else}
-      <OnlyNotice {narrowing} ids={[...sharedRoutes, ...routes].map((r) => r.id)} />
-
-      {#if sharedRoutes.some((r) => kept(r.id))}
-        <div class="band uppercase-label">from shared/ &mdash; every worker group runs these</div>
-        {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
-          <div class="rest fromshared">
-            <span class="rest-meta"
-              ><span class="shared-dot" title="from shared/"
-              ></span>{`${route.source || CHOOSE.source} \u2192 ${onward(route)}`}</span
-            >
-            <span class="rest-gap"></span>
-            <EditInShared hash="#/build/routes" />
-          </div>
-        {/each}
-        <div class="band uppercase-label">this worker group</div>
+      {#if routesEditor.moved}
+        <HeldEdit
+          what="routes"
+          rows={routesEditor.moved.rows}
+          onrestore={() => routesEditor.restoreHeld()}
+          ondiscard={() => routesEditor.dropHeld()}
+        />
       {/if}
 
-      <ObjectList
-        items={[...sourceCards.values()]
-          .filter((c) => c.routes.some((r) => kept(r.id)))
-          .map((c) => c.source)}
-        noun="source"
-        idLabel="source"
-        idOf={(source) => source || CHOOSE.source}
-        typeOf={sourceType}
-        typeLabel={(t) => typeLabel(t as SourceType)}
-        columns={[
-          {
-            key: 'routes',
-            label: 'pipeline \u2192 destination',
-            value: (source) => (sourceCards.get(source)?.routes ?? []).map(onward).join('; '),
-          },
-        ]}
-        anchor={(source) => `route-card-${encodeURIComponent(source)}`}
-        {opened}
-        {validation}
-        errorIds={(source) => sourceCards.get(source)?.routes.map((r) => r.id) ?? []}
-        empty="No routes yet."
-      >
-        {#snippet toolbar()}
-          <button type="button" class="primary" data-guide="add-route" onclick={addRoute}>
-            + Add route
-          </button>
-        {/snippet}
-        {#snippet extra()}
-          <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
-            >Edit JSON&hellip;</button
-          >
-        {/snippet}
-        {#snippet rowActions(source)}
-          {@const card = sourceCards.get(source)}
-          {#if card}
-            {#if areas.length > 1}
-              <button type="button" class="pick" onclick={() => moveToArea(card)}
-                >Move to&hellip;</button
+      {#if manifestEditor.moved}
+        <HeldEdit
+          what="the exception answers"
+          rows={[]}
+          onrestore={() => manifestEditor.restoreHeld()}
+          ondiscard={() => manifestEditor.dropHeld()}
+        />
+      {/if}
+
+      {#if conflict}
+        <SaveConflictPanel
+          {conflict}
+          onDiscard={() => location.reload()}
+          onRetry={() => saveAndReturn()}
+        />
+      {/if}
+
+      {#if sampling}
+        <RoutePreview config={previewConfig} dirty={isDirty} sources={sourceIds} {test} />
+      {:else}
+        <OnlyNotice {narrowing} ids={[...sharedRoutes, ...routes].map((r) => r.id)} />
+
+        {#if sharedRoutes.some((r) => kept(r.id))}
+          <div class="band uppercase-label">from shared/ &mdash; every worker group runs these</div>
+          {#each sharedRoutes.filter((r) => kept(r.id)) as route (route.id)}
+            <div class="rest fromshared">
+              <span class="rest-meta"
+                ><span class="shared-dot" title="from shared/"
+                ></span>{`${route.source || CHOOSE.source} \u2192 ${onward(route)}`}</span
               >
-            {/if}
-            <button type="button" class="pick remove" onclick={() => removeCard(card)}
-              >Remove</button
+              <span class="rest-gap"></span>
+              <EditInShared hash="#/build/routes" />
+            </div>
+          {/each}
+          <div class="band uppercase-label">this worker group</div>
+        {/if}
+
+        <ObjectList
+          items={[...sourceCards.values()]
+            .filter((c) => c.routes.some((r) => kept(r.id)))
+            .map((c) => c.source)}
+          noun="source"
+          idLabel="source"
+          idOf={(source) => source || CHOOSE.source}
+          typeOf={sourceType}
+          typeLabel={(t) => typeLabel(t as SourceType)}
+          columns={[
+            {
+              key: 'routes',
+              label: 'pipeline \u2192 destination',
+              value: (source) => (sourceCards.get(source)?.routes ?? []).map(onward).join('; '),
+            },
+          ]}
+          anchor={(source) => `route-card-${encodeURIComponent(source)}`}
+          {opened}
+          {validation}
+          errorIds={(source) => sourceCards.get(source)?.routes.map((r) => r.id) ?? []}
+          empty="No routes yet."
+        >
+          {#snippet toolbar()}
+            <button type="button" class="primary" data-guide="add-route" onclick={addRoute}>
+              + Add route
+            </button>
+          {/snippet}
+          {#snippet extra()}
+            <button type="button" onclick={() => (location.hash = here('#/build/routes/json'))}
+              >Edit JSON&hellip;</button
             >
-          {/if}
-        {/snippet}
-        {#snippet sharedActions()}{/snippet}
-        {#snippet body(source)}
-          {@const card = sourceCards.get(source)}
-          {#if card}
-            <RouteFlow
-              routes={card.routes}
-              {askAt}
-              {sourceIds}
-              {pipelineIds}
-              {destinationIds}
-              {label}
-              {pipelineLabel}
-              unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
-              bind:extras={() => unwired.get(source) ?? [], (v) => unwired.set(source, v)}
-              onaddroute={readOnly ? undefined : () => addBranch(source)}
-              onremoveroute={removeRoute}
-              onorderroute={readOnly ? undefined : shiftRoute}
-              onmoveroute={(to) => opened.add(to)}
-              onsource={(to) => moveCard(source, to)}
-              onnewdest={readOnly ? undefined : (place) => (placing = place)}
-              onnewpipeline={readOnly ? undefined : newPipeline}
-              onnewsource={readOnly ? undefined : (place) => (sourcing = place)}
-              onexceptions={(route) => answering.add(route.id)}
-            />
-            {#each card.routes.filter((r) => answering.has(r.id)) as route (route.id)}
-              {#if card.routes.length > 1}
-                <span class="branch-name" class:unchosen={!route.pipeline}
-                  >{route.pipeline ? routeNames.get(route.id) : pipelineLabel(route.pipeline)}</span
+          {/snippet}
+          {#snippet rowActions(source)}
+            {@const card = sourceCards.get(source)}
+            {#if card}
+              {#if areas.length > 1}
+                <button type="button" class="pick" onclick={() => moveToArea(card)}
+                  >Move to&hellip;</button
                 >
               {/if}
-              <ExceptionsFold
-                bind:value={route.exceptions}
-                name={routeNames.get(route.id) ?? route.id}
-                rows={ROUTE_ROWS}
-                beneath={groupAnswers}
-                targets={destinationIds}
-                tagField={exceptions?.tagField ?? TAG_FIELD}
-                open
+              <button type="button" class="pick remove" onclick={() => removeCard(card)}
+                >Remove</button
+              >
+            {/if}
+          {/snippet}
+          {#snippet sharedActions()}{/snippet}
+          {#snippet body(source)}
+            {@const card = sourceCards.get(source)}
+            {#if card}
+              <RouteFlow
+                routes={card.routes}
+                {askAt}
+                {sourceIds}
+                {pipelineIds}
+                {destinationIds}
+                {label}
+                {pipelineLabel}
+                unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
+                bind:extras={() => unwired.get(source) ?? [], (v) => unwired.set(source, v)}
+                onaddroute={readOnly ? undefined : () => addBranch(source)}
+                onremoveroute={removeRoute}
+                onorderroute={readOnly ? undefined : shiftRoute}
+                onmoveroute={(to) => opened.add(to)}
+                onsource={(to) => moveCard(source, to)}
+                onnewdest={readOnly ? undefined : (place) => (placing = place)}
+                onnewpipeline={readOnly ? undefined : newPipeline}
+                onnewsource={readOnly ? undefined : (place) => (sourcing = place)}
+                onexceptions={(route) => answering.add(route.id)}
               />
-            {/each}
-          {/if}
-        {/snippet}
-      </ObjectList>
+              {#each card.routes.filter((r) => answering.has(r.id)) as route (route.id)}
+                {#if card.routes.length > 1}
+                  <span class="branch-name" class:unchosen={!route.pipeline}
+                    >{route.pipeline
+                      ? routeNames.get(route.id)
+                      : pipelineLabel(route.pipeline)}</span
+                  >
+                {/if}
+                <ExceptionsFold
+                  bind:value={route.exceptions}
+                  name={routeNames.get(route.id) ?? route.id}
+                  rows={ROUTE_ROWS}
+                  beneath={groupAnswers}
+                  targets={destinationIds}
+                  tagField={exceptions?.tagField ?? TAG_FIELD}
+                  open
+                />
+              {/each}
+            {/if}
+          {/snippet}
+        </ObjectList>
 
-      {#if !inShared}
-        <Advanced
-          label="Exceptions"
-          modified={answersModified}
-          bind:open={() => answersOpen, (v) => (answersOpen = !!v || groupRefusals.length > 0)}
-        >
-          {#snippet help()}The answer every route in this worker group gives each exception, unless
-            the route overrides it.{/snippet}
-          <ExceptionMatrix
-            bind:value={exceptions}
-            rows={GROUP_ROWS}
-            beneath={BUILT_IN}
-            fixed
-            targets={destinationIds}
-            name="group"
-          />
-          <TagField bind:value={exceptions} placeholder={TAG_FIELD} />
-        </Advanced>
+        {#if !inShared}
+          <Advanced
+            label="Exceptions"
+            modified={answersModified}
+            bind:open={() => answersOpen, (v) => (answersOpen = !!v || groupRefusals.length > 0)}
+          >
+            {#snippet help()}The answer every route in this worker group gives each exception,
+              unless the route overrides it.{/snippet}
+            <ExceptionMatrix
+              bind:value={exceptions}
+              rows={GROUP_ROWS}
+              beneath={BUILT_IN}
+              fixed
+              targets={destinationIds}
+              name="group"
+            />
+            <TagField bind:value={exceptions} placeholder={TAG_FIELD} />
+          </Advanced>
+        {/if}
       {/if}
-    {/if}
-    <NewDestination
-      open={placing !== null}
-      unavailable={destinationIds}
-      {kafka}
-      onadd={addDestination}
-      oncancel={() => (placing = null)}
-    />
-    <NewSource
-      open={sourcing !== null}
-      unavailable={sourceIds}
-      {kafka}
-      readAt={routesEditor.readAtCommit}
-      onsaved={(commit) => (routesEditor.readAtCommit = manifestEditor.readAtCommit = commit)}
-      onadd={addSource}
-      oncancel={() => (sourcing = null)}
-    />
+      <NewDestination
+        open={placing !== null}
+        unavailable={destinationIds}
+        {kafka}
+        onadd={addDestination}
+        oncancel={() => (placing = null)}
+      />
+      <NewSource
+        open={sourcing !== null}
+        unavailable={sourceIds}
+        {kafka}
+        readAt={routesEditor.readAtCommit}
+        onsaved={(commit) => (routesEditor.readAtCommit = manifestEditor.readAtCommit = commit)}
+        onadd={addSource}
+        oncancel={() => (sourcing = null)}
+      />
 
-    <MoveDialog
-      bind:moving
-      bind:areas
-      dirty={isDirty}
-      readAt={routesEditor.readAtCommit}
-      onmoved={() => void load()}
-    />
-    <SaveBar
-      dirty={isDirty}
-      {saving}
-      {refusals}
-      onsave={() => void saveAndReturn()}
-      ondiscard={discard}
-    />
+      <MoveDialog
+        bind:moving
+        bind:areas
+        dirty={isDirty}
+        readAt={routesEditor.readAtCommit}
+        onmoved={() => void load()}
+      />
+      <SaveBar
+        dirty={isDirty}
+        {saving}
+        {refusals}
+        onsave={() => void saveAndReturn()}
+        ondiscard={discard}
+      />
+    {/if}
   </SectionShell>
 {/if}
 
