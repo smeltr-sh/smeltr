@@ -123,7 +123,7 @@
   let total = $derived(patterns.length + sharedPatterns.length + builtins.length);
 </script>
 
-{#if showJson && !editor.loading && !editor.loadFailed}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title="Edit JSON — Grok patterns"
     initialText={JSON.stringify(patterns, null, 2)}

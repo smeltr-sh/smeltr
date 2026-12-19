@@ -205,7 +205,8 @@
   // yet been set for the id now in the URL, which would otherwise read as
   // dirty -- backward, and specifically for a pipeline nothing has
   // touched yet.
-  let isDirty = $derived(!loading && !loadFailed && editSignature !== savedSignature);
+  let loaded = $derived(!loading && !loadFailed);
+  let isDirty = $derived(loaded && editSignature !== savedSignature);
   // A brand new pipeline that nothing has touched yet is not dirty (its
   // edit and saved signatures already match), but it has never been
   // written either -- an empty pipeline is a real, useful pass-through
@@ -276,7 +277,7 @@
   // hand. The label is the name box, since the key holds an id.
   $effect(() => {
     // A pipeline that did not load holds only the defaults, nothing of the person's.
-    if (loading || loadFailed || moved) return;
+    if (!loaded || moved) return;
     hold(FILE, {
       ...snapshotFor(pipelineName, steps, produces),
       baseline: savedSignature,
@@ -1565,7 +1566,7 @@
   {/if}
 {/snippet}
 
-{#if showJson && !loading && !loadFailed}
+{#if showJson && loaded}
   <JsonEditPage
     title={`Edit JSON — ${pipelineName}`}
     help={`The pipeline as the editor holds it, unsaved edits included, in the form of pipelines/${id}.json.`}
@@ -1836,7 +1837,7 @@
       />
     {/if}
   </SectionShell>
-  {#if !loading && !loadFailed}
+  {#if loaded}
     <SaveBar
       dirty={isDirty || neverSaved}
       {saving}

@@ -358,7 +358,7 @@
   </table>
 {/snippet}
 
-{#if showJson && !editor.loading && !editor.loadFailed}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title="Edit JSON — Lookup Tables"
     initialText={JSON.stringify(tables, null, 2)}

@@ -489,7 +489,7 @@
   }
 </script>
 
-{#if showJson && !routesEditor.loading && !routesEditor.loadFailed}
+{#if showJson && routesEditor.loaded}
   <JsonEditPage
     title="Edit JSON — Routes"
     initialText={JSON.stringify(routes, null, 2)}

@@ -146,7 +146,7 @@
   }
 </script>
 
-{#if showJson && !editor.loading && !editor.loadFailed}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title="Edit JSON — Schemas"
     initialText={JSON.stringify(schemas, null, 2)}
@@ -309,7 +309,7 @@
       </div>
     {/if}
   </SectionShell>
-  {#if !editor.loading && !editor.loadFailed}
+  {#if editor.loaded}
     <NewSchema
       open={adding}
       unavailable={taken}

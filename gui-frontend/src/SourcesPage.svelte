@@ -125,7 +125,7 @@
   }
 </script>
 
-{#if showJson && !editor.loading && !editor.loadFailed}
+{#if showJson && editor.loaded}
   <JsonEditPage
     title="Edit JSON — Sources"
     initialText={JSON.stringify(sources, null, 2)}
