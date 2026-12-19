@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { choicesOf, pick } from '../pick';
 
 const ON = '?branch=work';
@@ -2063,6 +2064,49 @@ test('A2: a field shown from the Fields menu stays shown on a sample that would 
   await expect(sampleMenu).toContainText('many');
   await expect(grid.getByRole('row', { name: /^row 0 / })).toBeVisible();
   await expect(head).toHaveCount(1);
+});
+
+// A route preview runs the sources on screen, so a source renamed and not yet saved is still read by its routes.
+test('A4: a route preview runs a source renamed on the Routes page and not yet saved', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await webRoutes(api, ['{"status":200}']);
+  await goto(admin, leader, '#/build/routes');
+  await openSettings(admin, 'storefront');
+  const id = admin.getByRole('textbox', { name: 'id', exact: true });
+  await id.fill('shop');
+  await id.press('Tab');
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
+  const sent = admin.waitForRequest((r) => r.url().includes('/preview/routes'));
+  await goto(admin, leader, '#/build/routes/sample');
+  const config = JSON.parse(
+    JSON.parse(gunzipSync((await sent).postDataBuffer()!).toString()).config,
+  );
+  expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['shop']);
+  expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
+});
+
+// A source removed and not yet saved still holds its id against a new source, because Add saves against the sources
+// as last saved.
+test('A1: a source added on Routes cannot take the id of one removed and not yet saved', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+  ]);
+  await goto(admin, leader, '#/build/routes');
+  await openRowMenu(admin, 'More actions for m1');
+  await admin.getByRole('button', { name: 'Remove', exact: true }).click();
+  await admin.getByRole('button', { name: '+ Add source' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
+  await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
+  await dialog.getByRole('textbox', { name: 'id', exact: true }).fill('m1');
+  await expect(dialog.getByRole('alert')).toHaveText('m1 is taken');
 });
 
 test('A4: a route preview shows each output row, the route it matched and the destinations it reaches', async ({
