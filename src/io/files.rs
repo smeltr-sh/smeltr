@@ -1341,7 +1341,7 @@ impl Writer {
             }
             self.closed.retain(|f| !landed.contains(&f.partition.table));
             let Some((target, error)) = failed else {
-                tracing::info!(
+                tracing::debug!(
                     name: "committed", target: "destinations",
                     destination = %subject,
                     files,

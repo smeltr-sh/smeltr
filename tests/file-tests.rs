@@ -627,34 +627,55 @@ fn bytes_held_past_the_commit_point_force_a_commit_before_the_interval() {
     the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
 }
 
-/// Collects the names of the events destinations log, from every thread, once installed as the global subscriber.
-struct Named(Arc<Mutex<Vec<String>>>);
+/// Collects the name and level of each event destinations log, from every thread, once installed as the global
+/// subscriber.
+struct Named(Arc<Mutex<Vec<(String, tracing::Level)>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Named {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() == "destinations" {
-            self.0.lock().push(event.metadata().name().to_string());
+        let meta = event.metadata();
+        if meta.target() == "destinations" {
+            self.0.lock().push((meta.name().to_string(), *meta.level()));
         }
     }
 }
 
-/// A commit forced by the records held is logged, so an administrator can see why a destination's files come out small.
-#[test]
-fn a_commit_forced_by_the_records_held_is_logged() {
-    let names = Arc::new(Mutex::new(Vec::new()));
+/// The levels of the events named `name` that destinations log while the second batch forces the commit.
+fn logged_while_the_second_batch_forces_the_commit(name: &str) -> Vec<tracing::Level> {
+    let events = Arc::new(Mutex::new(Vec::new()));
     // The writer logs on its own thread, which only a global subscriber hears.
     let installed = tracing::subscriber::set_global_default(tracing_subscriber::layer::SubscriberExt::with(
         tracing_subscriber::registry(),
-        Named(names.clone()),
+        Named(events.clone()),
     ));
     assert!(
         installed.is_ok(),
         "another test set the global subscriber: run this test by itself"
     );
     the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
+    let events = events.lock();
+    events
+        .iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, level)| *level)
+        .collect()
+}
+
+/// A commit forced by the records held is logged, so an administrator can see why a destination's files come out small.
+#[test]
+fn a_commit_forced_by_the_records_held_is_logged() {
     assert_eq!(
-        names.lock().iter().filter(|name| *name == "committed_for_room").count(),
+        logged_while_the_second_batch_forces_the_commit("committed_for_room").len(),
         1
+    );
+}
+
+/// Each commit is logged at debug: a destination commits every interval, so at info its lines would crowd out the rest.
+#[test]
+fn a_commit_is_logged_at_debug() {
+    assert_eq!(
+        logged_while_the_second_batch_forces_the_commit("committed"),
+        vec![tracing::Level::DEBUG]
     );
 }
 
