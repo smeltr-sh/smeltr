@@ -2198,6 +2198,27 @@ test('A1: Edit JSON after an unsaved source rename saves the rename and its rout
   expect(puts).toEqual(['/api/areas/shared/sources-and-routes']);
 });
 
+// A save the leader refuses leaves the page as it was, so the page never draws what the leader refused.
+test('A1: sources the leader refuses from Edit JSON leave the Routes page as it was', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await webRoutes(api, ['{"status":200}']);
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: 'Edit sources JSON\u2026' }).click();
+  await admin
+    .locator('textarea.json-editor')
+    .fill('[{ "id": "storefront", "type": "kafka", "brokers": "b:9092", "topics": "t" }]');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.locator('.error-bar')).toBeVisible();
+  await goto(admin, leader, '#/build/routes');
+  await openSettings(admin, 'storefront');
+  await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toHaveCount(0);
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.sources).toEqual([{ id: 'storefront', type: 'logs' }]);
+});
+
 // A new pipeline is made from a capture of its route's source as the Routes page holds it, so a source renamed and
 // not yet saved is captured under its new id, and nothing is saved on the way.
 test('A1: a new route on a source renamed and not yet saved makes its pipeline from a capture of it', async ({

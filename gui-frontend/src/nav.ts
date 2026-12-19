@@ -777,7 +777,7 @@ const HELD_PAGES: Record<string, string> = {
   sources: 'routes',
   destinations: 'destinations',
   routes: 'routes',
-  manifest: 'routes',
+  exceptions: 'routes',
   lookups: 'lookups',
   grok: 'grok',
   schemas: 'schemas',
