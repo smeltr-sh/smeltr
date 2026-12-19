@@ -390,6 +390,11 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> 
         Bound::Long(v) => Some(v.to_le_bytes().to_vec()),
         Bound::Float(v) => Some(v.to_le_bytes().to_vec()),
         Bound::Double(v) => Some(v.to_le_bytes().to_vec()),
+        // Only a string's or a binary's bound is cut. A uuid's or a fixed's bound that the footer cut is no value of
+        // the column, so the file has no bound for it.
+        Bound::Bytes(bytes) if matches!(ty, Primitive::Uuid | Primitive::Fixed(_)) => {
+            (*ty == Primitive::Fixed(bytes.len()) || *ty == Primitive::Uuid && bytes.len() == 16).then_some(bytes)
+        }
         Bound::Bytes(bytes) if *ty == Primitive::String => {
             let s = std::str::from_utf8(&bytes).ok()?;
             let truncated = if upper {
@@ -459,7 +464,7 @@ pub(crate) fn write_manifest(
         .iter()
         .zip(&names)
         .zip(types)
-        .map(|((field, name), ty)| Ok(optional(name, field.field_id, avro_primitive(ty)?)))
+        .map(|((field, name), ty)| Ok(optional(name, field.field_id, avro_primitive(ty, field.field_id)?)))
         .collect::<Result<Vec<_>, String>>()?;
     let records = entries
         .iter()
@@ -845,7 +850,8 @@ fn avro_name(name: &str) -> String {
     out
 }
 
-fn avro_primitive(ty: &Primitive) -> Result<Json, String> {
+/// The Avro type of partition field `field_id`'s values, of type `ty`.
+fn avro_primitive(ty: &Primitive, field_id: i32) -> Result<Json, String> {
     Ok(match ty {
         Primitive::Boolean => json!("boolean"),
         Primitive::Int => json!("int"),
@@ -857,6 +863,10 @@ fn avro_primitive(ty: &Primitive) -> Result<Json, String> {
         Primitive::Timestamptz => json!({"type": "long", "logicalType": "timestamp-micros", "adjust-to-utc": true}),
         Primitive::String => json!("string"),
         Primitive::Binary => json!("bytes"),
+        // Each fixed is named for its field, so no two collide and none is a reference to an earlier one, which `iceberg`
+        // cannot read.
+        Primitive::Uuid => json!({"type": "fixed", "name": format!("f{field_id}"), "size": 16, "logicalType": "uuid"}),
+        Primitive::Fixed(n) => json!({"type": "fixed", "name": format!("f{field_id}"), "size": n}),
         Primitive::Other(name) => {
             return Err(format!(
                 "a partition value of type {name} is not one this writer writes"
@@ -1076,6 +1086,7 @@ fn literal_value(literal: &Literal, ty: &Primitive) -> Result<Value, String> {
         (P::Timestamp | P::Timestamptz, L::Micros(v)) => Value::TimestampMicros(*v),
         (P::String, L::String(s)) => Value::String(s.clone()),
         (P::Binary, L::Binary(b)) => Value::Bytes(b.clone()),
+        (P::Uuid | P::Fixed(_), L::Binary(b)) => Value::Fixed(b.len(), b.clone()),
         _ => return Err(format!("partition value {literal:?} is not a {ty}")),
     })
 }
@@ -1094,6 +1105,7 @@ fn literal_of(value: &Value) -> Result<Option<Literal>, String> {
         Value::TimestampMicros(v) | Value::LocalTimestampMicros(v) => Literal::Micros(*v),
         Value::String(s) => Literal::String(s.clone()),
         Value::Bytes(b) | Value::Fixed(_, b) => Literal::Binary(b.clone()),
+        Value::Uuid(u) => Literal::Binary(u.as_bytes().to_vec()),
         other => {
             return Err(format!(
                 "a partition value of Avro value {other:?} is not one this reader knows"
@@ -1401,6 +1413,84 @@ mod tests {
         )
         .unwrap()[0];
         assert_eq!(ours.partition[1], Some(Literal::String("web-1".into())));
+    }
+
+    /// A manifest partitioned by uuids and a fixed: smeltr reads their values, and `iceberg` reads a fixed's.
+    #[test]
+    fn uuid_and_fixed_partition_values_read_back() {
+        let (schema, spec, types, entry) = uuid_and_fixed();
+        let manifest = write_manifest(2, &schema, &spec, &types, std::slice::from_ref(&entry)).unwrap();
+        let summary = summarize(
+            "m".into(),
+            manifest.len() as u64,
+            &schema,
+            &spec,
+            9,
+            std::slice::from_ref(&entry),
+        );
+        let ours = &read_manifest(
+            &manifest,
+            &read_manifest_list(&write_manifest_list(2, 9, None, 1, &[summary]).unwrap()).unwrap()[0],
+        )
+        .unwrap()[0];
+        assert_eq!(ours.partition, entry.partition);
+
+        let mut fixed = spec.clone();
+        fixed.fields.drain(..2);
+        let mut fixed_entry = entry.clone();
+        fixed_entry.partition.drain(..2);
+        let manifest = write_manifest(2, &schema, &fixed, &types[2..], &[fixed_entry]).unwrap();
+        let theirs = iceberg::spec::Manifest::parse_avro(&manifest).unwrap();
+        assert_eq!(
+            theirs.entries()[0].data_file().partition().fields()[0],
+            Some(iceberg::spec::Literal::Primitive(
+                iceberg::spec::PrimitiveLiteral::Binary(vec![7, 8])
+            ))
+        );
+    }
+
+    /// `iceberg` still reads a uuid's Avro value as a string, while Java and smeltr write its 16 bytes as the spec says.
+    /// When an `iceberg` release reads it, this test fails and `Gap::UuidPartition` goes.
+    #[test]
+    fn iceberg_cannot_yet_read_a_uuid_partition_value() {
+        let (schema, spec, types, entry) = uuid_and_fixed();
+        let manifest = write_manifest(2, &schema, &spec, &types, &[entry]).unwrap();
+        assert!(
+            iceberg::spec::Manifest::parse_avro(&manifest).is_err(),
+            "iceberg reads a uuid partition value: remove Gap::UuidPartition"
+        );
+    }
+
+    /// A table of two uuids and a fixed, partitioned by each, and an entry of a uuid, a null and a fixed.
+    fn uuid_and_fixed() -> (Schema, PartitionSpec, [Primitive; 3], DataFileEntry) {
+        let schema = serde_json::from_value(json!({"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "a", "required": false, "type": "uuid"},
+            {"id": 2, "name": "b", "required": false, "type": "uuid"},
+            {"id": 3, "name": "c", "required": false, "type": "fixed[2]"}
+        ]}))
+        .unwrap();
+        let spec = serde_json::from_value(json!({"spec-id": 0, "fields": [
+            {"name": "a", "transform": "identity", "source-id": 1, "field-id": 1000},
+            {"name": "b", "transform": "identity", "source-id": 2, "field-id": 1001},
+            {"name": "c", "transform": "identity", "source-id": 3, "field-id": 1002}
+        ]}))
+        .unwrap();
+        let uuid = crate::io::table::uuid_bytes("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap();
+        let partition = vec![Some(Literal::Binary(uuid)), None, Some(Literal::Binary(vec![7, 8]))];
+        let entry = DataFileEntry::added(
+            9,
+            "s3://b/t/data/a.parquet".into(),
+            partition,
+            10,
+            2048,
+            Stats::default(),
+        );
+        (
+            schema,
+            spec,
+            [Primitive::Uuid, Primitive::Uuid, Primitive::Fixed(2)],
+            entry,
+        )
     }
 
     /// `iceberg` still refuses to read a manifest whose spec holds two of year, month, day and hour of one column,
@@ -1904,6 +1994,22 @@ mod tests {
             (-2i64).to_le_bytes().to_vec(),
             "a number is never cut"
         );
+    }
+
+    /// A uuid's or a fixed's bound is never cut, and one the footer cut is no bound.
+    #[test]
+    fn a_uuid_or_a_fixed_bound_is_whole_or_none() {
+        let bytes = |n: usize| Bound::Bytes((0..n as u8).collect());
+        assert_eq!(
+            serialize_bound(bytes(16), &Primitive::Uuid, true, 4),
+            Some((0..16).collect())
+        );
+        assert_eq!(
+            serialize_bound(bytes(3), &Primitive::Fixed(3), false, 2),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(serialize_bound(bytes(64), &Primitive::Fixed(80), true, 100), None);
+        assert_eq!(serialize_bound(bytes(15), &Primitive::Uuid, false, 16), None);
     }
 
     #[test]

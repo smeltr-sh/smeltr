@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::column::DataType;
+use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::OTHER_KEYS;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -40,6 +41,10 @@ pub(crate) enum Kind {
     Timestamptz,
     String,
     Binary,
+    /// An Iceberg uuid, held as its 16 bytes, big-endian.
+    Uuid,
+    /// An Iceberg fixed column of bytes of this length.
+    Fixed(usize),
 }
 
 impl Kind {
@@ -52,6 +57,8 @@ impl Kind {
             Kind::Float => Arrow::Float32,
             Kind::Date => Arrow::Date32,
             Kind::Timestamp => Arrow::Timestamp(TimeUnit::Microsecond, None),
+            Kind::Uuid => Arrow::FixedSizeBinary(16),
+            Kind::Fixed(n) => Arrow::FixedSizeBinary(i32::try_from(*n).ok()?),
             _ => return None,
         })
     }
@@ -72,6 +79,8 @@ impl fmt::Display for Kind {
             Kind::Timestamptz => "timestamptz",
             Kind::String => "string",
             Kind::Binary => "binary",
+            Kind::Uuid => "uuid",
+            Kind::Fixed(n) => return write!(f, "fixed[{n}]"),
         })
     }
 }
@@ -197,6 +206,27 @@ pub(crate) fn signed_parts(s: &str, want: usize) -> Option<Vec<i64>> {
     Some(parts)
 }
 
+/// Returns the 16 bytes of the UUID that `text` spells, in the 8-4-4-4-12 form of `f79c3e09-677c-4bbd-a479-3f349cb785e7`,
+/// its digits in either case. Returns `None` when `text` is not in that form.
+pub(crate) fn uuid_bytes(text: &str) -> Option<Vec<u8>> {
+    let dashes = text.char_indices().filter(|(_, c)| *c == '-').map(|(i, _)| i);
+    (text.len() == 36 && dashes.eq([8, 13, 18, 23])).then_some(())?;
+    BytesForm::Hex.bytes(text.replace('-', "").as_bytes())
+}
+
+/// Returns `bytes`, a UUID's 16, as text in that form.
+pub(crate) fn uuid_text(bytes: &[u8]) -> String {
+    let hex = BytesForm::Hex.text(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
 /// Days since 1970-01-01 of `2026-10-10`, its year signed.
 pub(crate) fn parse_date(s: &str) -> Option<i64> {
     let [y, m, d] = signed_parts(s, 3)?[..] else {
@@ -238,13 +268,19 @@ pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) 
         (Kind::Byte, Arrow::Int8) => Literal::Int(column.as_primitive::<Int8Type>().value(at).into()),
         (Kind::Short, Arrow::Int16) => Literal::Int(column.as_primitive::<Int16Type>().value(at).into()),
         // A row's column is the record's, wider than a table may hold it (`parquet::narrows`).
-        (Kind::Byte | Kind::Short | Kind::Int, Arrow::Int64) | (Kind::Float, Arrow::Float64) => {
+        (Kind::Byte | Kind::Short | Kind::Int, Arrow::Int64)
+        | (Kind::Float, Arrow::Float64)
+        | (Kind::Uuid, Arrow::Utf8)
+        | (Kind::Fixed(_), Arrow::Binary) => {
             let to = kind.narrowed().expect("a narrower kind");
             if let Some(why) = crate::io::parquet::misfit(column, at, &to) {
                 return Err(format!("{} {why}", names.join(".")));
             }
             match column.data_type() {
                 Arrow::Int64 => Literal::Int(column.as_primitive::<Int64Type>().value(at) as i32),
+                Arrow::Utf8 | Arrow::Binary => {
+                    Literal::Binary(crate::io::parquet::fixed_bytes(column, at).expect("a value `misfit` passes"))
+                }
                 // Rounded: what a float column is.
                 _ => Literal::Double(column.as_primitive::<Float64Type>().value(at) as f32 as f64),
             }
@@ -262,6 +298,10 @@ pub(crate) fn read(column: &ArrayRef, at: usize, kind: &Kind, names: &[String]) 
         }
         (Kind::String, Arrow::Utf8) => Literal::String(column.as_string::<i32>().value(at).to_string()),
         (Kind::Binary, Arrow::Binary) => Literal::Binary(column.as_binary::<i32>().value(at).to_vec()),
+        // A column's default arrives as fixed-size bytes.
+        (Kind::Uuid | Kind::Fixed(_), Arrow::FixedSizeBinary(_)) => {
+            Literal::Binary(column.as_fixed_size_binary().value(at).to_vec())
+        }
         (_, arrow) => {
             return Err(format!(
                 "the column {} is {arrow} in the row, and the table's partition reads it as {kind}",
@@ -410,6 +450,10 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
             Bound::Bytes(s.min_opt()?.data().to_vec()),
             Bound::Bytes(s.max_opt()?.data().to_vec()),
         )),
+        (K::Uuid | K::Fixed(_), Statistics::FixedLenByteArray(s)) if !statistics.is_min_max_deprecated() => Some((
+            Bound::Bytes(s.min_opt()?.data().to_vec()),
+            Bound::Bytes(s.max_opt()?.data().to_vec()),
+        )),
         _ => None,
     }
 }
@@ -418,7 +462,10 @@ fn min_max(statistics: &Statistics, kind: &Kind) -> Option<(Bound, Bound)> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float64Array, Int64Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow_array::{
+        BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        TimestampMicrosecondArray,
+    };
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 
@@ -493,5 +540,37 @@ mod tests {
 
         let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![-1]).with_timezone("UTC"));
         assert_eq!(read(&times, 0, &Kind::Timestamp, &names), Ok(Some(Literal::Micros(-1))));
+
+        let id = "F79C3E09-677C-4BBD-A479-3F349CB785E7";
+        let uuid = uuid_bytes(id).unwrap();
+        assert_eq!(uuid_text(&uuid), id.to_ascii_lowercase());
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![id, "f79c3e09677c4bbda4793f349cb785e7"]));
+        assert_eq!(read(&strings, 0, &Kind::Uuid, &names), Ok(Some(Literal::Binary(uuid))));
+        assert_eq!(
+            read(&strings, 1, &Kind::Uuid, &names),
+            Err("v is \"f79c3e09677c4bbda4793f349cb785e7\", which a uuid column cannot hold: write a uuid as 8-4-4-4-12 hex digits".into())
+        );
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![&[1u8, 2][..], &[1, 2, 3][..]]));
+        assert_eq!(
+            read(&bytes, 0, &Kind::Fixed(2), &names),
+            Ok(Some(Literal::Binary(vec![1, 2])))
+        );
+        assert_eq!(
+            read(&bytes, 1, &Kind::Fixed(2), &names),
+            Err("v is 3 bytes, which a 2-byte fixed column cannot hold".into())
+        );
+    }
+
+    #[test]
+    fn a_uuid_or_a_fixed_column_takes_its_bounds_from_the_footer() {
+        let values = FixedSizeBinaryArray::try_from_iter([[9u8, 0], [1, 255], [5, 5]].into_iter()).unwrap();
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(values) as ArrayRef)]).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        assert_eq!(
+            column_stats(&metadata, 0, Some(&Kind::Fixed(2))).bounds,
+            Some((Bound::Bytes(vec![1, 255]), Bound::Bytes(vec![9, 0])))
+        );
     }
 }

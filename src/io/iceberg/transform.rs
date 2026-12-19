@@ -23,6 +23,7 @@ use crate::core::column::DataType;
 use crate::io::iceberg::metadata::{Literal, NestedField, PartitionSpec, Primitive, Schema, Transform, Type};
 use crate::io::table::{
     Kind, column_at, date_days, in_chunk, iso_date, parse_date, parse_timestamp, read, signed_parts, url_encode,
+    uuid_bytes, uuid_text,
 };
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days};
 use crate::plan::config::OtherKeys;
@@ -101,7 +102,15 @@ pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<P
             *n > 0
                 && matches!(
                     source,
-                    P::Int | P::Long | P::Date | P::Timestamp | P::Timestamptz | P::String | P::Binary
+                    P::Int
+                        | P::Long
+                        | P::Date
+                        | P::Timestamp
+                        | P::Timestamptz
+                        | P::String
+                        | P::Binary
+                        | P::Uuid
+                        | P::Fixed(_)
                 )
         }
         // An `int` column takes only a width that fits an `int`, as Iceberg's Java and Rust transforms do; a wider one is
@@ -246,6 +255,7 @@ fn path_text(value: Option<&Literal>, result: &Primitive, transform: &Transform)
             )
         }
         (Literal::String(s), _) => s.clone(),
+        (Literal::Binary(b), _) if *result == Primitive::Uuid => uuid_text(b),
         (Literal::Binary(b), _) => base64::engine::general_purpose::STANDARD.encode(b),
     };
     if human == NULL {
@@ -300,7 +310,8 @@ pub(crate) fn literal_of(result: &Primitive, transform: &Transform, text: &str) 
             Literal::Micros(time.and_then(parse_timestamp).ok_or_else(bad)?)
         }
         (Primitive::String, _) => Literal::String(human),
-        (Primitive::Binary, _) => Literal::Binary(
+        (Primitive::Uuid, _) => Literal::Binary(uuid_bytes(&human).ok_or_else(bad)?),
+        (Primitive::Binary | Primitive::Fixed(_), _) => Literal::Binary(
             base64::engine::general_purpose::STANDARD
                 .decode(&human)
                 .map_err(|_| bad())?,
@@ -590,6 +601,13 @@ mod tests {
             bucket(Literal::Date(17_486)),
             Some(Literal::Int(-653_330_422 & i32::MAX))
         );
+        // A uuid hashes as its 16 bytes, big-endian, and a fixed as its bytes.
+        let uuid = uuid_bytes("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap();
+        assert_eq!(bucket(Literal::Binary(uuid)), Some(Literal::Int(1_488_055_340)));
+        assert_eq!(
+            bucket(Literal::Binary(vec![0, 1, 2, 3])),
+            Some(Literal::Int(-188_683_207 & i32::MAX))
+        );
     }
 
     #[test]
@@ -678,7 +696,14 @@ mod tests {
         assert_eq!(ok(Transform::Identity, P::Float), P::Float);
         assert_eq!(ok(Transform::Day, P::Timestamp), P::Date);
         assert_eq!(ok(Transform::Bucket(8), P::Timestamp), P::Int);
+        assert_eq!(ok(Transform::Identity, P::Uuid), P::Uuid);
+        assert_eq!(ok(Transform::Identity, P::Fixed(4)), P::Fixed(4));
+        assert_eq!(ok(Transform::Bucket(8), P::Uuid), P::Int);
+        assert_eq!(ok(Transform::Bucket(8), P::Fixed(4)), P::Int);
         for (t, s) in [
+            (Transform::Truncate(4), P::Uuid),
+            (Transform::Truncate(4), P::Fixed(4)),
+            (Transform::Day, P::Uuid),
             (Transform::Hour, P::Date),
             (Transform::Bucket(8), P::Double),
             (Transform::Bucket(8), P::Float),
@@ -777,6 +802,20 @@ mod tests {
             ),
             (None, P::String, Transform::Identity, "null"),
             (None, P::Int, Transform::Void, "null"),
+            (
+                Some(Literal::Binary(
+                    uuid_bytes("f79c3e09-677c-4bbd-a479-3f349cb785e7").unwrap(),
+                )),
+                P::Uuid,
+                Transform::Identity,
+                "f79c3e09-677c-4bbd-a479-3f349cb785e7",
+            ),
+            (
+                Some(Literal::Binary(vec![0, 1, 2, 3])),
+                P::Fixed(4),
+                Transform::Identity,
+                "AAECAw%3D%3D",
+            ),
         ] {
             assert_eq!(
                 path_text(value.as_ref(), &result, &transform),
@@ -827,7 +866,7 @@ mod tests {
             (P::Timestamp, Transform::Identity, "2026-10-10T13:05:09.123456+00:00"),
             (P::String, Transform::Identity, "%zz"),
             (P::String, Transform::Identity, "%+5"),
-            (P::Other("uuid".into()), Transform::Identity, "x"),
+            (P::Uuid, Transform::Identity, "x"),
         ] {
             assert!(literal_of(&result, &transform, text).is_err(), "{text}");
         }
