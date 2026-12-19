@@ -43,6 +43,9 @@ pub enum Gap {
     TwoTimes,
     /// A truncated number whose floor is below its type's minimum, which Java wraps and `iceberg` overflows on.
     TruncateWraps,
+    /// A partition field of uuids. A manifest holds its values as the spec's 16 bytes, but `iceberg` reads them as a
+    /// string and refuses the manifest, so smeltr reads the manifests itself.
+    UuidPartition,
 }
 
 /// The types of [`Gap::V3Type`], by the start of their names.
@@ -103,7 +106,13 @@ pub fn read(
     if (spec.fields().iter()).any(|f| time(&f.transform) && !timed.insert(f.source_id)) {
         gaps.push(Gap::TwoTimes);
     }
-    if gaps.contains(&Gap::V3Type) || gaps.contains(&Gap::TwoTimes) {
+    if types.contains(&PrimitiveType::Uuid) {
+        gaps.push(Gap::UuidPartition);
+    }
+    if [Gap::V3Type, Gap::TwoTimes, Gap::UuidPartition]
+        .iter()
+        .any(|g| gaps.contains(g))
+    {
         let files = ours.into_values().collect();
         return Ok(ReadBack { metadata, files, gaps });
     }
@@ -195,6 +204,10 @@ pub fn partition_value(
         (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(us)) => Datum::timestamptz_micros(us),
         (PrimitiveType::String, PrimitiveLiteral::String(s)) => Datum::string(s),
         (PrimitiveType::Binary, PrimitiveLiteral::Binary(b)) => Datum::binary(b),
+        (PrimitiveType::Fixed(_), PrimitiveLiteral::Binary(b)) => Datum::fixed(b),
+        (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(u)) => {
+            Datum::try_from_bytes(&u.to_be_bytes(), PrimitiveType::Uuid).map_err(|e| e.to_string())?
+        }
         (held, source) => return Err(format!("{source:?} is no {held} for partition field {}", field.name)),
     };
     let transform = create_transform_function(&field.transform).map_err(|e| e.to_string())?;
@@ -356,6 +369,11 @@ fn theirs(ours: &Ours, held: &PrimitiveType) -> Result<Literal, String> {
         (Ours::Double(f), PrimitiveType::Float) => PrimitiveLiteral::Float((*f as f32).into()),
         (Ours::Double(f), _) => PrimitiveLiteral::Double((*f).into()),
         (Ours::String(s), _) => PrimitiveLiteral::String(s.clone()),
+        (Ours::Binary(b), PrimitiveType::Uuid) => PrimitiveLiteral::UInt128(u128::from_be_bytes(
+            b.as_slice()
+                .try_into()
+                .map_err(|_| format!("a uuid of {} bytes", b.len()))?,
+        )),
         (Ours::Binary(b), _) => PrimitiveLiteral::Binary(b.clone()),
     }))
 }

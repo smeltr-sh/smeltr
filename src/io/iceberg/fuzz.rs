@@ -52,6 +52,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, RecordOf, SecretRef, TableChanges};
+use crate::io::table::{uuid_bytes, uuid_text};
 use crate::io::{Destination, OwnedRecord, Unsent};
 use crate::plan::config::OtherKeys;
 
@@ -122,11 +123,13 @@ const COVERED: &[&str] = &[
     "narrowed date",
     "narrowed timestamp",
     "narrowed nested",
+    "narrowed uuid",
     "row unfit for a narrowed column",
     "partition narrowed int",
     "partition narrowed float",
     "partition narrowed date",
     "partition narrowed timestamp",
+    "partition narrowed uuid",
     "table codec zstd",
     "table codec gzip",
     "table codec snappy",
@@ -222,7 +225,7 @@ enum Held {
 
 /// A column of `kind` (`LACKED`, `LACKED_3`, `UNKNOWN`), its children's ids drawn from `next`.
 fn lacked_type(kind: &str, next: &mut impl FnMut() -> i32) -> Type {
-    let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
+    let other = |name: &str| Type::Primitive(Primitive::parse(name));
     match kind {
         "str" => Type::Primitive(Primitive::String),
         "decimal" => other("decimal(9, 2)"),
@@ -472,6 +475,9 @@ fn literal_as(v: &Val, kind: &str) -> Option<PrimitiveLiteral> {
     Some(match (kind, v.literal()?) {
         ("int" | "date", PrimitiveLiteral::Long(n)) => PrimitiveLiteral::Int(i32::try_from(n).ok()?),
         ("float", PrimitiveLiteral::Double(f)) => PrimitiveLiteral::Float((f.0 as f32).into()),
+        ("uuid", PrimitiveLiteral::String(s)) => {
+            PrimitiveLiteral::UInt128(u128::from_be_bytes(uuid_bytes(&s)?.try_into().expect("16 bytes")))
+        }
         (_, literal) => literal,
     })
 }
@@ -491,6 +497,7 @@ fn narrowed(v: &Val, narrow: &str) -> Option<Val> {
         }
         ("date", Val::Micros(us)) => Val::Long(us.div_euclid(crate::ops::civil::MICROS_PER_DAY)),
         ("timestamp", v) => v.clone(),
+        ("uuid", Val::Str(s)) => Val::Str(uuid_text(&uuid_bytes(s)?)),
         (narrow, v) => unreachable!("{v:?} in a column held as {narrow}"),
     })
 }
@@ -1337,6 +1344,7 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Resul
         "int" => Val::Long(array.as_primitive::<Int32Type>().value(row).into()),
         "float" => Val::Double(f64::from(array.as_primitive::<Float32Type>().value(row)).to_bits()),
         "date" => Val::Long(array.as_primitive::<Date32Type>().value(row).into()),
+        "uuid" => Val::Str(uuid_text(array.as_fixed_size_binary().value(row))),
         _ => Val::Bool(array.as_boolean().value(row)),
     })
 }
@@ -1919,6 +1927,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     // By the seed, not a draw: so few seeds hold a time that a draw can miss either.
                     "datetime" if (seed / 2).is_multiple_of(2) => (field, name.to_string(), (Primitive::Date, "date")),
                     "datetime" => (field, name.to_string(), (Primitive::Timestamp, "timestamp")),
+                    "str" if rng.chance(4) => (field, name.to_string(), (Primitive::Uuid, "uuid")),
                     "struct" => {
                         let Type::Struct(s) = &mut field.field_type else {
                             return Err(format!("{name} is no struct in the earlier table"));
@@ -1961,6 +1970,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                         Transform::Hour,
                         Transform::Bucket(4),
                     ],
+                    "uuid" => &[Transform::Identity, Transform::Bucket(4)],
                     _ => &[Transform::Identity],
                 };
                 let transform = rng.pick(transforms).clone();
@@ -2318,7 +2328,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     let mut row = BTreeMap::new();
                     row.insert("id".to_string(), Val::Long(id));
                     for (leaf, kind) in leaves.iter().skip(1) {
-                        let v = if wide && *kind == "str" {
+                        let v = if narrow.get(leaf) == Some(&"uuid") && !rng.chance(4) {
+                            let uuid = crate::io::table::uuid_text(&rng.next_u64().to_be_bytes().repeat(2));
+                            Val::Str(if rng.chance(2) { uuid.to_ascii_uppercase() } else { uuid })
+                        } else if wide && *kind == "str" {
                             Val::Str("w".repeat(2000 + rng.below(4000)))
                         } else {
                             value(&mut rng, kind)

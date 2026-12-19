@@ -963,6 +963,7 @@ impl Defaulting {
                     let hex = BytesForm::Hex.text(v);
                     (format!("X'{hex}'"), Arc::new(BinaryArray::from(vec![v])))
                 }
+                Kind::Uuid | Kind::Fixed(_) => unreachable!("`schema::kind` reads no Delta type as Iceberg's"),
             }
         };
         Defaulting {
