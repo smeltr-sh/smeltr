@@ -1125,31 +1125,20 @@ fn map_value(entries: &Field) -> &Field {
 /// it is no object, or a member is one the map's values cannot hold.
 fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
     let object = map_object(node, array, i);
-    let json = |v: Encoded| {
-        let mut doc = Vec::new();
-        json::write_variant(v, &mut doc);
-        String::from_utf8(doc).expect("JSON is UTF-8")
-    };
     if !variant::is_object(object.get()) {
-        let text = json(object.get());
+        let mut doc = Vec::new();
+        json::write_variant(object.get(), &mut doc);
+        let text = String::from_utf8_lossy(&doc);
         return Some(format!(
             "{} is {text}, which a map column cannot hold: a map takes an object",
             path()
         ));
     }
-    let value = map_value(entries);
-    // A string map holds every value; one it writes no text for is left out (`map_array`).
-    if *value.data_type() == Arrow::Utf8 {
-        return None;
-    }
     let members = map_members(object.get());
-    let values = map_values(members.iter().map(|(_, v)| *v), value);
-    let (key, v) = members[(0..values.len()).find(|&e| values.is_null(e))?];
-    Some(format!(
-        "{} is {}, which the map column's values cannot hold",
-        at(&path(), key),
-        json(v)
-    ))
+    let values: Vec<Option<Encoded<'_>>> = members.iter().map(|(_, v)| Some(*v)).collect();
+    let (_, unfit) = map_values(&values, map_value(entries));
+    let (e, why) = unfit.first()?;
+    Some(format!("{}{why}", at(&path(), members[*e as usize].0)))
 }
 
 /// `array`, cut to `node`, as a map column of `entries`: each row's members (`map_object`) its entries. A member whose
@@ -1162,100 +1151,72 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
     let rows: Vec<Vec<(&str, Encoded<'_>)>> = (objects.iter())
         .map(|o| o.as_ref().map_or_else(Vec::new, |o| map_members(o.get())))
         .collect();
-    let value = map_value(entries);
-    let fit = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
-    let mut at = 0..;
-    let rows: Vec<Vec<(&str, Encoded<'_>)>> = (rows.into_iter())
+    let values: Vec<Option<Encoded<'_>>> = rows.iter().flatten().map(|(_, v)| Some(*v)).collect();
+    let (values, _) = map_values(&values, map_value(entries));
+    let held: Vec<bool> = (0..values.len()).map(|e| values.is_valid(e)).collect();
+    let mut at = held.iter();
+    let lengths: Vec<usize> = (rows.iter())
         .map(|members| {
             members
-                .into_iter()
-                .filter(|_| fit.is_valid(at.next().expect("unbounded")))
-                .collect()
+                .iter()
+                .filter(|_| *at.next().expect("a value per member"))
+                .count()
         })
         .collect();
-    let keys: StringArray = rows.iter().flatten().map(|(key, _)| Some(*key)).collect();
-    let values = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
+    let keys: StringArray = (rows.iter().flatten().zip(&held))
+        .filter(|(_, held)| **held)
+        .map(|((key, _), _)| Some(*key))
+        .collect();
+    let values = arrow_select::filter::filter(&values, &BooleanArray::from(held)).expect("a mask of its length");
     let Arrow::Struct(fields) = entries.data_type() else {
         unreachable!("a map's entries are a struct of its key and its value")
     };
     let entries_array = StructArray::new(fields.clone(), vec![Arc::new(keys), values], None);
-    let offsets = OffsetBuffer::from_lengths(rows.iter().map(Vec::len));
     let valid = objects.iter().map(Option::is_some).collect();
     Arc::new(MapArray::new(
         entries.clone(),
-        offsets,
+        OffsetBuffer::from_lengths(lengths),
         entries_array,
         nulls(valid),
         sorted,
     ))
 }
 
-/// `members`, a map's values, as its column of `value`: a string as any value's text (`json::as_string`), and any other
-/// type as the values of that type, a narrower one's narrowed (`narrow_leaf`). A value the column cannot hold is null.
-fn map_values<'v>(members: impl Iterator<Item = Encoded<'v>>, value: &Field) -> ArrayRef {
-    let to = value.data_type();
-    if let Some(wide) = wider(value) {
-        return narrow_leaf(&map_values(members, &Field::new("value", wide, true)), to);
-    }
-    if *to == Arrow::Utf8 {
-        return json_text(members, json::write_variant);
-    }
-    let read = members.map(variant::read);
-    match to {
-        Arrow::Boolean => Arc::new(
-            read.map(|v| match v {
-                Value::Bool(b) => Some(b),
-                _ => None,
-            })
-            .collect::<BooleanArray>(),
-        ),
-        Arrow::Int64 => Arc::new(
-            read.map(|v| match v {
-                Value::I64(n) | Value::Duration(n) => Some(n),
-                _ => None,
-            })
-            .collect::<Int64Array>(),
-        ),
-        Arrow::Float64 => Arc::new(
-            read.map(|v| match v {
-                Value::F64(f) => Some(f),
-                // Widened, as a record's `f64` takes an integer (`typed::f64_of`).
-                Value::I64(n) => Some(n as f64),
-                _ => None,
-            })
-            .collect::<Float64Array>(),
-        ),
-        Arrow::Binary => Arc::new(
-            read.map(|v| match v {
-                Value::Bytes(b) => Some(b),
-                _ => None,
-            })
-            .collect::<BinaryArray>(),
-        ),
-        Arrow::Timestamp(TimeUnit::Microsecond, Some(_)) => Arc::new(
-            read.map(|v| match v {
-                Value::DateTime(t) => Some(t),
-                _ => None,
-            })
-            .collect::<TimestampMicrosecondArray>()
-            .with_timezone("UTC"),
-        ),
-        to => unreachable!("`narrowed` admits no map of {to}"),
-    }
-}
-
-/// The type of the record's that a map's `value` column holds narrower (`narrows`), when it holds one.
-fn wider(value: &Field) -> Option<Arrow> {
+/// `members`, a map's values, as its column of `value`, and why each it cannot hold cannot be held, by its place, as a
+/// refusal spells it after the value's name. A string map takes any value's text (`json::as_string`); any other reads
+/// each value as a field of the record's type it holds reads it (`Cut::members`), narrowed as a table holds it
+/// (`narrow_leaf`). A value the column cannot hold is null.
+fn map_values(members: &[Option<Encoded<'_>>], value: &Field) -> (ArrayRef, Vec<(u32, String)>) {
     use arrow_schema::extension::{ExtensionType, Uuid};
-    // A uuid and a fixed[16] are both 16 bytes, and only a uuid column takes a string.
+    let to = value.data_type();
+    if *to == Arrow::Utf8 {
+        let text = json_text(members, |v, doc| v.is_some_and(|v| json::write_variant(v, doc)));
+        return (text, Vec::new());
+    }
+    // A uuid and a fixed[16] share a Parquet type, and only a uuid column takes a string.
     let bytes = match value.extension_type_name() == Some(Uuid::NAME) {
         true => DataType::Str,
         false => DataType::Bytes,
     };
-    let t = [DataType::I64, DataType::F64, DataType::DateTime, bytes]
-        .into_iter()
-        .find(|t| narrows(t, value.data_type()))?;
-    Some(node(&t, "").expect("a leaf's node").arrow)
+    let leaf = ([DataType::Bool, DataType::I64, DataType::F64, DataType::DateTime, bytes].into_iter())
+        .map(|t| node(&t, "").expect("a leaf's node"))
+        .find(|n| n.arrow == *to || narrows(&n.ty, to))
+        .expect("a map whose values a table admits (`table::fills_map`)");
+    let mut cut = Cut {
+        rows: &[],
+        now: crate::core::time::DateTime::now().as_micros(),
+        unfit: Vec::new(),
+    };
+    let wide = cut.members(members, &leaf, "", &mut BufferPool::new());
+    if wide.data_type() == to {
+        return (wide, cut.unfit);
+    }
+    for e in (0..wide.len()).filter(|&e| wide.is_valid(e)) {
+        if let Some(why) = misfit(&wide, e, to) {
+            cut.refuse(e, format!(" {why}"));
+        }
+    }
+    (narrow_leaf(&wide, to), cut.unfit)
 }
 
 /// `array`'s values as `to`, a type a table holds narrower (`narrows`), a float rounded; a value the column cannot
@@ -2818,11 +2779,11 @@ mod tests {
         assert_eq!(narrow.unfit(&row(0)), None);
         assert_eq!(
             narrow.unfit(&row(1)).as_deref(),
-            Some("m.a is 1099511627776, which the map column's values cannot hold")
+            Some("m.a is 1099511627776, which a 32-bit integer column cannot hold")
         );
         assert_eq!(
             narrow.unfit(&row(2)).as_deref(),
-            Some(r#"m.c is "y", which the map column's values cannot hold"#)
+            Some(r#"m.c is "y", which is no i64"#)
         );
         assert_eq!(
             narrow.unfit(&row(3)).as_deref(),
