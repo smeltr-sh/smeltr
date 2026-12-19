@@ -68,6 +68,7 @@
     pipelineLabel = label,
     unmatched = () => 'block',
     extras = $bindable([]),
+    fixed = false,
     onaddroute,
     onremoveroute,
     onorderroute,
@@ -95,6 +96,8 @@
     /** Destinations on the card that no rule sends to (`routeFlow.ts`). The caller's, so they outlive the card
      * body a collapse unmounts. Only ever reassigned here, never mutated: the caller may hand in a fresh array. */
     extras?: string[];
+    /** Draws the card read-only, as every route that `shared/` declares is drawn in a group. */
+    fixed?: boolean;
     /** A new route from this card's source, its pipeline still to choose. */
     onaddroute?: () => void;
     onremoveroute?: (route: RouteDto) => void;
@@ -772,7 +775,7 @@
   }
 
   // Inert where the scope is not the person's to change.
-  const readOnly = !editable();
+  const readOnly = $derived(fixed || !editable());
 </script>
 
 <!-- Capture, so a press another card's socket stops from propagating still closes this card's menu. -->

@@ -181,10 +181,12 @@
    * merely draws on. */
   let sourceIds = $derived([...sources, ...sharedSources].map((s) => s.id));
   const sourceOf = (id: string) => [...sources, ...sharedSources].find((s) => s.id === id);
-  /** The rows of this group: its own sources, then those its routes name that it does not declare, whether they are
-   * `shared/` sources or ones nothing declares, so the routes on them can still be seen and fixed. */
-  let rows = $derived([...new Set([...sources.map((s) => s.id), ...routes.map((r) => r.source)])]);
-  /** The `shared/` sources that no route of this group reads. */
+  /** The rows of this group: its own sources, then every other source that a route of this group or of `shared/`
+   * reads, whether a `shared/` source or one nothing declares, so every route the group runs shows under its source. */
+  let rows = $derived([
+    ...new Set([...sources.map((s) => s.id), ...[...routes, ...sharedRoutes].map((r) => r.source)]),
+  ]);
+  /** The `shared/` sources that no route reads, whether the route is the group's or `shared/`'s. */
   let sharedRows = $derived(sharedSources.map((s) => s.id).filter((id) => !rows.includes(id)));
   let bundled = $derived(
     bundleRoutes({ routes, pipelines: loadedConfig?.pipelines ?? [] }, shared),
@@ -655,14 +657,18 @@
           >
         {/snippet}
         {#snippet rowActions(source)}
-          {#if areas.length > 1}
-            <button type="button" class="pick" onclick={() => moveToArea(source)}
-              >Move to&hellip;</button
+          {#if !own(source) && !sourceCards.has(source)}
+            {@render sharedActions(source)}
+          {:else}
+            {#if areas.length > 1}
+              <button type="button" class="pick" onclick={() => moveToArea(source)}
+                >Move to&hellip;</button
+              >
+            {/if}
+            <button type="button" class="pick remove" onclick={() => removeSource(source)}
+              >Remove</button
             >
           {/if}
-          <button type="button" class="pick remove" onclick={() => removeSource(source)}
-            >Remove</button
-          >
         {/snippet}
         {#snippet sharedActions()}
           <!-- Reloads: the rows and the saved baseline were read under the old scope, and every
@@ -750,6 +756,25 @@
               onclick={() => addBranch(source)}>+ Add route</button
             >
           {/if}
+          {@const theirs = sharedRoutes.filter((r) => r.source === source)}
+          {#if theirs.length > 0}
+            <div class="shared-card">
+              <span class="shared-dot" title="from shared/"></span><EditInShared
+                hash="#/build/routes"
+              />
+              <RouteFlow
+                routes={theirs}
+                fixed
+                {askAt}
+                {sourceIds}
+                {pipelineIds}
+                {destinationIds}
+                {label}
+                {pipelineLabel}
+                unmatched={(route) => lay(groupAnswers, route.exceptions).Unmatched}
+              />
+            </div>
+          {/if}
         {/snippet}
       </ObjectList>
 
@@ -815,6 +840,13 @@
     margin: 0 0 0.8rem;
   }
 
+  /* Marks a route that `shared/` declares, as a `shared/` row is marked in a list (`ObjectList`). */
+  .shared-card {
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    padding: 0.5rem 0.7rem;
+    margin-top: 0.8rem;
+  }
   /* The body lays its parts out in a column, which would stretch this across the row. */
   .first-route {
     align-self: flex-start;
