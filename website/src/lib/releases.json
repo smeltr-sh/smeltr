@@ -41,7 +41,7 @@
             "prs": [1586]
           },
           {
-            "text": "An Iceberg destination now writes to a table's `uuid` and `fixed` columns: a `uuid` column takes a string that spells a UUID, such as `f79c3e09-677c-4bbd-a479-3f349cb785e7`, and a `fixed` column takes bytes of its length. A row whose value does not fit is refused. The table may be partitioned by such a column, by identity or `bucket`.",
+            "text": "An Iceberg destination now writes to a table's `uuid` and `fixed` columns: a `uuid` column takes a string that spells a UUID with hyphens, such as `f79c3e09-677c-4bbd-a479-3f349cb785e7`, and a `fixed` column takes bytes of its length. A row whose value does not fit is refused. The table may be partitioned by such a column, by identity or by `bucket`.",
             "prs": [1587]
           }
         ]
