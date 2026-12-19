@@ -1,12 +1,13 @@
 //! The table's schema from the route's record, in Delta's JSON schema, with column mapping by name.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a string column, a variant a string, a time a `timestamp`. Every column is nullable, since
+//! open struct's `rest` is a new column's map of strings, a variant a string, a time a `timestamp`. Every column is nullable, since
 //! every Parquet column the writer writes is.
 //!
 //! A missing table takes the record as its schema. A table that exists keeps every column; a field it lacks, at any
 //! depth, is added as a nullable column; a field it holds narrower (a `byte`, `short`, `integer`, `float`, `date` or
-//! `timestamp_ntz`, as `parquet::narrows` says) is written as that type; a field it holds as another type is refused,
+//! `timestamp_ntz`, as `parquet::narrows` says) is written as that type; a map column of string keys takes a struct, a
+//! variant or the other keys, each member an entry (`table::fills_map`); a field it holds as another type is refused,
 //! and the user renames the field in the pipeline or the column in the table. Under column mapping by name each new
 //! column takes the next column id and a physical name of its own, and the Parquet files name their columns by those
 //! physical names.

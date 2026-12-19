@@ -25,6 +25,9 @@
 //! once, to the record's own types, for every destination on it; a table's file converts each value as it writes it,
 //! a float rounded, and a row whose value the column cannot hold is refused alone where it is delivered
 //! (`Schema::unfit`).
+//!
+//! A table may also hold a struct, a variant or an open struct's other keys as a map, each member that holds a value
+//! an entry (`map_array`). A row whose object a map's values cannot hold is refused the same way.
 
 use crate::sync::Mutex;
 use std::sync::Arc;
