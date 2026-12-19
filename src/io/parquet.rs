@@ -41,7 +41,7 @@ use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression as Codec, LogicalType};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{DEFAULT_STATISTICS_TRUNCATE_LENGTH, WriterProperties};
 use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type as ParquetType, TypePtr};
 
 use crate::core::bits;
@@ -1155,6 +1155,8 @@ pub struct WriteOptions {
     /// Leaf columns, by their names in the written file, that carry a bloom filter, each with its false-positive
     /// probability.
     pub(crate) bloom_filters: Vec<(Vec<String>, f64)>,
+    /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
+    pub(crate) statistics_length: Option<usize>,
 }
 
 impl From<Compression> for WriteOptions {
@@ -1163,6 +1165,7 @@ impl From<Compression> for WriteOptions {
             codec,
             level: None,
             bloom_filters: Vec::new(),
+            statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
         }
     }
 }
@@ -1188,7 +1191,8 @@ impl WriteOptions {
         let mut props = WriterProperties::builder()
             .set_compression(compression)
             .set_max_row_group_row_count(None)
-            .set_max_row_group_bytes(None);
+            .set_max_row_group_bytes(None)
+            .set_statistics_truncate_length(self.statistics_length);
         for (path, fpp) in &self.bloom_filters {
             let column = ColumnPath::new(path.clone());
             props = props
@@ -2109,6 +2113,7 @@ mod tests {
             codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
             level: Some(9),
             bloom_filters: vec![(vec!["_raw".into()], 0.05), (vec!["nowhere".into()], 0.05)],
+            statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
         };
         let mut w = FileWriter::open(&schema, &options);
         w.write(&rows(&schema, &["a", "b"]));
@@ -2122,6 +2127,26 @@ mod tests {
         );
         plain.write(&rows(&schema, &["a", "b"]));
         assert_eq!(plain.finish().1.row_group(0).column(0).bloom_filter_offset(), None);
+    }
+
+    #[test]
+    fn a_files_statistics_keep_as_much_of_a_string_as_asked() {
+        let schema = raw_schema();
+        let long = "x".repeat(100);
+        let min = |statistics_length| {
+            let options = WriteOptions {
+                statistics_length,
+                ..Compression::None.into()
+            };
+            let mut w = FileWriter::open(&schema, &options);
+            w.write(&rows(&schema, &[&long]));
+            let (_, metadata) = w.finish();
+            let statistics = metadata.row_group(0).column(0).statistics().cloned().unwrap();
+            statistics.min_bytes_opt().unwrap().len()
+        };
+        assert_eq!(min(DEFAULT_STATISTICS_TRUNCATE_LENGTH), 64);
+        assert_eq!(min(Some(80)), 80);
+        assert_eq!(min(None), 100);
     }
 
     /// A zstd file's columns each keep a context while a row group is in progress, and give it up when it is taken.

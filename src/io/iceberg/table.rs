@@ -34,7 +34,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
-use super::manifest::{self, DataFileEntry, ManifestFile};
+use super::manifest::{self, DataFileEntry, ManifestFile, Metrics};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
@@ -411,6 +411,7 @@ impl WriteSettings {
                 codec,
                 level: property("write.parquet.compression-level").and_then(|v| v.parse().ok()),
                 bloom_filters,
+                statistics_length: manifest::statistics_length(properties),
             },
             row_group_bytes: bytes("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES),
             file_bytes: bytes("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
@@ -794,6 +795,9 @@ struct IcebergCommitter {
     spec: PartitionSpec,
     /// Each spec field's value type and transform.
     partition_types: Vec<(Primitive, Transform)>,
+    /// How much of each column's statistics its files' entries carry, as the table set it when `schema` or `spec` was
+    /// last taken.
+    metrics: Metrics,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
 }
@@ -936,6 +940,7 @@ impl IcebergCommitter {
                 ));
             }
         }
+        let metrics = Metrics::of(&metadata.properties, &schema, &config.table);
         Ok(IcebergCommitter {
             catalog,
             subject: d.name.clone(),
@@ -950,6 +955,7 @@ impl IcebergCommitter {
             schema,
             spec,
             partition_types,
+            metrics,
             lost: Lost::none(),
         })
     }
@@ -979,6 +985,7 @@ impl IcebergCommitter {
             evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
         self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
         self.metadata = loaded.metadata;
+        self.metrics = Metrics::of(&self.metadata.properties, &table, &self.table);
         self.schema = table;
         self.file_schema(schema)
     }
@@ -1007,6 +1014,7 @@ impl IcebergCommitter {
     fn reopen(&mut self) -> Result<(), String> {
         self.reload()?;
         (self.spec, self.partition_types) = default_spec(&self.metadata, &self.schema)?;
+        self.metrics = Metrics::of(&self.metadata.properties, &self.schema, &self.table);
         Ok(())
     }
 
@@ -1067,7 +1075,7 @@ impl IcebergCommitter {
         let stats = file
             .metadata
             .as_deref()
-            .map(|metadata| manifest::stats(metadata, &self.schema))
+            .map(|metadata| manifest::stats(metadata, &self.schema, &self.metrics))
             .unwrap_or_default();
         Ok(DataFileEntry::added(
             snapshot_id,
@@ -1561,6 +1569,7 @@ mod tests {
                         (vec!["http".into(), "host".into()], 0.05),
                         (vec!["id".into()], BLOOM_FILTER_FPP),
                     ],
+                    statistics_length: Some(64),
                 },
                 row_group_bytes: 8 << 20,
                 file_bytes: 256 << 20,

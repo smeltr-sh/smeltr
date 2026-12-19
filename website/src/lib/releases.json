@@ -32,6 +32,15 @@
             "prs": [1576]
           }
         ]
+      },
+      {
+        "title": "Destinations",
+        "items": [
+          {
+            "text": "An Iceberg destination now writes each column's statistics as the table's metrics settings ask: `write.metadata.metrics.default`, `write.metadata.metrics.column.<name>` and `write.metadata.metrics.max-inferred-column-defaults`. A table that sets none takes statistics for its first 100 columns and none for the rest, so a table that gains a column for each new key keeps its manifests small. To keep statistics for a later column, set its mode or raise the count. Before, every column took statistics, a string's cut to 16 characters, whatever the table set.",
+            "prs": []
+          }
+        ]
       }
     ]
   },

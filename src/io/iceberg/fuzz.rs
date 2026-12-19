@@ -137,6 +137,12 @@ const COVERED: &[&str] = &[
     "table row group size",
     "table target file size",
     "table bloom filter",
+    "table metrics none",
+    "table metrics counts",
+    "table metrics truncate",
+    "table metrics full",
+    "table metrics count",
+    "table metrics column",
     "evolution refused",
     "format version 3",
     "row ids assigned",
@@ -1362,6 +1368,72 @@ fn file_rows(bytes: Vec<u8>, leaves: &[(String, &str)]) -> Result<Vec<BTreeMap<S
     Ok(rows)
 }
 
+/// Err when the entry `file`, as `iceberg` reads it, does not carry the statistics the table's
+/// `write.metadata.metrics.*` properties ask of each column the record writes: none, counts without bounds, or a
+/// string's lower bound the least of `rows` cut to the mode's length. The fuzzer sets a default mode, a count of 0 or
+/// one column's mode, on tables of fewer than 100 columns, so no count of columns decides a mode here.
+fn metrics_as_asked(
+    file: &iceberg::spec::DataFile,
+    rows: &[BTreeMap<String, Val>],
+    leaves: &[(String, &str)],
+    schema: &iceberg::spec::Schema,
+    properties: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let property = |key: &str| {
+        properties
+            .get(&format!("write.metadata.metrics.{key}"))
+            .map(String::as_str)
+    };
+    for (leaf, kind) in leaves {
+        let Some(field) = schema.field_by_name(leaf) else {
+            continue;
+        };
+        let mode = (property(&format!("column.{leaf}")).or(property("default"))).unwrap_or(
+            match property("max-inferred-column-defaults") {
+                Some("0") => "none",
+                _ => "truncate(16)",
+            },
+        );
+        let (sized, counted) = (
+            file.column_sizes().contains_key(&field.id),
+            file.value_counts().contains_key(&field.id),
+        );
+        let bounded = file.lower_bounds().contains_key(&field.id) || file.upper_bounds().contains_key(&field.id);
+        let length = match mode {
+            "none" if sized || counted || bounded => {
+                return Err(format!("{leaf} has statistics, and its mode is none"));
+            }
+            "none" => continue,
+            _ if !sized || !counted => return Err(format!("{leaf} has no counts, and its mode is {mode}")),
+            "counts" if bounded => return Err(format!("{leaf} has bounds, and its mode is counts")),
+            "counts" => continue,
+            "full" => usize::MAX,
+            truncate => (truncate.strip_prefix("truncate(").and_then(|t| t.strip_suffix(')')))
+                .and_then(|n| n.parse().ok())
+                .ok_or(format!("the fuzzer set no mode {truncate}"))?,
+        };
+        let least = (rows.iter())
+            .filter_map(|row| match row.get(leaf) {
+                Some(Val::Str(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .min();
+        let Some(least) = least.filter(|_| *kind == "str") else {
+            continue;
+        };
+        let want: String = least.chars().take(length).collect();
+        match file.lower_bounds().get(&field.id).map(|d| d.literal()) {
+            Some(PrimitiveLiteral::String(lower)) if *lower == want => {}
+            other => {
+                return Err(format!(
+                    "{leaf}'s lower bound is {other:?}, and its mode {mode} makes it {want:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The table the fake holds, read back from it and from `store`, against the rows taken.
 /// Err when the data file `bytes` is not written as the table's `write.*` properties ask: its codec, where this writer
 /// has it, and a bloom filter on each column that asks for one.
@@ -1504,6 +1576,10 @@ fn check_table(
         written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.path))?;
         holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.path))?;
         let rows = file_rows(bytes, leaves)?;
+        if let Some(read) = &entry.entry {
+            metrics_as_asked(read, &rows, leaves, theirs, &table.properties)
+                .map_err(|e| format!("{}: {e}", entry.path))?;
+        }
         if rows.len() as u64 != entry.record_count {
             return Err(format!(
                 "{} holds {} rows, and its manifest says {}",
@@ -2088,6 +2164,26 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                     set(&format!("parquet.bloom-filter-fpp.column.{column}"), "0.05");
                 }
                 reached.push("table bloom filter".into());
+            }
+            let modes = ["none", "counts", "truncate(4)", "full"];
+            match rng.below(3) {
+                0 => {
+                    let mode = *rng.pick(&modes);
+                    set("metadata.metrics.default", mode);
+                    reached.push(format!("table metrics {}", mode.trim_end_matches("(4)")));
+                }
+                1 => {
+                    set("metadata.metrics.max-inferred-column-defaults", "0");
+                    reached.push("table metrics count".into());
+                }
+                _ => {}
+            }
+            if !leaves.is_empty() && rng.chance(2) {
+                set(
+                    &format!("metadata.metrics.column.{}", rng.pick(&leaves)),
+                    rng.pick(&modes),
+                );
+                reached.push("table metrics column".into());
             }
         }
         // As another engine set it: the number of small manifests that triggers a merge, low enough for a seed's

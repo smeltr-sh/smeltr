@@ -21,6 +21,7 @@ use apache_avro::types::Value;
 use apache_avro::{Codec, DeflateSettings, Reader, Schema as AvroSchema, Writer};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::DEFAULT_STATISTICS_TRUNCATE_LENGTH;
 use serde_json::{Value as Json, json};
 
 use crate::io::table::{self, Bound};
@@ -34,8 +35,158 @@ pub(crate) const TARGET_SIZE_BYTES: u64 = 8 * 1024 * 1024;
 /// are merged.
 pub(crate) const MIN_COUNT_TO_MERGE: usize = 100;
 
-/// The code points of a string bound, and the bytes of a binary one; Iceberg's `write.metadata.metrics.default`.
+/// The code points of a string bound, and the bytes of a binary one, where the table sets no metrics mode.
 const TRUNCATE_LENGTH: usize = 16;
+
+const DEFAULT_MODE: &str = "write.metadata.metrics.default";
+const COLUMN_MODE: &str = "write.metadata.metrics.column.";
+const MAX_INFERRED: &str = "write.metadata.metrics.max-inferred-column-defaults";
+
+/// How many columns take `truncate(16)` where the table sets no default mode; the rest take `none`.
+const MAX_INFERRED_COLUMNS: usize = 100;
+
+/// How much of a column's statistics a manifest entry carries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MetricsMode {
+    None,
+    /// Sizes and counts, without bounds.
+    Counts,
+    /// Counts, and bounds with a string cut to this many code points, a binary to this many bytes.
+    Truncate(usize),
+    /// Counts, and bounds whole.
+    Full,
+}
+
+impl MetricsMode {
+    /// The mode `text` names, read as Iceberg's `MetricsModes.fromString` reads it; `None` when it names none.
+    fn parse(text: &str) -> Option<MetricsMode> {
+        let text = text.to_ascii_lowercase();
+        Some(match text.as_str() {
+            "none" => MetricsMode::None,
+            "counts" => MetricsMode::Counts,
+            "full" => MetricsMode::Full,
+            _ => {
+                let digits = text.strip_prefix("truncate(")?.strip_suffix(')')?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                // Iceberg reads the length as a Java int, which a positive one fits.
+                let length = digits.parse::<i32>().ok().filter(|n| *n > 0)?;
+                MetricsMode::Truncate(usize::try_from(length).ok()?)
+            }
+        })
+    }
+
+    /// The length a bound is cut to, `usize::MAX` for a bound kept whole; `None` when the mode keeps no bounds.
+    fn bound_length(self) -> Option<usize> {
+        match self {
+            MetricsMode::None | MetricsMode::Counts => None,
+            MetricsMode::Truncate(length) => Some(length),
+            MetricsMode::Full => Some(usize::MAX),
+        }
+    }
+}
+
+/// Each column's metrics mode, by field id, as the table's `write.metadata.metrics.*` properties set it, the way
+/// Iceberg's `MetricsConfig` does: a mode a column sets wins, then the default mode, else `truncate(16)` for the
+/// first `max-inferred-column-defaults` columns and `none` for the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Metrics {
+    /// A column it does not hold takes `none`.
+    modes: HashMap<i32, MetricsMode>,
+}
+
+impl Metrics {
+    /// The modes the columns of `schema` take from `properties`. A mode that does not parse is ignored, with a warning
+    /// naming `table`, as Iceberg ignores it; so is a count that is not one.
+    pub(crate) fn of(properties: &BTreeMap<String, String>, schema: &Schema, table: &str) -> Metrics {
+        let parsed = |key: &str, value: &str| {
+            let mode = MetricsMode::parse(value);
+            if mode.is_none() {
+                tracing::warn!(name: "write", target: "destinations", table, key, value,
+                    "the table sets a metrics mode Iceberg has not, and it is ignored");
+            }
+            mode
+        };
+        let configured = properties.get(DEFAULT_MODE).and_then(|v| parsed(DEFAULT_MODE, v));
+        let limit = (properties.get(MAX_INFERRED))
+            .and_then(|value| usize::try_from(value.parse::<i32>().ok()?).ok())
+            .unwrap_or(MAX_INFERRED_COLUMNS);
+        let (mut names, mut order) = (HashMap::new(), Vec::new());
+        let top = (schema.fields.iter()).map(|f| (f.id, f.name.clone(), f.field_type.clone()));
+        columns(top.collect(), &mut names, &mut order);
+        let inferred = |i: usize| match configured {
+            Some(mode) => mode,
+            None if i < limit => MetricsMode::Truncate(TRUNCATE_LENGTH),
+            None => MetricsMode::None,
+        };
+        let mut modes: HashMap<i32, MetricsMode> =
+            order.into_iter().enumerate().map(|(i, id)| (id, inferred(i))).collect();
+        let ids: HashMap<&str, i32> = names.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+        for (key, value) in properties {
+            let Some(column) = key.strip_prefix(COLUMN_MODE) else {
+                continue;
+            };
+            if let (Some(id), Some(mode)) = (ids.get(column), parsed(key, value)) {
+                modes.insert(*id, mode);
+            }
+        }
+        Metrics { modes }
+    }
+
+    fn mode(&self, id: i32) -> MetricsMode {
+        self.modes.get(&id).copied().unwrap_or(MetricsMode::None)
+    }
+}
+
+/// The bytes a data file of a table with `properties` keeps of each string's and binary's min and max in its footer,
+/// so that no bound its longest metrics mode asks is cut there: `None`, whole, where a column's mode is `full`, and
+/// never fewer than Parquet's default.
+pub(crate) fn statistics_length(properties: &BTreeMap<String, String>) -> Option<usize> {
+    let default = DEFAULT_STATISTICS_TRUNCATE_LENGTH?;
+    (properties.iter())
+        .filter(|(key, _)| *key == DEFAULT_MODE || key.starts_with(COLUMN_MODE))
+        .filter_map(|(_, value)| MetricsMode::parse(value)?.bound_length())
+        // A code point takes up to 4 bytes in UTF-8.
+        .try_fold(default, |longest, length| Some(longest.max(length.checked_mul(4)?)))
+}
+
+/// Names each column of `parts` and what they hold in `names`, by its full name as Iceberg gives it, and puts each
+/// primitive one in `order`, in the order Iceberg counts them against `max-inferred-column-defaults`: the columns of
+/// `parts`, then what each holds.
+fn columns(parts: Vec<(i32, String, Type)>, names: &mut HashMap<i32, String>, order: &mut Vec<i32>) {
+    for (id, name, ty) in &parts {
+        names.insert(*id, name.clone());
+        if matches!(ty, Type::Primitive(_)) {
+            order.push(*id);
+        }
+    }
+    for (_, name, ty) in &parts {
+        columns(held(ty, name), names, order);
+    }
+}
+
+/// The columns `ty`, the type of the column `name`, holds directly: a struct's fields, a list's element, a map's key
+/// and value. Each is given with its id, its full name and its type.
+fn held(ty: &Type, name: &str) -> Vec<(i32, String, Type)> {
+    let under = |part: &str| format!("{name}.{part}");
+    match ty {
+        Type::Primitive(_) => Vec::new(),
+        Type::Struct(s) => (s.fields.iter())
+            .map(|f| (f.id, under(&f.name), f.field_type.clone()))
+            .collect(),
+        Type::List(l) => vec![(l.element_id, under("element"), (*l.element).clone())],
+        // A map is kept as the table wrote it; a part that does not read takes no place.
+        Type::Map(map) => [("key", "key-id"), ("value", "value-id")]
+            .into_iter()
+            .filter_map(|(part, id)| {
+                let id = i32::try_from(map.get(id)?.as_i64()?).ok()?;
+                let ty = serde_json::from_value::<Type>(map.get(part)?.clone()).ok()?;
+                Some((id, under(part), ty))
+            })
+            .collect(),
+    }
+}
 
 /// What an entry says happened to its file in the snapshot that wrote it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,9 +328,10 @@ struct FieldSummary {
     upper_bound: Option<Vec<u8>>,
 }
 
-/// Column statistics from a Parquet footer. A leaf without an Iceberg field id is skipped; a leaf inside a list or a
-/// map has sizes and counts but no bounds, and so does one whose row groups do not all carry min and max.
-pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema) -> Stats {
+/// Column statistics from a Parquet footer, as much of each column's as `metrics` gives it. A leaf without an Iceberg
+/// field id is skipped; a leaf inside a list or a map has sizes and counts but no bounds, and so does one whose row
+/// groups do not all carry min and max.
+pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema, metrics: &Metrics) -> Stats {
     let mut types = HashMap::new();
     bounded_types(&schema.fields, &mut types);
     let mut stats = Stats::default();
@@ -191,6 +343,10 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema) -> Stats {
             continue;
         }
         let id = info.id();
+        let mode = metrics.mode(id);
+        if mode == MetricsMode::None {
+            continue;
+        }
         let ty = types.get(&id);
         let kind = ty.and_then(Primitive::kind);
         let leaf = table::column_stats(metadata, column, kind.as_ref());
@@ -199,11 +355,11 @@ pub(crate) fn stats(metadata: &ParquetMetaData, schema: &Schema) -> Stats {
         if let Some(nulls) = leaf.nulls {
             stats.null_value_counts.insert(id, nulls);
         }
-        if let (Some(ty), Some((lower, upper))) = (ty, leaf.bounds) {
-            if let Some(lower) = serialize_bound(lower, ty, false) {
+        if let (Some(ty), Some((lower, upper)), Some(length)) = (ty, leaf.bounds, mode.bound_length()) {
+            if let Some(lower) = serialize_bound(lower, ty, false, length) {
                 stats.lower_bounds.insert(id, lower);
             }
-            if let Some(upper) = serialize_bound(upper, ty, true) {
+            if let Some(upper) = serialize_bound(upper, ty, true, length) {
                 stats.upper_bounds.insert(id, upper);
             }
         }
@@ -224,7 +380,8 @@ fn bounded_types(fields: &[NestedField], into: &mut HashMap<i32, Primitive>) {
     }
 }
 
-fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool) -> Option<Vec<u8>> {
+/// `bound` serialized, a string or a binary cut to `length`.
+fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool, length: usize) -> Option<Vec<u8>> {
     match bound {
         Bound::Boolean(b) => Some(vec![b as u8]),
         Bound::Int(v) => Some(v.to_le_bytes().to_vec()),
@@ -234,28 +391,28 @@ fn serialize_bound(bound: Bound, ty: &Primitive, upper: bool) -> Option<Vec<u8>>
         Bound::Bytes(bytes) if *ty == Primitive::String => {
             let s = std::str::from_utf8(&bytes).ok()?;
             let truncated = if upper {
-                truncate_string_upper(s)
+                truncate_string_upper(s, length)
             } else {
-                Some(truncate_string_lower(s))
+                Some(truncate_string_lower(s, length))
             };
             truncated.map(String::into_bytes)
         }
-        Bound::Bytes(bytes) if upper => truncate_binary_upper(&bytes),
-        Bound::Bytes(bytes) => Some(bytes[..bytes.len().min(TRUNCATE_LENGTH)].to_vec()),
+        Bound::Bytes(bytes) if upper => truncate_binary_upper(&bytes, length),
+        Bound::Bytes(bytes) => Some(bytes[..bytes.len().min(length)].to_vec()),
     }
 }
 
-fn truncate_string_lower(s: &str) -> String {
-    s.chars().take(TRUNCATE_LENGTH).collect()
+fn truncate_string_lower(s: &str, length: usize) -> String {
+    s.chars().take(length).collect()
 }
 
-/// The least string of at most 16 code points that is not below `s`, or `None` when there is none.
-fn truncate_string_upper(s: &str) -> Option<String> {
-    let mut prefix: Vec<char> = s.chars().take(TRUNCATE_LENGTH + 1).collect();
-    if prefix.len() <= TRUNCATE_LENGTH {
+/// The least string of at most `length` code points that is not below `s`, or `None` when there is none.
+fn truncate_string_upper(s: &str, length: usize) -> Option<String> {
+    let mut prefix: Vec<char> = s.chars().take(length.saturating_add(1)).collect();
+    if prefix.len() <= length {
         return Some(s.to_string());
     }
-    prefix.truncate(TRUNCATE_LENGTH);
+    prefix.truncate(length);
     while let Some(last) = prefix.pop() {
         // Surrogates are no code points a string can hold, so the one after U+D7FF is U+E000.
         let next = match last as u32 + 1 {
@@ -270,12 +427,12 @@ fn truncate_string_upper(s: &str) -> Option<String> {
     None
 }
 
-/// The least byte string of at most 16 bytes that is not below `bytes`, or `None` when there is none.
-fn truncate_binary_upper(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() <= TRUNCATE_LENGTH {
+/// The least byte string of at most `length` bytes that is not below `bytes`, or `None` when there is none.
+fn truncate_binary_upper(bytes: &[u8], length: usize) -> Option<Vec<u8>> {
+    if bytes.len() <= length {
         return Some(bytes.to_vec());
     }
-    let mut prefix = bytes[..TRUNCATE_LENGTH].to_vec();
+    let mut prefix = bytes[..length].to_vec();
     while let Some(last) = prefix.pop() {
         if last < u8::MAX {
             prefix.push(last + 1);
@@ -1540,7 +1697,11 @@ mod tests {
         let metadata = writer.close().unwrap();
         assert_eq!(metadata.num_row_groups(), 2);
 
-        let stats = stats(&metadata, &table_schema());
+        let stats = stats(
+            &metadata,
+            &table_schema(),
+            &Metrics::of(&BTreeMap::new(), &table_schema(), "t"),
+        );
         assert_eq!(
             stats.column_sizes.keys().copied().collect::<Vec<_>>(),
             vec![1, 2, 3, 4, 5, 7]
@@ -1571,31 +1732,207 @@ mod tests {
     }
 
     #[test]
+    fn a_metrics_mode_reads_as_iceberg_reads_it() {
+        for (text, mode) in [
+            ("none", Some(MetricsMode::None)),
+            ("Counts", Some(MetricsMode::Counts)),
+            ("FULL", Some(MetricsMode::Full)),
+            ("truncate(8)", Some(MetricsMode::Truncate(8))),
+            ("TRUNCATE(8)", Some(MetricsMode::Truncate(8))),
+            ("truncate(2147483647)", Some(MetricsMode::Truncate(2147483647))),
+            ("truncate(0)", None),
+            ("truncate(+8)", None),
+            ("truncate()", None),
+            ("truncate(2147483648)", None),
+            (" full", None),
+            ("some", None),
+        ] {
+            assert_eq!(MetricsMode::parse(text), mode, "{text}");
+        }
+    }
+
+    /// A schema whose columns Iceberg counts as 1, 6, 3, 5, 9, 10, 12: a struct's own primitive fields before what
+    /// its other fields hold, and a list's element and a map's key and value before what they hold.
+    fn nested_schema() -> Schema {
+        serde_json::from_value(json!({"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "a", "required": false, "type": "long"},
+            {"id": 2, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+                {"id": 3, "name": "b", "required": false, "type": "string"},
+                {"id": 4, "name": "t", "required": false, "type": {"type": "struct", "fields": [
+                    {"id": 5, "name": "c", "required": false, "type": "string"}
+                ]}}
+            ]}},
+            {"id": 6, "name": "d", "required": false, "type": "string"},
+            {"id": 7, "name": "l", "required": false, "type": {"type": "list", "element-id": 8,
+                "element-required": false, "element": {"type": "struct", "fields": [
+                    {"id": 9, "name": "e", "required": false, "type": "int"}
+                ]}}},
+            {"id": 13, "name": "m", "required": false, "type": {"type": "map", "key-id": 10, "key": "string",
+                "value-id": 11, "value-required": false, "value": {"type": "struct", "fields": [
+                    {"id": 12, "name": "f", "required": false, "type": "int"}
+                ]}}}
+        ]}))
+        .unwrap()
+    }
+
+    fn modes(properties: &[(&str, &str)]) -> Vec<MetricsMode> {
+        let properties = properties.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let metrics = Metrics::of(&properties, &nested_schema(), "t");
+        [1, 6, 3, 5, 9, 10, 12].map(|id| metrics.mode(id)).to_vec()
+    }
+
+    #[test]
+    fn columns_past_the_inferred_count_take_no_metrics() {
+        use MetricsMode::{Counts, Full, None, Truncate};
+        let t = Truncate(TRUNCATE_LENGTH);
+        assert_eq!(modes(&[]), vec![t; 7], "fewer columns than 100 all take truncate(16)");
+        let three = (MAX_INFERRED, "3");
+        assert_eq!(modes(&[three]), [vec![t; 3], vec![None; 4]].concat());
+        assert_eq!(
+            modes(&[three, ("write.metadata.metrics.column.s.t.c", "full")]),
+            vec![t, t, t, Full, None, None, None],
+            "a column's own mode wins over the count"
+        );
+        assert_eq!(
+            modes(&[
+                three,
+                ("write.metadata.metrics.column.l.element.e", "counts"),
+                ("write.metadata.metrics.column.m.key", "truncate(4)"),
+                ("write.metadata.metrics.column.m.value.f", "full"),
+                ("write.metadata.metrics.column.a", "none"),
+                ("write.metadata.metrics.column.d", "nonsense"),
+                ("write.metadata.metrics.column.nowhere", "full"),
+            ]),
+            vec![None, t, t, None, Counts, Truncate(4), Full],
+            "a column is named by its full name, its list's element and its map's key and value included"
+        );
+        assert_eq!(
+            modes(&[("write.metadata.metrics.default", "counts"), three]),
+            vec![Counts; 7]
+        );
+        assert_eq!(
+            modes(&[
+                ("write.metadata.metrics.default", "Counts"),
+                ("write.metadata.metrics.column.a", "full")
+            ]),
+            [vec![Full], vec![Counts; 6]].concat()
+        );
+        assert_eq!(
+            modes(&[("write.metadata.metrics.default", "sometimes"), three]),
+            modes(&[three])
+        );
+        assert_eq!(
+            modes(&[(MAX_INFERRED, "-1")]),
+            vec![t; 7],
+            "a negative count is the default"
+        );
+        assert_eq!(modes(&[(MAX_INFERRED, "many")]), vec![t; 7]);
+        assert_eq!(modes(&[(MAX_INFERRED, "0")]), vec![None; 7]);
+    }
+
+    #[test]
+    fn a_footer_keeps_what_the_longest_mode_asks() {
+        let length = |properties: &[(&str, &str)]| {
+            statistics_length(&properties.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+        };
+        assert_eq!(length(&[]), Some(64));
+        assert_eq!(length(&[("write.metadata.metrics.default", "truncate(8)")]), Some(64));
+        assert_eq!(
+            length(&[
+                ("write.metadata.metrics.default", "counts"),
+                ("write.metadata.metrics.column.a", "truncate(100)"),
+                ("write.metadata.metrics.column.b", "truncate(30)"),
+                ("write.parquet.bloom-filter-enabled.column.c", "full"),
+            ]),
+            Some(400),
+            "a code point is up to 4 bytes"
+        );
+        assert_eq!(length(&[("write.metadata.metrics.column.a", "full")]), None);
+        assert_eq!(length(&[("write.metadata.metrics.column.a", "fully")]), Some(64));
+    }
+
+    #[test]
+    fn a_file_carries_as_much_of_each_column_as_its_mode_gives() {
+        let fields = vec![
+            with_id(Field::new("host", DataType::Utf8, true), 2),
+            with_id(Field::new("bytes", DataType::Int64, true), 3),
+            with_id(Field::new("ratio", DataType::Float64, true), 5),
+        ];
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(vec!["a-very-long-hostname-beyond-sixteen", "b"])),
+            Arc::new(Int64Array::from(vec![5, -2])),
+            Arc::new(Float64Array::from(vec![0.5, 1.5])),
+        ];
+        let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        let properties = BTreeMap::from([
+            ("write.metadata.metrics.default".to_string(), "full".to_string()),
+            ("write.metadata.metrics.column.bytes".to_string(), "counts".to_string()),
+            ("write.metadata.metrics.column.ratio".to_string(), "none".to_string()),
+        ]);
+        let whole = stats(
+            &metadata,
+            &table_schema(),
+            &Metrics::of(&properties, &table_schema(), "t"),
+        );
+        assert_eq!(whole.column_sizes.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(whole.value_counts.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(whole.null_value_counts.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            whole.lower_bounds.keys().copied().collect::<Vec<_>>(),
+            vec![2],
+            "counts keep no bounds"
+        );
+        assert_eq!(
+            whole.lower_bounds[&2],
+            b"a-very-long-hostname-beyond-sixteen".to_vec(),
+            "full keeps a bound whole"
+        );
+
+        let cut = BTreeMap::from([("write.metadata.metrics.default".to_string(), "truncate(4)".to_string())]);
+        let cut = stats(&metadata, &table_schema(), &Metrics::of(&cut, &table_schema(), "t"));
+        assert_eq!(
+            (&cut.lower_bounds[&2], &cut.upper_bounds[&2]),
+            (&b"a-ve".to_vec(), &b"b".to_vec())
+        );
+        assert_eq!(
+            cut.lower_bounds[&3],
+            (-2i64).to_le_bytes().to_vec(),
+            "a number is never cut"
+        );
+    }
+
+    #[test]
     fn a_string_bound_is_truncated_to_sixteen_code_points() {
         let long = "abcdefghijklmnopqrstu";
-        assert_eq!(truncate_string_lower(long), "abcdefghijklmnop");
-        assert_eq!(truncate_string_upper(long).unwrap(), "abcdefghijklmnoq");
-        assert_eq!(truncate_string_upper("short").unwrap(), "short");
+        assert_eq!(truncate_string_lower(long, 16), "abcdefghijklmnop");
+        assert_eq!(truncate_string_upper(long, 16).unwrap(), "abcdefghijklmnoq");
+        assert_eq!(truncate_string_upper("short", 16).unwrap(), "short");
 
         let wide = "ééééééééééééééééé";
-        assert_eq!(truncate_string_lower(wide).chars().count(), 16);
-        assert_eq!(truncate_string_upper(wide).unwrap(), format!("{}ê", "é".repeat(15)));
+        assert_eq!(truncate_string_lower(wide, 16).chars().count(), 16);
+        assert_eq!(truncate_string_upper(wide, 16).unwrap(), format!("{}ê", "é".repeat(15)));
 
         let last_is_max = format!("{}\u{10FFFF}zz", "a".repeat(15));
         assert_eq!(
-            truncate_string_upper(&last_is_max).unwrap(),
+            truncate_string_upper(&last_is_max, 16).unwrap(),
             format!("{}b", "a".repeat(14))
         );
         assert_eq!(
-            truncate_string_upper(&format!("{}\u{D7FF}z", "a".repeat(15))).unwrap(),
+            truncate_string_upper(&format!("{}\u{D7FF}z", "a".repeat(15)), 16).unwrap(),
             format!("{}\u{E000}", "a".repeat(15))
         );
-        assert_eq!(truncate_string_upper(&"\u{10FFFF}".repeat(17)), None);
+        assert_eq!(truncate_string_upper(&"\u{10FFFF}".repeat(17), 16), None);
 
-        assert_eq!(truncate_binary_upper(&[0xFF; 17]), None);
+        assert_eq!(truncate_binary_upper(&[0xFF; 17], 16), None);
         let mut bytes = vec![1u8; 15];
         bytes.extend([0xFF, 3]);
-        assert_eq!(truncate_binary_upper(&bytes), Some([vec![1u8; 14], vec![2]].concat()));
+        assert_eq!(
+            truncate_binary_upper(&bytes, 16),
+            Some([vec![1u8; 14], vec![2]].concat())
+        );
     }
 
     fn listed(spec_id: i32, length: i64, content: Content) -> ManifestFile {
