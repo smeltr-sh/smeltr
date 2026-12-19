@@ -69,7 +69,11 @@ pub(crate) struct Writer<'r> {
     /// Each row's pattern, `words` words per row: a bit per validity `pattern_columns` names, set when it holds a value.
     patterns: Vec<u64>,
     words: usize,
-    programs: HashMap<Box<[u64]>, Program<'r>>,
+    programs: Vec<Program<'r>>,
+    /// Each pattern's program, by its index in `programs`.
+    by_pattern: HashMap<Box<[u64]>, usize>,
+    /// The row written last and the index of its program.
+    last: Option<(usize, usize)>,
     stack: Vec<Frame<'r>>,
 }
 
@@ -96,7 +100,9 @@ impl<'r> Writer<'r> {
             view,
             patterns,
             words,
-            programs: HashMap::new(),
+            programs: Vec::new(),
+            by_pattern: HashMap::new(),
+            last: None,
             stack: Vec::new(),
         }
     }
@@ -104,17 +110,25 @@ impl<'r> Writer<'r> {
     /// Writes `row`'s JSON document into `out`, clearing it first.
     pub(crate) fn write_row(&mut self, row: usize, out: &mut Vec<u8>) {
         out.clear();
-        let pattern = &self.patterns[row * self.words..(row + 1) * self.words];
-        let view = self.view;
-        let program = match self.programs.get(pattern) {
-            Some(program) => program,
-            None => {
-                let mut program = Program::new();
-                compile(&view.root, None, false, &view.leaves, row, 1, &mut program);
-                self.programs.entry(pattern.into()).or_insert(program)
-            }
+        let words = self.words;
+        let pattern = |row: usize| row * words..(row + 1) * words;
+        let index = match self.last {
+            // Rows of one pattern come in runs, and a run's rows need no lookup.
+            Some((previous, index)) if self.patterns[pattern(previous)] == self.patterns[pattern(row)] => index,
+            _ => match self.by_pattern.get(&self.patterns[pattern(row)]) {
+                Some(&index) => index,
+                None => {
+                    let mut program = Program::new();
+                    compile(&self.view.root, None, false, &self.view.leaves, row, 1, &mut program);
+                    let index = self.programs.len();
+                    self.programs.push(program);
+                    self.by_pattern.insert(self.patterns[pattern(row)].into(), index);
+                    index
+                }
+            },
         };
-        run(program, None, row, &mut self.stack, out);
+        self.last = Some((row, index));
+        run(&self.programs[index], None, row, &mut self.stack, out);
         // The comma that follows the object, or `{}` when it wrote nothing.
         if out.pop().is_none() {
             out.extend_from_slice(b"{}");
@@ -1349,6 +1363,25 @@ mod tests {
         a.reclaim(&mut pool);
         b.reclaim(&mut pool);
         rest.reclaim(&mut pool);
+    }
+
+    /// A row whose pattern is the last written row's runs that row's program, and a row of another pattern runs its
+    /// own, in whatever order rows are written: in runs, alternating, skipping rows, backwards.
+    #[test]
+    fn a_row_runs_its_own_patterns_program_whatever_row_came_before() {
+        let mut pool = BufferPool::new();
+        let a = i64_col(&mut pool, &[Some(1), Some(2), None, None, Some(5), None, Some(7)]);
+        let b = str_col(&mut pool, &[Some("x"); 7]);
+        let s = RecordView::from_places([(tree::Place::Leaf("a".into()), &a), (tree::Place::Leaf("b".into()), &b)]);
+        let mut writer = Writer::new(&s, 7);
+        let mut out = Vec::new();
+        for row in [0, 1, 2, 3, 4, 5, 6, 6, 3, 5, 0, 2, 4] {
+            writer.write_row(row, &mut out);
+            assert_eq!(out, s.row(row), "row {row} writes as it does alone");
+        }
+        assert_eq!(writer.programs.len(), 2, "one program for each of the two patterns");
+        a.reclaim(&mut pool);
+        b.reclaim(&mut pool);
     }
 
     /// Each row as a batch's writer writes it, checked against the row written alone.
