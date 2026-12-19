@@ -86,6 +86,7 @@ pub(crate) mod tests {
 
     pub(crate) fn kafka_source(id: &str) -> SourceDto {
         SourceDto {
+            folder: None,
             id: id.to_string(),
             kind: SourceKindDto::Kafka(KafkaSourceDto {
                 unknown: Default::default(),

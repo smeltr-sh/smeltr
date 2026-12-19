@@ -277,6 +277,7 @@ mod tests {
 
     fn pipeline(id: &str, steps: Vec<StepDto>) -> PipelineDto {
         PipelineDto {
+            folder: None,
             id: id.to_string(),
             name: id.to_string(),
             steps,
@@ -310,6 +311,7 @@ mod tests {
 
     fn source(id: &str, topic: &str) -> SourceDto {
         SourceDto {
+            folder: None,
             id: id.to_string(),
             kind: SourceKindDto::Kafka(KafkaSourceDto {
                 unknown: Default::default(),
@@ -658,6 +660,7 @@ mod tests {
     #[test]
     fn a_route_is_reached_by_the_dlq_of_a_destination_it_delivers_to() {
         let kafka = |id: &str, topic: &str, dlq: Option<&str>| DestinationDto {
+            folder: None,
             id: id.to_string(),
             on_exception: dlq.map(|d| OnExceptionDto {
                 kinds: [(

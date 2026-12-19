@@ -912,6 +912,7 @@ fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
 fn at_source() -> smeltr::heartbeat::CaptureInvitation {
     smeltr::heartbeat::CaptureInvitation {
         source: Some(smeltr::config_file::SourceDto {
+            folder: None,
             id: "source-0".to_string(),
             kind: smeltr::config_file::SourceKindDto::Kafka(KafkaSourceDto {
                 unknown: Default::default(),

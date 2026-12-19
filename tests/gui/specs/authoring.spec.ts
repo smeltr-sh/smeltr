@@ -5793,6 +5793,93 @@ test('A10: a viewer exports a pipeline from the Pipelines list, and is offered n
   await expect(viewer.getByRole('link', { name: '+ Add pipeline' })).toHaveCount(0);
 });
 
+// A10, folders: any list files its rows under folders from a row's menu, and shows a band per folder that folds.
+test("A10: a source and a pipeline are filed under a new folder, bands list by name with shared/'s apart, and a list with no folder shows no band", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  const metrics = (id: string, folder?: string) => ({
+    id,
+    type: 'metrics',
+    bucketSeconds: 10,
+    ...(folder ? { folder } : {}),
+  });
+  await api.put(`/api/areas/shared/sources-and-routes${ON}`, {
+    sources: [metrics('m-lon', 'emea'), metrics('m-syd'), metrics('m-zrh', 'zurich')],
+  });
+  await api.put(`/api/areas/shared/pipelines/tidy${ON}`, { id: 'tidy', name: 'tidy', steps: [] });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
+  ]);
+  const band = (folder: string) =>
+    admin.getByRole('button', { name: new RegExp(`^${folder} \\d+$`) });
+  const file = async (row: string, folder: string) => {
+    await openRowMenu(admin, `More actions for ${row}`);
+    await admin.getByRole('button', { name: 'Folder…' }).click();
+    const dialog = admin.getByRole('dialog', { name: `folder for ${row}` });
+    await dialog.getByRole('combobox', { name: 'folder' }).click();
+    await admin.getByRole('option', { name: '+ New folder…' }).click();
+    await dialog.getByRole('textbox', { name: 'new folder' }).fill(folder);
+    await dialog.getByRole('button', { name: 'Set folder' }).click();
+  };
+
+  // Routes: m-syd moves from "no folder" to its new band, and is saved only with the page.
+  await goto(admin, leader, '#/build/routes');
+  // The bands are in their names' order, "no folder" among them, set apart by its style.
+  await expect(admin.locator('span.band')).toHaveText(['emea 1', 'no folder 1', 'zurich 1']);
+  await expect(band('no folder').locator('em')).toHaveText('no folder');
+  await file('m-syd', 'apac');
+  await expect(band('apac')).toBeVisible();
+  await expect(band('no folder')).toHaveCount(0);
+  const folderOf = async (id: string) =>
+    (await api.get(`/api/areas/shared${ON}`)).config.sources.find(
+      (s: { id: string }) => s.id === id,
+    ).folder;
+  expect(await folderOf('m-syd')).toBeUndefined();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(() => folderOf('m-syd')).toBe('apac');
+  // A band folds away its rows.
+  await band('apac').click();
+  await expect(admin.getByRole('button', { name: /^m-syd\b/ })).toHaveCount(0);
+
+  // Pipelines have no Save on their list: filing one saves it at once.
+  await goto(admin, leader, '#/build/pipelines');
+  await expect(band('no folder')).toHaveCount(0);
+  await file('tidy', 'cleanup');
+  await expect(band('cleanup')).toBeVisible();
+  await expect
+    .poll(
+      async () =>
+        (await api.get(`/api/areas/shared${ON}`)).config.pipelines.find(
+          (p: { id: string }) => p.id === 'tidy',
+        ).folder,
+    )
+    .toBe('cleanup');
+
+  // Destinations, where nothing has a folder, list as they always have.
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('button', { name: /^es-a\b/ })).toBeVisible();
+  await expect(band('no folder')).toHaveCount(0);
+  // In a worker group, shared/'s pipelines are a band of their own, by their folder in shared/, with the dot, and only
+  // shared/ files them.
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/fw${ON}`, {
+    id: 'fw',
+    name: 'fw',
+    folder: 'cleanup',
+    steps: [],
+  });
+  await goto(admin, leader, '#/build/pipelines');
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await admin.reload();
+  await expect(admin.locator('span.band')).toHaveText(['cleanup 1', 'shared/cleanup 1']);
+  await expect(admin.getByRole('button', { name: 'from shared/ shared/cleanup 1' })).toBeVisible();
+  await openRowMenu(admin, 'More actions for tidy');
+  await expect(admin.getByRole('button', { name: 'Edit in shared/', exact: true })).toBeVisible();
+  await expect(admin.getByRole('button', { name: 'Folder…' })).toHaveCount(0);
+});
+
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
 // source a file sets to trace shows the debug it reads.
 test('A10: a logs source never offers trace, and one set to trace shows debug', async ({

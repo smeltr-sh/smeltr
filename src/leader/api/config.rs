@@ -2810,6 +2810,7 @@ mod tests {
     #[test]
     fn two_pipeline_names_that_slugify_the_same_are_refused() {
         let pipeline = |id: &str| crate::config_file::PipelineDto {
+            folder: None,
             id: id.to_string(),
             name: id.to_string(),
             steps: vec![],
@@ -2984,6 +2985,7 @@ mod tests {
         assert_eq!(text, "{ broken");
 
         let fixed = serde_json::to_string(&PipelineDto {
+            folder: None,
             id: "x".to_string(),
             name: "x".to_string(),
             steps: vec![],
@@ -3086,6 +3088,7 @@ mod tests {
     fn pipeline_saves_keep_unique_ids_when_names_repeat_or_change() {
         let data = a_repo("pipeline-stable-ids");
         let pipeline = |name: &str, steps| PipelineDto {
+            folder: None,
             // A stale or conflicting body ID cannot replace the resource named by the path.
             id: "New Pipeline".into(),
             name: name.into(),
@@ -3140,6 +3143,7 @@ mod tests {
             &Actor::system(),
             |file| {
                 file.sources.push(SourceDto {
+                    folder: None,
                     id: "source-a".into(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 });
@@ -3192,6 +3196,7 @@ mod tests {
             &Actor::system(),
             |file| {
                 file.sources = vec![SourceDto {
+                    folder: None,
                     id: "source-1".to_string(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 }]
@@ -3323,6 +3328,7 @@ mod tests {
             &Actor::system(),
             |file| {
                 file.sources = vec![SourceDto {
+                    folder: None,
                     id: "source-1".to_string(),
                     kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
                 }]
@@ -3379,12 +3385,14 @@ mod tests {
         };
         save(Touches::Sources, &|file| {
             file.sources = vec![SourceDto {
+                folder: None,
                 id: "source-1".to_string(),
                 kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
             }]
         });
         save(Touches::OnlyPipelines, &|file| {
             file.pipelines.push(config_file::PipelineDto {
+                folder: None,
                 id: "new".to_string(),
                 name: "new".to_string(),
                 steps: vec![],
@@ -3415,6 +3423,7 @@ mod tests {
     #[test]
     fn a_pipeline_save_writes_what_changed_and_removes_what_went() {
         let pipeline = |id: &str| config_file::PipelineDto {
+            folder: None,
             id: id.to_string(),
             name: id.to_string(),
             steps: vec![],
@@ -3531,6 +3540,7 @@ mod tests {
             "shared",
             "sources.json",
             serde_json::to_vec(&vec![SourceDto {
+                folder: None,
                 id: "fleet-audit".to_string(),
                 kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
             }])
@@ -3540,6 +3550,7 @@ mod tests {
             "west",
             "pipelines/passthrough.json",
             serde_json::to_vec(&PipelineDto {
+                folder: None,
                 id: "passthrough".to_string(),
                 name: "passthrough".to_string(),
                 steps: vec![],
@@ -3900,6 +3911,7 @@ mod tests {
             "shared",
             "sources.json",
             serde_json::to_vec(&vec![SourceDto {
+                folder: None,
                 id: "fleet-audit".to_string(),
                 kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
             }])
@@ -3910,6 +3922,7 @@ mod tests {
             "west",
             "pipelines/passthrough.json",
             serde_json::to_vec(&PipelineDto {
+                folder: None,
                 id: "passthrough".to_string(),
                 name: "passthrough".to_string(),
                 steps: vec![],
@@ -3970,6 +3983,7 @@ mod tests {
         // Built rather than written out, so the fixture cannot drift from the shape the loader expects.
         let source = |id: &str| {
             serde_json::to_vec(&vec![SourceDto {
+                folder: None,
                 id: id.to_string(),
                 kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
             }])
@@ -4905,6 +4919,7 @@ mod tests {
 
     fn a_source(id: &str) -> SourceDto {
         SourceDto {
+            folder: None,
             id: id.to_string(),
             kind: config_file::SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 10 }),
         }

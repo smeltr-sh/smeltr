@@ -31,6 +31,7 @@
   import SearchBox from './SearchBox.svelte';
   import ErrorCount from './ErrorCount.svelte';
   import EditInShared from './EditInShared.svelte';
+  import FolderDialog from './FolderDialog.svelte';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -54,6 +55,8 @@
     idOf,
     nameOf = idOf,
     href,
+    folderOf,
+    onfolder,
     typeOf,
     typeLabel,
     columns,
@@ -89,6 +92,12 @@
      * link switches to `shared/` (`EditInShared`). A row's menu shows even when the person cannot edit, so
      * `rowActions` must offer only what they may do. */
     href?: (item: T) => string;
+    /** The folder a row is listed under: '' or `undefined` for none. Rows fall into bands once a row of this scope has a
+     * folder or a row comes from `shared/`. */
+    folderOf?: (item: T) => string | undefined;
+    /** Called with a row of this scope and the `folder` to file it under ('' for none). The row's menu offers it as
+     * Folder…. */
+    onfolder?: (item: T, folder: string) => void;
     typeOf?: (item: T) => string;
     typeLabel?: (type: string) => string;
     columns: ObjectColumn<T>[];
@@ -148,6 +157,7 @@
       ...columns.map((c) => c.text?.(item) ?? String(c.value(item) ?? '')),
     ];
     if (typeOf) texts.push(label(typeOf(item)));
+    texts.push(folderOf?.(item) ?? '');
     return texts.some((t) => t.toLowerCase().includes(q));
   }
 
@@ -174,6 +184,36 @@
     });
   });
 
+  const folderIn = (item: T) => folderOf?.(item) ?? '';
+  const isShared = (item: T) => shared.includes(item) || fromShared(item);
+  /** The band `item` is listed in: `shared/`'s rows are kept apart from this scope's rows, folder by folder. */
+  const bandOf = (item: T) => ({ shared: isShared(item), folder: folderIn(item) });
+  const bandKey = ({ shared, folder }: { shared: boolean; folder: string }) =>
+    `${shared}/${folder}`;
+  const folders = $derived(
+    [...new Set(items.filter((item) => !fromShared(item)).map(folderIn))]
+      .filter((f) => f !== '')
+      .sort(),
+  );
+  const NO_FOLDER = 'no folder';
+  type Band = { shared: boolean; folder: string; name: string; rows: Row[] };
+  /** Returns the rows grouped into bands, in the order of the bands' names, or `null` when this scope has no folder and
+   * no row comes from `shared/`. */
+  const bands = $derived.by(() => {
+    if (folders.length === 0 && !all.some(isShared)) return null;
+    const by = new Map<string, Band>();
+    for (const row of order) {
+      const { shared, folder } = bandOf(row.item);
+      const name = shared ? `shared/${folder}` : folder || NO_FOLDER;
+      const band = by.get(bandKey({ shared, folder })) ?? { shared, folder, name, rows: [] };
+      band.rows.push(row);
+      by.set(bandKey(band), band);
+    }
+    return [...by.values()].sort((a, b) => a.name.localeCompare(b.name));
+  });
+  const folded = new SvelteSet<string>();
+  let filing = $state<T | null>(null);
+
   const template = $derived(
     [
       'minmax(10rem, 1.2fr)',
@@ -189,6 +229,7 @@
       chip = null;
       if (!kept(item)) narrowing.widen();
     }
+    folded.delete(bandKey(bandOf(item)));
     opened.add(item);
     await tick();
   }
@@ -252,6 +293,9 @@
     {#if onduplicate}
       <button type="button" class="pick" onclick={() => onduplicate(item)}>Duplicate</button>
     {/if}
+    {#if i >= 0 && onfolder && !readOnly && !fromShared(item)}
+      <button type="button" class="pick" onclick={() => (filing = item)}>Folder&hellip;</button>
+    {/if}
     {#if i < 0}{@render sharedActions(item)}{:else}{@render rowActions(item, i)}{/if}
   </RowMenu>
 {/snippet}
@@ -275,59 +319,93 @@
         </div>
       {/each}
     </div>
-    {#each order as { item, i } (item)}
-      {@const id = idOf(item)}
-      {#snippet cells()}
-        <span class="row-cells">
-          <span class="cell id ellipsis">
-            {#if i < 0 || fromShared(item)}<span class="shared-dot" title="from shared/"
-              ></span>{/if}{#if href && i < 0}<EditInShared
-                hash={href(item)}
-                label={nameOf(item)}
-              />{:else if href}<a href={href(item)}>{nameOf(item)}</a>{:else}{nameOf(item)}{/if}
-          </span>
-          {#if typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
-          {#each columns as c (c.key)}
-            {@const text = c.text?.(item) ?? c.value(item) ?? ''}
-            {@const to = c.href?.(item)}
-            <span class="cell ellipsis"
-              >{#if to}<a href={to}>{text}</a>{:else}{text}{/if}</span
-            >
-          {/each}
-        </span>
-      {/snippet}
-      <div class="row" class:highlight={highlight === id} id={anchor(item)}>
-        {#if i < 0 || href}
-          <Collapsible variant="row" fixed>
-            {#snippet summary()}{@render cells()}{/snippet}
-            {#snippet actions()}{@render menu(item, i)}{/snippet}
-          </Collapsible>
-        {:else}
-          <ValidationItem {id} open={() => void reveal(item)}>
-            <Collapsible
-              variant="row"
-              bind:open={
-                () => opened.has(item), (v) => (v ? opened.add(item) : opened.delete(item))
-              }
-            >
-              {#snippet summary()}{@render cells()}{/snippet}
-              {#snippet actions()}
-                <ErrorCount
-                  errors={validation?.placed.filter((e) => idsOf(item).includes(e.item.id))
-                    .length ?? 0}
-                />
-                {#if !readOnly}{@render menu(item, i)}{/if}
-              {/snippet}
-              {@render body?.(item, i)}
-            </Collapsible>
-          </ValidationItem>
-        {/if}
-      </div>
+    {#if bands}
+      {#each bands as band (bandKey(band))}
+        <Collapsible
+          variant="band"
+          bind:open={
+            () => !folded.has(bandKey(band)),
+            (v) => (v ? folded.delete(bandKey(band)) : folded.add(bandKey(band)))
+          }
+        >
+          {#snippet summary()}<span class="band"
+              >{#if band.shared}<span class="shared-dot" title="from shared/"
+                ></span>{/if}{#if !band.shared && !band.folder}<em>{NO_FOLDER}</em
+                >{:else}{band.name}{/if}
+              <span class="dim">{band.rows.length}</span></span
+            >{/snippet}
+          {@render rows(band.rows)}
+        </Collapsible>
+      {/each}
     {:else}
+      {@render rows(order)}
+    {/if}
+    {#if order.length === 0}
       <p class="none">No {noun} matches.</p>
-    {/each}
+    {/if}
   </div>
 {/if}
+<FolderDialog
+  open={filing !== null}
+  name={filing === null ? '' : nameOf(filing)}
+  folder={filing === null ? '' : folderIn(filing)}
+  {folders}
+  onfile={(folder) => {
+    if (filing !== null) onfolder?.(filing, folder);
+    filing = null;
+  }}
+  oncancel={() => (filing = null)}
+/>
+
+{#snippet rows(list: Row[])}
+  {#each list as { item, i } (item)}
+    {@const id = idOf(item)}
+    {#snippet cells()}
+      <span class="row-cells">
+        <span class="cell id ellipsis">
+          {#if i < 0 || fromShared(item)}<span class="shared-dot" title="from shared/"
+            ></span>{/if}{#if href && i < 0}<EditInShared
+              hash={href(item)}
+              label={nameOf(item)}
+            />{:else if href}<a href={href(item)}>{nameOf(item)}</a>{:else}{nameOf(item)}{/if}
+        </span>
+        {#if typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
+        {#each columns as c (c.key)}
+          {@const text = c.text?.(item) ?? c.value(item) ?? ''}
+          {@const to = c.href?.(item)}
+          <span class="cell ellipsis"
+            >{#if to}<a href={to}>{text}</a>{:else}{text}{/if}</span
+          >
+        {/each}
+      </span>
+    {/snippet}
+    <div class="row" class:highlight={highlight === id} id={anchor(item)}>
+      {#if i < 0 || href}
+        <Collapsible variant="row" fixed>
+          {#snippet summary()}{@render cells()}{/snippet}
+          {#snippet actions()}{@render menu(item, i)}{/snippet}
+        </Collapsible>
+      {:else}
+        <ValidationItem {id} open={() => void reveal(item)}>
+          <Collapsible
+            variant="row"
+            bind:open={() => opened.has(item), (v) => (v ? opened.add(item) : opened.delete(item))}
+          >
+            {#snippet summary()}{@render cells()}{/snippet}
+            {#snippet actions()}
+              <ErrorCount
+                errors={validation?.placed.filter((e) => idsOf(item).includes(e.item.id)).length ??
+                  0}
+              />
+              {#if !readOnly}{@render menu(item, i)}{/if}
+            {/snippet}
+            {@render body?.(item, i)}
+          </Collapsible>
+        </ValidationItem>
+      {/if}
+    </div>
+  {/each}
+{/snippet}
 
 <style>
   .toolbar {
@@ -411,5 +489,9 @@
 
   .none {
     padding: 0.6rem 0.7rem;
+  }
+
+  .band {
+    font-weight: 600;
   }
 </style>

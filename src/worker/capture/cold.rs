@@ -595,6 +595,7 @@ mod tests {
         let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1, 1_000_000, 10);
         inv.source = Some(SourceDto {
+            folder: None,
             id: "self".to_string(),
             kind: SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 1 }),
         });
@@ -821,6 +822,7 @@ mod tests {
         let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 1_000_000, 1_000_000, 30);
         inv.source = Some(SourceDto {
+            folder: None,
             id: "self".into(),
             kind: SourceKindDto::Metrics(MetricsSourceDto { bucket_seconds: 1 }),
         });
@@ -878,6 +880,7 @@ mod tests {
         let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 10, 1_000_000, 30);
         inv.source = Some(SourceDto {
+            folder: None,
             id: "own-logs".into(),
             kind: SourceKindDto::Logs(LogsSourceDto {
                 min_level: Default::default(),

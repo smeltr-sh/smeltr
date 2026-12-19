@@ -165,6 +165,8 @@
           noun="destination"
           {validation}
           idOf={(d) => d.id}
+          folderOf={(d) => d.folder}
+          onfolder={(d, folder) => (d.folder = folder || undefined)}
           typeOf={(d) => d.type}
           typeLabel={(t) => typeLabel(t as DestinationDto['type'])}
           columns={[

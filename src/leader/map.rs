@@ -702,6 +702,7 @@ mod tests {
 
     fn source(id: &str, topic: &str) -> SourceDto {
         SourceDto {
+            folder: None,
             id: id.to_string(),
             kind: SourceKindDto::Kafka(KafkaSourceDto {
                 unknown: Default::default(),
@@ -721,6 +722,7 @@ mod tests {
 
     fn destination(id: &str) -> DestinationDto {
         DestinationDto {
+            folder: None,
             id: id.to_string(),
             on_exception: None,
             kind: DestinationKindDto::Kafka(KafkaDestinationDto {
@@ -746,6 +748,7 @@ mod tests {
 
     fn pipeline(id: &str, name: &str, steps: Vec<StepDto>) -> PipelineDto {
         PipelineDto {
+            folder: None,
             id: id.to_string(),
             name: name.to_string(),
             steps,

@@ -3264,6 +3264,7 @@ mod tests {
             group: "g".to_string(),
             destination: None,
             source: Some(crate::config_file::SourceDto {
+                folder: None,
                 id: "orders".to_string(),
                 kind: crate::config_file::SourceKindDto::Kafka(crate::config_file::KafkaSourceDto {
                     unknown: Default::default(),

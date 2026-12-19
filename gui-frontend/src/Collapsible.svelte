@@ -9,6 +9,7 @@
   - Inside a `ValidationItem`, a save error on a field of that item opens it.
   - `row` is one row of a list that holds many (`ObjectList`): no card of its own, a hairline between
     rows. A `fixed` row has nothing to open and keeps the caret's room, so its cells line up.
+  - `band` holds rows of such a list under a heading: its body is the rows themselves, edge to edge.
 -->
 <script lang="ts">
   import ChevronIcon from './ChevronIcon.svelte';
@@ -28,7 +29,7 @@
     children,
   }: {
     open?: boolean | undefined;
-    variant?: 'card' | 'row';
+    variant?: 'card' | 'row' | 'band';
     fixed?: boolean;
     summary: Snippet;
     actions?: Snippet;
@@ -140,13 +141,15 @@
     padding: 0.7rem;
   }
 
-  .collapsible.row {
+  .collapsible.row,
+  .collapsible.band {
     border: none;
     border-radius: 0;
     margin: 0;
   }
 
-  .collapsible.row .head {
+  .collapsible.row .head,
+  .collapsible.band > .head {
     padding: 0.4rem 0.7rem;
   }
 
@@ -154,7 +157,8 @@
     color: var(--ink);
   }
 
-  .collapsible.row.open .head {
+  .collapsible.row.open .head,
+  .collapsible.band > .head {
     background: var(--panel);
   }
 
@@ -167,5 +171,15 @@
 
   .collapsible.row .body {
     padding: 0.8rem 1rem 1rem 1.85rem;
+  }
+
+  .collapsible.band + :global(.collapsible.band),
+  .collapsible.band > .body {
+    border-top: 1px solid var(--border);
+  }
+
+  .collapsible.band > .body {
+    padding: 0;
+    gap: 0;
   }
 </style>
