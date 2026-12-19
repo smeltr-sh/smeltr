@@ -3548,7 +3548,7 @@ mod announced {
             );
             // Its threads keep the cores of the thread that starts them.
             set_affinity(0, apart);
-            let rate = std::thread::scope(|scope| {
+            std::thread::scope(|scope| {
                 for _ in 0..apart.len() * 8 {
                     let (queue, fetched, stop) = (&queue, &fetched, &stop);
                     scope.spawn(move || {
@@ -3578,8 +3578,7 @@ mod announced {
                 let (rate, _) = window(|| fetched.load(Ordering::Relaxed), u64::MAX, rest);
                 stop.store(true, Ordering::Relaxed);
                 rate
-            });
-            rate
+            })
         }
 
         /// Panics with a service's log once it has stopped.
