@@ -173,14 +173,6 @@
     "delay": 2500
   },
   {
-    "name": "12-sources",
-    "hash": "#/build/routes",
-    "scope": "network",
-    "branch": "work",
-    "themes": ["light", "dark"],
-    "delay": 2500
-  },
-  {
     "name": "12a-source-kafka-form",
     "site": "kafka-source-form",
     "hash": "#/build/routes",
