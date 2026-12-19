@@ -219,6 +219,9 @@
   let savedSources = $derived<SourceDto[]>(
     sourcesEditor.saved ? JSON.parse(sourcesEditor.saved) : [],
   );
+  /** The ids that a source added or renamed here cannot take: the ids on screen, and the saved ids, because an Add or a
+   * rename saves beside the saved sources. */
+  let takenIds = $derived([...sourceIds, ...savedSources.map((s) => s.id)]);
   /** Each saved stream source's start, by id. A start that differs from it moves the source when deployed. */
   let savedStarts = $derived(
     new Map(savedSources.filter(isStream).map((s) => [s.id, JSON.stringify(s.start ?? null)])),
@@ -705,7 +708,7 @@
                   <div class="pair">
                     <IdField
                       id={mine.id}
-                      taken={sourceIds.filter((id) => id !== mine.id)}
+                      taken={takenIds.filter((id) => id !== mine.id)}
                       onrename={(to) => renameSource(mine.id, to)}
                     />
                     <Field label="type"><span class="fixed">{typeLabel(typeOf(mine))}</span></Field>
@@ -820,7 +823,7 @@
     <NewSource
       open={adding !== null}
       from={adding?.from}
-      unavailable={[...sourceIds, ...savedSources.map((s) => s.id)]}
+      unavailable={takenIds}
       {kafka}
       readAt={editors.readAtCommit}
       onsaved={(commit) => (editors.readAtCommit = commit)}

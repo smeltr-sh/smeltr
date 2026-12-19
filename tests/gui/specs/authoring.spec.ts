@@ -2142,15 +2142,16 @@ test('A1: a source renamed on Routes is saved at once, and a new route on it mak
   expect((await stored()).routes.map((r: { id: string }) => r.id)).toEqual(['r1']);
 });
 
-// A source removed and not yet saved still holds its id against a new source, because Add saves against the sources
-// as last saved.
-test('A1: a source added on Routes cannot take the id of one removed and not yet saved', async ({
+// A source removed and not yet saved still holds its id against a new or renamed source, because Add and a rename
+// save against the sources as last saved.
+test('A1: a source added or renamed on Routes cannot take the id of one removed and not yet saved', async ({
   admin,
   leader,
   api,
 }) => {
   await api.put(`/api/areas/shared/sources${ON}`, [
     { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
   ]);
   await goto(admin, leader, '#/build/routes');
   await openRowMenu(admin, 'More actions for m1');
@@ -2161,6 +2162,11 @@ test('A1: a source added on Routes cannot take the id of one removed and not yet
   await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
   await dialog.getByRole('textbox', { name: 'id', exact: true }).fill('m1');
   await expect(dialog.getByRole('alert')).toHaveText('m1 is taken');
+  await admin.keyboard.press('Escape');
+
+  await openSettings(admin, 'm2');
+  await admin.getByRole('textbox', { name: 'id', exact: true }).fill('m1');
+  await expect(admin.getByText('m1 is taken')).toBeVisible();
 });
 
 test('A4: a route preview shows each output row, the route it matched and the destinations it reaches', async ({
