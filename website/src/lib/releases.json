@@ -70,7 +70,7 @@
           },
           {
             "text": "When an Iceberg destination adds a column to a table that has a name mapping (`schema.name-mapping.default`), it now adds the column to the mapping too. Files added to the table later without field ids then read that column by its name. Before, such files read the new column as null.",
-            "prs": []
+            "prs": [1599]
           }
         ]
       },
