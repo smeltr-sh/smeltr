@@ -55,6 +55,8 @@ pub(crate) fn value(sql: &str, kind: &Kind) -> Option<ArrayRef> {
         ),
         Kind::String => Arc::new(StringArray::from(vec![string(sql)?])),
         Kind::Binary => Arc::new(BinaryArray::from(vec![hex(sql)?.as_slice()])),
+        // Iceberg's alone.
+        Kind::Uuid | Kind::Fixed(_) => return None,
     })
 }
 

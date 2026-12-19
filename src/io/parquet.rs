@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
-    new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
@@ -52,6 +52,7 @@ use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
 use crate::io::settings::Compression;
+use crate::io::table::uuid_bytes;
 use crate::plan::config::OtherKeys;
 
 /// The column of a chunk's open struct that holds its other keys. A field's name never starts with `__`.
@@ -507,6 +508,8 @@ pub(crate) fn narrows(record: &DataType, to: &Arrow) -> bool {
         (record, to),
         (DataType::I64, Arrow::Int8 | Arrow::Int16 | Arrow::Int32)
             | (DataType::F64, Arrow::Float32)
+            | (DataType::Str, Arrow::FixedSizeBinary(16))
+            | (DataType::Bytes, Arrow::FixedSizeBinary(_))
             | (
                 DataType::DateTime,
                 Arrow::Date32 | Arrow::Timestamp(TimeUnit::Microsecond, None)
@@ -965,7 +968,25 @@ pub(crate) fn misfit(array: &ArrayRef, i: usize, to: &Arrow) -> Option<String> {
             (v.is_finite() && !(v as f32).is_finite())
                 .then(|| format!("is {v:?}, beyond a 32-bit float column's range"))
         }
+        Arrow::FixedSizeBinary(n) => match fixed_bytes(array, i) {
+            None => Some(format!(
+                "is {:?}, which a uuid column cannot hold",
+                array.as_string::<i32>().value(i)
+            )),
+            Some(b) => (b.len() != *n as usize)
+                .then(|| format!("is {} bytes, which a {n}-byte fixed column cannot hold", b.len())),
+        },
         _ => None,
+    }
+}
+
+/// Value `i` of `array`, a record's string or bytes, as the bytes a uuid or a fixed column holds: a string's are the
+/// UUID it spells, None where it spells none.
+pub(crate) fn fixed_bytes(array: &ArrayRef, i: usize) -> Option<Vec<u8>> {
+    use arrow_array::cast::AsArray;
+    match array.data_type() {
+        Arrow::Utf8 => uuid_bytes(array.as_string::<i32>().value(i)),
+        _ => Some(array.as_binary::<i32>().value(i).to_vec()),
     }
 }
 
@@ -998,6 +1019,13 @@ fn narrow_leaf(array: &ArrayRef, to: &Arrow) -> ArrayRef {
                 .as_primitive::<TimestampMicrosecondType>()
                 .clone()
                 .with_timezone_opt(None::<String>),
+        ),
+        Arrow::FixedSizeBinary(n) => Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                (0..array.len()).map(|i| held(i).then(|| fixed_bytes(array, i)).flatten()),
+                *n,
+            )
+            .expect("each value `misfit` passes is `n` bytes"),
         ),
         to => unreachable!("`with_written` narrows a leaf to no {to}"),
     }
@@ -2308,6 +2336,68 @@ mod tests {
         assert_eq!(m, -128);
     }
 
+    /// A record's string a uuid column holds as the 16 bytes it spells, and its bytes a fixed column holds as they are:
+    /// a row is unfit where they do not fit.
+    #[test]
+    fn a_uuid_or_a_fixed_column_holds_a_records_string_or_bytes() {
+        use crate::core::column::Column;
+        use arrow_array::cast::AsArray;
+        let mut pool = BufferPool::new();
+        let column = |pool: &mut BufferPool, var: VarType, values: [&[u8]; 3]| -> Column {
+            let mut b = StrBuilder::new(pool, var, 3);
+            b.reserve(pool, values.iter().map(|v| v.len()).sum());
+            for v in values {
+                b.push(v);
+            }
+            b.finish()
+        };
+        let id = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+        let u = column(&mut pool, VarType::Str, [id.as_bytes(), id.as_bytes(), b"not a uuid"]);
+        let f = column(&mut pool, VarType::Bytes, [&[1, 2], &[1, 2, 3], &[3, 4]]);
+        let record = st(&[("u", DataType::Str), ("f", DataType::Bytes)], false);
+        let schema = Schema::new(&record).unwrap();
+        let written = Arc::new(ArrowSchema::new(vec![
+            Field::new("u", Arrow::FixedSizeBinary(16), true),
+            Field::new("f", Arrow::FixedSizeBinary(2), true),
+        ]));
+        let narrow = schema.clone().with_written(written.clone());
+        let view = RecordView::from_named([("u", &u), ("f", &f)]);
+        let chunk = Arc::new(Chunk::cut(&schema, &[(&view, &[0, 1, 2])], 0, &mut pool));
+        for c in [u, f] {
+            c.reclaim(&mut pool);
+        }
+        let row = |row| Columns {
+            chunk: chunk.clone(),
+            row,
+        };
+        assert_eq!(narrow.unfit(&row(0)), None);
+        assert_eq!(
+            narrow.unfit(&row(1)).as_deref(),
+            Some("f is 3 bytes, which a 2-byte fixed column cannot hold")
+        );
+        assert_eq!(
+            narrow.unfit(&row(2)).as_deref(),
+            Some("u is \"not a uuid\", which a uuid column cannot hold")
+        );
+
+        let mut w = FileWriter::open(&narrow, &Compression::None.into());
+        w.write([&row(0)]);
+        let (file, _) = w.finish();
+        let batch = ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            tokio_util::bytes::Bytes::from(file),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+        assert_eq!(batch.schema().fields(), written.fields());
+        let u = batch.column(0).as_fixed_size_binary().value(0);
+        assert_eq!(crate::io::table::uuid_text(u), id);
+        assert_eq!(batch.column(1).as_fixed_size_binary().value(0), [1, 2]);
+    }
+
     /// A list's items a table holds narrower: a row is unfit for any one the column cannot hold, and written each one
     /// converted.
     #[test]
@@ -2844,7 +2934,7 @@ mod tests {
             doc: None,
             other: Default::default(),
         };
-        let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
+        let other = |name: &str| Type::Primitive(Primitive::parse(name));
         let Type::Struct(o) = &mut table.fields[0].field_type else {
             panic!("o is a struct")
         };
@@ -3269,7 +3359,7 @@ mod tests {
             doc: None,
             other: [("write-default".to_string(), default)].into(),
         };
-        let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
+        let other = |name: &str| Type::Primitive(Primitive::parse(name));
         let Type::Struct(o) = &mut table.fields[0].field_type else {
             panic!("o is a struct")
         };
@@ -3397,7 +3487,7 @@ mod tests {
             doc: None,
             other: [("write-default".to_string(), default)].into(),
         };
-        let other = |name: &str| Type::Primitive(Primitive::Other(name.into()));
+        let other = |name: &str| Type::Primitive(Primitive::parse(name));
         let refused = |column: NestedField| {
             let mut table = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
             table.fields.push(column);

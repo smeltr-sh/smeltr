@@ -28,7 +28,7 @@ use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, Struc
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group, written_type};
-use crate::io::table::{Kind, parse_date, parse_timestamp};
+use crate::io::table::{Kind, parse_date, parse_timestamp, uuid_bytes};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -204,7 +204,10 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
         (other, Type::Primitive(p)) => (narrow(p).unwrap_or_else(|| other.clone()), WriteDefault::Written),
         (other, _) => (other.clone(), WriteDefault::Written),
     };
-    Ok((with_metadata(field.clone().with_data_type(data_type), id), default))
+    Ok((
+        with_metadata(annotated(field.clone().with_data_type(data_type), ty), id),
+        default,
+    ))
 }
 
 /// The value `field` takes where a row does not write it, as one row of `arrow`, its Parquet type: its
@@ -307,6 +310,12 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
         }
         Primitive::String => Arc::new(StringArray::from(vec![text?])),
         Primitive::Binary => Arc::new(BinaryArray::from_vec(vec![&BytesForm::Hex.bytes(text?.as_bytes())?])),
+        Primitive::Uuid => Arc::new(FixedSizeBinaryArray::try_from_iter([uuid_bytes(text?)?].into_iter()).ok()?),
+        Primitive::Fixed(n) => {
+            let bytes = BytesForm::Hex.bytes(text?.as_bytes())?;
+            (bytes.len() == *n).then_some(())?;
+            Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).ok()?)
+        }
         Primitive::Other(name) => match (name.as_str(), arrow) {
             ("timestamp_ns", _) => Arc::new(TimestampNanosecondArray::from(vec![parse_timestamp_ns(text?)?])),
             ("timestamptz_ns", _) => {
@@ -316,16 +325,6 @@ fn primitive_default(p: &Primitive, default: &serde_json::Value, arrow: &Arrow) 
             ("time", _) => {
                 let micros = parse_timestamp(&format!("1970-01-01T{}", text?))?;
                 Arc::new(Time64MicrosecondArray::from(vec![micros]))
-            }
-            ("uuid", _) => {
-                let hex: String = text?.split('-').collect();
-                (text?.len() == 36).then_some(())?;
-                Arc::new(FixedSizeBinaryArray::try_from_iter([BytesForm::Hex.bytes(hex.as_bytes())?].into_iter()).ok()?)
-            }
-            (_, Arrow::FixedSizeBinary(n)) => {
-                let bytes = BytesForm::Hex.bytes(text?.as_bytes())?;
-                (bytes.len() == *n as usize).then_some(())?;
-                Arc::new(FixedSizeBinaryArray::try_from_iter([bytes].into_iter()).ok()?)
             }
             (_, Arrow::Decimal128(precision, scale)) => {
                 let unscaled = parse_decimal(text?, *precision, *scale)?;
@@ -394,13 +393,16 @@ fn column(name: &str, ty: &Type, nullable: bool, id: i32, path: &str) -> Result<
             Arrow::Map(Arc::new(Field::new("key_value", Arrow::Struct(entries), false)), false)
         }
     };
-    let field = Field::new(name, data_type, nullable);
-    let field = match ty {
-        // Parquet's UUID type, where a bare fixed[16] would be Iceberg's fixed.
-        Type::Primitive(Primitive::Other(t)) if t == "uuid" => field.with_extension_type(Uuid),
+    Ok(with_metadata(annotated(Field::new(name, data_type, nullable), ty), id))
+}
+
+/// `field`, a column of `ty`, marked Parquet's UUID type where it is a uuid, which a bare fixed[16] would be Iceberg's
+/// fixed.
+fn annotated(field: Field, ty: &Type) -> Field {
+    match ty {
+        Type::Primitive(Primitive::Uuid) => field.with_extension_type(Uuid),
         _ => field,
-    };
-    Ok(with_metadata(field, id))
+    }
 }
 
 /// The Parquet logical type of each column of `schema`, at any depth, that its Arrow type does not carry: a geometry's,
@@ -476,9 +478,9 @@ pub(super) fn primitive_arrow(p: &Primitive) -> Option<Arrow> {
         Primitive::Timestamptz => Arrow::Timestamp(Microsecond, Some("UTC".into())),
         Primitive::String => Arrow::Utf8,
         Primitive::Binary => Arrow::Binary,
+        Primitive::Uuid | Primitive::Fixed(_) => narrow(p)?,
         Primitive::Other(name) => match name.as_str() {
             "time" => Arrow::Time64(Microsecond),
-            "uuid" => Arrow::FixedSizeBinary(16),
             "timestamp_ns" => Arrow::Timestamp(Nanosecond, None),
             "timestamptz_ns" => Arrow::Timestamp(Nanosecond, Some("UTC".into())),
             // Parquet's VARIANT group, unshredded; its fields carry no ids.
@@ -486,12 +488,8 @@ pub(super) fn primitive_arrow(p: &Primitive) -> Option<Arrow> {
             // Well-known binary, which `annotations` marks GEOMETRY or GEOGRAPHY.
             name if geo(name).is_some() => Arrow::Binary,
             name => {
-                if let Some(n) = name.strip_prefix("fixed[").and_then(|n| n.strip_suffix(']')) {
-                    Arrow::FixedSizeBinary(n.parse().ok()?)
-                } else {
-                    let (p, s) = name.strip_prefix("decimal(")?.strip_suffix(')')?.split_once(',')?;
-                    Arrow::Decimal128(p.trim().parse().ok()?, s.trim().parse().ok()?)
-                }
+                let (p, s) = name.strip_prefix("decimal(")?.strip_suffix(')')?.split_once(',')?;
+                Arrow::Decimal128(p.trim().parse().ok()?, s.trim().parse().ok()?)
             }
         },
     })
@@ -640,7 +638,9 @@ impl Ids {
             }
             (Type::Primitive(p), t)
                 if !matches!(t, DataType::Array(_) | DataType::Struct(..))
-                    && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to))) =>
+                    && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
+                    // A fixed[16] is a uuid's Parquet type too, and only a uuid column takes a string.
+                    && !matches!((p, t), (Primitive::Fixed(_), DataType::Str)) =>
             {
                 Ok(table.clone())
             }
@@ -975,6 +975,8 @@ mod tests {
                 field(2, "f", prim(Primitive::Float)),
                 field(3, "d", prim(Primitive::Date)),
                 field(4, "ts", prim(Primitive::Timestamp)),
+                field(5, "u", prim(Primitive::Uuid)),
+                field(6, "x", prim(Primitive::Fixed(16))),
             ],
         };
         let narrow = st(
@@ -983,26 +985,52 @@ mod tests {
                 ("f", DataType::F64),
                 ("d", DataType::DateTime),
                 ("ts", DataType::DateTime),
+                ("u", DataType::Str),
+                ("x", DataType::Bytes),
             ],
             false,
         );
-        let evolved = table_schema(&narrow, &OtherKeys::default(), Some(&table), 4, 2).unwrap();
+        let evolved = table_schema(&narrow, &OtherKeys::default(), Some(&table), 6, 2).unwrap();
         assert_eq!(
             (evolved.schema.fields.clone(), evolved.changed),
             (table.fields.clone(), Vec::<String>::new())
         );
         let file = crate::io::parquet::Schema::new(&narrow).unwrap();
-        let types: Vec<_> = (with_field_ids(file.named(), &evolved.schema).unwrap().0.fields().iter())
-            .map(|f| f.data_type().clone())
-            .collect();
+        let fields = with_field_ids(file.named(), &evolved.schema)
+            .unwrap()
+            .0
+            .fields()
+            .clone();
+        let types: Vec<_> = fields.iter().map(|f| f.data_type().clone()).collect();
         assert_eq!(
             types,
             vec![
                 Arrow::Int32,
                 Arrow::Float32,
                 Arrow::Date32,
-                Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
+                Arrow::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                Arrow::FixedSizeBinary(16),
+                Arrow::FixedSizeBinary(16),
             ]
+        );
+        assert!(
+            fields[4].try_extension_type::<Uuid>().is_ok(),
+            "a uuid is Parquet's UUID"
+        );
+        assert!(
+            fields[5].try_extension_type::<Uuid>().is_err(),
+            "a fixed[16] is no UUID"
+        );
+        assert!(
+            table_schema(
+                &st(&[("x", DataType::Str)], false),
+                &OtherKeys::default(),
+                Some(&table),
+                6,
+                2
+            )
+            .unwrap_err()
+            .starts_with("x is fixed[16] in the table")
         );
         assert!(
             table_schema(

@@ -184,6 +184,9 @@ pub enum Primitive {
     Timestamptz,
     String,
     Binary,
+    Uuid,
+    /// Bytes of this length.
+    Fixed(usize),
     Other(String),
 }
 
@@ -201,27 +204,13 @@ impl Primitive {
             Primitive::Timestamptz => Kind::Timestamptz,
             Primitive::String => Kind::String,
             Primitive::Binary => Kind::Binary,
+            Primitive::Uuid => Kind::Uuid,
+            Primitive::Fixed(n) => Kind::Fixed(*n),
             Primitive::Other(_) => return None,
         })
     }
 
-    fn name(&self) -> &str {
-        match self {
-            Primitive::Boolean => "boolean",
-            Primitive::Int => "int",
-            Primitive::Long => "long",
-            Primitive::Float => "float",
-            Primitive::Double => "double",
-            Primitive::Date => "date",
-            Primitive::Timestamp => "timestamp",
-            Primitive::Timestamptz => "timestamptz",
-            Primitive::String => "string",
-            Primitive::Binary => "binary",
-            Primitive::Other(name) => name,
-        }
-    }
-
-    fn parse(name: &str) -> Primitive {
+    pub(crate) fn parse(name: &str) -> Primitive {
         match name {
             "boolean" => Primitive::Boolean,
             "int" => Primitive::Int,
@@ -233,14 +222,35 @@ impl Primitive {
             "timestamptz" => Primitive::Timestamptz,
             "string" => Primitive::String,
             "binary" => Primitive::Binary,
-            other => Primitive::Other(other.to_string()),
+            "uuid" => Primitive::Uuid,
+            other => match other
+                .strip_prefix("fixed[")
+                .and_then(|n| n.strip_suffix(']')?.parse().ok())
+            {
+                Some(n) => Primitive::Fixed(n),
+                None => Primitive::Other(other.to_string()),
+            },
         }
     }
 }
 
 impl fmt::Display for Primitive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(match self {
+            Primitive::Boolean => "boolean",
+            Primitive::Int => "int",
+            Primitive::Long => "long",
+            Primitive::Float => "float",
+            Primitive::Double => "double",
+            Primitive::Date => "date",
+            Primitive::Timestamp => "timestamp",
+            Primitive::Timestamptz => "timestamptz",
+            Primitive::String => "string",
+            Primitive::Binary => "binary",
+            Primitive::Uuid => "uuid",
+            Primitive::Fixed(n) => return write!(f, "fixed[{n}]"),
+            Primitive::Other(name) => name,
+        })
     }
 }
 
@@ -259,7 +269,7 @@ impl Serialize for Type {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         match self {
-            Type::Primitive(p) => serializer.serialize_str(p.name()),
+            Type::Primitive(p) => serializer.collect_str(p),
             Type::Struct(s) => {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("type", "struct")?;
