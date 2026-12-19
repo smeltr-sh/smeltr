@@ -101,7 +101,8 @@
     caption="The worker group's Exceptions on the Routes page. Overflow's answer beats its category's, so Overflow is tagged while the rest of math is dropped."
   />
   <p>
-    A route or a destination can answer differently from the worker group, under
+    A route or a destination can answer differently from the worker group. For a route, choose
+    <strong>exceptions…</strong> from its pipeline's ⋯ menu. For a destination, open
     <strong>Exceptions</strong> in its card. A destination answers only the records it
     <a href="/docs/delivery#refused">refuses</a>.
   </p>
