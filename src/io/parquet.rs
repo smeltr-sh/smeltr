@@ -972,6 +972,8 @@ fn unfit_at(array: &ArrayRef, node: &Node, to: &Arrow, i: usize, path: &dyn Fn()
             (offsets[i] as usize..offsets[i + 1] as usize)
                 .find_map(|e| unfit_at(items, element, to.data_type(), e, &path))
         }
+        // A map takes the other keys only when its values are strings, which hold any text, so no row is refused.
+        (Kind::Text, Arrow::Map(..)) => None,
         (_, Arrow::Map(entries, _)) => map_unfit(node, array, i, entries, path),
         _ if array.data_type() == to => None,
         _ => misfit(array, i, to).map(|why| format!("{} {why}", path())),
