@@ -1348,10 +1348,14 @@ impl Writer {
                     rows,
                     "files were committed to the destination"
                 );
-                // `committed` is at debug, so tell an administrator who saw the `commit_failed` warning, at info, that the failure
-                // has ended.
+                // `committed` is at debug, so tell an administrator who saw the `commit_failed` warning, at info,
+                // that the failure has ended.
                 if warned {
-                    tracing::info!(name: "recovered", target: "destinations", destination = %subject, "a destination recovered");
+                    tracing::info!(
+                        name: "recovered", target: "destinations",
+                        destination = %subject,
+                        "a destination recovered"
+                    );
                 }
                 self.reset_said.clear();
                 return Ok(());
