@@ -138,7 +138,7 @@ export class SectionEditor<T> extends Baseline<T> {
     this.put(this.#opts.pick(res.config));
     this.readAtCommit = res.commit ?? null;
     this.adoptHeld();
-    if (!res.ok) this.bundleProblems = res.errors.map((e) => e.message);
+    this.bundleProblems = res.ok ? [] : res.errors.map((e) => e.message);
     await this.#opts.onLoaded?.(res.config, res);
     // The page shows once what `onLoaded` reads is in. This also ends the load of an editor filled from another's
     // read; such an editor runs no `load` of its own.
@@ -232,15 +232,14 @@ export class SectionEditor<T> extends Baseline<T> {
 
   /** Backs the "Edit JSON" page of a file that is a list. */
   saveFromJson<U>(this: SectionEditor<U[]>, text: string): Promise<JsonSaveResult> {
-    return saveArrayFromJson<U>(
-      text,
-      this.#opts.what ?? this.file,
-      (items) => this.#opts.put(items, this.readAtCommit),
-      (items, res) => {
+    return saveArrayFromJson<U>(text, this.#opts.what ?? this.file, async (items) => {
+      const res = await this.#opts.put(items, this.readAtCommit);
+      if (res.ok) {
         this.put(items);
         this.readAtCommit = res.commit ?? null;
-      },
-    );
+      }
+      return res.ok;
+    });
   }
 }
 

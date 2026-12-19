@@ -96,6 +96,7 @@
   import { newPipelineHash, routeBackHash, ROUTES_TABS, type Making, type OpenTest } from './nav';
   import SecondaryTabs from './SecondaryTabs.svelte';
   import { SectionEditor, SectionEditors } from './sectionEditor.svelte';
+  import { saveArrayFromJson } from './page';
   import { provideValidation } from './validation.svelte';
 
   let {
@@ -510,13 +511,14 @@
 
   const save = () => editors.save();
 
-  async function saveFromJson(text: string) {
-    const editor = showJson === 'sources' ? sourcesEditor : routesEditor;
-    const res = await (showJson === 'sources'
-      ? sourcesEditor.saveFromJson(text)
-      : routesEditor.saveFromJson(text));
+  /** Sets the page's sources or routes, as `file` says, to the items in `text`, then saves the whole page in one commit. */
+  async function saveFromJson(file: 'sources' | 'routes', text: string) {
+    const res = await saveArrayFromJson<unknown>(text, file, (items) => {
+      if (file === 'sources') sources = items as SourceDto[];
+      else routes = (items as RouteDto[]).map(withRules);
+      return editors.save();
+    });
     if (res.ok) {
-      editors.readAtCommit = editor.readAtCommit;
       // The JSON is now the whole truth: a destination left unwired on a card is not in it.
       unwired.clear();
       if (back) location.hash = back;
@@ -540,7 +542,7 @@
     title={showJson === 'sources' ? 'Edit JSON — Sources' : 'Edit JSON — Routes'}
     initialText={JSON.stringify(showJson === 'sources' ? sources : routes, null, 2)}
     backHash={here('#/build/routes')}
-    onSave={saveFromJson}
+    onSave={(text) => saveFromJson(showJson, text)}
   />
 {:else}
   <SectionShell>
