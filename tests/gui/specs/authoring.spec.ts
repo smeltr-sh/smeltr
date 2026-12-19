@@ -782,9 +782,13 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   await goto(admin, leader, '#/build/routes');
   await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
   await admin.reload();
+  // Every `shared/` source's row, routed or not, carries the `shared/` dot, and the dot's title begins the row's
+  // name.
+  const sharedRow = (id: string) =>
+    admin.getByRole('button', { name: new RegExp(`^from shared/ ${id}\\b`) }).first();
 
   // m1 holds west's own route, editable, and shared/'s, which nothing in its card changes.
-  await admin.getByRole('button', { name: /^m1/ }).first().click();
+  await sharedRow('m1').click();
   const m1 = admin.locator('.flow[data-source="m1"]');
   await expect(m1).toHaveCount(2);
   await expect(m1.first()).not.toHaveAttribute('inert');
@@ -793,7 +797,7 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   await expect(m1.last().locator('input').nth(1)).toHaveValue(/^q\b/);
 
   // m2 holds only shared/'s route: its row still opens on it, and its row menu offers only Edit in shared/.
-  await admin.getByRole('button', { name: /^m2/ }).first().click();
+  await sharedRow('m2').click();
   await expect(admin.locator('.flow[data-source="m2"]')).toHaveAttribute('inert');
   await openRowMenu(admin, 'More actions for m2');
   await expect(admin.getByRole('button', { name: 'Edit in shared/', exact: true })).toBeVisible();
@@ -801,7 +805,7 @@ test("shared/'s routes show read-only in their source's row, beside the group's 
   await admin.keyboard.press('Escape');
 
   // m3 has no route yet: its row opens, and its first route is west's own.
-  await admin.getByRole('button', { name: /^m3/ }).first().click();
+  await sharedRow('m3').click();
   // m2's row stays open above, so the last `+ Add route` is m3's.
   await admin.getByRole('button', { name: '+ Add route', exact: true }).last().click();
   const m3 = admin.locator('.flow[data-source="m3"]');
