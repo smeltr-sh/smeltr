@@ -1038,9 +1038,6 @@ fn put_arrow(node: &Node, array: &ArrayRef, i: usize, out: &mut Vec<u8>) {
     match &node.kind {
         _ if array.is_null(i) => variant::put_null(out),
         Kind::Bool => variant::put_bool(out, array.as_boolean().value(i)),
-        Kind::Int if node.ty == DataType::Duration => {
-            variant::put_duration(out, array.as_primitive::<Int64Type>().value(i))
-        }
         Kind::Int => variant::put_i64(out, array.as_primitive::<Int64Type>().value(i)),
         Kind::Float => variant::put_f64(out, array.as_primitive::<Float64Type>().value(i)),
         Kind::Time => variant::put_datetime(out, array.as_primitive::<TimestampMicrosecondType>().value(i)),
@@ -2710,6 +2707,30 @@ mod tests {
         (map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize)
             .map(|e| (keys.value(e).to_string(), value(map.values(), e)))
             .collect()
+    }
+
+    /// A duration is held as its microseconds, so a map of longs takes it as a long column does.
+    #[test]
+    fn a_map_of_longs_takes_a_duration() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int64Type;
+        let record = st(&[("d", st(&[("t", DataType::Duration)], false))], false);
+        let schema = Schema::new(&record).unwrap();
+        let Arrow::Struct(d) = schema.arrow().field(0).data_type().clone() else {
+            panic!("d is a struct")
+        };
+        let column: ArrayRef = Arc::new(StructArray::new(d, vec![Arc::new(Int64Array::from(vec![90]))], None));
+        let batch = RecordBatch::try_new(schema.arrow().clone(), vec![column]).unwrap();
+        let row = Columns {
+            chunk: Arc::new(Chunk::new(batch, None, Vec::new())),
+            row: 0,
+        };
+        let value = Field::new("value", Arrow::Int64, true);
+        let narrow = schema.with_written(Arc::new(ArrowSchema::new(vec![Field::new("d", map_of(value), true)])));
+        assert_eq!(narrow.unfit(&row), None);
+        let batch = written_file(&narrow, &row);
+        let long = |v: &ArrayRef, e: usize| v.as_primitive::<Int64Type>().value(e).to_string();
+        assert_eq!(entries(batch.column(0), 0, long), [("t".to_string(), "90".to_string())]);
     }
 
     /// A struct, an open struct with its other keys, or a variant fills a map column: each member that holds a value
