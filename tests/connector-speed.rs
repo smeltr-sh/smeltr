@@ -60,8 +60,8 @@ struct Case {
 
 enum Leg {
     /// Seeds `rows` records of the corpus where the source reads them, under a name unique to this run, and returns
-    /// the source's declaration. `None` when its service is not configured.
-    Source(fn(run: &str, rows: u64) -> Option<Value>),
+    /// the source's declaration and the corpus record it reads first. `None` when its service is not configured.
+    Source(fn(run: &str, rows: u64) -> Option<(Value, u64)>),
     /// A `Source` of a table's rows, each with its line in a column of its own rather than in `_raw`.
     TableSource(fn(run: &str, rows: u64) -> Option<Value>),
     /// The destination's declaration, writing under a name unique to this run. `None` when its service is not
@@ -258,35 +258,43 @@ struct Pipeline {
 }
 
 /// Returns the pipeline a row's worker runs: `json_app` when each record holds a line of the corpus in `_raw`, else
-/// pass-through. `raw` says whether records hold `_raw`, and `kept` is measured over `rows` records.
-fn pipeline(raw: bool, rows: u64) -> Pipeline {
-    if !raw {
+/// pass-through. `first` is the corpus record read first, `None` when records do not hold `_raw`. `kept` is measured
+/// over the `rows` records from it.
+fn pipeline(first: Option<u64>, rows: u64) -> Pipeline {
+    let Some(first) = first else {
         return Pipeline {
             steps: json!([]),
             kept: 1.0,
         };
-    }
+    };
     let w = (engines::WORKLOADS.iter())
         .find(|w| w.name == "json_app")
         .expect("the json_app workload");
     Pipeline {
         steps: (w.steps)(),
-        kept: engines::kept(w, 0, rows) as f64 / rows as f64,
+        kept: engines::kept(w, first, rows) as f64 / rows as f64,
     }
 }
 
-/// A row of the corpus's lines runs json_app and counts the debug lines it drops. A row of other records passes every
-/// one through, and every one is delivered.
+/// A row of the corpus's lines runs json_app and counts the debug lines it drops among the records it reads. A row of
+/// other records passes every one through, and every one is delivered.
 #[test]
 fn a_row_of_lines_runs_json_app_and_counts_what_it_drops() {
-    let lines = pipeline(true, 10_000);
+    let lines = pipeline(Some(0), 10_000);
     assert_ne!(lines.steps, json!([]), "a row of lines ran no pipeline");
     assert!(
         lines.kept > 0.8 && lines.kept < 0.95,
         "json_app kept {} of the corpus, not the lines above debug",
         lines.kept
     );
-    let other = pipeline(false, 10_000);
+    let later = pipeline(Some(7_000), 1_000);
+    let above_debug = (7_000..8_000).filter(|&i| serde_json::from_str::<Value>(&line(i)).unwrap()["level"] != "debug");
+    let (kept, read) = ((later.kept * 1_000.0).round() as usize, above_debug.count());
+    assert_eq!(
+        kept, read,
+        "json_app kept {kept} of 1000 records read, not the {read} above debug"
+    );
+    let other = pipeline(None, 10_000);
     assert_eq!(other.steps, json!([]), "a row of other records ran a pipeline");
     assert!(other.kept == 1.0, "a pass-through dropped records");
 }
@@ -1111,15 +1119,17 @@ fn wait_for(what: &str, want: u64, count: impl Fn() -> u64, mut each: impl FnMut
 /// Times `case` as `run` on `cores`, a finite input holding `rows` records; none when its service is not running.
 fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Option<Ran<Measured>> {
     match case.leg {
-        Leg::Source(seed) => seed(run, rows).map(|decl| time_source(run, decl, rows, true, case, cores)),
-        Leg::TableSource(seed) => seed(run, rows).map(|decl| time_source(run, decl, rows, false, case, cores)),
+        Leg::Source(seed) => {
+            seed(run, rows).map(|(decl, first)| time_source(run, decl, Some(first), rows, case, cores))
+        }
+        Leg::TableSource(seed) => seed(run, rows).map(|decl| time_source(run, decl, None, rows, case, cores)),
         Leg::Destination(declare) => declare(run).map(|decl| {
             let feed = (receivers::http as Receiver, &receivers::HTTP);
-            time_destination(run, decl, feed, pipeline(true, rows).steps, rows, case, cores)
+            time_destination(run, decl, feed, pipeline(Some(0), rows).steps, rows, case, cores)
         }),
         Leg::MetricsDestination(declare) => declare(run).map(|decl| {
             let feed = (receivers::prometheus as Receiver, &receivers::PROMETHEUS);
-            time_destination(run, decl, feed, pipeline(false, rows).steps, rows, case, cores)
+            time_destination(run, decl, feed, pipeline(None, rows).steps, rows, case, cores)
         }),
         Leg::Receiver(declare, ref sending) => Some(time_receiver(run, declare, sending, rows, link, cores)),
     }
@@ -1173,16 +1183,17 @@ fn timed(
         counts.refused.is_none() || c.to.2 > c.from.2,
         "{run}: the receiver took every request, so the requests in flight set its speed"
     );
-    // A row's speed counts the records read. json_app drops some, so the records delivered are divided by `kept` to give
-    // the records read.
+    // A row's speed counts the records read. json_app drops some, so the records delivered are divided by `kept` to
+    // give the records read.
     let read = (c.records as f64 / counts.kept).round() as u64;
     Ran::Timed(c.to.0.since(&c.from.0, read, c.to.1 - c.from.1, c.warm))
 }
 
-/// Reads what `decl` seeded and delivers it to a sink on this host. `raw` says each record holds its line in `_raw`.
-fn time_source(run: &str, decl: Value, rows: u64, raw: bool, case: &Case, cores: &Cores) -> Ran<Measured> {
+/// Reads what `decl` seeded and delivers it to a sink on this host. `first` is the corpus record it reads first, `None`
+/// when records do not hold `_raw`.
+fn time_source(run: &str, decl: Value, first: Option<u64>, rows: u64, case: &Case, cores: &Cores) -> Ran<Measured> {
     let sink = Sink::start();
-    let pipeline = pipeline(raw, rows);
+    let pipeline = pipeline(first, rows);
     let worker = Smeltr::start(run, cores);
     worker.deploy(
         decl,
@@ -1258,7 +1269,7 @@ fn time_receiver(
     let sink = Sink::start();
     let port = free_port();
     // A syslog record is the whole message, not a line in `_raw`.
-    let pipeline = pipeline(matches!(sending, Sending::Requests(_)), rows);
+    let pipeline = pipeline(matches!(sending, Sending::Requests(_)).then_some(0), rows);
     let worker = Smeltr::start(run, cores);
     worker.deploy(
         declare(port),
@@ -2342,7 +2353,7 @@ mod kafka {
 
     /// Has the source read the last `rows` records of the one corpus topic, which grows to the most any row reads, so
     /// records are seeded once rather than for each row.
-    pub fn source(run: &str, rows: u64) -> Option<Value> {
+    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let brokers = live::kafka(&named(run))?;
         let ids: Vec<String> = containers(&["kafka", "kafka-2"]).into_iter().map(|c| c.id).collect();
         let broker = engines::Broker::attach(&brokers, &ids);
@@ -2354,8 +2365,11 @@ mod kafka {
         if holds > 0 {
             broker.fits(run, engines::APP_LOG, rows.saturating_sub(holds), 1.0);
         }
-        broker.tail(&topic, run, rows, engines::APP_LOG);
-        Some(json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}))
+        let first = broker.tail(&topic, run, rows, engines::APP_LOG);
+        Some((
+            json!({"id": "in", "type": "kafka", "brokers": brokers, "topics": [topic], "groupId": run}),
+            first,
+        ))
     }
 
     /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
@@ -2400,7 +2414,7 @@ mod event_hubs {
     const HUB: &str = "smeltr-speed";
 
     /// Seeds the hub and reads it from the time seeding began, so a run reads only its own records.
-    pub fn source(run: &str, rows: u64) -> Option<Value> {
+    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let namespace = live::event_hubs(&named(run))?;
         let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let began = u64::try_from(since_epoch.expect("after 1970").as_millis()).expect("milliseconds fit in 64 bits");
@@ -2414,11 +2428,12 @@ mod event_hubs {
             HUB,
             rows,
         );
-        Some(
+        Some((
             json!({"id": "in", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
                     "consumerGroup": HUB, "connectionString": "SM_EH_CONNECTION",
                     "start": {"type": "timestamp", "millis": began}}),
-        )
+            0,
+        ))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -2575,14 +2590,12 @@ mod s3 {
     }
 
     /// An `s3List` source reading a bucket that holds the corpus.
-    pub fn list_source(run: &str, rows: u64) -> Option<Value> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
         put(&at, run, files(rows));
-        Some(with_keys(
-            json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1}),
-            &at,
-        ))
+        let decl = json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1});
+        Some((with_keys(decl, &at), 0))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -2675,17 +2688,18 @@ mod gcs {
         keys
     }
 
-    pub fn list_source(run: &str, rows: u64) -> Option<Value> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
         put(&at, run, files(rows));
-        Some(
+        Some((
             json!({"id": "in", "type": "gcsList", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
                     "pollIntervalSecs": 1}),
-        )
+            0,
+        ))
     }
 
-    pub fn pubsub_source(run: &str, rows: u64) -> Option<Value> {
+    pub fn pubsub_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::gcs(&named(run))?;
         let pubsub = live::pubsub(&named(run))?;
         let project = format!("{pubsub}/v1/projects/smeltr");
@@ -2710,10 +2724,11 @@ mod gcs {
                 json!({"messages": [message]}).to_string(),
             );
         }
-        Some(
+        Some((
             json!({"id": "in", "type": "gcsPubSub", "subscription": format!("projects/smeltr/subscriptions/{run}"),
                     "pubsubEndpoint": pubsub, "endpoint": at, "serviceAccountKey": KEY}),
-        )
+            0,
+        ))
     }
 
     pub fn destination(run: &str) -> Option<Value> {
@@ -2770,17 +2785,15 @@ mod azure {
         fields
     }
 
-    pub fn list_source(run: &str, rows: u64) -> Option<Value> {
+    pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::azure(&named(run))?;
         container(&at, run);
         put(&at, run, files(rows));
-        Some(decl(
-            &at,
-            json!({"id": "in", "type": "azureBlobList", "container": run, "pollIntervalSecs": 1}),
-        ))
+        let list = json!({"id": "in", "type": "azureBlobList", "container": run, "pollIntervalSecs": 1});
+        Some((decl(&at, list), 0))
     }
 
-    pub fn queue_source(run: &str, rows: u64) -> Option<Value> {
+    pub fn queue_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::azure(&named(run))?;
         let queues = live::azure_queue(&named(run))?;
         let queue = format!("{queues}/{run}");
@@ -2801,9 +2814,9 @@ mod azure {
                 format!("<QueueMessage><MessageText>{text}</MessageText></QueueMessage>"),
             );
         }
-        Some(decl(
-            &at,
-            json!({"id": "in", "type": "azureBlobQueue", "queueUrl": queue}),
+        Some((
+            decl(&at, json!({"id": "in", "type": "azureBlobQueue", "queueUrl": queue})),
+            0,
         ))
     }
 
@@ -2843,7 +2856,7 @@ mod sftp {
         )
     }
 
-    pub fn source(run: &str, rows: u64) -> Option<Value> {
+    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let mut decl = decl(run, "in", "sftp")?;
         let dir = directory(run);
         // One tar of every file through one exec, because an exec for each file seeded 1.3 files a second.
@@ -2856,7 +2869,7 @@ mod sftp {
             tar.write_all(&[0; 1024])
         });
         decl["pollIntervalSecs"] = json!(1);
-        Some(decl)
+        Some((decl, 0))
     }
 
     /// The ustar header of the file `name` of `size` bytes, owned by the user the worker signs in as. Tar extracting as
