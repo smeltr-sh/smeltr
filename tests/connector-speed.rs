@@ -2620,7 +2620,7 @@ mod s3 {
 
     fn put(at: &str, bucket: &str, rows: u64) {
         put_files(rows, |key, body| {
-            drop(ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body))
+            ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body);
         });
     }
 
@@ -2794,7 +2794,8 @@ mod azure {
         );
     }
 
-    /// Puts each of `files` in `container` as it is made, under its name as the key, and returns the keys.
+    /// Puts the corpus's first `rows` records in `container`, each file under its name as the key, and returns the
+    /// keys.
     fn put(at: &str, container: &str, rows: u64) -> Vec<String> {
         put_files(rows, |key, body| {
             ok(
