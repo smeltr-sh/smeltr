@@ -232,15 +232,14 @@ export class SectionEditor<T> extends Baseline<T> {
 
   /** Backs the "Edit JSON" page of a file that is a list. */
   saveFromJson<U>(this: SectionEditor<U[]>, text: string): Promise<JsonSaveResult> {
-    return saveArrayFromJson<U>(
-      text,
-      this.#opts.what ?? this.file,
-      (items) => this.#opts.put(items, this.readAtCommit),
-      (items, res) => {
+    return saveArrayFromJson<U>(text, this.#opts.what ?? this.file, async (items) => {
+      const res = await this.#opts.put(items, this.readAtCommit);
+      if (res.ok) {
         this.put(items);
         this.readAtCommit = res.commit ?? null;
-      },
-    );
+      }
+      return res.ok;
+    });
   }
 }
 

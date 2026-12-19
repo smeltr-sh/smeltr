@@ -2098,6 +2098,36 @@ test('A4: a route preview runs a source renamed on the Routes page and not yet s
   expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
 });
 
+// Edit JSON saves with the rest of the page, so an unsaved source rename is saved in the same commit as the routes that
+// use it.
+test('A1: Edit JSON after an unsaved source rename saves the rename and its routes in one commit', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await webRoutes(api, ['{"status":200}']);
+  await goto(admin, leader, '#/build/routes');
+  await openSettings(admin, 'storefront');
+  const id = admin.getByRole('textbox', { name: 'id', exact: true });
+  await id.fill('shop');
+  await id.press('Tab');
+  await admin.getByRole('button', { name: 'Edit sources JSON\u2026' }).click();
+  const puts: string[] = [];
+  admin.on('request', (r) => {
+    if (r.method() === 'PUT') puts.push(new URL(r.url()).pathname);
+  });
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await api.get(`/api/areas/shared${ON}`)).config.sources.map((s: { id: string }) => s.id),
+    )
+    .toEqual(['shop']);
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.errors).toEqual([]);
+  expect(saved.config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
+  expect(puts).toEqual(['/api/areas/shared/sources-and-routes']);
+});
+
 // A new pipeline is made from a capture of its route's source as the Routes page holds it, so a source renamed and
 // not yet saved is captured under its new id, and nothing is saved on the way.
 test('A1: a new route on a source renamed and not yet saved makes its pipeline from a capture of it', async ({
