@@ -31,7 +31,7 @@ impl MetricKey {
 
 /// A `Counter` sums across writes; a `Gauge` is last-write-wins and always reports its current value. A
 /// `FloatCounter` sums as a `Counter` does, for a total that is not a whole number, such as seconds spent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MetricValue {
     Counter(u64),
     FloatCounter(f64),
@@ -126,8 +126,7 @@ impl Metrics {
         self.values.gauge(name, labels, value);
     }
 
-    #[cfg(test)]
-    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+    pub(crate) fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
         self.values.incr_seconds(name, labels, seconds);
     }
 

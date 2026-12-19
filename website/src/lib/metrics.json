@@ -505,6 +505,48 @@
   },
   {
     "group": "Worker",
+    "name": "smeltr_worker_cpu_seconds_total",
+    "kind": "counter",
+    "labels": [],
+    "what": "Seconds of CPU the worker has used. Its rate per second is the number of cores the worker kept busy."
+  },
+  {
+    "group": "Worker",
+    "name": "smeltr_worker_cpu_limit_cores",
+    "kind": "gauge",
+    "labels": [],
+    "what": "The cores the worker may use: its container's CPU limit, or every core of its machine when it has none."
+  },
+  {
+    "group": "Worker",
+    "name": "smeltr_worker_cpu_usage_ratio_total",
+    "kind": "counter",
+    "labels": [],
+    "what": "Seconds of CPU the worker has used, divided by the cores it may use. Its rate per second is the fraction of its CPU limit in use: 1 means every core it may use was busy."
+  },
+  {
+    "group": "Worker",
+    "name": "smeltr_worker_memory_bytes",
+    "kind": "gauge",
+    "labels": [],
+    "what": "Bytes of memory the worker holds, its supervisor and runtime together."
+  },
+  {
+    "group": "Worker",
+    "name": "smeltr_worker_memory_limit_bytes",
+    "kind": "gauge",
+    "labels": [],
+    "what": "The memory the worker may use: its container's memory limit, or its machine's total when it has none. Absent when neither could be read."
+  },
+  {
+    "group": "Worker",
+    "name": "smeltr_worker_memory_usage_ratio",
+    "kind": "gauge",
+    "labels": [],
+    "what": "The fraction of its memory limit the worker holds, from 0 to 1. Absent when its memory limit could not be read."
+  },
+  {
+    "group": "Worker",
     "name": "smeltr_capture_records_total",
     "kind": "counter",
     "labels": ["source"],

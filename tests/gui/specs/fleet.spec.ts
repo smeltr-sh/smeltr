@@ -589,6 +589,31 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   await shoot(admin, panel, 'metrics-two-units');
   await panel.getByRole('button', { name: 'Remove metric smeltr_rows_polled_total' }).click();
   await expect(admin).not.toHaveURL(/metric=smeltr_rows_polled_total/);
+
+  // A ratio reads as a percent of each worker's own limit, and a ratio counter's rate is one too, not an amount
+  // per second. In totals it adds up seconds spent at the whole limit.
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_worker_cpu_usage_ratio_total&by=worker&windowMinutes=15',
+  );
+  await expect(table.getByRole('row', { name: /^east-1\s.*%\s+[<\d.]+%$/ })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(panel.getByText('%', { exact: true })).toBeVisible();
+  await shoot(admin, panel, 'metrics-ratio-rate');
+  await panel.getByRole('group', { name: 'Draw' }).getByRole('button', { name: 'Totals' }).click();
+  await expect(panel.getByText('s per minute', { exact: true })).toBeVisible();
+  await expect(table.getByRole('row', { name: /^east-1\s+[\d.]+ s\s/ })).toBeVisible();
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_worker_memory_usage_ratio&by=worker&windowMinutes=15',
+  );
+  await expect(table.getByRole('row', { name: /^west-1(\s+[<\d.]+%){3}$/ })).toBeVisible({
+    timeout: 30_000,
+  });
+  await shoot(admin, panel, 'metrics-ratio-gauge');
 });
 
 test('a source blocked by rows no route takes says which, since when, why and what to do', async ({
