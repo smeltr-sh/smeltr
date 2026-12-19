@@ -41,7 +41,7 @@ import {
   type Pki,
 } from './certificates';
 import { historyRow } from './change';
-import { pill } from './routes';
+import { openSettings, pill, routeFrom } from './routes';
 import { recordsOf } from '../samples';
 import { pick } from '../pick';
 
@@ -544,8 +544,10 @@ const addSource: Move = {
     const form = page.getByRole('dialog', { name: /new smeltr metrics source/ });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
     await form.getByRole('spinbutton', { name: /^bucket seconds/ }).fill(String(seconds));
-    await form.getByRole('button', { name: 'Add', exact: true }).click();
-    await save(j, unsaved(page));
+    // Saved on Add.
+    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
+      expect(form).toBeHidden(),
+    );
     world.editing.sources.push(id);
     await editingIsSaved(j);
     await savedWith(j, 'sources', id, { bucketSeconds: seconds });
@@ -767,8 +769,10 @@ const fillAvro: Move = {
       typed && f.name === 'total' ? { ...f, type: 'str' } : f,
     );
 
-    await form.getByRole('button', { name: 'Add', exact: true }).click();
-    await save(j, unsaved(page));
+    // Saved on Add.
+    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
+      expect(form).toBeHidden(),
+    );
     world.editing.sources.push(id);
     await editingIsSaved(j);
     const saved = await savedOn(j, 'sources', id);
@@ -804,8 +808,7 @@ const routable = (w: World) => w.editing.sources.filter((s) => pipelinesFor(w, s
 async function startRoute(j: Journey, source: string, pipeline: string) {
   const { page, leader } = j;
   await goto(page, leader, '#/build/routes');
-  await page.getByRole('button', { name: '+ Add route' }).click();
-  await pick(page.getByRole('combobox', { name: 'from source' }).last(), source);
+  await routeFrom(page, source);
   const card = page.locator(`.flow[data-source="${source}"]`);
   await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), { label: pipeline });
   return card;
@@ -1177,7 +1180,8 @@ const blastRadius: Move = {
     const route = rng.pick(world.editing.routes.filter((r) => r.to !== null));
     const to = route.to!;
     await goto(page, leader, `#/build/sources/${encodeURIComponent(route.source)}`);
-    const row = page.locator(`#source-${encodeURIComponent(route.source)}`);
+    await openSettings(page, route.source);
+    const row = page.locator(`[id="route-card-${encodeURIComponent(route.source)}"]`);
     await row.getByRole('button', { name: /Connections/ }).click();
     const link = row.getByRole('link', { name: to, exact: true });
     await expect(link).toBeVisible();
@@ -1810,7 +1814,12 @@ const addReceiver: Move = {
     await page.getByRole('button', { name: 'Syslog receiver', exact: true }).click();
     const form = page.getByRole('dialog', { name: /new Syslog receiver source/ });
     await form.getByRole('textbox', { name: /^id/ }).fill(id);
-    await form.getByRole('button', { name: 'Add', exact: true }).click();
+    // Saved on Add, then edited in its settings.
+    await saveBy(j, form.getByRole('button', { name: 'Add', exact: true }), () =>
+      expect(form).toBeHidden(),
+    );
+    world.editing.sources.push(id);
+    await openSettings(page, id);
     // A receiver admits only the networks it is given; a port of its own keeps it off the others'.
     await page
       .getByRole('spinbutton', { name: /^port\b/ })
@@ -1822,7 +1831,6 @@ const addReceiver: Move = {
       .fill('127.0.0.0/8');
     await page.keyboard.press('Enter');
     await save(j, unsaved(page));
-    world.editing.sources.push(id);
     await editingIsSaved(j);
     await savedWith(j, 'sources', id, { port, allowFrom: ['127.0.0.0/8'] });
     return `add syslog receiver ${id} on port ${port}`;
@@ -1840,14 +1848,14 @@ const admitSenders: Move = {
     const bytes = Array.from({ length: 32 }, () => rng.below(256).toString(16).padStart(2, '0'));
     const fingerprint = `sha-256:${bytes.join(':').toUpperCase()}`;
     await goto(page, leader, '#/build/sources');
-    // After add-receiver the receiver's fields are already showing, and a click on its row would close them.
+    // After add-receiver the receiver's fields are already showing, and a click on its settings would close them.
     if (
       !(await page
         .getByRole('spinbutton', { name: /^port\b/ })
         .last()
         .isVisible())
     )
-      await page.getByText(id, { exact: true }).first().click();
+      await openSettings(page, id);
     const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
     if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
     await page
@@ -2610,7 +2618,7 @@ const editSample: Move = {
 /** A kind of object a remove move takes out of the branch: where its page is, which of it the world holds, the
  * routes that still name one, and what goes from the world with it. */
 type Removable = {
-  kind: 'source' | 'destination' | 'pipeline' | 'lookup table' | 'route';
+  kind: 'source' | 'destination' | 'pipeline' | 'lookup table';
   at: string;
   ids: (w: World) => string[];
   routes: (w: World, id: string) => Config['routes'];
@@ -2619,11 +2627,15 @@ type Removable = {
 
 const REMOVABLES: readonly Removable[] = [
   {
+    // A source's row removes it with every route that reads it.
     kind: 'source',
-    at: '#/build/sources',
+    at: '#/build/routes',
     ids: (w) => w.editing.sources,
-    routes: (w, id) => w.editing.routes.filter((r) => r.source === id),
-    take: (c, id) => (c.sources = c.sources.filter((s) => s !== id)),
+    routes: () => [],
+    take: (c, id) => {
+      c.sources = c.sources.filter((s) => s !== id);
+      c.routes = c.routes.filter((r) => r.source !== id);
+    },
   },
   {
     kind: 'destination',
@@ -2652,14 +2664,6 @@ const REMOVABLES: readonly Removable[] = [
     // No move's step looks a table up.
     routes: () => [],
     take: (c, id) => (c.lookups = c.lookups.filter((l) => l !== id)),
-  },
-  {
-    // The routes page holds a source's routes on one card, and removes them together.
-    kind: 'route',
-    at: '#/build/routes',
-    ids: (w) => [...new Set(w.editing.routes.map((r) => r.source))],
-    routes: () => [],
-    take: (c, id) => (c.routes = c.routes.filter((r) => r.source !== id)),
   },
 ];
 
@@ -2696,7 +2700,7 @@ function removeMove(r: Removable): Move {
         await editingIsSaved(j);
         return `remove ${r.kind} ${id}`;
       }
-      // The leader says which route names it, and the routes of its sources go after it.
+      // The leader says which route names it, and its sources, with their routes, go after it.
       await expect(
         page.getByRole('alert').filter({ hasText: `references unknown ${r.kind}` }),
       ).toBeVisible();
@@ -2707,9 +2711,7 @@ function removeMove(r: Removable): Move {
         await page.getByRole('button', { name: 'Remove', exact: true }).click();
       }
       await save(j, unsaved(page));
-      world.editing.routes = world.editing.routes.filter(
-        (route) => !sources.includes(route.source),
-      );
+      for (const source of sources) REMOVABLES[0].take(world.editing, source);
       await editingIsSaved(j);
       return `remove ${r.kind} ${id}, said to break ${routes.length} route(s), then the routes of ${sources.join(', ')}`;
     },

@@ -3,7 +3,7 @@
 import { test, expect, goto } from '../fleet';
 import type { Page } from '@playwright/test';
 import { openRowMenu } from '../moves/admin';
-import { pill, pillDests } from '../moves/routes';
+import { openSettings, pill, pillDests } from '../moves/routes';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -221,7 +221,7 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
     { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
   ]);
   await goto(admin, leader, '#/build/sources');
-  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  await openSettings(admin, 'hook');
   const advanced = admin.getByRole('button', { name: /^Advanced\b/ });
   await advanced.click();
   const encoding = admin.getByRole('textbox', { name: 'encoding', exact: true });

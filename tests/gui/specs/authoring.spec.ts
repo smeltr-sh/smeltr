@@ -17,7 +17,7 @@ import {
 } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
-import { pill, pillDests, showExceptions } from '../moves/routes';
+import { openSettings, pill, pillDests, routeFrom, showExceptions } from '../moves/routes';
 import { REPO } from '../demo';
 import { onScreen } from '../onscreen';
 import type { Download, Page } from '@playwright/test';
@@ -587,7 +587,7 @@ test('A1: a route card turns at a second destination, takes conditions on its li
     { id: 'es-b', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'b' },
   ]);
   await goto(admin, leader, '#/build/routes');
-  await admin.getByRole('button', { name: '+ Add route' }).click();
+  await routeFrom(admin, 'own-metrics');
   const card = admin.locator('.flow[data-source="own-metrics"]');
   await pick(card.getByRole('combobox', { name: 'pipeline' }), 'p');
   await card.getByRole('button', { name: 'add a destination' }).click();
@@ -692,7 +692,7 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   // An answer of its own, unsaved, still shows once the page is left and the edit comes back with it.
   await m1.getByRole('radio', { name: 'parse: drop' }).first().click();
   await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
-  await goto(admin, leader, '#/build/sources');
+  await goto(admin, leader, '#/build/destinations');
   await goto(admin, leader, '#/build/routes');
   await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   await m1.getByRole('button', { name: /^m1/ }).click();
@@ -703,21 +703,50 @@ test('the routes list pairs each pipeline with its destinations, finds a route b
   await expect(pipes.first().getByRole('combobox', { name: 'pipeline' })).toHaveValue('q');
   await expect(m1).toContainText('q \u2192 es-a; q \u2192 es-b');
 
-  // A route added while the search hides where it goes is shown: the search makes way for it.
-  await search.fill('m2');
-  await admin.getByRole('button', { name: '+ Add route' }).click();
-  await expect(search).toHaveValue('');
-  await expect(admin.getByRole('combobox', { name: 'from source' }).last()).toBeVisible();
-
-  // A worker group's page lists shared/'s routes over its own, each in one line in the direction it runs.
+  // A worker group's page lists shared/'s sources too, each with its routes in one line in the direction they run.
   await admin.getByRole('button', { name: 'Discard', exact: true }).click();
   await admin.getByRole('button', { name: 'Shared configuration', exact: true }).click();
   await admin.getByRole('button', { name: /^default/ }).click();
-  await expect(admin.locator('.fromshared .rest-meta')).toHaveText([
-    'm1 \u2192 p \u2014 shared \u2192 es-a',
-    'm1 \u2192 q \u2014 shared \u2192 es-b',
-    'm2 \u2192 p \u2014 shared \u2192 es-b',
+  await expect(m1).toContainText('p \u2014 shared \u2192 es-a; q \u2014 shared \u2192 es-b');
+  await expect(m2).toContainText('p \u2014 shared \u2192 es-b');
+});
+
+// A source is one row with its routes: renamed, its routes follow it; removed, they go with it.
+test('a source renamed keeps its routes, and a source removed takes its routes', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+    { id: 'm2', type: 'metrics', bucketSeconds: 10 },
   ]);
+  await api.put(`/api/areas/shared/pipelines/p${ON}`, { id: 'p', name: 'p', steps: [] });
+  await api.put(`/api/areas/shared/destinations${ON}`, [
+    { id: 'es-a', type: 'elasticsearch', url: 'http://127.0.0.1:9', defaultIndex: 'a' },
+  ]);
+  await api.put(`/api/areas/shared/routes${ON}`, [
+    { id: 'r1', source: 'm1', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+    { id: 'r2', source: 'm2', condition: null, pipeline: 'p', deliver: [{ to: ['es-a'] }] },
+  ]);
+  await goto(admin, leader, '#/build/routes');
+  await openSettings(admin, 'm1');
+  const id = admin.getByRole('textbox', { name: 'id', exact: true });
+  // A taken id is refused where it is typed.
+  await id.fill('m2');
+  await expect(admin.getByText('m2 is taken')).toBeVisible();
+  await id.fill('metrics-a');
+  await id.press('Tab');
+  await expect(admin.locator('#route-card-metrics-a')).toContainText('p \u2192 es-a');
+  await expect(admin.locator('#route-card-m1')).toHaveCount(0);
+
+  await openRowMenu(admin, 'More actions for m2');
+  await admin.getByRole('button', { name: 'Remove', exact: true }).click();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  const { config } = await api.get(`/api/areas/shared${ON}`);
+  expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['metrics-a']);
+  expect(config.routes).toEqual([expect.objectContaining({ id: 'r1', source: 'metrics-a' })]);
 });
 
 // A1, one route leaves a card: its pipeline's ⋯ moves it to another source, so a card a source change merged splits
@@ -958,8 +987,9 @@ test("A1: a destination two of one pipeline's lines reach has a pill for each", 
     .toEqual([{ to: ['es-a'] }, { when: '_raw == "x"', to: [] }]);
 });
 
-// A1, a fresh install starts in Build on Routes, and a route's card makes its source there and then.
-test('A1: a route is started before anything else is saved, its source made from the card', async ({
+// A1, a fresh install starts in Build on Routes, where a source is added and saved there and then, and a route
+// started on it.
+test('A1: a source is added on Routes and saved at once, and a route started on it waits for its pipeline', async ({
   admin,
   leader,
   api,
@@ -967,34 +997,30 @@ test('A1: a route is started before anything else is saved, its source made from
   await goto(admin, leader, '#/status');
   await admin.getByRole('link', { name: 'Build', exact: true }).click();
   await expect(admin).toHaveURL(/#\/build\/routes$/);
-  await admin.getByRole('button', { name: '+ Add route' }).click();
-  const source = admin.getByRole('combobox', { name: 'from source' });
-  // A route holds Save back until its source and its pipeline are chosen.
-  const save = admin.getByRole('button', { name: 'Save', exact: true });
-  const pipeline = admin.getByRole('combobox', { name: 'pipeline' });
-  await expect(admin.getByText('a route names no source')).toBeVisible();
-  await expect(source).toHaveAttribute('aria-invalid', 'true');
-  await expect(save).toBeDisabled();
-  // With no pipeline yet, a new one waits on the source's capture: nothing to choose until a source is.
-  await expect(pipeline).toBeDisabled();
-  await expect(pipeline).toHaveAttribute('placeholder', 'choose a source first');
-  await pick(source, { label: '+ New source\u2026' });
+  await admin.getByRole('button', { name: '+ Add source' }).click();
   const dialog = admin.getByRole('dialog', { name: 'add source' });
   await dialog.getByRole('button', { name: /^Local, each worker/ }).click();
   await dialog.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
   await admin.getByRole('dialog').getByRole('button', { name: 'Add', exact: true }).click();
   await expect(admin.getByRole('dialog')).toBeHidden();
-  await expect(source).toHaveValue('metrics-1');
-  await expect(source).toHaveAttribute('aria-invalid', 'false');
-  await expect(admin.getByText('a route from metrics-1 names no pipeline')).toBeVisible();
-  await expect(pipeline).toBeEnabled();
-  await expect(pipeline).toHaveAttribute('aria-invalid', 'true');
-  await expect(save).toBeDisabled();
-  // Saved there and then, as a destination made from the card is.
+  // Saved there and then, as a destination made from a route card is.
   const config = await api.get(`/api/areas/shared${ON}`);
   expect(config.config.sources).toContainEqual(
     expect.objectContaining({ id: 'metrics-1', type: 'metrics' }),
   );
+  await expect(admin.getByRole('button', { name: /^metrics-1\b/ })).toContainText('not routed yet');
+
+  await routeFrom(admin, 'metrics-1');
+  const source = admin.getByRole('combobox', { name: 'from source' });
+  await expect(source).toHaveValue('metrics-1');
+  await expect(source).toHaveAttribute('aria-invalid', 'false');
+  // A route holds Save back until its pipeline is chosen.
+  const save = admin.getByRole('button', { name: 'Save', exact: true });
+  const pipeline = admin.getByRole('combobox', { name: 'pipeline' });
+  await expect(admin.getByText('a route from metrics-1 names no pipeline')).toBeVisible();
+  await expect(pipeline).toBeEnabled();
+  await expect(pipeline).toHaveAttribute('aria-invalid', 'true');
+  await expect(save).toBeDisabled();
 });
 
 // A1, a source saved with no pipeline yet gets a route, and its pipeline from a capture. A capture that proposes no
@@ -1019,7 +1045,7 @@ for (const [what, proposal, note] of [
     await fleet.startWorker(leader, api, 'default', 'w1');
     await admin.route('**/api/preview/onboard', (r) => r.fulfill({ json: proposal }));
     await goto(admin, leader, '#/build/routes');
-    await admin.getByRole('button', { name: '+ Add route' }).click();
+    await routeFrom(admin, 'own-metrics');
     await pick(admin.getByRole('combobox', { name: 'pipeline' }), {
       label: '+ New pipeline\u2026',
     });
@@ -3490,8 +3516,8 @@ test('E8: a Kafka source is moved to now by changing its start, and the page say
     { id: 'orders', type: 'kafka', brokers: '127.0.0.1:9', topics: ['orders'] },
   ]);
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
-  await admin.getByRole('button', { name: /^orders\b/ }).click();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
+  await openSettings(admin, 'orders');
   await expect(
     admin.getByText(
       'Deploying this moves the source to the new position, so records are skipped or read again.',
@@ -3524,7 +3550,7 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   api,
 }) => {
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: '+ Add source' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
@@ -3540,8 +3566,6 @@ test('A10: an S3 source that lists its bucket is added from its form and saved a
   await dialog.getByRole('combobox', { name: /^read when/ }).selectOption('settled');
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -3578,7 +3602,7 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   });
 
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: '+ Add source' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
@@ -3594,8 +3618,6 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   await dialog.screenshot({ path: test.info().outputPath('okta-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  // The bar goes once the save has landed; the button alone hides as soon as it reads "Saving…".
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -3610,7 +3632,7 @@ test('A10: an Okta source is added from its form as a service app and saved as t
   ]);
 
   await admin.reload();
-  await expect(admin.getByRole('button', { name: /^okta-audit\b/ })).toContainText('acme.okta.com');
+  await expect(admin.getByRole('button', { name: /^okta-audit\b/ })).toContainText('System Log');
 });
 
 // A10, sources and destinations from a form. Nothing answers at the database: the statement is the leader's to
@@ -3708,7 +3730,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
     });
 
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   const dialog = admin.getByRole('dialog');
   const shot = (name: string) => dialog.screenshot({ path: test.info().outputPath(`${name}.png`) });
   /** Opens the add dialog on `label`'s form, under the push group. */
@@ -3764,7 +3786,6 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await add();
 
   await admin.screenshot({ path: test.info().outputPath('receiver-rows.png') });
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -3848,7 +3869,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   await expect(firewalls).toContainText('Syslog receiver');
   await expect(firewalls).toContainText(':6514');
 
-  await forwarders.click();
+  await openSettings(admin, 'forwarders');
   await expect(admin.getByRole('textbox', { name: 'sourcetype', exact: true })).toHaveValue(
     'java_app',
   );
@@ -3861,7 +3882,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   await admin.keyboard.press('Escape');
   await forwarders.click();
 
-  await firewalls.click();
+  await openSettings(admin, 'firewalls');
   await expect(admin.getByRole('button', { name: 'rename 10.0.0.0/8' })).toBeVisible();
   await expect(admin.getByRole('combobox', { name: /^min level/ })).toBeHidden();
   const draft = admin.locator('.chip-draft');
@@ -3924,7 +3945,7 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   await goto(admin, leader, '#/build/sources');
   const meters = admin.getByRole('button', { name: /^meters\b/ });
   await expect(meters).toContainText(':9000');
-  await meters.click();
+  await openSettings(admin, 'meters');
   await expect(admin.getByText('Socket receiver', { exact: true })).toBeVisible();
   const framing = admin.getByRole('combobox', { name: /^framing/ });
   await expect(framing).toHaveValue('lengthPrefix');
@@ -4016,7 +4037,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   });
 
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: '+ Add source' }).click();
   const dialog = admin.getByRole('dialog');
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
@@ -4033,7 +4054,6 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4094,7 +4114,6 @@ test('A10: an HTTP API source signs in as an app through its issuer and is saved
   await dialog.screenshot({ path: test.info().outputPath('http-api-sign-in-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -4136,7 +4155,6 @@ test('A10: an HTTP API source POSTs a JSON body and is saved as the leader accep
   await dialog.screenshot({ path: test.info().outputPath('http-api-post-form.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -5248,7 +5266,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   await goto(admin, leader, '#/build/sources');
-  await expect(admin.getByRole('heading', { name: 'Sources' })).toBeVisible();
+  await expect(admin.getByRole('heading', { name: 'Routes' })).toBeVisible();
   await admin.getByRole('button', { name: '+ Add source' }).click();
   await dialog.getByRole('button', { name: /^Pull, one worker/ }).click();
   await dialog.getByRole('button', { name: 'S3 listing', exact: true }).click();
@@ -5261,7 +5279,6 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   await dialog.screenshot({ path: test.info().outputPath('source-escaped-lines.png') });
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
@@ -5273,7 +5290,7 @@ test('A10: an S3 destination writes unmodified source bytes, which an S3 source 
   ]);
   // A framing set off its default opens the fold that holds it.
   await admin.reload();
-  await admin.getByRole('button', { name: /^replay\b/ }).click();
+  await openSettings(admin, 'replay');
   await expect(admin.getByRole('combobox', { name: /^framing/ })).toHaveValue('escapedLines');
 });
 
@@ -5394,7 +5411,7 @@ test("A10: a parquet file takes the parquet writer's gzip levels, and changing f
 
 // A10, sources and destinations from a form. Nothing answers at the source's endpoint: holding a listing source
 // is the leader's choice of worker, whether or not its listing succeeds.
-test('A10: the Sources page names the worker that holds a listing source', async ({
+test('A10: the Routes page names the worker that holds a listing source', async ({
   admin,
   leader,
   api,
@@ -5438,7 +5455,7 @@ test('A10: a logs source never offers trace, and one set to trace shows debug', 
   await goto(admin, leader, '#/build/sources');
   const row = admin.getByRole('button', { name: /^own-logs\b/ });
   await expect(row).toContainText('debug and above');
-  await row.click();
+  await openSettings(admin, 'own-logs');
   const level = admin.getByRole('combobox', { name: /^min level/ });
   await expect(level).toHaveValue('debug');
   await expect(level.locator('option')).toHaveText(['error', 'warn', 'info', 'debug']);
@@ -5553,12 +5570,16 @@ test("a field under a dialog's actions is one a person scrolls to", async ({ adm
 test('the end of a page is one a person scrolls out from under the Save bar', async ({
   admin,
   leader,
+  api,
 }) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
+  ]);
   await admin.setViewportSize({ width: 390, height: 844 });
   await goto(admin, leader, '#/build/routes');
-  await admin.getByRole('button', { name: '+ Add route' }).click();
+  await routeFrom(admin, 'own-metrics');
   // Refused, the bar grows a line.
-  await expect(admin.getByText('a route names no source')).toBeVisible();
+  await expect(admin.getByText('a route from own-metrics names no pipeline')).toBeVisible();
   await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   // What the page ends with, the route's Exceptions, is wholly above the bar.

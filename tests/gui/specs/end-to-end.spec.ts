@@ -3,6 +3,7 @@
 import { test as base, expect, goto, signInThroughGui, signedIn } from '../fleet';
 import { FakeElasticsearch } from '../sinks';
 import { pick } from '../pick';
+import { routeFrom } from '../moves/routes';
 
 // The sink is stopped after the fleet, so the worker never spends its shutdown failing to reach it.
 const test = base.extend<{ es: FakeElasticsearch }>({
@@ -49,13 +50,13 @@ test('W12: a fresh leader is set up, changed, reviewed and deployed from the GUI
   await page.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
   await page.getByRole('textbox', { name: /^id/ }).fill('own-metrics');
   await page.getByRole('spinbutton', { name: /^bucket seconds/ }).fill('1');
+  // Saved on Add. A new browser opens on main, so the first save asks for a branch to edit on.
   await page.getByRole('button', { name: 'Add', exact: true }).click();
-  await page.getByRole('button', { name: 'Save', exact: true }).click();
-  // A new browser opens on main, so the first save asks for a branch to edit on.
   const prompt = page.getByRole('dialog', { name: 'branch required' });
   await prompt.getByLabel('branch to edit on').fill('metrics-into-search');
   await prompt.getByRole('button', { name: 'Edit on this branch' }).click();
-  await saved();
+  // The add dialog closes once the save has landed.
+  await expect(page.getByRole('dialog')).toHaveCount(0);
 
   // A destination: the fake Elasticsearch.
   await goto(page, leader, '#/build/destinations');
@@ -77,7 +78,7 @@ test('W12: a fresh leader is set up, changed, reviewed and deployed from the GUI
 
   // A route from the source, through the pipeline, to the destination.
   await goto(page, leader, '#/build/routes');
-  await page.getByRole('button', { name: '+ Add route' }).click();
+  await routeFrom(page, 'own-metrics');
   await expect(page.getByRole('combobox', { name: 'from source' })).toHaveValue('own-metrics');
   await pick(page.getByRole('combobox', { name: 'pipeline' }), { label: 'pass through' });
   await page.getByRole('button', { name: 'add a destination' }).click();

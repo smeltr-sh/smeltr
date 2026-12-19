@@ -17,7 +17,7 @@ import {
 import { conversationLink, openAgent } from '../moves/agent';
 import { fullChain } from '../moves/certificates';
 import { issuedFor } from '../acme';
-import { showExceptions } from '../moves/routes';
+import { openSettings, routeFrom, showExceptions } from '../moves/routes';
 
 test('an enrollment code minted under Enrollment codes brings a worker in', async ({
   admin,
@@ -434,7 +434,7 @@ test('a receiver names a certificate from the list, and replacing the certificat
   const sources = async () => (await api.get('/api/areas/shared?branch=work')).config.sources;
 
   await goto(admin, leader, '#/build/sources');
-  await admin.getByRole('button', { name: /^firewalls\b/ }).click();
+  await openSettings(admin, 'firewalls');
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(
@@ -541,7 +541,7 @@ test('the leader issues a certificate for the names given, and a receiver presen
     { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
   ]);
   await goto(admin, leader, '#/build/sources');
-  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  await openSettings(admin, 'hook');
   await admin.getByRole('button', { name: /^TLS\b/ }).click();
   await admin.getByRole('combobox', { name: /^server certificate/ }).selectOption('receiver-tls');
   await expect(admin.getByText(/receiver\.example\.com, 10\.0\.0\.7/)).toBeVisible();
@@ -718,13 +718,16 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   leader,
 }) => {
   await agentsOn(api);
+  await api.put('/api/areas/shared/sources?branch=work', [
+    { id: 'own-metrics', type: 'metrics', bucketSeconds: 1 },
+  ]);
   await goto(admin, leader, '#/build/routes');
   await admin.reload();
   await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
   await expect(admin.getByRole('complementary', { name: 'Agent' })).toBeVisible();
   await admin.setViewportSize({ width: 390, height: 844 });
-  await admin.getByRole('button', { name: '+ Add route' }).click();
-  await expect(admin.getByText('a route names no source')).toBeVisible();
+  await routeFrom(admin, 'own-metrics');
+  await expect(admin.getByText('a route from own-metrics names no pipeline')).toBeVisible();
   await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.evaluate(() => window.scrollTo(0, 0));
   const exceptions = admin.getByRole('button', { name: /^Exceptions/ });
