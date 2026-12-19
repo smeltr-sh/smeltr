@@ -149,9 +149,7 @@ pub(crate) fn read<E: From<Invalid>>(
         errors |= !action.takes();
         if let Some((document, under)) = action.taken() {
             framed.push(&body[document]);
-            // Documents filed alike, as under the index a path names, share what they are filed under.
-            let shared = filed.last().filter(|last| ***last == under).cloned();
-            filed.push(shared.unwrap_or_else(|| Arc::new(under)));
+            super::hec::file_under(&mut filed, under);
         }
     }
     if actions == 0 {
