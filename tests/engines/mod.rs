@@ -462,11 +462,11 @@ const NGINX: Records = Records {
 };
 
 /// One pipeline, as each engine runs it.
-struct Workload {
-    name: &'static str,
+pub(crate) struct Workload {
+    pub(crate) name: &'static str,
     records: Records,
     /// Smeltr's steps for it.
-    steps: fn() -> Value,
+    pub(crate) steps: fn() -> Value,
     /// The lookup files it reads, each by its name under `lookups/`, and smeltr's tables over them.
     lookups: fn() -> Vec<(&'static str, Vec<u8>)>,
     tables: fn() -> Vec<Value>,
@@ -479,7 +479,7 @@ struct Workload {
     over: fn(t: Transport) -> bool,
 }
 
-const WORKLOADS: &[Workload] = &[
+pub(crate) const WORKLOADS: &[Workload] = &[
     Workload {
         name: "passthrough",
         records: APP_LOG,
@@ -2236,7 +2236,7 @@ fn check(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[
 
 /// How many documents the pipeline of `w` makes of records `from..from + n`, counted on one thread for each hardware
 /// thread, since making each record is most of the work.
-fn kept(w: &Workload, from: u64, n: u64) -> u64 {
+pub(crate) fn kept(w: &Workload, from: u64, n: u64) -> u64 {
     let cpus = every_cpu();
     let each = n.div_ceil(cpus.len() as u64).max(1);
     std::thread::scope(|scope| {
