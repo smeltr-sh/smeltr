@@ -72,7 +72,8 @@ pub(crate) struct Writer<'r> {
     programs: Vec<Program<'r>>,
     /// Each pattern's program, by its index in `programs`.
     by_pattern: HashMap<Box<[u64]>, usize>,
-    /// The row written last and the index of its program.
+    /// The row written last, and the index in `programs` of its program, as `(row, index)`. `None` before any row is
+    /// written.
     last: Option<(usize, usize)>,
     stack: Vec<Frame<'r>>,
 }
@@ -113,7 +114,7 @@ impl<'r> Writer<'r> {
         let words = self.words;
         let pattern = |row: usize| row * words..(row + 1) * words;
         let index = match self.last {
-            // Rows of one pattern come in runs, and a run's rows need no lookup.
+            // Rows of one pattern come in runs, so a row with the same pattern as the last row needs no lookup.
             Some((previous, index)) if self.patterns[pattern(previous)] == self.patterns[pattern(row)] => index,
             _ => match self.by_pattern.get(&self.patterns[pattern(row)]) {
                 Some(&index) => index,
@@ -1365,8 +1366,8 @@ mod tests {
         rest.reclaim(&mut pool);
     }
 
-    /// A row whose pattern is the last written row's runs that row's program, and a row of another pattern runs its
-    /// own, in whatever order rows are written: in runs, alternating, skipping rows, backwards.
+    /// A row with the same pattern as the last row written runs that row's program, and a row with another pattern runs
+    /// its own program, whatever the order rows are written in: in runs, alternating, skipping rows, backwards.
     #[test]
     fn a_row_runs_its_own_patterns_program_whatever_row_came_before() {
         let mut pool = BufferPool::new();
