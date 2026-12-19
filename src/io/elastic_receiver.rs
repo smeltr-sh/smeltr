@@ -7,7 +7,6 @@
 //! nothing. The rest of the request is taken all the same, as Elasticsearch answers each action of a bulk request by
 //! itself. A document line is read no further than its end: only transform reads inside a payload.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -150,9 +149,7 @@ pub(crate) fn read<E: From<Invalid>>(
         errors |= !action.takes();
         if let Some((document, under)) = action.taken() {
             framed.push(&body[document]);
-            // Documents filed alike, as under the index a path names, share what they are filed under.
-            let shared = filed.last().filter(|last| ***last == under).cloned();
-            filed.push(shared.unwrap_or_else(|| Arc::new(under)));
+            super::hec::file_under(&mut filed, under);
         }
     }
     if actions == 0 {
@@ -168,15 +165,15 @@ pub(crate) fn read<E: From<Invalid>>(
 }
 
 /// One action of a bulk body: what it names for its document, and its document line when it has one.
-struct Action<'a> {
+struct Action {
     name: &'static str,
-    index: Cow<'a, str>,
+    index: String,
     id: Option<String>,
-    pipeline: Option<Cow<'a, str>>,
+    pipeline: Option<String>,
     document: Option<Range<usize>>,
 }
 
-impl Action<'_> {
+impl Action {
     /// Whether it takes its document: an `update` or `delete` changes a stored one, which a receiver has none of.
     fn takes(&self) -> bool {
         matches!(self.name, "index" | "create")
@@ -185,9 +182,9 @@ impl Action<'_> {
     /// The document it takes, and what that is filed under.
     fn taken(self) -> Option<(Range<usize>, Filed)> {
         let document = self.document.clone().filter(|_| self.takes())?;
-        let mut filed = vec![(INDEX, self.index.into_owned().into_bytes())];
+        let mut filed = vec![(INDEX, self.index.into_bytes())];
         filed.extend(self.id.map(|id| (ID, id.into_bytes())));
-        filed.extend(self.pipeline.map(|p| (PIPELINE, p.into_owned().into_bytes())));
+        filed.extend(self.pipeline.map(|p| (PIPELINE, p.into_bytes())));
         Some((document, filed))
     }
 
@@ -241,7 +238,7 @@ impl Action<'_> {
 }
 
 /// `body`'s next action after `lines`, or why the request is refused at it.
-fn next_action<'a>(body: &[u8], lines: &mut Lines, defaults: &'a Defaults) -> Result<Option<Action<'a>>, Invalid> {
+fn next_action(body: &[u8], lines: &mut Lines, defaults: &Defaults) -> Result<Option<Action>, Invalid> {
     let Some((n, line)) = lines.next(body) else {
         return Ok(None);
     };
@@ -256,8 +253,8 @@ fn next_action<'a>(body: &[u8], lines: &mut Lines, defaults: &'a Defaults) -> Re
         Some(Some(text)) => Ok(Some(text)),
         Some(None) => Err(Invalid::malformed(n, &format!("[{key}] is not a string"))),
     };
-    let index = (text("_index", meta.index)?.map(Cow::Owned))
-        .or_else(|| defaults.index.as_deref().map(Cow::Borrowed))
+    let index = text("_index", meta.index)?
+        .or_else(|| defaults.index.clone())
         .ok_or_else(|| Invalid::validation("index is missing"))?;
     if index.len() > INDEX_BYTES {
         return Err(Invalid::validation(&format!(
@@ -265,8 +262,7 @@ fn next_action<'a>(body: &[u8], lines: &mut Lines, defaults: &'a Defaults) -> Re
         )));
     }
     let id = text("_id", meta.id)?;
-    let pipeline =
-        (text("pipeline", meta.pipeline)?.map(Cow::Owned)).or_else(|| defaults.pipeline.as_deref().map(Cow::Borrowed));
+    let pipeline = text("pipeline", meta.pipeline)?.or_else(|| defaults.pipeline.clone());
     let document = match name {
         "delete" => None,
         _ => Some(
