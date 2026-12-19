@@ -41,7 +41,9 @@ import {
   type Pki,
 } from './certificates';
 import { historyRow } from './change';
+import { pill } from './routes';
 import { recordsOf } from '../samples';
+import { pick } from '../pick';
 
 /** What one branch or deploy holds of what the moves add: the ids of sources, destinations, lookup tables, grok
  * patterns, schemas and worker groups, the names of pipelines and samples, each eval step as its pipeline and the field
@@ -578,7 +580,7 @@ async function routeFromMap(
 
   const picker = page.getByRole('combobox', { name: 'pipeline', exact: true });
   await expect(picker).toHaveValue('');
-  await picker.selectOption({ label: '+ New pipeline\u2026' });
+  await pick(picker, { label: '+ New pipeline\u2026' });
   const form = page.getByRole('dialog', { name: 'capture a sample' });
   if (condition)
     await expect(form.getByRole('textbox', { name: /^Keep records where/ })).toHaveValue(condition);
@@ -803,9 +805,9 @@ async function startRoute(j: Journey, source: string, pipeline: string) {
   const { page, leader } = j;
   await goto(page, leader, '#/build/routes');
   await page.getByRole('button', { name: '+ Add route' }).click();
-  await page.getByRole('combobox', { name: 'from source' }).last().selectOption(source);
+  await pick(page.getByRole('combobox', { name: 'from source' }).last(), source);
   const card = page.locator(`.flow[data-source="${source}"]`);
-  await card.getByRole('combobox', { name: 'pipeline' }).last().selectOption({ label: pipeline });
+  await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), { label: pipeline });
   return card;
 }
 
@@ -1127,7 +1129,7 @@ const addRouteToNewDestination: Move = {
     await nameBranch(j);
     await expect(form).toBeHidden();
     // Made, it is on the card.
-    await expect(card.locator('.pill', { hasText: id })).toBeVisible();
+    await expect(pill(card, id)).toBeVisible();
     world.editing.destinations.push(id);
     await save(j, unsaved(page));
     world.editing.routes.push({ source, pipeline, to: id });
@@ -1159,7 +1161,7 @@ const brokenRoute: Move = {
       page.getByRole('alert').filter({ hasText: '_raw is not a field this source declares' }),
     ).toBeVisible();
     const fix = rng.pick(pipelinesFor(world, source));
-    await card.getByRole('combobox', { name: 'pipeline' }).last().selectOption({ label: fix });
+    await pick(card.getByRole('combobox', { name: 'pipeline' }).last(), { label: fix });
     await save(j, unsaved(page));
     world.editing.routes.push({ source, pipeline: fix, to: null });
     await editingIsSaved(j);
@@ -1495,7 +1497,7 @@ const secretFromField: Move = {
     const form = page.getByRole('dialog', { name: /new Elasticsearch destination/ });
     await form.getByRole('combobox', { name: /^credential/ }).selectOption('apiKey');
     const key = form.getByRole('combobox', { name: 'API key source' });
-    await key.selectOption({ label: '+ New secret\u2026' });
+    await pick(key, { label: '+ New secret\u2026' });
     const add = page.getByRole('dialog', { name: 'new secret' });
     await add.getByRole('textbox', { name: /^Name\b/ }).fill(name);
     await add.getByLabel('value', { exact: true }).fill(value);
@@ -2272,7 +2274,7 @@ const produceSchema: Move = {
     await goto(page, leader, '#/build/pipelines');
     await page.getByRole('link', { name: pipeline, exact: true }).click();
     const produces = page.locator('.produces');
-    await produces.getByRole('combobox', { name: 'Add a schema it produces' }).selectOption(schema);
+    await pick(produces.getByRole('combobox', { name: 'Add a schema it produces' }), schema);
     await expect(produces.getByRole('link', { name: schema, exact: true })).toBeVisible();
     await save(j, () => expect(page.getByText('Saved.')).toBeVisible());
     world.editing.produces.push(pair);
@@ -2288,7 +2290,7 @@ async function newSchemaFrom(j: Journey, named: string, id: string, listed: stri
   // A picker with no schema left to offer is the New schema button alone, under the picker's name. Until the
   // schemas load it is the button whatever is left, so which it settles on comes from the branch.
   if (j.world.editing.schemas.some((s) => !listed.includes(s))) {
-    await page.getByRole('combobox', { name: named }).selectOption({ label: '+ New schema…' });
+    await pick(page.getByRole('combobox', { name: named }), { label: '+ New schema…' });
   } else await page.getByRole('button', { name: named }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'ECS', exact: true }).click();
@@ -2467,7 +2469,7 @@ const sampleForNewSource: Move = {
     await dialog.getByLabel('Name').fill(name);
     await dialog.getByLabel(/^Records/).fill(JSON.stringify({ id: 0, total: 0 }));
     const standsFor = dialog.getByLabel(/^Source it stands for/);
-    await standsFor.selectOption({ label: '+ New source\u2026' });
+    await pick(standsFor, { label: '+ New source\u2026' });
     const kinds = page.getByRole('dialog', { name: 'add source' });
     await kinds.getByRole('button', { name: /^Local, each worker/ }).click();
     await kinds.getByRole('button', { name: 'smeltr metrics', exact: true }).click();
@@ -3566,9 +3568,9 @@ const askAgentInPanel: Move = {
     const panel = page.getByRole('complementary', { name: 'Agent' });
     const going = world.conversations.length > 0 && rng.chance(2);
     const title = going ? rng.pick(world.conversations) : `Question ${world.made++}`;
-    const pick = panel.getByRole('combobox', { name: 'Conversation' });
-    if (!world.conversations.length) await expect(pick).toBeDisabled();
-    else await pick.selectOption({ label: going ? title : 'New conversation' });
+    const conversation = panel.getByRole('combobox', { name: 'Conversation' });
+    if (!world.conversations.length) await expect(conversation).toBeDisabled();
+    else await conversation.selectOption({ label: going ? title : 'New conversation' });
     const answer = `Answer ${world.made++}`;
     model.answer([say(answer)]);
     const box = panel.getByRole('textbox', { name: 'Message' });

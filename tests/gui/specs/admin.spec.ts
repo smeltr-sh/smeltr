@@ -17,6 +17,7 @@ import {
 import { conversationLink, openAgent } from '../moves/agent';
 import { fullChain } from '../moves/certificates';
 import { issuedFor } from '../acme';
+import { showExceptions } from '../moves/routes';
 
 test('an enrollment code minted under Enrollment codes brings a worker in', async ({
   admin,
@@ -724,14 +725,15 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   await admin.setViewportSize({ width: 390, height: 844 });
   await admin.getByRole('button', { name: '+ Add route' }).click();
   await expect(admin.getByText('a route names no source')).toBeVisible();
+  await showExceptions(admin, admin.locator('.box.pipe'));
   await admin.evaluate(() => window.scrollTo(0, 0));
   const exceptions = admin.getByRole('button', { name: /^Exceptions/ });
   // Brought only as far into view as it takes, as a person tabbing down the page brings it.
   await exceptions.evaluate((e) => e.scrollIntoView({ block: 'nearest' }));
-  // The bar is held over the panel, so the field stops above both.
+  // The bar is held over the panel, so the field stops above both: within the pixel a whole-pixel scroll rounds off.
   const field = (await exceptions.boundingBox())!;
   const bar = (await admin.locator('.save-bar').boundingBox())!;
-  expect(field.y + field.height).toBeLessThanOrEqual(bar.y);
+  expect(field.y + field.height).toBeLessThan(bar.y + 1);
 });
 
 test('AI agents turned on under System offer the agent screens', async ({ admin }) => {

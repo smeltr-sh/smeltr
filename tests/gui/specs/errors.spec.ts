@@ -3,6 +3,7 @@
 import { test, expect, goto } from '../fleet';
 import type { Page } from '@playwright/test';
 import { openRowMenu } from '../moves/admin';
+import { pill, pillDests } from '../moves/routes';
 
 /** The error bar, which shows what every call refused or failed. */
 function errorBar(page: Page) {
@@ -200,12 +201,12 @@ test('a refused delivery condition keeps its mark on its own rule as the rules c
   await expect(when.last()).toHaveAttribute('aria-invalid', 'true');
 
   // es-a moves past it, and its rule comes first.
-  await card.locator('.pill', { hasText: 'es-a' }).getByRole('button', { name: 'more' }).click();
+  await pill(card, 'es-a').getByRole('button', { name: 'more' }).click();
   await admin
     .locator('.menu')
     .getByRole('button', { name: /move right/ })
     .click();
-  await expect(card.locator('.pill .name')).toHaveText(['es-b', 'es-a']);
+  await expect.poll(() => pillDests(card)).toEqual(['es-b', 'es-a']);
   await expect(when.first()).toHaveValue('ipVersion()');
   await expect(when.first()).toHaveAttribute('aria-invalid', 'true');
   await expect(when.last()).toHaveAttribute('aria-invalid', 'false');

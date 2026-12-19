@@ -19,6 +19,11 @@
     label,
     placeholder,
     mono = false,
+    picker = false,
+    disabled = false,
+    invalid = false,
+    pinned = () => false,
+    chosen = () => false,
     before,
     after,
     option,
@@ -38,6 +43,16 @@
     placeholder: string;
     /** The text is code. */
     mono?: boolean;
+    /** The box picks one of its items rather than searching: it has no search mark and no clear button. */
+    picker?: boolean;
+    disabled?: boolean;
+    /** Sets `aria-invalid` on the box. The caller draws the invalid style. */
+    invalid?: boolean;
+    /** An item that stays at the list's bottom edge while the rest scroll under it. */
+    pinned?: (item: T) => boolean;
+    /** Whether `item` is the one the box holds now. The list highlights that item while it is listed, so Enter keeps it;
+     * when it is not listed, the first row is highlighted. */
+    chosen?: (item: T) => boolean;
     /** Inside the box, ahead of the text: what already narrows the search. */
     before?: Snippet;
     /** Inside the box, after the text. */
@@ -49,9 +64,9 @@
   let input: HTMLInputElement | undefined = $state();
   let field: HTMLLabelElement | undefined = $state();
   let open = $state(false);
-  let active = $state(0);
 
   let picks = $derived((items ?? []).filter(pickable));
+  let active = $derived(Math.max(0, picks.findIndex(chosen)));
   let shown = $derived(open && (items?.length ?? 0) > 0);
 
   function pick(item: T) {
@@ -71,7 +86,7 @@
     } else if (e.key === 'Enter' && shown && picks[active]) {
       e.preventDefault();
       pick(picks[active]);
-    } else if (e.key === 'Escape' && shown) {
+    } else if (e.key === 'Escape' && items && open) {
       e.preventDefault();
       e.stopPropagation();
       open = false;
@@ -79,15 +94,11 @@
       query = '';
     }
   }
-
-  $effect(() => {
-    if (active >= picks.length) active = 0;
-  });
 </script>
 
 <div class="search-wrap" class:list={!items}>
   <label class="field" bind:this={field}>
-    <span aria-hidden="true">⌕</span>
+    {#if !picker}<span aria-hidden="true">⌕</span>{/if}
     {@render before?.()}
     <input
       bind:this={input}
@@ -99,11 +110,14 @@
       aria-controls={items ? `${id}-list` : undefined}
       aria-autocomplete={items ? 'list' : undefined}
       aria-activedescendant={shown && picks[active] ? `${id}-${active}` : undefined}
-      aria-label={label}
+      aria-label={label || undefined}
+      aria-invalid={invalid}
       {placeholder}
+      {disabled}
       autocomplete="off"
       spellcheck="false"
       onfocus={() => (open = true)}
+      onclick={() => (open = true)}
       onblur={() => {
         open = false;
         onleave?.();
@@ -115,7 +129,7 @@
       {onkeydown}
     />
     {@render after?.()}
-    {#if query}
+    {#if query && !picker}
       <CrossButton
         label="Clear the search"
         onclick={() => {
@@ -149,7 +163,12 @@
             role="option"
             aria-selected={index === active}
             class:highlighted={index === active}
-            onclick={() => pick(item)}
+            class:pinned={pinned(item)}
+            onclick={(e) => {
+              // A label around the box would pass this click on to the box, which would open the list again.
+              e.preventDefault();
+              pick(item);
+            }}
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
             onmouseenter={() => (active = index)}
           >
@@ -226,6 +245,37 @@
 
   .suggestions li.highlighted {
     background: color-mix(in srgb, var(--ink) 12%, var(--panel));
+  }
+
+  /* Rows fade out above a pinned item while more rows are scrolled out of sight below. The fade is gone once the list
+     is scrolled to its end. */
+  .suggestions li.pinned {
+    position: sticky;
+    bottom: -0.25rem;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+
+  .suggestions li.pinned::before {
+    opacity: 0;
+    content: '';
+    position: absolute;
+    inset: auto 0 100% 0;
+    height: 1.5rem;
+    background: linear-gradient(transparent, var(--panel));
+    pointer-events: none;
+    animation: more-below linear both;
+    animation-timeline: scroll();
+  }
+
+  @keyframes more-below {
+    from,
+    95% {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
   }
 
   .section {
