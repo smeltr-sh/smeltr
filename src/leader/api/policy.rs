@@ -190,7 +190,10 @@ fn in_area(method: &Method, within: &[&str]) -> Option<Level> {
         ) => read,
         (
             Method::PUT,
-            ["sources" | "destinations" | "routes" | "lookups" | "grok-patterns" | "schemas" | "manifest"],
+            [
+                "sources" | "sources-and-routes" | "destinations" | "routes" | "lookups" | "grok-patterns" | "schemas"
+                | "manifest",
+            ],
         )
         | (Method::POST, ["undo"] | ["lookups", "upload"] | ["test-runs"] | ["imports"]) => Level::Editor,
         // In the area moved from. The one moved to is in the body, and the handler judges it (`move_objects`).
@@ -333,6 +336,7 @@ mod tests {
             (Method::PUT, "/api/areas/payments/sources"),
             (Method::PUT, "/api/areas/payments/destinations"),
             (Method::PUT, "/api/areas/payments/routes"),
+            (Method::PUT, "/api/areas/payments/sources-and-routes"),
             (Method::PUT, "/api/areas/payments/manifest"),
             (Method::PUT, "/api/areas/payments/lookups"),
             (Method::PUT, "/api/areas/payments/grok-patterns"),

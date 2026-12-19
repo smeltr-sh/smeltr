@@ -38,7 +38,7 @@ describe('SectionEditor', () => {
 });
 
 describe('SectionEditors', () => {
-  /** A file that records when it saves, and the commit it saved against. */
+  /** A file whose save records the commit it is saved at, and succeeds or is refused as `ok` says. */
   function file(name: string, log: string[], ok = true) {
     const f = {
       loading: false,
@@ -51,30 +51,38 @@ describe('SectionEditors', () => {
       loadAlong: async () => {},
       discard: () => log.push(`discard ${name}`),
       save: async () => {
-        log.push(`${name} at ${f.readAtCommit}`);
+        log.push(`${name} sends all`);
         if (!ok) return false;
-        f.readAtCommit = `${name}-commit`;
+        f.readAtCommit = 'c1';
         f.isDirty = false;
         return true;
+      },
+      sending: () => (commit: string | null) => {
+        log.push(`${name} saved at ${commit}`);
+        f.readAtCommit = commit;
+        f.isDirty = false;
       },
     };
     return f;
   }
 
-  it('saves each changed file in order, each against the commit the one before made', async () => {
+  it("saves every file in the first one's request, and each is saved at its commit", async () => {
     const log: string[] = [];
     const [a, b, c] = [file('a', log), file('b', log), file('c', log)];
-    b.isDirty = false;
     expect(await new SectionEditors(a, b, c).save()).toBe(true);
-    expect(log).toEqual(['a at c0', 'c at a-commit']);
-    expect([a.readAtCommit, b.readAtCommit]).toEqual(['c-commit', 'c-commit']);
+    expect(log).toEqual(['a sends all', 'b saved at c1', 'c saved at c1']);
+    expect([a, b, c].map((f) => [f.readAtCommit, f.isDirty])).toEqual([
+      ['c1', false],
+      ['c1', false],
+      ['c1', false],
+    ]);
   });
 
-  it('stops at a refusal, leaving the rest unsaved', async () => {
+  it('saves none of them when the request is refused', async () => {
     const log: string[] = [];
     const [a, b] = [file('a', log, false), file('b', log)];
     expect(await new SectionEditors(a, b).save()).toBe(false);
-    expect(log).toEqual(['a at c0']);
+    expect(log).toEqual(['a sends all']);
     expect(b.isDirty).toBe(true);
   });
 });

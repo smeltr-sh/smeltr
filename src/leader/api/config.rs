@@ -639,8 +639,8 @@ pub(crate) enum Touches {
     Schemas,
     OnlyPipelines,
     OnlyManifest,
-    /// Every section but the manifest, each written only if it changed. An import uses it, since it adds to several
-    /// sections at once.
+    /// Every section, each written only if it changed. An import uses it, since it adds to several sections at once,
+    /// and so does a save of sources and routes together.
     Every,
 }
 
@@ -702,6 +702,7 @@ fn edits_for(file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec
                 (Touches::Routes, changed(|f| json_bytes(&f.routes))),
                 (Touches::LookupTables, changed(|f| json_bytes(&f.lookup_tables))),
                 (Touches::GrokPatterns, changed(|f| json_bytes(&f.grok_patterns))),
+                (Touches::OnlyManifest, changed(|f| json_bytes(&f.on_exception))),
                 (Touches::Schemas, true),
                 (Touches::OnlyPipelines, true),
             ];
@@ -1263,6 +1264,19 @@ pub(crate) async fn put_sources(
     at: Addressed,
     Json(sources): Json<Vec<SourceDto>>,
 ) -> Envelope<Save> {
+    if let Some(refused) = refuse_unlisted_source_certificates(&state, &sources).await {
+        return refused;
+    }
+    at.save(actor, Touches::Sources, "edit sources".into(), |file| {
+        file.sources = sources
+    })
+    .await
+}
+
+async fn refuse_unlisted_source_certificates(
+    state: &crate::leader::AppState,
+    sources: &[SourceDto],
+) -> Option<Envelope<Save>> {
     let named = (sources.iter())
         .flat_map(|s| {
             s.certificates()
@@ -1270,11 +1284,38 @@ pub(crate) async fn put_sources(
                 .map(|(_, name)| (format!("source {:?}", s.id), name))
         })
         .collect();
-    if let Some(refused) = refuse_unlisted_certificates(&state, named).await {
+    refuse_unlisted_certificates(state, named).await
+}
+
+/// An area's sources, its routes and, in a group, its manifest when it changed, as the Routes page saves them.
+#[derive(serde::Deserialize)]
+pub(crate) struct SourcesAndRoutes {
+    sources: Vec<SourceDto>,
+    routes: Vec<RouteDto>,
+    manifest: Option<ManifestBody>,
+}
+
+/// One commit for all three, so no commit has a route that names a source it lacks, and a refusal saves none of them.
+pub(crate) async fn put_sources_and_routes(
+    State(state): State<crate::leader::AppState>,
+    Extension(actor): Extension<Actor>,
+    at: Addressed,
+    Json(body): Json<SourcesAndRoutes>,
+) -> Envelope<Save> {
+    if body.manifest.is_some()
+        && let Some(refused) = ManifestBody::refused_in(&at.area)
+    {
         return refused;
     }
-    at.save(actor, Touches::Sources, "edit sources".into(), |file| {
-        file.sources = sources
+    if let Some(refused) = refuse_unlisted_source_certificates(&state, &body.sources).await {
+        return refused;
+    }
+    at.save(actor, Touches::Every, "edit sources and routes".into(), |file| {
+        file.sources = body.sources;
+        file.routes = body.routes;
+        if let Some(manifest) = body.manifest {
+            manifest.apply(file);
+        }
     })
     .await
 }
@@ -1403,19 +1444,26 @@ impl ManifestBody {
     fn apply(self, file: &mut FileConfig) {
         file.on_exception = self.exceptions;
     }
+
+    /// Returns the refusal for a manifest saved in `shared/`, which has none: every group draws on `shared/` and each
+    /// answers for its own rows. Returns `None` in a group.
+    fn refused_in(area: &str) -> Option<Envelope<Save>> {
+        (area == config_file::SHARED_DIR).then(|| {
+            Envelope::refused(Refusal::invalid(
+                "shared/ has no manifest: each worker group answers for its own rows",
+            ))
+        })
+    }
 }
 
-/// The group's answer to every exception kind. Its own manifest, so `shared/` has no say:
-/// every group draws on `shared/` and each answers for its own rows.
+/// The group's answer to every exception kind, in its own manifest.
 pub(crate) async fn put_manifest(
     Extension(actor): Extension<Actor>,
     at: Addressed,
     Json(body): Json<ManifestBody>,
 ) -> Envelope<Save> {
-    if at.area == config_file::SHARED_DIR {
-        return Envelope::refused(Refusal::invalid(
-            "shared/ has no manifest: each worker group answers for its own rows",
-        ));
+    if let Some(refused) = ManifestBody::refused_in(&at.area) {
+        return refused;
     }
     at.save(actor, Touches::OnlyManifest, "edit manifest".into(), |file| {
         body.apply(file)
@@ -3179,6 +3227,57 @@ mod tests {
         assert_eq!(saved.sources.len(), 1, "the save landed");
         assert_eq!(saved.on_exception, Some(serde_json::from_str(exceptions).unwrap()));
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A source renamed on its routes in one save leaves no commit where a route names a source that is not there.
+    #[test]
+    fn a_source_renamed_with_its_routes_saves_without_errors() {
+        let data = main_with_routes("rename-with-routes");
+        let response = Writing::open_in(&data, "work", None, "shared").unwrap().save(
+            Touches::Every,
+            "a rename",
+            &Actor::system(),
+            |file| {
+                file.sources = vec![a_source("s2")];
+                for route in &mut file.routes {
+                    route.source = "s2".to_string();
+                }
+            },
+        );
+        assert!(response.succeeded(), "saved: {response:?}");
+        assert!(
+            response.errors.is_empty(),
+            "no route names a missing source: {:?}",
+            response.errors
+        );
+        let saved = Reading::open_in(&data, "work", "shared").unwrap().raw().file;
+        assert!(saved.routes.iter().all(|r| r.source == "s2"));
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A save of every section writes a group's answer to exceptions when it changed.
+    #[test]
+    fn a_save_of_every_section_writes_a_changed_manifest() {
+        let data = a_repo("every-manifest");
+        let exceptions: config_file::OnExceptionDto =
+            serde_json::from_str(r#"{"kinds":{"Unmatched":"drop"}}"#).unwrap();
+        let response = Writing::open_in(&data, "work", None, "west").unwrap().save(
+            Touches::Every,
+            "exceptions",
+            &Actor::system(),
+            |file| file.on_exception = Some(exceptions.clone()),
+        );
+        assert!(response.succeeded(), "saved: {response:?}");
+        let saved = Reading::open_in(&data, "work", "west").unwrap().raw().file;
+        assert_eq!(saved.on_exception, Some(exceptions));
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// `shared/` has no manifest to save an answer to exceptions in; a group does.
+    #[test]
+    fn only_a_group_takes_an_answer_to_exceptions() {
+        assert!(ManifestBody::refused_in(config_file::SHARED_DIR).is_some());
+        assert!(ManifestBody::refused_in("west").is_none());
     }
 
     /// A save of another section leaves an unreadable manifest as it was. Rewriting it would quietly drop the key the
