@@ -853,7 +853,12 @@ fn relabelled(
         return array.clone();
     }
     match to {
-        Arrow::Map(entries, sorted) => map_array(node.expect("a table's file, which has its node"), array, entries, *sorted),
+        Arrow::Map(entries, sorted) => map_array(
+            node.expect("a table's file, which has its node"),
+            array,
+            entries,
+            *sorted,
+        ),
         // A variant, which the record writes as a string.
         Arrow::Struct(fields) if *array.data_type() == Arrow::Utf8 => {
             let variants = variants.expect("a chunk of a record with a variant keeps its bytes");
@@ -1052,7 +1057,10 @@ fn put_arrow(node: &Node, array: &ArrayRef, i: usize, out: &mut Vec<u8>) {
             let parent = array.as_struct();
             for ((field, column), (name, child)) in parent.fields().iter().zip(parent.columns()).zip(&s.fields) {
                 if field.name() == OTHER_KEYS {
-                    let keys = column.as_string::<i32>().is_valid(i).then(|| RowKeys::parse(column.as_string::<i32>().value(i)));
+                    let keys = column
+                        .as_string::<i32>()
+                        .is_valid(i)
+                        .then(|| RowKeys::parse(column.as_string::<i32>().value(i)));
                     if let Some(Some(keys)) = keys
                         && let Value::Object(entries) = variant::read(keys.get())
                     {
@@ -1098,7 +1106,9 @@ fn map_object(node: &Node, array: &ArrayRef, i: usize) -> variant::EncodedBuf {
 /// The members of `object`, a map column's row, that hold a value.
 fn map_members(object: Encoded<'_>) -> Vec<(&str, Encoded<'_>)> {
     match variant::read(object) {
-        Value::Object(entries) => entries.filter(|(_, v)| !matches!(variant::read(*v), Value::Null)).collect(),
+        Value::Object(entries) => entries
+            .filter(|(_, v)| !matches!(variant::read(*v), Value::Null))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1122,7 +1132,10 @@ fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dy
     };
     if !variant::is_object(object.get()) {
         let text = json(object.get());
-        return Some(format!("{} is {text}, which a map column cannot hold: a map takes an object", path()));
+        return Some(format!(
+            "{} is {text}, which a map column cannot hold: a map takes an object",
+            path()
+        ));
     }
     let value = map_value(entries);
     // A string map holds every value; one it writes no text for is left out (`map_array`).
@@ -1132,15 +1145,20 @@ fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dy
     let members = map_members(object.get());
     let values = map_values(members.iter().map(|(_, v)| *v), value);
     let (key, v) = members[(0..values.len()).find(|&e| values.is_null(e))?];
-    Some(format!("{} is {}, which the map column's values cannot hold", at(&path(), key), json(v)))
+    Some(format!(
+        "{} is {}, which the map column's values cannot hold",
+        at(&path(), key),
+        json(v)
+    ))
 }
 
 /// `array`, cut to `node`, as a map column of `entries`: each row's members (`map_object`) its entries. A member whose
 /// value the map's values hold as null is left out: in a string map, one with no text, such as an empty object
 /// (`json::write_variant`), and in any other, one they cannot hold on a row `Schema::unfit` did not refuse.
 fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) -> ArrayRef {
-    let objects: Vec<Option<variant::EncodedBuf>> =
-        (0..array.len()).map(|i| array.is_valid(i).then(|| map_object(node, array, i))).collect();
+    let objects: Vec<Option<variant::EncodedBuf>> = (0..array.len())
+        .map(|i| array.is_valid(i).then(|| map_object(node, array, i)))
+        .collect();
     let rows: Vec<Vec<(&str, Encoded<'_>)>> = (objects.iter())
         .map(|o| o.as_ref().map_or_else(Vec::new, |o| map_members(o.get())))
         .collect();
@@ -1148,7 +1166,12 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
     let fit = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
     let mut at = 0..;
     let rows: Vec<Vec<(&str, Encoded<'_>)>> = (rows.into_iter())
-        .map(|members| members.into_iter().filter(|_| fit.is_valid(at.next().expect("unbounded"))).collect())
+        .map(|members| {
+            members
+                .into_iter()
+                .filter(|_| fit.is_valid(at.next().expect("unbounded")))
+                .collect()
+        })
         .collect();
     let keys: StringArray = rows.iter().flatten().map(|(key, _)| Some(*key)).collect();
     let values = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
@@ -1158,7 +1181,13 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
     let entries_array = StructArray::new(fields.clone(), vec![Arc::new(keys), values], None);
     let offsets = OffsetBuffer::from_lengths(rows.iter().map(Vec::len));
     let valid = objects.iter().map(Option::is_some).collect();
-    Arc::new(MapArray::new(entries.clone(), offsets, entries_array, nulls(valid), sorted))
+    Arc::new(MapArray::new(
+        entries.clone(),
+        offsets,
+        entries_array,
+        nulls(valid),
+        sorted,
+    ))
 }
 
 /// `members`, a map's values, as its column of `value`: a string as any value's text (`json::as_string`), and any other
@@ -2779,7 +2808,11 @@ mod tests {
             Field::new("s", map_of(value(Arrow::Utf8)), true),
             Field::new("v", map_of(value(Arrow::Float64)), true),
             Field::new("w", map_of(value(Arrow::Utf8)), true),
-            Field::new("u", map_of(value(Arrow::FixedSizeBinary(16)).with_extension_type(Uuid)), true),
+            Field::new(
+                "u",
+                map_of(value(Arrow::FixedSizeBinary(16)).with_extension_type(Uuid)),
+                true,
+            ),
         ]));
         let narrow = schema.with_written(written);
         assert_eq!(narrow.unfit(&row(0)), None);
@@ -2799,15 +2832,24 @@ mod tests {
         let batch = written_file(&narrow, &row(0));
         let text = |values: &ArrayRef, e: usize| values.as_string::<i32>().value(e).to_string();
         assert_eq!(
-            entries(batch.column(0), 0, |v, e| v.as_primitive::<Int32Type>().value(e).to_string()),
+            entries(batch.column(0), 0, |v, e| v
+                .as_primitive::<Int32Type>()
+                .value(e)
+                .to_string()),
             [("a".into(), "1".into()), ("c".into(), "2".into())]
         );
         assert_eq!(
             entries(batch.column(1), 0, text),
-            [("x".into(), "hi".into()), ("t".into(), "1970-01-01T00:00:00.000000Z".into())]
+            [
+                ("x".into(), "hi".into()),
+                ("t".into(), "1970-01-01T00:00:00.000000Z".into())
+            ]
         );
         assert_eq!(
-            entries(batch.column(2), 0, |v, e| v.as_primitive::<Float64Type>().value(e).to_string()),
+            entries(batch.column(2), 0, |v, e| v
+                .as_primitive::<Float64Type>()
+                .value(e)
+                .to_string()),
             [("p".into(), "1.5".into()), ("q".into(), "2".into())]
         );
         assert_eq!(
@@ -2815,7 +2857,9 @@ mod tests {
             [("k".into(), "text".into()), ("n".into(), r#"[1,"a"]"#.into())]
         );
         assert_eq!(
-            entries(batch.column(4), 0, |v, e| crate::io::table::uuid_text(v.as_fixed_size_binary().value(e))),
+            entries(batch.column(4), 0, |v, e| crate::io::table::uuid_text(
+                v.as_fixed_size_binary().value(e)
+            )),
             [("id".into(), id.into())]
         );
     }

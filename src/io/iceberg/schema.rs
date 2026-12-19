@@ -205,7 +205,10 @@ fn with_id(field: &Field, id: i32, ty: &Type, path: &str) -> Result<(Field, Writ
             (primitive_arrow(p).expect("a variant's group"), WriteDefault::Written)
         }
         (other, Type::Primitive(p)) => (narrow(p).unwrap_or_else(|| other.clone()), WriteDefault::Written),
-        (_, Type::Map(_)) => (column(field.name(), ty, true, id, path)?.data_type().clone(), WriteDefault::Written),
+        (_, Type::Map(_)) => (
+            column(field.name(), ty, true, id, path)?.data_type().clone(),
+            WriteDefault::Written,
+        ),
         (other, _) => (other.clone(), WriteDefault::Written),
     };
     Ok((
@@ -639,7 +642,10 @@ impl Ids {
         else {
             return false;
         };
-        v.kind().is_some() && fills_map(t, path, &self.other_keys_columns, v == Primitive::String, |t| takes(&v, t))
+        v.kind().is_some()
+            && fills_map(t, path, &self.other_keys_columns, v == Primitive::String, |t| {
+                takes(&v, t)
+            })
     }
 
     fn evolve_type(&mut self, table: &Type, record: &DataType, path: &str) -> Result<Type, String> {
@@ -1454,7 +1460,10 @@ mod tests {
             panic!("a map's entries are a struct")
         };
         assert_eq!((id(&entry[0]), id(&entry[1])), (Some(12), Some(13)));
-        assert_eq!((entry[0].data_type(), entry[1].data_type()), (&Arrow::Utf8, &Arrow::Utf8));
+        assert_eq!(
+            (entry[0].data_type(), entry[1].data_type()),
+            (&Arrow::Utf8, &Arrow::Utf8)
+        );
         assert_eq!(id(labelled.field_with_name("v").unwrap()), Some(5));
     }
 }

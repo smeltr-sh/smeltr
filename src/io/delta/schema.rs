@@ -355,7 +355,9 @@ fn mapped_type(arrow: &Arrow, table: &Type, nested: Option<&Map<String, Value>>,
         // reads.
         (_, Type::Map { value, .. }) => {
             let part = |name: &str, data_type: Arrow, nullable: bool| {
-                let id = nested.and_then(|ids| ids.get(&format!("{key}.{name}"))).and_then(Value::as_i64);
+                let id = nested
+                    .and_then(|ids| ids.get(&format!("{key}.{name}")))
+                    .and_then(Value::as_i64);
                 with_id(Field::new(name, data_type, nullable), id)
             };
             let Type::Primitive(v) = &**value else {
@@ -933,7 +935,9 @@ impl Ids {
         let (Type::Primitive(k), Type::Primitive(v)) = (key, value) else {
             return false;
         };
-        k == "string" && kind(v).is_some() && fills_map(t, path, &self.other_keys_columns, v == "string", |t| takes(v, t))
+        k == "string"
+            && kind(v).is_some()
+            && fills_map(t, path, &self.other_keys_columns, v == "string", |t| takes(v, t))
     }
 
     /// The table's primitive type `table`, when it holds the record's `record` as it is or narrower. Err names the
@@ -1407,6 +1411,69 @@ mod tests {
         );
     }
 
+    /// A map column of string keys takes a struct whose fields' values fit its values, a variant, an open struct
+    /// whose other keys are checked row by row, or, in a map of strings, the other keys' column; a new table holds the
+    /// other keys as a map of strings. Any other is refused.
+    #[test]
+    fn a_map_column_takes_a_struct_a_variant_or_the_other_keys() {
+        let map = |key: &str, value: &str| Type::Map {
+            key: Box::new(prim(key)),
+            value: Box::new(prim(value)),
+            value_contains_null: true,
+        };
+        let table = |columns: &[(&str, Type)]| StructType {
+            fields: columns.iter().map(|(name, t)| plain(name, t.clone())).collect(),
+        };
+        let evolve = |record: &DataType, current: &StructType| {
+            table_schema(
+                record,
+                &OtherKeys::default(),
+                Some(current),
+                Mapping::None,
+                None,
+                Variants::Json,
+            )
+            .map(|e| e.changed)
+        };
+        let open = st(&[("m", st(&[("a", DataType::I64)], true))], false);
+        let closed = |t: DataType| st(&[("m", st(&[("a", t)], false))], false);
+        let variant = st(&[("m", DataType::Variant)], false);
+        let other_keys = st(&[("a", DataType::I64)], true);
+        let rest = |t: Type| table(&[("a", prim("long")), (OtherKeys::COLUMN, t)]);
+        for (record, current) in [
+            (&open, table(&[("m", map("string", "long"))])),
+            (&closed(DataType::I64), table(&[("m", map("string", "integer"))])),
+            (&closed(DataType::Bytes), table(&[("m", map("string", "string"))])),
+            (&variant, table(&[("m", map("string", "double"))])),
+            (&other_keys, rest(map("string", "string"))),
+        ] {
+            assert_eq!(evolve(record, &current), Ok(Vec::new()), "{record}");
+        }
+        for (record, current) in [
+            (&closed(DataType::Str), table(&[("m", map("string", "long"))])),
+            (&variant, table(&[("m", map("long", "string"))])),
+            (&variant, table(&[("m", map("string", "decimal(10,2)"))])),
+            (&other_keys, rest(map("string", "long"))),
+            (
+                &st(&[("m", DataType::Str)], false),
+                table(&[("m", map("string", "string"))]),
+            ),
+        ] {
+            let why = evolve(record, &current).unwrap_err();
+            assert!(why.contains("is map in the table"), "{record}: {why}");
+        }
+        let new = table_schema(
+            &other_keys,
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap();
+        assert_eq!(field(&new.schema, OtherKeys::COLUMN).data_type, map("string", "string"));
+    }
+
     #[test]
     fn a_type_the_table_holds_otherwise_is_refused() {
         let table = table_schema(
@@ -1762,7 +1829,7 @@ mod tests {
     fn an_iceberg_table_gives_each_arrays_element_an_id_and_its_files_carry_it() {
         let iceberg = Mapping::iceberg(0);
         let e = table_schema(&record(), &OtherKeys::default(), None, iceberg, None, Variants::Json).unwrap();
-        assert_eq!(e.mapping, Mapping::iceberg(11));
+        assert_eq!(e.mapping, Mapping::iceberg(13));
         let http = field(&e.schema, "http");
         assert!(
             !http.metadata.contains_key(NESTED_IDS),
@@ -1776,9 +1843,15 @@ mod tests {
         );
         assert_eq!(
             tags.metadata[NESTED_IDS],
-            json!({format!("{}.element", tags.physical_name()): 11})
+            json!({format!("{}.element", tags.physical_name()): 13})
         );
-        assert_eq!(max_nested_id(&e.schema), 11);
+        // The other keys' map gives its key and value theirs, after its struct's fields.
+        let rest = field(inner(&tags.data_type), OtherKeys::COLUMN);
+        assert_eq!(
+            rest.metadata[NESTED_IDS],
+            json!({format!("{}.key", rest.physical_name()): 11, format!("{}.value", rest.physical_name()): 12})
+        );
+        assert_eq!(max_nested_id(&e.schema), 13);
         assert_eq!(not_iceberg(&e.schema), None);
 
         let arrow = physical(crate::io::parquet::Schema::new(&record()).unwrap().named(), &e.schema);
@@ -1792,7 +1865,7 @@ mod tests {
         assert_eq!(element_id(&http[1]), Some("8".to_string()));
         assert_eq!(
             element_id(arrow.field_with_name(tags.physical_name()).unwrap()),
-            Some("11".to_string())
+            Some("13".to_string())
         );
         // And the Parquet file carries them, its list's element node with each.
         let mut writer = parquet::arrow::ArrowWriter::try_new(Vec::new(), arrow.clone(), None).unwrap();
@@ -1810,7 +1883,7 @@ mod tests {
         let mut got = Vec::new();
         node_ids(reader.parquet_schema().root_schema(), &mut got);
         got.sort();
-        assert_eq!(got, (1..=11).collect::<Vec<_>>());
+        assert_eq!(got, (1..=13).collect::<Vec<_>>());
 
         let mut table = e.schema.clone();
         let tags = table.fields.iter_mut().find(|f| f.name == "tags").unwrap();

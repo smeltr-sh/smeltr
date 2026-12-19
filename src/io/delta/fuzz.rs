@@ -640,7 +640,10 @@ fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
             if !partitions.contains(&column["name"]) && rng.chance(3) {
                 column["type"] = json!({"type": "map", "keyType": "string", "valueType": "string",
                     "valueContainsNull": true});
-                reach(format!("map of a {}", if t == &DataType::Variant { "variant" } else { "struct" }));
+                reach(format!(
+                    "map of a {}",
+                    if t == &DataType::Variant { "variant" } else { "struct" }
+                ));
                 mapped = true;
             }
             continue;
@@ -1259,7 +1262,10 @@ fn element_ids(table: &[schema::StructField], written: &Fields) -> Result<(), St
             if given.is_some() {
                 reach("element ids checked");
             }
-            let carried = field.metadata().get(::parquet::arrow::PARQUET_FIELD_ID_META_KEY).cloned();
+            let carried = field
+                .metadata()
+                .get(::parquet::arrow::PARQUET_FIELD_ID_META_KEY)
+                .cloned();
             if carried != given {
                 return Err(format!(
                     "{name}'s {key} is written with field id {carried:?}, not {given:?}"
@@ -1337,7 +1343,10 @@ fn kept_narrow(committer: &DeltaCommitter) -> Result<(), String> {
         if let (schema::Type::Map { .. }, Ok(at)) = (&column.data_type, committer.arrow.index_of(&column.name)) {
             let written = committer.written.field(at).data_type();
             if !matches!(written, Arrow::Map(..)) {
-                return Err(format!("{} is a map in the table, and its files write it as {written}", column.name));
+                return Err(format!(
+                    "{} is a map in the table, and its files write it as {written}",
+                    column.name
+                ));
             }
             reach("map written as a map");
         }

@@ -1344,7 +1344,11 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> R
         if let Some(map) = array.as_map_opt() {
             let keys = map.keys().as_string::<i32>();
             let entries = map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize;
-            match entries.clone().find(|&e| keys.value(e) == name).filter(|_| map.is_valid(row)) {
+            match entries
+                .clone()
+                .find(|&e| keys.value(e) == name)
+                .filter(|_| map.is_valid(row))
+            {
                 Some(e) => (array, row) = (map.values().as_ref(), e),
                 None => return Ok(Val::Null),
             }
@@ -1368,7 +1372,9 @@ fn read_cell(columns: &StructArray, path: &str, kind: &str, mut row: usize) -> R
             let map = array.as_map();
             let (keys, values) = (map.keys().as_string::<i32>(), map.values().as_string::<i32>());
             let entries = map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize;
-            Val::Str(map_text(entries.map(|e| (keys.value(e).to_string(), values.value(e).to_string()))))
+            Val::Str(map_text(
+                entries.map(|e| (keys.value(e).to_string(), values.value(e).to_string())),
+            ))
         }
         // As `spec_text`, where the table holds a variant; else as a string.
         "variant" => match array.as_struct_opt() {
