@@ -626,10 +626,18 @@ pub struct Answer {
 }
 
 /// Whether `answer`, to the `i`th of requests sent one after another, is a refusal at a cap of `limits`: the
-/// connection closed with nothing said. A connection the sender has closed holds its place until the receiver's task
-/// for it reads the close, so a sender at its cap may be refused though it closed every connection before.
+/// connection closed with nothing said, and no read timed out waiting for a word. A connection the sender has closed
+/// holds its place until the receiver's task for it reads the close, so a sender at its cap may be refused though it
+/// closed every connection before.
 pub fn refused_at_cap(limits: &ConnectionLimits, i: usize, answer: &Answer) -> bool {
-    limits.per_sender.or(limits.max).is_some_and(|cap| i >= cap) && answer.status == 0 && answer.head.is_empty()
+    let timed_out = matches!(
+        answer.failed,
+        Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+    );
+    limits.per_sender.or(limits.max).is_some_and(|cap| i >= cap)
+        && answer.status == 0
+        && answer.head.is_empty()
+        && !timed_out
 }
 
 /// `request` over a new connection to `at`, under TLS where `tls` says. A body larger than fits in the sockets'
