@@ -51,10 +51,7 @@
   let nothing = $derived(choices.length === 0 && !onnew);
   /** What the box shows while no one types in it: the chosen item, or the label for choosing nothing. */
   let shown = $derived(value ? choiceLabel(value) : (none ?? ''));
-  let query = $state('');
-  $effect(() => {
-    query = shown;
-  });
+  let query = $derived(shown);
   let items: Item[] = $derived.by(() => {
     // Text that differs from `shown` was typed by a person, and narrows the list.
     const q = query === shown ? '' : query.trim().toLowerCase();

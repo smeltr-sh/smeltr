@@ -66,6 +66,30 @@ it('gives a pick to onpick and + New to onnew, then shows the choice it was give
   expect(made).toBe(1);
 });
 
+it('opens again on a click after a pick closed it, focus still in the box', () => {
+  const box = open({ value: 'a', choices: ['a', 'b'], onpick: () => {} });
+  box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  flushSync();
+  expect(box.getAttribute('aria-expanded')).toBe('false');
+  box.click();
+  flushSync();
+  expect(box.getAttribute('aria-expanded')).toBe('true');
+});
+
+it('stays closed after a pick inside a label, which would pass the click on to the box', () => {
+  const label = document.body.appendChild(document.createElement('label'));
+  picker = mount(PickOrNew, {
+    target: label,
+    props: { value: 'a', choices: ['a', 'b'], onpick: () => {} },
+  });
+  const box = label.querySelector<HTMLInputElement>('[role="combobox"]')!;
+  box.click();
+  flushSync();
+  label.querySelector<HTMLElement>('[role="option"]')!.click();
+  flushSync();
+  expect(box.getAttribute('aria-expanded')).toBe('false');
+});
+
 it('puts back its choice when left with text typed', () => {
   const box = open({ value: 'a', choices: ['a', 'b'], onpick: () => {} });
   type(box, 'zz');

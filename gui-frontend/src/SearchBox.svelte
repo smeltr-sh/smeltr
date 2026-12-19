@@ -117,6 +117,7 @@
       autocomplete="off"
       spellcheck="false"
       onfocus={() => (open = true)}
+      onclick={() => (open = true)}
       onblur={() => {
         open = false;
         onleave?.();
@@ -163,7 +164,11 @@
             aria-selected={index === active}
             class:highlighted={index === active}
             class:pinned={pinned(item)}
-            onclick={() => pick(item)}
+            onclick={(e) => {
+              // A label the box sits in would pass the click on to the box, and open the list again.
+              e.preventDefault();
+              pick(item);
+            }}
             onkeydown={(e) => e.key === 'Enter' && pick(item)}
             onmouseenter={() => (active = index)}
           >
