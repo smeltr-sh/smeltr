@@ -26,8 +26,9 @@
 //! a float rounded, and a row whose value the column cannot hold is refused alone where it is delivered
 //! (`Schema::unfit`).
 //!
-//! A table may also hold a struct, a variant or an open struct's other keys as a map, each member that holds a value
-//! an entry (`map_array`). A row whose object a map's values cannot hold is refused the same way.
+//! A table may also hold a struct, a variant or an open struct's other keys as a map, with each member that holds a
+//! value as an entry (`map_array`). A row that is no object, or has a member the map's values cannot hold, is refused
+//! as a narrowed column's row is.
 
 use crate::sync::Mutex;
 use std::sync::Arc;
@@ -1028,7 +1029,7 @@ pub(crate) fn fixed_bytes(array: &ArrayRef, i: usize) -> Option<Vec<u8>> {
 }
 
 /// Puts value `i` of `array`, cut to `node`, as a variant: a variant's text read back as JSON, and a struct's other
-/// keys as members of its own. A null member is left out.
+/// keys as members of that struct. A null member is left out.
 fn put_arrow(node: &Node, array: &ArrayRef, i: usize, out: &mut Vec<u8>) {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
@@ -1084,7 +1085,7 @@ fn put_arrow(node: &Node, array: &ArrayRef, i: usize, out: &mut Vec<u8>) {
     }
 }
 
-/// Puts `text`, a variant's (`json::as_string`), as the variant: its JSON read, or else the string it is.
+/// Puts `text`, a variant's text (`json::as_string`), as a variant: the JSON it reads as, or else the string it is.
 fn put_json(text: &str, out: &mut Vec<u8>) {
     let start = out.len();
     if crate::format::json_scan::Reader::of_str(text).variant(out).is_err() {
@@ -1093,20 +1094,20 @@ fn put_json(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// Value `i` of `array`, cut to `node`, as a variant, for a map column to hold its members: a struct's fields and
+/// Returns value `i` of `array`, cut to `node`, as a variant, for a map column to hold its members: a struct's fields and
 /// other keys, or a variant's or the other keys' JSON.
 fn map_object(node: &Node, array: &ArrayRef, i: usize) -> variant::EncodedBuf {
     use arrow_array::cast::AsArray;
     let mut out = Vec::new();
     match node.kind {
-        // The other keys' column, its JSON read as a variant's is.
+        // The other keys' column holds JSON, read as a variant's text is.
         Kind::Text => put_json(array.as_string::<i32>().value(i), &mut out),
         _ => put_arrow(node, array, i, &mut out),
     }
     variant::EncodedBuf::check(out)
 }
 
-/// The members of `object`, a map column's row, that hold a value.
+/// Returns the members of `object`, a map column's row, that hold a value.
 fn map_members(object: Encoded<'_>) -> Vec<(&str, Encoded<'_>)> {
     match variant::read(object) {
         Value::Object(entries) => entries
@@ -1116,7 +1117,7 @@ fn map_members(object: Encoded<'_>) -> Vec<(&str, Encoded<'_>)> {
     }
 }
 
-/// The value field of a map's `entries`.
+/// Returns the value field of a map's `entries`.
 fn map_value(entries: &Field) -> &Field {
     let Arrow::Struct(fields) = entries.data_type() else {
         unreachable!("a map's entries are a struct of its key and its value")
