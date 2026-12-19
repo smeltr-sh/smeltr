@@ -945,6 +945,7 @@ mod tests {
         };
         let group_file = config_file::FileConfig {
             pipelines: vec![config_file::PipelineDto {
+                folder: None,
                 id: "audit".to_string(),
                 name: "audit".to_string(),
                 steps: vec![
@@ -1061,6 +1062,7 @@ mod tests {
         };
         let group_file = config_file::FileConfig {
             pipelines: vec![config_file::PipelineDto {
+                folder: None,
                 id: "audit".to_string(),
                 name: "audit".to_string(),
                 steps: vec![
@@ -1196,6 +1198,7 @@ mod tests {
 
         let shared = |steps: Vec<config_file::StepDto>| config_file::FileConfig {
             pipelines: vec![config_file::PipelineDto {
+                folder: None,
                 id: "enrich".to_string(),
                 name: "enrich".to_string(),
                 steps,
@@ -1205,6 +1208,7 @@ mod tests {
         };
         let group_file = config_file::FileConfig {
             pipelines: vec![config_file::PipelineDto {
+                folder: None,
                 id: "orders".to_string(),
                 name: "orders".to_string(),
                 steps: vec![config_file::StepDto::Call {

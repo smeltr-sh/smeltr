@@ -614,6 +614,11 @@
           noun="source"
           idLabel="source"
           idOf={(source) => source || CHOOSE.source}
+          folderOf={(source) => sourceOf(source)?.folder}
+          onfolder={(source, folder) => {
+            const mine = own(source);
+            if (mine) mine.folder = folder || undefined;
+          }}
           typeOf={cell(typeOf)}
           typeLabel={(t) => typeLabel(t as SourceType)}
           columns={[

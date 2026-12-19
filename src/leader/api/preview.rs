@@ -948,6 +948,7 @@ mod tests {
         use crate::config_file::{self, PipelineDto, StepDto};
         crate::config_file::FileConfig {
             pipelines: vec![PipelineDto {
+                folder: None,
                 id: "audit".to_string(),
                 name: "audit".to_string(),
                 steps: vec![
@@ -1019,6 +1020,7 @@ mod tests {
                 },
             }],
             pipelines: vec![PipelineDto {
+                folder: None,
                 id: "enrich".to_string(),
                 name: "enrich".to_string(),
                 steps: vec![eval_step("mark", "enriched", "true")],

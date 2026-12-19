@@ -18,6 +18,7 @@
     listPipelines,
     listTests,
     deletePipeline,
+    putPipeline,
     type PipelineDto,
     type TestSummary,
   } from './api';
@@ -97,6 +98,16 @@
   }
   load();
 
+  /** Saves `pipeline` under `folder` at once: the list has no Save of its own. */
+  async function refile(pipeline: PipelineDto, folder: string) {
+    try {
+      if ((await putPipeline(pipeline.id, { ...pipeline, folder: folder || undefined })).ok)
+        await load();
+    } catch (e) {
+      reported(e);
+    }
+  }
+
   async function remove(id: string, name: string) {
     const ok = await ask({
       title: 'delete pipeline',
@@ -148,6 +159,8 @@
       idOf={(p) => p.id}
       nameOf={(p) => p.name || p.id}
       href={(p) => pipelineHash(p.id)}
+      folderOf={(p) => p.folder}
+      onfolder={(p, folder) => void refile(p, folder)}
       columns={[
         { key: 'steps', label: 'steps', value: (p) => p.steps.length },
         {

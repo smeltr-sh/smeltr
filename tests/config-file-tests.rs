@@ -920,6 +920,7 @@ fn a_routes_failure_setting_loads() {
     let plain = load_str(&cfg(KAFKA_OUT, EMPTY_PIPELINE, ROUTE)).expect("must load");
     assert_eq!(plain.topology.routes[0].on_exception.tag_field, "smeltr.exception");
     let written = serde_json::to_string(&smeltr::config_file::PipelineDto {
+        folder: None,
         id: "p".into(),
         name: "p".into(),
         steps: Vec::new(),

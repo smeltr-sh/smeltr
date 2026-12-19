@@ -112,6 +112,7 @@ mod tests {
             pipeline: target.to_string(),
         };
         let pipeline = |id: &str, steps: Vec<StepDto>| PipelineDto {
+            folder: None,
             id: id.to_string(),
             name: id.to_string(),
             steps,

@@ -1002,6 +1002,7 @@ mod tests {
             raw: false,
             group: "prod-west".to_string(),
             source: Some(SourceDto {
+                folder: None,
                 id: "orders".to_string(),
                 kind: SourceKindDto::Kafka(KafkaSourceDto {
                     unknown: Default::default(),

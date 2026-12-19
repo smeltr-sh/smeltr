@@ -144,8 +144,14 @@ export interface SqlConnection extends TlsDto {
   batch?: number;
 }
 
+/** The folder a list files an object under (`ObjectList`). Nothing else reads it. */
+export type Filed = { folder?: string };
+
 /** A source. Switching `type` replaces the whole object. */
-export type SourceDto =
+export type SourceDto = Filed & SourceSettings;
+
+/** A source's settings, by its `type`. */
+export type SourceSettings =
   | (TlsDto & {
       id: string;
       type: 'kafka';
@@ -582,7 +588,10 @@ type HttpRequestsDto = TlsDto & {
  * shape: the two kinds share only `id`, and the loader rejects unknown
  * fields, so a Kafka field left on an Elasticsearch destination would stop
  * the bundle loading. */
-export type DestinationDto =
+export type DestinationDto = Filed & DestinationSettings;
+
+/** A destination's settings, by its `type`. */
+export type DestinationSettings =
   | (TlsDto & {
       id: string;
       type: 'kafka';
@@ -1136,7 +1145,7 @@ export const TAG_FIELD = 'smeltr.exception';
 
 /** `steps` stays raw `StepDto[]` JSON; `pipeline.ts`'s `stepsFromDto`
  * converts it on demand, so the pipelines list never pays for that. */
-export interface PipelineDto {
+export interface PipelineDto extends Filed {
   id: string;
   name: string;
   steps: unknown[];

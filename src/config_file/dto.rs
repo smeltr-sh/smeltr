@@ -281,6 +281,9 @@ impl<'de> Deserialize<'de> for AnswerDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceDto {
     pub id: String,
+    /// The folder the GUI lists it under. Nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(flatten)]
     pub kind: SourceKindDto,
 }
@@ -536,6 +539,9 @@ pub enum StopPositionDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DestinationDto {
     pub id: String,
+    /// The folder the GUI lists it under. Nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The destination's answer to `Refused`, over the group's. It names no other kind.
     #[serde(default, rename = "exceptions", skip_serializing_if = "Option::is_none")]
     pub(crate) on_exception: Option<OnExceptionDto>,
@@ -2080,6 +2086,9 @@ pub struct DeliverRuleDto {
 pub struct PipelineDto {
     pub id: String,
     pub name: String,
+    /// The folder the GUI lists it under. Nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default)]
     pub steps: Vec<StepDto>,
     /// The schemas it produces, by id: each row keeps one of them.
@@ -2601,6 +2610,28 @@ mod tests {
             assert_eq!(dto.kind.sql().unwrap().1.port(sql_kind), other, "{kind}");
             assert_eq!(serde_json::to_string(&dto).unwrap(), named(other));
         }
+    }
+
+    /// A source, a pipeline and a destination keep the folder a file gives them, and a file that gives none is
+    /// written back without one.
+    #[test]
+    fn a_folder_is_kept_and_none_is_not_written() {
+        fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+            let dto: T = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&dto).unwrap(), json);
+        }
+        let source = STORED_POSTGRES.replace("PORT", "");
+        round_trip::<SourceDto>(&source);
+        round_trip::<SourceDto>(&source.replace(r#"{"id":"pg","#, r#"{"id":"pg","folder":"emea / lon","#));
+        let pipeline = r#"{"id":"p","name":"P","steps":[]}"#;
+        round_trip::<PipelineDto>(pipeline);
+        round_trip::<PipelineDto>(&pipeline.replace(r#""name":"P","#, r#""name":"P","folder":"security","#));
+        let destination = r#"{"id":"es","type":"elasticsearch","url":"http://127.0.0.1:9","defaultIndex":"a"}"#;
+        let dto: DestinationDto =
+            serde_json::from_str(&destination.replace(r#"{"id":"es","#, r#"{"id":"es","folder":"prod","#)).unwrap();
+        assert_eq!(dto.folder.as_deref(), Some("prod"));
+        let dto: DestinationDto = serde_json::from_str(destination).unwrap();
+        assert!(!serde_json::to_string(&dto).unwrap().contains("folder"));
     }
 
     /// A mysql source is tagged `"mysql"`, and refuses a field it does not know as a postgres source does.
