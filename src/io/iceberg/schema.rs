@@ -639,8 +639,10 @@ impl Ids {
             (Type::Primitive(p), t)
                 if !matches!(t, DataType::Array(_) | DataType::Struct(..))
                     && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
-                    // A fixed[16] has a uuid's Parquet type too, but only a uuid column takes a string.
-                    && !matches!((p, t), (Primitive::Fixed(_), DataType::Str)) =>
+                    // A uuid and a fixed[16] share a Parquet type, so `narrows` alone would let a string into a fixed
+                    // column and bytes into a uuid column. This refuses both: a uuid column takes only a string, and a
+                    // fixed column only bytes.
+                    && !matches!((p, t), (Primitive::Fixed(_), DataType::Str) | (Primitive::Uuid, DataType::Bytes)) =>
             {
                 Ok(table.clone())
             }
@@ -1031,6 +1033,17 @@ mod tests {
             )
             .unwrap_err()
             .starts_with("x is fixed[16] in the table")
+        );
+        assert!(
+            table_schema(
+                &st(&[("u", DataType::Bytes)], false),
+                &OtherKeys::default(),
+                Some(&table),
+                6,
+                2
+            )
+            .unwrap_err()
+            .starts_with("u is uuid in the table")
         );
         assert!(
             table_schema(
