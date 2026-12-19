@@ -718,9 +718,9 @@ struct MappedField {
 }
 
 /// Returns the table's name mapping in `properties` with an entry added for each column `evolution` adds, those whose
-/// ids are above `last`, the table's last column id before it, as Iceberg's `SchemaUpdate` does. `None` when
-/// `evolution` adds no column or the table has no mapping. A mapping that does not parse is left as it is, with a
-/// warning naming `table`, and gives `None`, as Iceberg leaves it.
+/// ids are above `last`, the table's last column id before it, as Iceberg's `SchemaUpdate.applyChangesToMetadata`
+/// does. `None` when `evolution` adds no column or the table has no mapping. A mapping that does not parse is left as
+/// it is, with a warning naming `table`, and gives `None`, as Iceberg leaves it.
 pub(crate) fn name_mapping(
     properties: &BTreeMap<String, String>,
     evolution: &Evolution,
