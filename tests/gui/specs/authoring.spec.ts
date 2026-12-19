@@ -5880,6 +5880,9 @@ test("A10: a source and a pipeline are filed under a new folder, bands list by n
   await expect(admin.getByRole('button', { name: 'Folder…' })).toHaveCount(0);
 });
 
+/** Longer than a press must be held to pick a row up, to show that a press held this long picks nothing up. */
+const HELD_MS = 600;
+
 // A10, folders by dragging: a row held until it is picked up and dropped on a band is filed there, as Folder… files it.
 test("A10: a row dragged onto a band is filed there, and shared/'s bands take none", async ({
   admin,
@@ -5925,6 +5928,15 @@ test("A10: a row dragged onto a band is filed there, and shared/'s bands take no
 
   // Routes: m-syd dropped on emea is filed there, and saved only with the page.
   await goto(admin, leader, '#/build/routes');
+  // A press held in an open row's body, where its settings and routes are, picks nothing up.
+  await admin.getByRole('button', { name: /^m-lon\b/ }).click();
+  const body = (await admin.locator('.collapsible.row > .body').first().boundingBox())!;
+  await admin.mouse.move(body.x + body.width - 20, body.y + body.height / 2);
+  await admin.mouse.down();
+  await admin.waitForTimeout(HELD_MS);
+  await expect(admin.locator('.carried-chip')).toHaveCount(0);
+  await admin.mouse.up();
+  await admin.getByRole('button', { name: /^m-lon\b/ }).click();
   await carry('m-syd', /^emea \d+$/);
   await expect(admin.locator('.band.drop-here')).toHaveText('emea 1');
   await admin.mouse.up();
