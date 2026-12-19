@@ -89,7 +89,7 @@ impl MetricsMode {
 }
 
 /// Each column's metrics mode, by field id, as the table's `write.metadata.metrics.*` properties set it, the way
-/// Iceberg's `MetricsConfig` does: a mode a column sets wins, then the default mode, else `truncate(16)` for the
+/// Iceberg's MetricsConfig does: a mode a column sets wins, then the default mode, else `truncate(16)` for the
 /// first `max-inferred-column-defaults` columns and `none` for the rest.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Metrics {
