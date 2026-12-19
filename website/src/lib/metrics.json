@@ -519,7 +519,7 @@
   },
   {
     "group": "Worker",
-    "name": "smeltr_worker_cpu_usage_total",
+    "name": "smeltr_worker_cpu_usage_ratio_total",
     "kind": "counter",
     "labels": [],
     "what": "Seconds of CPU the worker has used, divided by the cores it may use. Its rate per second is the fraction of its CPU limit in use: 1 means every core it may use was busy."
@@ -540,7 +540,7 @@
   },
   {
     "group": "Worker",
-    "name": "smeltr_worker_memory_usage",
+    "name": "smeltr_worker_memory_usage_ratio",
     "kind": "gauge",
     "labels": [],
     "what": "The fraction of its memory limit the worker holds, from 0 to 1. Absent when its memory limit could not be read."

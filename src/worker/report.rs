@@ -343,7 +343,7 @@ pub(crate) fn record_resource_metrics(registry: &Metrics, usage: &crate::resourc
         registry.incr_seconds("smeltr_worker_cpu_seconds_total", &[], used.as_secs_f64());
         // `cpu_limit_cores` is above zero whenever `cpu_used` is `Some`, so this divides safely.
         registry.incr_seconds(
-            "smeltr_worker_cpu_usage_total",
+            "smeltr_worker_cpu_usage_ratio_total",
             &[],
             used.as_secs_f64() / usage.cpu_limit_cores,
         );
@@ -354,7 +354,7 @@ pub(crate) fn record_resource_metrics(registry: &Metrics, usage: &crate::resourc
     if let Some(limit) = usage.memory_limit_bytes.filter(|l| *l > 0) {
         registry.gauge("smeltr_worker_memory_limit_bytes", &[], limit as f64);
         registry.gauge(
-            "smeltr_worker_memory_usage",
+            "smeltr_worker_memory_usage_ratio",
             &[],
             usage.memory_used_bytes as f64 / limit as f64,
         );
@@ -870,11 +870,11 @@ mod tests {
             resource_metrics(&registry),
             std::collections::BTreeMap::from([
                 ("smeltr_worker_cpu_seconds_total", FloatCounter(4.0)),
-                ("smeltr_worker_cpu_usage_total", FloatCounter(2.0)),
+                ("smeltr_worker_cpu_usage_ratio_total", FloatCounter(2.0)),
                 ("smeltr_worker_cpu_limit_cores", Gauge(2.0)),
                 ("smeltr_worker_memory_bytes", Gauge(256.0)),
                 ("smeltr_worker_memory_limit_bytes", Gauge(1024.0)),
-                ("smeltr_worker_memory_usage", Gauge(0.25)),
+                ("smeltr_worker_memory_usage_ratio", Gauge(0.25)),
             ])
         );
         assert!(
