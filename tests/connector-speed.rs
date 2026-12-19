@@ -1173,7 +1173,8 @@ fn timed(
         counts.refused.is_none() || c.to.2 > c.from.2,
         "{run}: the receiver took every request, so the requests in flight set its speed"
     );
-    // A row's speed is in records read, which json_app's drops leave more than were delivered.
+    // A row's speed counts the records read. json_app drops some, so the documents delivered are divided by `kept` to
+    // give the records read.
     let read = (c.records as f64 / counts.kept).round() as u64;
     Ran::Timed(c.to.0.since(&c.from.0, read, c.to.1 - c.from.1, c.warm))
 }
