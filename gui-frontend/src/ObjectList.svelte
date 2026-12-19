@@ -138,8 +138,8 @@
   type Row = { item: T; i: number };
   const order: Row[] = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    // A chip whose type has gone, or whose chips are hidden, would hide every row with no way back.
-    const wanted = showChips && types.some(([t]) => t === chip) ? chip : null;
+    // A remembered chip whose type is no longer in the list is ignored: it would hide every row with no way back.
+    const wanted = types.some(([t]) => t === chip) ? chip : null;
     void [sort.key, sort.dir, items, items.length, shared.length, narrowing.ids];
     return untrack(() => {
       const rows: Row[] = [
@@ -158,7 +158,6 @@
     });
   });
 
-  const showChips = $derived(types.length > 1);
   const template = $derived(
     [
       'minmax(10rem, 1.2fr)',
@@ -219,7 +218,7 @@
     placeholder="Search {all.length} {noun}{all.length === 1 ? '' : 's'}"
     label="Search {noun}s"
   />
-  {#if showChips}
+  {#if typeOf}
     <Chips
       items={types.map(([type, n]) => ({ key: type, label: label(type), count: n }))}
       bind:value={chip}

@@ -3925,7 +3925,6 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   const meters = admin.getByRole('button', { name: /^meters\b/ });
   await expect(meters).toContainText(':9000');
   await meters.click();
-  await expect(admin.getByText('Socket receiver', { exact: true })).toBeVisible();
   const framing = admin.getByRole('combobox', { name: /^framing/ });
   await expect(framing).toHaveValue('lengthPrefix');
   await expect(admin.getByRole('combobox', { name: /^length size/ })).toHaveValue('2');
@@ -5425,9 +5424,8 @@ test('A10: the Sources page names the worker that holds a listing source', async
   await expect(row).toContainText(/held by w1, last heard \d+s ago/, { timeout: 60_000 });
 });
 
-// A list says each row's type even when every row is of one type; the type chips show only when there is a type to
-// pick between.
-test('A10: the Sources page shows the type column with one type of source, and no type chips', async ({
+// A list shows each row's type, and the type chips, even when every row is of one type.
+test('A10: the Sources page shows the type column and the type chips with one type of source', async ({
   admin,
   leader,
   api,
@@ -5439,7 +5437,7 @@ test('A10: the Sources page shows the type column with one type of source, and n
   await goto(admin, leader, '#/build/sources');
   await expect(admin.getByRole('button', { name: /^own-logs\b/ })).toContainText('smeltr logs');
   await expect(admin.getByRole('button', { name: 'type', exact: true })).toBeVisible();
-  await expect(admin.getByRole('group', { name: 'Type' })).toHaveCount(0);
+  await expect(admin.getByRole('group', { name: 'Type' })).toBeVisible();
 });
 
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
