@@ -180,7 +180,7 @@ pub struct Chunk {
     /// The record's variants as their own bytes, beside the strings `batch` holds for them, for a table that holds
     /// them as a variant.
     variants: Option<RecordBatch>,
-    /// `batch` and `variants` as struct columns, for a walk of one row from the root (`Schema::unfit`).
+    /// `batch` and `variants`, each as one struct column, so a walk of one row starts at the root (`Schema::unfit`).
     root: (ArrayRef, Option<ArrayRef>),
     /// Why each row that does not fit the record is refused, by its place in the chunk, ascending.
     unfit: Vec<(u32, String)>,
@@ -1063,8 +1063,8 @@ pub(crate) fn fixed_bytes(array: &ArrayRef, i: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// Puts value `i` of `array`, cut to `node`, as a variant: a variant as its own bytes, from `variants`, the bytes of
-/// the variants under `array`, and a struct's other keys as members of that struct. A null member is left out.
+/// Puts value `i` of `array`, cut to `node`, as a variant: a variant's own bytes, taken from `variants` (the bytes of
+/// the variants under `array`), and a struct's other keys as members of that struct. A null member is left out.
 fn put_arrow(node: &Node, array: &ArrayRef, variants: Option<&ArrayRef>, i: usize, out: &mut Vec<u8>) {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
@@ -2728,7 +2728,7 @@ mod tests {
     }
 
     /// The bytes of the variants among the top-level `columns` of `schema`, each read from its JSON text, as a chunk
-    /// keeps them beside the text.
+    /// keeps the bytes beside the text.
     fn variant_bytes(schema: &Schema, columns: &[ArrayRef]) -> RecordBatch {
         use arrow_array::cast::AsArray;
         let (_, arrow) = schema
@@ -2800,8 +2800,8 @@ mod tests {
         assert_eq!(entries(batch.column(1), 0, text), [("k".to_string(), "v".to_string())]);
     }
 
-    /// A map reads a variant from its own bytes, so a string whose text reads as JSON stays a string: `null` is an
-    /// entry, and a string that spells an object is no object.
+    /// A map reads a variant from its own bytes, so a string whose text reads as JSON stays a string: the string
+    /// `null` is an entry, and a string that spells an object is no object.
     #[test]
     fn a_map_reads_a_variant_string_as_a_string() {
         use crate::format::tag::{self, Tag};
