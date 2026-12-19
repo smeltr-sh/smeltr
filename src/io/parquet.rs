@@ -32,11 +32,11 @@ use std::sync::Arc;
 use arrow_array::builder::StringBuilder;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
     TimestampMicrosecondArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
+use arrow_schema::{DataType as Arrow, Field, FieldRef, Fields, Schema as ArrowSchema, TimeUnit};
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression as Codec, LogicalType};
@@ -368,11 +368,12 @@ impl Schema {
     pub(crate) fn unfit(&self, columns: &Columns) -> Option<String> {
         let written = self.written.as_ref().filter(|_| self.narrowed)?;
         let batch = &columns.chunk.batch;
-        (self.named.fields().iter().zip(written.fields())).find_map(|(own, to)| {
-            let column = batch.column_by_name(own.name())?;
-            unfit_at(column, own.data_type(), to.data_type(), columns.row as usize, &|| {
-                own.name().into()
-            })
+        let Kind::Struct(own) = &self.own.kind else {
+            unreachable!("Schema::new takes only a struct")
+        };
+        (own.fields.iter().zip(written.fields())).find_map(|((name, node), to)| {
+            let column = batch.column_by_name(name)?;
+            unfit_at(column, node, to.data_type(), columns.row as usize, &|| name.into())
         })
     }
 
@@ -533,6 +534,8 @@ fn narrowed(node: &Node, written: &Arrow) -> Option<Arrow> {
             let t = narrowed(element, w.data_type())?;
             Some(Arrow::List(Arc::new(field.as_ref().clone().with_data_type(t))))
         }
+        // Each row's object is checked as it is written (`map_unfit`).
+        (Kind::Struct(_) | Kind::Variant | Kind::Text, w @ Arrow::Map(..)) => Some(w.clone()),
         (Kind::Struct(_) | Kind::List(..), _) => None,
         (Kind::Variant, w @ Arrow::Struct(fields)) if is_variant_group(fields) => Some(w.clone()),
         (_, w) if *w == node.arrow => Some(node.arrow.clone()),
@@ -587,6 +590,7 @@ fn is_variant_group(fields: &Fields) -> bool {
 /// copied.
 fn relabel(
     batch: &RecordBatch,
+    node: Option<&Node>,
     variants: Option<&RecordBatch>,
     schema: &Arc<ArrowSchema>,
     defaults: &[WriteDefault],
@@ -595,6 +599,7 @@ fn relabel(
     let own = Own {
         columns: batch.columns(),
         names: batch.schema_ref().fields(),
+        node,
         variants: variants.as_ref(),
     };
     let columns = relabelled_fields(own, schema.fields(), batch.num_rows(), defaults);
@@ -815,10 +820,20 @@ pub(crate) fn keys_of_row(columns: &Columns) -> Vec<(String, String)> {
 struct Own<'a> {
     columns: &'a [ArrayRef],
     names: &'a Fields,
+    /// The struct's node, for a file a table writes.
+    node: Option<&'a Node>,
     variants: Option<&'a ArrayRef>,
 }
 
 impl<'a> Own<'a> {
+    /// The node of column `i`.
+    fn node(&self, i: usize) -> Option<&'a Node> {
+        match &self.node?.kind {
+            Kind::Struct(s) => s.fields.get(i).map(|(_, child)| child),
+            _ => None,
+        }
+    }
+
     /// The bytes of the variants under column `i`.
     fn variants(&self, i: usize) -> Option<&'a ArrayRef> {
         use arrow_array::cast::AsArray;
@@ -826,12 +841,19 @@ impl<'a> Own<'a> {
     }
 }
 
-fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default: Option<&WriteDefault>) -> ArrayRef {
+fn relabelled(
+    array: &ArrayRef,
+    node: Option<&Node>,
+    variants: Option<&ArrayRef>,
+    to: &Arrow,
+    default: Option<&WriteDefault>,
+) -> ArrayRef {
     use arrow_array::cast::AsArray;
     if array.data_type() == to {
         return array.clone();
     }
     match to {
+        Arrow::Map(entries, sorted) => map_array(node.expect("a table's file, which has its node"), array, entries, *sorted),
         // A variant, which the record writes as a string.
         Arrow::Struct(fields) if *array.data_type() == Arrow::Utf8 => {
             let variants = variants.expect("a chunk of a record with a variant keeps its bytes");
@@ -848,6 +870,7 @@ fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default
             let own = Own {
                 columns: parent.columns(),
                 names: parent.fields(),
+                node,
                 variants,
             };
             let children = relabelled_fields(own, fields, parent.len(), defaults);
@@ -862,7 +885,11 @@ fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default
                 _ => None,
             };
             let variants = variants.map(|v| v.as_list::<i32>().values());
-            let values = relabelled(list.values(), variants, field.data_type(), element);
+            let node = node.and_then(|n| match &n.kind {
+                Kind::List(element, _) => Some(&**element),
+                _ => None,
+            });
+            let values = relabelled(list.values(), node, variants, field.data_type(), element);
             Arc::new(ListArray::new(
                 field.clone(),
                 list.offsets().clone(),
@@ -879,7 +906,7 @@ fn relabelled(array: &ArrayRef, variants: Option<&ArrayRef>, to: &Arrow, default
 fn relabelled_fields(own: Own<'_>, fields: &Fields, rows: usize, defaults: &[WriteDefault]) -> Vec<ArrayRef> {
     (fields.iter().enumerate())
         .map(|(i, field)| match (own.columns.get(i), defaults.get(i)) {
-            (Some(column), default) => relabelled(column, own.variants(i), field.data_type(), default),
+            (Some(column), default) => relabelled(column, own.node(i), own.variants(i), field.data_type(), default),
             (None, Some(WriteDefault::Value(value))) if value.is_valid(0) => {
                 let first = arrow_array::UInt32Array::from(vec![0; rows]);
                 arrow_select::take::take(value, &first, None).expect("a default's one row")
@@ -917,25 +944,26 @@ fn parquet_variant(variants: &BinaryArray, fields: &Fields) -> ArrayRef {
     Arc::new(StructArray::new(fields.clone(), children, nulls(valid)))
 }
 
-/// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `own` is the field of
-/// `named` that `array` is cut to, and `to` is `written`'s type for it. `path` is called only when the value is unfit.
-fn unfit_at(array: &ArrayRef, own: &Arrow, to: &Arrow, i: usize, path: &dyn Fn() -> String) -> Option<String> {
+/// Returns why value `i` of `array` cannot be written as `to`, naming the value by `path`. `node` is the node of
+/// `own` that `array` is cut to, and `to` is `written`'s type for it. `path` is called only when the value is unfit.
+fn unfit_at(array: &ArrayRef, node: &Node, to: &Arrow, i: usize, path: &dyn Fn() -> String) -> Option<String> {
     use arrow_array::cast::AsArray;
     if array.is_null(i) {
         return None;
     }
-    match (own, to) {
-        (Arrow::Struct(own), Arrow::Struct(fields)) => (own.iter().zip(fields)).find_map(|(own, to)| {
-            let child = array.as_struct().column_by_name(own.name())?;
-            unfit_at(child, own.data_type(), to.data_type(), i, &|| at(&path(), own.name()))
+    match (&node.kind, to) {
+        (Kind::Struct(s), Arrow::Struct(fields)) => (s.fields.iter().zip(fields)).find_map(|((name, node), to)| {
+            let child = array.as_struct().column_by_name(name)?;
+            unfit_at(child, node, to.data_type(), i, &|| at(&path(), name))
         }),
-        (Arrow::List(own), Arrow::List(to)) => {
+        (Kind::List(element, _), Arrow::List(to)) => {
             let list = array.as_list::<i32>();
             let (items, offsets) = (list.values(), list.value_offsets());
             let path = || format!("{}[]", path());
             (offsets[i] as usize..offsets[i + 1] as usize)
-                .find_map(|e| unfit_at(items, own.data_type(), to.data_type(), e, &path))
+                .find_map(|e| unfit_at(items, element, to.data_type(), e, &path))
         }
+        (_, Arrow::Map(entries, _)) => map_unfit(node, array, i, entries, path),
         _ if array.data_type() == to => None,
         _ => misfit(array, i, to).map(|why| format!("{} {why}", path())),
     }
@@ -989,6 +1017,216 @@ pub(crate) fn fixed_bytes(array: &ArrayRef, i: usize) -> Option<Vec<u8>> {
         Arrow::Utf8 => uuid_bytes(array.as_string::<i32>().value(i)),
         _ => Some(array.as_binary::<i32>().value(i).to_vec()),
     }
+}
+
+/// Puts value `i` of `array`, cut to `node`, as a variant: a variant's text read back as JSON, and a struct's other
+/// keys as members of its own. A null member is left out.
+fn put_arrow(node: &Node, array: &ArrayRef, i: usize, out: &mut Vec<u8>) {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
+    match &node.kind {
+        _ if array.is_null(i) => variant::put_null(out),
+        Kind::Bool => variant::put_bool(out, array.as_boolean().value(i)),
+        Kind::Int if node.ty == DataType::Duration => {
+            variant::put_duration(out, array.as_primitive::<Int64Type>().value(i))
+        }
+        Kind::Int => variant::put_i64(out, array.as_primitive::<Int64Type>().value(i)),
+        Kind::Float => variant::put_f64(out, array.as_primitive::<Float64Type>().value(i)),
+        Kind::Time => variant::put_datetime(out, array.as_primitive::<TimestampMicrosecondType>().value(i)),
+        Kind::Text => variant::put_str(out, array.as_string::<i32>().value(i)),
+        Kind::Binary => variant::put_bytes(out, array.as_binary::<i32>().value(i)),
+        Kind::Variant => put_json(array.as_string::<i32>().value(i), out),
+        Kind::VariantBytes => unreachable!("a table's file is cut from the record's own columns"),
+        Kind::List(element, _) => {
+            let list = array.as_list::<i32>();
+            let items = list.value_offsets()[i] as usize..list.value_offsets()[i + 1] as usize;
+            let open = variant::begin_array(out);
+            for e in items.clone() {
+                put_arrow(element, list.values(), e, out);
+            }
+            variant::end(out, open, items.len());
+        }
+        Kind::Struct(s) => {
+            let open = variant::begin_object(out);
+            let mut count = 0;
+            let parent = array.as_struct();
+            for ((field, column), (name, child)) in parent.fields().iter().zip(parent.columns()).zip(&s.fields) {
+                if field.name() == OTHER_KEYS {
+                    let keys = column.as_string::<i32>().is_valid(i).then(|| RowKeys::parse(column.as_string::<i32>().value(i)));
+                    if let Some(Some(keys)) = keys
+                        && let Value::Object(entries) = variant::read(keys.get())
+                    {
+                        for (key, v) in entries {
+                            variant::put_key(out, key);
+                            out.extend_from_slice(v.bytes());
+                            count += 1;
+                        }
+                    }
+                } else if column.is_valid(i) {
+                    variant::put_key(out, name);
+                    put_arrow(child, column, i, out);
+                    count += 1;
+                }
+            }
+            variant::end(out, open, count);
+        }
+    }
+}
+
+/// Puts `text`, a variant's (`json::as_string`), as the variant: its JSON read, or else the string it is.
+fn put_json(text: &str, out: &mut Vec<u8>) {
+    let start = out.len();
+    if crate::format::json_scan::Reader::of_str(text).variant(out).is_err() {
+        out.truncate(start);
+        variant::put_str(out, text);
+    }
+}
+
+/// Value `i` of `array`, cut to `node`, as a variant, for a map column to hold its members: a struct's fields and
+/// other keys, or a variant's or the other keys' JSON.
+fn map_object(node: &Node, array: &ArrayRef, i: usize) -> variant::EncodedBuf {
+    use arrow_array::cast::AsArray;
+    let mut out = Vec::new();
+    match node.kind {
+        // The other keys' column, its JSON read as a variant's is.
+        Kind::Text => put_json(array.as_string::<i32>().value(i), &mut out),
+        _ => put_arrow(node, array, i, &mut out),
+    }
+    variant::EncodedBuf::check(out)
+}
+
+/// The members of `object`, a map column's row, that hold a value.
+fn map_members(object: Encoded<'_>) -> Vec<(&str, Encoded<'_>)> {
+    match variant::read(object) {
+        Value::Object(entries) => entries.filter(|(_, v)| !matches!(variant::read(*v), Value::Null)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The value field of a map's `entries`.
+fn map_value(entries: &Field) -> &Field {
+    let Arrow::Struct(fields) = entries.data_type() else {
+        unreachable!("a map's entries are a struct of its key and its value")
+    };
+    &fields[1]
+}
+
+/// Why value `i` of `array`, cut to `node`, cannot be held by a map column of `entries`, naming the value by `path`:
+/// it is no object, or a member is one the map's values cannot hold.
+fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
+    let object = map_object(node, array, i);
+    let json = |v: Encoded| {
+        let mut doc = Vec::new();
+        json::write_variant(v, &mut doc);
+        String::from_utf8(doc).expect("JSON is UTF-8")
+    };
+    if !variant::is_object(object.get()) {
+        let text = json(object.get());
+        return Some(format!("{} is {text}, which a map column cannot hold: a map takes an object", path()));
+    }
+    let value = map_value(entries);
+    // A string map holds every value; one it writes no text for is left out (`map_array`).
+    if *value.data_type() == Arrow::Utf8 {
+        return None;
+    }
+    let members = map_members(object.get());
+    let values = map_values(members.iter().map(|(_, v)| *v), value);
+    let (key, v) = members[(0..values.len()).find(|&e| values.is_null(e))?];
+    Some(format!("{} is {}, which the map column's values cannot hold", at(&path(), key), json(v)))
+}
+
+/// `array`, cut to `node`, as a map column of `entries`: each row's members (`map_object`) its entries. A member whose
+/// value the map's values hold as null is left out: in a string map, one with no text, such as an empty object
+/// (`json::write_variant`), and in any other, one they cannot hold on a row `Schema::unfit` did not refuse.
+fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) -> ArrayRef {
+    let objects: Vec<Option<variant::EncodedBuf>> =
+        (0..array.len()).map(|i| array.is_valid(i).then(|| map_object(node, array, i))).collect();
+    let rows: Vec<Vec<(&str, Encoded<'_>)>> = (objects.iter())
+        .map(|o| o.as_ref().map_or_else(Vec::new, |o| map_members(o.get())))
+        .collect();
+    let value = map_value(entries);
+    let fit = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
+    let mut at = 0..;
+    let rows: Vec<Vec<(&str, Encoded<'_>)>> = (rows.into_iter())
+        .map(|members| members.into_iter().filter(|_| fit.is_valid(at.next().expect("unbounded"))).collect())
+        .collect();
+    let keys: StringArray = rows.iter().flatten().map(|(key, _)| Some(*key)).collect();
+    let values = map_values(rows.iter().flatten().map(|(_, v)| *v), value);
+    let Arrow::Struct(fields) = entries.data_type() else {
+        unreachable!("a map's entries are a struct of its key and its value")
+    };
+    let entries_array = StructArray::new(fields.clone(), vec![Arc::new(keys), values], None);
+    let offsets = OffsetBuffer::from_lengths(rows.iter().map(Vec::len));
+    let valid = objects.iter().map(Option::is_some).collect();
+    Arc::new(MapArray::new(entries.clone(), offsets, entries_array, nulls(valid), sorted))
+}
+
+/// `members`, a map's values, as its column of `value`: a string as any value's text (`json::as_string`), and any other
+/// type as the values of that type, a narrower one's narrowed (`narrow_leaf`). A value the column cannot hold is null.
+fn map_values<'v>(members: impl Iterator<Item = Encoded<'v>>, value: &Field) -> ArrayRef {
+    let to = value.data_type();
+    if let Some(wide) = wider(value) {
+        return narrow_leaf(&map_values(members, &Field::new("value", wide, true)), to);
+    }
+    if *to == Arrow::Utf8 {
+        return json_text(members, json::write_variant);
+    }
+    let read = members.map(variant::read);
+    match to {
+        Arrow::Boolean => Arc::new(
+            read.map(|v| match v {
+                Value::Bool(b) => Some(b),
+                _ => None,
+            })
+            .collect::<BooleanArray>(),
+        ),
+        Arrow::Int64 => Arc::new(
+            read.map(|v| match v {
+                Value::I64(n) | Value::Duration(n) => Some(n),
+                _ => None,
+            })
+            .collect::<Int64Array>(),
+        ),
+        Arrow::Float64 => Arc::new(
+            read.map(|v| match v {
+                Value::F64(f) => Some(f),
+                // Widened, as a record's `f64` takes an integer (`typed::f64_of`).
+                Value::I64(n) => Some(n as f64),
+                _ => None,
+            })
+            .collect::<Float64Array>(),
+        ),
+        Arrow::Binary => Arc::new(
+            read.map(|v| match v {
+                Value::Bytes(b) => Some(b),
+                _ => None,
+            })
+            .collect::<BinaryArray>(),
+        ),
+        Arrow::Timestamp(TimeUnit::Microsecond, Some(_)) => Arc::new(
+            read.map(|v| match v {
+                Value::DateTime(t) => Some(t),
+                _ => None,
+            })
+            .collect::<TimestampMicrosecondArray>()
+            .with_timezone("UTC"),
+        ),
+        to => unreachable!("`narrowed` admits no map of {to}"),
+    }
+}
+
+/// The type of the record's that a map's `value` column holds narrower (`narrows`), when it holds one.
+fn wider(value: &Field) -> Option<Arrow> {
+    use arrow_schema::extension::{ExtensionType, Uuid};
+    // A uuid and a fixed[16] are both 16 bytes, and only a uuid column takes a string.
+    let bytes = match value.extension_type_name() == Some(Uuid::NAME) {
+        true => DataType::Str,
+        false => DataType::Bytes,
+    };
+    let t = [DataType::I64, DataType::F64, DataType::DateTime, bytes]
+        .into_iter()
+        .find(|t| narrows(t, value.data_type()))?;
+    Some(node(&t, "").expect("a leaf's node").arrow)
 }
 
 /// `array`'s values as `to`, a type a table holds narrower (`narrows`), a float rounded; a value the column cannot
@@ -1073,6 +1311,8 @@ pub(crate) struct FileWriter {
     rows: u64,
     /// The schema each batch is relabelled with before it is written, when the file's differs from its rows'.
     written: Option<Arc<ArrowSchema>>,
+    /// The record as the destination writes it, for a table's file.
+    own: Option<Arc<Node>>,
     /// What each batch's `OTHER_KEYS` columns are made into before it is relabelled.
     others: Others,
     /// The record's columns as the destination writes them, which a batch is expanded to under `OtherKeys::Each` or
@@ -1270,6 +1510,7 @@ impl FileWriter {
         let file = file_schema(schema);
         FileWriter {
             written: schema.written.clone(),
+            own: Some(schema.own.clone()),
             others: schema.others,
             named: schema.named.clone(),
             defaults: schema.defaults.clone(),
@@ -1322,6 +1563,7 @@ impl FileWriter {
             sink,
             rows: 0,
             written: None,
+            own: None,
             others: Others::Kept,
             named: schema.clone(),
             defaults: Arc::new([]),
@@ -1361,7 +1603,7 @@ impl FileWriter {
                 Others::Kept => (batch, variants),
                 Others::Expanded => expanded(&batch, variants.as_ref(), &self.named, &self.defaults),
             };
-            batch = relabel(&own, variants.as_ref(), written, &self.defaults);
+            batch = relabel(&own, self.own.as_deref(), variants.as_ref(), written, &self.defaults);
         }
         if !self.nulled.is_empty() {
             let mut columns = batch.columns().to_vec();
@@ -1570,6 +1812,30 @@ pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<
         })
     }
     written(record, other_keys, "")
+}
+
+/// The paths of the columns `written_type` adds to `record` for its open structs' other keys, when `other_keys`
+/// writes them in one column.
+pub(crate) fn other_keys_columns(record: &DataType, other_keys: &OtherKeys) -> Vec<String> {
+    fn of(t: &DataType, column: &str, path: &str, out: &mut Vec<String>) {
+        match t {
+            DataType::Array(element) => of(element, column, &format!("{path}[]"), out),
+            DataType::Struct(fields, open) => {
+                for (name, t) in fields {
+                    of(t, column, &at(path, name), out);
+                }
+                if *open {
+                    out.push(at(path, column));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let OtherKeys::Column(column) = other_keys {
+        of(record, column, "", &mut out);
+    }
+    out
 }
 
 /// Returns `ty` with each struct below its root whose fields never hold a value made `Null`, under `OtherKeys::Each` or
@@ -2412,17 +2678,18 @@ mod tests {
         ]);
         let lists: ArrayRef = Arc::new(lists);
         let to = Arrow::List(Arc::new(Field::new_list_field(Arrow::Int32, true)));
-        assert_eq!(unfit_at(&lists, lists.data_type(), &to, 0, &|| "n".into()), None);
+        let own = node(&DataType::Array(Box::new(DataType::I64)), "").unwrap();
+        assert_eq!(unfit_at(&lists, &own, &to, 0, &|| "n".into()), None);
         assert_eq!(
-            unfit_at(&lists, lists.data_type(), &to, 1, &|| "n".into()).as_deref(),
+            unfit_at(&lists, &own, &to, 1, &|| "n".into()).as_deref(),
             Some("n[] is 1099511627776, which a 32-bit integer column cannot hold")
         );
         assert_eq!(
-            unfit_at(&lists, lists.data_type(), &to, 2, &|| "n".into()),
+            unfit_at(&lists, &own, &to, 2, &|| "n".into()),
             None,
             "a null list holds nothing"
         );
-        let written = relabelled(&lists.slice(0, 1), None, &to, None);
+        let written = relabelled(&lists.slice(0, 1), None, None, &to, None);
         let items = written.as_list::<i32>().value(0);
         let items = items.as_primitive::<Int32Type>();
         assert_eq!(items.iter().collect::<Vec<_>>(), vec![Some(1), None, Some(2)]);
@@ -2434,6 +2701,123 @@ mod tests {
     fn a_written_schema_narrows_no_leaf_the_record_types_otherwise() {
         let schema = Schema::new(&st(&[("s", DataType::Str)], false)).unwrap();
         let _ = schema.with_written(Arc::new(ArrowSchema::new(vec![Field::new("s", Arrow::Int32, true)])));
+    }
+
+    /// A map column of `value`s, its keys strings.
+    fn map_of(value: Field) -> Arrow {
+        let entries = Fields::from(vec![Field::new("key", Arrow::Utf8, false), value]);
+        Arrow::Map(Arc::new(Field::new("key_value", Arrow::Struct(entries), false)), false)
+    }
+
+    /// The entries of row `row` of the map column `column`, each value as `value` reads it.
+    fn entries(column: &ArrayRef, row: usize, value: impl Fn(&ArrayRef, usize) -> String) -> Vec<(String, String)> {
+        use arrow_array::cast::AsArray;
+        let map = column.as_map();
+        let keys = map.keys().as_string::<i32>();
+        (map.value_offsets()[row] as usize..map.value_offsets()[row + 1] as usize)
+            .map(|e| (keys.value(e).to_string(), value(map.values(), e)))
+            .collect()
+    }
+
+    /// A struct, an open struct with its other keys, or a variant fills a map column: each member that holds a value
+    /// an entry. A string map takes each value's text and leaves out a member with none; any other map takes each
+    /// value that fits, and a row with one that does not, or a variant that is no object, is unfit.
+    #[test]
+    fn a_map_column_holds_a_structs_or_a_variants_members() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, Int32Type};
+        use arrow_schema::extension::Uuid;
+        let record = st(
+            &[
+                ("m", st(&[("a", DataType::I64), ("b", DataType::I64)], true)),
+                ("s", st(&[("x", DataType::Str), ("t", DataType::DateTime)], false)),
+                ("v", DataType::Variant),
+                ("w", DataType::Variant),
+                ("u", DataType::Variant),
+            ],
+            false,
+        );
+        let schema = Schema::new(&record).unwrap();
+        let Arrow::Struct(m) = schema.arrow().field(0).data_type().clone() else {
+            panic!("m is a struct")
+        };
+        let Arrow::Struct(s) = schema.arrow().field(1).data_type().clone() else {
+            panic!("s is a struct")
+        };
+        let id = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StructArray::new(
+                m,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 1 << 40, 1, 1])),
+                    Arc::new(Int64Array::from(vec![None; 4])),
+                    Arc::new(StringArray::from(vec![r#"{"c":2}"#, "{}", r#"{"c":"y"}"#, "{}"])),
+                ],
+                None,
+            )),
+            Arc::new(StructArray::new(
+                s,
+                vec![
+                    Arc::new(StringArray::from(vec!["hi"; 4])),
+                    Arc::new(TimestampMicrosecondArray::from(vec![0; 4]).with_timezone("UTC")),
+                ],
+                None,
+            )),
+            Arc::new(StringArray::from(vec![r#"{"p":1.5,"q":2}"#, "{}", "{}", "7"])),
+            Arc::new(StringArray::from(vec![r#"{"k":"text","e":{},"n":[1,"a"]}"#; 4])),
+            Arc::new(StringArray::from(vec![format!(r#"{{"id":"{id}"}}"#); 4])),
+        ];
+        let batch = RecordBatch::try_new(schema.arrow().clone(), columns).unwrap();
+        let chunk = Arc::new(Chunk::new(batch, None, Vec::new()));
+        let row = |row| Columns {
+            chunk: chunk.clone(),
+            row,
+        };
+        let value = |t: Arrow| Field::new("value", t, true);
+        let written = Arc::new(ArrowSchema::new(vec![
+            Field::new("m", map_of(value(Arrow::Int32)), true),
+            Field::new("s", map_of(value(Arrow::Utf8)), true),
+            Field::new("v", map_of(value(Arrow::Float64)), true),
+            Field::new("w", map_of(value(Arrow::Utf8)), true),
+            Field::new("u", map_of(value(Arrow::FixedSizeBinary(16)).with_extension_type(Uuid)), true),
+        ]));
+        let narrow = schema.with_written(written);
+        assert_eq!(narrow.unfit(&row(0)), None);
+        assert_eq!(
+            narrow.unfit(&row(1)).as_deref(),
+            Some("m.a is 1099511627776, which the map column's values cannot hold")
+        );
+        assert_eq!(
+            narrow.unfit(&row(2)).as_deref(),
+            Some(r#"m.c is "y", which the map column's values cannot hold"#)
+        );
+        assert_eq!(
+            narrow.unfit(&row(3)).as_deref(),
+            Some("v is 7, which a map column cannot hold: a map takes an object")
+        );
+
+        let batch = written_file(&narrow, &row(0));
+        let text = |values: &ArrayRef, e: usize| values.as_string::<i32>().value(e).to_string();
+        assert_eq!(
+            entries(batch.column(0), 0, |v, e| v.as_primitive::<Int32Type>().value(e).to_string()),
+            [("a".into(), "1".into()), ("c".into(), "2".into())]
+        );
+        assert_eq!(
+            entries(batch.column(1), 0, text),
+            [("x".into(), "hi".into()), ("t".into(), "1970-01-01T00:00:00.000000Z".into())]
+        );
+        assert_eq!(
+            entries(batch.column(2), 0, |v, e| v.as_primitive::<Float64Type>().value(e).to_string()),
+            [("p".into(), "1.5".into()), ("q".into(), "2".into())]
+        );
+        assert_eq!(
+            entries(batch.column(3), 0, text),
+            [("k".into(), "text".into()), ("n".into(), r#"[1,"a"]"#.into())]
+        );
+        assert_eq!(
+            entries(batch.column(4), 0, |v, e| crate::io::table::uuid_text(v.as_fixed_size_binary().value(e))),
+            [("id".into(), id.into())]
+        );
     }
 
     #[test]

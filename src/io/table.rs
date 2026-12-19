@@ -118,6 +118,31 @@ pub(crate) fn not_evolved(columns: &[String]) -> String {
 /// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 
+/// Whether a map column takes the record's `t` at `path`, its values strings when `strings` and otherwise of a type
+/// that takes a leaf where `takes` says so: `t` is a struct whose fields' values each fit, a variant, or, in a map of
+/// strings, a column of other keys (`other_keys`, as `parquet::other_keys_columns` names them). A variant's values and
+/// the other keys' are checked row by row (`parquet::Schema::unfit`); a map of strings takes any value's text.
+pub(crate) fn fills_map(
+    t: &DataType,
+    path: &str,
+    other_keys: &[String],
+    strings: bool,
+    takes: impl Fn(&DataType) -> bool,
+) -> bool {
+    let other = |path: &str| other_keys.iter().any(|c| c == path);
+    match t {
+        DataType::Variant => true,
+        DataType::Str if other(path) => strings,
+        DataType::Struct(fields, _) => crate::io::parquet::columns(fields).iter().all(|(name, t)| match t {
+            _ if strings => true,
+            DataType::Variant => true,
+            DataType::Str if other(&crate::io::parquet::at(path, name)) => true,
+            t => takes(t),
+        }),
+        _ => false,
+    }
+}
+
 /// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
 /// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`); where it holds one of them as a column of
 /// its own (`OtherKeys::Each`), the chunk's is that key in `OTHER_KEYS`.

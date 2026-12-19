@@ -131,6 +131,10 @@ const COVERED: &[&str] = &[
     "mapping id",
     "field ids checked",
     "element ids checked",
+    "map of a struct",
+    "map of a variant",
+    "map written as a map",
+    "iceberg map without ids",
     "ids unique",
     "iceberg enabled",
     "iceberg unmapped",
@@ -378,8 +382,9 @@ fn other_keys(rng: &mut Rng) -> OtherKeys {
 }
 
 /// Up to three distinct names of the record's columns, sometimes one it does not have.
-fn partition_by(rng: &mut Rng, record: &DataType, other_keys: &OtherKeys) -> Vec<String> {
-    let columns = top_level(record, other_keys);
+fn partition_by(rng: &mut Rng, record: &DataType) -> Vec<String> {
+    // The other keys' column is a map, which no table is partitioned by.
+    let columns = top_level(record, &OtherKeys::Drop);
     let mut by: Vec<String> = Vec::new();
     if columns.is_empty() {
         return by;
@@ -605,9 +610,10 @@ fn configuration(
     refused
 }
 
-/// Some of `record`'s top-level columns in `metadata`'s schema held narrower, as another engine may have made them.
-/// A partition column is left as it is: its random rows' values mostly do not fit, and the run partitions every one.
-fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) {
+/// Some of `record`'s top-level columns in `metadata`'s schema held narrower, or a struct or a variant as a map of
+/// strings, as another engine may have made them. A partition column is left as it is: its random rows' values mostly
+/// do not fit, and the run partitions every one. Returns whether it made a map, whose key and value have no ids.
+fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
     let DataType::Struct(fields, _) = record else {
         unreachable!("a record is a struct")
     };
@@ -615,17 +621,28 @@ fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) {
         .as_str()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
-        return;
+        return false;
     };
     let Some(columns) = schema["fields"].as_array_mut() else {
-        return;
+        return false;
     };
+    let mut mapped = false;
+    let partitions = metadata["partitionColumns"].as_array().cloned().unwrap_or_default();
     for column in columns {
         let Some((_, t)) = fields.iter().find(|(name, _)| column["name"] == name.as_str()) else {
             continue;
         };
         // An identity column is a long.
         if column["metadata"].get("delta.identity.step").is_some() {
+            continue;
+        }
+        if let DataType::Struct(..) | DataType::Variant = t {
+            if !partitions.contains(&column["name"]) && rng.chance(3) {
+                column["type"] = json!({"type": "map", "keyType": "string", "valueType": "string",
+                    "valueContainsNull": true});
+                reach(format!("map of a {}", if t == &DataType::Variant { "variant" } else { "struct" }));
+                mapped = true;
+            }
             continue;
         }
         // An array's element narrows as a column does.
@@ -660,6 +677,7 @@ fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) {
         }
     }
     metadata["schemaString"] = json!(schema.to_string());
+    mapped
 }
 
 /// The domain an engine that clusters the table writes, over one or two of `metadata`'s top-level primitive columns
@@ -1174,6 +1192,8 @@ fn variants(record: &DataType, table: &[schema::StructField], written: &Fields) 
         };
         let held = match &column.data_type {
             schema::Type::Primitive(p) => p.as_str(),
+            // Checked as every map is (`kept_narrow`).
+            schema::Type::Map { .. } => continue,
             _ => "",
         };
         let fits = match (held, field.data_type()) {
@@ -1226,28 +1246,36 @@ fn field_ids(table: &[schema::StructField], written: &Fields) -> Result<(), Stri
     Ok(())
 }
 
-/// Each array's element is written with the id the table gives it under `delta.columnMapping.nested.ids` as its field
-/// id, and with none where it gives none.
+/// Each array's element, and each map's key and value, is written with the id the table gives it under
+/// `delta.columnMapping.nested.ids` as its field id, and with none where it gives none.
 fn element_ids(table: &[schema::StructField], written: &Fields) -> Result<(), String> {
     fn walk(t: &schema::Type, arrow: &Arrow, ids: Option<&Value>, key: &str, name: &str) -> Result<(), String> {
+        let part = |t: &schema::Type, field: &Field, part: &str| {
+            let key = format!("{key}.{part}");
+            let given = ids
+                .and_then(|ids| ids.get(&key))
+                .and_then(Value::as_i64)
+                .map(|id| id.to_string());
+            if given.is_some() {
+                reach("element ids checked");
+            }
+            let carried = field.metadata().get(::parquet::arrow::PARQUET_FIELD_ID_META_KEY).cloned();
+            if carried != given {
+                return Err(format!(
+                    "{name}'s {key} is written with field id {carried:?}, not {given:?}"
+                ));
+            }
+            walk(t, field.data_type(), ids, &key, name)
+        };
         match (t, arrow) {
             (schema::Type::Struct(s), Arrow::Struct(f)) => element_ids(&s.fields, f),
-            (schema::Type::Array { element, .. }, Arrow::List(e)) => {
-                let key = format!("{key}.element");
-                let given = ids
-                    .and_then(|ids| ids.get(&key))
-                    .and_then(Value::as_i64)
-                    .map(|id| id.to_string());
-                if given.is_some() {
-                    reach("element ids checked");
-                }
-                let carried = e.metadata().get(::parquet::arrow::PARQUET_FIELD_ID_META_KEY).cloned();
-                if carried != given {
-                    return Err(format!(
-                        "{name}'s {key} is written with field id {carried:?}, not {given:?}"
-                    ));
-                }
-                walk(element, e.data_type(), ids, &key, name)
+            (schema::Type::Array { element, .. }, Arrow::List(e)) => part(element, e, "element"),
+            (schema::Type::Map { key, value, .. }, Arrow::Map(entries, _)) => {
+                let Arrow::Struct(entry) = entries.data_type() else {
+                    return Err(format!("{name}'s map entries are written as {}", entries.data_type()));
+                };
+                part(key, &entry[0], "key")?;
+                part(value, &entry[1], "value")
             }
             _ => Ok(()),
         }
@@ -1306,6 +1334,13 @@ fn ids(schema: &StructType) -> Vec<i64> {
 
 fn kept_narrow(committer: &DeltaCommitter) -> Result<(), String> {
     for column in &committer.schema.fields {
+        if let (schema::Type::Map { .. }, Ok(at)) = (&column.data_type, committer.arrow.index_of(&column.name)) {
+            let written = committer.written.field(at).data_type();
+            if !matches!(written, Arrow::Map(..)) {
+                return Err(format!("{} is a map in the table, and its files write it as {written}", column.name));
+            }
+            reach("map written as a map");
+        }
         let schema::Type::Primitive(p) = &column.data_type else {
             continue;
         };
@@ -1517,7 +1552,7 @@ fn run(seed: u64) -> Result<(), String> {
     // Drawn apart, so the seeds reach what they reached before the setting existed.
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let record = record(&mut rng, &other_keys);
-    let partition_by = partition_by(&mut rng, &record, &other_keys);
+    let partition_by = partition_by(&mut rng, &record);
     // Drawn apart too.
     let mut apart = Rng::seeded(seed.rotate_left(17));
     let changes = TableChanges {
@@ -1631,7 +1666,7 @@ impl Run {
             return Ok(self.partitioning_refused());
         }
         let earlier = earlier(rng, &self.record);
-        let by = partition_by(rng, &earlier, &self.other_keys);
+        let by = partition_by(rng, &earlier);
         let Ok(body) = create(&earlier, &self.other_keys, &by) else {
             reach("new table");
             return Ok(self.partitioning_refused());
@@ -1725,8 +1760,9 @@ impl Run {
                 "type widening disabled"
             });
         }
-        if knows || !self.rng.chance(3) {
-            narrow(&mut self.rng, metadata, &earlier);
+        if (knows || !self.rng.chance(3)) && narrow(&mut self.rng, metadata, &earlier) && iceberg {
+            reach("iceberg map without ids");
+            refused = true;
         }
         if iceberg {
             // Iceberg changes no date to a time.
