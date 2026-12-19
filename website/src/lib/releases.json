@@ -34,6 +34,10 @@
           {
             "text": "The Sources page is now part of the Routes page. Every source has a row there, whether it is routed or not. A row opens on the source's routes, with its settings folded above them. Removing a source removes its routes, and renaming a source renames it in its routes. A source added from a route now waits for Save, as every other edit on the page does. Before, sources had a page of their own, and a source with no route was not on the Routes page.",
             "prs": [1580]
+          },
+          {
+            "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. `shared/`'s pipelines are listed among the group's own, and a `shared/` pipeline's name opens it in `shared/`. Before, `shared/`'s pipelines were listed under a heading of their own, and the list had no search.",
+            "prs": [1595]
           }
         ]
       },

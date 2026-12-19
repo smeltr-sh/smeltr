@@ -63,7 +63,7 @@ test('a pipeline is exported with the pipeline it calls, and its routes when ask
 
   await goto(admin, leader, '#/build/pipelines');
   await admin
-    .getByRole('row', { name: /Firewall/ })
+    .locator('.row', { hasText: 'Firewall' })
     .getByRole('button', { name: /^More actions for/ })
     .click();
   await admin.getByRole('button', { name: 'Export', exact: true }).click();
@@ -176,7 +176,7 @@ test('an export is imported, a taken id renamed and a secret matched to one here
   await dialog.getByLabel('Match for FW_PASSWORD').selectOption('kafka-fw');
   await importButton.click();
   await expect(dialog).toBeHidden();
-  await expect(admin.getByRole('row', { name: /Firewall/ })).toBeVisible();
+  await expect(admin.locator('.row', { hasText: 'Firewall' }).first()).toBeVisible();
 
   const saved = await api.get(`${SHARED}${ON}`);
   const pipelines = saved.config.pipelines.map((p: { id: string }) => p.id).sort();

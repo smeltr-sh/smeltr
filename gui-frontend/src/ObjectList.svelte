@@ -1,9 +1,10 @@
 <!--
-  A page's list of configured objects -- its sources, its destinations -- as one table: a search,
-  a chip per type where the list mixes types, column heads that sort (`sort.svelte.ts`), and rows
-  that fold open in place to edit. What `shared/` declares sits among this scope's own, marked,
-  and opens nowhere: it is edited in `shared/`. Where the scope is not the person's to change
-  (`access.ts`), nothing is offered to add, edit as JSON or remove, and the rows open to read.
+  A page's list of configured objects -- its routes, its pipelines, its destinations -- as one
+  table: a search, a chip per type when the list mixes types, column heads that sort
+  (`sort.svelte.ts`), and rows that fold open in place to edit, or link to the page that edits
+  them. What `shared/` declares sits among this scope's own, marked, and is edited in `shared/`.
+  When the scope is not the person's to change (`access.ts`), nothing is offered to add, edit as
+  JSON or remove, and the rows open to read.
 
   A row keeps its place while it is edited. The order is taken when the sort, the search, a chip,
   the list's length or the list the caller hands over changes, not as a field is typed, so renaming
@@ -21,12 +22,15 @@
     text?: (item: T) => string;
     /** The column's grid track. */
     width?: string;
+    /** Where the cell links to, if anywhere. */
+    href?: (item: T) => string | undefined;
   };
 </script>
 
 <script lang="ts" generics="T">
   import SearchBox from './SearchBox.svelte';
   import ErrorCount from './ErrorCount.svelte';
+  import EditInShared from './EditInShared.svelte';
   import type { Snippet } from 'svelte';
   import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
@@ -48,6 +52,8 @@
     noun,
     idLabel = 'id',
     idOf,
+    nameOf = idOf,
+    href,
     typeOf,
     typeLabel,
     columns,
@@ -77,6 +83,12 @@
     /** The heading of the first column. */
     idLabel?: string;
     idOf: (item: T) => string;
+    /** What the first column shows in place of the id; left out, it shows the id. */
+    nameOf?: (item: T) => string;
+    /** Where a row opens, for objects edited on a page of their own. Such a row does not fold, and a `shared/` row's
+     * link switches to `shared/` (`EditInShared`). A row's menu shows even when the person cannot edit, so
+     * `rowActions` must offer only what they may do. */
+    href?: (item: T) => string;
     typeOf?: (item: T) => string;
     typeLabel?: (type: string) => string;
     columns: ObjectColumn<T>[];
@@ -90,7 +102,7 @@
     /** At the far end of the toolbar. */
     extra?: Snippet;
     /** A row of this scope's, open. `i` is its index in `items`. */
-    body: Snippet<[T, number]>;
+    body?: Snippet<[T, number]>;
     /** A row's menu: `.pick` buttons (`RowMenu`). */
     rowActions: Snippet<[T, number]>;
     sharedActions: Snippet<[T]>;
@@ -132,7 +144,7 @@
   function matches(item: T, q: string): boolean {
     if (q === '') return true;
     const texts = [
-      idOf(item),
+      nameOf(item),
       ...columns.map((c) => c.text?.(item) ?? String(c.value(item) ?? '')),
     ];
     if (typeOf) texts.push(label(typeOf(item)));
@@ -154,7 +166,7 @@
           kept(item) && (wanted === null || typeOf?.(item) === wanted) && matches(item, q),
       );
       const by: Record<string, (r: Row) => SortValue> = {
-        [ID]: (r) => idOf(r.item),
+        [ID]: (r) => nameOf(r.item),
         [TYPE]: (r) => (typeOf ? label(typeOf(r.item)) : undefined),
       };
       for (const c of columns) by[c.key] = (r) => c.value(r.item);
@@ -236,7 +248,7 @@
 </div>
 
 {#snippet menu(item: T, i: number)}
-  <RowMenu label="More actions for {idOf(item)}">
+  <RowMenu label="More actions for {nameOf(item)}">
     {#if onduplicate}
       <button type="button" class="pick" onclick={() => onduplicate(item)}>Duplicate</button>
     {/if}
@@ -269,16 +281,23 @@
         <span class="row-cells">
           <span class="cell id ellipsis">
             {#if i < 0 || fromShared(item)}<span class="shared-dot" title="from shared/"
-              ></span>{/if}{id}
+              ></span>{/if}{#if href && i < 0}<EditInShared
+                hash={href(item)}
+                label={nameOf(item)}
+              />{:else if href}<a href={href(item)}>{nameOf(item)}</a>{:else}{nameOf(item)}{/if}
           </span>
           {#if typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
           {#each columns as c (c.key)}
-            <span class="cell ellipsis">{c.text?.(item) ?? c.value(item) ?? ''}</span>
+            {@const text = c.text?.(item) ?? c.value(item) ?? ''}
+            {@const to = c.href?.(item)}
+            <span class="cell ellipsis"
+              >{#if to}<a href={to}>{text}</a>{:else}{text}{/if}</span
+            >
           {/each}
         </span>
       {/snippet}
       <div class="row" class:highlight={highlight === id} id={anchor(item)}>
-        {#if i < 0}
+        {#if i < 0 || href}
           <Collapsible variant="row" fixed>
             {#snippet summary()}{@render cells()}{/snippet}
             {#snippet actions()}{@render menu(item, i)}{/snippet}
@@ -299,7 +318,7 @@
                 />
                 {#if !readOnly}{@render menu(item, i)}{/if}
               {/snippet}
-              {@render body(item, i)}
+              {@render body?.(item, i)}
             </Collapsible>
           </ValidationItem>
         {/if}
