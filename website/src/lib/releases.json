@@ -17,6 +17,10 @@
           {
             "text": "You can now change a route's destination from a dropdown on its pill, as you can its source and pipeline. The new destination takes the old one's place. Before, you took the destination off and added another.",
             "prs": [1570]
+          },
+          {
+            "text": "You can now type to narrow the list in the dropdowns that choose a route's source, pipeline or destination, a sample's source, a schema to add, or a secret. Their + New… choice stays at the bottom while you scroll. Before, these were plain dropdowns.",
+            "prs": [1572]
           }
         ]
       }
