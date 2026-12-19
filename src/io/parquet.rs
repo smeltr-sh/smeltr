@@ -1094,8 +1094,8 @@ fn put_json(text: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// Returns value `i` of `array`, cut to `node`, as a variant, for a map column to hold its members: a struct's fields and
-/// other keys, or a variant's or the other keys' JSON.
+/// Returns value `i` of `array`, cut to `node`, as a variant, for a map column to hold its members: a struct's fields
+/// and other keys, or a variant's or the other keys' JSON.
 fn map_object(node: &Node, array: &ArrayRef, i: usize) -> variant::EncodedBuf {
     use arrow_array::cast::AsArray;
     let mut out = Vec::new();
@@ -1183,9 +1183,9 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
     ))
 }
 
-/// Returns `members`, a map's values, as its column of `value`, and for each member the column cannot hold its index and
-/// why, worded to follow the value's name in a refusal. A string map takes any value's text (`json::as_string`). Any
-/// other reads each value the way a declared field of that type reads it (`Cut::members`), narrowed as a table holds it
+/// Returns `members`, a map's values, as its column of `value`, and for each member the column cannot hold its index
+/// and why, worded to follow the value's name in a refusal. A string map takes any value's text (`json::as_string`).
+/// Any other reads each value the way a declared field of that type reads it (`Cut::members`), narrowed as a table holds it
 /// (`narrow_leaf`). A value the column cannot hold is null.
 fn map_values(members: &[Option<Encoded<'_>>], value: &Field) -> (ArrayRef, Vec<(u32, String)>) {
     use arrow_schema::extension::{ExtensionType, Uuid};
