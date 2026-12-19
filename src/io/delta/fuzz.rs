@@ -610,9 +610,9 @@ fn configuration(
     refused
 }
 
-/// Some of `record`'s top-level columns in `metadata`'s schema held narrower, or a struct or a variant as a map of
-/// strings, as another engine may have made them. A partition column is left as it is: its random rows' values mostly
-/// do not fit, and the run partitions every one. Returns whether it made a map, whose key and value have no ids.
+/// Narrows some of `record`'s top-level columns in `metadata`'s schema, or makes a struct or a variant a map of
+/// strings, as another engine may have. A partition column is left as it is: its random rows' values do not all fit,
+/// and the run partitions every one. Returns whether it made a map, whose key and value have no ids.
 fn narrow(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
     let DataType::Struct(fields, _) = record else {
         unreachable!("a record is a struct")

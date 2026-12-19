@@ -1,15 +1,16 @@
 //! The table's schema from the route's record.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a new column's map of strings, a variant a string, a time `timestamptz`. Every column is optional, since
-//! every Parquet column the writer writes is.
+//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamptz`. Every
+//! column is optional, since every Parquet column the writer writes is.
 //!
 //! A missing table takes the record as its schema, ids assigned as Iceberg assigns fresh ones. A table that exists
 //! keeps every column and its id; a field it lacks, at any depth, is added as an optional column with a new id; a
 //! field it holds narrower (an `int`, a `float`, a `date` or a `timestamp`), or a string or bytes it holds as a `uuid`
-//! or a `fixed`, as `parquet::narrows` says, is written as that type. A map column of string keys takes a struct, a variant or the other keys, each member an
-//! entry (`table::fills_map`). An `unknown` column takes the field's type; a field it holds as another type is refused, and the user renames the field in the pipeline or the
-//! column in the table. A column the table has and the record lacks is written with its write default, or null
+//! or a `fixed`, as `parquet::narrows` says, is written as that type. A map column of string keys takes a struct, a
+//! variant or the other keys, each member an entry (`table::fills_map`). An `unknown` column takes the field's type; a
+//! field it holds as another type is refused, and the user renames the field in the pipeline or the column in the
+//! table. A column the table has and the record lacks is written with its write default, or null
 //! (`with_field_ids`).
 
 use std::sync::Arc;
@@ -680,12 +681,13 @@ impl Ids {
     }
 }
 
-/// Whether a column of `p` takes the record's leaf `t`: `p` is its type, or holds it narrower (`narrows`).
+/// Returns whether a column of `p` takes the record's leaf `t`: `p` is its type, or holds it narrower (`narrows`).
 fn takes(p: &Primitive, t: &DataType) -> bool {
     !matches!(t, DataType::Array(_) | DataType::Struct(..))
         && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
         // A uuid and a fixed[16] share a Parquet type, so `narrows` alone would let a string into a fixed column and
-        // bytes into a uuid column. This refuses both: a uuid column takes only a string, and a fixed column only bytes.
+        // bytes into a uuid column. This refuses both: a uuid column takes only a string, and a fixed column only
+        // bytes.
         && !matches!((p, t), (Primitive::Fixed(_), DataType::Str) | (Primitive::Uuid, DataType::Bytes))
 }
 

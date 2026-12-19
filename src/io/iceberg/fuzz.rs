@@ -503,7 +503,8 @@ fn narrowed(v: &Val, narrow: &str) -> Option<Val> {
         // A map of strings' value: the string itself, or any other value's text.
         ("text", Val::Str(s)) => Val::Str(s.clone()),
         ("text", Val::Long(n)) => Val::Str(n.to_string()),
-        // A map of strings of a variant: no text is null, and any value but an object is refused.
+        // A variant's members become a map of strings: a variant with no text is null, a member with no text is left
+        // out, and a variant that is no object is refused.
         ("map", Val::Variant(b)) => {
             let v = variant::Encoded::check(b);
             if !json::write_variant(v, &mut Vec::new()) {

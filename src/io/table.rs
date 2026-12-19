@@ -118,10 +118,11 @@ pub(crate) fn not_evolved(columns: &[String]) -> String {
 /// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 
-/// Whether a map column takes the record's `t` at `path`, its values strings when `strings` and otherwise of a type
-/// that takes a leaf where `takes` says so: `t` is a struct whose fields' values each fit, a variant, or, in a map of
-/// strings, a column of other keys (`other_keys`, as `parquet::other_keys_columns` names them). A variant's values and
-/// the other keys' are checked row by row (`parquet::Schema::unfit`); a map of strings takes any value's text.
+/// Returns whether a map column at `path` takes the record's `t`. `strings` says its values are strings; otherwise
+/// `takes` says whether a leaf fits its value type. It takes a struct whose fields' values each fit, a variant, and, in a
+/// map of strings, a column of other keys (`other_keys`, as `parquet::other_keys_columns` names them). A variant's
+/// values and the other keys' are checked row by row (`parquet::Schema::unfit`); a map of strings takes any value's
+/// text.
 pub(crate) fn fills_map(
     t: &DataType,
     path: &str,

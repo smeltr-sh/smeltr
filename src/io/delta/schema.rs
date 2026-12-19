@@ -1,8 +1,8 @@
 //! The table's schema from the route's record, in Delta's JSON schema, with column mapping by name.
 //!
 //! The record is written as `io::parquet` writes it, and the table's schema mirrors that file field for field: an
-//! open struct's `rest` is a new column's map of strings, a variant a string, a time a `timestamp`. Every column is nullable, since
-//! every Parquet column the writer writes is.
+//! open struct's `rest` is a new map column of strings, a variant is a string, and a time is a `timestamp`. Every
+//! column is nullable, since every Parquet column the writer writes is.
 //!
 //! A missing table takes the record as its schema. A table that exists keeps every column; a field it lacks, at any
 //! depth, is added as a nullable column; a field it holds narrower (a `byte`, `short`, `integer`, `float`, `date` or

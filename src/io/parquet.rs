@@ -1125,18 +1125,15 @@ fn map_value(entries: &Field) -> &Field {
     &fields[1]
 }
 
-/// Why value `i` of `array`, cut to `node`, cannot be held by a map column of `entries`, naming the value by `path`:
-/// it is no object, or a member is one the map's values cannot hold.
+/// Returns why value `i` of `array`, cut to `node`, cannot be held by a map column of `entries`, naming the value by
+/// `path`: it is no object, or a member is one the map's values cannot hold. `None` when it can be held.
 fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
     let object = map_object(node, array, i);
     if !variant::is_object(object.get()) {
         let mut doc = Vec::new();
         json::write_variant(object.get(), &mut doc);
         let text = String::from_utf8_lossy(&doc);
-        return Some(format!(
-            "{} is {text}, which a map column cannot hold: a map takes an object",
-            path()
-        ));
+        return Some(format!("{} is {text}: a map column takes an object", path()));
     }
     let members = map_members(object.get());
     let values: Vec<Option<Encoded<'_>>> = members.iter().map(|(_, v)| Some(*v)).collect();
@@ -1145,9 +1142,10 @@ fn map_unfit(node: &Node, array: &ArrayRef, i: usize, entries: &Field, path: &dy
     Some(format!("{}{why}", at(&path(), members[*e as usize].0)))
 }
 
-/// `array`, cut to `node`, as a map column of `entries`: each row's members (`map_object`) its entries. A member whose
-/// value the map's values hold as null is left out: in a string map, one with no text, such as an empty object
-/// (`json::write_variant`), and in any other, one they cannot hold on a row `Schema::unfit` did not refuse.
+/// Returns `array`, cut to `node`, as a map column of `entries`, with each row's members (`map_object`) as its entries.
+/// A member whose value the map's values hold as null is left out. In a string map that is a member with no text, such
+/// as an empty object (`json::write_variant`). In any other map it is a member the values cannot hold, on a row
+/// `Schema::unfit` did not refuse.
 fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) -> ArrayRef {
     let objects: Vec<Option<variant::EncodedBuf>> = (0..array.len())
         .map(|i| array.is_valid(i).then(|| map_object(node, array, i)))
@@ -1185,9 +1183,9 @@ fn map_array(node: &Node, array: &ArrayRef, entries: &FieldRef, sorted: bool) ->
     ))
 }
 
-/// `members`, a map's values, as its column of `value`, and why each it cannot hold cannot be held, by its place, as a
-/// refusal spells it after the value's name. A string map takes any value's text (`json::as_string`); any other reads
-/// each value as a field of the record's type it holds reads it (`Cut::members`), narrowed as a table holds it
+/// Returns `members`, a map's values, as its column of `value`, and for each member the column cannot hold its index and
+/// why, worded to follow the value's name in a refusal. A string map takes any value's text (`json::as_string`). Any
+/// other reads each value the way a declared field of that type reads it (`Cut::members`), narrowed as a table holds it
 /// (`narrow_leaf`). A value the column cannot hold is null.
 fn map_values(members: &[Option<Encoded<'_>>], value: &Field) -> (ArrayRef, Vec<(u32, String)>) {
     use arrow_schema::extension::{ExtensionType, Uuid};
@@ -1196,7 +1194,7 @@ fn map_values(members: &[Option<Encoded<'_>>], value: &Field) -> (ArrayRef, Vec<
         let text = json_text(members, |v, doc| v.is_some_and(|v| json::write_variant(v, doc)));
         return (text, Vec::new());
     }
-    // A uuid and a fixed[16] share a Parquet type, and only a uuid column takes a string.
+    // A uuid and a fixed[16] share a Parquet type, so a uuid column takes a string leaf and any other column bytes.
     let bytes = match value.extension_type_name() == Some(Uuid::NAME) {
         true => DataType::Str,
         false => DataType::Bytes,
@@ -2787,7 +2785,7 @@ mod tests {
         assert_eq!(narrow.unfit(&row(2)).as_deref(), Some(r#"m.c is "y", which is no i64"#));
         assert_eq!(
             narrow.unfit(&row(3)).as_deref(),
-            Some("v is 7, which a map column cannot hold: a map takes an object")
+            Some("v is 7: a map column takes an object")
         );
 
         let batch = written_file(&narrow, &row(0));
