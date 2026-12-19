@@ -39,7 +39,7 @@ use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
 };
-use super::schema::{parquet_annotations, table_schema, with_field_ids};
+use super::schema::{NAME_MAPPING, name_mapping, parquet_annotations, table_schema, with_field_ids};
 use super::transform::{TablePartitioner, literal_of, partition_name, partition_term, result_type};
 use crate::core::column::DataType;
 use crate::io::IoError;
@@ -546,13 +546,15 @@ fn evolve(
         if let Some(current) = current {
             requirements.push(Requirement::CurrentSchemaId(current.schema_id));
         }
-        let updates = [
+        let mapping = name_mapping(&table.properties, &evolution, table.last_column_id, &config.table);
+        let mut updates = vec![
             Update::AddSchema {
                 schema: evolution.schema,
                 last_column_id: evolution.last_column_id,
             },
             Update::SetCurrentSchema(-1),
         ];
+        updates.extend(mapping.map(|m| Update::SetProperties(BTreeMap::from([(NAME_MAPPING.to_string(), m)]))));
         match catalog.commit(&config.namespace, &config.table, &requirements, &updates) {
             Ok(committed) => {
                 tracing::info!(name: "schema_evolved", target: "destinations", destination = subject, table = %config.table, schema_id = committed.metadata.current_schema_id, "an Iceberg table's schema changed to take the route's record");
@@ -1521,6 +1523,10 @@ mod tests {
                 }
                 table.snapshots.push(snapshot);
             }
+            "set-properties" => {
+                let updates: BTreeMap<String, String> = serde_json::from_value(update["updates"].clone()).unwrap();
+                table.properties.extend(updates);
+            }
             "set-snapshot-ref" => {
                 let main: SnapshotRef = serde_json::from_value(update.clone()).unwrap();
                 table.current_snapshot_id = Some(main.snapshot_id);
@@ -1879,6 +1885,43 @@ mod tests {
             Some((2, Type::Primitive(Primitive::Long)))
         );
         assert_eq!(table.last_column_id, 2);
+    }
+
+    #[test]
+    fn a_column_added_joins_the_tables_name_mapping() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let config = config(&url, &[]);
+        let store = Arc::new(InMemory::new());
+        committer(&url, &config, &st(&[("a", DataType::Str)]), &store);
+        committer(
+            &url,
+            &config,
+            &st(&[("a", DataType::Str), ("b", DataType::Str)]),
+            &store,
+        );
+        let table = fake.lock().table.clone().unwrap();
+        assert_eq!(
+            table.properties.get(NAME_MAPPING),
+            None,
+            "a table with no mapping gets none"
+        );
+
+        let mapping = r#"[{"field-id":1,"names":["a"]}]"#;
+        fake.lock()
+            .table
+            .as_mut()
+            .unwrap()
+            .properties
+            .insert(NAME_MAPPING.into(), mapping.into());
+        let record = st(&[("a", DataType::Str), ("b", DataType::Str), ("c", DataType::Str)]);
+        committer(&url, &config, &record, &store);
+        let table = fake.lock().table.clone().unwrap();
+        assert_eq!(
+            table.properties.get(NAME_MAPPING).map(String::as_str),
+            Some(r#"[{"names":["a"],"field-id":1},{"names":["c"],"field-id":3}]"#),
+            "`b` was added before the table had a mapping, and is not in it"
+        );
     }
 
     #[test]

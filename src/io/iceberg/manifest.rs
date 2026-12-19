@@ -114,8 +114,7 @@ impl Metrics {
             .and_then(|value| usize::try_from(value.parse::<i32>().ok()?).ok())
             .unwrap_or(MAX_INFERRED_COLUMNS);
         let (mut names, mut order) = (HashMap::new(), Vec::new());
-        let top = (schema.fields.iter()).map(|f| (f.id, f.name.clone(), f.field_type.clone()));
-        columns(top.collect(), &mut names, &mut order);
+        columns(schema.held(), &mut names, &mut order);
         let inferred = |i: usize| match configured {
             Some(mode) => mode,
             None if i < limit => MetricsMode::Truncate(TRUNCATE_LENGTH),
@@ -163,30 +162,11 @@ fn columns(parts: Vec<(i32, String, Type)>, names: &mut HashMap<i32, String>, or
         }
     }
     for (_, name, ty) in &parts {
-        columns(held(ty, name), names, order);
-    }
-}
-
-/// Returns the columns that `ty`, the type of the column `name`, holds directly: a struct's fields, a list's element, a
-/// map's key and value. Each comes with its id, its full name and its type.
-fn held(ty: &Type, name: &str) -> Vec<(i32, String, Type)> {
-    let under = |part: &str| format!("{name}.{part}");
-    match ty {
-        Type::Primitive(_) => Vec::new(),
-        Type::Struct(s) => (s.fields.iter())
-            .map(|f| (f.id, under(&f.name), f.field_type.clone()))
-            .collect(),
-        Type::List(l) => vec![(l.element_id, under("element"), (*l.element).clone())],
-        // A map is held as the table's own JSON, and its key and value are read from it. A key or value that does
-        // not parse is skipped: it has no name and takes no place in the count.
-        Type::Map(map) => [("key", "key-id"), ("value", "value-id")]
+        let held = ty
+            .held()
             .into_iter()
-            .filter_map(|(part, id)| {
-                let id = i32::try_from(map.get(id)?.as_i64()?).ok()?;
-                let ty = serde_json::from_value::<Type>(map.get(part)?.clone()).ok()?;
-                Some((id, under(part), ty))
-            })
-            .collect(),
+            .map(|(id, part, ty)| (id, format!("{name}.{part}"), ty));
+        columns(held.collect(), names, order);
     }
 }
 

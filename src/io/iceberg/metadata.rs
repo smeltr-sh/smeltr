@@ -112,6 +112,11 @@ impl<'de> Deserialize<'de> for StructTag {
 }
 
 impl Schema {
+    /// The schema's columns, as `Type::held` gives a struct's.
+    pub(crate) fn held(&self) -> Vec<(i32, String, Type)> {
+        held(&self.fields)
+    }
+
     pub(crate) fn field(&self, id: i32) -> Option<&NestedField> {
         fn find(fields: &[NestedField], id: i32) -> Option<&NestedField> {
             fields.iter().find_map(|f| {
@@ -156,6 +161,35 @@ pub enum Type {
     List(ListType),
     /// A map, kept as written: a record has none, so a table's map column is never written to.
     Map(serde_json::Value),
+}
+
+impl Type {
+    /// Returns the columns this type holds directly: a struct's fields, a list's `element`, a map's `key` and `value`.
+    /// Each comes with its id, its name and its type.
+    pub(crate) fn held(&self) -> Vec<(i32, String, Type)> {
+        match self {
+            Type::Primitive(_) => Vec::new(),
+            Type::Struct(s) => held(&s.fields),
+            Type::List(l) => vec![(l.element_id, "element".into(), (*l.element).clone())],
+            // A map is held as the table's own JSON, and its key and value are read from it. A key or value that does
+            // not parse is skipped.
+            Type::Map(map) => [("key", "key-id"), ("value", "value-id")]
+                .into_iter()
+                .filter_map(|(part, id)| {
+                    let id = i32::try_from(map.get(id)?.as_i64()?).ok()?;
+                    let ty = serde_json::from_value::<Type>(map.get(part)?.clone()).ok()?;
+                    Some((id, part.to_string(), ty))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// `fields`, each with its id, its name and its type.
+fn held(fields: &[NestedField]) -> Vec<(i32, String, Type)> {
+    (fields.iter())
+        .map(|f| (f.id, f.name.clone(), f.field_type.clone()))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
