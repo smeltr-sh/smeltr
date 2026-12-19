@@ -2081,7 +2081,9 @@ test('A4: a route preview runs a source renamed on the Routes page and not yet s
   await expect(admin.locator('.save-bar').getByText('Unsaved', { exact: true })).toBeVisible();
   const sent = admin.waitForRequest((r) => r.url().includes('/preview/routes'));
   await goto(admin, leader, '#/build/routes/sample');
-  const config = JSON.parse(JSON.parse(gunzipSync((await sent).postDataBuffer()!).toString()).config);
+  const config = JSON.parse(
+    JSON.parse(gunzipSync((await sent).postDataBuffer()!).toString()).config,
+  );
   expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['shop']);
   expect(config.routes.map((r: { source: string }) => r.source)).toEqual(['shop']);
 });
