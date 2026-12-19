@@ -44,6 +44,7 @@
   let {
     items,
     shared = [],
+    fromShared = () => false,
     noun,
     idLabel = 'id',
     idOf,
@@ -68,6 +69,9 @@
     items: T[];
     /** What `shared/` declares, which this scope runs too. */
     shared?: T[];
+    /** Whether `item` is one that `shared/` declares. Such a row carries the `shared/` dot, as a `shared/` row does,
+     * but opens like the others. */
+    fromShared?: (item: T) => boolean;
     /** One of them, for the search's placeholder: `source`. */
     noun: string;
     /** The heading of the first column. */
@@ -264,7 +268,8 @@
       {#snippet cells()}
         <span class="row-cells">
           <span class="cell id ellipsis">
-            {#if i < 0}<span class="shared-dot" title="from shared/"></span>{/if}{id}
+            {#if i < 0 || fromShared(item)}<span class="shared-dot" title="from shared/"
+              ></span>{/if}{id}
           </span>
           {#if typeOf}<span class="cell type ellipsis">{label(typeOf(item))}</span>{/if}
           {#each columns as c (c.key)}

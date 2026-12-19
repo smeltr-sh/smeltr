@@ -603,6 +603,7 @@
     {:else}
       <ObjectList
         items={rows}
+        fromShared={(source) => !own(source) && sharedSources.some((s) => s.id === source)}
         noun="source"
         idLabel="source"
         idOf={(source) => source || CHOOSE.source}
