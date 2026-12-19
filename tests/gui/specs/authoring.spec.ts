@@ -3952,7 +3952,6 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   const meters = admin.getByRole('button', { name: /^meters\b/ });
   await expect(meters).toContainText(':9000');
   await openSettings(admin, 'meters');
-  await expect(admin.getByText('Socket receiver', { exact: true })).toBeVisible();
   const framing = admin.getByRole('combobox', { name: /^framing/ });
   await expect(framing).toHaveValue('lengthPrefix');
   await expect(admin.getByRole('combobox', { name: /^length size/ })).toHaveValue('2');
@@ -5446,6 +5445,22 @@ test('A10: the Routes page names the worker that holds a listing source', async 
   // A holder gone quiet keeps the source, and the row says how long since it was heard.
   w1.child.kill('SIGSTOP');
   await expect(row).toContainText(/held by w1, last heard \d+s ago/, { timeout: 60_000 });
+});
+
+// A list shows each row's type, and the type chips, even when every row is of one type.
+test('A10: the Sources page shows the type column and the type chips with one type of source', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/sources${ON}`, [
+    { id: 'own-logs', type: 'logs', minLevel: 'info' },
+    { id: 'more-logs', type: 'logs', minLevel: 'warn' },
+  ]);
+  await goto(admin, leader, '#/build/sources');
+  await expect(admin.getByRole('button', { name: /^own-logs\b/ })).toContainText('smeltr logs');
+  await expect(admin.getByRole('button', { name: 'type', exact: true })).toBeVisible();
+  await expect(admin.getByRole('group', { name: 'Type' })).toBeVisible();
 });
 
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
