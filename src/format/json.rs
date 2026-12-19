@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::io::Write as _;
 
-use crate::core::RowMap;
+use crate::core::FoldHashMap;
 use crate::core::bits;
 use crate::core::column::{Column, DataType, Fixed, Scalar, Validity, VarLen};
 use crate::core::variant::{self, Encoded, Value};
@@ -69,7 +69,7 @@ pub(crate) struct Writer<'r> {
     /// Each row's pattern, `words` words per row: a bit per validity `pattern_columns` names, set when it holds a value.
     patterns: Vec<u64>,
     words: usize,
-    programs: RowMap<Box<[u64]>, Program<'r>>,
+    programs: FoldHashMap<Box<[u64]>, Program<'r>>,
     stack: Vec<Frame<'r>>,
 }
 
@@ -96,7 +96,7 @@ impl<'r> Writer<'r> {
             view,
             patterns,
             words,
-            programs: RowMap::default(),
+            programs: FoldHashMap::default(),
             stack: Vec::new(),
         }
     }

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::RowMap;
+use crate::core::FoldHashMap;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
@@ -263,7 +263,7 @@ impl Undelivered {
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
-    rows: RowMap<DestId, Vec<OwnedRecord>>,
+    rows: FoldHashMap<DestId, Vec<OwnedRecord>>,
     outcomes: Outcomes,
 }
 
@@ -694,7 +694,7 @@ pub enum Polled {
 #[derive(Default)]
 struct Output {
     /// Each destination's rows, in the order the routes produced them.
-    rows: RowMap<DestId, Vec<OwnedRecord>>,
+    rows: FoldHashMap<DestId, Vec<OwnedRecord>>,
     outcomes: Outcomes,
     /// For a turn that ends in a block: each record of the batch that blocked, by its index, and why. What a capture
     /// of the blocked source is shown (`Lane::park_held`).
@@ -721,7 +721,7 @@ struct Outcomes {
     /// By route, the rows its condition took, their bytes as read, and the rows its pipeline passed on.
     routes: HashMap<usize, RouteRows>,
     /// By destination and the route that sent them; no route for a row no pipeline ran on.
-    sent: RowMap<(DestId, Option<u32>), Sent>,
+    sent: FoldHashMap<(DestId, Option<u32>), Sent>,
     no_rule: u64,
     unmatched: u64,
     /// The records this batch's payloads decoded into beyond one each. The reader counts one record polled for each

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::core::RowMap;
+use crate::core::FoldHashMap;
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::id::SlotId;
 use crate::core::tally::{FieldSeen, FieldTally};
@@ -80,7 +80,7 @@ struct Counting {
     name: String,
     /// Which records have counted, by their place in the batch.
     counted: Vec<u64>,
-    values: RowMap<Vec<u8>, u64>,
+    values: FoldHashMap<Vec<u8>, u64>,
     /// It held more values than a sender field does.
     over: bool,
 }
@@ -94,7 +94,7 @@ impl SenderTally {
                 self.fields.push(Counting {
                     name: name.to_string(),
                     counted: Vec::new(),
-                    values: RowMap::default(),
+                    values: FoldHashMap::default(),
                     over: false,
                 });
                 self.fields.len() - 1
