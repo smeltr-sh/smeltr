@@ -210,9 +210,16 @@ fn steps_of(file: &FileConfig) -> Vec<(&str, &[StepDto])> {
 /// Ids present on one side only, or present on both with different content.
 ///
 /// Content is compared as serialized JSON: a DTO is plain data, and this needs no per-kind equality to maintain
-/// alongside the shapes themselves.
+/// alongside the shapes themselves. A `folder` is left out of the comparison: only the GUI reads it, so changing it
+/// changes nothing that runs.
 fn differing<T: serde::Serialize>(before: &[T], after: &[T], id_of: fn(&T) -> String) -> HashSet<String> {
-    let json = |item: &T| serde_json::to_string(item).unwrap_or_default();
+    let json = |item: &T| {
+        let mut value = serde_json::to_value(item).unwrap_or_default();
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("folder");
+        }
+        value.to_string()
+    };
     let old: HashMap<String, String> = before.iter().map(|i| (id_of(i), json(i))).collect();
     let new: HashMap<String, String> = after.iter().map(|i| (id_of(i), json(i))).collect();
 
@@ -407,6 +414,22 @@ mod tests {
         );
         let impact = pipelines_touched(&before, &after, &HashSet::new());
         assert_eq!(impact.pipelines, vec![reached("orders", vec![Reason::Edited])]);
+        assert!(impact.routes.is_empty());
+    }
+
+    /// Changing only a source's or a pipeline's `folder` reaches no pipeline and no route.
+    #[test]
+    fn a_new_folder_reaches_nothing() {
+        let before = config(
+            vec![source("orders-in", "orders")],
+            vec![route("r", "orders-in", "orders", &[])],
+            vec![pipeline("orders", vec![])],
+        );
+        let mut after = before.clone();
+        after.sources[0].folder = Some("emea".to_string());
+        after.pipelines[0].folder = Some("emea".to_string());
+        let impact = pipelines_touched(&before, &after, &HashSet::new());
+        assert!(impact.pipelines.is_empty());
         assert!(impact.routes.is_empty());
     }
 
