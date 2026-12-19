@@ -433,16 +433,18 @@ export function watchRequests(page: Page) {
 }
 
 /** Waits until `page` has had everything it asked the leader for answered, and asked nothing new for half a
- * second: what its page shows has come. A poll, asking again for what was answered during this wait, is not waited
- * on; what was answered before it is asked for anew, so a page re-reading after an action is waited for. The page
- * must be watched (`watchRequests`). */
+ * second, counted from this call at the earliest: what its page shows has come, including what it asks for only
+ * after a delay, as the pipeline editor's preview does. A poll, asking again for what was answered during this wait,
+ * is not waited on; what was answered before it is asked for anew, so a page re-reading after an action is waited
+ * for. The page must be watched (`watchRequests`). */
 export async function settled(page: Page) {
   const s = watched.get(page)!;
+  const called = Date.now();
   // Waiting too long names what is still open, and what was asked last.
   await expect
     .poll(
       () =>
-        (s.open.size === 0 && Date.now() - s.quietSince >= 500) || {
+        (s.open.size === 0 && Date.now() - Math.max(s.quietSince, called) >= 500) || {
           open: [...s.open].map((r) => r.url()),
           latest: s.recent.map((r) => `${Date.now() - r.at}ms ago: ${r.what}`),
         },
