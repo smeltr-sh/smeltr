@@ -961,11 +961,13 @@ fn unfit_at(array: &ArrayRef, node: &Node, to: &Arrow, i: usize, path: &dyn Fn()
             let path = || at(&path(), name);
             match (parent.column_by_name(name), to.data_type()) {
                 (Some(child), to) => unfit_at(child, node, to, i, &path),
-                // Under `each`, a key's value is in its struct's other keys until the file is written (`expanded`).
+                // Under `each`, a key's value is held in its struct's other keys until the file is written
+                // (`expanded`), so it is looked up there.
                 (None, Arrow::Map(entries, _)) => {
                     let keys = parent.column_by_name(OTHER_KEYS)?.as_string::<i32>();
                     let keys = RowKeys::parse(keys.is_valid(i).then(|| keys.value(i))?)?;
-                    // A key that holds null takes the column's default, as a row that lacks it does.
+                    // A key that holds null takes the column's default, as a row that lacks it does, so it is not
+                    // checked.
                     let value =
                         variant::member(keys.get(), name).filter(|v| !matches!(variant::read(*v), Value::Null))?;
                     map_unfit(value, entries, &path)
@@ -1133,7 +1135,7 @@ fn map_value(entries: &Field) -> &Field {
 }
 
 /// Returns why `object`, a row's value as a variant (`map_object`), cannot be held by a map column of `entries`, naming
-/// the value by `path`: it is no object, or a member is one the map's values cannot hold. `None` when it can be held.
+/// the value by `path`: it is no object, or it has a member the map's values cannot hold. `None` when it can be held.
 fn map_unfit(object: Encoded<'_>, entries: &Field, path: &dyn Fn() -> String) -> Option<String> {
     if !variant::is_object(object) {
         let mut doc = Vec::new();
@@ -2716,9 +2718,9 @@ mod tests {
             .collect()
     }
 
-    /// Under `each`, a key's value is in its struct's other keys until the file is written, and a map column of that
-    /// key checks it there: a row whose key is no object is unfit, one that lacks it or holds null is not, and an object
-    /// is written as the map's entries.
+    /// Under `each`, a key's value is in its struct's other keys until the file is written, and a map column for that
+    /// key checks it there: a row whose key is no object is unfit, a row that lacks the key or holds null for it is
+    /// not, and an object is written as the map's entries.
     #[test]
     fn a_map_column_checks_a_key_in_the_other_keys() {
         use arrow_array::cast::AsArray;
