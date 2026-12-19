@@ -616,6 +616,41 @@ test('the Metrics page charts any stored metric, split by a label, as a rate or 
   await shoot(admin, panel, 'metrics-ratio-gauge');
 });
 
+test("a counter's average counts only the time its series existed", async ({ admin, leader }) => {
+  const pointMillis = 10_000;
+  const fromMillis = Date.now() - 90 * pointMillis;
+  // Five a second for ten points, well inside the window.
+  const points = Array.from({ length: 10 }, (_, i) => [fromMillis + (70 + i) * pointMillis, 5]);
+  await admin.route('**/api/series/metrics', (r) =>
+    r.fulfill({
+      json: {
+        metrics: [{ name: 'smeltr_rows_polled_total', counter: true, labels: { group: ['late'] } }],
+      },
+    }),
+  );
+  await admin.route('**/api/series?*', (r) =>
+    r.fulfill({
+      json: {
+        metric: 'smeltr_rows_polled_total',
+        counter: true,
+        draw: 'perSecond',
+        pointMillis,
+        fromMillis,
+        series: [{ name: 'late', values: ['late'], points }],
+      },
+    }),
+  );
+  await goto(
+    admin,
+    leader,
+    '#/status/metrics?metric=smeltr_rows_polled_total&by=group&windowMinutes=15',
+  );
+  const table = admin.getByRole('region', { name: 'Metric' }).getByRole('table');
+  await expect(table.getByRole('row', { name: /^late\s+500\s+5\/s\s+5\/s$/ })).toBeVisible({
+    timeout: 20_000,
+  });
+});
+
 test('a source blocked by rows no route takes says which, since when, why and what to do', async ({
   admin,
   api,

@@ -463,13 +463,17 @@
     all.map((s) => {
       const values = s.points.filter((v): v is number => v !== null);
       const total = totals ? s.total : s.total * pointSeconds;
+      // A counter reports a point every heartbeat while it exists, so its first and last points are when it began and
+      // stopped, and its average leaves out the time it did not exist.
+      const lived =
+        s.points.findLastIndex((v) => v !== null) - s.points.findIndex((v) => v !== null) + 1;
       return {
         name: s.name,
         // A series folded into Other has no slot of its own, so it takes Other's tone.
         tone: toneOf(shown.find((d) => d.name === s.name)?.slot ?? null),
         u: unitOf(metricOf.get(s.name) ?? ''),
         total,
-        average: answer?.counter ? total / Math.max(1, count * pointSeconds) : average(values),
+        average: answer?.counter ? total / Math.max(1, lived * pointSeconds) : average(values),
         highest: values.length
           ? Math.max(...values) / (answer?.counter && totals ? pointSeconds : 1)
           : 0,
