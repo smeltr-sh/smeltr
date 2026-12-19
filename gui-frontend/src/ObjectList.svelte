@@ -157,7 +157,7 @@
       ...columns.map((c) => c.text?.(item) ?? String(c.value(item) ?? '')),
     ];
     if (typeOf) texts.push(label(typeOf(item)));
-    texts.push(folderOf?.(item) ?? '');
+    texts.push(folderIn(item));
     return texts.some((t) => t.toLowerCase().includes(q));
   }
 
