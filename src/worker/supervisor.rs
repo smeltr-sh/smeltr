@@ -23,7 +23,8 @@ use super::enroll::{
 use super::fetch::{fetch_deployed, fetched_reads, hold_running, is_bare_clone, merge_packs};
 use super::report::{
     COUNTERS_BYTES_PER_HEARTBEAT, Owed, PROGRESS_BYTES_PER_HEARTBEAT, Reporting, build_heartbeat_request,
-    record_log_counts, record_memory_gauge, resolve_subject_labels, take_window, warn_if_heartbeat_body_large,
+    record_log_counts, record_memory_gauge, record_resource_metrics, resolve_subject_labels, take_window,
+    warn_if_heartbeat_body_large,
 };
 use super::{EXIT_BUDGET, GRACEFUL_STOP_BUDGET, HARD_STOP_BUDGET, NOTICE_BUDGET, WorkerConfig, stop_before_exit};
 
@@ -841,6 +842,7 @@ impl Supervisor {
         let commit = self.commit.lock().clone();
         let supervising = self.supervising.lock().clone();
         let resources = self.resources.lock().sample();
+        record_resource_metrics(&self.registry, &resources);
         let authority_fingerprints = self.trusting.lock().as_deref().map(fingerprints).unwrap_or_default();
         let about = Reporting {
             worker_id: &self.worker_id,
