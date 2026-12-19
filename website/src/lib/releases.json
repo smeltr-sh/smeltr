@@ -8,9 +8,7 @@
         "items": [
           {
             "text": "Scripts that send `PUT /api/areas/:area/sources`, `PUT /api/areas/:area/routes` or `PUT /api/areas/:area/manifest`: these API paths are gone. Send `PUT /api/areas/:area/sources-and-routes` instead, with any of `sources`, `routes` and `exceptions`, which holds what `manifest` held. It saves them in one commit, and leaves a part you leave out as it is.",
-            "prs": [
-              1580
-            ]
+            "prs": [1580]
           }
         ]
       },
