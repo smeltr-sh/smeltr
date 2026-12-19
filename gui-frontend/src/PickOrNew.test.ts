@@ -90,6 +90,15 @@ it('stays closed after a pick inside a label, which would pass the click on to t
   expect(box.getAttribute('aria-expanded')).toBe('false');
 });
 
+it('keeps Escape to itself while its list is open, even with nothing matching', () => {
+  const box = open({ value: 'a', choices: ['a', 'b'], onpick: () => {} });
+  type(box, 'zz');
+  const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  box.dispatchEvent(escape);
+  flushSync();
+  expect([escape.defaultPrevented, box.getAttribute('aria-expanded')]).toEqual([true, 'false']);
+});
+
 it('puts back its choice when left with text typed', () => {
   const box = open({ value: 'a', choices: ['a', 'b'], onpick: () => {} });
   type(box, 'zz');

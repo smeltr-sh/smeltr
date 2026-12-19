@@ -82,7 +82,7 @@
     } else if (e.key === 'Enter' && shown && picks[active]) {
       e.preventDefault();
       pick(picks[active]);
-    } else if (e.key === 'Escape' && shown) {
+    } else if (e.key === 'Escape' && items && open) {
       e.preventDefault();
       e.stopPropagation();
       open = false;
