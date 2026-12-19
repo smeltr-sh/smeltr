@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Unsent};
+use crate::core::RowMap;
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DestinationConfig, IgzipLevel, Tls};
@@ -708,7 +709,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         let mut full: Vec<Group<P::Item>> = Vec::new();
         // Each route's groups, by part, so neither a batch spanning many routes nor a part per row is searched once
         // per row.
-        let mut by_route: HashMap<String, HashMap<usize, usize>> = HashMap::new();
+        let mut by_route: RowMap<String, RowMap<usize, usize>> = RowMap::default();
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
