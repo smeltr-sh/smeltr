@@ -300,10 +300,7 @@
         {#if i < 0 || href}
           <Collapsible variant="row" fixed>
             {#snippet summary()}{@render cells()}{/snippet}
-            {#snippet actions()}{#if i < 0 || href || !readOnly}{@render menu(
-                  item,
-                  i,
-                )}{/if}{/snippet}
+            {#snippet actions()}{@render menu(item, i)}{/snippet}
           </Collapsible>
         {:else}
           <ValidationItem {id} open={() => void reveal(item)}>
