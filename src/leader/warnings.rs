@@ -1700,12 +1700,12 @@ const MEMORY_BOUND_HEADROOM: f64 = 0.1;
 /// worker that stopped or went silent adds no buckets, so it is judged no more.
 const SUSTAINED_GAP_BUCKETS: usize = 3;
 
-/// The share of its CPU limit at which a worker is raised, held for [`SUSTAINED_FOR`]: a worker that has spent that
+/// The share of its CPU limit at which a worker is reported, held for [`SUSTAINED_FOR`]: a worker that has spent that
 /// long there has no room left for a burst.
 const CPU_HIGH: f64 = 0.9;
 
-/// How much of its CPU limit each worker uses, a counter whose ten-second bucket adds up the share used over it
-/// (`worker::report::record_resource_metrics`).
+/// The counter of how much of its CPU limit each worker uses: a ten-second bucket of it adds up the share used in that
+/// time (`worker::report::record_resource_metrics`).
 const CPU_USAGE_METRIC: &str = "smeltr_worker_cpu_usage_ratio_total";
 
 /// Each series of `metric` over the last [`SUSTAINED_FOR`] before `now_ms`, in ten-second buckets, with its labels. A
@@ -1718,8 +1718,8 @@ fn sustained_series(store: &RegistryStore, metric: &str, now_ms: i64) -> Vec<(Ve
         .collect()
 }
 
-/// The mean of `points`, when they cover all of [`SUSTAINED_FOR`]'s ten-second buckets but at most
-/// [`SUSTAINED_GAP_BUCKETS`]: a reading that has not lasted the whole span is not sustained.
+/// Returns the mean of `points` when at most [`SUSTAINED_GAP_BUCKETS`] of the ten-second buckets of [`SUSTAINED_FOR`]
+/// are missing from them, and `None` otherwise: a reading that has not lasted the whole span is not sustained.
 fn sustained_mean(points: &[(i64, f64)]) -> Option<f64> {
     let buckets = (millis(SUSTAINED_FOR) / Tier::TenSeconds.bucket_ms()) as usize;
     (!points.is_empty() && points.len() + SUSTAINED_GAP_BUCKETS >= buckets)
@@ -1761,8 +1761,8 @@ fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<
         .collect()
 }
 
-/// Every worker that has used at least [`CPU_HIGH`] of its CPU limit, on the mean of the last [`SUSTAINED_FOR`]. Its
-/// work needs more CPU than it has: more workers in its group to share it, or more CPU for this one.
+/// Returns every worker whose mean use of its CPU limit over the last [`SUSTAINED_FOR`] is at least [`CPU_HIGH`]. Such
+/// a worker's work needs more CPU than it has: more workers in its group to share it, or more CPU for this one.
 fn workers_cpu_high(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let bucket_secs = Duration::from_millis(Tier::TenSeconds.bucket_ms().unsigned_abs()).as_secs_f64();
@@ -6638,7 +6638,7 @@ mod tests {
     #[test]
     fn a_worker_near_its_cpu_limit_for_five_minutes_is_raised() {
         let now = 1_000_000_000;
-        // Busy throughout, with the dips a burst leaves behind it.
+        // Busy throughout, with short dips.
         let mut shares = vec![0.95; 30];
         shares[4] = 0.7;
         shares[20] = 0.8;
