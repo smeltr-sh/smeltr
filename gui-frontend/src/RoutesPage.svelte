@@ -217,19 +217,19 @@
     put: putSources,
     validation,
   });
+  /** The sources as the leader last stored them, not as they are on screen. */
+  let savedSources = $derived<SourceDto[]>(
+    sourcesEditor.saved ? JSON.parse(sourcesEditor.saved) : [],
+  );
   /** Each saved stream source's start, by id. A start that differs from it moves the source when deployed. */
   let savedStarts = $derived(
-    new Map(
-      (sourcesEditor.saved ? (JSON.parse(sourcesEditor.saved) as SourceDto[]) : [])
-        .filter(isStream)
-        .map((s) => [s.id, JSON.stringify(s.start ?? null)]),
-    ),
+    new Map(savedSources.filter(isStream).map((s) => [s.id, JSON.stringify(s.start ?? null)])),
   );
   const startMoves = (s: StreamSource): boolean =>
     savedStarts.has(s.id) && savedStarts.get(s.id) !== JSON.stringify(s.start ?? null);
   /** Asks the engine what may follow a dot in a route's expression, over the routes as they are being written. */
   const askAt: AskAt = (at) => (text, dot) =>
-    afterDot({ config: JSON.stringify({ ...loadedConfig, routes }), at, text, dot });
+    afterDot({ config: JSON.stringify({ ...loadedConfig, sources, routes }), at, text, dot });
   const routesEditor = new SectionEditor<RouteDto[]>('routes', {
     get: () => routes,
     set: (value) => (routes = value.map(withRules)),
@@ -286,6 +286,7 @@
     loadedConfig
       ? {
           ...loadedConfig,
+          sources,
           routes,
           exceptions,
         }
@@ -314,7 +315,7 @@
    * other sources stay unsaved. */
   async function addSource(made: SourceDto): Promise<void> {
     const asked = adding;
-    const own = await saveAlone(JSON.parse(sourcesEditor.saved) as SourceDto[], made, putSources);
+    const own = await saveAlone(savedSources, made, putSources);
     if (own === null) return;
     sources.push(made);
     sourcesEditor.settled(own, JSON.stringify(own));
@@ -808,7 +809,7 @@
     <NewSource
       open={adding !== null}
       from={adding?.from}
-      unavailable={sourceIds}
+      unavailable={[...sourceIds, ...savedSources.map((s) => s.id)]}
       {kafka}
       readAt={editors.readAtCommit}
       onsaved={(commit) => (editors.readAtCommit = commit)}
