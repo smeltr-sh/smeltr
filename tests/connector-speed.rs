@@ -1173,7 +1173,9 @@ fn timed(
         counts.refused.is_none() || c.to.2 > c.from.2,
         "{run}: the receiver took every request, so the requests in flight set its speed"
     );
-    Ran::Timed(c.to.0.since(&c.from.0, c.records, c.to.1 - c.from.1, c.warm))
+    // A row's speed is in records read, which json_app's drops leave more than were delivered.
+    let read = (c.records as f64 / counts.kept).round() as u64;
+    Ran::Timed(c.to.0.since(&c.from.0, read, c.to.1 - c.from.1, c.warm))
 }
 
 /// Reads what `decl` seeded and delivers it to a sink on this host. `raw` says each record holds its line in `_raw`.
