@@ -75,7 +75,7 @@
 
   <h2 id="settings">Settings</h2>
   <p>
-    The form on the Sources page asks for the connection first, then the query. Its
+    The add source dialog asks for the connection first, then the query. Its
     <strong>Run</strong> button runs the query on a worker of the group and shows the rows it read,
     so you choose the mode and the fields from the real result. The source also takes the settings
     <a href="/docs/sources#settings">every source</a> takes.
@@ -203,7 +203,7 @@
     <li>
       Once the source is deployed, add a row the query returns. It reaches the destination within
       <code>pollIntervalSecs</code>, plus <code>settleSecs</code> for a datetime position. On the
-      Sources page, the <strong>worker</strong> column names the worker that holds the source.
+      Routes page, the <strong>worker</strong> column names the worker that holds the source.
     </li>
   </ol>
 

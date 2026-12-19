@@ -42,8 +42,8 @@
     source="s3-sqs-source-form"
     height={2600}
     crop={{ x: 608, y: 446, width: 1664, height: 1708 }}
-    alt="The S3 via SQS form on the Sources page: id bucket-logs, its queue URL, framing lines."
-    caption="The same source on the Sources page."
+    alt="The S3 via SQS form in the add source dialog: id bucket-logs, its queue URL, framing lines."
+    caption="The same source in the add source dialog."
   />
 
   <h2 id="before-you-start">Before you start</h2>

@@ -47,8 +47,8 @@
     source="azure-blob-list-source-form"
     height={3000}
     crop={{ x: 608, y: 314, width: 1664, height: 2372 }}
-    alt="The Azure Blob listing form on the Sources page: id container-export, account acmelogs, container logs, prefix app/, after commit move to done/, framing lines."
-    caption="The same source in the Sources page's add dialog, as it is added."
+    alt="The Azure Blob listing form in the add source dialog: id container-export, account acmelogs, container logs, prefix app/, after commit move to done/, framing lines."
+    caption="The same source in the add source dialog, as it is added."
   />
 
   <h2 id="before-you-start">Before you start</h2>
@@ -222,7 +222,7 @@
   <h2 id="verify">Verify</h2>
   <p>
     Upload a blob with a line you can recognize under the prefix, then find that line at the
-    destination once the source has read it, within two poll intervals. On the Sources page, the
+    destination once the source has read it, within two poll intervals. On the Routes page, the
     source's <strong>worker</strong> column names the worker that holds it, and with
     <code>keep</code>
     how many blobs its ledger holds. With

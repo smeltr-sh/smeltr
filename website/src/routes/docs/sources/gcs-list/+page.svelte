@@ -47,8 +47,8 @@
     source="gcs-list-source-form"
     height={2800}
     crop={{ x: 608, y: 282, width: 1664, height: 2236 }}
-    alt="The GCS listing form on the Sources page: id bucket-export, bucket acme-logs, prefix app/, after commit move to done/, framing lines."
-    caption="The same source in the Sources page's add dialog, as it is added."
+    alt="The GCS listing form in the add source dialog: id bucket-export, bucket acme-logs, prefix app/, after commit move to done/, framing lines."
+    caption="The same source in the add source dialog, as it is added."
   />
 
   <h2 id="before-you-start">Before you start</h2>

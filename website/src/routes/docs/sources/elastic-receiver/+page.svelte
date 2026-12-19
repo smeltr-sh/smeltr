@@ -108,8 +108,8 @@ setup.ilm.enabled: false`;
     source="elastic-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
-    alt="The Elasticsearch receiver form on the Sources page: id beats, port 9200, no tokens yet."
-    caption="The same source in the Sources page's add dialog, before you add its token and certificate."
+    alt="The Elasticsearch receiver form in the add source dialog: id beats, port 9200, no tokens yet."
+    caption="The same source in the add source dialog, before you add its token and certificate."
   />
   <p>
     Filebeat sends to it with an <code>output.elasticsearch</code> block like this, where
