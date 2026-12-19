@@ -17,6 +17,7 @@ import {
   withPipeline,
   trail,
   type Route,
+  editorForHeld,
 } from './nav';
 import { load, signedOut } from './session';
 
@@ -551,6 +552,13 @@ describe('editorFor', () => {
 
   it('has no page for a file it does not know', () => {
     expect(editorFor('groups/west/lookups/geoip.mmdb')).toBeNull();
+  });
+});
+
+describe('editorForHeld', () => {
+  it('opens the Routes page for each of its files', () => {
+    for (const file of ['sources', 'routes', 'exceptions'])
+      expect(editorForHeld(file)).toBe('#/build/routes');
   });
 });
 

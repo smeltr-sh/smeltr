@@ -521,10 +521,14 @@
 
   /** Sets the page's sources or routes, as `file` says, to the items in `text`, then saves the whole page in one commit. */
   async function saveFromJson(file: 'sources' | 'routes', text: string) {
-    const res = await saveArrayFromJson<unknown>(text, file, (items) => {
+    const res = await saveArrayFromJson<unknown>(text, file, async (items) => {
+      const before = [sources, routes] as const;
       if (file === 'sources') sources = items as SourceDto[];
       else routes = (items as RouteDto[]).map(withRules);
-      return editors.save();
+      const saved = await editors.save();
+      // The leader refused the save, so the page goes back to what it was: the refused items may break it when drawn.
+      if (!saved) [sources, routes] = before;
+      return saved;
     });
     if (res.ok) {
       // The JSON is now the whole truth: a destination left unwired on a card is not in it.
