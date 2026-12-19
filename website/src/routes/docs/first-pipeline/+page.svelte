@@ -117,11 +117,6 @@ PY`;
       </tbody>
     </table>
   </div>
-  <p>
-    Smeltr saves the source when you add it. On that first save, name the branch
-    <code>tutorial-first-pipeline</code> and choose <strong>Edit on this branch</strong>. Smeltr
-    saves your edits there until you deploy them to <code>main</code>.
-  </p>
 
   <h2 id="route">3. Start a route</h2>
   <p>
@@ -147,7 +142,10 @@ PY`;
   </p>
   <p>
     Choose <strong>Save or download</strong> → <strong>Save input as sample</strong>. Name the
-    sample <code>Tutorial Kafka input</code> and choose <strong>Save sample</strong>.
+    sample <code>Tutorial Kafka input</code> and choose <strong>Save sample</strong>. On that first
+    save, name the branch <code>tutorial-first-pipeline</code> and choose
+    <strong>Edit on this branch</strong>. Smeltr saves your edits there until you deploy them to
+    <code>main</code>.
   </p>
 
   <h2 id="transform">5. Transform the records</h2>
