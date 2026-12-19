@@ -5934,7 +5934,7 @@ test("A10: a row dragged onto a band is filed there, and shared/'s bands take no
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => folderOf('sources', 'm-syd')).toBe('emea');
 
-  // Pipelines in west: a shared/ band is no place to drop, and a drop on west's own band saves at once.
+  // Pipelines in west: a shared/ band is no place to drop.
   await goto(admin, leader, '#/build/pipelines');
   await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
   await admin.reload();
@@ -5942,10 +5942,11 @@ test("A10: a row dragged onto a band is filed there, and shared/'s bands take no
   await expect(admin.locator('.band.drop-here')).toHaveCount(0);
   await admin.mouse.up();
   await expect(admin.locator('span.band')).toHaveText(['net 1', 'no folder 1', 'shared/cleanup 1']);
-  await carry('dns', /^net \d+$/);
+  // A drop on "no folder" takes fw out of its folder, saved at once.
+  await carry('fw', /^no folder \d+$/);
   await admin.mouse.up();
-  await expect(admin.locator('span.band')).toHaveText(['net 2', 'shared/cleanup 1']);
-  await expect.poll(() => folderOf('pipelines', 'dns', 'west')).toBe('net');
+  await expect(admin.locator('span.band')).toHaveText(['no folder 2', 'shared/cleanup 1']);
+  await expect.poll(() => folderOf('pipelines', 'fw', 'west')).toBeUndefined();
 });
 
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
