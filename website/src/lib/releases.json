@@ -37,11 +37,11 @@
           },
           {
             "text": "The Pipelines page now lists pipelines as the Routes and Destinations pages do, with a search. A `shared/` pipeline's name opens it in `shared/`. Before, the list had no search.",
-            "prs": [1595]
+            "prs": [1595, 1596]
           },
           {
             "text": "You can now file sources, pipelines and destinations under folders, from Folder… in a row's ⋯ menu. A list shows a band for each folder, in order of name. Fold a band to hide its rows. In a worker group, `shared/`'s rows are in bands of their own, named `shared/` and `shared/` followed by the folder. A folder change on the Routes or Destinations page waits for Save, as every other edit there does. On the Pipelines page it is saved at once.",
-            "prs": []
+            "prs": [1596]
           }
         ]
       },
