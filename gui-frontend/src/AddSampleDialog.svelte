@@ -185,8 +185,8 @@
     void kafkaFacts().then((k) => (kafka = k));
   }
 
-  /** A source made for the sample, saved with this scope's own as the Sources page would, and picked. A refusal is
-   * the source dialog's error bar's to say, and the dialog stays open. */
+  /** A source made for the sample, saved with this scope's own as the Routes page saves one it adds, and picked. A
+   * refusal is the source dialog's error bar's to say, and the dialog stays open. */
   async function addSource(made: SourceDto) {
     if (own === null) return;
     const all = [...own, made];

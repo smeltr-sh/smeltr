@@ -1,6 +1,6 @@
 <!--
-  One source's form, by its type: every field it takes but its id. The Sources page draws it in each row and in its
-  add dialog.
+  One source's form, by its type: every field it takes but its id. The Routes page draws it in each source's settings
+  and in its add source dialog.
 -->
 <script lang="ts">
   import Advanced from './Advanced.svelte';
