@@ -739,11 +739,17 @@ test('a source renamed keeps its routes, and a source removed takes its routes',
   await id.press('Tab');
   await expect(admin.locator('#route-card-metrics-a')).toContainText('p \u2192 es-a');
   await expect(admin.locator('#route-card-m1')).toHaveCount(0);
+  // Each save leaves the routes naming only sources that exist, so no error is left on the page.
+  const save = async () => {
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+    await expect(admin.getByRole('alert')).toHaveCount(0);
+  };
+  await save();
 
   await openRowMenu(admin, 'More actions for m2');
   await admin.getByRole('button', { name: 'Remove', exact: true }).click();
-  await admin.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+  await save();
   const { config } = await api.get(`/api/areas/shared${ON}`);
   expect(config.sources.map((s: { id: string }) => s.id)).toEqual(['metrics-a']);
   expect(config.routes).toEqual([expect.objectContaining({ id: 'r1', source: 'metrics-a' })]);
