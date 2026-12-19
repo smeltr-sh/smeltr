@@ -536,14 +536,14 @@
     "name": "smeltr_worker_memory_limit_bytes",
     "kind": "gauge",
     "labels": [],
-    "what": "The memory the worker may use: its container's memory limit, or its machine's total when it has none."
+    "what": "The memory the worker may use: its container's memory limit, or its machine's total when it has none. Absent when neither could be read."
   },
   {
     "group": "Worker",
     "name": "smeltr_worker_memory_usage",
     "kind": "gauge",
     "labels": [],
-    "what": "The fraction of its memory limit the worker holds, from 0 to 1. Absent when the worker has no readable limit."
+    "what": "The fraction of its memory limit the worker holds, from 0 to 1. Absent when its memory limit could not be read."
   },
   {
     "group": "Worker",
