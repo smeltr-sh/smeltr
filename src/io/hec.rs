@@ -21,7 +21,7 @@ pub(crate) const HEALTH_PATH: &str = "/services/collector/health";
 /// What an event is filed under, each by the `__source` field it is read as: `SourceRecord::headers` carries them.
 /// `host`, `source`, `sourcetype` and `index` are text; `time` is microseconds since the epoch as decimal text; and
 /// `fields` is in `core::variant`'s encoding.
-pub(crate) type Filed = Vec<(String, Vec<u8>)>;
+pub(crate) type Filed = Vec<(&'static str, Vec<u8>)>;
 
 /// Appends `under` to `filed`, which holds one entry for each row. When the previous row's `Filed` equals `under`, the
 /// new entry shares it, so rows filed alike share one `Filed`.
@@ -62,19 +62,24 @@ const FILED_AS: [(&str, &str, DataType); 13] = [
 /// is filed under, null in a row filed under no such key.
 pub(crate) fn with_filed(mut chunk: RecordChunk, filed: &[Arc<Filed>]) -> RecordChunk {
     fn at<'a>(filed: &'a Filed, key: &str) -> Option<&'a [u8]> {
-        filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+        filed.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice())
     }
+    // Rows filed alike share one `Filed`, so each run of them is read once.
+    let runs = filed.chunk_by(Arc::ptr_eq);
     for (key, name, data_type) in &FILED_AS {
-        if !filed.iter().any(|f| at(f, key).is_some()) {
+        if !runs.clone().any(|run| at(&run[0], key).is_some()) {
             continue;
         }
-        let values = filed.iter().map(|under| match (at(under, key), data_type) {
-            (None, _) => Meta::Null,
-            (Some(time), DataType::DateTime) => {
-                (std::str::from_utf8(time).ok().and_then(|t| t.parse().ok())).map_or(Meta::Null, Meta::Time)
-            }
-            (Some(object), DataType::Variant) => Meta::Variant(object, false),
-            (Some(text), _) => Meta::Str(text),
+        let values = runs.clone().flat_map(|run| {
+            let value = match (at(&run[0], key), data_type) {
+                (None, _) => Meta::Null,
+                (Some(time), DataType::DateTime) => {
+                    (std::str::from_utf8(time).ok().and_then(|t| t.parse().ok())).map_or(Meta::Null, Meta::Time)
+                }
+                (Some(object), DataType::Variant) => Meta::Variant(object, false),
+                (Some(text), _) => Meta::Str(text),
+            };
+            std::iter::repeat_n(value, run.len())
         });
         chunk = chunk.with_source(SourceColumn::of(name, data_type.clone(), values));
     }
@@ -118,7 +123,7 @@ impl Invalid {
 /// The payloads framed from an event endpoint's body when it was read, and what each is filed under.
 pub(crate) struct Events {
     framed: Framed,
-    filed: Vec<Filed>,
+    filed: Vec<Arc<Filed>>,
 }
 
 impl Events {
@@ -141,20 +146,20 @@ impl Events {
     }
 
     /// The payloads framed, and what each is filed under, in order.
-    pub(super) fn into_parts(self) -> (Framed, Vec<Filed>) {
+    pub(super) fn into_parts(self) -> (Framed, Vec<Arc<Filed>>) {
         (self.framed, self.filed)
     }
 }
 
 /// Frames into `out` the payloads of the envelopes `text` holds, and answers what each is filed under, or why HEC
 /// refuses the first it cannot take.
-fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Filed>, Invalid> {
+fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Arc<Filed>>, Invalid> {
     let mut r = Reader::of_str(text);
-    let mut filed = Vec::new();
+    let mut filed: Vec<Arc<Filed>> = Vec::new();
     while let Some(envelope) = cut(&mut r, filed.len()) {
         let (record, under) = envelope?;
         out.push(&record);
-        filed.push(under);
+        file_under(&mut filed, under);
     }
     Ok(filed)
 }
@@ -226,17 +231,17 @@ fn envelope<'d>(r: &mut Reader<'d>, n: usize) -> Result<Envelope<'d>, Invalid> {
             None | Some(Ok(Next::Null)) => {}
             Some(Ok(value @ (Next::Str(_) | Next::Number(_)))) => {
                 let text = super::splunk::text(value).ok_or_else(|| Invalid::format(n))?;
-                filed.push((key.to_string(), text.into_bytes()));
+                filed.push((key, text.into_bytes()));
             }
             Some(_) => return Err(Invalid::format(n)),
         }
     }
     if let Some(time) = time.filter(|t| *t != "null") {
         let micros = epoch_micros(time).ok_or_else(|| Invalid::format(n))?;
-        filed.push((TIME.to_string(), micros.to_string().into_bytes()));
+        filed.push((TIME, micros.to_string().into_bytes()));
     }
     match fields {
-        Some(fields) if fields[0] == crate::core::variant::OBJECT => filed.push((FIELDS.to_string(), fields)),
+        Some(fields) if fields[0] == crate::core::variant::OBJECT => filed.push((FIELDS, fields)),
         Some(fields) if fields[0] != crate::core::variant::NULL => {
             return Err(Invalid::at(15, "Error in handling indexed fields", n));
         }
@@ -267,11 +272,11 @@ fn epoch_micros(time: &str) -> Option<i64> {
 pub(crate) fn raw_filed(query: &HashMap<String, String>) -> Filed {
     let mut filed: Filed = NAMED
         .into_iter()
-        .filter_map(|key| Some((key.to_string(), query.get(key)?.clone().into_bytes())))
+        .filter_map(|key| Some((key, query.get(key)?.clone().into_bytes())))
         .filter(|(_, value)| !value.is_empty())
         .collect();
     if let Some(micros) = query.get(TIME).and_then(|t| epoch_micros(t)) {
-        filed.push((TIME.to_string(), micros.to_string().into_bytes()));
+        filed.push((TIME, micros.to_string().into_bytes()));
     }
     filed
 }
@@ -444,7 +449,7 @@ mod tests {
     /// get a `Filed` of their own.
     #[test]
     fn a_row_filed_as_the_previous_shares_its_filed() {
-        let under = |host: &str| vec![("host".to_string(), host.as_bytes().to_vec())];
+        let under = |host: &str| vec![("host", host.as_bytes().to_vec())];
         let mut filed = Vec::new();
         file_under(&mut filed, under("a"));
         file_under(&mut filed, under("a"));
@@ -460,15 +465,63 @@ mod tests {
         assert_eq!(*filed[2], under("b"), "a changed row holds what it was filed under");
     }
 
+    /// Events filed alike share what they are filed under; an event filed otherwise has its own.
+    #[test]
+    fn events_filed_alike_share_what_they_are_filed_under() {
+        let body = br#"{"event":"a","host":"h"}{"event":"b","host":"h"}{"event":"c","host":"h","time":1}"#;
+        let (_, filed) = Events::new(body.to_vec()).ok().unwrap().into_parts();
+        let [a, also, c] = &filed[..] else {
+            panic!("three events")
+        };
+        assert!(Arc::ptr_eq(a, also));
+        assert!(!Arc::ptr_eq(also, c));
+    }
+
+    /// Each row's `__source` values are what it is filed under, whether or not a run of rows filed alike shares one
+    /// `Filed`.
+    #[test]
+    fn each_row_is_filed_under_its_own_in_runs_or_not() {
+        let (a, b) = (
+            Arc::new(vec![("host", b"a".to_vec())]),
+            Arc::new(vec![("source", b"s".to_vec())]),
+        );
+        let filed = [
+            a.clone(),
+            a.clone(),
+            b,
+            a.clone(),
+            Arc::new(vec![("host", b"a".to_vec())]),
+        ];
+        let mut builder = crate::io::RecordChunkBuilder::new(&[], 0);
+        filed.iter().for_each(|_| builder.push(&[b"r"], &[]));
+        let chunk = with_filed(builder.into_chunk(), &filed);
+        let values = |name| {
+            let column = &chunk.source_column(name).unwrap().column;
+            (0..filed.len())
+                .map(|row| column.bytes_at(row).map(<[u8]>::to_vec))
+                .collect::<Vec<_>>()
+        };
+        let (host, source) = (Some(b"a".to_vec()), Some(b"s".to_vec()));
+        assert_eq!(
+            values("__source.host"),
+            [host.clone(), host.clone(), None, host.clone(), host]
+        );
+        assert_eq!(values("__source.source"), [None, None, source, None, None]);
+    }
+
     fn all(body: &str) -> Result<Vec<(String, Filed)>, Invalid> {
         let (framed, filed) = Events::new(body.as_bytes().to_vec())?.into_parts();
-        Ok(framed.strings().into_iter().zip(filed).collect())
+        Ok(framed
+            .strings()
+            .into_iter()
+            .zip(filed.iter().map(|f| Filed::clone(f)))
+            .collect())
     }
 
     fn text(filed: &Filed, key: &str) -> Option<String> {
         filed
             .iter()
-            .find(|(k, _)| k == key)
+            .find(|(k, _)| *k == key)
             .map(|(_, v)| String::from_utf8(v.clone()).unwrap())
     }
 
@@ -496,7 +549,7 @@ mod tests {
     #[test]
     fn indexed_fields_are_carried_as_a_variant() {
         let read = all(r#"{"event":"e","fields":{"env":"prod","tags":["a","b"]}}"#).unwrap();
-        let (_, encoded) = read[0].1.iter().find(|(k, _)| k == FIELDS).unwrap();
+        let (_, encoded) = read[0].1.iter().find(|(k, _)| *k == FIELDS).unwrap();
         let env = crate::core::variant::member(crate::core::variant::Encoded::check(encoded), "env").unwrap();
         assert!(matches!(
             crate::core::variant::read(env),
@@ -645,8 +698,8 @@ mod tests {
         assert_eq!(
             raw_filed(&query),
             vec![
-                ("sourcetype".to_string(), b"syslog".to_vec()),
-                ("time".to_string(), b"1700000000000000".to_vec())
+                ("sourcetype", b"syslog".to_vec()),
+                ("time", b"1700000000000000".to_vec())
             ]
         );
     }

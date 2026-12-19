@@ -182,9 +182,9 @@ impl Action {
     /// The document it takes, and what that is filed under.
     fn taken(self) -> Option<(Range<usize>, Filed)> {
         let document = self.document.clone().filter(|_| self.takes())?;
-        let mut filed = vec![(INDEX.to_string(), self.index.into_bytes())];
-        filed.extend(self.id.map(|id| (ID.to_string(), id.into_bytes())));
-        filed.extend(self.pipeline.map(|p| (PIPELINE.to_string(), p.into_bytes())));
+        let mut filed = vec![(INDEX, self.index.into_bytes())];
+        filed.extend(self.id.map(|id| (ID, id.into_bytes())));
+        filed.extend(self.pipeline.map(|p| (PIPELINE, p.into_bytes())));
         Some((document, filed))
     }
 
@@ -316,9 +316,6 @@ struct Meta {
 /// An action line's action and the metadata it names, or why the request is refused at line `n`.
 fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let not_json = || Invalid::malformed(n, "expected a JSON object");
-    if !is_json(line) {
-        return Err(not_json());
-    }
     let mut r = Reader::new(line).map_err(|_| not_json())?;
     if r.value().map_err(|_| not_json())? != Next::Object {
         return Err(not_json());
@@ -327,7 +324,10 @@ fn action(line: &[u8], n: usize) -> Result<(&'static str, Meta), Invalid> {
     let name = r.key().map_err(|_| not_json())?.ok_or_else(one)?;
     let meta = r.raw().map_err(|_| not_json())?;
     if r.key().map_err(|_| not_json())?.is_some() {
-        return Err(one());
+        return Err(if is_json(line) { one() } else { not_json() });
+    }
+    if !r.end() {
+        return Err(not_json());
     }
     let name = ["index", "create", "update", "delete"]
         .into_iter()
@@ -438,11 +438,8 @@ mod tests {
             .collect()
     }
 
-    fn filed(pairs: &[(&str, &str)]) -> Filed {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-            .collect()
+    fn filed(pairs: &[(&'static str, &str)]) -> Filed {
+        pairs.iter().map(|(k, v)| (*k, v.as_bytes().to_vec())).collect()
     }
 
     fn items(answer: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
