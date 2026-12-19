@@ -2953,7 +2953,7 @@ test('A6: a sample locked as a test passes, and a save that breaks it is allowed
   // The Pipelines list counts it too, and its count opens the Tests tab narrowed to the pipeline's tests.
   await goto(admin, leader, '#/build/pipelines');
   await admin
-    .getByRole('row', { name: /orders/ })
+    .locator('.row', { hasText: 'orders' })
     .getByRole('link', { name: /1 test/ })
     .click();
   await expect(admin).toHaveURL(/#\/build\/tests\?only=/);
@@ -5717,6 +5717,80 @@ test('A10: the Sources page shows the type column and the type chips with one ty
   await expect(admin.getByRole('button', { name: /^own-logs\b/ })).toContainText('smeltr logs');
   await expect(admin.getByRole('button', { name: 'type', exact: true })).toBeVisible();
   await expect(admin.getByRole('group', { name: 'Type' })).toBeVisible();
+});
+
+// A10, the Pipelines list: the same list as the Routes and Destinations pages, whose row opens the pipeline's editor.
+test("A10: the Pipelines list finds a pipeline by name, marks shared/'s, and opens each from its name", async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.put(`/api/areas/shared/pipelines/common${ON}`, {
+    id: 'common',
+    name: 'Common',
+    steps: [],
+  });
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  for (const [id, name] of [
+    ['fw', 'Firewall'],
+    ['dns', 'DNS'],
+  ])
+    await api.put(`/api/areas/west/pipelines/${id}${ON}`, { id, name, steps: [] });
+  await goto(admin, leader, '#/build/pipelines');
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await admin.reload();
+
+  // shared/'s pipeline is listed among west's, with the dot, and its menu sends it to shared/.
+  await expect(admin.locator('.row', { hasText: 'Common' }).locator('.shared-dot')).toBeVisible();
+  await openRowMenu(admin, 'More actions for Common');
+  await expect(admin.getByRole('button', { name: 'Edit in shared/', exact: true })).toBeVisible();
+  await admin.keyboard.press('Escape');
+
+  await admin.getByRole('searchbox', { name: 'Search pipelines' }).fill('fire');
+  await expect(admin.getByRole('link', { name: 'DNS', exact: true })).toHaveCount(0);
+  await admin.getByRole('link', { name: 'Firewall', exact: true }).click();
+  await expect(admin).toHaveURL(/#\/build\/pipelines\/fw$/);
+
+  // shared/'s pipeline's name opens it in shared/, where it is edited.
+  await goto(admin, leader, '#/build/pipelines');
+  await admin.getByRole('link', { name: 'Common', exact: true }).click();
+  await expect(admin).toHaveURL(/#\/build\/pipelines\/common$/);
+  expect(await admin.evaluate(() => localStorage.getItem('smeltr-scope'))).toBe('shared');
+});
+
+// A10, the Pipelines list for a person who cannot edit: the editor has no Export, so the list's menu stays to offer it.
+test('A10: a viewer exports a pipeline from the Pipelines list, and is offered nothing else there', async ({
+  api,
+  leader,
+  browser,
+}) => {
+  await api.put('/api/areas/shared/pipelines/tidy?branch=arrive', {
+    id: 'tidy',
+    name: 'tidy',
+    steps: [],
+  });
+  await api.openChange('arrive', 'Add tidy');
+  await api.deploy('arrive');
+  await api.put('/api/roles/smeltr-readers', { areas: { shared: 'viewer' } });
+  const made = await api.post('/api/accounts', {
+    authSource: 'local',
+    username: 'vera',
+    displayName: 'Vera Viewer',
+    roles: ['smeltr-readers'],
+  });
+  const first = await signedIn(leader, 'vera', made.temporaryPassword);
+  await first.put('/api/auth/password', { username: 'vera', newPassword: 'vera-chosen-password' });
+  await first.ctx.dispose();
+
+  const viewer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+  await viewer.addInitScript(() => localStorage.setItem('smeltr-scope', 'shared'));
+  await viewer.goto(leader.url);
+  await signInThroughGui(viewer, 'vera', 'vera-chosen-password');
+  await goto(viewer, leader, '#/build/pipelines');
+  await openRowMenu(viewer, 'More actions for tidy');
+  await expect(viewer.getByRole('button', { name: 'Export', exact: true })).toBeVisible();
+  await expect(viewer.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+  await expect(viewer.getByRole('link', { name: '+ Add pipeline' })).toHaveCount(0);
 });
 
 // A10, a logs source's level. Trace would feed its own reading back into it, so the form never offers it, and a
