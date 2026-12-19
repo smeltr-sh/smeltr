@@ -347,7 +347,10 @@
   }
 
   /** The pipeline editor, making a pipeline for `route`, and back to it. */
-  function newPipeline(route: RouteDto) {
+  async function newPipeline(route: RouteDto) {
+    // A capture reads only the saved sources, so a source not saved yet is saved first.
+    const unsaved = own(route.source) && !savedSources.some((s) => s.id === route.source);
+    if (unsaved && !(await save())) return;
     const making = { source: route.source, condition: route.condition ?? undefined, group };
     location.hash = newPipelineHash(making, routeBackHash(route.id, back, group));
   }
