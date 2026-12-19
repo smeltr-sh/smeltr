@@ -180,6 +180,8 @@ pub struct Chunk {
     /// The record's variants as their own bytes, beside the strings `batch` holds for them, for a table that holds
     /// them as a variant.
     variants: Option<RecordBatch>,
+    /// `batch` and `variants` as struct columns, for a walk of one row from the root (`Schema::unfit`).
+    root: (ArrayRef, Option<ArrayRef>),
     /// Why each row that does not fit the record is refused, by its place in the chunk, ascending.
     unfit: Vec<(u32, String)>,
     /// Each row's own bytes of the chunk, for an object's size.
@@ -371,11 +373,10 @@ impl Schema {
     /// Why `columns`' row cannot be written, when a value of it is one a column its table holds narrower cannot hold.
     pub(crate) fn unfit(&self, columns: &Columns) -> Option<String> {
         let written = self.written.as_ref().filter(|_| self.narrowed)?;
-        let root: ArrayRef = Arc::new(StructArray::from(columns.chunk.batch.clone()));
-        let variants = (columns.chunk.variants.clone()).map(|v| Arc::new(StructArray::from(v)) as ArrayRef);
+        let (root, variants) = &columns.chunk.root;
         let to = Arrow::Struct(written.fields().clone());
         unfit_at(
-            &root,
+            root,
             variants.as_ref(),
             &self.own,
             &to,
@@ -455,7 +456,9 @@ impl Chunk {
             add_sizes(column, &mut sizes);
         }
         let bytes = batch.get_array_memory_size() + variants.as_ref().map_or(0, |v| v.get_array_memory_size());
+        let array = |b: &RecordBatch| Arc::new(StructArray::from(b.clone())) as ArrayRef;
         Chunk {
+            root: (array(&batch), variants.as_ref().map(array)),
             batch,
             variants,
             unfit,
