@@ -6514,6 +6514,7 @@ dependencies = [
  "curl",
  "encoding_rs",
  "flate2",
+ "foldhash",
  "futures-util",
  "gix",
  "gix-pack",
