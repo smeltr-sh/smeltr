@@ -28,7 +28,7 @@ import {
   workerRow,
   workerRowOf,
 } from './admin';
-import { conversationLink, openAgent, pickModel } from './agent';
+import { conversationLink, openAgent, openConversation, pickModel } from './agent';
 import { avro, avroFile, type FakeS3 } from '../buckets';
 import {
   acmeNewRoot,
@@ -3529,9 +3529,8 @@ const askAgent: Move = {
     await openAgent(page);
     const going = world.conversations.length > 0 && rng.chance(2);
     const title = going ? rng.pick(world.conversations) : `Question ${world.made++}`;
-    await (
-      going ? conversationLink(page, title) : page.getByRole('link', { name: 'New conversation' })
-    ).click();
+    if (going) await openConversation(page, title);
+    else await page.getByRole('link', { name: 'New conversation' }).click();
     const answer = `Answer ${world.made++}`;
     model.answer([request('GET', '/api/me/agent-permissions')], [say(answer)]);
     const picked = rng.chance(2) ? await pickModel(page, rng) : null;
@@ -3594,7 +3593,7 @@ const restartConversation: Move = {
     const { page, model, rng, world } = j;
     const title = rng.pick(world.conversations.filter((t) => !world.restarted.includes(t)));
     await openAgent(page);
-    await conversationLink(page, title).click();
+    await openConversation(page, title);
     // The conversation, once read, lays its composer out anew, and the gauge with it.
     await settled(page);
     const summarize = rng.chance(2);
@@ -3629,7 +3628,7 @@ const deleteConversation: Move = {
     const { page, rng, world } = j;
     const title = rng.pick(world.conversations);
     await openAgent(page);
-    await conversationLink(page, title).click();
+    await openConversation(page, title);
     await page.getByRole('button', { name: 'Delete conversation' }).click();
     await page
       .getByRole('dialog', { name: 'delete conversation' })
