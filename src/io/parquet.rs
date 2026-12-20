@@ -1433,16 +1433,25 @@ impl Sink {
     }
 }
 
+/// A leaf column that carries a bloom filter.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BloomFilter {
+    /// The column, by its names in the written file.
+    pub(crate) path: Vec<String>,
+    /// The filter's false-positive probability.
+    pub(crate) fpp: f64,
+    /// The most distinct values the filter is sized for, before the parquet crate folds it smaller to fit the values
+    /// written.
+    pub(crate) ndv: u64,
+}
+
 /// How a file's bytes are written: what a destination's config asks, or a table's own properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteOptions {
     pub(crate) codec: Compression,
     /// The level the table asks of the codec, which wins over the codec's own; ignored when outside the codec's range.
     pub(crate) level: Option<i32>,
-    /// Leaf columns, by their names in the written file, that carry a bloom filter, each with its false-positive
-    /// probability and the most distinct values its filter is sized for, before the parquet crate folds it smaller to fit
-    /// the values written.
-    pub(crate) bloom_filters: Vec<(Vec<String>, f64, u64)>,
+    pub(crate) bloom_filters: Vec<BloomFilter>,
     /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
     pub(crate) statistics_length: Option<usize>,
 }
@@ -1481,12 +1490,12 @@ impl WriteOptions {
             .set_max_row_group_row_count(None)
             .set_max_row_group_bytes(None)
             .set_statistics_truncate_length(self.statistics_length);
-        for (path, fpp, ndv) in &self.bloom_filters {
-            let column = ColumnPath::new(path.clone());
+        for filter in &self.bloom_filters {
+            let column = ColumnPath::new(filter.path.clone());
             props = props
                 .set_column_bloom_filter_enabled(column.clone(), true)
-                .set_column_bloom_filter_fpp(column.clone(), *fpp)
-                .set_column_bloom_filter_max_ndv(column, *ndv);
+                .set_column_bloom_filter_fpp(column.clone(), filter.fpp)
+                .set_column_bloom_filter_max_ndv(column, filter.ndv);
         }
         props.build()
     }
@@ -2427,7 +2436,13 @@ mod tests {
         let options = WriteOptions {
             codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
             level: Some(9),
-            bloom_filters: vec![(vec!["_raw".into()], 0.05, 1000), (vec!["nowhere".into()], 0.05, 1000)],
+            bloom_filters: ["_raw", "nowhere"]
+                .map(|name| BloomFilter {
+                    path: vec![name.into()],
+                    fpp: 0.05,
+                    ndv: 1000,
+                })
+                .into(),
             statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
         };
         let mut w = FileWriter::open(&schema, &options);
@@ -2451,7 +2466,11 @@ mod tests {
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let filter_bytes = |ndv| {
             let mut options: WriteOptions = Compression::None.into();
-            options.bloom_filters = vec![(vec!["_raw".into()], 0.01, ndv)];
+            options.bloom_filters = vec![BloomFilter {
+                path: vec!["_raw".into()],
+                fpp: 0.01,
+                ndv,
+            }];
             let mut w = FileWriter::open(&schema, &options);
             w.write(&rows(&schema, &texts));
             let (bytes, metadata) = w.finish();
