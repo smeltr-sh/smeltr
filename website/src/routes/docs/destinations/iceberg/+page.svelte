@@ -76,8 +76,8 @@
     </li>
     <li>
       A table that exists is of
-      <a href="https://iceberg.apache.org/spec/#format-versioning">format version</a> 2 or 3 and not encrypted.
-      A table the destination creates is of format version 2, and sets
+      <a href="https://iceberg.apache.org/spec/#format-versioning">format version</a> 2 or 3 and not
+      encrypted. A table the destination creates is of format version 2, and sets
       <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code>.
     </li>
     <li>
@@ -282,17 +282,22 @@
     After each commit, the destination expires snapshots as the table's
     <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> says,
     by default those older than 5 days. It waits until a snapshot is an hour past its age, then
-    expires all the snapshots that are due in one commit. When <code>main</code> is the table's only branch or tag,
-    and every snapshot is in <code>main</code>'s history, it also deletes the data files, manifests
-    and manifest lists only those snapshots used. A table that sets <code>gc.enabled</code> to
+    expires all the snapshots that are due in one commit. When <code>main</code> is the table's only
+    branch or tag, and every snapshot is in <code>main</code>'s history, it also deletes the data
+    files, manifests and manifest lists only those snapshots used. A table that sets
+    <code>gc.enabled</code>
+    to
     <code>false</code> keeps every snapshot. Turn <code>maintainTable</code> off when another tool maintains
     the table. The destination then expires no snapshots.
   </p>
   <p>
-    Every commit, including an expiry, leaves the table's previous metadata file in storage. The table's
+    Every commit, including an expiry, leaves the table's previous metadata file in storage. The
+    table's
     <code>write.metadata.delete-after-commit.enabled</code> and
     <code>write.metadata.previous-versions-max</code>
-    <a href="https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties">properties</a>
+    <a href="https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties"
+      >properties</a
+    >
     ask the catalog to delete the old ones.
   </p>
   <p>
@@ -399,8 +404,10 @@
       location, and read, write and delete objects under its metadata location.
     </dd>
     <dt>
-      <strong>the table's old metadata files stay in storage, as it does not set
-        write.metadata.delete-after-commit.enabled to true</strong>
+      <strong
+        >the table's old metadata files stay in storage, as it does not set
+        write.metadata.delete-after-commit.enabled to true</strong
+      >
     </dt>
     <dd>
       Set the table's <code>write.metadata.delete-after-commit.enabled</code> to <code>true</code>,
