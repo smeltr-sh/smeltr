@@ -156,11 +156,12 @@
     });
   }
 
-  /** The page the person is on, which tells the agent what "this" means. */
-  function here(): AgentPage {
-    const crumbs = trail(parseRoute(location.hash));
+  /** The page the person is on, which tells the agent what "this" means. None from the Agent page, which holds nothing "this" could mean. */
+  function here(): AgentPage | undefined {
+    const route = parseRoute(location.hash);
+    if (route.tab === 'me' && route.page === 'agent') return undefined;
     return {
-      trail: crumbs.map((c) => c.label),
+      trail: trail(route).map((c) => c.label),
       hash: location.hash,
       area: currentScope(),
       branch: currentBranch(),

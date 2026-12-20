@@ -1004,7 +1004,6 @@ mod tests {
         assert!(!run.as_ref().unwrap().running);
     }
 
-    /// A search answers with its newest hits and how many there are, and `skip` reads the ones before them.
     #[test]
     fn a_message_says_the_page_it_was_sent_from_first_and_the_page_is_shown_by_its_trail() {
         let message: Message = serde_json::from_value(json!({
@@ -1028,6 +1027,7 @@ mod tests {
         assert_eq!(unplaced.asked("Hi".to_string()), [Said::Text("Hi".to_string())]);
     }
 
+    /// A search answers with its newest hits and how many there are, and `skip` reads the ones before them.
     #[test]
     fn a_search_is_read_a_page_of_hits_at_a_time() {
         let turns: Vec<String> = (0..SEARCH_HITS + 5)

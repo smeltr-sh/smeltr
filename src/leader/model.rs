@@ -203,7 +203,6 @@ pub enum Said {
 
 /// The page a person was on when they said something, which tells what "this" means.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Page {
     /// The page's breadcrumb labels, outermost first.
     pub(crate) trail: Vec<String>,

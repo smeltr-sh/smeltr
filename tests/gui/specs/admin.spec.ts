@@ -1060,6 +1060,8 @@ test('a person asks their agent, sees what it asked the leader, and deletes the 
     await expect(admin.getByRole('heading', { name: 'Answered' })).toBeVisible();
     // The leader's answer went back to the model as the call's result.
     expect(JSON.stringify(model.asked.at(-1)?.messages.at(-1))).toContain('tool_result');
+    // Asked from the Agent page, the message carries no page.
+    expect(JSON.stringify(model.asked.at(-1)?.messages[0])).not.toContain('I am on this page');
 
     await admin.getByRole('button', { name: 'Delete conversation' }).click();
     await admin
