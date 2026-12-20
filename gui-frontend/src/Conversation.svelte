@@ -156,7 +156,8 @@
     });
   }
 
-  /** The page the person is on, which tells the agent what "this" means. None from the Agent page, which holds nothing "this" could mean. */
+  /** Returns the page the person is on, which tells the agent what "this" means; `undefined` on the Agent page,
+   * which holds nothing "this" could mean. */
   function here(): AgentPage | undefined {
     const route = parseRoute(location.hash);
     if (route.tab === 'me' && route.page === 'agent') return undefined;
