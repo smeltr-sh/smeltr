@@ -77,7 +77,7 @@
             "prs": [1599]
           },
           {
-            "text": "An Iceberg destination now sizes a column's bloom filter for the number of distinct values that the table's `write.parquet.bloom-filter-ndv.column.<name>` names, and keeps each filter within `write.parquet.bloom-filter-max-bytes`, or 1 MiB where the table sets none. Before, it sized each filter for about a million distinct values, and a filter could take up to 2 MiB.",
+            "text": "An Iceberg destination now sizes a column's bloom filter for the number of distinct values that the table's `write.parquet.bloom-filter-ndv.column.<name>` names. It keeps each filter within `write.parquet.bloom-filter-max-bytes`, or 1 MiB when the table sets none. Before, it sized each filter for 1,048,576 distinct values, and a filter could take up to 2 MiB.",
             "prs": [1606]
           }
         ]
