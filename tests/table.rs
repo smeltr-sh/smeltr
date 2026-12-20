@@ -53,9 +53,9 @@ pub(crate) fn of_fewest(runs: &[Run], subject: &Subject, m: &Measured) -> f64 {
 }
 
 /// Returns smeltr's rows that have more threads than the same subject's fewest and whose records per thread-second
-/// differ by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless, at the row's thread count or a
-/// lower one, the peer or the harness's cores saturated or the row was harness-bound. Another engine's rows show their scaling in the table
-/// and fail nothing: this project can change smeltr, not them.
+/// differ by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless, at the row's thread count or
+/// a lower one, the peer or the harness's cores saturated or the row was harness-bound. Another engine's rows show
+/// their scaling in the table and fail nothing: this project can change smeltr, not them.
 pub(crate) fn unscaled(runs: &[Run]) -> Vec<String> {
     (runs.iter())
         .filter_map(|r| {
@@ -142,7 +142,8 @@ pub(crate) fn markdown(runs: &[Run]) -> String {
                 _ => format!("{:.0}", median.rows_per_sec()),
             };
             out.push_str(&format!(
-                "{head} {speed} | {:.1} | {} | {:.0}% | {:.0} | {:.0}% | {:.2} | {:.0} MB | {:.1} | {:.0}% | {} | {} |\n",
+                "{head} {speed} | {:.1} | {} | {:.0}% | {:.0} | {:.0}% | {:.2} | {:.0} MB | {:.1} | {:.0}% | {} | \
+                 {} |\n",
                 median.mb_in_per_sec(),
                 median.mb_out_per_sec().map_or(String::new(), |mb| format!("{mb:.1}")),
                 spread * 100.0,
