@@ -420,6 +420,9 @@ pub(crate) struct DeletionVector {
     pub(crate) path_or_inline_dv: String,
     #[serde(default)]
     pub(crate) offset: Option<i32>,
+    /// The vector's bytes, before any Z85 encoding.
+    #[serde(default)]
+    pub(crate) size_in_bytes: i32,
 }
 
 /// What a file action names: two actions of one key are of one file, and the later wins.
@@ -1287,6 +1290,7 @@ mod tests {
             storage_type: "u".to_string(),
             path_or_inline_dv: "ab^-aqEH.-t@S}K{vb[*k^".to_string(),
             offset,
+            size_in_bytes: 0,
         };
         assert_eq!(file_key("p", None), "p");
         assert_eq!(file_key("p", Some(&dv(None))), "p\0uab^-aqEH.-t@S}K{vb[*k^");

@@ -71,7 +71,7 @@ pub(crate) enum By {
 }
 
 impl By {
-    fn key<'a>(self, field: &'a Field) -> Option<&'a str> {
+    fn key(self, field: &Field) -> Option<&str> {
         match self {
             By::Name => Some(field.name()),
             By::FieldId => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),

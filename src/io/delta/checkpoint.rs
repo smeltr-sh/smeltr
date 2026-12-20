@@ -39,7 +39,9 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
+use roaring::RoaringTreemap;
 use serde_json::{Map, Value, json};
+use tokio_util::bytes::Bytes;
 
 use super::log::{
     Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
@@ -221,7 +223,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
 }
 
 /// The key of the object a URL-encoded log path names: a URI, else a path under the table's root.
-fn object(root: &Location, path: &str) -> Result<Path, String> {
+pub(crate) fn object(root: &Location, path: &str) -> Result<Path, String> {
     let decoded = percent_decode(path.as_bytes(), false, false).and_then(|bytes| String::from_utf8(bytes).ok());
     let decoded = decoded.ok_or_else(|| format!("the log path {path:?} is not URL-encoded UTF-8"))?;
     if decoded.contains("://") {
@@ -253,6 +255,39 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
         )),
     }
 }
+
+/// The positions of the rows `dv` deletes from its file, read from the log or from the file that holds it: a
+/// serialized vector is a magic number and a 64-bit Roaring bitmap in its portable format, and one in a file is
+/// preceded by its size (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-format).
+pub(crate) fn deleted_rows(log: &Log, root: &Location, dv: &DeletionVector) -> Result<RoaringTreemap, String> {
+    let unread = |why: &str| format!("the deletion vector {:?} {why}", dv.path_or_inline_dv);
+    let size = usize::try_from(dv.size_in_bytes).map_err(|_| unread("has a negative size"))?;
+    let mut held = log.grant();
+    let serialized = match dv_file(root, dv)? {
+        None => {
+            let mut bytes = z85(&dv.path_or_inline_dv).ok_or_else(|| unread("is not Z85"))?;
+            bytes.truncate(size);
+            Bytes::from(bytes)
+        }
+        Some(path) => {
+            let start = u64::try_from(dv.offset.unwrap_or(0)).map_err(|_| unread("has a negative offset"))?;
+            let range = start..start + 4 + size as u64;
+            let mut fetched = log.objects().ranges(&path, std::slice::from_ref(&range), &mut held)?;
+            let bytes = fetched.pop().unwrap_or_default();
+            if bytes.len() < 4 || u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize != size {
+                return Err(unread("is not the size its file says"));
+            }
+            bytes.slice(4..)
+        }
+    };
+    if serialized.len() != size || serialized.get(..4) != Some(&DV_MAGIC.to_le_bytes()[..]) {
+        return Err(unread("is not a deletion vector this writer reads"));
+    }
+    RoaringTreemap::deserialize_from(&serialized[4..]).map_err(|e| unread(&format!("is unreadable: {e}")))
+}
+
+/// The number a serialized deletion vector starts with, little-endian.
+const DV_MAGIC: u32 = 1681511377;
 
 /// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
 fn z85(text: &str) -> Option<Vec<u8>> {
@@ -564,6 +599,9 @@ fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
     let offset = dv
         .and_then(|d| d.column_by_name("offset"))
         .and_then(|c| c.as_primitive_opt::<Int32Type>());
+    let size = dv
+        .and_then(|d| d.column_by_name("sizeInBytes"))
+        .and_then(|c| c.as_primitive_opt::<Int32Type>());
     Ok((0..column.len())
         .map(|row| {
             if column.is_null(row) || path.is_null(row) {
@@ -574,6 +612,7 @@ fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
                     storage_type: s.value(row).to_string(),
                     path_or_inline_dv: i.value(row).to_string(),
                     offset: offset.filter(|o| o.is_valid(row)).map(|o| o.value(row)),
+                    size_in_bytes: size.filter(|s| s.is_valid(row)).map_or(0, |s| s.value(row)),
                 }),
                 _ => None,
             };
@@ -706,7 +745,7 @@ fn to_arrow(values: &[Option<&Value>], to: &Arrow) -> Result<ArrayRef, String> {
 }
 
 /// Row `row` of `array` as JSON. A null field of a struct is left out.
-fn to_json(array: &ArrayRef, row: usize) -> Result<Value, String> {
+pub(crate) fn to_json(array: &ArrayRef, row: usize) -> Result<Value, String> {
     if array.is_null(row) {
         return Ok(Value::Null);
     }
@@ -1440,6 +1479,7 @@ mod tests {
             storage_type: storage.into(),
             path_or_inline_dv: text.into(),
             offset: None,
+            size_in_bytes: 0,
         };
         let key = |p: Result<Option<Path>, String>| p.map(|p| p.map(|p| p.to_string()));
         assert_eq!(
