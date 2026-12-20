@@ -3357,7 +3357,8 @@ mod stores {
                 // SeaweedFS serves S3 from every core it has, where LocalStack serves it from about one. With no
                 // identities configured it takes any request, signed or not.
                 Out::S3 => {
-                    // Its master, volume and filer take ports of their own, and gRPC ports 10000 above each.
+                    // Its master, volume and filer take ports of their own, and each of them and its S3 a gRPC port, all
+                    // named here: by default a gRPC port lies 10000 above its server's, where the OS hands out ports.
                     let port = free_loopback().port();
                     docker.args(["--tmpfs", "/data"]).args([
                         "chrislusf/seaweedfs:4.52",
@@ -3368,7 +3369,16 @@ mod stores {
                         "-ip.bind=127.0.0.1",
                     ]);
                     docker.arg(format!("-s3.port={port}"));
-                    for flag in ["-master.port", "-volume.port", "-filer.port"] {
+                    let flags = [
+                        "-master.port",
+                        "-volume.port",
+                        "-filer.port",
+                        "-master.port.grpc",
+                        "-volume.port.grpc",
+                        "-filer.port.grpc",
+                        "-s3.port.grpc",
+                    ];
+                    for flag in flags {
                         docker.arg(format!("{flag}={}", free_loopback().port()));
                     }
                     format!("http://127.0.0.1:{port}")
