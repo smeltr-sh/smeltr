@@ -231,7 +231,7 @@
     (el) => {
       const down = (e: PointerEvent) => {
         if (!bands) return;
-        hold(e, el, 'a, .actions', {
+        hold(e, el, 'a, .actions, .collapsible.row > .body', {
           lift: (at) => (carried = { item, at }),
           aim: (at) => {
             carried = { item, at };
