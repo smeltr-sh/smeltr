@@ -141,7 +141,7 @@
   <h2 id="verify">Verify</h2>
   <p>
     Upload an object with a line you can recognize under the prefix, then find that line at the
-    destination after the next listing. On the <strong>Sources</strong> page, the source's
+    destination after the next listing. On the Routes page, the source's
     <strong>worker</strong> column names the worker holding it, and with <code>keep</code> how many
     objects its ledger holds. With <code>delete</code> or <code>move</code>, the object leaves the
     prefix once it is delivered.

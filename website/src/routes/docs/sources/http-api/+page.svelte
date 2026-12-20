@@ -130,7 +130,7 @@
 
   <h2 id="verify">Verify</h2>
   <p>
-    Find a record you know the API lists at the destination within a poll interval. On the Sources
+    Find a record you know the API lists at the destination within a poll interval. On the Routes
     page, the <strong>worker</strong> column names the worker that holds the source.
   </p>
 
