@@ -829,7 +829,7 @@ struct IcebergCommitter {
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
     /// Whether a commit is followed by an expiry (`TableChanges::maintain_table`).
-    maintain: bool,
+    maintain_table: bool,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -917,7 +917,7 @@ impl Committer for IcebergCommitter {
             Ok(committed) => {
                 self.metadata = committed.metadata;
                 self.lost.clear();
-                if self.maintain
+                if self.maintain_table
                     && let Err(why) = self.expire()
                 {
                     tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
@@ -1062,7 +1062,7 @@ impl IcebergCommitter {
             partition_types,
             metrics,
             lost: Lost::none(),
-            maintain: config.changes.maintain_table,
+            maintain_table: config.changes.maintain_table,
         })
     }
 
