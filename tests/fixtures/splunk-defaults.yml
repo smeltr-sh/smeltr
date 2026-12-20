@@ -1,7 +1,8 @@
-# Settings the splunk image writes before Splunk starts. Under Splunk's own defaults its indexer stops taking events
-# for seconds at a time once it is fed as fast as `just connector-speed` feeds it: when its memory pool fills, when a
-# hot bucket holds too many index files, and when a hot bucket rolls at 750 MB. A benchmark row would time those stops,
-# not the connector.
+# Settings the splunk image writes to indexes.conf before Splunk starts. On Splunk 9.4, fed about 130,000 events a
+# second by a plain client, its indexer stopped taking events for 2 to 5 seconds each time its memory pool filled, and
+# for 15 seconds when a hot bucket rolled at 750 MB, and it paused when a hot bucket held too many index files. A
+# benchmark row would time those stops, not the connector. Each setting is described in the image's
+# /opt/splunk/etc/system/README/indexes.conf.spec.
 splunk:
   conf:
     - key: indexes
@@ -9,6 +10,11 @@ splunk:
         directory: /opt/splunk/etc/system/local
         content:
           default:
+            # Memory the indexer's memory pool holds; the indexer stopped when the default pool filled. The pool peaked
+            # at 1.8 GB of this in a 3-minute run at 235,000 events a second.
             memPoolMB: 4096
+            # Memory for each index thread, raised from the default 5 MB. The too-many-index-files pause did not recur
+            # in one 180 s run with this; it is not established that this setting is the cause.
             maxMemMB: 50
+            # Hot buckets roll at 10 GB, not 750 MB.
             maxDataSize: auto_high_volume
