@@ -916,7 +916,7 @@ impl Committer for IcebergCommitter {
                 self.metadata = committed.metadata;
                 self.lost.clear();
                 if let Err(why) = self.expire() {
-                    tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are orphans");
+                    tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
                 }
                 Ok(())
             }
