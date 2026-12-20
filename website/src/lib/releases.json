@@ -17,6 +17,10 @@
           {
             "text": "Iceberg and Delta destinations whose `partitionBy` names `rest`, the column that holds an open object's other keys: after the upgrade, the configuration raises the \"Deployed config does not load\" warning. Running workers keep what they run, and a restarted worker stops processing. A new table now holds `rest` as a map of strings, with one entry for each key. Only a column that holds one value can be a partition column. Before, `rest` was one string of JSON. Tables that exist keep their string column. Before you upgrade, take `rest` out of `partitionBy`. Update queries that read `rest` from a new table.",
             "prs": [1592]
+          },
+          {
+            "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit, and deletes the files only they used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
+            "prs": [1618]
           }
         ]
       },
@@ -79,6 +83,10 @@
           {
             "text": "An Iceberg destination now sizes a column's bloom filter for the number of distinct values that the table's `write.parquet.bloom-filter-ndv.column.<name>` names. It keeps each filter within `write.parquet.bloom-filter-max-bytes`, or 1 MiB when the table sets none. Before, it sized each filter for 1,048,576 distinct values, and a filter could take up to 2 MiB.",
             "prs": [1606]
+          },
+          {
+            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask, and then deletes the files only those snapshots used. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
+            "prs": [1618]
           }
         ]
       },

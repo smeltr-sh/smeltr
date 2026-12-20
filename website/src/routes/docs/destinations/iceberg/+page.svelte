@@ -279,8 +279,17 @@
     keeps after a failure is an orphan for the table's own cleanup.
   </p>
   <p>
-    Each commit is a snapshot the table keeps until it is expired. Expire snapshots and compact
-    small files with the table's own maintenance.
+    Each commit is a snapshot. After each commit, the destination expires the snapshots that the
+    table's
+    <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> lets
+    go: those older than <code>history.expire.max-snapshot-age-ms</code>, 5 days when the table does
+    not set it, except the newest <code>history.expire.min-snapshots-to-keep</code>, 1 when it does
+    not. A branch that sets its own retention keeps by that. A branch or tag older than
+    <code>history.expire.max-ref-age-ms</code> is removed; <code>main</code> never is. Then the
+    destination deletes the files that only the expired snapshots used, unless the table has a
+    branch or tag besides <code>main</code>. A table that sets <code>gc.enabled</code> to
+    <code>false</code>
+    keeps every snapshot. Compact small files, and remove orphan files, with the table's own maintenance.
   </p>
   <p>
     A file larger than 8 MiB goes up as a multipart upload, which the destination completes when the
