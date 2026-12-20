@@ -75,9 +75,9 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
     snapshot.version / interval > since / interval
 }
 
-/// Writes the checkpoint of `snapshot`'s version, then deletes what the table's log retention lets go. Gives the
+/// Writes the checkpoint of `snapshot`'s version, then, when `clean_log`, deletes what the table's log retention lets go. Gives the
 /// checkpoint. A failed cleanup is logged: the checkpoint stands without it.
-pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String> {
+pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<Checkpoint, String> {
     let now = now_millis();
     let metadata = &snapshot.metadata;
     // A retention not read keeps every remove.
@@ -163,7 +163,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot) -> Result<Checkpoint, String
         }],
         sidecars: Vec::new(),
     };
-    if let Err(why) = clean(log, metadata, &checkpoint, now) {
+    if clean_log && let Err(why) = clean(log, metadata, &checkpoint, now) {
         tracing::warn!(name: "log_not_cleaned", target: "destinations", destination = log.subject(), error = %why, "a Delta table's expired log entries could not be deleted, so the log keeps them until a cleanup lands");
     }
     Ok(checkpoint)
@@ -1188,7 +1188,7 @@ mod tests {
         commit(&log, 3, &[txn("other", 5)]);
         let snapshot = load(&log);
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(checkpoint.version, 3);
         assert_eq!(checkpoint.files[0].name, "00000000000000000003.checkpoint.parquet");
@@ -1244,7 +1244,7 @@ mod tests {
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         create(&log, &[], &refs);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert!(
             checkpoint.files[0].size > 8 * 1024 * 1024,
@@ -1260,7 +1260,7 @@ mod tests {
         let paths: Vec<String> = (0..ROWS_PER_BATCH * 2 + 1).map(|i| format!("p{i}")).collect();
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         create(&log, &[], &refs);
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
         let file = &checkpoint.files[0];
         let mut held = log.grant();
         assert_eq!(
@@ -1286,7 +1286,7 @@ mod tests {
         let snapshot = load(&log);
         let full = crate::memory_bank::MemoryBank::new(0).open(0);
 
-        let refused = write(&on(&store, full), &snapshot).unwrap_err();
+        let refused = write(&on(&store, full), &snapshot, true).unwrap_err();
 
         assert!(refused.contains("this worker"), "{refused}");
         assert!(last_checkpoint(&log).is_none());
@@ -1343,11 +1343,11 @@ mod tests {
         let (_, log) = table();
         create(&log, &[], &["a0"]);
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         ours(&log, 2, &["a2"]);
         ours(&log, 3, &["a3", "b3"]);
 
-        let second = write(&log, &load(&log)).unwrap();
+        let second = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &second), ["add a0", "add a1", "add a2", "add a3", "add b3"]);
     }
@@ -1361,12 +1361,12 @@ mod tests {
             &["a0", "b0"],
         );
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         let now = now_millis();
         commit(&log, 2, &[remove("a0", now), remove("b0", now - 2 * DAY_MS)]);
         ours(&log, 3, &["a3"]);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add a1", "remove a0", "add a3"]);
         assert!(file_rows(&log, &checkpoint).contains(&remove("a0", now)));
@@ -1380,7 +1380,7 @@ mod tests {
         commit(&log, 1, &[remove("x", now)]);
         commit(&log, 2, &[add("y"), remove("y", now)]);
 
-        let checkpoint = write(&log, &load(&log)).unwrap();
+        let checkpoint = write(&log, &load(&log), true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add a0", "remove x", "remove y"]);
     }
@@ -1390,7 +1390,7 @@ mod tests {
         let (_, log) = table();
         create(&log, &[], &["a0", "b0"]);
         ours(&log, 1, &["a1"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
         commit(&log, 2, &[remove("a0", now_millis()), add("c2")]);
         ours(&log, 3, &["a3"]);
         commit(&log, 4, &[remove("c2", now_millis())]);
@@ -1400,9 +1400,9 @@ mod tests {
         spilled.since.spilled = true;
         spilled.since.actions.clear();
 
-        let from_held = write(&log, &held).unwrap();
+        let from_held = write(&log, &held, true).unwrap();
         let held_rows = file_rows(&log, &from_held);
-        let from_commits = write(&log, &spilled).unwrap();
+        let from_commits = write(&log, &spilled, true).unwrap();
 
         assert_eq!(file_rows(&log, &from_commits), held_rows);
         assert_eq!(
@@ -1438,7 +1438,7 @@ mod tests {
         let snapshot = load(&log);
         assert_eq!(snapshot.checkpoint.as_ref().unwrap().sidecars.len(), 1);
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(
             named(&log, &checkpoint),
@@ -1508,7 +1508,7 @@ mod tests {
         assert_eq!(snapshot.version, 4);
         assert_eq!(snapshot.our_version(), Some(4));
 
-        let checkpoint = write(&log, &snapshot).unwrap();
+        let checkpoint = write(&log, &snapshot, true).unwrap();
 
         assert_eq!(named(&log, &checkpoint), ["add p0", "add p1", "add a3", "add a4"]);
     }
@@ -1520,9 +1520,9 @@ mod tests {
         ours(&log, 1, &["a1"]);
         let early = load(&log);
         ours(&log, 2, &["a2"]);
-        write(&log, &load(&log)).unwrap();
+        write(&log, &load(&log), true).unwrap();
 
-        write(&log, &early).unwrap();
+        write(&log, &early, true).unwrap();
 
         let last: Value = serde_json::from_slice(&log.get("_last_checkpoint").unwrap().unwrap().0).unwrap();
         assert_eq!(last["version"], 2);
@@ -1534,7 +1534,7 @@ mod tests {
         create(&log, &[], &["a0"]);
         let mut mine = load(&log);
         ours(&log, 1, &["a1"]);
-        let theirs = write(&log, &load(&log)).unwrap();
+        let theirs = write(&log, &load(&log), true).unwrap();
         ours(&log, 2, &["a2"]);
         mine.advance(&log).unwrap();
 
@@ -1542,7 +1542,7 @@ mod tests {
         assert_eq!(mine.checkpoint.as_ref().unwrap().files[0].name, theirs.files[0].name);
         assert_eq!((mine.version, mine.since.actions.len()), (2, 1));
         let mut same = load(&log);
-        write(&log, &mine).unwrap();
+        write(&log, &mine, true).unwrap();
         assert!(!same.rebase(&log).unwrap());
     }
 
@@ -1746,8 +1746,9 @@ mod tests {
         assert_eq!(retention_ms(&metadata(&[]), "k"), Ok(None));
     }
 
-    /// A table of this writer's commits 0 to 6 with checkpoints at 2, 4 and 6, each after its commits have aged.
-    fn three_checkpoints(log: &Log, config: &[(&str, &str)]) -> Vec<Checkpoint> {
+    /// A table of this writer's commits 0 to 6 with checkpoints at 2, 4 and 6, each after its commits have aged, each
+    /// cleaning the log when `clean_log`.
+    fn three_checkpoints(log: &Log, config: &[(&str, &str)], clean_log: bool) -> Vec<Checkpoint> {
         create(log, config, &["a0"]);
         let mut checkpoints = Vec::new();
         for version in 1..=6 {
@@ -1755,7 +1756,7 @@ mod tests {
             if version % 2 == 0 {
                 // The entries before a checkpoint must be older than the time it is written at.
                 std::thread::sleep(Duration::from_millis(5));
-                checkpoints.push(write(log, &load(log)).unwrap());
+                checkpoints.push(write(log, &load(log), clean_log).unwrap());
             }
         }
         checkpoints
@@ -1764,7 +1765,7 @@ mod tests {
     #[test]
     fn log_entries_before_the_newest_expired_checkpoint_are_deleted_and_the_table_still_loads() {
         let (_, log) = table();
-        let checkpoints = three_checkpoints(&log, &[("delta.logRetentionDuration", "interval 0 days")]);
+        let checkpoints = three_checkpoints(&log, &[("delta.logRetentionDuration", "interval 0 days")], true);
 
         let names = listing(&log);
         let versions: Vec<&str> = names
@@ -1788,22 +1789,20 @@ mod tests {
     }
 
     #[test]
-    fn a_table_that_turns_expired_log_cleanup_off_keeps_its_whole_log() {
-        let (_, log) = table();
-        let checkpoints = three_checkpoints(
-            &log,
-            &[
-                ("delta.logRetentionDuration", "interval 0 days"),
-                ("delta.enableExpiredLogCleanup", "false"),
-            ],
-        );
+    fn a_table_that_turns_expired_log_cleanup_off_or_a_writer_that_may_not_clean_keeps_the_whole_log() {
+        let expired = ("delta.logRetentionDuration", "interval 0 days");
+        let cleanup_off = ("delta.enableExpiredLogCleanup", "false");
+        for (config, clean_log) in [(&[expired, cleanup_off][..], true), (&[expired][..], false)] {
+            let (_, log) = table();
+            let checkpoints = three_checkpoints(&log, config, clean_log);
 
-        let names = listing(&log);
-        for version in 0..=6 {
-            assert!(names.contains(&commit_name(version)), "commit {version} was deleted");
-        }
-        for checkpoint in &checkpoints {
-            assert!(names.contains(&checkpoint.files[0].name));
+            let names = listing(&log);
+            for version in 0..=6 {
+                assert!(names.contains(&commit_name(version)), "commit {version} was deleted");
+            }
+            for checkpoint in &checkpoints {
+                assert!(names.contains(&checkpoint.files[0].name));
+            }
         }
     }
 

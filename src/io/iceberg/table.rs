@@ -828,6 +828,8 @@ struct IcebergCommitter {
     metrics: Metrics,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
+    /// Whether a commit is followed by an expiry (`TableChanges::maintain_table`).
+    maintain: bool,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -915,7 +917,9 @@ impl Committer for IcebergCommitter {
             Ok(committed) => {
                 self.metadata = committed.metadata;
                 self.lost.clear();
-                if let Err(why) = self.expire() {
+                if self.maintain
+                    && let Err(why) = self.expire()
+                {
                     tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
                 }
                 Ok(())
@@ -1058,6 +1062,7 @@ impl IcebergCommitter {
             partition_types,
             metrics,
             lost: Lost::none(),
+            maintain: config.changes.maintain_table,
         })
     }
 
@@ -1928,6 +1933,7 @@ mod tests {
             changes: TableChanges {
                 auto_create,
                 evolve_schema,
+                ..TableChanges::ALL
             },
             ..config.clone()
         };
@@ -1981,6 +1987,7 @@ mod tests {
             changes: TableChanges {
                 auto_create: true,
                 evolve_schema: false,
+                ..TableChanges::ALL
             },
             ..config.clone()
         };
@@ -2050,6 +2057,7 @@ mod tests {
             changes: TableChanges {
                 auto_create: true,
                 evolve_schema: false,
+                ..TableChanges::ALL
             },
             ..config(&url, &[])
         };
@@ -2343,24 +2351,30 @@ mod tests {
     }
 
     #[test]
-    fn a_table_that_turns_gc_off_keeps_every_snapshot() {
-        let fake = Arc::new(Mutex::new(Fake::default()));
-        let url = serve(fake.clone());
-        let record = st(&[("host", DataType::Str)]);
-        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
-        committer.commit(&[file(&committer, &[], 3)]).unwrap();
-        committer.commit(&[file(&committer, &[], 4)]).unwrap();
-        {
-            let mut fake = fake.lock();
-            let table = fake.table.as_mut().unwrap();
-            table.properties.insert("gc.enabled".into(), "false".into());
-            for s in &mut table.snapshots {
-                s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+    fn a_table_that_turns_gc_off_or_a_destination_that_may_not_maintain_it_keeps_every_snapshot() {
+        for (gc_off, maintain_table) in [(true, true), (false, false)] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let url = serve(fake.clone());
+            let record = st(&[("host", DataType::Str)]);
+            let mut config = config(&url, &[]);
+            config.changes.maintain_table = maintain_table;
+            let mut committer = committer(&url, &config, &record, &Arc::new(InMemory::new()));
+            committer.commit(&[file(&committer, &[], 3)]).unwrap();
+            committer.commit(&[file(&committer, &[], 4)]).unwrap();
+            {
+                let mut fake = fake.lock();
+                let table = fake.table.as_mut().unwrap();
+                if gc_off {
+                    table.properties.insert("gc.enabled".into(), "false".into());
+                }
+                for s in &mut table.snapshots {
+                    s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+                }
             }
+            committer.reload().unwrap();
+            committer.commit(&[file(&committer, &[], 5)]).unwrap();
+            assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
         }
-        committer.reload().unwrap();
-        committer.commit(&[file(&committer, &[], 5)]).unwrap();
-        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
     }
 
     #[test]

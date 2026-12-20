@@ -692,6 +692,9 @@ pub struct TableChanges {
     pub auto_create: bool,
     /// Whether the destination adds a column for each field of the record that the table lacks.
     pub evolve_schema: bool,
+    /// Whether the destination expires what the table no longer needs after a commit: an Iceberg table's old
+    /// snapshots, a Delta table's old log entries.
+    pub maintain_table: bool,
 }
 
 impl TableChanges {
@@ -699,6 +702,7 @@ impl TableChanges {
     pub const ALL: TableChanges = TableChanges {
         auto_create: true,
         evolve_schema: true,
+        maintain_table: true,
     };
 }
 

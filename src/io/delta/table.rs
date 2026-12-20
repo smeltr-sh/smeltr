@@ -669,7 +669,7 @@ impl DeltaCommitter {
         if !self.snapshot.rebase(&self.log)? || !checkpoint::due(&self.snapshot) {
             return Ok(());
         }
-        let written = checkpoint::write(&self.log, &self.snapshot)?;
+        let written = checkpoint::write(&self.log, &self.snapshot, self.changes.maintain_table)?;
         self.snapshot.checkpointed(written);
         Ok(())
     }
@@ -1791,6 +1791,7 @@ mod tests {
         let fixed = |auto_create, evolve_schema| TableChanges {
             auto_create,
             evolve_schema,
+            ..TableChanges::ALL
         };
         let table = Table::new();
         let record = st(&[("a", DataType::Str)]);
@@ -1826,6 +1827,7 @@ mod tests {
         let changes = TableChanges {
             auto_create: true,
             evolve_schema: false,
+            ..TableChanges::ALL
         };
         let mut committer = table.open_changing(&route, &[], &OtherKeys::Each, changes).unwrap();
 
