@@ -43,7 +43,7 @@
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
-  import { issuerUrlProblem } from './http';
+  import UrlField from './UrlField.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
   import Advanced from './Advanced.svelte';
@@ -56,8 +56,6 @@
   const busy = new Busy();
   let enabled = $state(false);
   let issuer = $state('');
-  /** Focus has left the issuer field once: its problem shows from then on. */
-  let issuerLeft = $state(false);
   let clientId = $state('');
   let clientSecret = $state('');
   let replacingSecret = $state(false);
@@ -76,7 +74,7 @@
     void form.load(async () => (await getOidcSettings()).settings);
   });
 
-  const issuerError = $derived(issuerUrlProblem(issuer));
+  let issuerError = $state('');
   const secretKept = $derived(settings !== null && keepsStoredSecret(settings, issuer, clientId));
   const missing = $derived(
     enabled
@@ -150,20 +148,23 @@
             <CopyButton text={settings.redirectUri} />
           </div>
         </Field>
-        <Field required label="Issuer URL" error={(issuerLeft && issuerError) || null}>
+        <UrlField
+          required
+          label="Issuer URL"
+          bind:value={issuer}
+          rule="issuer"
+          bind:problem={issuerError}
+          sends
+          mono
+          placeholder="https://example.okta.com"
+        >
           {#snippet help()}
             The provider's issuer URL. The leader reads <code
               >/.well-known/openid-configuration</code
             >
             under it.
           {/snippet}
-          <input
-            bind:value={issuer}
-            onblur={() => (issuerLeft = true)}
-            placeholder="https://example.okta.com"
-            class="mono"
-          />
-        </Field>
+        </UrlField>
         <Field required label="Client ID">
           <input bind:value={clientId} class="mono" />
         </Field>
