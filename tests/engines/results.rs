@@ -86,8 +86,45 @@ struct Run<'a> {
     threads: usize,
     round: usize,
     #[serde(flatten)]
-    timed: Option<&'a Timed>,
+    timed: Option<Timed>,
     failed: Option<&'a str>,
+}
+
+/// What a run measured, as the file names it.
+#[derive(Serialize, Debug, PartialEq)]
+struct Timed {
+    records_per_sec: f64,
+    /// Cores the engine used, on average.
+    cores_used: f64,
+    peak_bytes: u64,
+    /// Cores the service at the other end used, on average.
+    service_cores: f64,
+    /// The share of the harness's cores that were busy, from 0 to 1.
+    harness_busy: f64,
+    /// Records delivered while the clock ran.
+    delivered_while_timed: u64,
+    seconds: f64,
+    delivered: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compression_ratio: Option<f64>,
+    bound_by: String,
+}
+
+impl From<&Measured> for Timed {
+    fn from(m: &Measured) -> Timed {
+        Timed {
+            records_per_sec: m.rows_per_sec(),
+            cores_used: m.cpu_cores(),
+            peak_bytes: m.peak,
+            service_cores: m.service_cores(),
+            harness_busy: m.rest,
+            delivered_while_timed: m.delivered_while_timed,
+            seconds: m.wall.as_secs_f64(),
+            delivered: m.delivered,
+            compression_ratio: m.compression,
+            bound_by: m.bound(),
+        }
+    }
 }
 
 /// The sweep's results. `timed` holds each round's runs in the order they ran, so a row's runs at one thread count
@@ -118,7 +155,7 @@ pub fn collect<'a>(
     (engine_host, harness_host): &(Host, Host),
     engines: &[Engine],
     cases: &[Case],
-    timed: &'a [(Case, Engine, usize, Result<Timed, String>)],
+    timed: &'a [(Case, Engine, usize, Result<Measured, String>)],
     refused: &'a [(Case, Engine, String)],
     ceilings: &'a [(In, &str, f64)],
 ) -> Results<'a> {
@@ -188,7 +225,7 @@ fn pipelines(cases: &[Case]) -> Vec<Pipeline> {
 fn rows<'a>(
     engines: &[Engine],
     cases: &[Case],
-    timed: &'a [(Case, Engine, usize, Result<Timed, String>)],
+    timed: &'a [(Case, Engine, usize, Result<Measured, String>)],
     refused: &'a [(Case, Engine, String)],
     threads_per_core: usize,
     published: impl Fn(&Workload, Transport, Engine) -> BTreeMap<String, String>,
@@ -207,7 +244,7 @@ fn rows<'a>(
                         .map(move |(round, r)| Run {
                             threads: n * threads_per_core,
                             round,
-                            timed: r.3.as_ref().ok(),
+                            timed: r.3.as_ref().ok().map(Timed::from),
                             failed: r.3.as_ref().err().map(String::as_str),
                         })
                 })
@@ -301,19 +338,20 @@ fn cpu_model(cpuinfo: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn timed(rows_per_sec: f64) -> Timed {
-        Timed {
-            rows_per_sec,
-            cpu: 1.5,
-            peak: 1_000_000,
-            broker: 0.5,
-            harness: 0.25,
-            documents: 1_000,
-            seconds: 2.0,
+    /// A run of `records_per_sec` over two seconds.
+    fn timed(records_per_sec: f64) -> Measured {
+        Measured {
+            engine: "smeltr",
+            rows: (records_per_sec * 2.0) as u64,
+            delivered_while_timed: 1_000,
+            wall: Duration::from_secs(2),
             warm: Duration::from_secs(20),
-            swung: None,
+            cpu: 3.0,
+            peak: 1_000_000,
+            service: 1.0,
+            rest: 0.25,
             delivered: 3_000,
-            compression: None,
+            ..Measured::default()
         }
     }
 
@@ -339,7 +377,14 @@ mod tests {
         ];
         let rows = rows(&[e], &[(w, t)], &ran, &[], 2, |_, _, _| BTreeMap::new());
         let runs: Vec<_> = (rows[0].runs.iter())
-            .map(|r| (r.threads, r.round, r.timed.map(|t| t.rows_per_sec), r.failed))
+            .map(|r| {
+                (
+                    r.threads,
+                    r.round,
+                    r.timed.as_ref().map(|t| t.records_per_sec),
+                    r.failed,
+                )
+            })
             .collect();
         assert_eq!(
             runs,
@@ -374,16 +419,16 @@ mod tests {
         let run = Run {
             threads: 4,
             round: 1,
-            timed: Some(&t),
+            timed: Some(Timed::from(&t)),
             failed: None,
         };
         assert_eq!(
             serde_json::to_value(&run).unwrap(),
             json!({
                 "threads": 4, "round": 1, "failed": null,
-                "records_per_sec": 10.0, "threads_used": 1.5, "peak_bytes": 1_000_000,
+                "records_per_sec": 10.0, "cores_used": 1.5, "peak_bytes": 1_000_000,
                 "service_cores": 0.5, "harness_busy": 0.25,
-                "documents": 1_000, "seconds": 2.0, "delivered": 3_000,
+                "delivered_while_timed": 1_000, "seconds": 2.0, "delivered": 3_000, "bound_by": "nothing saturated",
             })
         );
     }

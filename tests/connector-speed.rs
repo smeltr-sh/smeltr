@@ -575,14 +575,24 @@ impl Drop for BareAfter {
 }
 
 /// What a row cost while it was timed.
+#[derive(Default)]
 struct Measured {
+    /// The engine timed.
+    engine: &'static str,
+    /// Records read while it was timed.
     rows: u64,
+    /// Records delivered while it was timed.
+    delivered_while_timed: u64,
     /// From the start of its warm-up to the start of its timing.
     warm: Duration,
     bytes: u64,
     wall: Duration,
-    /// Transform threads the worker ran.
+    /// Hardware threads the engine ran on.
     threads: usize,
+    /// CPU seconds the engine used.
+    cpu: f64,
+    /// The most memory the engine held, from its start.
+    peak: u64,
     /// CPU seconds of the transform threads, together.
     transform: f64,
     /// The worker's busiest other thread, and its CPU seconds.
@@ -597,6 +607,11 @@ struct Measured {
     rest: f64,
     /// How busy the transform cores were: near 100%, the worker used every core it was given.
     cores: f64,
+    /// Records delivered in the whole run, for an engine whose sender stops: all that the pipeline makes of the records
+    /// the engine took.
+    delivered: u64,
+    /// How many times smaller the engine's gzip made what it delivered; `None` when it does not gzip it.
+    compression: Option<f64>,
 }
 
 impl Measured {
@@ -613,6 +628,11 @@ impl Measured {
     /// True when the peer or the harness's cores saturated, whether or not the worker did too.
     fn outside(&self) -> bool {
         self.shares().2 >= 0.9 || self.rest >= 0.9
+    }
+
+    /// Cores' worth of CPU the engine used.
+    fn cpu_cores(&self) -> f64 {
+        self.cpu / self.wall.as_secs_f64()
     }
 
     /// Cores' worth of CPU the peer used.
@@ -640,15 +660,15 @@ impl Measured {
     fn bound(&self) -> String {
         let (t, b, p) = self.shares();
         if t >= 0.9 {
-            "smeltr transform".into()
+            format!("{} transform", self.engine)
         } else if b >= 0.9 {
-            format!("smeltr {}", self.busiest.0.trim_start_matches("smeltr-"))
+            format!("{} {}", self.engine, self.busiest.0.trim_start_matches("smeltr-"))
         } else if p >= 0.9 {
             format!("{} thread", self.peer.0)
         } else if self.rest >= 0.9 {
             "harness cores".into()
         } else if self.cores >= 0.9 {
-            "smeltr cores".into()
+            format!("{} cores", self.engine)
         } else {
             "nothing saturated".into()
         }
@@ -798,22 +818,26 @@ fn containers_cpu(ids: &[String]) -> f64 {
         .sum()
 }
 
+/// Returns every thread in container `id`, each with the CPU seconds it has used.
+fn cgroup_threads(id: &str) -> Vec<(i32, f64)> {
+    // The cgroups `containers_cpu` reads: v2 under systemd, and v1 when there is no v2.
+    let tids = std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/docker-{id}.scope/cgroup.threads"))
+        .or_else(|_| std::fs::read_to_string(format!("/sys/fs/cgroup/cpuacct/docker/{id}/tasks")))
+        .unwrap_or_else(|_| panic!("no cgroup for container {id}: run Docker Engine on this machine"));
+    (tids.lines().filter_map(|t| t.parse().ok()))
+        // `/proc/{tid}/stat` would give the whole process's CPU for the thread that leads it.
+        .map(|tid: i32| (tid, stat_cpu(&format!("{tid}/task/{tid}"))))
+        .collect()
+}
+
 /// Returns every thread in the peer's containers, each with its service and the CPU seconds it has used.
 fn containers_threads(containers: &[Container]) -> Vec<(i32, &'static str, f64)> {
-    // The cgroups `containers_cpu` reads: v2 under systemd, and v1 when there is no v2.
-    let tids = |id: &String| {
-        std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/docker-{id}.scope/cgroup.threads"))
-            .or_else(|_| std::fs::read_to_string(format!("/sys/fs/cgroup/cpuacct/docker/{id}/tasks")))
-            .unwrap_or_else(|_| panic!("no cgroup for container {id}: run Docker Engine on this machine"))
-    };
     (containers.iter())
         .flat_map(|c| {
-            (tids(&c.id).lines().filter_map(|t| t.parse().ok()))
-                .map(|tid: i32| (tid, c.service))
-                .collect::<Vec<_>>()
+            cgroup_threads(&c.id)
+                .into_iter()
+                .map(|(tid, cpu)| (tid, c.service, cpu))
         })
-        // `/proc/{tid}/stat` would give the whole process's CPU for the thread that leads it.
-        .map(|(tid, service)| (tid, service, stat_cpu(&format!("{tid}/task/{tid}"))))
         .collect()
 }
 
@@ -975,10 +999,54 @@ fn threads(pid: u32) -> Vec<(i32, String, f64)> {
 /// The transform thread's name, as `comm` holds it: fifteen bytes of `smeltr-transform-0`.
 const TRANSFORM_THREAD: &str = "smeltr-transfor";
 
-/// A snapshot of what the worker and the peer have used.
+/// What an engine or its peer has used: its threads, each with its id, its name and its CPU seconds; its CPU seconds in
+/// all; and the most memory it has held.
+struct Used<Name> {
+    threads: Vec<(i32, Name, f64)>,
+    cpu: f64,
+    peak: u64,
+}
+
+impl Used<String> {
+    /// Returns what process `pid` has used, or nothing when the process does not exist.
+    fn process(pid: Option<u32>) -> Used<String> {
+        let Some(pid) = pid else {
+            return Used {
+                threads: Vec::new(),
+                cpu: 0.0,
+                peak: 0,
+            };
+        };
+        // `VmHWM`, the most memory the process has held, in kB.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let peak_kb: u64 = (status.lines().find_map(|l| l.strip_prefix("VmHWM:")))
+            .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse().ok())
+            .unwrap_or(0);
+        Used {
+            threads: threads(pid),
+            cpu: stat_cpu(&pid.to_string()),
+            peak: peak_kb * 1024,
+        }
+    }
+}
+
+impl Used<&'static str> {
+    /// What the peer's containers have used, each thread under the name of its service.
+    fn containers(peer: &[Container]) -> Used<&'static str> {
+        Used {
+            threads: containers_threads(peer),
+            cpu: containers_cpu(&peer.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
+            peak: 0,
+        }
+    }
+}
+
+/// A snapshot of what the engine and the peer have used.
 struct Usage {
     at: Instant,
     threads: Vec<(i32, String, f64)>,
+    cpu: f64,
+    peak: u64,
     peer: Vec<(i32, &'static str, f64)>,
     service: f64,
     /// Seconds the cores everything but the transform shares have been idle, together.
@@ -990,21 +1058,26 @@ struct Usage {
 }
 
 impl Usage {
-    fn now(worker: &Smeltr, peer: &[Container]) -> Usage {
+    /// Returns what `engine`, running on `transform`, and `peer` have used, and how long the cores of `transform` and of
+    /// `rest` (the cores the harness and the services share) have been idle.
+    fn now(engine: Used<String>, peer: Used<&'static str>, transform: &[usize], rest: &[usize]) -> Usage {
         Usage {
             at: Instant::now(),
-            threads: worker.runtime().map(threads).unwrap_or_default(),
-            peer: containers_threads(peer),
-            service: containers_cpu(&peer.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
-            rest_idle: idle(&worker.rest),
-            rest_cores: worker.rest.len(),
-            transform_idle: idle(&worker.transform),
-            transform_cores: worker.transform.len(),
+            threads: engine.threads,
+            cpu: engine.cpu,
+            peak: engine.peak,
+            peer: peer.threads,
+            service: peer.cpu,
+            rest_idle: idle(rest),
+            rest_cores: rest.len(),
+            transform_idle: idle(transform),
+            transform_cores: transform.len(),
         }
     }
 
-    /// What was used from `before` to now, while `rows` records of `bytes` moved, after a warm-up of `warm`.
-    fn since(&self, before: &Usage, rows: u64, bytes: u64, warm: Duration) -> Measured {
+    /// Returns what was used from `before` to now, while `rows` records were read and `delivered_while_timed` records,
+    /// `bytes` bytes in all, were delivered, after a warm-up of `warm`.
+    fn since(&self, before: &Usage, rows: u64, delivered_while_timed: u64, bytes: u64, warm: Duration) -> Measured {
         let used = |tid: i32, now: f64| now - before.threads.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2);
         let transform = self
             .threads
@@ -1012,7 +1085,6 @@ impl Usage {
             .filter(|t| t.1 == TRANSFORM_THREAD)
             .map(|t| used(t.0, t.2))
             .sum();
-        let threads = self.threads.iter().filter(|t| t.1 == TRANSFORM_THREAD).count();
         let busiest = self
             .threads
             .iter()
@@ -1022,10 +1094,13 @@ impl Usage {
             .unwrap_or_default();
         Measured {
             rows,
+            delivered_while_timed,
             warm,
             bytes,
             wall: self.at - before.at,
-            threads,
+            threads: self.transform_cores,
+            cpu: self.cpu - before.cpu,
+            peak: self.peak,
             transform,
             busiest,
             peer: busiest_since(&before.peer, &self.peer),
@@ -1036,6 +1111,9 @@ impl Usage {
                 - (self.transform_idle - before.transform_idle)
                     / (self.at - before.at).as_secs_f64()
                     / self.transform_cores as f64,
+            engine: "",
+            delivered: 0,
+            compression: None,
         }
     }
 }
@@ -1168,7 +1246,13 @@ fn timed(
     };
     let refused = || counts.refused.map_or(0, |r| r());
     let c = clock::clock(run, warm(rows), &gauge, &mut || worker.check(run), || {
-        (Usage::now(worker, peer), (counts.bytes)(), refused())
+        let usage = Usage::now(
+            Used::process(worker.runtime()),
+            Used::containers(peer),
+            &worker.transform,
+            &worker.rest,
+        );
+        (usage, (counts.bytes)(), refused())
     });
     if c.ran_out {
         return Ran::RanOut {
@@ -1186,7 +1270,10 @@ fn timed(
     // A row's speed counts the records read. json_app drops some, so the records delivered are divided by `kept` to
     // give the records read.
     let read = (c.records as f64 / counts.kept).round() as u64;
-    Ran::Timed(c.to.0.since(&c.from.0, read, c.to.1 - c.from.1, c.warm))
+    Ran::Timed(Measured {
+        engine: "smeltr",
+        ..c.to.0.since(&c.from.0, read, c.records, c.to.1 - c.from.1, c.warm)
+    })
 }
 
 /// Reads what `decl` seeded and delivers it to a sink on this host. `first` is the corpus record it reads first, `None`
@@ -3275,6 +3362,7 @@ fn a_row_scales_while_only_the_worker_saturates() {
             service: peer,
             rest: 0.0,
             cores: 1.0,
+            ..Measured::default()
         })
     };
     // `bound` names the transform threads before the peer, and the row is still exempt because the peer saturated.
@@ -3340,17 +3428,42 @@ fn a_row_names_whose_resource_ran_out() {
         service: 15.0,
         rest,
         cores,
+        engine: "smeltr",
+        ..Measured::default()
     };
     assert_eq!(at(9.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr transform");
     assert_eq!(at(0.0, 9.0, 9.0, 1.0, 1.0).bound(), "smeltr kafka-re");
     assert_eq!(at(0.0, 0.0, 9.0, 1.0, 1.0).bound(), "postgres thread");
     assert_eq!(at(0.0, 0.0, 0.0, 0.9, 1.0).bound(), "harness cores");
     assert_eq!(at(0.0, 0.0, 0.0, 0.0, 0.9).bound(), "smeltr cores");
+    let vector = Measured {
+        engine: "vector",
+        ..at(0.0, 0.0, 0.0, 0.0, 0.9)
+    };
+    let named = vector.bound();
+    assert_eq!(
+        named, "vector cores",
+        "an engine row did not name its own engine: {named}"
+    );
     let waited = at(0.0, 0.0, 8.9, 0.0, 0.0);
     assert_eq!(waited.bound(), "nothing saturated");
     assert!(
         markdown(&[("postgres source", Link::Bare, Row::Measured(waited))]).contains("| 1.5 | nothing saturated |"),
         "a row shows the cores the service used"
+    );
+}
+
+/// A process's use is its threads by name, its CPU seconds and the most memory it held; a process that does not exist
+/// used nothing.
+#[test]
+fn a_process_used_its_threads_cpu_and_memory() {
+    let me = Used::process(Some(std::process::id()));
+    assert!(!me.threads.is_empty(), "a running process showed no threads");
+    assert!(me.peak > 0, "a running process showed no memory");
+    let none = Used::process(None);
+    assert!(
+        none.threads.is_empty() && none.cpu == 0.0 && none.peak == 0,
+        "a process that does not exist showed some use"
     );
 }
 

@@ -16,9 +16,7 @@
 //! must make: a row is only a row when every engine does the same work.
 
 use super::*;
-use crate::clock::{
-    self, Clocked, FIRST_ROWS, Gauge, MOST_WARM, Ran, Speed, Swung, foretold, ran_out_at, seeded, swung,
-};
+use crate::clock::{self, FIRST_ROWS, Gauge, MOST_WARM, Ran, Speed, foretold, ran_out_at, seeded, swung};
 
 /// What `just engine-speed` compares. Each runs the image named here, pinned so a rerun runs the same.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -828,16 +826,6 @@ fn sized(case: Case, rows: u64) -> u64 {
     }
 }
 
-/// The last run's `result`, which fails naming `run` if it timed no records or if it swung ([`swung`]): neither gives
-/// one speed.
-fn counted(run: &str, r: Timed) -> Result<Timed, String> {
-    match (r.documents, &r.swung) {
-        (0, _) => Err(format!("{run} timed no records")),
-        (_, Some(s)) => Err(s.why(run)),
-        _ => Ok(r),
-    }
-}
-
 /// The records the rerun of `run` holds, as [`clock::again`] gives them.
 fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
     clock::again(run, tries, reached, rows, |n| sized(case, n))
@@ -972,6 +960,34 @@ impl Container {
         text.trim()
             .parse()
             .unwrap_or_else(|_| panic!("{script} printed {text:?}, not a number"))
+    }
+
+    /// What the engine in this container has used, each thread named as its process names it. A container on
+    /// another host shows no threads.
+    fn used(&self) -> Used<String> {
+        let (cpu, peak) = self.usage();
+        let threads = match self.host {
+            Some(_) => Vec::new(),
+            None => (cgroup_threads(&self.id).into_iter())
+                .map(|(tid, cpu)| {
+                    let name = std::fs::read_to_string(format!("/proc/{tid}/comm")).unwrap_or_default();
+                    (tid, name.trim().to_string(), cpu)
+                })
+                .collect(),
+        };
+        Used { threads, cpu, peak }
+    }
+
+    /// What the service in `containers` has used, each thread under the name `service`.
+    fn used_as(containers: &[Container], service: &'static str) -> Used<&'static str> {
+        let threads = (containers.iter().filter(|c| c.host.is_none()))
+            .flat_map(|c| cgroup_threads(&c.id).into_iter().map(|(tid, cpu)| (tid, service, cpu)))
+            .collect();
+        Used {
+            threads,
+            cpu: containers.iter().map(|c| c.usage().0).sum(),
+            peak: 0,
+        }
     }
 
     /// CPU seconds and the most memory the container has used, as its cgroup counts them.
@@ -1250,10 +1266,6 @@ impl Broker {
     }
 
     /// CPU seconds the brokers have used.
-    fn cpu(&self) -> f64 {
-        self.containers.iter().map(|c| c.usage().0).sum()
-    }
-
     fn admin(&self) -> rdkafka::admin::AdminClient<rdkafka::client::DefaultClientContext> {
         rdkafka::ClientConfig::new()
             .set("bootstrap.servers", &self.brokers)
@@ -2309,43 +2321,6 @@ fn published_dir(w: &Workload, transport: Transport, engine: Engine) -> PathBuf 
         .join(engine.label())
 }
 
-/// What a row cost, between the end of its warm-up and its last record.
-#[derive(Clone, Debug, Default, serde::Serialize)]
-struct Timed {
-    /// Input records a second.
-    #[serde(rename = "records_per_sec")]
-    rows_per_sec: f64,
-    /// Cores the container used, on average.
-    #[serde(rename = "threads_used")]
-    cpu: f64,
-    /// The most memory the container held, from its start.
-    #[serde(rename = "peak_bytes")]
-    peak: u64,
-    /// Cores the service at the other end used, on average: the broker under Kafka, or a store.
-    #[serde(rename = "service_cores")]
-    broker: f64,
-    /// How busy the harness's cores were, the broker's included: near 100%, the harness, not the engine, set the
-    /// row's speed.
-    #[serde(rename = "harness_busy")]
-    harness: f64,
-    /// Documents delivered while the clock ran.
-    documents: u64,
-    /// How long the clock ran.
-    seconds: f64,
-    /// How long the engine warmed before the clock started.
-    #[serde(skip)]
-    warm: Duration,
-    /// The timed slice whose speed was furthest from the median slice's, past `SLICE_WITHIN` of it.
-    #[serde(skip)]
-    swung: Option<Swung>,
-    /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
-    delivered: u64,
-    /// How many times smaller the engine's gzip, at its default level, made what it delivered; `None` when it does not
-    /// gzip it.
-    #[serde(rename = "compression_ratio", skip_serializing_if = "Option::is_none")]
-    compression: Option<f64>,
-}
-
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
 /// engine's, so it is reported as harness-bound instead of as the engine's.
 const HEADROOM: f64 = 0.7;
@@ -2443,7 +2418,7 @@ fn time(
     rest: &[usize],
     services: &Services,
     rows: u64,
-) -> Ran<Timed> {
+) -> Ran<Measured> {
     let broker = services.broker.as_ref();
     // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
     // records are seeded once rather than for each run.
@@ -2497,9 +2472,16 @@ fn time(
     };
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
-        (_, Give::Store(store)) => store.container.usage().0,
-        (Take::Queue { .. }, _) => services.objects.as_ref().unwrap().cpu(),
-        _ => b.map_or(0.0, Broker::cpu),
+        (_, Give::Store(store)) => Container::used_as(std::slice::from_ref(&store.container), "store"),
+        (Take::Queue { .. }, _) => Container::used_as(&services.objects.as_ref().unwrap().containers, "objects"),
+        _ => b.map_or(
+            Used {
+                threads: Vec::new(),
+                cpu: 0.0,
+                peak: 0,
+            },
+            |b| Container::used_as(&b.containers, "kafka"),
+        ),
     };
     let gauge = Gauge {
         count: &count,
@@ -2508,33 +2490,13 @@ fn time(
         stepped: matches!(ends.give, Give::Store(_)).then_some(Duration::from_secs(STORE_SECS)),
         held: None,
     };
-    let Clocked {
-        warm: warmed,
-        records: docs,
-        wall,
-        swung,
-        ran_out,
-        reached,
-        from: ((cpu, _), b_cpu, idle_before),
-        to: ((cpu_after, peak), b_after, idle_after),
-        ..
-    } = clock::clock(run, warm(rows), &gauge, &mut each, || {
-        (running.container.usage(), peer(broker), idle(rest))
+    let c = clock::clock(run, warm(rows), &gauge, &mut each, || {
+        Usage::now(running.container.used(), peer(broker), cpus, rest)
     });
-    let wall = wall.as_secs_f64();
-    let timed = Timed {
-        rows_per_sec: docs as f64 / kept / wall,
-        cpu: (cpu_after - cpu) / wall,
-        peak,
-        broker: (b_after - b_cpu) / wall,
-        harness: 1.0 - (idle_after - idle_before) / wall / rest.len() as f64,
-        documents: docs,
-        seconds: wall,
-        warm: warmed,
-        swung,
-        delivered: 0,
-        compression: None,
-    };
+    // A row's speed counts the records read, as connector rows do.
+    let read = (c.records as f64 / kept).round() as u64;
+    let bytes = (read as f64 * w.records.record_bytes()) as u64;
+    let measured = c.to.since(&c.from, read, c.records, bytes, c.warm);
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
         Some(sender) => {
@@ -2556,15 +2518,20 @@ fn time(
     wait_for(&format!("{run} delivering the rest"), want, count, &mut each);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
-    if ran_out {
+    if c.ran_out {
         Ran::RanOut {
-            reached: ran_out_at(reached, count() as f64 / kept, began.elapsed()),
+            reached: ran_out_at(c.reached, count() as f64 / kept, began.elapsed()),
         }
     } else {
-        Ran::Timed(Timed {
+        if let Some(swung) = &c.swung {
+            panic!("{}", swung.why(run));
+        }
+        assert!(c.records > 0, "{run} timed no records");
+        Ran::Timed(Measured {
+            engine: engine.label(),
             delivered: want,
             compression: delivered.compression(),
-            ..timed
+            ..measured
         })
     }
 }
@@ -2750,7 +2717,7 @@ fn speed() {
     }
 
     let hosts = results::hosts(&engines);
-    let mut timed: Vec<(Case, Engine, usize, Result<Timed, String>)> = Vec::new();
+    let mut timed: Vec<(Case, Engine, usize, Result<Measured, String>)> = Vec::new();
     let mut speeds: Vec<Paced> = Vec::new();
     for round in 0..rounds {
         // Each round starts with another engine and runs the core counts the other way, so a host that slows as it
@@ -2792,7 +2759,7 @@ fn speed() {
                         .map_err(|p| panic_message(&p));
                         let reached = match result {
                             Ok(Ran::RanOut { reached }) => reached,
-                            Ok(Ran::Timed(timed)) => break counted(&run, timed),
+                            Ok(Ran::Timed(m)) => break Ok(m),
                             Err(why) => break Err(why),
                         };
                         speeds.push(((w, t), e, n, Speed::RanOut { reached }));
@@ -2817,15 +2784,15 @@ fn speed() {
                             t.label(),
                             e.label(),
                             n * threads_per_core(),
-                            r.rows_per_sec,
-                            r.rows_per_sec * w.records.record_bytes() / 1e6,
-                            r.cpu,
+                            r.rows_per_sec(),
+                            r.mb_per_sec(),
+                            r.cpu_cores(),
                             r.peak as f64 / 1e6,
-                            r.broker,
-                            r.harness * 100.0,
+                            r.service_cores(),
+                            r.rest * 100.0,
                             ceiling_of(w, t).map_or(String::new(), |c| format!(
                                 "  of ceiling {:>3.0}%",
-                                r.rows_per_sec / c * 100.0
+                                r.rows_per_sec() / c * 100.0
                             )),
                             r.compression.map_or(String::new(), |c| format!("  gzip {c:.1}x"))
                         ),
@@ -2843,7 +2810,7 @@ fn speed() {
                             e,
                             n,
                             Speed::Timed {
-                                rate: r.rows_per_sec,
+                                rate: r.rows_per_sec(),
                                 warm: r.warm,
                             },
                         ));
@@ -2877,7 +2844,7 @@ fn table(
     cases: &[Case],
     engines: &[Engine],
     counts: &[usize],
-    timed: &[(Case, Engine, usize, Result<Timed, String>)],
+    timed: &[(Case, Engine, usize, Result<Measured, String>)],
     refused: &[(Case, Engine, String)],
     ceilings: &[(In, &str, f64)],
 ) -> String {
@@ -2901,7 +2868,7 @@ fn table(
                     out.push_str(&format!("{head} check failed: {} | | | | | | | | |\n", one_line(why)));
                     continue;
                 }
-                let runs: Vec<&Result<Timed, String>> = timed
+                let runs: Vec<&Result<Measured, String>> = timed
                     .iter()
                     .filter(|r| same(r.0, case) && r.1 == e && r.2 == n)
                     .map(|r| &r.3)
@@ -2910,15 +2877,15 @@ fn table(
                     out.push_str(&format!("{head} failed: {} | | | | | | | | |\n", one_line(why)));
                     continue;
                 }
-                let mut ok: Vec<&Timed> = runs.iter().filter_map(|r| r.as_ref().ok()).collect();
+                let mut ok: Vec<&Measured> = runs.iter().filter_map(|r| r.as_ref().ok()).collect();
                 if ok.is_empty() {
                     continue;
                 }
-                ok.sort_by(|a, b| a.rows_per_sec.total_cmp(&b.rows_per_sec));
+                ok.sort_by(|a, b| a.rows_per_sec().total_cmp(&b.rows_per_sec()));
                 let median = ok[ok.len() / 2];
-                let spread = (ok[ok.len() - 1].rows_per_sec - ok[0].rows_per_sec) / median.rows_per_sec;
+                let spread = (ok[ok.len() - 1].rows_per_sec() - ok[0].rows_per_sec()) / median.rows_per_sec();
                 let broker = if t.kafka() || matches!(t.to, Out::S3 | Out::AzureBlob) || t.from == In::S3Sqs {
-                    format!("{:.2}", median.broker)
+                    format!("{:.2}", median.service_cores())
                 } else {
                     String::new()
                 };
@@ -2926,20 +2893,20 @@ fn table(
                 let share = ceilings
                     .iter()
                     .find(|c| (c.0, c.1) == (t.from, w.records.name))
-                    .map(|c| median.rows_per_sec / c.2);
+                    .map(|c| median.rows_per_sec() / c.2);
                 let speed = match share {
-                    Some(s) if s > HEADROOM => format!("harness-bound, {:.0}", median.rows_per_sec),
-                    _ => format!("{:.0}", median.rows_per_sec),
+                    Some(s) if s > HEADROOM => format!("harness-bound, {:.0}", median.rows_per_sec()),
+                    _ => format!("{:.0}", median.rows_per_sec()),
                 };
                 let share = share.map_or(String::new(), |s| format!("{:.0}%", s * 100.0));
                 out.push_str(&format!(
                     "{head} {speed} | {:.0} | {:.0}% | {:.0} | {:.2} | {:.0} MB | {broker} | {:.0}% | {share} |\n",
-                    median.rows_per_sec * w.records.record_bytes() / 1e6,
+                    median.mb_per_sec(),
                     spread * 100.0,
-                    median.rows_per_sec / median.cpu,
-                    median.cpu,
+                    median.rows_per_sec() / median.cpu_cores(),
+                    median.cpu_cores(),
                     median.peak as f64 / 1e6,
-                    median.harness * 100.0
+                    median.rest * 100.0
                 ));
             }
         }
@@ -3412,7 +3379,7 @@ mod announced {
     use super::*;
 
     pub struct Objects {
-        containers: Vec<Container>,
+        pub containers: Vec<Container>,
         /// Where an engine reaches S3 and SQS.
         pub url: String,
         /// The queues `announce` has made, which are deleted when the services' cores are given back. A panic during a
@@ -3589,10 +3556,6 @@ mod announced {
         }
 
         /// CPU seconds the services have used.
-        pub fn cpu(&self) -> f64 {
-            self.containers.iter().map(|c| c.usage().0).sum()
-        }
-
         fn sqs(&self, action: &str, body: Value) -> Value {
             let answer = sqs_answer(action, body).unwrap_or_else(|| panic!("SQS answers {action}"));
             // An action that answers nothing, such as DeleteQueue, may send no body at all.
@@ -4019,14 +3982,7 @@ mod tests {
     /// A run whose timed slices swung ([`swung`]) is invalid.
     #[test]
     fn a_run_whose_slices_swung_is_invalid() {
-        let run = Timed {
-            rows_per_sec: 1_000.0,
-            documents: 30_000,
-            seconds: 30.0,
-            swung: swung(&[1_000.0, 30.0, 1_020.0]),
-            ..Default::default()
-        };
-        let why = counted("r", run).unwrap_err();
+        let why = swung(&[1_000.0, 30.0, 1_020.0]).expect("a swing").why("r");
         assert!(
             why.contains("r is invalid: its timed slice 2 ran at 30 records/s"),
             "{why}"
@@ -4035,7 +3991,7 @@ mod tests {
 
     /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
     /// fastest speed it reached; it fails when that many records are no more than it had, or when it ran out on its
-    /// rerun. A run that timed no records is invalid.
+    /// rerun.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
@@ -4061,13 +4017,6 @@ mod tests {
             again("r", 1, ran_out_at(0.0, 100_000.0, ten), one, FIRST_ROWS),
             Ok(1_937_500)
         );
-        let timed = Timed {
-            documents: 300_000,
-            ..Default::default()
-        };
-        assert!(counted("es-test-timed", timed.clone()).is_ok());
-        let why = counted("es-test-none", Timed { documents: 0, ..timed }).unwrap_err();
-        assert_eq!(why, "es-test-none timed no records");
     }
 
     /// A run from Kafka adds the records the input topic lacks of those it reads; a run to Kafka adds output for its
