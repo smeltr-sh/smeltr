@@ -30,13 +30,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredential, AwsCredentialProvider};
 use object_store::azure::{AzureAuthorizer, AzureConfigKey, AzureCredentialProvider, MicrosoftAzureBuilder};
 use object_store::client::{HttpClient, HttpConnector, HttpRequestBody};
 use object_store::gcp::{GcpCredentialProvider, GoogleCloudStorageBuilder};
 use object_store::path::Path;
 use object_store::{
-    Attribute, AttributeValue, Attributes, ClientConfigKey, ClientOptions, CredentialProvider, ObjectStore,
+    Attribute, AttributeValue, Attributes, ClientConfigKey, ClientOptions, CredentialProvider, ObjectMeta, ObjectStore,
     ObjectStoreExt,
 };
 use tokio_util::bytes::Bytes;
@@ -73,6 +74,42 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
+    /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
+    /// whole path segments: `a/b` holds `a/b/c`, not `a/bc`.
+    pub(crate) fn list(
+        &self,
+        prefix: &Path,
+        after: Option<&Path>,
+        mut more: impl FnMut(ObjectMeta) -> bool,
+    ) -> Result<(), String> {
+        let mut stream = match after {
+            Some(after) => self.store.list_with_offset(Some(prefix), after),
+            None => self.store.list(Some(prefix)),
+        };
+        let mut ended = false;
+        while !ended {
+            // A listing comes a page at a time; the entries of one page are taken in order before the next is asked.
+            let page = super::files::wait(&self.runtime, self.stall_after, async {
+                let mut page = Vec::new();
+                while page.len() < 1000 {
+                    match stream.next().await {
+                        Some(meta) => page.push(meta?),
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, object_store::Error>(page)
+            })?;
+            // S3 lists in key order, which `more` may rely on.
+            if !page.into_iter().all(&mut more) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the object at `path`; an object already gone is not an error.
     pub(crate) fn delete(&self, path: &Path) -> Result<(), String> {
         super::files::wait(&self.runtime, self.stall_after, async {

@@ -7,14 +7,18 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType as Arrow, TimeUnit};
+use object_store::path::Path;
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
+use crate::io::objects::Objects;
 use crate::io::parquet::OTHER_KEYS;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
@@ -99,6 +103,52 @@ pub enum Literal {
     Micros(i64),
     String(String),
     Binary(Vec<u8>),
+}
+
+/// How often a worker removes a table's orphan files, after a commit.
+const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When this process last removed each table's orphan files, keyed by the table's location. It outlives a committer,
+/// which closes when its table goes idle. If a thread panics holding the lock, the times it holds are still used.
+static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
+
+/// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
+/// answer counts the removal as done now.
+pub(crate) fn sweep_due(location: &str) -> bool {
+    let mut swept = SWEPT.lock();
+    let due = swept.get(location).is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+    if due {
+        swept.insert(location.to_string(), Instant::now());
+    }
+    due
+}
+
+/// Deletes every object under `places` that `reachable` does not hold and that was last written before `before`, and
+/// returns how many it deleted. A newer file may belong to a commit still being made.
+pub(crate) fn sweep(
+    objects: &Objects,
+    places: &[Path],
+    reachable: &HashSet<Path>,
+    before: SystemTime,
+) -> Result<usize, String> {
+    let mut deleted = 0;
+    let mut failed = None;
+    for place in places {
+        objects.list(place, None, |meta| {
+            if SystemTime::from(meta.last_modified) >= before || reachable.contains(&meta.location) {
+                return true;
+            }
+            match objects.delete(&meta.location) {
+                Ok(()) => deleted += 1,
+                Err(why) => failed = Some(why),
+            }
+            failed.is_none()
+        })?;
+        if let Some(why) = failed {
+            return Err(why);
+        }
+    }
+    Ok(deleted)
 }
 
 /// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
@@ -492,10 +542,71 @@ mod tests {
         BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StringArray,
         TimestampMicrosecondArray,
     };
+    use object_store::ObjectStoreExt;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    #[test]
+    fn a_sweep_deletes_old_unreachable_objects_and_keeps_the_rest() {
+        let objects = Objects {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            runtime: crate::io::objects::runtime().unwrap(),
+            stall_after: Duration::from_secs(10),
+            memory: crate::memory_bank::ample(),
+        };
+        let keys = [
+            "t/data/kept",
+            "t/data/lost",
+            "t/metadata/lost",
+            "t/database/lost",
+            "u/lost",
+        ]
+        .map(Path::from);
+        let runtime = objects.runtime.clone();
+        for key in &keys {
+            runtime.block_on(objects.store.put(key, vec![0].into())).unwrap();
+        }
+        let reachable = HashSet::from([keys[0].clone()]);
+        // `t/database` is under `t`, not `t/data`, and a place under another is listed again harmlessly.
+        let places = ["t/data", "t"].map(Path::from);
+        assert_eq!(
+            sweep(
+                &objects,
+                &places,
+                &reachable,
+                SystemTime::now() - Duration::from_secs(60)
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            sweep(
+                &objects,
+                &places,
+                &reachable,
+                SystemTime::now() + Duration::from_secs(1)
+            ),
+            Ok(3)
+        );
+        let left: Vec<bool> = keys
+            .iter()
+            .map(|k| runtime.block_on(objects.store.head(k)).is_ok())
+            .collect();
+        assert_eq!(left, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_sweep_is_due_once_each_day_for_each_table() {
+        assert!(sweep_due("s3://b/due-once"));
+        assert!(!sweep_due("s3://b/due-once"));
+        assert!(sweep_due("s3://b/due-once-other"));
+        SWEPT.lock().insert(
+            "s3://b/due-once".into(),
+            Instant::now().checked_sub(SWEEP_EVERY).unwrap(),
+        );
+        assert!(sweep_due("s3://b/due-once"));
+    }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and
     /// under `each` a partition on a key's name is read from that key in `OTHER_KEYS`; every other name is read as it
