@@ -239,7 +239,13 @@ async function step(walk: Walk, action: Action): Promise<string | Nothing> {
     }
     case 'choose': {
       const all = page.locator(CHOICES);
-      const usable = await controls(page, CHOICES);
+      let usable = await controls(page, CHOICES);
+      // Few screens hold a choice, so a walk with none on screen takes the Map's, which every signed-in person has.
+      if (usable.length === 0 && (await screen(page)) === 'app') {
+        await page.evaluate(() => (location.hash = '#/map'));
+        await settled(page);
+        usable = await controls(page, CHOICES);
+      }
       const i = rng.index(usable.length);
       const target = i === undefined ? undefined : all.nth(usable[i]);
       if (target === undefined) return { nothing: 'choose: nothing to choose' };

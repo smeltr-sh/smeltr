@@ -37,9 +37,14 @@ runs:
     # The checks build with the newest stable, so the cache's key must name it, not the runner image's.
     - shell: bash
       run: rustup update stable --no-self-update
+    # A new runner image moves the tools it installed, such as Go, and a build restored from the last image's cache
+    # still names their old paths. So each image builds from its own cache.
+    - id: image
+      shell: bash
+      run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
     - if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        shared-key: ${{ runner.os }}-${{ runner.arch }}-test
+        shared-key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-test
         # Only main's nightly writes the cache, so a pull request reads one build of main rather than evicting it.
         save-if: ${{ github.ref == 'refs/heads/main' }}
