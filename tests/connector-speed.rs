@@ -23,7 +23,7 @@
 //! row that stops gaining names, under Bound by, what keeps the worker from its cores; the cores left to everything
 //! else are those the largest count leaves. With more than one thread count, each row's records per thread-second must
 //! stay within `SCALING_WITHIN` of the same connector's at its fewest threads, until something outside the worker
-//! saturates ([`unscaled`]).
+//! saturates ([`table::unscaled`]).
 #![cfg(target_os = "linux")]
 
 mod certs;
@@ -37,6 +37,7 @@ mod live;
 mod panos;
 #[allow(dead_code)]
 mod reference;
+mod table;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
+use engines::results;
+use table::{Ended, Run, Subject};
 
 /// One source or destination, as a row of the table.
 struct Case {
@@ -250,6 +253,12 @@ fn line(i: u64) -> String {
     (reference::json_app::PIPELINE.line)(i)
 }
 
+/// Returns the mean size in bytes of the records `line` makes, over the records each check sends.
+fn mean_bytes(line: Line) -> f64 {
+    let bytes: usize = (0..engines::CHECK_ROWS).map(|i| line(i).len()).sum();
+    bytes as f64 / engines::CHECK_ROWS as f64
+}
+
 /// What a row's worker runs between its source and its destination.
 struct Pipeline {
     steps: Value,
@@ -350,7 +359,14 @@ fn speed() {
     let _bare = BareAfter;
     let used: Vec<&str> = cases.iter().flat_map(|c| c.services).copied().collect();
     let _pinned = Pinned::off(&cores, &used);
-    let mut table: Vec<(&str, Link, Row)> = Vec::new();
+    let mut runs: Vec<Run> = Vec::new();
+    let hosts = results::hosts(&[]);
+    // A connector row publishes no files.
+    let write = |complete: bool, runs: &[Run]| {
+        results::write(&results::collect(complete, &hosts, &[], &[], runs, &[], |_| {
+            Default::default()
+        }))
+    };
     let linked: Vec<Vec<(&Case, Link)>> = (cases.iter())
         .map(|&c| passes.iter().map(|&l| (c, l)).collect())
         .collect();
@@ -382,83 +398,41 @@ fn speed() {
             }
         },
         // A row that fails is a row of the table, and the rows after it still run.
-        |(case, link), n, result| {
-            let row = match result {
-                Ok(Some(m)) => Row::Measured(m),
-                Ok(None) => Row::Skipped,
-                Err(why) => Row::Failed(n, why),
+        |(case, link), threads, result| {
+            let subject = Subject {
+                engine: "smeltr",
+                ran: format!("{} {}", case.name, link.label()),
+                ceiling: None,
             };
-            table.push((case.name, link, row));
-            if let Some((_, _, Row::Measured(m))) = table.last() {
-                let share = of_fewest(&table, case.name, link, m);
+            let ended = match result {
+                Ok(Some(m)) => Ended::Measured(m),
+                Ok(None) => Ended::Skipped,
+                Err(why) => Ended::Failed(why),
+            };
+            if let Ended::Measured(m) = &ended {
+                let share = table::of_fewest(&runs, &subject, m) * 100.0;
                 println!(
-                    "{:<24} {:<6} {n}t {:>4.0}% {}",
+                    "{:<24} {:<6} {threads}t {share:>4.0}% {}",
                     case.name,
                     link.label(),
-                    share * 100.0,
                     m.row()
                 );
             }
+            runs.push(Run {
+                subject,
+                threads,
+                ended,
+            });
+            write(false, &runs);
         },
     );
-    println!("\n{}", markdown(&table));
-    let failed = table.iter().filter(|(_, _, r)| matches!(r, Row::Failed(..))).count();
+    println!("\n{}", table::markdown(&runs));
+    write(true, &runs);
+    println!("results: {}", results::path().display());
+    let failed = table::failed(&runs);
     assert_eq!(failed, 0, "{failed} rows failed; the table says which and why");
-    let unscaled = unscaled(&table);
+    let unscaled = table::unscaled(&runs);
     assert!(unscaled.is_empty(), "rows that did not scale:\n{}", unscaled.join("\n"));
-}
-
-/// How far a row's records per thread-second may differ, up or down, from the same connector's at its fewest threads
-/// while only the worker saturates.
-const SCALING_WITHIN: f64 = 0.2;
-
-fn measured<'a>(table: &'a [(&str, Link, Row)], name: &str, link: Link) -> impl Iterator<Item = &'a Measured> {
-    (table.iter()).filter_map(move |(n, l, row)| match row {
-        Row::Measured(m) if *n == name && *l == link => Some(m),
-        _ => None,
-    })
-}
-
-/// Returns `m`'s records per thread-second as a share of the mean over the rounds at the fewest threads of `name` on
-/// `link`.
-fn of_fewest(table: &[(&str, Link, Row)], name: &str, link: Link, m: &Measured) -> f64 {
-    let fewest = measured(table, name, link).map(|b| b.threads).min();
-    let base: Vec<f64> = (measured(table, name, link))
-        .filter(|b| Some(b.threads) == fewest)
-        .map(Measured::records_per_thread_sec)
-        .collect();
-    m.records_per_thread_sec() / (base.iter().sum::<f64>() / base.len() as f64)
-}
-
-/// Returns the rows that have more threads than the same connector's fewest and whose records per thread-second differ
-/// by more than `SCALING_WITHIN` from the connector's at its fewest threads, unless the peer or the harness's cores
-/// saturated at the row's thread count or at a lower one.
-fn unscaled(table: &[(&str, Link, Row)]) -> Vec<String> {
-    (table.iter())
-        .filter_map(|&(name, link, ref row)| {
-            let Row::Measured(m) = row else { return None };
-            let share = of_fewest(table, name, link, m);
-            let above = measured(table, name, link).any(|o| o.threads < m.threads);
-            let outside = measured(table, name, link).any(|o| o.threads <= m.threads && o.outside());
-            (above && (share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
-                format!(
-                    "{name} {}: {} threads give {:.0}% of the records per thread-second of its fewest threads",
-                    link.label(),
-                    m.threads,
-                    share * 100.0
-                )
-            })
-        })
-        .collect()
-}
-
-/// One row of the table.
-enum Row {
-    Measured(Measured),
-    /// Its service is not running.
-    Skipped,
-    /// At this many transform threads, and why.
-    Failed(usize, String),
 }
 
 /// What a panic said, as `panic!` formats it.
@@ -584,7 +558,11 @@ struct Measured {
     delivered_while_timed: u64,
     /// From the start of its warm-up to the start of its timing.
     warm: Duration,
-    bytes: u64,
+    /// The bytes the harness put in for the records read while it was timed.
+    bytes_in: u64,
+    /// The bytes the harness received while it was timed; `None` when the output went where the harness does not
+    /// count it.
+    bytes_out: Option<u64>,
     wall: Duration,
     /// Hardware threads the engine ran on.
     threads: usize,
@@ -661,8 +639,12 @@ impl Measured {
         self.service / self.wall.as_secs_f64()
     }
 
-    fn mb_per_sec(&self) -> f64 {
-        self.bytes as f64 / self.wall.as_secs_f64() / 1e6
+    fn mb_in_per_sec(&self) -> f64 {
+        self.bytes_in as f64 / self.wall.as_secs_f64() / 1e6
+    }
+
+    fn mb_out_per_sec(&self) -> Option<f64> {
+        (self.bytes_out).map(|b| b as f64 / self.wall.as_secs_f64() / 1e6)
     }
 
     /// A share of one core, for each of a transform thread on average, the busiest other thread and the peer.
@@ -699,45 +681,12 @@ impl Measured {
         format!(
             "{:>9.0} rows/s {:>7.1} MB/s {:>9.0} records/thread-s {:>5.1} service cores  bound: {}",
             self.rows_per_sec(),
-            self.mb_per_sec(),
+            self.mb_in_per_sec(),
             self.records_per_thread_sec(),
             self.service_cores(),
             self.bound()
         )
     }
-}
-
-fn markdown(table: &[(&str, Link, Row)]) -> String {
-    let mut out = String::from(
-        "| Connector | Link | Threads | rows/s | MB/s | records/thread-s | vs fewest threads | Service cores | Bound by |\n\
-         |---|---|---:|---:|---:|---:|---:|---:|---|\n",
-    );
-    for (name, link, row) in table {
-        match row {
-            Row::Measured(m) => out.push_str(&format!(
-                "| {name} | {} | {} | {:.0} | {:.1} | {:.0} | {:.0}% | {:.1} | {} |\n",
-                link.label(),
-                m.threads,
-                m.rows_per_sec(),
-                m.mb_per_sec(),
-                m.records_per_thread_sec(),
-                of_fewest(table, name, *link, m) * 100.0,
-                m.service_cores(),
-                m.bound()
-            )),
-            Row::Skipped => out.push_str(&format!(
-                "| {name} | {} | | skipped: no service | | | | | |\n",
-                link.label()
-            )),
-            // One line, so a reason with a pipe or a newline keeps the table's shape.
-            Row::Failed(threads, reason) => out.push_str(&format!(
-                "| {name} | {} | {threads} | failed: {} | | | | | |\n",
-                link.label(),
-                reason.replace('|', "/").replace('\n', " ")
-            )),
-        }
-    }
-    out
 }
 
 /// Whether the services sit behind `bench/network`'s link or none.
@@ -1077,9 +1026,16 @@ impl Usage {
     }
 
     /// Returns what was used from `before` to now, while `rows` records were read and `delivered_while_timed` records
-    /// delivered, after a warm-up of `warm`. `bytes` is the input's bytes for an engine or sender row and the delivered
-    /// bytes for a sink row.
-    fn since(&self, before: &Usage, rows: u64, delivered_while_timed: u64, bytes: u64, warm: Duration) -> Measured {
+    /// delivered, after a warm-up of `warm`, with `bytes_in` put in and `bytes_out` received.
+    fn since(
+        &self,
+        before: &Usage,
+        rows: u64,
+        delivered_while_timed: u64,
+        bytes_in: u64,
+        bytes_out: Option<u64>,
+        warm: Duration,
+    ) -> Measured {
         let used = |tid: i32, now: f64| now - before.threads.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2);
         let transform = self
             .threads
@@ -1098,7 +1054,8 @@ impl Usage {
             rows,
             delivered_while_timed,
             warm,
-            bytes,
+            bytes_in,
+            bytes_out,
             wall: self.at - before.at,
             threads: self.transform_cores,
             cpu: self.cpu - before.cpu,
@@ -1219,8 +1176,10 @@ fn time_row(case: &Case, run: &str, rows: u64, link: Link, cores: &Cores) -> Opt
 struct Counts<'a> {
     /// Records delivered so far.
     records: &'a dyn Fn() -> u64,
-    /// Their bytes.
-    bytes: &'a dyn Fn() -> u64,
+    /// The bytes the harness has put in so far.
+    bytes_in: &'a dyn Fn() -> u64,
+    /// The bytes the harness has received so far, when it counts them.
+    bytes_out: Option<&'a dyn Fn() -> u64>,
     /// Records delivered for each record read.
     kept: f64,
     /// For a sender that must be refused while it is timed, the requests refused so far: a sender never refused set
@@ -1254,7 +1213,8 @@ fn timed(
             &worker.transform,
             &worker.rest,
         );
-        (usage, (counts.bytes)(), refused())
+        let bytes = ((counts.bytes_in)(), counts.bytes_out.map(|b| b()));
+        (usage, bytes, refused())
     });
     if c.ran_out {
         return Ran::RanOut {
@@ -1274,7 +1234,14 @@ fn timed(
     let read = (c.records as f64 / counts.kept).round() as u64;
     Ran::Timed(Measured {
         engine: "smeltr",
-        ..c.to.0.since(&c.from.0, read, c.records, c.to.1 - c.from.1, c.warm)
+        ..c.to.0.since(
+            &c.from.0,
+            read,
+            c.records,
+            c.to.1.0 - c.from.1.0,
+            c.to.1.1.zip(c.from.1.1).map(|(to, from)| to - from),
+            c.warm,
+        )
     })
 }
 
@@ -1290,9 +1257,12 @@ fn time_source(run: &str, decl: Value, first: Option<u64>, rows: u64, case: &Cas
         pipeline.steps,
     );
     let peer = containers(case.services);
+    let line_bytes = mean_bytes(line);
     let counts = Counts {
         records: &|| sink.rows(),
-        bytes: &|| sink.bytes(),
+        // The lines seeded for the records read.
+        bytes_in: &|| (sink.rows() as f64 / pipeline.kept * line_bytes) as u64,
+        bytes_out: Some(&|| sink.bytes()),
         kept: pipeline.kept,
         refused: None,
     };
@@ -1339,7 +1309,8 @@ fn time_destination(
     let busy = || sender.busy();
     let counts = Counts {
         records: &|| sender.acked(),
-        bytes: &|| sender.bytes(),
+        bytes_in: &|| sender.bytes(),
+        bytes_out: None,
         kept: 1.0,
         refused: files.then_some(&busy),
     };
@@ -1372,7 +1343,7 @@ fn time_receiver(
         id: relay.id.clone(),
     }];
     // Requests are pushed and never run out; a stream of lines holds `rows`.
-    let (_sender, most) = match sending {
+    let (sender, most) = match sending {
         Sending::Requests(push) | Sending::Records(push) => (
             Some(Sender::start(
                 &format!("http://127.0.0.1:{}{}", relay.port, push.path),
@@ -1390,9 +1361,15 @@ fn time_receiver(
             (None, rows)
         }
     };
+    let syslog_bytes = mean_bytes(syslog_line);
     let counts = Counts {
         records: &|| sink.rows(),
-        bytes: &|| sink.bytes(),
+        // A stream of syslog lines counts the lines for the records read.
+        bytes_in: &|| match &sender {
+            Some(sender) => sender.bytes(),
+            None => (sink.rows() as f64 / pipeline.kept * syslog_bytes) as u64,
+        },
+        bytes_out: Some(&|| sink.bytes()),
         kept: pipeline.kept,
         refused: None,
     };
@@ -3353,52 +3330,6 @@ mod receivers {
     }
 }
 
-/// A row's records per thread-second may differ from the same connector's at its fewest threads by up to
-/// `SCALING_WITHIN` while only the worker saturates, and is not checked from the first thread count at which the peer
-/// or the harness's cores saturate.
-#[test]
-fn a_row_scales_while_only_the_worker_saturates() {
-    let at = |threads: usize, rows: u64, peer: f64| {
-        Row::Measured(Measured {
-            rows,
-            warm: Duration::ZERO,
-            bytes: 0,
-            wall: Duration::from_secs(10),
-            threads,
-            transform: 0.0,
-            busiest: (String::new(), 0.0),
-            peer: ("peer", peer),
-            service: peer,
-            rest: 0.0,
-            cores: 1.0,
-            ..Measured::default()
-        })
-    };
-    // `bound` names the transform threads before the peer, and the row is still exempt because the peer saturated.
-    let mut both = at(2, 1_000_000, 9.0);
-    if let Row::Measured(m) = &mut both {
-        m.transform = 18.0;
-    }
-    let table = [
-        ("a", Link::Bare, at(1, 1_000_000, 0.0)),
-        ("a", Link::Bare, at(2, 1_800_000, 0.0)),
-        ("a", Link::Bare, at(4, 3_080_000, 0.0)),
-        ("a", Link::Bare, at(1, 1_000_000, 0.0)),
-        ("a", Link::Bare, at(2, 1_700_000, 0.0)),
-        ("a", Link::Bare, at(4, 3_400_000, 0.0)),
-        ("b", Link::Bare, at(1, 1_000_000, 0.0)),
-        ("b", Link::Bare, both),
-        ("b", Link::Bare, at(4, 1_000_000, 0.0)),
-        ("b", Link::Shaped, Row::Skipped),
-        ("c", Link::Bare, at(1, 1_000_000, 0.0)),
-        ("c", Link::Bare, at(1, 2_000_000, 0.0)),
-    ];
-    assert_eq!(
-        unscaled(&table),
-        ["a bare: 4 threads give 77% of the records per thread-second of its fewest threads"]
-    );
-}
-
 /// A row's worker gets whole cores, both hardware threads of each, and everything else gets the cores that remain.
 #[test]
 fn the_worker_gets_both_hardware_threads_of_whole_cores() {
@@ -3428,7 +3359,7 @@ fn a_row_names_whose_resource_ran_out() {
     let at = |transform: f64, busiest: f64, peer: f64, rest: f64, cores: f64| Measured {
         rows: 1_000_000,
         warm: Duration::ZERO,
-        bytes: 0,
+        bytes_in: 0,
         wall: Duration::from_secs(10),
         threads: 1,
         transform,
@@ -3468,7 +3399,16 @@ fn a_row_names_whose_resource_ran_out() {
     let waited = at(0.0, 0.0, 8.9, 0.0, 0.0);
     assert_eq!(waited.bound(), "nothing saturated");
     assert!(
-        markdown(&[("postgres source", Link::Bare, Row::Measured(waited))]).contains("| 1.5 | nothing saturated |"),
+        table::markdown(&[Run {
+            subject: Subject {
+                engine: "smeltr",
+                ran: "postgres source bare".into(),
+                ceiling: None
+            },
+            threads: 1,
+            ended: Ended::Measured(waited)
+        }])
+        .contains("| 1.5 | 0% |  | nothing saturated |"),
         "a row shows the cores the service used"
     );
 }

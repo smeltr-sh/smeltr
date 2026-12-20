@@ -20,7 +20,7 @@ use crate::clock::{FIRST_ROWS, Gauge, MOST_WARM, Ran, Sweep, ran_out_at, seeded,
 
 /// What `just engine-speed` compares. Each runs the image named here, pinned so a rerun runs the same.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Engine {
+pub(crate) enum Engine {
     /// The `dist` binary, in `smeltr/Dockerfile`'s image: the distribution it was built on.
     Smeltr,
     /// The Apache-2.0 distribution, without X-Pack.
@@ -94,7 +94,7 @@ impl Engine {
 
 /// Where an engine takes records: HTTP and Kafka for every engine, and each other source smeltr and Vector share.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum In {
+pub(crate) enum In {
     /// Pushed by the harness's sender, each request answered by the engine.
     Http,
     /// Pulled from the topic the harness seeded, on the broker the run starts.
@@ -194,7 +194,7 @@ impl In {
 
 /// Where an engine delivers records.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Out {
+pub(crate) enum Out {
     /// To the harness's sink.
     Http,
     /// To a topic of the run's own, on the broker the run starts.
@@ -234,7 +234,7 @@ impl Out {
 /// How records reach an engine and leave it. Each source and each destination is timed alone, HTTP its other end: the
 /// leg every engine runs fastest, so the leg under test sets the row's speed.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Transport {
+pub(crate) struct Transport {
     from: In,
     to: Out,
 }
@@ -398,8 +398,7 @@ pub(crate) struct Records {
 impl Records {
     /// The mean size in bytes of its records, as a source reads them, over the records each check sends.
     fn record_bytes(self) -> f64 {
-        let bytes: usize = (0..CHECK_ROWS).map(|i| (self.line)(i).len()).sum();
-        bytes as f64 / CHECK_ROWS as f64
+        mean_bytes(self.line)
     }
 }
 
@@ -842,7 +841,7 @@ const STORE_SECS: u64 = 5;
 const RUN_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// Records the check sends each engine.
-const CHECK_ROWS: u64 = 20_000;
+pub(crate) const CHECK_ROWS: u64 = 20_000;
 
 /// The broker every Kafka row runs against.
 const KAFKA_IMAGE: &str = "apache/kafka:4.4.0";
@@ -1776,7 +1775,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
     Running { container, push }
 }
 
-mod results;
+pub(crate) mod results;
 
 /// Logstash's pipeline and settings, as its performance tuning guide sets them for throughput.
 mod logstash {
@@ -2066,6 +2065,16 @@ impl<'a> Delivered<'a> {
         }
     }
 
+    /// The bytes delivered so far, as the harness received them; `None` when the broker, not the harness, receives
+    /// them.
+    fn bytes(&self) -> Option<u64> {
+        match self.give {
+            Give::Sink { .. } => Some(self.sink.bytes()),
+            Give::Kafka { .. } => None,
+            Give::Store(store) => Some(store.stored()),
+        }
+    }
+
     /// How many times smaller gzip made what the engine delivered, or `None` when it delivered nothing gzipped.
     fn compression(&self) -> Option<f64> {
         match self.give {
@@ -2313,7 +2322,7 @@ fn published_dir(w: &Workload, transport: Transport, engine: Engine) -> PathBuf 
 
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
 /// engine's, so it is reported as harness-bound instead of as the engine's.
-const HEADROOM: f64 = 0.7;
+pub(crate) const HEADROOM: f64 = 0.7;
 
 /// How fast `count` grows while a stand-in for an engine takes input, after a second's warm-up, and how busy that
 /// keeps the harness's `rest` cores. The window closes after five seconds or `most` more records, whichever is first,
@@ -2473,13 +2482,26 @@ fn time(
         stepped: matches!(ends.give, Give::Store(_)).then_some(Duration::from_secs(STORE_SECS)),
         held: None,
     };
+    // A row the harness seeds counts the lines seeded for the records read; a row it sends to, the bodies sent.
+    let seeded_bytes = match transport.from {
+        In::Syslog => mean_bytes(syslog_line),
+        _ => w.records.record_bytes(),
+    };
+    let bytes_in = || {
+        sender
+            .as_ref()
+            .map_or((count() as f64 / kept * seeded_bytes) as u64, Sender::bytes)
+    };
     let c = clock::clock(run, warm(rows), &gauge, &mut each, || {
-        Usage::now(running.container.used(), peer(broker), cpus, rest)
+        let used = Usage::now(running.container.used(), peer(broker), cpus, rest);
+        (used, bytes_in(), delivered.bytes())
     });
     // A row's speed counts the records read, as connector rows do.
     let read = (c.records as f64 / kept).round() as u64;
-    let bytes = (read as f64 * w.records.record_bytes()) as u64;
-    let measured = c.to.since(&c.from, read, c.records, bytes, c.warm);
+    let bytes_out = c.to.2.zip(c.from.2).map(|(to, from)| to - from);
+    let measured =
+        c.to.0
+            .since(&c.from.0, read, c.records, c.to.1 - c.from.1, bytes_out, c.warm);
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
         Some(sender) => {
@@ -2523,7 +2545,7 @@ fn time(
 }
 
 /// One row: which pipeline, over which transport.
-type Case<'a> = (&'a Workload, Transport);
+pub(crate) type Case<'a> = (&'a Workload, Transport);
 
 #[test]
 #[ignore = "run by `just engine-speed`"]
@@ -2703,7 +2725,27 @@ fn speed() {
     }
 
     let hosts = results::hosts(&engines);
-    let mut timed: Vec<(Case, Engine, usize, Result<Measured, String>)> = Vec::new();
+    let subject = |(w, t): Case, e: Engine| Subject {
+        engine: e.label(),
+        ran: format!("{} {}", w.name, t.label()),
+        ceiling: ceiling_of(w, t),
+    };
+    let least = *sweep.threads.iter().min().unwrap();
+    let mut runs: Vec<Run> = (refused.iter())
+        .map(|(case, e, why)| Run {
+            subject: subject(*case, *e),
+            threads: least,
+            ended: Ended::CheckFailed(why.clone()),
+        })
+        .collect();
+    let published = |s: &Subject| {
+        (cases.iter())
+            .flat_map(|&c| engines.iter().map(move |&e| (c, e)))
+            .find(|&(c, e)| subject(c, e) == *s)
+            .map_or_else(std::collections::BTreeMap::new, |((w, t), e)| {
+                results::published(&published_dir(w, t, e))
+            })
+    };
     // Each case's engines whose check passed, one after another at each thread count.
     let checked: Vec<Vec<(Case, Engine)>> = (cases.iter())
         .map(|&(w, t)| {
@@ -2739,7 +2781,7 @@ fn speed() {
                     t.label(),
                     e.label(),
                     r.rows_per_sec(),
-                    r.mb_per_sec(),
+                    r.mb_in_per_sec(),
                     r.cpu_cores(),
                     r.peak as f64 / 1e6,
                     r.service_cores(),
@@ -2757,98 +2799,32 @@ fn speed() {
                     e.label()
                 ),
             }
-            timed.push(((w, t), e, n, result));
-            results::write(&results::collect(
-                false, &hosts, &engines, &cases, &timed, &refused, &ceilings,
-            ));
+            let ended = result.map_or_else(Ended::Failed, Ended::Measured);
+            runs.push(Run {
+                subject: subject((w, t), e),
+                threads: n,
+                ended,
+            });
+            let results = results::collect(false, &hosts, &engines, &cases, &runs, &ceilings, published);
+            results::write(&results);
         },
     );
-    println!(
-        "\n{}",
-        table(&cases, &engines, &sweep.threads, &timed, &refused, &ceilings)
-    );
+    println!("\n{}", table::markdown(&runs));
     results::write(&results::collect(
-        true, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+        true, &hosts, &engines, &cases, &runs, &ceilings, published,
     ));
     println!("results: {}", results::path().display());
-    let failed = timed.iter().filter(|t| t.3.is_err()).count() + refused.len();
+    let failed = table::failed(&runs);
     assert_eq!(
         failed, 0,
         "{failed} rows or checks failed; the table says which and why"
     );
+    let unscaled = table::unscaled(&runs);
+    assert!(unscaled.is_empty(), "rows that did not scale:\n{}", unscaled.join("\n"));
 }
 
 fn same(a: Case, b: Case) -> bool {
     a.0.name == b.0.name && a.1 == b.1
-}
-
-/// One row for each pipeline, transport, engine and thread count: the median of its rounds, and their spread.
-fn table(
-    cases: &[Case],
-    engines: &[Engine],
-    counts: &[usize],
-    timed: &[(Case, Engine, usize, Result<Measured, String>)],
-    refused: &[(Case, Engine, String)],
-    ceilings: &[(In, &str, f64)],
-) -> String {
-    let mut out = String::from(
-        "| Pipeline | Transport | Engine | Threads | records/s | Input MB/s | Spread | records/s per thread used | Threads used | \
-         Peak memory | Service cores | Harness busy | Of harness ceiling |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
-    );
-    let one_line = |why: &str| why.replace('|', "/").replace('\n', " ");
-    for &case in cases {
-        let (w, t) = case;
-        for &n in counts {
-            for &e in engines {
-                let head = format!("| {} | {} | {} | {} |", w.name, t.label(), e.label(), n);
-                if let Some((_, _, why)) = refused.iter().find(|r| same(r.0, case) && r.1 == e) {
-                    out.push_str(&format!("{head} check failed: {} | | | | | | | | |\n", one_line(why)));
-                    continue;
-                }
-                let runs: Vec<&Result<Measured, String>> = timed
-                    .iter()
-                    .filter(|r| same(r.0, case) && r.1 == e && r.2 == n)
-                    .map(|r| &r.3)
-                    .collect();
-                if let Some(Err(why)) = runs.iter().find(|r| r.is_err()) {
-                    out.push_str(&format!("{head} failed: {} | | | | | | | | |\n", one_line(why)));
-                    continue;
-                }
-                let mut ok: Vec<&Measured> = runs.iter().filter_map(|r| r.as_ref().ok()).collect();
-                if ok.is_empty() {
-                    continue;
-                }
-                ok.sort_by(|a, b| a.rows_per_sec().total_cmp(&b.rows_per_sec()));
-                let median = ok[ok.len() / 2];
-                let spread = (ok[ok.len() - 1].rows_per_sec() - ok[0].rows_per_sec()) / median.rows_per_sec();
-                let broker = if t.kafka() || matches!(t.to, Out::S3 | Out::AzureBlob) || t.from == In::S3Sqs {
-                    format!("{:.2}", median.service_cores())
-                } else {
-                    String::new()
-                };
-                // A harness-bound row says so where its speed would be: it is not the engine's.
-                let share = ceilings
-                    .iter()
-                    .find(|c| (c.0, c.1) == (t.from, w.records.name))
-                    .map(|c| median.rows_per_sec() / c.2);
-                let speed = match share {
-                    Some(s) if s > HEADROOM => format!("harness-bound, {:.0}", median.rows_per_sec()),
-                    _ => format!("{:.0}", median.rows_per_sec()),
-                };
-                let share = share.map_or(String::new(), |s| format!("{:.0}%", s * 100.0));
-                out.push_str(&format!(
-                    "{head} {speed} | {:.0} | {:.0}% | {:.0} | {:.2} | {:.0} MB | {broker} | {:.0}% | {share} |\n",
-                    median.mb_per_sec(),
-                    spread * 100.0,
-                    median.rows_per_sec() / median.cpu_cores(),
-                    median.cpu_cores(),
-                    median.peak as f64 / 1e6,
-                    median.rest * 100.0
-                ));
-            }
-        }
-    }
-    out
 }
 
 /// NiFi takes its flow from its REST API, so the harness builds it there: the transport's consumer, the pipeline's
@@ -3735,6 +3711,11 @@ mod stores {
                 }
             }
             counted.1
+        }
+
+        /// The bytes of the objects counted, as stored.
+        pub fn stored(&self) -> u64 {
+            self.gzipped[0].load(Ordering::Relaxed)
         }
 
         /// How many times smaller gzip made the objects counted, or `None` before any object was counted.
