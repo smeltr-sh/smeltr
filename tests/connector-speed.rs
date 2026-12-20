@@ -40,6 +40,7 @@ mod reference;
 mod table;
 
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -50,6 +51,7 @@ use serde_json::{Value, json};
 
 use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
 use engines::results;
+use harness::receiver::{free_loopback, free_port};
 use table::{Ended, Run, Subject};
 
 /// One source or destination, as a row of the table.
@@ -296,6 +298,40 @@ fn a_row_of_lines_runs_json_app_and_counts_what_it_drops() {
     let other = pipeline(None, 10_000);
     assert_eq!(other.steps, json!([]), "a row of other records ran a pipeline");
     assert!(other.kept == 1.0, "a pass-through dropped records");
+}
+
+/// A process runs until it exits, and not after, reaped or not.
+#[test]
+fn running_ends_when_a_process_exits() {
+    assert!(running(std::process::id()));
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    harness::wait::wait_until("true to exit", Duration::from_secs(10), || !running(pid));
+    child.wait().unwrap();
+    assert!(!running(pid), "a reaped process runs");
+}
+
+/// A worker that exited fails its row with what its console says, rather than leaving its row to wait for records.
+#[test]
+#[should_panic(expected = "exited-worker: the worker exited: smeltr: refusing to start")]
+fn check_fails_once_the_worker_exits() {
+    let data_dir = repo().join("target/connector-speed/exited-worker");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let console = "smeltr: refusing to start -- the metrics endpoint could not listen";
+    std::fs::write(data_dir.join("console.log"), console).unwrap();
+    let mut process = Command::new("true");
+    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    let process = process.spawn().unwrap();
+    let pid = process.id();
+    let worker = Smeltr {
+        process,
+        data_dir,
+        rest: Vec::new(),
+        transform: Vec::new(),
+        metrics: 0,
+    };
+    harness::wait::wait_until("true to exit", Duration::from_secs(10), || !running(pid));
+    worker.check("exited-worker");
 }
 
 /// The files put, once decompressed, are the corpus's first records in order, each once, under the names returned.
@@ -1411,7 +1447,7 @@ fn time_destination(
 ) -> Ran<Measured> {
     let (receiver, push) = feed;
     let files = decl.get("fileIntervalSecs").is_some();
-    let port = free_port();
+    let port = free_loopback().port();
     let worker = Smeltr::start(run, cores);
     // The sender counts the records it sent that were answered, so a pipeline that drops some does not change the
     // count.
@@ -1450,7 +1486,7 @@ fn time_receiver(
     cores: &Cores,
 ) -> Ran<Measured> {
     let sink = Sink::start();
-    let port = free_port();
+    let port = free_loopback().port();
     // A syslog record is the whole message, not a line in `_raw`.
     let pipeline = pipeline(matches!(sending, Sending::Requests(_)).then_some(0), rows);
     let worker = Smeltr::start(run, cores);
@@ -1563,25 +1599,6 @@ fn network_image() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// A port nothing holds, and one this process has not handed out before: what it hands out is bound only later, by a
-/// container, so the OS may offer the same free port again in the meantime.
-fn free_port() -> u16 {
-    // A panic while the set is held leaves it whole, so a poisoned lock still guards good data.
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if !given.contains(&port) {
-            given.push(port);
-            return port;
-        }
-    }
-}
-
 /// The worker-local credentials the declarations name, as the worker's environment holds them.
 pub const SECRETS: &[(&str, &str)] = &[
     ("SM_RECEIVER_TOKEN", RECEIVER_TOKEN),
@@ -1622,7 +1639,9 @@ impl Smeltr {
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
         let worker = cores.transform.clone();
-        let metrics = free_port();
+        // The worker's metrics endpoint listens on every address, and on IPv4's alone where the host has no IPv6, so
+        // the port is checked on IPv4's every address, which every host has.
+        let metrics = free_port(Ipv4Addr::UNSPECIFIED.into());
         // SAFETY: between fork and exec it makes two system calls, on memory made before the fork.
         unsafe {
             command.pre_exec(move || {
@@ -1639,7 +1658,7 @@ impl Smeltr {
             .env("SMELTR_WORKER_GROUP", "standalone")
             .env("SMELTR_LEADER_DATA_DIR", &data_dir)
             .env("SMELTR_GUI_BIND", "127.0.0.1")
-            .env("SMELTR_GUI_PORT", free_port().to_string())
+            .env("SMELTR_GUI_PORT", free_loopback().port().to_string())
             .env("SMELTR_WORKER_THREAD_LIMIT", cores.transform.len().to_string())
             .env(
                 "SMELTR_WORKER_MEMORY",
@@ -1670,6 +1689,7 @@ impl Smeltr {
         // deadline is 120 seconds.
         let deadline = Instant::now() + Duration::from_secs(120);
         while !ca.exists() {
+            smeltr.check(run);
             assert!(Instant::now() < deadline, "{run}: the leader never started");
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1701,12 +1721,13 @@ impl Smeltr {
         )
     }
 
-    /// Panics with the worker's reason when it refuses the deployment.
+    /// Panics with the worker's reason when it refuses the deployment or has exited.
     fn check(&self, run: &str) {
         let console = std::fs::read_to_string(self.data_dir.join("console.log")).unwrap_or_default();
         if let Some(refused) = console.lines().find(|l| l.contains("does not load")) {
             panic!("{run}: the worker refused the deployment: {refused}");
         }
+        assert!(running(self.process.id()), "{run}: the worker exited: {console}");
     }
 
     /// The process running the deployment, once there is one.
@@ -1729,10 +1750,7 @@ impl Drop for Smeltr {
         if let Some(runtime) = runtime {
             // SAFETY: signals the group the runtime leads, which holds only it and what it started.
             unsafe { libc::kill(-(runtime as i32), libc::SIGKILL) };
-            // Gone, or dead and waiting on whoever reaps orphans here.
-            while std::fs::read_to_string(format!("/proc/{runtime}/stat"))
-                .is_ok_and(|stat| stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"))
-            {
+            while running(runtime) {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -1933,6 +1951,12 @@ fn processes() -> Vec<u32> {
     (entries.flatten())
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .collect()
+}
+
+/// Whether process `pid` runs: neither gone nor dead and waiting to be reaped.
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(')').next().and_then(|r| r.split_whitespace().next()) != Some("Z"))
 }
 
 fn children_of(pid: u32) -> Vec<u32> {
@@ -3545,7 +3569,11 @@ fn every_row_names_services_live_up_runs_and_what_they_depend_on() {
 #[test]
 #[ignore = "needs Docker"]
 fn a_relay_is_removed_with_its_harness_s_containers() {
-    let relay = Relay::start(free_port(), Link::Bare, &Cores::of(engines::cores_by_cpu(), 1));
+    let relay = Relay::start(
+        free_loopback().port(),
+        Link::Bare,
+        &Cores::of(engines::cores_by_cpu(), 1),
+    );
     remove_containers(&|harness| harness == std::process::id().to_string());
     let out = Command::new("docker")
         .args(["ps", "-aq", "--filter", &format!("id={}", relay.container.id)])

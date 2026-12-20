@@ -1026,7 +1026,6 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
         cov.reach(answered);
         let mut source = open(&settings, &pki, limits, after_delivery);
         let sent: Vec<Sent> = (0..10).map(|_| random_request(&mut rng, &settings, &mut cov)).collect();
-        let expected_records: usize = sent.iter().map(|s| s.expected.records).sum();
         let sending = Arc::new(sent);
         let (connect, tls, pki) = (settings.connect, settings.tls, pki.clone());
         let requests = sending.clone();
@@ -1042,6 +1041,7 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                 Ok(())
             })?;
 
+        let mut expected_records = 0;
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
             let what = format!(
                 "request {i} ({} {} under {:?}, presenting {:?}, {} bytes, limit {}, headers {:?})",
@@ -1059,6 +1059,10 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
                     answer.status
                 ));
             }
+            if receiver::refused_at_cap(&limits, i, answer) {
+                continue;
+            }
+            expected_records += sent.expected.records;
             if answer.status != sent.expected.status {
                 return Err(format!(
                     "{what}: answered {}, not {}: {}",
