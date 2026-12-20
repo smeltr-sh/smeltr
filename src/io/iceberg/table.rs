@@ -929,7 +929,7 @@ impl Committer for IcebergCommitter {
                         && self.swept.due()
                         && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
                     {
-                        tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: a commit a day from now tries again");
+                        tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next commit after a day has passed tries again");
                     }
                 }
                 Ok(())
@@ -992,9 +992,9 @@ impl IcebergCommitter {
         Ok(())
     }
 
-    /// Deletes the files under the table's places that were last written before `before` and that its metadata does
-    /// not reach, and returns how many it deleted. A commit's own metadata file is not reached, so `before` must be
-    /// older than the last commit.
+    /// Deletes the files under the table's data and metadata locations that were last written before `before` and that
+    /// its metadata does not reach, and returns how many it deleted. The metadata file of the commit just made is not
+    /// reached yet, so `before` must precede the last commit.
     fn sweep(&self, before: SystemTime) -> Result<usize, String> {
         let mut held = self.objects.memory.grant();
         let reachable = self.reachable(&mut held)?;
@@ -1005,11 +1005,12 @@ impl IcebergCommitter {
         sweep(&self.objects, &places, &reachable, before)
     }
 
-    /// The keys of the files the table's metadata reaches, counted in `held`: its metadata log, statistics,
+    /// The keys of the files the table's metadata reaches, whose memory `held` counts: its metadata log, statistics,
     /// snapshots' manifest lists, their manifests, and the files those list as not deleted.
     fn reachable(&self, held: &mut MemoryGrant) -> Result<HashSet<Path>, String> {
         let mut reachable = HashSet::new();
-        // Whether `uri` was newly reached. A file in another store is not under the table's places, and is not.
+        // Whether `uri` was newly reached. A file in another store is not under the table's places, so it is not
+        // reached.
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let Ok(key) = self.location.key_of(uri) else {
                 return Ok(false);
@@ -1081,7 +1082,7 @@ impl IcebergCommitter {
             .get(DELETE_AFTER_COMMIT)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
-        // and its buckets are named so.
+        // and its buckets are recognized by their names, which end in `--table-s3`.
         let s3_tables = matches!(&location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
         let maintain_table = config.changes.maintain_table && !s3_tables;
         if config.changes.maintain_table && s3_tables {
@@ -2516,7 +2517,7 @@ mod tests {
             committer.commit(&[f]).unwrap();
         }
         // A metadata file the log names and a statistics file are reached; one the log no longer names, a data file no
-        // manifest lists, and both left by a failed write are not. A file outside the table's places is never looked at.
+        // manifest lists, and a metadata or data file left by a failed write are not. A file outside the table's places is never looked at.
         let [logged, statistics, unlogged, unlisted, outside] = [
             committer.meta.key("00001-a.metadata.json"),
             committer.meta.key("1.stats"),

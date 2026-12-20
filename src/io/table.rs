@@ -113,7 +113,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) struct Swept(Option<Instant>);
 
 impl Swept {
-    /// Whether orphan-file removal is due, at most once each [`SWEEP_EVERY`]; a `true` counts as done now.
+    /// Returns whether orphan-file removal is due, at most once each [`SWEEP_EVERY`]. A `true` answer counts the
+    /// removal as done now.
     pub(crate) fn due(&mut self) -> bool {
         let due = self.0.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
         if due {

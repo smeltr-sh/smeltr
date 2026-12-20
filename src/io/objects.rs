@@ -74,7 +74,7 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    /// The objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
+    /// Lists the objects under `prefix` whose keys sort after `after`, in key order, until `more` says to stop. A prefix is
     /// whole path segments: `a/b` holds `a/b/c`, not `a/bc`.
     pub(crate) fn list(
         &self,

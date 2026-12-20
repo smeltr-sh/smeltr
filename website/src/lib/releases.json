@@ -101,7 +101,7 @@
             "prs": [1625]
           },
           {
-            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit: the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. The files only expired snapshots used now go with them, not at the expiry. A table in S3 Tables, which maintains its own tables, is never maintained by the destination.",
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit. Those are the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. Files that only expired snapshots used are now deleted this way, not when the snapshots expire. The destination never maintains a table in S3 Tables.",
             "prs": [1627]
           }
         ]

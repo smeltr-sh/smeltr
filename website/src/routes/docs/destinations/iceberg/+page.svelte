@@ -286,10 +286,11 @@
     the snapshots that are due in one commit.
   </p>
   <p>
-    Once a day, after a commit, each worker also removes the table's orphan files: the files under
-    its data and metadata locations that are older than 3 days and that the table no longer uses.
-    These are the files only expired snapshots used, old metadata files the table no longer lists,
-    and files left by failed writes. A table that sets <code>gc.enabled</code> to <code>false</code>
+    Once a day, after a commit, each worker also removes the table's orphan files. Those are the
+    files under its data and metadata locations that are older than 3 days and that the table no
+    longer uses. They include the files only expired snapshots used, old metadata files the table no
+    longer lists, and files left by failed writes. A table that sets <code>gc.enabled</code> to
+    <code>false</code>
     keeps every snapshot and file. Turn <code>maintainTable</code> off when another tool maintains
     the table. The destination then expires no snapshots and deletes no files. It never maintains a
     table in S3 Tables, which
@@ -413,7 +414,8 @@
     </dd>
     <dt>
       <strong
-        >the table's orphan files could not all be removed: a commit a day from now tries again</strong
+        >the table's orphan files could not all be removed: the next commit after a day has passed
+        tries again</strong
       >
     </dt>
     <dd>
