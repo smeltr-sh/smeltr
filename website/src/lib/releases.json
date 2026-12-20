@@ -93,7 +93,7 @@
             "prs": [1621]
           },
           {
-            "text": "An Iceberg destination now expires snapshots only once the oldest is an hour past its age, so it commits an expiry at most about once an hour. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not.",
+            "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
           }
         ]

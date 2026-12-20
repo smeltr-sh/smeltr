@@ -478,7 +478,7 @@ fn create(
         ("write.format.default".to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
         (CODEC.to_string(), codec_name(config.compression).to_string()),
-        // So that the catalog deletes the metadata files a commit leaves behind, past the ones the table keeps.
+        // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
         (DELETE_AFTER_COMMIT.to_string(), "true".to_string()),
     ]);
     let created = catalog.create_table(&config.namespace, &config.table, &fresh.schema, &spec, &properties)?;
@@ -956,7 +956,8 @@ impl IcebergCommitter {
     /// removal. This is upkeep: when another writer commits first, it is left to the next commit.
     fn expire(&mut self) -> Result<(), String> {
         let now = now_millis();
-        // Only once something is an hour past its age, so that expiry adds at most about one commit an hour.
+        // Expire only when something was already past its age an hour ago, so snapshots that age out go in batches,
+        // not one commit each. A snapshot no ref reaches, as a rollback leaves one, goes at once.
         let an_hour_ago = now - 60 * 60 * 1000;
         let Some(expiry) = Expiry::of(&self.metadata, an_hour_ago).and_then(|_| Expiry::of(&self.metadata, now)) else {
             return Ok(());
@@ -1424,7 +1425,7 @@ mod tests {
         pub(super) configs: Vec<String>,
         /// Where a created table is. Empty is `s3://bucket/wh/t`.
         pub(super) location: String,
-        /// How far back each snapshot added is dated, as if its commit were that long ago.
+        /// How far back each snapshot added is dated, as if it were committed that long ago.
         pub(super) backdate_ms: i64,
     }
 

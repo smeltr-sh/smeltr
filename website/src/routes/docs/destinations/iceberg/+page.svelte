@@ -281,15 +281,15 @@
   <p>
     After each commit, the destination expires snapshots as the table's
     <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> says,
-    by default those older than 5 days. It waits until the oldest is an hour past its age, then
-    expires every snapshot due, so it commits an expiry at most about once an hour. When <code>main</code> is the table's only branch or tag,
+    by default those older than 5 days. It waits until a snapshot is an hour past its age, then
+    expires all the snapshots that are due in one commit. When <code>main</code> is the table's only branch or tag,
     and every snapshot is in <code>main</code>'s history, it also deletes the data files, manifests
     and manifest lists only those snapshots used. A table that sets <code>gc.enabled</code> to
     <code>false</code> keeps every snapshot. Turn <code>maintainTable</code> off when another tool maintains
     the table. The destination then expires no snapshots.
   </p>
   <p>
-    Every commit, an expiry too, leaves the table's previous metadata file in storage. The table's
+    Every commit, including an expiry, leaves the table's previous metadata file in storage. The table's
     <code>write.metadata.delete-after-commit.enabled</code> and
     <code>write.metadata.previous-versions-max</code>
     <a href="https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties">properties</a>
