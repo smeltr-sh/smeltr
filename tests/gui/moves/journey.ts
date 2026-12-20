@@ -3917,10 +3917,9 @@ const refusedRemote: Move = {
       'ftp://git.example.com/team/config.git',
     ]);
     await url.fill(tried);
-    await page.getByRole('button', { name: 'Save' }).click();
-    await expect(page.getByRole('alert')).toHaveText(
-      `"${tried}" is not a whole http:// or https:// URL. SSH is not supported`,
-    );
+    await url.blur();
+    await expect(page.getByRole('alert')).toHaveText('URL needs to start with http:// or https://');
+    await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
     await url.fill('');
     // Nothing was saved: the leader has no remote.
     const { settings } = await (await j.truth()).get('/api/settings/git-remote');
