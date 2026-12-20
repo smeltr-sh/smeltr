@@ -990,8 +990,8 @@ impl IcebergCommitter {
             (self.objects.delete(&self.location.key_of(uri)?)).map_err(|e| format!("deleting {uri}: {e}"))
         };
         let kept: HashSet<String> = list(oldest)?.1.into_iter().map(|m| m.manifest_path).collect();
-        // Each file goes as its entry is read, so memory holds one manifest at a time. A manifest many expired
-        // snapshots list is deleted once.
+        // Each file goes as its entry is read, so memory holds one manifest's entries at a time, plus the paths of the
+        // manifests already deleted. A manifest that more than one expired snapshot lists is deleted once.
         let mut deleted = HashSet::new();
         for &id in expired {
             let (manifest_list, manifests) = list(id)?;
