@@ -356,13 +356,14 @@
   </p>
   <p>
     Every <code>delta.checkpointInterval</code> commits, 10 when the table does not set it, the
-    destination writes a checkpoint, and it deletes log entries older than
+    destination writes a checkpoint. One worker of the group maintains each table. When that worker
+    writes a checkpoint, it deletes log entries older than
     <code>delta.logRetentionDuration</code>, 30 days when the table does not set it, unless
     <code>delta.enableExpiredLogCleanup</code> is <code>false</code> or <code>maintainTable</code>
     is off.
   </p>
   <p>
-    Once a day, after a checkpoint, each worker also removes the table's orphan files. Those are the
+    Once a day, after a checkpoint, that worker also removes the table's orphan files. Those are the
     files under the table's location that the table no longer uses and that are older than
     <code>delta.deletedFileRetentionDuration</code>, 7 days when the table does not set it. They
     include files the table removed longer ago than that, and files left by failed writes. A file
