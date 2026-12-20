@@ -1,6 +1,6 @@
-//! A sweep's results as one file, `target/engine-speed/results.json`, for a reader to check every number against what
+//! A sweep's results as one file, `target/benchmarks/results.json`, for a reader to check every number against what
 //! ran: the commit and settings, both hosts, each engine's image, the harness's ceilings, and for each row its check,
-//! every round it was timed and the files `publish` kept of it. The website's benchmarks page reads this file.
+//! every round it was timed and the files `publish` kept of it.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ use super::*;
 
 /// Where the sweep's results are written.
 pub fn path() -> PathBuf {
-    repo().join("target/engine-speed/results.json")
+    repo().join("target/benchmarks/results.json")
 }
 
 #[derive(Serialize)]
@@ -68,12 +68,11 @@ struct Pipeline {
     record_bytes: f64,
 }
 
-/// One engine running one pipeline over one transport, at every thread count.
+/// One subject, at every thread count.
 #[derive(Serialize, Debug)]
 struct Row<'a> {
-    pipeline: &'static str,
-    transport: String,
     engine: &'static str,
+    ran: &'a str,
     /// Why its output failed the check, which leaves it untimed.
     check_failed: Option<&'a str>,
     runs: Vec<Run<'a>>,
@@ -88,12 +87,17 @@ struct Run<'a> {
     #[serde(flatten)]
     timed: Option<Timed>,
     failed: Option<&'a str>,
+    /// The row's service was not running.
+    skipped: bool,
 }
 
 /// What a run measured, as the file names it.
 #[derive(Serialize, Debug, PartialEq)]
 struct Timed {
     records_per_sec: f64,
+    mb_in_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mb_out_per_sec: Option<f64>,
     /// Cores the engine used, on average.
     cores_used: f64,
     peak_bytes: u64,
@@ -114,6 +118,8 @@ impl From<&Measured> for Timed {
     fn from(m: &Measured) -> Timed {
         Timed {
             records_per_sec: m.rows_per_sec(),
+            mb_in_per_sec: m.mb_in_per_sec(),
+            mb_out_per_sec: m.mb_out_per_sec(),
             cores_used: m.cpu_cores(),
             peak_bytes: m.peak,
             service_cores: m.service_cores(),
@@ -155,9 +161,9 @@ pub fn collect<'a>(
     (engine_host, harness_host): &(Host, Host),
     engines: &[Engine],
     cases: &[Case],
-    timed: &'a [(Case, Engine, usize, Result<Measured, String>)],
-    refused: &'a [(Case, Engine, String)],
+    runs: &'a [table::Run],
     ceilings: &'a [(In, &str, f64)],
+    published: impl Fn(&Subject) -> BTreeMap<String, String>,
 ) -> Results<'a> {
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -190,9 +196,7 @@ pub fn collect<'a>(
             .collect(),
         ceilings: by_pipeline(cases, ceilings),
         pipelines: pipelines(cases),
-        rows: rows(engines, cases, timed, refused, |w, t, e| {
-            published(&published_dir(w, t, e))
-        }),
+        rows: rows(runs, published),
     }
 }
 
@@ -223,52 +227,61 @@ fn pipelines(cases: &[Case]) -> Vec<Pipeline> {
     out
 }
 
-/// A row for each case and engine that runs it, its runs by thread count and then round.
-fn rows<'a>(
-    engines: &[Engine],
-    cases: &[Case],
-    timed: &'a [(Case, Engine, usize, Result<Measured, String>)],
-    refused: &'a [(Case, Engine, String)],
-    published: impl Fn(&Workload, Transport, Engine) -> BTreeMap<String, String>,
-) -> Vec<Row<'a>> {
-    let mut out = Vec::new();
-    for &(w, t) in cases {
-        for &e in engines.iter().filter(|e| e.runs(w, t)) {
-            let mine: Vec<_> = (timed.iter()).filter(|r| same(r.0, (w, t)) && r.1 == e).collect();
-            let mut counts: Vec<usize> = mine.iter().map(|r| r.2).collect();
+/// A row for each subject, in the order they first ran, its runs by thread count and then round. A row that failed
+/// its check has no runs.
+fn rows<'a>(runs: &'a [table::Run], published: impl Fn(&Subject) -> BTreeMap<String, String>) -> Vec<Row<'a>> {
+    let mut subjects: Vec<&Subject> = Vec::new();
+    for r in runs {
+        if !subjects.contains(&&r.subject) {
+            subjects.push(&r.subject);
+        }
+    }
+    (subjects.into_iter())
+        .map(|subject| {
+            let mine: Vec<&table::Run> = runs.iter().filter(|r| r.subject == *subject).collect();
+            let check_failed = mine.iter().find_map(|r| match &r.ended {
+                Ended::CheckFailed(why) => Some(why.as_str()),
+                _ => None,
+            });
+            let timed: Vec<&&table::Run> = (mine.iter())
+                .filter(|r| !matches!(r.ended, Ended::CheckFailed(_)))
+                .collect();
+            let mut counts: Vec<usize> = timed.iter().map(|r| r.threads).collect();
             counts.sort_unstable();
             counts.dedup();
             let runs = (counts.iter())
                 .flat_map(|&n| {
-                    (mine.iter().filter(move |r| r.2 == n))
+                    (timed.iter().filter(move |r| r.threads == n))
                         .enumerate()
                         .map(move |(round, r)| Run {
                             threads: n,
                             round,
-                            timed: r.3.as_ref().ok().map(Timed::from),
-                            failed: r.3.as_ref().err().map(String::as_str),
+                            timed: match &r.ended {
+                                Ended::Measured(m) => Some(Timed::from(m)),
+                                _ => None,
+                            },
+                            failed: match &r.ended {
+                                Ended::Failed(why) => Some(why.as_str()),
+                                _ => None,
+                            },
+                            skipped: matches!(r.ended, Ended::Skipped),
                         })
                 })
                 .collect();
-            let check_failed = (refused.iter())
-                .find(|r| same(r.0, (w, t)) && r.1 == e)
-                .map(|r| r.2.as_str());
-            out.push(Row {
-                pipeline: w.name,
-                transport: t.label(),
-                engine: e.label(),
+            Row {
+                engine: subject.engine,
+                ran: &subject.ran,
                 check_failed,
                 runs,
                 // A row that failed its check published nothing this sweep; what its directory holds is older.
-                published: check_failed.map_or_else(|| published(w, t, e), |_| BTreeMap::new()),
-            });
-        }
-    }
-    out
+                published: check_failed.map_or_else(|| published(subject), |_| BTreeMap::new()),
+            }
+        })
+        .collect()
 }
 
 /// Every file in `dir`, by its name. A file that is not text is left out: none that `publish` keeps is.
-fn published(dir: &std::path::Path) -> BTreeMap<String, String> {
+pub(crate) fn published(dir: &std::path::Path) -> BTreeMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeMap::new();
     };
@@ -364,19 +377,32 @@ mod tests {
         assert_eq!(cpu_model("processor\t: 0\n"), None);
     }
 
+    fn subject(engine: &'static str) -> Subject {
+        Subject {
+            engine,
+            ran: "json_app http".into(),
+            ceiling: None,
+        }
+    }
+
+    fn ran(engine: &'static str, threads: usize, ended: Ended) -> table::Run {
+        table::Run {
+            subject: subject(engine),
+            threads,
+            ended,
+        }
+    }
+
     #[test]
     fn a_row_holds_every_round_at_every_thread_count_in_order() {
-        let w = &WORKLOADS[0];
-        let t = TRANSPORTS[0];
-        let e = Engine::Smeltr;
         // Two rounds over 2 and 4 threads, the second round running the counts the other way.
         let ran = vec![
-            ((w, t), e, 2, Ok(timed(10.0))),
-            ((w, t), e, 4, Ok(timed(20.0))),
-            ((w, t), e, 4, Err("the broker died".to_string())),
-            ((w, t), e, 2, Ok(timed(11.0))),
+            ran("smeltr", 2, Ended::Measured(timed(10.0))),
+            ran("smeltr", 4, Ended::Measured(timed(20.0))),
+            ran("smeltr", 4, Ended::Failed("the broker died".to_string())),
+            ran("smeltr", 2, Ended::Measured(timed(11.0))),
         ];
-        let rows = rows(&[e], &[(w, t)], &ran, &[], |_, _, _| BTreeMap::new());
+        let rows = rows(&ran, |_| BTreeMap::new());
         let runs: Vec<_> = (rows[0].runs.iter())
             .map(|r| {
                 (
@@ -401,11 +427,9 @@ mod tests {
 
     #[test]
     fn a_row_that_failed_its_check_says_why_and_has_no_runs() {
-        let w = &WORKLOADS[0];
-        let t = TRANSPORTS[0];
-        let refused = vec![((w, t), Engine::Vector, "3 documents, want 4".to_string())];
-        let stale = |_: &Workload, _, _| BTreeMap::from([("vector.json".to_string(), "{}".to_string())]);
-        let rows = rows(&[Engine::Vector], &[(w, t)], &[], &refused, stale);
+        let refused = vec![ran("vector", 2, Ended::CheckFailed("3 documents, want 4".to_string()))];
+        let stale = |_: &Subject| BTreeMap::from([("vector.json".to_string(), "{}".to_string())]);
+        let rows = rows(&refused, stale);
         assert_eq!(rows[0].check_failed, Some("3 documents, want 4"));
         assert!(rows[0].runs.is_empty());
         assert!(
@@ -422,12 +446,13 @@ mod tests {
             round: 1,
             timed: Some(Timed::from(&t)),
             failed: None,
+            skipped: false,
         };
         assert_eq!(
             serde_json::to_value(&run).unwrap(),
             json!({
-                "threads": 4, "round": 1, "failed": null,
-                "records_per_sec": 10.0, "cores_used": 1.5, "peak_bytes": 1_000_000,
+                "threads": 4, "round": 1, "failed": null, "skipped": false,
+                "records_per_sec": 10.0, "mb_in_per_sec": 0.0, "cores_used": 1.5, "peak_bytes": 1_000_000,
                 "service_cores": 0.5, "harness_busy": 0.25,
                 "delivered_while_timed": 1_000, "seconds": 2.0, "delivered": 3_000, "bound_by": "nothing saturated",
             })
