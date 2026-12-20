@@ -299,6 +299,31 @@ fn a_row_of_lines_runs_json_app_and_counts_what_it_drops() {
     assert!(other.kept == 1.0, "a pass-through dropped records");
 }
 
+/// The files put are the corpus's first records in order, each once, under the names returned.
+#[test]
+fn put_files_puts_the_corpus_once_in_order() {
+    let rows = 3 * FILE_ROWS + 7;
+    let put = std::sync::Mutex::new(Vec::new());
+    let names = put_files(rows, |name, body| put.lock().unwrap().push((name.to_string(), body)));
+    let mut put = put.into_inner().unwrap();
+    put.sort();
+    assert_eq!(
+        names,
+        ["000000.ndjson", "000001.ndjson", "000002.ndjson", "000003.ndjson"]
+    );
+    assert_eq!(
+        put.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
+        names,
+        "a file was not put once"
+    );
+    let lines: String = put.into_iter().map(|p| String::from_utf8(p.1).unwrap()).collect();
+    let corpus: String = (0..rows).map(|i| line(i) + "\n").collect();
+    assert!(
+        lines == corpus,
+        "the files do not hold the corpus's first {rows} records in order"
+    );
+}
+
 #[test]
 #[ignore = "run by `just connector-speed`"]
 fn speed() {
@@ -2479,15 +2504,25 @@ const FILE_SECS: u64 = 5;
 /// Records in each file an object source reads: a log file's worth.
 const FILE_ROWS: u64 = 5_000;
 
-/// Returns the corpus as files of lines, each named by its position in the corpus. A file is made when it is taken,
-/// because the whole corpus of a row at eight threads is more than this machine's memory holds.
-fn files(rows: u64) -> impl Iterator<Item = (String, Vec<u8>)> {
-    (0..rows.div_ceil(FILE_ROWS)).map(move |f| {
-        let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
-            .map(|i| line(i) + "\n")
-            .collect();
-        (format!("{f:06}.ndjson"), lines.into_bytes())
-    })
+/// Returns the name of file `f`: its position in the corpus.
+fn file_name(f: u64) -> String {
+    format!("{f:06}.ndjson")
+}
+
+/// Returns file `f` of the corpus's first `rows` records, as lines. A file is made when it is put, because the whole
+/// corpus of a row at eight threads is more than this machine's memory holds.
+fn file(rows: u64, f: u64) -> Vec<u8> {
+    let lines: String = (f * FILE_ROWS..((f + 1) * FILE_ROWS).min(rows))
+        .map(|i| line(i) + "\n")
+        .collect();
+    lines.into_bytes()
+}
+
+/// Puts each file of the corpus's first `rows` records with `put`, by its name, and returns the names in order.
+fn put_files(rows: u64, put: impl Fn(&str, Vec<u8>) + Sync) -> Vec<String> {
+    let files = 0..rows.div_ceil(FILE_ROWS);
+    engines::every_file(files.clone(), |f| put(&file_name(f), file(rows, f)));
+    files.map(file_name).collect()
 }
 
 /// Returns the sum of every series of the gauge `name`, read from the worker's metrics in Prometheus's text format.
@@ -2583,17 +2618,17 @@ mod s3 {
         decl
     }
 
-    fn put(at: &str, bucket: &str, files: impl Iterator<Item = (String, Vec<u8>)>) {
-        for (key, body) in files {
+    fn put(at: &str, bucket: &str, rows: u64) {
+        put_files(rows, |key, body| {
             ok("PUT", &format!("{at}/{bucket}/{key}"), &[], body);
-        }
+        });
     }
 
     /// An `s3List` source reading a bucket that holds the corpus.
     pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::seaweedfs(&named(run))?;
         live::bucket(&at, run);
-        put(&at, run, files(rows));
+        put(&at, run, rows);
         let decl = json!({"id": "in", "type": "s3List", "bucket": run, "pollIntervalSecs": 1});
         Some((with_keys(decl, &at), 0))
     }
@@ -2673,25 +2708,23 @@ mod gcs {
         call("DELETE", &format!("{at}/storage/v1/b/{bucket}"), &[], "");
     }
 
-    /// Puts each of `files` in `bucket` as it is made, under its name as the key, and returns the keys.
-    fn put(at: &str, bucket: &str, files: impl Iterator<Item = (String, Vec<u8>)>) -> Vec<String> {
-        let mut keys = Vec::new();
-        for (key, body) in files {
+    /// Puts the corpus's first `rows` records in `bucket`, each file under its name as the key, and returns the
+    /// keys.
+    fn put(at: &str, bucket: &str, rows: u64) -> Vec<String> {
+        put_files(rows, |key, body| {
             ok(
                 "POST",
                 &format!("{at}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={key}"),
                 &[("content-type", "application/x-ndjson")],
                 body,
             );
-            keys.push(key);
-        }
-        keys
+        })
     }
 
     pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
-        put(&at, run, files(rows));
+        put(&at, run, rows);
         Some((
             json!({"id": "in", "type": "gcsList", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
                     "pollIntervalSecs": 1}),
@@ -2712,7 +2745,7 @@ mod gcs {
             json!({"topic": format!("projects/smeltr/topics/{run}")}).to_string(),
         );
         bucket(&at, run);
-        for key in put(&at, run, files(rows)) {
+        for key in put(&at, run, rows) {
             // `e30=` is `{}`: the notification's attributes carry all it says.
             let message = json!({"data": "e30=", "attributes": {"eventType": "OBJECT_FINALIZE",
                 "payloadFormat": "NONE", "bucketId": run, "objectId": key,
@@ -2761,19 +2794,17 @@ mod azure {
         );
     }
 
-    /// Puts each of `files` in `container` as it is made, under its name as the key, and returns the keys.
-    fn put(at: &str, container: &str, files: impl Iterator<Item = (String, Vec<u8>)>) -> Vec<String> {
-        let mut keys = Vec::new();
-        for (key, body) in files {
+    /// Puts the corpus's first `rows` records in `container`, each file under its name as the key, and returns the
+    /// keys.
+    fn put(at: &str, container: &str, rows: u64) -> Vec<String> {
+        put_files(rows, |key, body| {
             ok(
                 "PUT",
                 &format!("{at}/{container}/{key}?{SAS}"),
                 &[("x-ms-blob-type", "BlockBlob")],
                 body,
             );
-            keys.push(key);
-        }
-        keys
+        })
     }
 
     fn decl(at: &str, mut fields: Value) -> Value {
@@ -2788,7 +2819,7 @@ mod azure {
     pub fn list_source(run: &str, rows: u64) -> Option<(Value, u64)> {
         let at = live::azure(&named(run))?;
         container(&at, run);
-        put(&at, run, files(rows));
+        put(&at, run, rows);
         let list = json!({"id": "in", "type": "azureBlobList", "container": run, "pollIntervalSecs": 1});
         Some((decl(&at, list), 0))
     }
@@ -2799,7 +2830,7 @@ mod azure {
         let queue = format!("{queues}/{run}");
         ok("PUT", &format!("{queue}?{SAS}"), &[], Vec::new());
         container(&at, run);
-        for key in put(&at, run, files(rows)) {
+        for key in put(&at, run, rows) {
             let event = json!({"eventType": "Microsoft.Storage.BlobCreated", "subject": "/blobServices/default",
                 "id": key, "data": {"api": "PutBlob", "url": format!("{at}/{run}/{key}"), "blobType": "BlockBlob"}});
             let text = event
@@ -2861,8 +2892,9 @@ mod sftp {
         let dir = directory(run);
         // One tar of every file through one exec, because an exec for each file seeded 1.3 files a second.
         exec_with("sftp", &["tar", "-x", "-C", &dir], |tar| {
-            for (key, body) in files(rows) {
-                tar.write_all(&tar_header(&key, body.len()))?;
+            for f in 0..rows.div_ceil(FILE_ROWS) {
+                let body = file(rows, f);
+                tar.write_all(&tar_header(&file_name(f), body.len()))?;
                 tar.write_all(&body)?;
                 tar.write_all(&vec![0; body.len().next_multiple_of(512) - body.len()])?;
             }
