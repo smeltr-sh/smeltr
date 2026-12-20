@@ -34,7 +34,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
-use super::expiry::Expiry;
+use super::expiry::{Expiry, gc_enabled};
 use super::manifest::{self, Content, DataFileEntry, ManifestFile, Metrics, Status};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
@@ -54,7 +54,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, Swept, not_evolved, sweep};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -831,8 +831,9 @@ struct IcebergCommitter {
     metrics: Metrics,
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
-    /// Whether a commit is followed by an expiry (`TableChanges::maintain_table`).
+    /// Whether a commit is followed by an expiry and, once a day, orphan-file removal (`TableChanges::maintain_table`).
     maintain_table: bool,
+    swept: Swept,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -920,10 +921,16 @@ impl Committer for IcebergCommitter {
             Ok(committed) => {
                 self.metadata = committed.metadata;
                 self.lost.clear();
-                if self.maintain_table
-                    && let Err(why) = self.expire()
-                {
-                    tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
+                if self.maintain_table {
+                    if let Err(why) = self.expire() {
+                        tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
+                    }
+                    if gc_enabled(&self.metadata)
+                        && self.swept.due()
+                        && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
+                    {
+                        tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: a commit a day from now tries again");
+                    }
                 }
                 Ok(())
             }
@@ -984,6 +991,62 @@ impl IcebergCommitter {
         };
         let before = std::mem::replace(&mut self.metadata, committed.metadata);
         (expiry.one_line).map_or(Ok(()), |oldest| self.delete_expired(&before, &expiry.snapshots, oldest))
+    }
+
+    /// Deletes the files under the table's places that were last written before `before` and that its metadata does
+    /// not reach, and returns how many it deleted. A commit's own metadata file is not reached, so `before` must be
+    /// older than the last commit.
+    fn sweep(&self, before: SystemTime) -> Result<usize, String> {
+        let mut held = self.objects.memory.grant();
+        let reachable = self.reachable(&mut held)?;
+        let places = [
+            self.location.key_of(&self.data.uri(""))?,
+            self.location.key_of(&self.meta.uri(""))?,
+        ];
+        sweep(&self.objects, &places, &reachable, before)
+    }
+
+    /// The keys of the files the table's metadata reaches, counted in `held`: its metadata log, statistics,
+    /// snapshots' manifest lists, their manifests, and the files those list as not deleted.
+    fn reachable(&self, held: &mut MemoryGrant) -> Result<HashSet<Path>, String> {
+        let mut reachable = HashSet::new();
+        // Whether `uri` was newly reached. A file in another store is not under the table's places, and is not.
+        let mut reach = |uri: &str, held: &mut MemoryGrant| {
+            let Ok(key) = self.location.key_of(uri) else {
+                return Ok(false);
+            };
+            held.add(uri.len())?;
+            Ok::<_, String>(reachable.insert(key))
+        };
+        let other = |key: &str, field: &'static str| {
+            let entries = self.metadata.other.get(key).and_then(|v| v.as_array());
+            entries
+                .into_iter()
+                .flatten()
+                .filter_map(move |e| e.get(field)?.as_str())
+        };
+        for uri in other("metadata-log", "metadata-file")
+            .chain(other("statistics", "statistics-path"))
+            .chain(other("partition-statistics", "statistics-path"))
+        {
+            reach(uri, held)?;
+        }
+        for snapshot in &self.metadata.snapshots {
+            reach(&snapshot.manifest_list, held)?;
+            let mut list = self.objects.memory.grant();
+            for m in manifest::read_manifest_list(&self.get(&snapshot.manifest_list, &mut list)?)? {
+                // A manifest more than one snapshot lists is read once.
+                if !reach(&m.manifest_path, held)? {
+                    continue;
+                }
+                let mut read = self.objects.memory.grant();
+                let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut read)?, &m)?;
+                for e in entries.iter().filter(|e| e.status != Status::Deleted) {
+                    reach(&e.file_path, held)?;
+                }
+            }
+        }
+        Ok(reachable)
     }
 
     /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
@@ -1058,7 +1121,13 @@ impl IcebergCommitter {
             .properties
             .get(DELETE_AFTER_COMMIT)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        if config.changes.maintain_table && !deleting {
+        // S3 Tables maintains its tables itself (https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html),
+        // and its buckets are named so.
+        let s3_tables = matches!(&location.store, Store::S3(bucket) if bucket.ends_with("--table-s3"));
+        let maintain_table = config.changes.maintain_table && !s3_tables;
+        if config.changes.maintain_table && s3_tables {
+            tracing::info!(name: "table_maintained_by_s3_tables", target: "destinations", destination = %d.name, table = %config.table, "the table is in S3 Tables, which maintains it: smeltr does not expire its snapshots or remove its orphan files");
+        } else if maintain_table && !deleting {
             tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
         }
         Ok(IcebergCommitter {
@@ -1077,7 +1146,8 @@ impl IcebergCommitter {
             partition_types,
             metrics,
             lost: Lost::none(),
-            maintain_table: config.changes.maintain_table,
+            maintain_table,
+            swept: Swept::default(),
         })
     }
 
@@ -1334,6 +1404,10 @@ impl IcebergCommitter {
     }
 }
 
+/// How old a file nothing reaches must be before orphan-file removal deletes it: Iceberg's default, as a younger one
+/// may belong to a commit still being made (https://iceberg.apache.org/docs/latest/maintenance/#delete-orphan-files).
+const ORPHAN_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+
 /// The most a manifest or manifest list read from the table may hold. Iceberg's writers roll a manifest at 8 MiB by
 /// default, and the whole object is held while it is decoded.
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
@@ -1386,6 +1460,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
+    use object_store::ObjectMeta;
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
@@ -2465,6 +2540,103 @@ mod tests {
         assert_eq!(kept(&config), 1);
         config.changes.maintain_table = false;
         assert_eq!(kept(&config), 0);
+    }
+
+    #[test]
+    fn orphan_file_removal_deletes_only_old_files_the_table_does_not_reach() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        for rows in [3, 4] {
+            let f = file(&committer, &[], rows);
+            committer.put(&f.path, vec![0]).unwrap();
+            committer.commit(&[f]).unwrap();
+        }
+        // A metadata file the log names and a statistics file are reached; one the log no longer names, a data file no
+        // manifest lists, and both left by a failed write are not. A file outside the table's places is never looked at.
+        let [logged, statistics, unlogged, unlisted, outside] = [
+            committer.meta.key("00001-a.metadata.json"),
+            committer.meta.key("1.stats"),
+            committer.meta.key("00000-b.metadata.json"),
+            committer.data.key("lost.parquet"),
+            "wh/other/x.parquet".to_string(),
+        ];
+        for key in [&logged, &statistics, &unlogged, &unlisted, &outside] {
+            committer.put(key, vec![0]).unwrap();
+        }
+        {
+            let mut fake = fake.lock();
+            let other = &mut fake.table.as_mut().unwrap().other;
+            let uri = |key: &str| committer.location.at(key);
+            other.insert(
+                "metadata-log".into(),
+                json!([{"metadata-file": uri(&logged), "timestamp-ms": 1}]),
+            );
+            other.insert(
+                "statistics".into(),
+                json!([{"snapshot-id": 1, "statistics-path": uri(&statistics)}]),
+            );
+        }
+        committer.reload().unwrap();
+        let keys = || {
+            let mut keys: Vec<String> = Vec::new();
+            let every = |m: ObjectMeta| {
+                keys.push(m.location.to_string());
+                true
+            };
+            committer.objects.list(&Path::from(""), None, every).unwrap();
+            keys
+        };
+        let before = keys();
+        assert_eq!(
+            committer.sweep(SystemTime::now() - ORPHAN_AGE),
+            Ok(0),
+            "every file is younger than the margin"
+        );
+        assert_eq!(committer.sweep(SystemTime::now() + Duration::from_secs(1)), Ok(2));
+        let after = keys();
+        let gone: Vec<&String> = before.iter().filter(|k| !after.contains(k)).collect();
+        assert_eq!(gone, [&unlisted, &unlogged], "listed in key order");
+        committer.commit(&[file(&committer, &[], 5)]).unwrap();
+        assert_eq!(live_files(&committer).len(), 3);
+    }
+
+    #[test]
+    fn a_maintained_commit_removes_orphan_files_once_a_day_unless_gc_is_off_or_the_table_is_in_s3_tables() {
+        for (gc_off, location, swept) in [
+            (false, "", true),
+            (true, "", false),
+            (false, "s3://7f2a--table-s3/t", false),
+        ] {
+            let fake = Arc::new(Mutex::new(Fake {
+                location: location.into(),
+                ..Fake::default()
+            }));
+            let url = serve(fake.clone());
+            let record = st(&[("host", DataType::Str)]);
+            let config = config(&url, &[]);
+            let store = Arc::new(InMemory::new());
+            let said = crate::logs::said(|| drop(committer(&url, &config, &record, &store)));
+            let told = said
+                .iter()
+                .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
+                .count();
+            assert_eq!(told, usize::from(!location.is_empty()));
+            let mut committer = committer(&url, &config, &record, &store);
+            if gc_off {
+                let mut fake = fake.lock();
+                fake.table
+                    .as_mut()
+                    .unwrap()
+                    .properties
+                    .insert("gc.enabled".into(), "false".into());
+            }
+            committer.reload().unwrap();
+            committer.commit(&[file(&committer, &[], 3)]).unwrap();
+            assert_eq!(!committer.swept.due(), swept, "gc off: {gc_off}, at {location:?}");
+        }
     }
 
     #[test]

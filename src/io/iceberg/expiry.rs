@@ -9,6 +9,14 @@ use super::metadata::{MAIN, Snapshot, TableMetadata};
 /// (https://iceberg.apache.org/docs/latest/configuration/#table-behavior-properties): five days.
 const MAX_SNAPSHOT_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
 
+/// Whether the table lets its files be deleted: `gc.enabled`, true unless set to `false`.
+pub(crate) fn gc_enabled(metadata: &TableMetadata) -> bool {
+    !metadata
+        .properties
+        .get("gc.enabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+}
+
 /// What a table's retention policy lets go now.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Expiry {
@@ -28,11 +36,7 @@ impl Expiry {
         let positive = |own: Option<i64>, default: i64| own.filter(|&n| n > 0).unwrap_or(default);
         let property =
             |key: &str, default| positive(metadata.properties.get(key).and_then(|v| v.parse().ok()), default);
-        if metadata
-            .properties
-            .get("gc.enabled")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
-        {
+        if !gc_enabled(metadata) {
             return None;
         }
         let main = metadata.refs.get(MAIN)?.snapshot_id;
