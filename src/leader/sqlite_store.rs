@@ -523,8 +523,7 @@ pub(crate) const STEPS: &[&str] = &[
     // triggers that counted `source_ledger` go with that table. Breaking: an older build reads `source_holds`.
     "CREATE TABLE holds (
          grp    TEXT NOT NULL,
-         -- 'source' or 'table'.
-         kind   TEXT NOT NULL,
+         kind   TEXT NOT NULL CHECK (kind IN ('source', 'table')),
          -- The source's id, or the destination's.
          name   TEXT NOT NULL,
          place  TEXT NOT NULL,
@@ -1983,8 +1982,15 @@ impl Store {
         let rows = stmt
             .query_map([], |row| {
                 let kind = match row.get::<_, String>(1)?.as_str() {
+                    "source" => HoldKind::Source,
                     "table" => HoldKind::Table,
-                    _ => HoldKind::Source,
+                    _ => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            1,
+                            "kind".into(),
+                            rusqlite::types::Type::Text,
+                        ));
+                    }
                 };
                 Ok((
                     row.get(0)?,
