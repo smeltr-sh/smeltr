@@ -11,7 +11,6 @@ use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray, new_null_array};
 use arrow_schema::{DataType as Arrow, Field, Schema as ArrowSchema};
 use object_store::path::Path;
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
 
@@ -63,18 +62,16 @@ pub(crate) fn rewrites<P: Ord, F>(
     groups
 }
 
-/// How a file's column is found among the table's: Delta's by its physical name, Iceberg's by its field id.
+/// How a file's column is found among the table's: Delta's by its physical name.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum By {
     Name,
-    FieldId,
 }
 
 impl By {
     fn key(self, field: &Field) -> Option<&str> {
         match self {
             By::Name => Some(field.name()),
-            By::FieldId => field.metadata().get(PARQUET_FIELD_ID_META_KEY).map(String::as_str),
         }
     }
 }
