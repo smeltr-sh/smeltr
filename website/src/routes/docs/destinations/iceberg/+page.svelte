@@ -86,9 +86,10 @@
       <a href="#sign-in">Signing in</a> lists the ways.
     </li>
     <li>
-      Give whatever signs for storage permission to write and delete objects under the table's data
-      location, and to read, write and delete objects under its metadata location: the credentials
-      the catalog vends, the access key or role the destination names, or the worker host's own.
+      Give whatever signs for storage permission to list, write and delete objects under the table's
+      data location, and to list, read, write and delete objects under its metadata location: the
+      credentials the catalog vends, the access key or role the destination names, or the worker
+      host's own.
     </li>
     <li>
       Keep the table's location, its <code>write.data.path</code> and its
@@ -276,19 +277,26 @@
     before it tries again, so it does not make it twice. Past <code>stallAfterSecs</code> the destination
     aborts its open uploads and writes the batches again. It deletes the files it finished unless a lost
     answer may have committed them; then they stay, and their rows may be in the table twice. A file storage
-    keeps after a failure is an orphan for the table's own cleanup.
+    keeps after a failure is an orphan file, which orphan-file removal deletes.
   </p>
   <p>
     After each commit, the destination expires snapshots as the table's
-    <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> says,
-    by default those older than 5 days. It waits until a snapshot is an hour past its age, then
-    expires all the snapshots that are due in one commit. When <code>main</code> is the table's only
-    branch or tag, and every snapshot is in <code>main</code>'s history, it also deletes the data
-    files, manifests and manifest lists only those snapshots used. A table that sets
-    <code>gc.enabled</code>
-    to
-    <code>false</code> keeps every snapshot. Turn <code>maintainTable</code> off when another tool maintains
-    the table. The destination then expires no snapshots.
+    <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> says, by
+    default those older than 5 days. It waits until a snapshot is an hour past its age, then expires all
+    the snapshots that are due in one commit.
+  </p>
+  <p>
+    Once a day, after a commit, each worker also removes the table's orphan files: the files under
+    its data and metadata locations that are older than 3 days and that the table no longer uses.
+    These are the files only expired snapshots used, old metadata files the table no longer lists,
+    and files left by failed writes. A table that sets <code>gc.enabled</code> to <code>false</code>
+    keeps every snapshot and file. Turn <code>maintainTable</code> off when another tool maintains
+    the table. The destination then expires no snapshots and deletes no files. It never maintains a
+    table in S3 Tables, which
+    <a
+      href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
+      >maintains its own tables</a
+    >.
   </p>
   <p>
     Every commit, including an expiry, leaves the table's previous metadata file in storage. The
@@ -400,8 +408,17 @@
     </dd>
     <dt><strong>Access denied writing to storage</strong></dt>
     <dd>
-      Check that whatever signs for storage may write and delete objects under the table's data
-      location, and read, write and delete objects under its metadata location.
+      Check that whatever signs for storage may list, write and delete objects under the table's
+      data location, and list, read, write and delete objects under its metadata location.
+    </dd>
+    <dt>
+      <strong
+        >the table's orphan files could not all be removed: a commit a day from now tries again</strong
+      >
+    </dt>
+    <dd>
+      Check that whatever signs for storage may list and delete objects under the table's data and
+      metadata locations.
     </dd>
     <dt>
       <strong

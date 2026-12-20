@@ -21,6 +21,10 @@
           {
             "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit. It can also delete the data files only those snapshots used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
             "prs": [1618]
+          },
+          {
+            "text": "Iceberg tables that keep other files under their data or metadata location: after the upgrade, the destination deletes any file there that is older than 3 days and that the table does not use. Before you upgrade, move such files elsewhere, or turn maintain table off.",
+            "prs": []
           }
         ]
       },
@@ -95,6 +99,10 @@
           {
             "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
             "prs": [1625]
+          },
+          {
+            "text": "An Iceberg destination with maintain table on now removes a table's orphan files once a day, after a commit: the files under its data and metadata locations that are older than 3 days and that the table no longer uses. These include old metadata files the table no longer lists. The files only expired snapshots used now go with them, not at the expiry. A table in S3 Tables, which maintains its own tables, is never maintained by the destination.",
+            "prs": []
           }
         ]
       },
