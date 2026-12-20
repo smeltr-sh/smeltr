@@ -3532,6 +3532,8 @@ const askAgent: Move = {
     await (
       going ? conversationLink(page, title) : page.getByRole('link', { name: 'New conversation' })
     ).click();
+    // Until the conversation is read, the box on screen is the new conversation's, which the read replaces.
+    if (going) await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
     const answer = `Answer ${world.made++}`;
     model.answer([request('GET', '/api/me/agent-permissions')], [say(answer)]);
     const picked = rng.chance(2) ? await pickModel(page, rng) : null;
