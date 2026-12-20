@@ -75,6 +75,10 @@
           {
             "text": "When an Iceberg destination adds a column to a table that has a name mapping (`schema.name-mapping.default`), it now adds the column to the mapping too. Files added to the table later without field ids then read that column by its name. Before, the mapping did not name the new column.",
             "prs": [1599]
+          },
+          {
+            "text": "An Iceberg destination now sizes a column's bloom filter for the number of distinct values that the table's `write.parquet.bloom-filter-ndv.column.<name>` names. It keeps each filter within `write.parquet.bloom-filter-max-bytes`, or 1 MiB when the table sets none. Before, it sized each filter for 1,048,576 distinct values, and a filter could take up to 2 MiB.",
+            "prs": [1606]
           }
         ]
       },
