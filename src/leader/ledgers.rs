@@ -191,8 +191,8 @@ impl Ledgers {
         Ok(())
     }
 
-    /// Copies, in one transaction, the ledgers `leader.db` kept for the source holds that `leader.db` still keeps. Returns
-    /// how many rows it copied.
+    /// Copies, in one transaction, the ledgers `leader.db` kept, for each source hold it still keeps. Returns how many
+    /// rows it copied.
     pub(crate) fn copy_from(&self, leader: &Connection) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;

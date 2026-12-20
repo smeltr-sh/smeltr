@@ -2330,14 +2330,14 @@ impl Supervisor {
         }
     }
 
-    /// Have the runtime maintain the tables the leader holds for this worker.
+    /// Have the runtime maintain the tables the leader has given this worker.
     fn follow_tables(&self, tables: Vec<heartbeat::TableKey>) {
         if self.tables.follow(&tables) {
             self.arrived.notify_all();
         }
     }
 
-    /// Hand the running runtime the tables the leader last held for this worker, when it does not have them. Returns
+    /// Hand the running runtime the tables the leader last gave this worker, when it does not have them. Returns
     /// whether the control pipe has stopped taking frames.
     fn route_tables(&self, running: Option<&mut child::RuntimeHandle>) -> bool {
         self.tables

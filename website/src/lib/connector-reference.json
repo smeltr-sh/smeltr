@@ -7114,7 +7114,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether the destination expires the table's old snapshots after each commit, as the table's retention settings say. It also removes the table's orphan files once a day. Turn it off when another tool maintains the table."
+            "what": "Whether the destination expires the table's old snapshots, as the table's retention settings say, and removes the table's orphan files once a day. One worker of the group does both for each table, after its own commits. Turn it off when another tool maintains the table."
           },
           {
             "name": "token",
@@ -7487,7 +7487,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether the destination deletes the log entries older than `delta.logRetentionDuration` when it writes a checkpoint, and removes the table's orphan files once a day. It writes checkpoints either way. Turn it off when another tool maintains the table."
+            "what": "Whether the destination deletes the log entries older than `delta.logRetentionDuration` when it writes a checkpoint, and removes the table's orphan files once a day. One worker of the group does both for each table. It writes checkpoints either way. Turn it off when another tool maintains the table."
           },
           {
             "name": "accessKeyId",

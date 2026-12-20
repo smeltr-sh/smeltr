@@ -519,9 +519,8 @@ pub(crate) const STEPS: &[&str] = &[
     // unknown.
     "ALTER TABLE secret_versions ADD COLUMN format TEXT;",
     // 23 -- holds of every kind: a single-worker source to read, or a table to maintain (`holds`). A source and a
-    // destination may share an id, so the key names the kind. A hold's ledger and its size are in `ledgers.db`, so
-    // the triggers that counted `source_ledger` go with the table they kept. Breaking: an older build reads
-    // `source_holds`.
+    // destination may share an id, so the key names the kind. The ledgers and their sizes stay in `ledgers.db`; the
+    // triggers that counted `source_ledger` go with that table. Breaking: an older build reads `source_holds`.
     "CREATE TABLE holds (
          grp    TEXT NOT NULL,
          -- 'source' or 'table'.
@@ -1888,7 +1887,7 @@ impl Store {
 
     // -- holds ----------------------------------------------------------------
 
-    /// Which worker holds `key` in `group`, and the cursor a source resumes from. `None` where no worker ever has.
+    /// Which worker holds `key` in `group`, and the cursor a source resumes from. `None` when no worker ever has.
     pub(crate) fn hold(&self, group: &str, key: &HoldKey) -> Result<Option<SourceHold>, StoreError> {
         let conn = self.conn();
         let hold = conn
@@ -2001,8 +2000,8 @@ impl Store {
     }
 
     /// Forgets `key` in `group`: its hold, and a source's cursor and whole ledger. For a source no bundle reads any
-    /// more, or a table no worker writes; one that comes back starts afresh. The ledger goes first, so an error
-    /// between the two leaves a hold that reads everything again rather than a ledger nobody holds.
+    /// more, or a table no worker writes; a source or table that comes back starts afresh. The ledger goes first, so an
+    /// error between the two leaves a hold that reads everything again rather than a ledger nobody holds.
     pub(crate) fn forget(&self, group: &str, key: &HoldKey) -> Result<(), StoreError> {
         let source = key.kind == HoldKind::Source;
         if source {

@@ -547,8 +547,8 @@ pub struct HeartbeatRequest {
     /// be given its hold. Empty from a worker running none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub single_worker: Vec<SourceKey>,
-    /// Every table this worker's deployment writes and may maintain, whether or not it holds it: the workers that may
-    /// be given its hold. Empty from a worker writing none, and from one older than this field.
+    /// Every table this worker's deployment writes and may maintain, whether or not it holds it. The leader may give
+    /// this worker the hold of any of them. Empty from a worker writing none, and from one older than this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableKey>,
     /// What each source this worker holds has delivered since the leader last acknowledged any, oldest first, up to
@@ -587,8 +587,8 @@ pub struct SourceKey {
     pub(crate) place: String,
 }
 
-/// One table a destination writes, as its maintenance is held: by the destination and the table's location, so a
-/// destination pointed at another table is another hold.
+/// One table a destination writes, as its maintenance hold names it: the destination and the table's location, so a
+/// destination pointed at another table has another hold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableKey {

@@ -833,7 +833,7 @@ struct IcebergCommitter {
     /// Lost commits, by their snapshot ids.
     lost: Lost<i64>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a commit is
-    /// followed by an expiry and, once a day, orphan-file removal. None where nothing here maintains it.
+    /// followed by an expiry and, once a day, orphan-file removal. None when nothing here maintains it.
     maintained: Option<Listed>,
 }
 

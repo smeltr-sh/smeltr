@@ -201,18 +201,18 @@
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
       >S3 Tables handles its own maintenance</a
-    >, so Smeltr always skips both tasks there.
+    >, so Smeltr always skips both tasks there. One worker of the group maintains each table.
   </p>
   <h3>When files are deleted</h3>
   <ul>
     <li>
-      <strong>Snapshot expiry.</strong> After each commit, Smeltr checks the table’s
+      <strong>Snapshot expiry.</strong> After each of its commits, that worker checks the table’s
       <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
       default age limit is five days. Once a snapshot is an hour past the limit, Smeltr expires all
       eligible snapshots together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> After a commit, at most once a day per table, each worker deletes
+      <strong>Orphan removal.</strong> After a commit, at most once a day, that worker deletes
       files older than three days under the data and metadata paths if the table no longer references
       them. These can include files left by failed writes, expired snapshots and old metadata. The three
       days refer to file age, not time since snapshot expiry.

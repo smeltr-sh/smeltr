@@ -142,7 +142,7 @@ A table a destination maintains is held the same way, by the destination and
 the table's location. Every worker writing it lists it while it has the table
 open, and only the holder maintains it after its own commits: it expires an
 Iceberg table's snapshots or cleans a Delta table's log, and removes the
-table's orphan files once a day. The other writers' commits land as before. A
+table's orphan files once a day. The other writers' commits go ahead as before. A
 table's hold carries no progress, and the leader forgets it once no worker it
 hears lists the table.
 

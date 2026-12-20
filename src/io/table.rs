@@ -106,7 +106,7 @@ pub enum Literal {
     Binary(Vec<u8>),
 }
 
-/// What a table's holder does now and then after a commit, each at most once a period.
+/// What a table's holder does after a commit, each at most once a period.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Chore {
     /// Removing the table's orphan files.
@@ -114,7 +114,7 @@ pub(crate) enum Chore {
 }
 
 impl Chore {
-    /// How long after doing it this process does it again.
+    /// How long this process waits after doing it before it does it again.
     fn every(self) -> Duration {
         match self {
             Chore::Sweep => Duration::from_secs(24 * 60 * 60),
@@ -127,7 +127,7 @@ impl Chore {
 struct Upkeep {
     /// How many committers here have it open.
     open: usize,
-    /// Whether the leader holds its maintenance for this worker.
+    /// Whether the leader has given this worker the hold.
     held: bool,
     /// When this process last did each chore.
     done: BTreeMap<Chore, Instant>,
@@ -137,8 +137,8 @@ struct Upkeep {
 /// panics holding the lock, what it holds is still used.
 static TABLES: crate::sync::Mutex<BTreeMap<TableKey, Upkeep>> = crate::sync::Mutex::new(BTreeMap::new());
 
-/// A table a committer here writes and maintains, listed to the leader for as long as it lives, so this worker may be
-/// given its hold.
+/// A table a committer here writes and maintains, listed to the leader for as long as the committer lives, so this
+/// worker may be given its hold.
 pub(crate) struct Listed(TableKey);
 
 impl Listed {
@@ -185,7 +185,7 @@ pub(crate) fn listed() -> Vec<TableKey> {
         .collect()
 }
 
-/// Takes the tables the leader holds for this worker, whole: each one this leaves out it no longer holds.
+/// Takes the tables the leader has given this worker, whole: each one this leaves out it no longer holds.
 pub(crate) fn hold(tables: Vec<TableKey>) {
     let mut known = TABLES.lock();
     for table in known.values_mut() {

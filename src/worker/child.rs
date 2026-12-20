@@ -154,7 +154,7 @@ enum ToRuntime {
     SenderFields {
         fields: Vec<crate::heartbeat::SenderFields>,
     },
-    /// Every table the leader holds for this worker to maintain, as it last sent them. Sent when they change, and to
+    /// Every table the leader has given this worker to maintain, as it last sent them. Sent when they change, and to
     /// a runtime as it starts.
     Tables { tables: Vec<crate::heartbeat::TableKey> },
     /// Drain and exit. The supervisor kills the process tree if this is not answered in time.
@@ -1066,7 +1066,7 @@ impl RuntimeHandle {
             .send_within(ToRuntime::SenderFields { fields }, CONTROL_FRAME_BUDGET)
     }
 
-    /// Tell this runtime the tables the leader holds for this worker to maintain.
+    /// Tell this runtime the tables the leader has given this worker to maintain.
     pub(crate) fn tables(&mut self, tables: Vec<crate::heartbeat::TableKey>) -> std::io::Result<()> {
         self.control
             .send_within(ToRuntime::Tables { tables }, CONTROL_FRAME_BUDGET)

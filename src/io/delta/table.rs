@@ -330,7 +330,7 @@ struct DeltaCommitter {
     /// until the table is reopened.
     unfit: Option<String>,
     /// The table as this worker may maintain it (`TableChanges::maintain_table`): while it holds the table, a
-    /// checkpoint is followed by a log cleanup and, once a day, orphan-file removal. None where nothing here maintains
+    /// checkpoint is followed by a log cleanup and, once a day, orphan-file removal. None when nothing here maintains
     /// it.
     maintained: Option<Listed>,
 }
