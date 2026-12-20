@@ -190,7 +190,8 @@ The engines are built differently, and some of the difference cannot be set away
   request bodies it sent. **MB/s out** is the bytes the harness received, at its sink or its object store. A row to
   Kafka delivers to the broker, which the harness does not count, so that cell is empty.
 - **records/thread-s** divides records/s by the hardware threads the engine was given. **vs fewest threads** is that
-  as a share of the same row's at its fewest threads.
+  as a share of the same row's at its fewest threads. A smeltr row more than 20% from 100% fails the run, as a
+  connector row does; another engine's row only shows it.
 - **Cores used** is the CPU the container used, in cores, as its cgroup counts it.
 - **Peak memory** is the most the container held, page cache included, as its cgroup counts it.
 - **Service cores** is what the service at the other end used: the Kafka broker, or the object store. Near the number

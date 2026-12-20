@@ -52,13 +52,17 @@ pub(crate) fn of_fewest(runs: &[Run], subject: &Subject, m: &Measured) -> f64 {
     m.records_per_thread_sec() / (base.iter().sum::<f64>() / base.len() as f64)
 }
 
-/// Returns the rows that have more threads than the same subject's fewest and whose records per thread-second differ
-/// by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless the peer or the harness's cores
-/// saturated at the row's thread count or at a lower one.
+/// Returns smeltr's rows that have more threads than the same subject's fewest and whose records per thread-second
+/// differ by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless the peer or the harness's
+/// cores saturated at the row's thread count or at a lower one. Another engine's rows show their scaling in the table
+/// and fail nothing: this project can change smeltr, not them.
 pub(crate) fn unscaled(runs: &[Run]) -> Vec<String> {
     (runs.iter())
         .filter_map(|r| {
             let Ended::Measured(m) = &r.ended else { return None };
+            if r.subject.engine != "smeltr" {
+                return None;
+            }
             let share = of_fewest(runs, &r.subject, m);
             let above = measured(runs, &r.subject).any(|o| o.threads < m.threads);
             let outside = measured(runs, &r.subject).any(|o| o.threads <= m.threads && o.outside());
@@ -192,7 +196,7 @@ mod tests {
 
     /// A row's records per thread-second may differ from the same subject's at its fewest threads by up to
     /// `SCALING_WITHIN` while only the engine saturates, and is not checked from the first thread count at which the
-    /// peer or the harness's cores saturate.
+    /// peer or the harness's cores saturate. Only smeltr's rows are checked.
     #[test]
     fn a_row_scales_while_only_the_engine_saturates() {
         // `bound` names the transform threads before the peer, and the row is still exempt because the peer saturated.
@@ -213,6 +217,21 @@ mod tests {
             run("b shaped", Ended::Skipped),
             run("c", Ended::Measured(at(1, 1_000_000, 0.0))),
             run("c", Ended::Measured(at(1, 2_000_000, 0.0))),
+            // Another engine that does not scale fails nothing.
+            Run {
+                subject: Subject {
+                    engine: "vector",
+                    ..subject("d")
+                },
+                ..run("d", Ended::Measured(at(1, 1_000_000, 0.0)))
+            },
+            Run {
+                subject: Subject {
+                    engine: "vector",
+                    ..subject("d")
+                },
+                ..run("d", Ended::Measured(at(4, 1_000_000, 0.0)))
+            },
         ];
         assert_eq!(
             unscaled(&runs),
