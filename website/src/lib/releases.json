@@ -24,7 +24,7 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "The Routes page now lists its routes as the Sources and Destinations pages list theirs, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
+            "text": "The Routes page now lists its routes as the Destinations page lists its destinations, with a search, columns that sort and a chip for each type of source. Each row is a source, and names each of its pipelines with the destinations that pipeline sends to. A row opens on that source's routes. A route's Exceptions show there only when the route sets an answer of its own. Otherwise, open them from its pipeline's ⋯ menu. Before, each source's routes were a card of their own with no search, and every route showed its Exceptions.",
             "prs": [1568]
           },
           {
