@@ -27,7 +27,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Rolling a leader back to 1.5.0: once 1.5.1 has opened the leader's `leader.db`, a 1.5.0 leader refuses to start with it. Before you upgrade, stop the leader and copy `leader.db` from its data directory. To roll back, put that copy back; what it recorded since the upgrade is lost, enrolled workers and changed accounts included.",
+            "text": "Rolling a leader back to 1.5.0: once 1.5.1 has opened the leader's `leader.db`, a 1.5.0 leader refuses to start with it. Before you upgrade, stop the leader and copy `leader.db` from its data directory. To roll back, put that copy back. What the leader recorded since the upgrade is lost, enrolled workers and changed accounts included.",
             "prs": [0]
           }
         ]
