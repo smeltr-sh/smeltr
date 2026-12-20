@@ -23,7 +23,7 @@
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. It waits until the file is 3 days old for an Iceberg table, or as long as a Delta table's `delta.deletedFileRetentionDuration` says, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
+            "text": "Iceberg and Delta tables that keep other files under their locations: after the upgrade, the destination deletes any file there that the table does not use. An Iceberg table's file must be older than 3 days first. A Delta table's must be older than `delta.deletedFileRetentionDuration`, 7 days by default. Before you upgrade, move such files elsewhere, or turn maintain table off.",
             "prs": [1627, 1633]
           }
         ]
@@ -105,7 +105,7 @@
             "prs": [1627]
           },
           {
-            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day, after a checkpoint. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location; without it, the destination logs a warning and keeps writing.",
+            "text": "A Delta destination with maintain table on now removes a table's orphan files once a day, after a checkpoint. Those are the files under the table's location that the table no longer uses and that are older than `delta.deletedFileRetentionDuration`, 7 days when the table does not set it. A file stays when its name, or the name of a folder it is in, starts with `_` or `.`, as the files in `_delta_log/` do. Storage now needs permission to list the whole location. Without it, the destination logs a warning and keeps writing.",
             "prs": [1633]
           }
         ]

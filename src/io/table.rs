@@ -123,7 +123,7 @@ pub(crate) fn sweep_due(location: &str) -> bool {
     due
 }
 
-/// Deletes every object under `places` that `keep` does not keep and that was last written before `before`, and
+/// Deletes every object under `places` for which `keep` is false and that was last written before `before`, and
 /// returns how many it deleted. A newer file may belong to a commit still being made.
 pub(crate) fn sweep(
     objects: &Objects,

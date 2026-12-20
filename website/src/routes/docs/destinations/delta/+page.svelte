@@ -365,10 +365,11 @@
     Once a day, after a checkpoint, each worker also removes the table's orphan files. Those are the
     files under the table's location that the table no longer uses and that are older than
     <code>delta.deletedFileRetentionDuration</code>, 7 days when the table does not set it. They
-    include files the table removed that long ago, and files left by failed writes. A file stays
-    when its name, or the name of a folder it is in, starts with <code>_</code> or <code>.</code>,
-    as the files in <code>_delta_log/</code> do. Give each table a location of its own. Orphan-file
-    removal deletes another table's files there, because this table does not use them. Turn
+    include files the table removed longer ago than that, and files left by failed writes. A file
+    stays when its name, or the name of a folder it is in, starts with <code>_</code> or
+    <code>.</code>, as the files in <code>_delta_log/</code> do. Give each table a location of its
+    own. Orphan-file removal deletes another table's files there, because this table does not use
+    them. Turn
     <code>maintainTable</code> off when another tool maintains the table. The destination then deletes
     no log entries and removes no orphan files.
   </p>

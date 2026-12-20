@@ -175,9 +175,10 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
 }
 
 /// Deletes the files under the table at `root` that no add or remove in `checkpoint` names, and that were last written
-/// longer ago than the table's `delta.deletedFileRetentionDuration`, 7 days when it sets none. Returns how many it
-/// deleted. A file with any name under the root that starts with `_` or `.` stays: Delta keeps its log and its change
-/// data under such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
+/// longer ago than the table's `delta.deletedFileRetentionDuration`, 7 days when it sets none, as Delta's default is
+/// (https://docs.databricks.com/aws/en/sql/language-manual/delta-vacuum). Returns how many it deleted. A file stays
+/// when any part of its path under the root starts with `_` or `.`: Delta keeps its log and its change data under
+/// such names (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#change-data-files).
 pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadata: &Metadata) -> Result<usize, String> {
     let retention = retention_ms(metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
     let (mut reachable, mut held) = (HashSet::new(), log.grant());
@@ -213,7 +214,7 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
     table::sweep(log.objects(), &[place], kept, before)
 }
 
-/// The key of the object a log path names: a URI as written, else a URL-encoded path under the table's root.
+/// The key of the object a log path names: a URI as it is, else a URL-encoded path under the table's root, decoded.
 fn object(root: &Location, path: &str) -> Result<Path, String> {
     if path.contains("://") {
         return root.key_of(path);
@@ -224,7 +225,7 @@ fn object(root: &Location, path: &str) -> Result<Path, String> {
 }
 
 /// The key of the file that holds a deletion vector; None for one inline in the log. A vector of storage type `u` is
-/// in `<prefix>/deletion_vector_<uuid>.bin` under the table's root, its `pathOrInlineDv` the prefix and then the
+/// in `<prefix>/deletion_vector_<uuid>.bin` under the table's root, its `pathOrInlineDv` holds the prefix and then the
 /// uuid in Z85 (https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-descriptor-schema).
 fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String> {
     let text = &dv.path_or_inline_dv;
@@ -247,7 +248,7 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
     }
 }
 
-/// The bytes Z85 (https://rfc.zeromq.org/spec/32/) encodes in `text`; None when it is not Z85.
+/// Returns the bytes `text` holds, Z85-encoded (https://rfc.zeromq.org/spec/32/); `None` when `text` is not Z85.
 fn z85(text: &str) -> Option<Vec<u8>> {
     const DIGITS: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
     if !text.len().is_multiple_of(5) {
@@ -558,7 +559,7 @@ struct Names {
     deletion_vector: Option<DeletionVector>,
 }
 
-/// What each row names, from a column of `add` or `remove` structs; None where the row holds none.
+/// Returns what each row names, from a column of `add` or `remove` structs; None when the row holds none.
 fn actions(column: &StructArray) -> Result<Vec<Option<Names>>, String> {
     let path = column
         .column_by_name("path")
@@ -1512,8 +1513,8 @@ mod tests {
             1,
             &[remove("gone.parquet", now - 2 * DAY_MS), remove("kept.parquet", now)],
         );
-        // A key named by the log, a deletion vector's file, a recent remove's file, the log and a name Delta keeps for
-        // itself stay; an expired remove's file and one no action names go.
+        // Stay: a file an add names, a deletion vector's file, a recent remove's file, the log, and the names Delta keeps
+        // for itself. Go: an expired remove's file and a file no action names.
         let keys = [
             "t/p=1/a b.parquet",
             "t/ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
