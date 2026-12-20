@@ -1009,12 +1009,10 @@ impl IcebergCommitter {
     /// snapshots' manifest lists, their manifests, and the files those list as not deleted.
     fn reachable(&self, held: &mut MemoryGrant) -> Result<HashSet<Path>, String> {
         let mut reachable = HashSet::new();
-        // Whether `uri` was newly reached. A file in another store is not under the table's places, so it is not
-        // reached.
+        // Whether `uri` was newly reached. A file the table names in another store ends the sweep, as Iceberg's own
+        // removal does: the store may be this one written another way, and its files would look unreached.
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
-            let Ok(key) = self.location.key_of(uri) else {
-                return Ok(false);
-            };
+            let key = self.location.key_of(uri)?;
             held.add(uri.len())?;
             Ok::<_, String>(reachable.insert(key))
         };
@@ -2563,6 +2561,29 @@ mod tests {
         assert_eq!(gone, [&unlisted, &unlogged], "listed in key order");
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
         assert_eq!(live_files(&committer).len(), 3);
+    }
+
+    #[test]
+    fn orphan_file_removal_deletes_nothing_when_the_table_names_a_file_in_another_store() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &store);
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        let unlisted = committer.data.key("lost.parquet");
+        committer.put(&unlisted, vec![0]).unwrap();
+        let elsewhere = json!([{"metadata-file": "s3://other/t/metadata/00000-a.metadata.json", "timestamp-ms": 1}]);
+        fake.lock()
+            .table
+            .as_mut()
+            .unwrap()
+            .other
+            .insert("metadata-log".into(), elsewhere);
+        committer.reload().unwrap();
+        assert!(committer.sweep(SystemTime::now() + Duration::from_secs(1)).is_err());
+        let runtime = committer.objects.runtime.clone();
+        assert!(runtime.block_on(store.head(&Path::from(unlisted))).is_ok());
     }
 
     #[test]
