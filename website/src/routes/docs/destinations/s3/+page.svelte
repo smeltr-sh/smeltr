@@ -7,14 +7,14 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'security-lake', title: 'Amazon Security Lake' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the bucket and IAM policy' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'how-it-works', title: 'Upload timing and retries' },
+    { id: 'security-lake', title: 'Amazon Security Lake' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -22,26 +22,16 @@
 
 <GuideLayout
   title="Amazon S3 destination"
-  description="Write batches as objects in an S3 bucket: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr batches records into objects in Amazon S3 or an S3-compatible store. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Amazon S3</h1>
   <p class="lede">
-    Writes batches of records as objects in an S3 bucket, or a bucket in an S3-compatible store.
+    Smeltr batches records into objects in Amazon S3 or an S3-compatible store. Choose the bucket,
+    output prefix and identity that workers will use for uploads.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>Writes with the worker host's AWS credentials.</p>
-  <pre><code>{@html highlight(json(examples.s3Destination))}</code></pre>
-  <ProductScreenshot
-    source="s3-destination-form"
-    height={2500}
-    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
-    alt="The Amazon S3 form on the Destinations page: id archive, bucket acme-logs, format ndjson."
-    caption="The same destination on the Destinations page. Region sits under Endpoint and delivery."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the bucket and IAM policy</h2>
   <ul>
     <li>
       <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/create-bucket-overview.html"
@@ -49,8 +39,7 @@
       >.
     </li>
     <li>
-      Give the identity the destination writes as permission to put objects in the bucket (<code
-        >s3:PutObject</code
+      Grant the worker identity permission to upload objects to the bucket (<code>s3:PutObject</code
       >). See
       <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-policies-s3.html"
         >S3 policy examples</a
@@ -60,8 +49,8 @@
       >.
     </li>
     <li>
-      Choose how it signs in. With no access key, it uses the worker host's own AWS credentials,
-      such as an instance role; see
+      If you omit the access key, Smeltr uses the worker’s AWS credentials, such as an instance
+      role. See
       <a href="https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html"
         >AWS credential providers</a
       >. Otherwise put the access key's id and secret in
@@ -85,25 +74,75 @@
     </li>
   </ul>
 
+  <h2 id="example">Configure the destination</h2>
+  <p>
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Set <code>bucket</code> and <code>region</code> to match the target
+    bucket. For an S3-compatible store, configure its endpoint. Check the prefix before enabling the route.
+  </p>
+  <p>
+    This example uses the worker’s AWS credentials. Grant write access to the role on each worker
+    that can run the route.
+  </p>
+  <pre><code>{@html highlight(json(examples.s3Destination))}</code></pre>
+  <ProductScreenshot
+    source="s3-destination-form"
+    height={2500}
+    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
+    alt="The Amazon S3 form on the Destinations page: id archive, bucket acme-logs, format ndjson."
+    caption="The same destination on the Destinations page. Region sits under Endpoint and delivery."
+  />
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>
+      Send a record with a unique value. Allow up to <code>fileIntervalSecs</code> for the object to close.
+    </li>
+    <li>
+      List the output prefix in the bucket. Download the new object, decompress it if needed and
+      check that the record contains your value.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>Access denied</strong></dt>
+    <dd>
+      Check that the identity may put objects in the bucket, and may use the KMS key when <code
+        >kmsKeyId</code
+      > is set.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
   </p>
   <KindSettings group={DESTINATIONS} type="s3" />
 
-  <h2 id="fields-it-reads">Fields it reads</h2>
+  <h2 id="fields-it-reads">Per-record overrides</h2>
   <FieldsTable names={kind(DESTINATIONS, 's3').reads ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Upload timing and retries</h2>
   <p>
-    The destination keeps one object open per prefix, and for Parquet, Avro and CSV per record type
-    of the routes feeding it, across batches, named <code
-      >&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
-    >, and finishes it when it reaches <code>maxObjectBytes</code> on disk, when
-    <code>fileIntervalSecs</code>
-    passes, when its share of the worker's memory fills, or when a 65th object opens and this one was
-    written least recently. A batch is acknowledged once every object holding its records has been written.
-    Two objects never share a key, so records written again after a failure make new objects.
+    Smeltr names each object <code>&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code>. It
+    keeps one object open per prefix across batches. Parquet, Avro and CSV also use separate objects
+    for different record types.
+  </p>
+  <p>Smeltr closes the object when any of these conditions applies.</p>
+  <ul>
+    <li>The size on disk reaches <code>maxObjectBytes</code>.</li>
+    <li>The <code>fileIntervalSecs</code> interval ends.</li>
+    <li>The destination reaches its share of worker memory.</li>
+    <li>
+      Opening another object would exceed the limit of 64. Smeltr closes the least recently written
+      object first.
+    </li>
+  </ul>
+  <p>
+    Smeltr acknowledges a batch after writing every object that contains its records. If a write is
+    retried after a failure, the new object has a different key. Check for duplicate records when
+    recovering from failures.
   </p>
 
   <h2 id="security-lake">Amazon Security Lake</h2>
@@ -180,22 +219,6 @@
   <pre><code
       >{'__destination.prefix = `ext/okta-auth/region=us-east-1/accountId=123456789012/eventDay=${fromEpochMillis(time).formatTime("%Y%m%d")}/`;'}</code
     ></pre>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a record with a unique marker through the source, then list the bucket under the prefix for
-    a new object and look for the marker in it.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>Access denied</strong></dt>
-    <dd>
-      Check that the identity may put objects in the bucket, and may use the KMS key when <code
-        >kmsKeyId</code
-      > is set.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

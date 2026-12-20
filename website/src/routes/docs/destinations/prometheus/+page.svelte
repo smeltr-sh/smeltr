@@ -5,15 +5,15 @@
   import { DESTINATIONS } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'samples', title: 'Records it sends' },
-    { id: 'requests', title: 'Requests' },
-    { id: 'answers', title: 'Answers' },
-    { id: 'stores', title: 'Stores it sends to' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Check store compatibility' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'samples', title: 'Metric samples' },
+    { id: 'requests', title: 'Requests' },
+    { id: 'answers', title: 'Responses and errors' },
+    { id: 'stores', title: 'Supported stores' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -27,23 +27,16 @@
 
 <GuideLayout
   title="Prometheus remote_write destination"
-  description="Send records as samples over remote_write to Prometheus or any store that takes it: an example, every setting, the records it takes, and how it reads each answer."
+  description="Smeltr sends metric samples to a Prometheus remote write endpoint. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Prometheus remote_write</h1>
   <p class="lede">
-    Sends each record as a sample over remote_write 1.0 or 2.0 to any store that takes it.
+    Smeltr sends metric samples to a Prometheus remote write endpoint. The store must support the
+    protocol version and sample types you choose.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Sends to a Mimir tenant, and reads the <code>Authorization</code> header's value from the
-    credential
-    <code>PROMETHEUS_TOKEN</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.prometheusDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Check store compatibility</h2>
   <ul>
     <li>
       Find the store's remote_write URL, path included:
@@ -77,19 +70,77 @@
     <li>To keep exemplars, make sure the store keeps them. See its docs.</li>
     <li>Allow workers to reach the store.</li>
     <li>
-      Put each secret header's whole value in a <a href="/docs/secrets">credential</a>. For
+      Store the full value of each sensitive header in a <a href="/docs/secrets">credential</a>. For
       <code>Authorization</code>, the credential holds <code>Bearer &lt;token&gt;</code>, prefix
       included.
     </li>
   </ul>
 
+  <h2 id="example">Configure the destination</h2>
+  <p>
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Enter the full write URL, including the path. Start with
+    remote write 1.0 unless you have confirmed support for 2.0. Set tenant and authentication
+    headers as required by the store.
+  </p>
+  <p>
+    This example writes to a Mimir tenant. Store the full <code>Authorization</code> header value in
+    <code>PROMETHEUS_TOKEN</code>.
+  </p>
+  <pre><code>{@html highlight(json(examples.prometheusDestination))}</code></pre>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>
+      Send a sample with a recognizable metric name and label set. Note its timestamp and value.
+    </li>
+    <li>
+      Query the same tenant for that series over a time range that includes the sample. If <a
+        href="/docs/logs-metrics#gui">Status</a
+      >
+      reports a stall, check the response code in the worker log.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>Every record is refused</strong></dt>
+    <dd>
+      The refusal names the field at fault. A float sample needs <code>name</code>,
+      <code>value</code> and <code>time</code>; a histogram needs <code>count</code>,
+      <code>sum</code> and its buckets in place of <code>value</code>. A pipeline renames a record's
+      own fields to them.
+    </dd>
+    <dt><strong>The store answers 404 or 405</strong></dt>
+    <dd>
+      Give the remote_write URL, path included, and check that the store's remote_write receiver is
+      on.
+    </dd>
+    <dt><strong>The store answers 415, or a success that stored nothing</strong></dt>
+    <dd>
+      The store does not take remote_write 2.0. Set <code>version</code> to <code>1.0</code>.
+    </dd>
+    <dt><strong>The store answers 401 or 403</strong></dt>
+    <dd>
+      Check that the credential holds the header's whole value, prefix included, such as
+      <code>Bearer &lt;token&gt;</code>, and that the store needs no other header, such as a
+      tenant's.
+    </dd>
+    <dt><strong>Samples are refused as out of order</strong></dt>
+    <dd>
+      A record arrived older than one of its series already sent, from the source itself, from
+      another writer, or from a second worker sending the same series. Send each series from one
+      worker, in time order, or turn on the store's out-of-order window.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
   </p>
   <KindSettings group={DESTINATIONS} type="prometheus" />
 
-  <h2 id="samples">Records it sends</h2>
+  <h2 id="samples">Metric samples</h2>
   <p>
     Each record is one sample, a float or a native histogram, in the shape the <a
       href="/docs/sources/prometheus-receiver#records">Prometheus receiver</a
@@ -181,7 +232,7 @@
     older than its series' newest takes those only within its out-of-order window.
   </p>
 
-  <h2 id="answers">Answers</h2>
+  <h2 id="answers">Responses and errors</h2>
   <div class="table-scroll">
     <table>
       <thead
@@ -229,7 +280,7 @@
     a failure may already be in the store.
   </p>
 
-  <h2 id="stores">Stores it sends to</h2>
+  <h2 id="stores">Supported stores</h2>
   <p>
     A store may refuse a sample older than the last it holds for that series, such as one from a
     second worker or another writer. Each store's out-of-order docs:
@@ -255,45 +306,6 @@
       <a href="https://thanos.io/tip/components/receive.md/">Thanos Receive</a>
     </li>
   </ul>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a sample through the source, then query its series in the store. If the destination stalls,
-    the Status page flags it, and the worker's
-    <a href="/docs/logs-metrics#gui">log</a> names the status the store answered.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>Every record is refused</strong></dt>
-    <dd>
-      The refusal names the field at fault. A float sample needs <code>name</code>,
-      <code>value</code> and <code>time</code>; a histogram needs <code>count</code>,
-      <code>sum</code> and its buckets in place of <code>value</code>. A pipeline renames a record's
-      own fields to them.
-    </dd>
-    <dt><strong>The store answers 404 or 405</strong></dt>
-    <dd>
-      Give the remote_write URL, path included, and check that the store's remote_write receiver is
-      on.
-    </dd>
-    <dt><strong>The store answers 415, or a success that stored nothing</strong></dt>
-    <dd>
-      The store does not take remote_write 2.0. Set <code>version</code> to <code>1.0</code>.
-    </dd>
-    <dt><strong>The store answers 401 or 403</strong></dt>
-    <dd>
-      Check that the credential holds the header's whole value, prefix included, such as
-      <code>Bearer &lt;token&gt;</code>, and that the store needs no other header, such as a
-      tenant's.
-    </dd>
-    <dt><strong>Samples are refused as out of order</strong></dt>
-    <dd>
-      A record arrived older than one of its series already sent, from the source itself, from
-      another writer, or from a second worker sending the same series. Send each series from one
-      worker, in time order, or turn on the store's out-of-order window.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>
