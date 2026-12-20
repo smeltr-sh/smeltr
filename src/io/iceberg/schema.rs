@@ -31,8 +31,10 @@ use serde::{Deserialize, Serialize};
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
-use crate::io::parquet::{WriteDefault, at, columns, narrows, other_keys_columns, variant_group, written_type};
-use crate::io::table::{Kind, fills_map, parse_date, parse_timestamp, uuid_bytes};
+use crate::io::parquet::{WriteDefault, at, columns, other_keys_columns, variant_group, written_type};
+use crate::io::table::{
+    Kind, fills_map, left_null, mismatch, parse_date, parse_timestamp, takes as takes_leaf, uuid_bytes,
+};
 use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
@@ -601,11 +603,7 @@ impl Ids {
             let path = at(path, &field.name);
             match columns.iter().find(|(name, _)| *name == field.name) {
                 // Every column is written optional: a row may lack any field.
-                Some(_) if field.required => {
-                    return Err(format!(
-                        "the table's column {path} is required, and the record may leave it null"
-                    ));
-                }
+                Some(_) if field.required => return Err(left_null(&path, "required")),
                 Some((_, t)) => fields.push(NestedField {
                     field_type: self.evolve_type(&field.field_type, t, &path)?,
                     ..field.clone()
@@ -673,20 +671,14 @@ impl Ids {
             }
             (Type::Primitive(p), t) if takes(p, t) => Ok(table.clone()),
             (Type::Map(map), t) if self.fills(map, t, path) => Ok(table.clone()),
-            _ => Err(format!(
-                "{path} is {table} in the table, and the record writes {} there as {}; rename the field in the \
-                 pipeline or the column in the table",
-                record.spell(),
-                written(record),
-            )),
+            _ => Err(mismatch(path, table, record, &written(record))),
         }
     }
 }
 
 /// Returns whether a column of `p` takes the record's leaf `t`: `p` is its type, or holds it narrower (`narrows`).
 fn takes(p: &Primitive, t: &DataType) -> bool {
-    !matches!(t, DataType::Array(_) | DataType::Struct(..))
-        && (*p == primitive(t) || narrow(p).is_some_and(|to| narrows(t, &to)))
+    takes_leaf(t, |t| *p == primitive(t), narrow(p))
         // A uuid and a fixed[16] share a Parquet type, so `narrows` alone would let a string into a fixed column and
         // bytes into a uuid column. This refuses both: a uuid column takes only a string, and a fixed column only
         // bytes.

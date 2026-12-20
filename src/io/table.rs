@@ -165,6 +165,29 @@ pub(crate) fn not_evolved(columns: &[String]) -> String {
     )
 }
 
+/// Returns why a table's column at `path`, of type `table`, does not take the record's field of type `record`, which a
+/// file writes as `written`.
+pub(crate) fn mismatch(path: &str, table: impl fmt::Display, record: &DataType, written: &str) -> String {
+    format!(
+        "{path} is {table} in the table, and the record writes {} there as {written}; rename the field in the \
+         pipeline or the column in the table",
+        record.spell()
+    )
+}
+
+/// Returns why a table's column at `path`, which `term` says holds no null, does not take a field the record may leave
+/// null.
+pub(crate) fn left_null(path: &str, term: &str) -> String {
+    format!("the table's column {path} is {term}, and the record may leave it null")
+}
+
+/// Returns whether a table's column takes the record's leaf `t`: `own` says whether the column's own type is `t`'s
+/// type, and `narrow` is the narrower type the column is written as, or `None` (`parquet::narrows`).
+pub(crate) fn takes(t: &DataType, own: impl FnOnce(&DataType) -> bool, narrow: Option<Arrow>) -> bool {
+    !matches!(t, DataType::Array(_) | DataType::Struct(..))
+        && (own(t) || narrow.is_some_and(|to| crate::io::parquet::narrows(t, &to)))
+}
+
 /// Why compile refuses a table destination whose routes writing its default table write different records.
 pub(crate) const MIXED_RECORDS: &str = "the routes writing here write different records, and a table has one schema";
 
@@ -547,6 +570,21 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    #[test]
+    fn a_column_takes_its_own_type_or_one_it_holds_narrower_and_never_a_nested_type() {
+        let own = |_: &DataType| true;
+        let other = |_: &DataType| false;
+        assert!(takes(&DataType::I64, own, None));
+        assert!(
+            takes(&DataType::I64, other, Some(Arrow::Int32)),
+            "an int column takes a long narrower"
+        );
+        assert!(!takes(&DataType::Str, other, Some(Arrow::Int32)));
+        assert!(!takes(&DataType::I64, other, None));
+        let array = DataType::Array(Box::new(DataType::I64));
+        assert!(!takes(&array, own, None), "a nested type is no leaf");
+    }
 
     #[test]
     fn a_sweep_deletes_old_unreachable_objects_and_keeps_the_rest() {
