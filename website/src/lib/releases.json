@@ -114,8 +114,8 @@
             "prs": [1589]
           },
           {
-            "text": "On Admin → System → AI agents, the Endpoint URL is now checked as soon as you leave the field. Before, it was checked only on Save. That field and the Issuer URL under Admin → Accounts → Single sign-on now say a URL needs `http://` or `https://` when it has neither, such as `localhost:8000`. Before, they said it named no host.",
-            "prs": [1605]
+            "text": "URL fields now say what's wrong with a URL as soon as you leave the field, and Save waits until it's fixed. Before, most were checked only on Save. They now say a URL needs `http://` or `https://` when it has neither, such as `localhost:8000`. Before, the message said it named no host.",
+            "prs": [1605, 1610]
           }
         ]
       }
