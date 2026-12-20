@@ -192,8 +192,10 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
                         .transpose()?
                         .flatten();
                     for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
-                        held.add(key.as_ref().len())?;
-                        reachable.insert(key);
+                        let len = key.as_ref().len();
+                        if reachable.insert(key) {
+                            held.add(len)?;
+                        }
                     }
                 }
             }
@@ -214,13 +216,13 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
     table::sweep(log.objects(), &[place], kept, before)
 }
 
-/// The key of the object a log path names: a URI as it is, else a URL-encoded path under the table's root, decoded.
+/// The key of the object a URL-encoded log path names: a URI, else a path under the table's root.
 fn object(root: &Location, path: &str) -> Result<Path, String> {
-    if path.contains("://") {
-        return root.key_of(path);
-    }
     let decoded = percent_decode(path.as_bytes(), false, false).and_then(|bytes| String::from_utf8(bytes).ok());
     let decoded = decoded.ok_or_else(|| format!("the log path {path:?} is not URL-encoded UTF-8"))?;
+    if decoded.contains("://") {
+        return root.key_of(&decoded);
+    }
     Path::parse(root.key(&decoded)).map_err(|e| format!("the log path {path:?} is no key: {e}"))
 }
 
@@ -1567,8 +1569,8 @@ mod tests {
         };
         let key = |p: Result<Option<Path>, String>| p.map(|p| p.map(|p| p.to_string()));
         assert_eq!(
-            object(&root, "s3a://b/t/x.parquet").map(|p| p.to_string()),
-            Ok("t/x.parquet".into())
+            object(&root, "s3a://b/t/a%20b.parquet").map(|p| p.to_string()),
+            Ok("t/a b.parquet".into())
         );
         assert!(object(&root, "s3://other/t/x.parquet").is_err());
         assert!(object(&root, "bad%ZZ").is_err());
