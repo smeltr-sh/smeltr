@@ -40,7 +40,7 @@ mod reference;
 mod table;
 
 use std::io::{Read, Write};
-use std::net::Ipv6Addr;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -1631,8 +1631,9 @@ impl Smeltr {
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_smeltr"));
         let worker = cores.transform.clone();
-        // The worker's metrics endpoint listens on every address.
-        let metrics = free_port(Ipv6Addr::UNSPECIFIED.into());
+        // The worker's metrics endpoint listens on every address, and on IPv4's alone where the host has no IPv6, so
+        // the port is checked on IPv4's every address, which every host has.
+        let metrics = free_port(Ipv4Addr::UNSPECIFIED.into());
         // SAFETY: between fork and exec it makes two system calls, on memory made before the fork.
         unsafe {
             command.pre_exec(move || {
