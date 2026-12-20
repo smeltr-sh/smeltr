@@ -28,6 +28,13 @@ export function conversationLink(page: Page, title: string): Locator {
     .getByRole('link', { name: new RegExp(`^${title}\\b`) });
 }
 
+/** Open the conversation `title` from the page's list, and wait until it is read: until then the box on screen is the
+ * new conversation's, which the read replaces. */
+export async function openConversation(page: Page, title: string) {
+  await conversationLink(page, title).click();
+  await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible();
+}
+
 /** Each effort as the model chip's menu offers it, and as the leader sends it. */
 const EFFORTS: [string, string][] = [
   ['Low', 'low'],
