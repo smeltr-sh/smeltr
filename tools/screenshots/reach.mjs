@@ -18,7 +18,7 @@ const QUIET_MS = 1500;
 const LOAD_MS = 120_000;
 
 /** Pages visited at once. */
-const AT_ONCE = 4;
+const AT_ONCE = 8;
 
 /** Every page reachable through a link from `#/status` in the GUI at `base`. Each is visited in a page `open` makes
  * for it, every choice of its pickers is made in turn, and the page is closed once its reads have settled, so the
