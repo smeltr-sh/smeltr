@@ -6,13 +6,13 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the directory and SSH access' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'how-it-works', title: 'File naming and upload timing' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -20,31 +20,24 @@
 
 <GuideLayout
   title="SFTP destination"
-  description="Write batches as files in a directory on an SFTP server: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr uploads batches to an SFTP server and renames each completed file so readers only see finished output at the final path. Configure the destination and verify the first write."
   {sections}
 >
   <h1>SFTP</h1>
   <p class="lede">
-    Writes batches of records as files in a directory on an SFTP server. A reader of the directory
-    never sees part of a file.
+    Smeltr uploads batches to an SFTP server and renames each completed file so readers only see
+    finished output at the final path.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Signs in as <code>smeltr</code> with the private key in the worker-host variable
-    <code>SFTP_PRIVATE_KEY</code>, and connects only to the server holding the pinned host key.
-  </p>
-  <pre><code>{@html highlight(json(examples.sftpDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the directory and SSH access</h2>
   <ul>
     <li>
-      Create the directory on the server. It must exist, as a bucket must; the destination makes the
-      folders a prefix names under it as needed.
+      Create the base directory on the server. Smeltr creates subdirectories specified by the prefix
+      as needed.
     </li>
     <li>
-      Have an account on the server that may create files and folders in the directory and rename
-      files there.
+      Grant the SFTP account permission to create files and directories and to rename files in the
+      base directory.
     </li>
     <li>
       Get the server's host key: a line such as <code>ssh-ed25519 AAAA…</code>. Copy it from the
@@ -59,49 +52,29 @@
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="example">Configure the destination</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Set the server, username and existing base directory. Pin
+    the server’s verified public host key in <code>hostKey</code>. Store the user’s private key
+    separately.
   </p>
-  <KindSettings group={DESTINATIONS} type="sftp" />
+  <p>
+    This example signs in as <code>smeltr</code> using <code>SFTP_PRIVATE_KEY</code> on each worker. The
+    connection fails if the server presents a different host key.
+  </p>
+  <pre><code>{@html highlight(json(examples.sftpDestination))}</code></pre>
 
-  <h2 id="fields-it-reads">Fields it reads</h2>
-  <FieldsTable names={kind(DESTINATIONS, 'sftp').reads ?? []} />
-
-  <h2 id="how-it-works">How it works</h2>
-  <p>
-    The destination keeps one file open per prefix, and for Parquet, Avro and CSV per record type of
-    the routes feeding it, across batches, at
-    <code>&lt;directory&gt;/&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code>. It finishes
-    the file when it reaches <code>maxObjectBytes</code> on disk, when <code>fileIntervalSecs</code>
-    passes, when its share of the worker's memory fills, or when a 65th file opens and this one was written
-    least recently, and acknowledges a batch once every file holding its records has been written. It
-    makes the folders the prefix names first when they are not there.
-  </p>
-  <p>
-    It writes a file under a hidden temporary name in the same folder, a dot, its own name and a
-    tag, ending in <code>.tmp</code>, such as
-    <code>.3f9c…e1.ndjson.gz.4182-7-123456789.tmp</code>. Once it has written every byte, it renames
-    the file to its own name, so a reader sees the whole file or none of it. An
-    <a href="/docs/sources/sftp">SFTP source</a> skips these temporary files.
-  </p>
-  <p>
-    Two files never share a name, so records written again after a failure make new files. On a
-    failure the destination deletes the files it already finished, best effort; one it cannot delete
-    holds records that are delivered twice. When the rename fails, the destination removes the
-    temporary file; a connection lost while writing can leave one behind, which is safe to delete.
-  </p>
-  <p>
-    One SSH connection carries the destination's writes. It connects only to a server that shows the
-    pinned host key, and asks the server for that key's algorithm alone. The destination closes a
-    connection that stops answering, and the next write opens a new one.
-  </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a record with a unique marker through the source, then list the directory under the prefix
-    for a new file and look for the marker in it.
-  </p>
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>
+      Send a record with a unique value. Allow up to <code>fileIntervalSecs</code> for the file to close.
+    </li>
+    <li>
+      Check the output directory and prefix for the completed file. Open it and confirm the record
+      is present under the final filename.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -134,6 +107,55 @@
       Check that the user may create files and folders in <code>directory</code> and rename files there.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
+  </p>
+  <KindSettings group={DESTINATIONS} type="sftp" />
+
+  <h2 id="fields-it-reads">Per-record overrides</h2>
+  <FieldsTable names={kind(DESTINATIONS, 'sftp').reads ?? []} />
+
+  <h2 id="how-it-works">File naming and upload timing</h2>
+  <p>
+    Smeltr names each file <code
+      >&lt;directory&gt;/&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code
+    >. It keeps one file open per prefix across batches. Parquet, Avro and CSV also use separate
+    files for different record types.
+  </p>
+  <p>Smeltr closes the file when any of these conditions applies.</p>
+  <ul>
+    <li>The size on disk reaches <code>maxObjectBytes</code>.</li>
+    <li>The <code>fileIntervalSecs</code> interval ends.</li>
+    <li>The destination reaches its share of worker memory.</li>
+    <li>
+      Opening another file would exceed the limit of 64. Smeltr closes the least recently written
+      file first.
+    </li>
+  </ul>
+  <p>
+    Smeltr acknowledges a batch after writing every file that contains its records. Smeltr creates
+    any missing subdirectories under the base directory.
+  </p>
+  <p>
+    It writes a file under a hidden temporary name in the same folder, a dot, its own name and a
+    tag, ending in <code>.tmp</code>, such as
+    <code>.3f9c…e1.ndjson.gz.4182-7-123456789.tmp</code>. Once it has written every byte, it renames
+    the file to its own name, so a reader sees the whole file or none of it. An
+    <a href="/docs/sources/sftp">SFTP source</a> skips these temporary files.
+  </p>
+  <p>
+    Two files never share a name, so records written again after a failure make new files. On a
+    failure the destination deletes the files it already finished, best effort; one it cannot delete
+    holds records that are delivered twice. When the rename fails, the destination removes the
+    temporary file; a connection lost while writing can leave one behind, which is safe to delete.
+  </p>
+  <p>
+    One SSH connection carries the destination's writes. It connects only to a server that shows the
+    pinned host key, and asks the server for that key's algorithm alone. The destination closes a
+    connection that stops answering, and the next write opens a new one.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

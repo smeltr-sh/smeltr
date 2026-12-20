@@ -15,11 +15,12 @@
     ts: 1791100800000,
   };
   const sections = [
-    { id: 'example', title: 'Example' },
+    { id: 'example', title: 'Choose a reporting interval' },
+    { id: 'verify', title: 'Verify delivery' },
+    { id: 'troubleshooting', title: 'Troubleshooting' },
     { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'how-it-works', title: 'Counters, gauges and timestamps' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -27,17 +28,22 @@
 
 <GuideLayout
   title="Smeltr metrics source"
-  description="Collect each worker's own metrics: an example, every setting, the fields it gives, and the records it makes."
+  description="Smeltr collects each worker’s local metrics without credentials. Configure the source and verify delivery."
   {sections}
 >
   <h1>Smeltr metrics</h1>
   <p class="lede">
-    Gives the worker's own metrics as records, one per series every bucket. It reads locally and
-    needs no credentials.
+    Smeltr collects each worker’s local metrics without credentials. Every reporting interval
+    produces one record per metric series.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>Gives a record per series every 10 seconds. A shorter bucket gives records more often.</p>
+  <h2 id="example">Choose a reporting interval</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>. Set
+    <code>bucketSeconds</code> to control how often the worker reports. Shorter intervals produce more
+    records for the same number of series.
+  </p>
+  <p>This example reports every 10 seconds.</p>
   <pre><code>{@html highlight(json(examples.metricsSource))}</code></pre>
   <ProductScreenshot
     source="metrics-source-form"
@@ -47,14 +53,32 @@
     caption="The same source in the add source dialog, as it is added."
   />
 
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Wait at least one full interval and find a worker metric at the destination. Check its name,
+      labels, timestamp and value.
+    </li>
+    <li>
+      Compare two intervals for the same series. Counters report the increase during the interval.
+      Gauges report the current value. If nothing arrives, check the running commit and route.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <p>
+    A zero counter means the count did not increase during that interval. If a series is missing
+    entirely, check the route for filters on <code>metric</code> or its labels.
+  </p>
+
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="metrics" />
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
   <FieldsTable names={kind(SOURCES, 'metrics').fields ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Counters, gauges and timestamps</h2>
   <p>
     Each bucket, the source gives one record per series. <code>metric</code> holds the series' name,
     each label is a string field of its own, <code>value</code> holds the number, and
@@ -109,12 +133,6 @@
       </tbody>
     </table>
   </div>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Wait at least one bucket, then find worker metrics at the destination. If none arrive, check the
-    running commit and the route.
-  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

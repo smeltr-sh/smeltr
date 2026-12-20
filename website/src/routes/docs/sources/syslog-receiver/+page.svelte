@@ -9,20 +9,20 @@
   import parserExamples from '#lib/steps/parser.json?raw';
   import { stepExamples } from '#lib/step-pages.ts';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
+    { id: 'before-you-start', title: 'Prepare syslog senders' },
     { id: 'transport', title: 'TCP or UDP' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'senders', title: 'Who it admits' },
+    { id: 'example', title: 'Configure the source' },
     { id: 'rsyslog', title: 'Send from rsyslog' },
     { id: 'syslog-ng', title: 'Send from syslog-ng' },
-    { id: 'messages', title: 'Messages it takes' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
+    { id: 'verify', title: 'Verify delivery' },
+    { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'senders', title: 'Restrict sender access' },
+    { id: 'messages', title: 'Message formats' },
     { id: 'parse', title: 'Parse the header' },
     { id: 'delivery', title: 'Delivery' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
-    { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -85,40 +85,23 @@ log { source(s_src); destination(d_smeltr); };`;
 
 <GuideLayout
   title="Syslog receiver source"
-  description="Take what syslog senders send over TCP, TLS or UDP: an example, every setting, who it admits, rsyslog and syslog-ng configurations, parsing the header in a pipeline, and delivery."
+  description="Smeltr accepts syslog messages from rsyslog, syslog-ng and network devices over TCP, TCP with TLS or UDP. Configure the source and verify delivery."
   {sections}
 >
   <h1>Syslog receiver</h1>
   <p class="lede">
-    Takes what syslog senders send over TCP, plain or under TLS, or over UDP: rsyslog, syslog-ng,
-    network devices and appliances. Each message is a record, exactly as the sender wrote it.
+    Smeltr accepts syslog messages from rsyslog, syslog-ng and network devices over TCP, TCP with
+    TLS or UDP. Each record preserves the original message.
   </p>
   <p>
-    Every worker in the group listens on its port, and a sender, or a balancer in front of the
-    workers, picks one. Add workers to take more.
-  </p>
-  <p>
-    It is a <a href="/docs/sources/socket-receiver">socket receiver</a> whose <code>framing</code>
-    is
-    <code>syslog</code>. The Routes page lists it as a syslog receiver.
+    On the Routes page, select the syslog receiver. Its configuration uses the <a
+      href="/docs/sources/socket-receiver">socket receiver</a
+    >
+    with <code>framing</code> set to <code>syslog</code>. Every worker in the group listens on the
+    configured port. Distribute traffic across workers using the sender or a load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Takes syslog on port 6514 over TLS with the
-    <a href="/docs/certificates#connectors">certificate</a> <code>syslog-tls</code>, from senders in
-    <code>10.20.0.0/16</code> and from the one host <code>192.168.1.20</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.syslogReceiverSource))}</code></pre>
-  <ProductScreenshot
-    source="syslog-receiver-source-form"
-    height={2000}
-    crop={{ x: 608, y: 286, width: 1664, height: 1428 }}
-    alt="The syslog receiver form in the add source dialog: id network-syslog, port 6514, transport tcp, allow from 10.20.0.0/16 and 192.168.1.20."
-    caption="The same source in the add source dialog, before you pick its certificate."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare syslog senders</h2>
   <ul>
     <li>
       Pick TCP or UDP. See <a href="#transport">TCP or UDP</a>.
@@ -126,7 +109,7 @@ log { source(s_src); destination(d_smeltr); };`;
     <li>Pick a port no other receiver of that transport in the worker group uses.</li>
     <li>
       Decide how senders are admitted: the networks they connect from, a client certificate, or
-      both. See <a href="#senders">Who it admits</a>.
+      both. See <a href="#senders">Restrict sender access</a>.
     </li>
     <li>
       For TLS, add the receiver's <a href="/docs/certificates#connectors">certificate</a> and key under
@@ -134,7 +117,7 @@ log { source(s_src); destination(d_smeltr); };`;
     </li>
     <li>
       Open the port on every worker, and give senders the address of each, or of a balancer in front
-      of them. See <a href="#port">Open its port</a>.
+      of them. See <a href="#port">Open the listener port</a>.
     </li>
   </ul>
 
@@ -157,7 +140,7 @@ log { source(s_src); destination(d_smeltr); };`;
     <li>
       <strong>Spoofable senders.</strong> <code>allowFrom</code> is the only thing that admits a UDP
       sender, and a datagram's source address is whatever its sender writes. See
-      <a href="#senders">Who it admits</a>.
+      <a href="#senders">Restrict sender access</a>.
     </li>
   </ul>
   <p>
@@ -165,63 +148,27 @@ log { source(s_src); destination(d_smeltr); };`;
     and UDP 514.
   </p>
 
-  <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
-  <p>Set <code>framing</code> to <code>syslog</code>, over TCP and over UDP alike.</p>
-  <KindSettings group={SOURCES} type="socketReceiver" />
-
-  <h2 id="senders">Who it admits</h2>
+  <h2 id="example">Configure the source</h2>
   <p>
-    Anyone a receiver admits can put records into the worker group's pipelines. Syslog carries no
-    token, so a receiver needs <code>allowFrom</code>, or a <code>certificate</code> with
-    <code>trustedAuthorities</code> or <code>senderFingerprints</code>, or both of those. The leader
-    refuses a receiver with neither.
-  </p>
-  <ul>
-    <li>
-      <strong>Networks:</strong> <code>allowFrom</code> lists the networks a sender may connect
-      from, as CIDR blocks such as <code>10.0.0.0/8</code> or as single addresses. The receiver closes
-      a connection from any other address before reading any of it.
-    </li>
-    <li>
-      <strong>Client certificates:</strong> with a
-      <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS (RFC 5425)
-      with it. With
-      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
-      a certificate that chains to one of the authorities or is named by its fingerprint. With
-      <code>allowFrom</code> empty, every sender TLS admits is admitted.
-    </li>
-    <li>
-      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
-      certificate, whoever issued it, such as a self-signed one. Each is the certificate's
-      fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
-      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. The
-      certificate's dates are not checked, so a sender stays admitted after its certificate expires until
-      its fingerprint is removed.
-    </li>
-    <li>
-      <strong>Host names:</strong> with <code>senderNames</code>, of the senders whose certificate
-      chains to <code>trustedAuthorities</code>, only those issued to one of the names are admitted.
-      <code>*.example.com</code> stands for any one host in example.com.
-    </li>
-  </ul>
-  <p>With both, a sender must connect from a listed network and present a certificate.</p>
-  <p>
-    Over UDP there is no TLS, so <code>allowFrom</code> is required and is all that admits a sender.
-    The receiver drops a datagram from any other address. It is weaker than over TCP: a TCP sender
-    must answer from its address to connect, but a datagram's source address is whatever its sender
-    writes, so anyone who can reach the port can claim an address in <code>allowFrom</code>. Take
-    UDP only where the network between senders and workers drops datagrams that forge their source,
-    and take TCP with a certificate wherever a sender offers it.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Match the receiver’s transport, port and framing to the sender. Restrict access to the sending
+    hosts or networks. For TLS, configure a certificate the senders trust.
   </p>
   <p>
-    <code>allowFrom</code> checks the address the connection or datagram comes from. A balancer or address
-    translation in front of the workers makes that the balancer's address, unless it keeps the sender's.
+    This example accepts TLS connections on port 6514 using <a href="/docs/certificates#connectors"
+      ><code>syslog-tls</code></a
+    >. It allows
+    <code>10.20.0.0/16</code>
+    and the individual host <code>192.168.1.20</code>.
   </p>
-  <p>
-    Without a certificate, messages cross the network in the clear. Serve TLS wherever the network
-    between senders and workers is not trusted.
-  </p>
+  <pre><code>{@html highlight(json(examples.syslogReceiverSource))}</code></pre>
+  <ProductScreenshot
+    source="syslog-receiver-source-form"
+    height={2000}
+    crop={{ x: 608, y: 286, width: 1664, height: 1428 }}
+    alt="The syslog receiver form in the add source dialog: id network-syslog, port 6514, transport tcp, allow from 10.20.0.0/16 and 192.168.1.20."
+    caption="The same source in the add source dialog, before you pick its certificate."
+  />
 
   <h2 id="rsyslog">Send from rsyslog</h2>
   <p>
@@ -258,105 +205,7 @@ log { source(s_src); destination(d_smeltr); };`;
   <p>To a UDP receiver, use <code>transport("udp")</code>:</p>
   <pre><code>{syslogNgUdp}</code></pre>
 
-  <h2 id="messages">Messages it takes</h2>
-  <ul>
-    <li>RFC 5424 messages, and RFC 3164 messages, the older BSD format.</li>
-    <li>
-      Messages are framed by their octet count, as <code>123 &lt;34&gt;1 ...</code>, or end at a
-      newline (RFC 6587). Set <code>lineBreaker</code> to end them at its pattern instead.
-    </li>
-    <li>Plain TCP, or TLS (RFC 5425) when the receiver names a certificate.</li>
-    <li>
-      Over UDP, one message to a datagram (RFC 5426). A newline, or carriage return and newline,
-      that ends the datagram is dropped. An empty datagram gives no record.
-    </li>
-    <li>
-      A message or datagram larger than <code>maxRequestBytes</code> is cut to that size. The messages
-      after it arrive as usual.
-    </li>
-  </ul>
-  <p>An RFC 5424 message, as it arrives in <code>_raw</code>:</p>
-  <pre><code>{rfc5424}</code></pre>
-  <p>An RFC 3164 message:</p>
-  <pre><code>{rfc3164}</code></pre>
-
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    Each message is a record. Its <code>_raw</code> is the message as the sender sent it, its
-    <code>&lt;PRI&gt;</code> header included. <code>__source.remote</code> holds the address the sender's
-    connection or datagram came from.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'socketReceiver').fields ?? []} />
-
-  <h2 id="parse">Parse the header</h2>
-  <p>
-    The receiver does not parse the header, since every vendor writes syslog its own way. A
-    <a href="/docs/steps/parser">Parser step</a> with the
-    <a href="/docs/steps/parser#grok-matching">Regex/Grok</a> format reads it in the pipeline, where each
-    source's quirks can have a pattern of their own. This step reads an RFC 5424 header with its first
-    pattern and an RFC 3164 header with its second:
-  </p>
-  <pre><code>{@html highlight(json(parser.steps[0]))}</code></pre>
-  <p>Given these two messages as <code>_raw</code>:</p>
-  {#each parser.input as record, i (i)}
-    <pre><code>{record}</code></pre>
-  {/each}
-  <p>it gives these fields:</p>
-  {#each parser.output as record, i (i)}
-    <pre><code>{@html highlight(json(record))}</code></pre>
-  {/each}
-  <p>
-    The facility is <code>pri / 8</code> and the severity <code>pri % 8</code>: 165 is facility 20,
-    <code>local4</code>, at severity 5, notice. To make <code>time</code> a datetime, declare it
-    with a format; see <a href="/docs/steps/parser">Parser step</a>.
-  </p>
-
-  <h2 id="delivery">Delivery</h2>
-  <p>
-    Syslog has no acknowledgement. The receiver never tells a sender a message arrived, so a sender
-    counts a message delivered once it has written it to the connection.
-  </p>
-  <ul>
-    <li>
-      Delivery is best-effort. What a connection carries when it is cut is lost, and so is what a
-      worker holds and has not yet delivered when it stops.
-    </li>
-    <li>
-      A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its
-      connections. The sender's TCP window fills, and the sender buffers or drops by its own rules.
-      Give rsyslog a disk-assisted queue, as in the <a href="#rsyslog">example above</a>, or
-      syslog-ng a <code>disk-buffer()</code>, so that a pause holds messages rather than losing
-      them.
-    </li>
-    <li>
-      Over UDP nothing slows the sender. A receiver that is full or blocked drops each datagram that
-      arrives, and counts it in
-      <a href="/docs/logs-metrics#metrics"><code>smeltr_source_dropped_total</code></a>. On a Linux
-      or other Unix host, datagrams wait in the host's receive buffer while a worker deploys a new
-      configuration, until that buffer fills.
-    </li>
-  </ul>
-
-  <h2 id="port">Open its port</h2>
-  <p>
-    Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
-    on each worker, for TCP or UDP as its <code>transport</code> says. A balancer in front of a UDP
-    receiver must balance UDP and keep each sender's source address, or <code>allowFrom</code> sees the
-    balancer's. A sender names one address: a balancer in front of the workers, or a DNS name that resolves
-    to each of them.
-  </p>
-  <ul>
-    <li>
-      On Kubernetes, add a Service that sends to the port:
-      <a href="/docs/enroll-worker/kubernetes#receiver">Expose a receiver</a>.
-    </li>
-    <li>
-      On a host or in a container, open the host's firewall or publish the container's port:
-      <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
-    </li>
-  </ul>
-
-  <h2 id="verify">Verify</h2>
+  <h2 id="verify">Verify delivery</h2>
   <ol>
     <li>
       Point a sender at the receiver, as in <a href="#rsyslog">Send from rsyslog</a>.
@@ -418,6 +267,162 @@ log { source(s_src); destination(d_smeltr); };`;
       <a href="#delivery">Delivery</a>.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
+  <p>Set <code>framing</code> to <code>syslog</code>, over TCP and over UDP alike.</p>
+  <KindSettings group={SOURCES} type="socketReceiver" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    Each message is a record. Its <code>_raw</code> is the message as the sender sent it, its
+    <code>&lt;PRI&gt;</code> header included. <code>__source.remote</code> holds the address the sender's
+    connection or datagram came from.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'socketReceiver').fields ?? []} />
+
+  <h2 id="senders">Restrict sender access</h2>
+  <p>
+    Anyone a receiver admits can put records into the worker group's pipelines. Syslog carries no
+    token, so a receiver needs <code>allowFrom</code>, or a <code>certificate</code> with
+    <code>trustedAuthorities</code> or <code>senderFingerprints</code>, or both of those. The leader
+    refuses a receiver with neither.
+  </p>
+  <ul>
+    <li>
+      <strong>Networks:</strong> <code>allowFrom</code> lists the networks a sender may connect
+      from, as CIDR blocks such as <code>10.0.0.0/8</code> or as single addresses. The receiver closes
+      a connection from any other address before reading any of it.
+    </li>
+    <li>
+      <strong>Client certificates:</strong> with a
+      <a href="/docs/certificates#connectors">certificate</a>, the receiver serves TLS (RFC 5425)
+      with it. With
+      <code>trustedAuthorities</code> or <code>senderFingerprints</code>, every sender must present
+      a certificate that chains to one of the authorities or is named by its fingerprint. With
+      <code>allowFrom</code> empty, every sender TLS admits is admitted.
+    </li>
+    <li>
+      <strong>Fingerprints:</strong> <code>senderFingerprints</code> admits a sender by its own
+      certificate, whoever issued it, such as a self-signed one. Each is the certificate's
+      fingerprint as RFC 5425 writes one, <code>sha-256:AB:CD:…</code>, which
+      <a href="/docs/certificates">Admin &rarr; Certificates</a> copies for a certificate it holds. The
+      certificate's dates are not checked, so a sender stays admitted after its certificate expires until
+      its fingerprint is removed.
+    </li>
+    <li>
+      <strong>Host names:</strong> with <code>senderNames</code>, of the senders whose certificate
+      chains to <code>trustedAuthorities</code>, only those issued to one of the names are admitted.
+      <code>*.example.com</code> stands for any one host in example.com.
+    </li>
+  </ul>
+  <p>With both, a sender must connect from a listed network and present a certificate.</p>
+  <p>
+    Over UDP there is no TLS, so <code>allowFrom</code> is required and is all that admits a sender.
+    The receiver drops a datagram from any other address. It is weaker than over TCP: a TCP sender
+    must answer from its address to connect, but a datagram's source address is whatever its sender
+    writes, so anyone who can reach the port can claim an address in <code>allowFrom</code>. Take
+    UDP only where the network between senders and workers drops datagrams that forge their source,
+    and take TCP with a certificate wherever a sender offers it.
+  </p>
+  <p>
+    <code>allowFrom</code> checks the address the connection or datagram comes from. A balancer or address
+    translation in front of the workers makes that the balancer's address, unless it keeps the sender's.
+  </p>
+  <p>
+    Without a certificate, messages cross the network in the clear. Serve TLS wherever the network
+    between senders and workers is not trusted.
+  </p>
+
+  <h2 id="messages">Message formats</h2>
+  <ul>
+    <li>RFC 5424 messages, and RFC 3164 messages, the older BSD format.</li>
+    <li>
+      Messages are framed by their octet count, as <code>123 &lt;34&gt;1 ...</code>, or end at a
+      newline (RFC 6587). Set <code>lineBreaker</code> to end them at its pattern instead.
+    </li>
+    <li>Plain TCP, or TLS (RFC 5425) when the receiver names a certificate.</li>
+    <li>
+      Over UDP, one message to a datagram (RFC 5426). A newline, or carriage return and newline,
+      that ends the datagram is dropped. An empty datagram gives no record.
+    </li>
+    <li>
+      A message or datagram larger than <code>maxRequestBytes</code> is cut to that size. The messages
+      after it arrive as usual.
+    </li>
+  </ul>
+  <p>An RFC 5424 message, as it arrives in <code>_raw</code>:</p>
+  <pre><code>{rfc5424}</code></pre>
+  <p>An RFC 3164 message:</p>
+  <pre><code>{rfc3164}</code></pre>
+
+  <h2 id="parse">Parse the header</h2>
+  <p>
+    The receiver does not parse the header, since every vendor writes syslog its own way. A
+    <a href="/docs/steps/parser">Parser step</a> with the
+    <a href="/docs/steps/parser#grok-matching">Regex/Grok</a> format reads it in the pipeline, where each
+    source's quirks can have a pattern of their own. This step reads an RFC 5424 header with its first
+    pattern and an RFC 3164 header with its second:
+  </p>
+  <pre><code>{@html highlight(json(parser.steps[0]))}</code></pre>
+  <p>Given these two messages as <code>_raw</code>:</p>
+  {#each parser.input as record, i (i)}
+    <pre><code>{record}</code></pre>
+  {/each}
+  <p>it gives these fields:</p>
+  {#each parser.output as record, i (i)}
+    <pre><code>{@html highlight(json(record))}</code></pre>
+  {/each}
+  <p>
+    The facility is <code>pri / 8</code> and the severity <code>pri % 8</code>: 165 is facility 20,
+    <code>local4</code>, at severity 5, notice. To make <code>time</code> a datetime, declare it
+    with a format; see <a href="/docs/steps/parser">Parser step</a>.
+  </p>
+
+  <h2 id="delivery">Delivery</h2>
+  <p>
+    Syslog has no acknowledgement. The receiver never tells a sender a message arrived, so a sender
+    counts a message delivered once it has written it to the connection.
+  </p>
+  <ul>
+    <li>
+      Delivery is best-effort. What a connection carries when it is cut is lost, and so is what a
+      worker holds and has not yet delivered when it stops.
+    </li>
+    <li>
+      A receiver that is full, or <a href="/docs/delivery#hold">blocked</a>, stops reading from its
+      connections. The sender's TCP window fills, and the sender buffers or drops by its own rules.
+      Give rsyslog a disk-assisted queue, as in the <a href="#rsyslog">example above</a>, or
+      syslog-ng a <code>disk-buffer()</code>, so that a pause holds messages rather than losing
+      them.
+    </li>
+    <li>
+      Over UDP nothing slows the sender. A receiver that is full or blocked drops each datagram that
+      arrives, and counts it in
+      <a href="/docs/logs-metrics#metrics"><code>smeltr_source_dropped_total</code></a>. On a Linux
+      or other Unix host, datagrams wait in the host's receive buffer while a worker deploys a new
+      configuration, until that buffer fills.
+    </li>
+  </ul>
+
+  <h2 id="port">Open the listener port</h2>
+  <p>
+    Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
+    on each worker, for TCP or UDP as its <code>transport</code> says. A balancer in front of a UDP
+    receiver must balance UDP and keep each sender's source address, or <code>allowFrom</code> sees the
+    balancer's. A sender names one address: a balancer in front of the workers, or a DNS name that resolves
+    to each of them.
+  </p>
+  <ul>
+    <li>
+      On Kubernetes, add a Service that sends to the port:
+      <a href="/docs/enroll-worker/kubernetes#receiver">Expose a receiver</a>.
+    </li>
+    <li>
+      On a host or in a container, open the host's firewall or publish the container's port:
+      <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
+    </li>
+  </ul>
 
   <h2 id="see-also">See also</h2>
   <ul>
