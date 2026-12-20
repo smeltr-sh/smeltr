@@ -120,30 +120,36 @@ export function plainOffHost(url: string): boolean {
   return /^http:\/\//i.test(url.trim()) && !onLoopback(url);
 }
 
-/** Why the leader would refuse `text` by the issuer's URL rule (`io::discovery::check_url`), or `''` when it would
- * take it: an https URL with a host and nothing but a path, or plain http to this machine, which no network carries.
- * An OpenID issuer and a model endpoint follow it. */
-export function issuerUrlProblem(text: string): string {
+/** Which of the leader's URL rules a field follows. `web` is `config_file::web_url`'s: http:// or https:// with a host.
+ * `issuer` is `io::discovery::check_url`'s, which adds https off this host and no spaces, user, query or fragment; an
+ * OpenID issuer and a model endpoint follow it. `query` is the issuer's with a query, an alert webhook's. */
+export type UrlRule = 'web' | 'issuer' | 'query';
+
+/** Why the leader would refuse `text` by `rule`, naming the field by its `label`, or `''` when it would take it. Empty
+ * is the required check's to name. */
+export function urlProblem(text: string, label: string, rule: UrlRule): string {
   const typed = text.trim();
+  const named = `\`${label}\``;
   if (typed === '') return '';
-  if (!/^[\x21-\x7e]+$/.test(typed) || typed.includes('\\')) {
-    return 'Remove spaces and backslashes from the URL.';
-  }
-  if (!/^https?:\/\//i.test(typed))
-    return `${JSON.stringify(typed)} needs to start with http:// or https://`;
+  if (rule !== 'web' && (!/^[\x21-\x7e]+$/.test(typed) || typed.includes('\\')))
+    return `Remove spaces and backslashes from ${named}.`;
+  if (!/^https?:\/\//i.test(typed)) return `${named} needs to start with http:// or https://`;
   let url: URL;
   try {
     url = new URL(typed);
   } catch {
-    return 'Not a URL.';
+    return `${named} is not a URL.`;
   }
+  // A URL parser forgives `https:///host`; the issuer's rule does not.
   const authority = typed.split('://')[1].split(/[/?#]/)[0];
-  if (authority === '' || url.hostname === '') return "Name the provider's host.";
+  if (url.hostname === '' || (rule !== 'web' && authority === ''))
+    return `Name the host in ${named}.`;
+  if (rule === 'web') return '';
   if (url.username !== '' || url.password !== '')
-    return 'Remove the user name and password from the URL.';
-  if (typed.includes('?') || typed.includes('#'))
-    return 'Remove anything after ? or # from the URL.';
-  return plainOffHost(url.href) ? 'Use an https:// URL.' : '';
+    return `Remove the user name and password from ${named}.`;
+  if (rule === 'issuer' && /[?#]/.test(typed)) return `Remove anything after ? or # from ${named}.`;
+  if (typed.includes('#')) return `Remove anything after # from ${named}.`;
+  return plainOffHost(url.href) ? `Start ${named} with https://.` : '';
 }
 
 /** What to say about a URL a connector sends credentials to, or nothing. Neither stops the save. `sends` is whether

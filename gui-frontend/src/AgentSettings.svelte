@@ -75,7 +75,7 @@
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
-  import { issuerUrlProblem } from './http';
+  import UrlField from './UrlField.svelte';
   import UnitInput from './UnitInput.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
@@ -87,8 +87,6 @@
   let enabled = $state(false);
   let provider = $state<ModelProvider>('anthropic');
   let endpoint = $state('');
-  /** Focus has left the endpoint field once: its problem shows from then on. */
-  let endpointLeft = $state(false);
   let model = $state('');
   let apiKey = $state('');
   let replacingKey = $state(false);
@@ -121,7 +119,7 @@
   const missing = $derived(
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
-  const endpointError = $derived(issuerUrlProblem(endpoint));
+  let endpointError = $state('');
   const savable = $derived(
     form.isDirty && !busy.on && endpointError === '' && missing.length === 0,
   );
@@ -186,14 +184,16 @@
             {#each PROVIDERS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
           </select>
         </Field>
-        <Field required label="Endpoint URL" error={(endpointLeft && endpointError) || null}>
-          <input
-            bind:value={endpoint}
-            onblur={() => (endpointLeft = true)}
-            placeholder={provider === 'openai-compatible' ? 'https://models.example.com' : ''}
-            class="mono"
-          />
-        </Field>
+        <UrlField
+          required
+          label="Endpoint URL"
+          bind:value={endpoint}
+          rule="issuer"
+          bind:problem={endpointError}
+          sends
+          mono
+          placeholder={provider === 'openai-compatible' ? 'https://models.example.com' : ''}
+        />
         <Field required label="Model">
           {#snippet help()}
             The model's name as the provider gives it.

@@ -7,7 +7,13 @@ let field: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 const bound = $state<{ value: string | undefined }>({ value: undefined });
 
-function show(props: { sends: boolean; optional?: boolean; instead?: string; error?: string }) {
+function show(props: {
+  sends: boolean;
+  optional?: boolean;
+  instead?: string;
+  error?: string;
+  rule?: 'issuer';
+}) {
   field = mount(UrlField, {
     target,
     props: {
@@ -75,5 +81,28 @@ describe('a URL field', () => {
     input = show({ sends: true });
     type(input, '');
     expect(bound.value).toBe('');
+  });
+
+  it('names what the leader would refuse once focus has left it, and not before', () => {
+    const input = show({ sends: false });
+    type(input, 'localhost:8000');
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    input.dispatchEvent(new FocusEvent('blur'));
+    flushSync();
+    expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      'url needs to start with http:// or https://',
+    );
+    type(input, 'https://collector.internal');
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('follows the rule it is given', () => {
+    const input = show({ sends: false, rule: 'issuer' });
+    type(input, 'https://idp?x=1');
+    input.dispatchEvent(new FocusEvent('blur'));
+    flushSync();
+    expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+      'Remove anything after ? or # from url.',
+    );
   });
 });

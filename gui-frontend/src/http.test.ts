@@ -3,12 +3,12 @@ import {
   batchedFormat,
   headerRefusal,
   headerValueRefusal,
-  issuerUrlProblem,
   type HttpApiSource,
   onLoopback,
   setBatched,
   setSingle,
   tlsRefusal,
+  urlProblem,
   urlWarning,
   type HttpDestination,
 } from './http';
@@ -202,7 +202,7 @@ describe('the batched and single choices', () => {
   });
 });
 
-describe('issuerUrlProblem', () => {
+describe('urlProblem', () => {
   it('takes what the leader takes', () => {
     for (const ok of [
       'https://example.okta.com',
@@ -213,34 +213,46 @@ describe('issuerUrlProblem', () => {
       'http://[0:0:0:0:0:0:0:1]:8080',
       '',
     ]) {
-      expect(issuerUrlProblem(ok), ok).toBe('');
+      expect(urlProblem(ok, 'Issuer URL', 'issuer'), ok).toBe('');
+    }
+    expect(urlProblem('https://hooks.example.com/x?token=1', 'URL', 'query')).toBe('');
+    for (const ok of [
+      'http://collector.internal',
+      'https://a.example/a b',
+      'https://me:pw@a.example?x#y',
+    ]) {
+      expect(urlProblem(ok, 'url', 'web'), ok).toBe('');
     }
   });
 
   it('tells a URL with no scheme, or another one, to start with http:// or https://', () => {
-    for (const bad of [
-      'localhost:8000',
-      'id.example.com',
-      '127.0.0.1:8000',
-      'ftp://id.example.com',
-    ]) {
-      expect(issuerUrlProblem(bad), bad).toBe(
-        `${JSON.stringify(bad)} needs to start with http:// or https://`,
-      );
+    for (const rule of ['web', 'issuer', 'query'] as const) {
+      for (const bad of [
+        'localhost:8000',
+        'id.example.com',
+        '127.0.0.1:8000',
+        'ftp://id.example.com',
+      ]) {
+        expect(urlProblem(bad, 'Endpoint URL', rule), bad).toBe(
+          '`Endpoint URL` needs to start with http:// or https://',
+        );
+      }
     }
   });
 
-  it('says what else to change for the leader to take it', () => {
-    for (const [bad, said] of [
-      ['https://id p.example.com', 'Remove spaces and backslashes from the URL.'],
-      ['https://', 'Not a URL.'],
-      ['https:///realms', "Name the provider's host."],
-      ['https://user@idp', 'Remove the user name and password from the URL.'],
-      ['https://idp?x=1', 'Remove anything after ? or # from the URL.'],
-      ['https://idp#top', 'Remove anything after ? or # from the URL.'],
-      ['http://id.example.com', 'Use an https:// URL.'],
-    ]) {
-      expect(issuerUrlProblem(bad), bad).toBe(said);
+  it('says what else to change for the leader to take it, naming the field', () => {
+    for (const [bad, rule, said] of [
+      ['https://id p.example.com', 'issuer', 'Remove spaces and backslashes from `X`.'],
+      ['https://a b.example', 'web', '`X` is not a URL.'],
+      ['https:///realms', 'issuer', 'Name the host in `X`.'],
+      ['https://user@idp', 'issuer', 'Remove the user name and password from `X`.'],
+      ['https://idp?x=1', 'issuer', 'Remove anything after ? or # from `X`.'],
+      ['https://idp#top', 'issuer', 'Remove anything after ? or # from `X`.'],
+      ['https://idp?x=1#top', 'query', 'Remove anything after # from `X`.'],
+      ['http://id.example.com', 'issuer', 'Start `X` with https://.'],
+      ['http://hooks.example.com', 'query', 'Start `X` with https://.'],
+    ] as const) {
+      expect(urlProblem(bad, 'X', rule), bad).toBe(said);
     }
   });
 });

@@ -7,7 +7,7 @@
   table's ticks -- saves the whole list as the page holds it.
 -->
 <script lang="ts">
-  import Button, { BUSY, UNCHANGED } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE, UNCHANGED } from './Button.svelte';
   import { Baseline } from './baseline.svelte';
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
@@ -28,6 +28,7 @@
   } from './api';
   import Dialog from './Dialog.svelte';
   import Field from './Field.svelte';
+  import UrlField from './UrlField.svelte';
   import Help from './Help.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Panel from './Panel.svelte';
@@ -190,6 +191,7 @@
 
   let draft = $state<Draft | null>(null);
   let secret = $state('');
+  let urlProblem = $state('');
   let replacingSecret = $state(false);
   let tested = $state<{ ok: boolean; text: string } | null>(null);
 
@@ -586,7 +588,15 @@
             {#each FORMATS as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
           </select>
         </Field>
-        <Field required label="URL"><input bind:value={draft.url} class="mono" /></Field>
+        <UrlField
+          required
+          label="URL"
+          bind:value={draft.url}
+          rule="query"
+          bind:problem={urlProblem}
+          sends
+          mono
+        />
         {#if draft.format === 'pagerDuty'}
           <Field required label="Routing key" group>
             {#snippet help()}The routing key of the PagerDuty service to open incidents on, which
@@ -660,7 +670,10 @@
       >{/if}
     <Button type="button" onclick={() => (draft = null)} disabled={busy ? BUSY : ''}>Cancel</Button>
     <Button type="button" onclick={sendTest} disabled={busy ? BUSY : ''}>Send test</Button>
-    <Button type="submit" class="primary" disabled={busy ? BUSY : ''}
+    <Button
+      type="submit"
+      class="primary"
+      disabled={busy ? BUSY : draft?.type === 'webhook' && urlProblem ? INCOMPLETE : ''}
       >{editing ? 'Save' : 'Add'}</Button
     >
   {/snippet}

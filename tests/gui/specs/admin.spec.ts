@@ -559,10 +559,9 @@ test('the git remote form takes an http or https URL, and warns about a credenti
   const save = admin.getByRole('button', { name: 'Save' });
 
   await url.fill('git@git.example.com:team/config.git');
-  await save.click();
-  await expect(admin.getByRole('alert')).toHaveText(
-    '"git@git.example.com:team/config.git" is not a whole http:// or https:// URL. SSH is not supported',
-  );
+  await url.blur();
+  await expect(admin.getByRole('alert')).toHaveText('URL needs to start with http:// or https://');
+  await expect(save).toBeDisabled();
 
   await url.fill('http://bot:pw@git.example.com/team/config.git');
   await expect(admin.getByRole('status').filter({ hasText: 'unencrypted' })).toHaveText(
@@ -634,7 +633,12 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await admin.getByRole('button', { name: '+ Webhook' }).click();
     const dialog = admin.getByRole('dialog', { name: 'Add a webhook' });
     await dialog.getByRole('textbox', { name: /^Name\b/ }).fill('Paging');
-    await dialog.getByRole('textbox', { name: /^URL\b/ }).fill(hook.url);
+    const url = dialog.getByRole('textbox', { name: /^URL\b/ });
+    await url.fill('localhost:8000');
+    await url.blur();
+    await expect(dialog.getByText('URL needs to start with http:// or https://')).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Add' })).toBeDisabled();
+    await url.fill(hook.url);
     await dialog.getByRole('textbox', { name: 'Header name' }).fill('X-Hook-Secret');
     await dialog.getByRole('textbox', { name: 'header value' }).fill('s3cr3t');
     await dialog.getByRole('button', { name: 'Send test' }).click();
@@ -747,7 +751,7 @@ test("Single sign-on's Issuer URL says what is wrong once it is left", async ({
 }) => {
   await goto(admin, leader, '#/admin/accounts/oidc');
   const issuer = admin.getByRole('textbox', { name: /^Issuer URL\b/ });
-  const noScheme = admin.getByText('"idp.example.com" needs to start with http:// or https://');
+  const noScheme = admin.getByText('Issuer URL needs to start with http:// or https://');
   await issuer.fill('idp.example.com');
   // Still being written in, the field says nothing.
   await expect(noScheme).toBeHidden();
@@ -771,7 +775,7 @@ test('AI agents turned on under System offer the agent screens', async ({ admin 
     await admin.getByRole('switch', { name: 'AI agents enabled' }).check();
     await expect(admin.getByRole('alert')).toHaveText('Turning AI agents on needs: API key.');
     const endpoint = admin.getByRole('textbox', { name: /^Endpoint URL\b/ });
-    const noScheme = admin.getByText('"localhost:8000" needs to start with http:// or https://');
+    const noScheme = admin.getByText('Endpoint URL needs to start with http:// or https://');
     await endpoint.fill('localhost:8000');
     // Still being written in, the field says nothing.
     await expect(noScheme).toBeHidden();
