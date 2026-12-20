@@ -916,7 +916,7 @@ impl Committer for IcebergCommitter {
                 self.metadata = committed.metadata;
                 self.lost.clear();
                 if let Err(why) = self.expire() {
-                    tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's expired snapshots, or the files only they used, could not be deleted, so a later commit tries again");
+                    tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are orphans");
                 }
                 Ok(())
             }
@@ -944,9 +944,9 @@ impl Committer for IcebergCommitter {
 }
 
 impl IcebergCommitter {
-    /// Removes the snapshots and refs the table's retention policy lets go, then, where the table's snapshots are all
+    /// Removes the snapshots and refs the table's retention policy lets go, then, when the table's snapshots are all
     /// on `main`'s line, deletes the files only they used. A table that has another ref keeps those files for orphan
-    /// removal. Upkeep: another writer's commit first leaves it to the next commit.
+    /// removal. This is upkeep: when another writer commits first, it is left to the next commit.
     fn expire(&mut self) -> Result<(), String> {
         let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
             return Ok(());
@@ -976,8 +976,8 @@ impl IcebergCommitter {
     }
 
     /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
-    /// all on one line (Deleting Files): each one's manifest list, the files it removed, and the manifests it listed
-    /// that `oldest`, the oldest snapshot kept, no longer lists.
+    /// all on one line (Deleting Files): each expired snapshot's manifest list, the files it removed, and the manifests
+    /// it listed that `oldest`, the oldest snapshot kept, does not list.
     fn delete_expired(&self, before: &TableMetadata, expired: &[i64], oldest: i64) -> Result<(), String> {
         let list = |id: i64| -> Result<(String, Vec<ManifestFile>), String> {
             let snapshot = (before.snapshots.iter().find(|s| s.snapshot_id == id))

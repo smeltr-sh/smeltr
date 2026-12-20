@@ -73,7 +73,7 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    /// Deletes the object at `path`; one already gone is no error.
+    /// Deletes the object at `path`; an object already gone is not an error.
     pub(crate) fn delete(&self, path: &Path) -> Result<(), String> {
         super::files::wait(&self.runtime, self.stall_after, async {
             match self.store.delete(path).await {

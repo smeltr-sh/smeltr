@@ -1581,7 +1581,7 @@ fn merged_as_asked(
     }
 }
 
-/// Err when a snapshot the table keeps lost its manifest list, when a table that turns garbage collection off lost a
+/// Returns `Err` when a snapshot the table keeps has no manifest list, when a table that turns garbage collection off lost a
 /// snapshot, or when fewer snapshots are kept than its retention asks.
 fn expired_as_asked(
     table: &TableMetadata,

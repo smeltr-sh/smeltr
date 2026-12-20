@@ -282,14 +282,15 @@
     Each commit is a snapshot. After each commit, the destination expires the snapshots that the
     table's
     <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a> lets
-    go: those older than <code>history.expire.max-snapshot-age-ms</code>, 5 days when the table does
-    not set it, except the newest <code>history.expire.min-snapshots-to-keep</code>, 1 when it does
-    not. A branch that sets its own retention keeps by that. A branch or tag older than
-    <code>history.expire.max-ref-age-ms</code> is removed; <code>main</code> never is. Then the
-    destination deletes the files that only the expired snapshots used, unless the table has a
-    branch or tag besides <code>main</code>. A table that sets <code>gc.enabled</code> to
-    <code>false</code>
-    keeps every snapshot. Compact small files, and remove orphan files, with the table's own maintenance.
+    go. A snapshot expires once it is older than <code>history.expire.max-snapshot-age-ms</code>,
+    which is 5 days when the table does not set it. The newest
+    <code>history.expire.min-snapshots-to-keep</code> snapshots always stay, and that is 1 when the
+    table does not set it. A branch that sets its own retention keeps snapshots by that. A branch or
+    tag older than <code>history.expire.max-ref-age-ms</code> is removed, except <code>main</code>.
+    Then the destination deletes the files that only the expired snapshots used, unless the table
+    has a branch or tag besides <code>main</code>. A table that sets <code>gc.enabled</code> to
+    <code>false</code> keeps every snapshot. Use the table's own maintenance to compact small files and
+    remove orphan files.
   </p>
   <p>
     A file larger than 8 MiB goes up as a multipart upload, which the destination completes when the

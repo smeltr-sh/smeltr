@@ -17,12 +17,12 @@ pub(crate) struct Expiry {
     /// Snapshots no remaining ref keeps.
     pub(crate) snapshots: Vec<i64>,
     /// The oldest snapshot `main` keeps, when `main` is the table's only ref and every snapshot is on its line: the case
-    /// in which the spec lets a file go when the snapshot that removed it expires.
+    /// in which the spec lets a file go when the snapshot that removed it expires. `None` otherwise.
     pub(crate) one_line: Option<i64>,
 }
 
 impl Expiry {
-    /// What `metadata`'s retention policy lets go at `now_ms`. `None` when nothing goes, when the table has no `main`,
+    /// Returns what `metadata`'s retention policy lets go at `now_ms`. `None` when nothing goes, when the table has no `main`,
     /// or when it sets `gc.enabled` to `false`, which forbids expiry.
     pub(crate) fn of(metadata: &TableMetadata, now_ms: i64) -> Option<Expiry> {
         let property = |key: &str, default: i64| {
@@ -60,7 +60,7 @@ impl Expiry {
                 continue;
             }
             let age = r.max_snapshot_age_ms.unwrap_or(max_age);
-            let least = r.min_snapshots_to_keep.map_or(min_kept, i64::from);
+            let least = (r.min_snapshots_to_keep.filter(|&n| n > 0)).map_or(min_kept, i64::from);
             // `least` is positive, so it fits.
             let least = usize::try_from(least).unwrap_or(usize::MAX);
             for (count, s) in ancestors(&by_id, r.snapshot_id).enumerate() {
@@ -90,8 +90,8 @@ impl Expiry {
     }
 }
 
-/// The snapshot `from` and its ancestors, newest first, as far as the table holds them. A parent seen before ends the
-/// line, so metadata that loops cannot hold the writer.
+/// Returns the snapshot `from` and its ancestors, newest first, as far as the table holds them. A parent seen before
+/// ends the line, so metadata that loops cannot make the writer loop.
 fn ancestors<'a>(by_id: &'a HashMap<i64, &'a Snapshot>, from: i64) -> impl Iterator<Item = &'a Snapshot> + 'a {
     let mut seen = HashSet::new();
     std::iter::successors(by_id.get(&from).copied(), |s| {

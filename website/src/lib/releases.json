@@ -85,7 +85,7 @@
             "prs": [1606]
           },
           {
-            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask, and then deletes the files only those snapshots used. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
+            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. It then deletes the files only those snapshots used. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           }
         ]
