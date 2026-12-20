@@ -358,7 +358,8 @@
     Every <code>delta.checkpointInterval</code> commits, 10 when the table does not set it, the
     destination writes a checkpoint, and it deletes log entries older than
     <code>delta.logRetentionDuration</code>, 30 days when the table does not set it, unless
-    <code>delta.enableExpiredLogCleanup</code> is <code>false</code>.
+    <code>delta.enableExpiredLogCleanup</code> is <code>false</code> or <code>maintainTable</code>
+    is off. Turn <code>maintainTable</code> off when another tool maintains the table.
   </p>
   <p>
     The destination only appends. Compact small files, and vacuum the files no version needs, with

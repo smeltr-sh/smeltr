@@ -87,6 +87,10 @@
           {
             "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
+          },
+          {
+            "text": "Iceberg and Delta destinations have a new `maintainTable` setting, under Advanced. Turn it off when another tool maintains the table: the destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
+            "prs": []
           }
         ]
       },

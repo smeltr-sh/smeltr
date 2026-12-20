@@ -4712,6 +4712,9 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
   const evolve = dialog.getByRole('switch', { name: 'evolve schema' });
   await expect(evolve).toBeChecked();
   await evolve.click();
+  const maintain = dialog.getByRole('switch', { name: 'maintain table' });
+  await expect(maintain).toBeChecked();
+  await maintain.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(dialog).toBeHidden();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -4727,6 +4730,7 @@ test('A10: a Delta destination is added from its form and saved as the leader ac
       location: 's3://lake/tables/web',
       partitionBy: ['host'],
       evolveSchema: false,
+      maintainTable: false,
     },
   ]);
 
