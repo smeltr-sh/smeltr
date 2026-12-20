@@ -154,6 +154,9 @@ pub fn system_prompt(catalog: &[Route]) -> String {
          - Configuration changes are made on a branch, never on main: a write takes `branch=<name>`, and a branch \
            that does not exist is created off main. Deploying a change is a separate, deliberate step: ask the \
            person before deploying anything.\n\
+         - You cannot upload a file. When the work needs one, such as a lookup file or a pipeline's export, find in \
+           the user docs where the person uploads it in the GUI, tell them where, and carry on once they have uploaded \
+           it.\n\
          - `:area` is `shared` or a worker group's id.\n\
          - `at` reads at a commit instead of a branch's tip.\n\
          - Once the conversation is long, you read a summary in place of its older turns; read those turns back \
@@ -890,6 +893,14 @@ mod tests {
         assert!(prompt.contains(
             "- PUT /api/areas/:area/pipelines/:id: Create or replace a pipeline. Body: { id, name, steps }\n"
         ));
+    }
+
+    /// The upload routes take a multipart body, not JSON, so the agent sends the person to upload instead.
+    #[test]
+    fn the_prompt_sends_the_person_to_upload_what_the_agent_cannot() {
+        assert!(system_prompt(CATALOG).contains("You cannot upload a file."));
+        assert!(!allowed(CATALOG, "POST", "/api/areas/west/lookups/upload"));
+        assert!(!allowed(CATALOG, "POST", "/api/areas/west/imports"));
     }
 
     #[tokio::test]
