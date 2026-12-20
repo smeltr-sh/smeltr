@@ -2272,4 +2272,20 @@ mod tests {
         assert!(check_endpoint("http://models.example.com").is_err());
         assert!(check_endpoint("https://api.openai.com?x=1").is_err());
     }
+
+    #[test]
+    fn an_endpoint_with_no_scheme_is_told_to_take_one() {
+        for url in [
+            "localhost:8000",
+            "api.openai.com",
+            "127.0.0.1:8000",
+            "ftp://models.example.com",
+        ] {
+            assert_eq!(
+                check_endpoint(url),
+                Err(format!("{url:?} needs to start with http:// or https://"))
+            );
+        }
+        assert!(check_endpoint("HTTPS://api.openai.com").is_ok());
+    }
 }

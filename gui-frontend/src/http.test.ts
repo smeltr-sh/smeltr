@@ -3,6 +3,7 @@ import {
   batchedFormat,
   headerRefusal,
   headerValueRefusal,
+  issuerUrlProblem,
   type HttpApiSource,
   onLoopback,
   setBatched,
@@ -198,5 +199,48 @@ describe('the batched and single choices', () => {
     expect(batchedFormat(h)).toBe('bytesArray');
     setBatched(h, 'text');
     expect(h).toEqual(http({ format: 'text' }));
+  });
+});
+
+describe('issuerUrlProblem', () => {
+  it('takes what the leader takes', () => {
+    for (const ok of [
+      'https://example.okta.com',
+      'HTTPS://example.okta.com',
+      'https://login.example.com/realms/smeltr/',
+      'http://localhost:8180/realms/smeltr',
+      'http://127.0.0.1:8080',
+      'http://[0:0:0:0:0:0:0:1]:8080',
+      '',
+    ]) {
+      expect(issuerUrlProblem(ok), ok).toBe('');
+    }
+  });
+
+  it('tells a URL with no scheme, or another one, to start with http:// or https://', () => {
+    for (const bad of [
+      'localhost:8000',
+      'id.example.com',
+      '127.0.0.1:8000',
+      'ftp://id.example.com',
+    ]) {
+      expect(issuerUrlProblem(bad), bad).toBe(
+        `${JSON.stringify(bad)} needs to start with http:// or https://`,
+      );
+    }
+  });
+
+  it('says what else to change for the leader to take it', () => {
+    for (const [bad, said] of [
+      ['https://id p.example.com', 'Remove spaces and backslashes from the URL.'],
+      ['https://', 'Not a URL.'],
+      ['https:///realms', "Name the provider's host."],
+      ['https://user@idp', 'Remove the user name and password from the URL.'],
+      ['https://idp?x=1', 'Remove anything after ? or # from the URL.'],
+      ['https://idp#top', 'Remove anything after ? or # from the URL.'],
+      ['http://id.example.com', 'Use an https:// URL.'],
+    ]) {
+      expect(issuerUrlProblem(bad), bad).toBe(said);
+    }
   });
 });

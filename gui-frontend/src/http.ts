@@ -120,6 +120,32 @@ export function plainOffHost(url: string): boolean {
   return /^http:\/\//i.test(url.trim()) && !onLoopback(url);
 }
 
+/** Why the leader would refuse `text` by the issuer's URL rule (`io::discovery::check_url`), or `''` when it would
+ * take it: an https URL with a host and nothing but a path, or plain http to this machine, which no network carries.
+ * An OpenID issuer and a model endpoint follow it. */
+export function issuerUrlProblem(text: string): string {
+  const typed = text.trim();
+  if (typed === '') return '';
+  if (!/^[\x21-\x7e]+$/.test(typed) || typed.includes('\\')) {
+    return 'Remove spaces and backslashes from the URL.';
+  }
+  if (!/^https?:\/\//i.test(typed))
+    return `${JSON.stringify(typed)} needs to start with http:// or https://`;
+  let url: URL;
+  try {
+    url = new URL(typed);
+  } catch {
+    return 'Not a URL.';
+  }
+  const authority = typed.split('://')[1].split(/[/?#]/)[0];
+  if (authority === '' || url.hostname === '') return "Name the provider's host.";
+  if (url.username !== '' || url.password !== '')
+    return 'Remove the user name and password from the URL.';
+  if (typed.includes('?') || typed.includes('#'))
+    return 'Remove anything after ? or # from the URL.';
+  return plainOffHost(url.href) ? 'Use an https:// URL.' : '';
+}
+
 /** What to say about a URL a connector sends credentials to, or nothing. Neither stops the save. `sends` is whether
  * a request carries a credential besides one in the URL; `instead` is where this connector names one. */
 export function urlWarning(

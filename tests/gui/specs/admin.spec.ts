@@ -754,7 +754,15 @@ test('AI agents turned on under System offer the agent screens', async ({ admin 
     await admin.getByRole('link', { name: 'AI agents', exact: true }).click();
     await admin.getByRole('switch', { name: 'AI agents enabled' }).check();
     await expect(admin.getByRole('alert')).toHaveText('Turning AI agents on needs: API key.');
-    await admin.getByRole('textbox', { name: /^Endpoint URL\b/ }).fill(model.base);
+    const endpoint = admin.getByRole('textbox', { name: /^Endpoint URL\b/ });
+    const noScheme = admin.getByText('"localhost:8000" needs to start with http:// or https://');
+    await endpoint.fill('localhost:8000');
+    // Still being written in, the field says nothing.
+    await expect(noScheme).toBeHidden();
+    await endpoint.blur();
+    await expect(noScheme).toBeVisible();
+    await endpoint.fill(model.base);
+    await expect(noScheme).toBeHidden();
     await admin.getByRole('textbox', { name: 'API key', exact: true }).fill('sk-wrong');
     await expect(admin.getByText('Saving asks the endpoint for a short answer')).toBeVisible();
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
