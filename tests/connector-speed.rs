@@ -635,6 +635,12 @@ impl Measured {
         self.cpu / self.wall.as_secs_f64()
     }
 
+    /// Returns the share of its hardware threads the engine's CPU filled, from 0 to 1, for an engine on a host whose
+    /// idle time this host cannot read.
+    fn cpu_share(&self) -> f64 {
+        self.cpu_cores() / self.threads as f64
+    }
+
     /// Cores' worth of CPU the peer used.
     fn service_cores(&self) -> f64 {
         self.service / self.wall.as_secs_f64()
@@ -3443,6 +3449,17 @@ fn a_row_names_whose_resource_ran_out() {
         named, "vector cores",
         "an engine row did not name its own engine: {named}"
     );
+    // An engine on another host whose CPU filled nine tenths of its threads' seconds.
+    let remote = Measured {
+        cpu: 9.0,
+        ..at(0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+    let share = remote.cpu_share();
+    assert_eq!(
+        share, 0.9,
+        "an engine that used 9 of 10 thread-seconds showed {share} of its threads, not 0.9"
+    );
+    assert_eq!(Measured { cores: share, ..remote }.bound(), "smeltr cores");
     let waited = at(0.0, 0.0, 8.9, 0.0, 0.0);
     assert_eq!(waited.bound(), "nothing saturated");
     assert!(
