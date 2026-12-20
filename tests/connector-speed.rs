@@ -2960,9 +2960,11 @@ mod gcs {
     pub fn destination(run: &str) -> Option<Value> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
+        // Each file under one of `io::files`' 8 MiB parts, so it goes up in one request: the emulator refuses a
+        // multipart upload (https://github.com/fsouza/fake-gcs-server/issues/852).
         Some(
             json!({"id": "out", "type": "gcs", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
-                    "fileIntervalSecs": FILE_SECS}),
+                    "fileIntervalSecs": FILE_SECS, "maxObjectBytes": "4 MiB"}),
         )
     }
 }
