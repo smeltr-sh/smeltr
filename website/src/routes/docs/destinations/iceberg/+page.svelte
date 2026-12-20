@@ -289,7 +289,9 @@
     Once a day, after a commit, each worker also removes the table's orphan files. Those are the
     files under its data and metadata locations that are older than 3 days and that the table no
     longer uses. They include the files only expired snapshots used, old metadata files the table no
-    longer lists, and files left by failed writes. A table that sets <code>gc.enabled</code> to
+    longer lists, and files left by failed writes. Give each table data and metadata locations of
+    its own. Orphan-file removal deletes another table's files there, because this table does not
+    use them. A table that sets <code>gc.enabled</code> to
     <code>false</code>
     keeps every snapshot and file. Turn <code>maintainTable</code> off when another tool maintains
     the table. The destination then expires no snapshots and deletes no files. It never maintains a
