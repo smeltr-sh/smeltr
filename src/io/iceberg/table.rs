@@ -993,9 +993,9 @@ impl IcebergCommitter {
         // Each file goes as its entry is read, so memory holds one manifest's entries at a time, plus the paths of the
         // manifests already deleted. A manifest that more than one expired snapshot lists is deleted once.
         let mut deleted = HashSet::new();
-        // Oldest first: a manifest is deleted at the first expired snapshot that lists it, which must be the snapshot that
-        // wrote it, so the files that snapshot removed are read before the manifest goes. The spec gives the table's
-        // list of snapshots no order.
+        // Oldest first: a manifest is deleted at the first expired snapshot that lists it, which must be the snapshot
+        // that wrote it, so the files that snapshot removed are read before the manifest goes. The spec gives the
+        // table's list of snapshots no order.
         let mut expired = expired.to_vec();
         expired.sort_by_key(|&id| (before.snapshots.iter().find(|s| s.snapshot_id == id)).map(|s| s.sequence_number));
         for &id in &expired {
