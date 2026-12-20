@@ -12,7 +12,7 @@ use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -108,20 +108,19 @@ pub enum Literal {
 /// How often a worker removes a table's orphan files, after a commit.
 const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// When a worker last removed a table's orphan files.
-#[derive(Default)]
-pub(crate) struct Swept(Option<Instant>);
+/// When this process last removed each table's orphan files, by the table's location. It outlives a committer, which
+/// closes when its table goes idle. A poisoned lock hands on the times it holds.
+static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
 
-impl Swept {
-    /// Returns whether orphan-file removal is due, at most once each [`SWEEP_EVERY`]. A `true` answer counts the
-    /// removal as done now.
-    pub(crate) fn due(&mut self) -> bool {
-        let due = self.0.is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
-        if due {
-            self.0 = Some(Instant::now());
-        }
-        due
+/// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
+/// answer counts the removal as done now.
+pub(crate) fn sweep_due(location: &str) -> bool {
+    let mut swept = SWEPT.lock();
+    let due = swept.get(location).is_none_or(|at| at.elapsed() >= SWEEP_EVERY);
+    if due {
+        swept.insert(location.to_string(), Instant::now());
     }
+    due
 }
 
 /// Deletes every object under `places` that `reachable` does not hold and that was last written before `before`, and
@@ -598,12 +597,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_is_due_once_each_day() {
-        let mut swept = Swept::default();
-        assert!(swept.due());
-        assert!(!swept.due());
-        swept.0 = Instant::now().checked_sub(SWEEP_EVERY);
-        assert!(swept.due());
+    fn a_sweep_is_due_once_each_day_for_each_table() {
+        assert!(sweep_due("s3://b/due-once"));
+        assert!(!sweep_due("s3://b/due-once"));
+        assert!(sweep_due("s3://b/due-once-other"));
+        SWEPT.lock().insert(
+            "s3://b/due-once".into(),
+            Instant::now().checked_sub(SWEEP_EVERY).unwrap(),
+        );
+        assert!(sweep_due("s3://b/due-once"));
     }
 
     /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct, and

@@ -54,7 +54,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AwsSignIn, CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access,
 };
-use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, Swept, not_evolved, sweep};
+use crate::io::table::{NOT_CREATED, ROW_GROUP_BYTES, not_evolved, sweep, sweep_due};
 use crate::io::vended::{self, Credential};
 use crate::memory_bank::MemoryGrant;
 use crate::plan::config::OtherKeys;
@@ -833,7 +833,6 @@ struct IcebergCommitter {
     lost: Lost<i64>,
     /// Whether a commit is followed by an expiry and, once a day, orphan-file removal (`TableChanges::maintain_table`).
     maintain_table: bool,
-    swept: Swept,
 }
 
 /// Returns the table's default spec, and each of its fields' value type and transform, for files written with
@@ -926,7 +925,7 @@ impl Committer for IcebergCommitter {
                         tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next commit tries again");
                     }
                     if gc_enabled(&self.metadata)
-                        && self.swept.due()
+                        && sweep_due(&self.location.uri(""))
                         && let Err(why) = self.sweep(SystemTime::now() - ORPHAN_AGE)
                     {
                         tracing::warn!(name: "orphan_files_left", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's orphan files could not all be removed: the next commit after a day has passed tries again");
@@ -1012,9 +1011,11 @@ impl IcebergCommitter {
         // Whether `uri` was newly reached. A file the table names in another store ends the sweep with an error: the
         // store may be this one written another way, and this store's files would then look unreached.
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
-            let key = self.location.key_of(uri)?;
-            held.add(uri.len())?;
-            Ok::<_, String>(reachable.insert(key))
+            let new = reachable.insert(self.location.key_of(uri)?);
+            if new {
+                held.add(uri.len())?;
+            }
+            Ok::<_, String>(new)
         };
         let other = |key: &str, field: &'static str| {
             let entries = self.metadata.other.get(key).and_then(|v| v.as_array());
@@ -1105,7 +1106,6 @@ impl IcebergCommitter {
             metrics,
             lost: Lost::none(),
             maintain_table,
-            swept: Swept::default(),
         })
     }
 
@@ -2589,8 +2589,8 @@ mod tests {
     #[test]
     fn a_maintained_commit_removes_orphan_files_once_a_day_unless_gc_is_off_or_the_table_is_in_s3_tables() {
         for (gc_off, location, swept) in [
-            (false, "", true),
-            (true, "", false),
+            (false, "s3://bucket/wh/swept", true),
+            (true, "s3://bucket/wh/gc-off", false),
             (false, "s3://7f2a--table-s3/t", false),
         ] {
             let fake = Arc::new(Mutex::new(Fake {
@@ -2606,7 +2606,7 @@ mod tests {
                 .iter()
                 .filter(|(_, _, kind, _)| kind == "table_maintained_by_s3_tables")
                 .count();
-            assert_eq!(told, usize::from(!location.is_empty()));
+            assert_eq!(told, usize::from(location.contains("--table-s3")));
             let mut committer = committer(&url, &config, &record, &store);
             if gc_off {
                 let mut fake = fake.lock();
@@ -2618,7 +2618,7 @@ mod tests {
             }
             committer.reload().unwrap();
             committer.commit(&[file(&committer, &[], 3)]).unwrap();
-            assert_eq!(!committer.swept.due(), swept, "gc off: {gc_off}, at {location:?}");
+            assert_eq!(!sweep_due(location), swept, "gc off: {gc_off}, at {location:?}");
         }
     }
 
