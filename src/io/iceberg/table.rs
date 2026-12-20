@@ -972,10 +972,7 @@ impl IcebergCommitter {
             Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
         };
         let before = std::mem::replace(&mut self.metadata, committed.metadata);
-        if let Some(oldest) = expiry.one_line {
-            self.delete_expired(&before, &expiry.snapshots, oldest)?;
-        }
-        Ok(())
+        (expiry.one_line).map_or(Ok(()), |oldest| self.delete_expired(&before, &expiry.snapshots, oldest))
     }
 
     /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
