@@ -22,7 +22,7 @@
 use crate::core::time::now_millis;
 use crate::format::bytes_text::BytesForm;
 use crate::sync::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -986,8 +986,13 @@ impl IcebergCommitter {
             let manifests = manifest::read_manifest_list(&self.get(&snapshot.manifest_list, &mut held)?)?;
             Ok((snapshot.manifest_list.clone(), manifests))
         };
+        let delete = |uri: &str| -> Result<(), String> {
+            (self.objects.delete(&self.location.key_of(uri)?)).map_err(|e| format!("deleting {uri}: {e}"))
+        };
         let kept: HashSet<String> = list(oldest)?.1.into_iter().map(|m| m.manifest_path).collect();
-        let mut gone = BTreeSet::new();
+        // Each file goes as its entry is read, so memory holds one manifest at a time. A manifest many expired
+        // snapshots list is deleted once.
+        let mut deleted = HashSet::new();
         for &id in expired {
             let (manifest_list, manifests) = list(id)?;
             for m in manifests {
@@ -996,20 +1001,15 @@ impl IcebergCommitter {
                 if m.added_snapshot_id == id && m.content == Content::Data && m.deleted_files_count != Some(0) {
                     let mut held = self.objects.memory.grant();
                     let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
-                    gone.extend(
-                        (entries.into_iter())
-                            .filter(|e| e.status == Status::Deleted)
-                            .map(|e| e.file_path),
-                    );
+                    for e in entries.iter().filter(|e| e.status == Status::Deleted) {
+                        delete(&e.file_path)?;
+                    }
                 }
-                if !kept.contains(&m.manifest_path) {
-                    gone.insert(m.manifest_path);
+                if !kept.contains(&m.manifest_path) && deleted.insert(m.manifest_path.clone()) {
+                    delete(&m.manifest_path)?;
                 }
             }
-            gone.insert(manifest_list);
-        }
-        for uri in &gone {
-            (self.objects.delete(&self.location.key_of(uri)?)).map_err(|e| format!("deleting {uri}: {e}"))?;
+            delete(&manifest_list)?;
         }
         Ok(())
     }
