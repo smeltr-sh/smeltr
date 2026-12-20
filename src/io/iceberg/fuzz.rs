@@ -1535,7 +1535,7 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
                 let max_bytes: usize = property("bloom-filter-max-bytes").map_or(1 << 20, |v| v.parse().unwrap());
                 let ndv_bytes = property(&format!("bloom-filter-ndv.column.{path}"))
                     .map(|v| Sbbf::new_with_ndv_fpp(v.parse().unwrap(), fpp).unwrap().num_blocks() * 32);
-                // Parquet writes no filter under 32 bytes.
+                // Parquet writes no filter under 32 bytes, so a smaller limit still allows 32.
                 let most = ndv_bytes.unwrap_or(usize::MAX).min(max_bytes).max(32);
                 let bytes = filter.num_blocks() * 32;
                 if bytes > most {

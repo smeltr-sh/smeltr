@@ -1440,8 +1440,8 @@ pub struct WriteOptions {
     /// The level the table asks of the codec, which wins over the codec's own; ignored when outside the codec's range.
     pub(crate) level: Option<i32>,
     /// Leaf columns, by their names in the written file, that carry a bloom filter, each with its false-positive
-    /// probability and the most distinct values its filter is sized for, before it shrinks to fit the values written
-    /// (`Sbbf::fold_to_target_fpp`).
+    /// probability and the most distinct values its filter is sized for, before the parquet crate folds it smaller to fit
+    /// the values written.
     pub(crate) bloom_filters: Vec<(Vec<String>, f64, u64)>,
     /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
     pub(crate) statistics_length: Option<usize>,
@@ -2459,7 +2459,8 @@ mod tests {
             let filter = parquet::bloom_filter::Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &file);
             filter.unwrap().expect("a bloom filter for _raw").num_blocks() * 32
         };
-        // Parquet's smallest filter; one sized for all 10,000 values takes at least 8 KiB.
+        // Sized for 10 values the filter is Parquet's smallest, 32 bytes; sized for 1,000,000 it is at least 8 KiB,
+        // which 10,000 values written to it need.
         assert_eq!(filter_bytes(10), 32);
         assert!(filter_bytes(1_000_000) >= 8192);
     }

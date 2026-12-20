@@ -377,10 +377,12 @@ struct WriteSettings {
     file_bytes: usize,
 }
 
-/// Iceberg's `write.parquet.bloom-filter-fpp.column.*` where a table sets none.
+/// Iceberg's default for `write.parquet.bloom-filter-fpp.column.*`, used when a table sets none
+/// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const BLOOM_FILTER_FPP: f64 = 0.01;
 
-/// Iceberg's `write.parquet.bloom-filter-max-bytes` where a table sets none.
+/// Iceberg's default for `write.parquet.bloom-filter-max-bytes`, used when a table sets none
+/// (https://iceberg.apache.org/docs/latest/configuration/#write-properties).
 const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 
 const CODEC: &str = "write.parquet.compression-codec";
@@ -425,13 +427,14 @@ impl WriteSettings {
     }
 }
 
-/// The distinct values a bloom filter at `fpp` is sized for: `asked`, or as many as fit in `max_bytes`, whichever is
-/// fewer, as Iceberg caps a filter at `write.parquet.bloom-filter-max-bytes`. Parquet gives a filter for `ndv` values
-/// -ndv / ln(1 - fpp^(1/8)) bytes, rounded up to a power of two (`Sbbf::new_with_ndv_fpp`); so the cap is the largest
-/// power of two within `max_bytes`, and the values are those that fill it.
+/// Returns the distinct values a bloom filter at `fpp` is sized for: `asked`, or as many as fit in `max_bytes`,
+/// whichever is fewer, as Iceberg caps a filter at `write.parquet.bloom-filter-max-bytes`. The parquet crate gives a
+/// filter for `ndv` values -ndv / ln(1 - fpp^(1/8)) bytes, rounded up to a power of two and never under 32
+/// (`Sbbf::new_with_ndv_fpp`); so the cap is the largest power of two within `max_bytes`, and the values are those that
+/// fill it. A `max_bytes` under 32 still gets a filter of 32 bytes.
 fn bloom_ndv(asked: Option<usize>, fpp: f64, max_bytes: usize) -> u64 {
     let cap = 1usize << max_bytes.ilog2();
-    // `fpp` is in (0, 1), so the product is finite and positive; `as` takes its floor, and a cap of up to 2^63 bytes
+    // `fpp` is in (0, 1), so the product is finite and positive; `as` rounds it down, and a cap that is a power of two
     // is exact as a float.
     let fits = (cap as f64 * -(1.0 - fpp.powf(1.0 / 8.0)).ln()) as u64;
     asked.map_or(fits, |n| (n as u64).min(fits))
