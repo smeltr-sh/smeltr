@@ -234,25 +234,11 @@ fn dv_file(root: &Location, dv: &DeletionVector) -> Result<Option<Path>, String>
             let unread = || format!("the deletion vector {text:?} names no file");
             let at = text.len().checked_sub(20).ok_or_else(unread)?;
             let (prefix, uuid) = text.split_at_checked(at).ok_or_else(unread)?;
-            let hex: String = z85(uuid)
-                .ok_or_else(unread)?
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let name = format!(
-                "deletion_vector_{}-{}-{}-{}-{}.bin",
-                &hex[..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..]
-            );
-            let relative = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            Path::parse(root.key(&relative)).map(Some).map_err(|_| unread())
+            let uuid = table::uuid_text(&z85(uuid).ok_or_else(unread)?);
+            let relative = format!("{prefix}/deletion_vector_{uuid}.bin");
+            Path::parse(root.key(relative.trim_start_matches('/')))
+                .map(Some)
+                .map_err(|_| unread())
         }
         other => Err(format!(
             "the deletion vector's storage type {other:?} is not one Delta defines"
