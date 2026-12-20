@@ -222,7 +222,7 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::heartbeat::{self, HeartbeatRequest};
     use crate::leader::git::content_id;
@@ -729,6 +729,10 @@ pub(crate) mod tests {
         .expect("a runtime stands up")
     }
 
+    /// How long a test waits for a fake runtime to write what it was sent. On Windows the fake runtime is PowerShell,
+    /// which had written nothing after 5 seconds in nightly run 50633496329.
+    pub(crate) const RUNTIME_WRITES_WITHIN: Duration = Duration::from_secs(30);
+
     /// Route the holds until `file` records `frames` holds frames, and answer them.
     pub(crate) fn routed_until(
         supervisor: &Supervisor,
@@ -736,21 +740,16 @@ pub(crate) mod tests {
         file: &Path,
         frames: usize,
     ) -> Vec<String> {
-        let begun = Instant::now();
-        loop {
+        let mut seen = Vec::new();
+        crate::wait::wait_for("the holds to be sent", RUNTIME_WRITES_WITHIN, || {
             assert!(!supervisor.route_holds(Some(&mut *handle)));
-            let lines: Vec<String> = std::fs::read_to_string(file)
-                .unwrap_or_default()
-                .lines()
+            seen = (std::fs::read_to_string(file).unwrap_or_default().lines())
                 .filter(|l| l.contains(r#""kind":"holds""#))
                 .map(str::to_string)
                 .collect();
-            if lines.len() >= frames {
-                return lines;
-            }
-            assert!(begun.elapsed() < Duration::from_secs(5), "holds never sent: {lines:?}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            (seen.len() >= frames).then(|| seen.clone())
+        })
+        .unwrap_or_else(|late| panic!("{late}: {seen:?}"))
     }
 
     pub(crate) fn commit(dir: &Path, message: &str) -> String {
