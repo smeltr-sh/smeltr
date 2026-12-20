@@ -14,7 +14,7 @@ import {
   workerRow,
   workerRowOf,
 } from '../moves/admin';
-import { conversationLink, openAgent } from '../moves/agent';
+import { conversationLink, openAgent, openConversation } from '../moves/agent';
 import { fullChain } from '../moves/certificates';
 import { issuedFor } from '../acme';
 import { openSettings, routeFrom, showExceptions } from '../moves/routes';
@@ -1023,6 +1023,45 @@ test('a read that a newer one overtook does not hide the turn the person just st
     stale!();
     release();
     await expect(admin.getByText('Second.', { exact: true })).toBeVisible();
+  } finally {
+    await model.stop();
+  }
+});
+
+test('a conversation opened from the list takes what is typed in it', async ({ admin, api }) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('First.')]);
+    // The page follows a new hash only once a box takes focus, or after a second. So a box filled right after a
+    // conversation's link is clicked is the new conversation's, which the read then replaces, as on a slow page.
+    await admin.addInitScript(() => {
+      const add = window.addEventListener.bind(window);
+      window.addEventListener = ((type: string, fn: EventListener, options?: never) => {
+        if (type !== 'hashchange') return add(type, fn, options);
+        add('hashchange', (e) => {
+          let taken = false;
+          const take = () => {
+            if (taken) return;
+            taken = true;
+            fn(e);
+          };
+          add('focusin', take, { once: true });
+          setTimeout(take, 1000);
+        });
+      }) as typeof window.addEventListener;
+    });
+    await admin.reload();
+    await openAgent(admin);
+    const box = admin.getByRole('textbox', { name: 'Message' });
+    await box.fill('First question');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(admin.getByText('First.', { exact: true })).toBeVisible();
+    await openAgent(admin);
+
+    await openConversation(admin, 'First question');
+    await box.fill('And then?');
+    await expect(admin.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
   } finally {
     await model.stop();
   }
