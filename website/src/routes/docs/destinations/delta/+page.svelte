@@ -27,7 +27,7 @@
         Effect: 'Allow',
         Action: ['s3:ListBucket'],
         Resource: 'arn:aws:s3:::lake',
-        Condition: { StringLike: { 's3:prefix': 'tables/access_log/_delta_log/*' } },
+        Condition: { StringLike: { 's3:prefix': 'tables/access_log/*' } },
       },
       {
         Effect: 'Allow',
@@ -169,7 +169,7 @@
   <h2 id="permissions">Storage permissions</h2>
   <p>Whatever signs for storage needs, under the table's location:</p>
   <ul>
-    <li><code>s3:ListBucket</code> on the table's <code>_delta_log/</code>;</li>
+    <li><code>s3:ListBucket</code> on the table's location;</li>
     <li><code>s3:GetObject</code>, <code>s3:PutObject</code> and <code>s3:DeleteObject</code>;</li>
     <li><code>s3:AbortMultipartUpload</code>.</li>
   </ul>
@@ -359,12 +359,24 @@
     destination writes a checkpoint, and it deletes log entries older than
     <code>delta.logRetentionDuration</code>, 30 days when the table does not set it, unless
     <code>delta.enableExpiredLogCleanup</code> is <code>false</code> or <code>maintainTable</code>
-    is off. Turn <code>maintainTable</code> off when another tool maintains the table.
+    is off.
   </p>
   <p>
-    The destination only appends. Compact small files, and vacuum the files no version needs, with
-    the table's own maintenance. Large files go up as multipart uploads, and a worker that stops
-    without shutting down can leave one unfinished. In S3, give the bucket a
+    Once a day, after a checkpoint, each worker also removes the table's orphan files. Those are the
+    files under the table's location that the table no longer uses and that are older than
+    <code>delta.deletedFileRetentionDuration</code>, 7 days when the table does not set it. They
+    include files the table removed longer ago than that, and files left by failed writes. A file
+    stays when its name, or the name of a folder it is in, starts with <code>_</code> or
+    <code>.</code>, as the files in <code>_delta_log/</code> do. Give each table a location of its
+    own. Orphan-file removal deletes another table's files there, because this table does not use
+    them. Turn
+    <code>maintainTable</code> off when another tool maintains the table. The destination then deletes
+    no log entries and removes no orphan files.
+  </p>
+  <p>
+    The destination only appends. Compact small files with the table's own maintenance. Large files
+    go up as multipart uploads, and a worker that stops without shutting down can leave one
+    unfinished. In S3, give the bucket a
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html"
       >lifecycle rule that aborts incomplete multipart uploads</a
@@ -503,6 +515,17 @@
     <dd>
       Check that whatever signs for storage has every permission
       <a href="#permissions">Storage permissions</a> lists, under the table's location.
+    </dd>
+    <dt>
+      <strong
+        >the table's orphan files could not all be removed: the next checkpoint after a day has
+        passed tries again</strong
+      >
+    </dt>
+    <dd>
+      Check that whatever signs for storage may list and delete objects under the table's location.
+      A table whose log names a file outside that location's bucket or container keeps its orphan
+      files.
     </dd>
     <dt>
       <strong>names both a location and a unityCatalog table</strong>, or
