@@ -1984,11 +1984,12 @@ impl Store {
                 let kind = match row.get::<_, String>(1)?.as_str() {
                     "source" => HoldKind::Source,
                     "table" => HoldKind::Table,
-                    _ => {
-                        return Err(rusqlite::Error::InvalidColumnType(
+                    other => {
+                        let unknown = format!("a hold of the unknown kind {other:?}").into();
+                        return Err(rusqlite::Error::FromSqlConversionFailure(
                             1,
-                            "kind".into(),
                             rusqlite::types::Type::Text,
+                            unknown,
                         ));
                     }
                 };
