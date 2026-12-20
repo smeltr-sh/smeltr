@@ -206,13 +206,13 @@ pub enum Said {
 #[serde(deny_unknown_fields)]
 pub struct Page {
     /// The page's breadcrumb labels, outermost first.
-    pub trail: Vec<String>,
+    pub(crate) trail: Vec<String>,
     /// The page's address in the GUI, whose query names what is open on it.
-    pub hash: String,
+    pub(crate) hash: String,
     /// The area the GUI was set to.
-    pub area: String,
+    pub(crate) area: String,
     /// The branch the GUI was set to.
-    pub branch: String,
+    pub(crate) branch: String,
 }
 
 impl Page {
