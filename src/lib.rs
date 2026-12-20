@@ -41,6 +41,9 @@ pub mod startup_config;
 pub mod sync;
 pub mod topology;
 pub mod version;
+#[cfg(test)]
+#[path = "../tests/harness/wait.rs"]
+mod wait;
 pub mod worker;
 
 // In the library, not the binary, so the tests and the profiling suites run on the allocator that ships.

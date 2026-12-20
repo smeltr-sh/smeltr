@@ -2788,6 +2788,7 @@ mod tests {
     use crate::worker::report::Reporting;
     use crate::worker::report::Window;
     use crate::worker::report::threads_held;
+    use crate::worker::tests::RUNTIME_WRITES_WITHIN;
     use crate::worker::tests::beat_from;
     use crate::worker::tests::capture_invitation;
     use crate::worker::tests::commit;
@@ -3557,24 +3558,38 @@ mod tests {
         );
     }
 
-    /// The lines `file` holds once `done` accepts them, waiting up to five seconds for a runtime to write them.
+    /// Returns the lines `file` holds once `done` accepts them, waiting up to [`RUNTIME_WRITES_WITHIN`] for a runtime to
+    /// write them; past that it panics, naming the lines it holds.
     fn recorded_until(file: &Path, done: impl Fn(&[String]) -> bool) -> Vec<String> {
-        let begun = Instant::now();
-        loop {
-            let lines: Vec<String> = std::fs::read_to_string(file)
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect();
-            if done(&lines) {
-                return lines;
-            }
-            assert!(
-                begun.elapsed() < Duration::from_secs(5),
-                "the runtime was never sent what was expected: {lines:?}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let mut seen = Vec::new();
+        crate::wait::wait_for(
+            "the runtime to be sent what was expected",
+            RUNTIME_WRITES_WITHIN,
+            || {
+                seen = std::fs::read_to_string(file)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                done(&seen).then(|| seen.clone())
+            },
+        )
+        .unwrap_or_else(|late| panic!("{late}: {seen:?}"))
+    }
+
+    /// A fake runtime that writes nothing for its first 5 seconds, as PowerShell had in nightly run 50633496329, still has
+    /// its lines recorded.
+    #[test]
+    fn a_runtime_slow_to_write_is_waited_for() {
+        const SLOW_START: Duration = Duration::from_millis(5_500);
+        let file = temp_dir("runtime-slow").join("frames");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let writing = file.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SLOW_START);
+            std::fs::write(writing, "frame\n").unwrap();
+        });
+        assert_eq!(recorded_until(&file, |lines| !lines.is_empty()), vec!["frame"]);
     }
 
     /// A running runtime hears the leader's list ahead of any capture it covers, and hears an empty one too: that is
