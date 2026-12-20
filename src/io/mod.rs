@@ -80,6 +80,7 @@ pub mod sftp;
 mod socket_receiver;
 pub mod splunk;
 pub mod sql;
+pub mod sql_connection;
 pub mod sql_source;
 pub mod sqs;
 pub mod storage_queue;
