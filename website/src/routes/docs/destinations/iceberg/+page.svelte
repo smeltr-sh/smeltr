@@ -285,7 +285,7 @@
     and every snapshot is in <code>main</code>'s history, it also deletes the data files, manifests
     and manifest lists only those snapshots used. A table that sets <code>gc.enabled</code> to
     <code>false</code> keeps every snapshot. Turn <code>maintainTable</code> off when another tool maintains
-    the table: the destination then expires nothing.
+    the table. The destination then expires no snapshots.
   </p>
   <p>
     A file larger than 8 MiB goes up as a multipart upload, which the destination completes when the

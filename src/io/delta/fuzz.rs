@@ -2457,8 +2457,9 @@ impl Run {
     /// Another writer's checkpoint of the table as it reads it now.
     fn other_checkpoint(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
-        // A checkpoint the table's properties keep from being written is no concern here: the log reads without it. It
-        // leaves the log as it is, so a log cleaned is this writer's doing, and `finish` can tell whether it may.
+        // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
+        // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
+        // have been.
         reach("other checkpoint");
         let _ = checkpoint::write(&self.log, &snapshot, false);
         Ok(())

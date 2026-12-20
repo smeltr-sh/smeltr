@@ -75,8 +75,8 @@ pub(crate) fn due(snapshot: &Snapshot) -> bool {
     snapshot.version / interval > since / interval
 }
 
-/// Writes the checkpoint of `snapshot`'s version, then, when `clean_log`, deletes what the table's log retention lets go. Gives the
-/// checkpoint. A failed cleanup is logged: the checkpoint stands without it.
+/// Writes the checkpoint of `snapshot`'s version, then, when `clean_log`, deletes what the table's log retention lets
+/// go. Returns the checkpoint. A failed cleanup is logged: the checkpoint stands without it.
 pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<Checkpoint, String> {
     let now = now_millis();
     let metadata = &snapshot.metadata;

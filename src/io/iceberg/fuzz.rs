@@ -1996,7 +1996,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         changes: TableChanges {
             auto_create: seed % 7 != 3,
             evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
-            // Off for some of the seeds whose table asks a short retention below.
+            // The seed turns it off for some tables that set a short retention below; such a table must keep every
+            // snapshot.
             maintain_table: seed % 10 != 6,
         },
     };
