@@ -14,7 +14,8 @@
 //! done once its last record commits, and progress is what the last done hand-out reached.
 //!
 //! A statement runs on a thread of its own, which holds the driver until it answers, so a poll that outlasts the
-//! reader's timeout leaves the reader free and is picked up by a later one.
+//! reader's timeout leaves the reader free and is picked up by a later call. When a poll comes back full, the next
+//! starts at once, so the database reads the next rows while this poll's rows are handed out.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -575,11 +576,11 @@ pub struct SqlSource<D: Driver> {
     running: Option<Receiver<Ran<D>>>,
     /// The source's account of the sources' bank: its reserve, and what it borrows.
     account: Arc<MemoryAccount>,
-    /// The grant of `account` that holds the pending rows. `None` while a statement runs: it is handed
-    /// to the driver and comes back with the answer.
-    held: Option<MemoryGrant>,
-    /// The claim that holds the source's place in line for room past its reserve, from a poll that got none until that
-    /// poll's rows are read. Handed to the driver with `held`.
+    /// The grant of `account` that holds the pending rows. A poll holds its rows in a grant of its own, joined to this
+    /// one when it answers, so a poll can run while the last poll's rows are still being handed out.
+    held: MemoryGrant,
+    /// The claim that holds the source's place in line for room past its reserve, taken by a poll that got none. It is
+    /// held until that poll's rows are read, and goes to the driver with the poll's grant.
     claim: Option<Claim>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
@@ -610,6 +611,9 @@ pub struct SqlSource<D: Driver> {
     answered: u64,
     /// The next poll reads twice the batch: rows sharing one value of a position with no tie-break filled the last.
     wide: bool,
+    /// Whether a full poll's next poll starts while its rows are handed out. False when the source runs once, which
+    /// reads no poll ahead.
+    reads_ahead: bool,
 }
 
 impl<D: Driver + 'static> SqlSource<D> {
@@ -631,7 +635,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             running: None,
             ledger: Ledger::new(ledgers, sources),
             generation: Generation::default(),
-            held: Some(account.grant()),
+            held: account.grant(),
             claim: None,
             account,
             config,
@@ -649,6 +653,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             warned: HashSet::new(),
             answered: 0,
             wide: false,
+            reads_ahead: true,
         }
     }
 
@@ -660,6 +665,7 @@ impl<D: Driver + 'static> SqlSource<D> {
     /// Reads at most `rows` a poll from here on, in the position modes. Run reads fewer than a poll does.
     pub(crate) fn read_at_most(&mut self, rows: u32) {
         self.config.batch = rows;
+        self.reads_ahead = false;
     }
 
     /// The statement this source's next poll runs, and the values it binds. Run shows exactly this.
@@ -751,15 +757,14 @@ impl<D: Driver + 'static> SqlSource<D> {
         names
     }
 
-    /// Runs one poll and keeps what it read as pending. Err is the reason the poll failed, to show and retry.
-    /// Runs the next statement on a thread of its own.
+    /// Runs the next poll on a thread of its own; the rows it reads are held in a grant of their own until it answers.
     fn start(&mut self) {
         let found = self.finding_statement();
         self.finding_from = found.is_some();
         let (statement, values) = found.unwrap_or_else(|| self.next_statement());
         let mut driver = self.driver.take().expect(NOT_RUNNING);
         let (ran, running) = mpsc::channel();
-        let held = self.held.take().expect(NOT_RUNNING);
+        let held = self.account.grant();
         let claim = self.claim.take();
         std::thread::spawn(move || {
             let handed = DriverGrant::new(held, claim);
@@ -800,12 +805,14 @@ impl<D: Driver + 'static> SqlSource<D> {
         };
         self.running = None;
         self.driver = Some(driver);
-        self.held = Some(held);
+        self.held.join(held);
         self.claim = claim;
         Some(answer)
     }
 
-    fn poll(&mut self, result: Answer) -> Result<(), Failed> {
+    /// Keeps the rows a poll read as pending. Returns `Ok(true)` when the poll came back full, with more waiting, and
+    /// `Err` when it failed.
+    fn poll(&mut self, result: Answer) -> Result<bool, Failed> {
         let result = match result {
             Ok(rows) => rows,
             Err(Failed::TooLarge(refused)) if matches!(self.config.mode, Mode::Comparing { .. }) => {
@@ -914,8 +921,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                 // `stamp` does not see a new key twice, as it stamps a key only once kept: sort the new keys and look for a
                 // pair.
                 let sorting = pending.entries.len() * std::mem::size_of::<&str>();
-                let held = self.held.as_mut().expect(NOT_RUNNING);
-                if let Err(refused) = held.try_grow_from(self.claim.as_mut(), sorting) {
+                if let Err(refused) = self.held.try_grow_from(self.claim.as_mut(), sorting) {
                     return Err(match refused {
                         Refused::TooLarge(e) => too_many(&e).into(),
                         no_room => no_room.into(),
@@ -927,7 +933,7 @@ impl<D: Driver + 'static> SqlSource<D> {
                     return Err(twice(pair[0]).into());
                 }
                 drop(new);
-                drop(self.held.as_mut().expect(NOT_RUNNING).split(sorting));
+                drop(self.held.split(sorting));
                 // The ledger changes only once nothing above can fail the poll, or a changed row would match it unsent.
                 let kept = pending.entries.iter().map(|e| (e.item.as_str(), e.entry.as_str()));
                 pending.removed = self.ledger.settle(kept, generation)?;
@@ -956,10 +962,10 @@ impl<D: Driver + 'static> SqlSource<D> {
                 });
                 self.settle();
             }
-            return Ok(());
+            return Ok(full);
         }
         self.pending = Some(pending);
-        Ok(())
+        Ok(full)
     }
 
     /// Without a tie-break, a cursor inside rows sharing the position's value would skip the rest of them. So a full
@@ -1052,9 +1058,9 @@ impl<D: Driver + 'static> SqlSource<D> {
         }
         // A row over `max_bytes` still goes, alone: refusing it would stop the source there.
         let n = n.max(1);
-        let rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
+        let mut rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
         let rows_held = rows.iter().map(|row| held(row)).sum::<usize>();
-        drop(self.held.as_mut().expect(NOT_RUNNING).split(rows_held));
+        drop(self.held.split(rows_held));
         let added: Vec<LedgerEntry> = pending.entries.drain(..n.min(pending.entries.len())).collect();
         let last = pending.rows.is_empty();
         let (cursor, removed) = match last {
@@ -1065,7 +1071,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             self.pending = None;
         }
         let columns = self.columns.as_ref().expect("a poll matched the fields");
-        let chunk = chunk(&self.config.fields, columns, &rows);
+        let chunk = chunk(&self.config.fields, columns, &mut rows);
         let chunk = Arc::new(chunk.with_constant("__source.database", Meta::Str(self.config.place.as_bytes())));
         let reached = Reached { cursor, added, removed };
         self.reads.open_whole(batch, self.config.place.clone(), reached);
@@ -1096,7 +1102,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             .pending
             .as_ref()
             .map_or(0, |p| p.rows.iter().map(|row| held(row)).sum());
-        let held = self.held.as_mut().expect(NOT_RUNNING);
+        let held = &mut self.held;
         drop(held.split(held.bytes().saturating_sub(keep)));
         let grown = std::mem::replace(held, self.account.grant());
         held.join(grown);
@@ -1158,12 +1164,14 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
             let finding = std::mem::take(&mut self.finding_from);
             let polled = match result {
                 Err(Failed::NoRoom { need }) => Err(Failed::NoRoom { need }),
-                result if finding => self.found_from(result.map_err(Failed::said)).map_err(Failed::Said),
+                result if finding => {
+                    (self.found_from(result.map_err(Failed::said)).map(|()| false)).map_err(Failed::Said)
+                }
                 result => self.poll(result),
             };
             self.trim();
             match polled {
-                Ok(()) => {
+                Ok(full) => {
                     // Its rows are held: what the claim was granted past them goes back.
                     self.claim = None;
                     // A poll that only asks for a wider read, or finds where the source begins, has read nothing yet.
@@ -1173,6 +1181,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                     self.pacer.landed();
                     if finding {
                         return Ok(Vec::new());
+                    }
+                    // The database reads what a full poll left waiting while these rows go out.
+                    if full && self.reads_ahead && self.pending.is_some() {
+                        self.start();
                     }
                 }
                 Err(Failed::NoRoom { need }) => {
@@ -1214,8 +1226,8 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
     }
 
     fn held_bytes(&self) -> Option<u64> {
-        // While a statement runs, its driver holds the grant.
-        Some(self.held.as_ref().map_or(0, MemoryGrant::bytes) as u64)
+        // The rows a running poll reads are not counted here until it answers.
+        Some(self.held.bytes() as u64)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1311,7 +1323,9 @@ fn hash(row: &[&Value]) -> String {
 /// `rows` as a chunk with a column per field the record declares, each read from result column `columns[i]`: a field
 /// declared as an object is its leaves (`SourceMeta::declaring`), each read from inside the column's value. A value
 /// that cannot be its field's type is null and counted failed, and so is a leaf under a value that is no object.
-fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &[Vec<Value>]) -> RecordChunk {
+/// Takes each cell a field reads whole out of `rows`, leaving null in its place, so a column is built without copying
+/// every value.
+fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &mut [Vec<Value>]) -> RecordChunk {
     use crate::plan::tree;
     let mut pool = crate::core::buffer::BufferPool::new();
     let mut failed = Vec::new();
@@ -1330,8 +1344,11 @@ fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &[Vec<Value>]) 
                 let under = |k: &&(Vec<String>, bool)| k.0.len() > keys.len() && k.0.starts_with(keys);
                 below.iter().filter(under).any(|k| k.0[keys.len()] == key)
             };
-            let values: Vec<Value> = (rows.iter().enumerate())
+            let values: Vec<Value> = (rows.iter_mut().enumerate())
                 .map(|(row, r)| {
+                    if keys.is_empty() && !unclaimed {
+                        return std::mem::replace(&mut r[at], Value::Null);
+                    }
                     let held = crate::io::values::at(&r[at], keys);
                     let held = match (held, unclaimed) {
                         (Ok(object), true) => crate::io::values::rest(&object, claimed).map_err(spell),
@@ -1508,11 +1525,11 @@ mod tests {
         })
     }
 
-    /// One poll, waiting out the statement it starts.
+    /// Returns one hand-out, waiting for a running poll when there is nothing to hand out.
     fn poll(s: &mut SqlSource<Scripted>, max_rows: usize) -> Batches {
         loop {
             let got = crate::fake::poll(s, max_rows, usize::MAX, Duration::ZERO).unwrap();
-            if s.running.is_none() {
+            if !got.records.is_empty() || s.running.is_none() {
                 return got;
             }
         }
@@ -1527,6 +1544,33 @@ mod tests {
             .iter()
             .map(|r| r.chunk.column(0).i64().unwrap().values[r.row as usize])
             .collect()
+    }
+
+    #[test]
+    fn a_full_poll_reads_the_next_rows_while_its_own_go_out() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b")]);
+        driver.answer(COLUMNS, vec![row(3, "c")]);
+        let mut s = source(&driver, by_id_and_name(), 2);
+        assert_eq!(ids(&poll(&mut s, 1).records), [1]);
+        assert!(s.running.is_some(), "the next poll runs while row 2 waits to go out");
+        assert_eq!(ids(&poll(&mut s, 1).records), [2]);
+        assert_eq!(ids(&poll(&mut s, 1).records), [3]);
+        assert_eq!(
+            driver.last_asked().1,
+            [Value::Int(2), Value::Str("b".into())],
+            "it read past the full poll's last row"
+        );
+    }
+
+    #[test]
+    fn run_reads_no_poll_ahead() {
+        let driver = Scripted::default();
+        driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b")]);
+        let mut s = source(&driver, by_id(), 100);
+        s.read_at_most(2);
+        assert_eq!(ids(&poll(&mut s, 1).records), [1]);
+        assert!(s.running.is_none(), "Run reads once");
     }
 
     #[test]
@@ -1576,7 +1620,7 @@ mod tests {
         let need: usize = rows.iter().map(|r| held(r)).sum();
         let bank = MemoryBank::new(need);
         s.account = bank.open(0);
-        s.held = Some(s.account.grant());
+        s.held = s.account.grant();
         let elsewhere = bank
             .open(0)
             .try_take(need)
@@ -1658,7 +1702,7 @@ mod tests {
         assert!(poll(&mut s, 10).is_empty());
         assert!(!s.read_once(), "a poll that only asks to read wider has read nothing");
         assert_eq!(ids(&poll(&mut s, 10)), [5, 5, 5]);
-        assert_eq!(limit_asked(&driver), 4);
+        assert!(driver.asked.lock()[1].0.sql.ends_with("LIMIT 4"));
         poll(&mut s, 10);
         assert_eq!((driver.last_asked().1, limit_asked(&driver)), (vec![Value::Int(5)], 2));
     }
