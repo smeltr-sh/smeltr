@@ -388,6 +388,7 @@ const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
 
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
+const DELETE_AFTER_COMMIT: &str = "write.metadata.delete-after-commit.enabled";
 
 impl WriteSettings {
     fn of(properties: &BTreeMap<String, String>, config: &IcebergDestinationConfig) -> WriteSettings {
@@ -477,6 +478,8 @@ fn create(
         ("write.format.default".to_string(), "parquet".to_string()),
         // So that every writer after this one writes as it does.
         (CODEC.to_string(), codec_name(config.compression).to_string()),
+        // So that the catalog deletes the metadata files a commit leaves behind beyond the ones the table keeps.
+        (DELETE_AFTER_COMMIT.to_string(), "true".to_string()),
     ]);
     let created = catalog.create_table(&config.namespace, &config.table, &fresh.schema, &spec, &properties)?;
     tracing::info!(name: "table_created", target: "destinations", destination = subject, table = %config.table, partition_by = config.partition_by.len(), "an Iceberg table was created with the pipeline's record as its schema");
@@ -952,7 +955,11 @@ impl IcebergCommitter {
     /// on `main`'s line, deletes the files only they used. A table that has another ref keeps those files for orphan
     /// removal. This is upkeep: when another writer commits first, it is left to the next commit.
     fn expire(&mut self) -> Result<(), String> {
-        let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
+        let now = now_millis();
+        // Expire only when something was already past its age an hour ago, so snapshots that age out go in batches,
+        // not one commit each. A snapshot no ref reaches, as a rollback leaves one, goes at once.
+        let an_hour_ago = now - 60 * 60 * 1000;
+        let Some(expiry) = Expiry::of(&self.metadata, an_hour_ago).and_then(|_| Expiry::of(&self.metadata, now)) else {
             return Ok(());
         };
         // Retention was judged on every ref: each must still point where it did, or a catalog may drop one moved onto
@@ -1047,6 +1054,13 @@ impl IcebergCommitter {
             }
         }
         let metrics = Metrics::of(&metadata.properties, &schema, &config.table);
+        let deleting = metadata
+            .properties
+            .get(DELETE_AFTER_COMMIT)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if config.changes.maintain_table && !deleting {
+            tracing::info!(name: "metadata_files_kept", target: "destinations", destination = %d.name, table = %config.table, "the table's old metadata files stay in storage, as it does not set write.metadata.delete-after-commit.enabled to true");
+        }
         Ok(IcebergCommitter {
             catalog,
             subject: d.name.clone(),
@@ -1412,6 +1426,8 @@ mod tests {
         pub(super) configs: Vec<String>,
         /// Where a created table is. Empty is `s3://bucket/wh/t`.
         pub(super) location: String,
+        /// How far back each snapshot added is dated, as if it were committed that long ago.
+        pub(super) backdate_ms: i64,
     }
 
     impl Fake {
@@ -1535,11 +1551,12 @@ mod tests {
                 (200, loaded(&table))
             }
             ("POST", "/v1/namespaces/*/tables/*") => {
+                let backdate_ms = fake.backdate_ms;
                 if let Some(late) = fake.late.take() {
                     let table = fake.table.as_mut().unwrap();
                     if late["requirements"].as_array().unwrap().iter().all(|r| holds(table, r)) {
                         for update in late["updates"].as_array().unwrap() {
-                            apply(table, update);
+                            apply(table, update, backdate_ms);
                         }
                         fake.commits += 1;
                     }
@@ -1566,7 +1583,7 @@ mod tests {
                     }
                 }
                 for update in body["updates"].as_array().unwrap() {
-                    apply(table, update);
+                    apply(table, update, backdate_ms);
                 }
                 fake.commits += 1;
                 match fault {
@@ -1606,7 +1623,7 @@ mod tests {
         }
     }
 
-    fn apply(table: &mut TableMetadata, update: &Value) {
+    fn apply(table: &mut TableMetadata, update: &Value, backdate_ms: i64) {
         match update["action"].as_str().unwrap() {
             "add-schema" => {
                 table
@@ -1619,7 +1636,8 @@ mod tests {
                 assert_eq!(update["schema-id"], -1);
             }
             "add-snapshot" => {
-                let snapshot: Snapshot = serde_json::from_value(update["snapshot"].clone()).unwrap();
+                let mut snapshot: Snapshot = serde_json::from_value(update["snapshot"].clone()).unwrap();
+                snapshot.timestamp_ms -= backdate_ms;
                 assert_eq!(snapshot.sequence_number, table.last_sequence_number + 1);
                 table.last_sequence_number = snapshot.sequence_number;
                 // As a catalog does: a snapshot takes its row ids from the table's next.
@@ -1866,6 +1884,10 @@ mod tests {
 
         let table = fake.lock().table.clone().unwrap();
         assert_eq!(table.properties.get("format-version").map(String::as_str), Some("2"));
+        assert_eq!(
+            table.properties.get(DELETE_AFTER_COMMIT).map(String::as_str),
+            Some("true")
+        );
         let spec = table.spec().unwrap();
         let fields: Vec<_> = spec
             .fields
@@ -2393,6 +2415,56 @@ mod tests {
             committer.commit(&[file(&committer, &[], 5)]).unwrap();
             assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
         }
+    }
+
+    #[test]
+    fn an_expiry_waits_until_a_snapshot_is_an_hour_past_its_age() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let mut committer = committer(&url, &config(&url, &[]), &record, &Arc::new(InMemory::new()));
+        committer.commit(&[file(&committer, &[], 3)]).unwrap();
+        committer.commit(&[file(&committer, &[], 4)]).unwrap();
+        let backdate = |ms: i64| {
+            for s in &mut fake.lock().table.as_mut().unwrap().snapshots {
+                s.timestamp_ms -= ms;
+            }
+        };
+        // Both are past the five days a table keeps by default, by half an hour.
+        backdate(5 * 24 * 60 * 60 * 1000 + 30 * 60 * 1000);
+        committer.reload().unwrap();
+        committer.commit(&[file(&committer, &[], 5)]).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 3);
+
+        backdate(60 * 60 * 1000);
+        committer.reload().unwrap();
+        committer.commit(&[file(&committer, &[], 6)]).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().snapshots.len(), 2);
+    }
+
+    #[test]
+    fn a_table_whose_catalog_keeps_its_metadata_files_is_said_once_when_the_table_is_maintained() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let record = st(&[("host", DataType::Str)]);
+        let mut config = config(&url, &[]);
+        let store = Arc::new(InMemory::new());
+        let kept = |config: &IcebergDestinationConfig| {
+            let said = crate::logs::said(|| drop(committer(&url, config, &record, &store)));
+            said.iter()
+                .filter(|(_, _, kind, _)| kind == "metadata_files_kept")
+                .count()
+        };
+        assert_eq!(kept(&config), 0, "a table smeltr creates sets the property");
+        fake.lock()
+            .table
+            .as_mut()
+            .unwrap()
+            .properties
+            .remove(DELETE_AFTER_COMMIT);
+        assert_eq!(kept(&config), 1);
+        config.changes.maintain_table = false;
+        assert_eq!(kept(&config), 0);
     }
 
     #[test]
