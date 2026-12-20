@@ -82,7 +82,8 @@
     </li>
     <li>
       <code>evolveSchema</code> adds optional columns for new fields. Turn it off if you approve schema
-      changes separately. Add the columns before deploying the route.
+      changes separately. With this option off, you must add any missing columns before deploying the
+      route.
     </li>
     <li>
       <code>maintainTable</code> expires snapshots and removes orphan files. Turn it off if another tool
