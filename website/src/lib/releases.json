@@ -28,7 +28,7 @@
           },
           {
             "text": "Rolling a leader back to 1.5.0: once 1.5.1 has opened the leader's `leader.db`, a 1.5.0 leader refuses to start with it. Before you upgrade, stop the leader and copy `leader.db` from its data directory. To roll back, put that copy back. What the leader recorded since the upgrade is lost, enrolled workers and changed accounts included.",
-            "prs": [0]
+            "prs": [1640]
           }
         ]
       },
@@ -98,7 +98,7 @@
           },
           {
             "text": "Iceberg and Delta destinations have a new maintain table switch, under Advanced. One worker of the group maintains each table. Turn it off when another tool maintains the table. The destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
-            "prs": [1621, 0]
+            "prs": [1621, 1640]
           },
           {
             "text": "An Iceberg destination now waits until a snapshot is an hour past its age, then expires all the snapshots that are due in one commit. A table it creates now sets `write.metadata.delete-after-commit.enabled` to `true`. With maintain table on, it logs once when a table it opens does not set it.",
