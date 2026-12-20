@@ -19,7 +19,7 @@
             "prs": [1592]
           },
           {
-            "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit, and deletes the files only they used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
+            "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots after each commit. It can also delete the data files only those snapshots used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
             "prs": [1618]
           }
         ]
@@ -85,7 +85,7 @@
             "prs": [1606]
           },
           {
-            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. It then deletes the files only those snapshots used. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
+            "text": "An Iceberg destination now expires a table's old snapshots after each commit, as the table's `history.expire.*` properties ask. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           }
         ]

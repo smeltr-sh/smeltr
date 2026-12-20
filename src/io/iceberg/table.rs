@@ -35,7 +35,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::expiry::Expiry;
-use super::manifest::{self, DataFileEntry, ManifestFile, Metrics, Status};
+use super::manifest::{self, Content, DataFileEntry, ManifestFile, Metrics, Status};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
@@ -951,13 +951,13 @@ impl IcebergCommitter {
         let Some(expiry) = Expiry::of(&self.metadata, now_millis()) else {
             return Ok(());
         };
-        // Retention was judged on these refs: each must still point where it did.
+        // Retention was judged on every ref: each must still point where it did, or a catalog may drop one moved onto
+        // a snapshot this removes.
         let mut requirements = vec![Requirement::TableUuid(self.uuid.clone())];
-        for name in std::iter::once(MAIN).chain(expiry.refs.iter().map(String::as_str)) {
-            let snapshot_id = self.metadata.refs.get(name).map(|r| r.snapshot_id);
+        for (name, r) in &self.metadata.refs {
             requirements.push(Requirement::RefSnapshotId {
-                r#ref: name.to_string(),
-                snapshot_id,
+                r#ref: name.clone(),
+                snapshot_id: Some(r.snapshot_id),
             });
         }
         let updates: Vec<Update> = (expiry.refs.iter().map(|name| Update::RemoveSnapshotRef(name.clone())))
@@ -972,7 +972,10 @@ impl IcebergCommitter {
             Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
         };
         let before = std::mem::replace(&mut self.metadata, committed.metadata);
-        (expiry.one_line).map_or(Ok(()), |oldest| self.delete_expired(&before, &expiry.snapshots, oldest))
+        if let Some(oldest) = expiry.one_line {
+            self.delete_expired(&before, &expiry.snapshots, oldest)?;
+        }
+        Ok(())
     }
 
     /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
@@ -991,8 +994,9 @@ impl IcebergCommitter {
         for &id in expired {
             let (manifest_list, manifests) = list(id)?;
             for m in manifests {
-                // A file is removed by an entry of the manifest its snapshot wrote.
-                if m.added_snapshot_id == id && m.deleted_files_count != Some(0) {
+                // A file is removed by an entry of the manifest its snapshot wrote. A delete file is left to orphan
+                // removal: a Puffin file stays live while any of its deletion vectors is.
+                if m.added_snapshot_id == id && m.content == Content::Data && m.deleted_files_count != Some(0) {
                     let mut held = self.objects.memory.grant();
                     let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
                     gone.extend(

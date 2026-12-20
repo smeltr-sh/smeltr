@@ -46,10 +46,13 @@ impl Expiry {
                 .is_some_and(|s| now_ms.saturating_sub(s.timestamp_ms) > age_ms)
         };
         let max_ref_age = property("history.expire.max-ref-age-ms", i64::MAX);
-        let (refs, kept_refs): (BTreeMap<_, _>, BTreeMap<_, _>) = metadata
-            .refs
-            .iter()
-            .partition(|(name, r)| *name != MAIN && older(r.snapshot_id, r.max_ref_age_ms.unwrap_or(max_ref_age)));
+        let (refs, kept_refs): (BTreeMap<_, _>, BTreeMap<_, _>) = metadata.refs.iter().partition(|(name, r)| {
+            *name != MAIN
+                && older(
+                    r.snapshot_id,
+                    r.max_ref_age_ms.filter(|&n| n > 0).unwrap_or(max_ref_age),
+                )
+        });
         let max_age = property("history.expire.max-snapshot-age-ms", MAX_SNAPSHOT_AGE_MS);
         let min_kept = property("history.expire.min-snapshots-to-keep", 1);
         let mut kept = HashSet::new();
@@ -59,7 +62,7 @@ impl Expiry {
             if r.kind != "branch" {
                 continue;
             }
-            let age = r.max_snapshot_age_ms.unwrap_or(max_age);
+            let age = r.max_snapshot_age_ms.filter(|&n| n > 0).unwrap_or(max_age);
             let least = (r.min_snapshots_to_keep.filter(|&n| n > 0)).map_or(min_kept, i64::from);
             // `least` is positive, so it fits.
             let least = usize::try_from(least).unwrap_or(usize::MAX);

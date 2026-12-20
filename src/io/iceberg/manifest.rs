@@ -268,7 +268,7 @@ impl DataFileEntry {
 
 /// What a manifest holds: data files, or delete files, which this writer never writes but keeps in a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Content {
+pub(crate) enum Content {
     Data,
     Deletes,
 }
@@ -281,7 +281,7 @@ pub struct ManifestFile {
     pub manifest_path: String,
     manifest_length: i64,
     pub(crate) partition_spec_id: i32,
-    content: Content,
+    pub(crate) content: Content,
     /// `None` for a manifest this snapshot adds: the snapshot's sequence number, assigned at commit.
     sequence_number: Option<i64>,
     /// The least data sequence number of the manifest's live files; `None` when that is the snapshot's own.
