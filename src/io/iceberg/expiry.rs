@@ -14,7 +14,7 @@ const MAX_SNAPSHOT_AGE_MS: i64 = 5 * 24 * 60 * 60 * 1000;
 pub(crate) struct Expiry {
     /// Branches and tags whose snapshot is older than their `max-ref-age-ms`; never `main`.
     pub(crate) refs: Vec<String>,
-    /// Snapshots no remaining ref keeps.
+    /// Snapshots no remaining ref keeps; oldest first when `one_line` is `Some`.
     pub(crate) snapshots: Vec<i64>,
     /// The oldest snapshot `main` keeps, when `main` is the table's only ref and every snapshot is on its line: the case
     /// in which the spec lets a file go when the snapshot that removed it expires. `None` otherwise.
@@ -70,15 +70,18 @@ impl Expiry {
                 }
             }
         }
-        let snapshots: Vec<i64> = (metadata.snapshots.iter())
-            .map(|s| s.snapshot_id)
-            .filter(|id| !kept.contains(id))
-            .collect();
+        let line: Vec<i64> = ancestors(&by_id, main).map(|s| s.snapshot_id).collect();
+        let one_line = metadata.refs.len() == 1 && line.len() == by_id.len();
+        // On one line, snapshots are put oldest first by following their parents: neither the table's list nor the
+        // sequence numbers (0 for the snapshots written under v1) give that order.
+        let order: Vec<i64> = match one_line {
+            true => line.into_iter().rev().collect(),
+            false => metadata.snapshots.iter().map(|s| s.snapshot_id).collect(),
+        };
+        let snapshots: Vec<i64> = order.into_iter().filter(|id| !kept.contains(id)).collect();
         if snapshots.is_empty() && refs.is_empty() {
             return None;
         }
-        let line: HashSet<i64> = ancestors(&by_id, main).map(|s| s.snapshot_id).collect();
-        let one_line = metadata.refs.len() == 1 && by_id.keys().all(|id| line.contains(id));
         Some(Expiry {
             refs: refs.into_keys().cloned().collect(),
             snapshots,
@@ -151,7 +154,17 @@ mod tests {
             [1]
         );
         let day = [("history.expire.max-snapshot-age-ms", "86400000")];
-        assert_eq!(Expiry::of(&table(&LINE, main, &day), NOW).unwrap().snapshots, [1, 2, 3]);
+        assert_eq!(
+            Expiry::of(&table(&LINE, main.clone(), &day), NOW).unwrap().snapshots,
+            [1, 2, 3]
+        );
+        // Listed newest first, with every sequence number 0 as in a table upgraded from v1, they still come out oldest
+        // first.
+        let newest_first: Vec<_> = LINE.into_iter().rev().collect();
+        assert_eq!(
+            Expiry::of(&table(&newest_first, main, &day), NOW).unwrap().snapshots,
+            [1, 2, 3]
+        );
     }
 
     #[test]
