@@ -340,11 +340,11 @@ impl Sweep {
         Sweep { threads, rounds }
     }
 
-    /// Runs every subject of `cases` at each thread count, each round, and gives `done` each run's result as it ends.
-    /// A case's subjects run one after another at each thread count. An odd round runs the thread counts the other
-    /// way, and round `r` starts each case at its subject `r`, counting around, so a host that slows as it warms costs each subject and
-    /// thread count alike. `name` names a subject's run at a thread count in a round, `time` runs one on so many
-    /// records, and `sized` makes a finite input's size one the subject can hold.
+    /// Runs every subject of `cases` at each thread count, each round, and gives `done` each run's result as it ends. A
+    /// case's subjects run one after another at each thread count. An odd round runs the thread counts the other way,
+    /// and round `r` starts each case at its subject `r`, counting around, so a host that slows as it warms costs each
+    /// subject and thread count alike. `name` names a subject's run at a thread count in a round, `time` runs one on so
+    /// many records, and `sized` makes a finite input's size one the subject can hold.
     pub fn run<S: Copy, T: Paced>(
         &self,
         cases: &[Vec<S>],
@@ -415,9 +415,10 @@ mod tests {
         }
     }
 
-    /// A sweep runs a case's subjects one after another at each thread count, and its next round runs the thread
-    /// counts the other way from the case's next subject. Each run's input is sized by what the subject's last run gave, scaled
-    /// to its threads; a run whose input ran out runs again under a name of its own; and a run that fails ends as it failed.
+    /// A sweep runs a case's subjects one after another at each thread count, and its next round runs the thread counts
+    /// the other way from the case's next subject. Each run's input is sized by what the subject's last run gave,
+    /// scaled to its threads; a run whose input ran out runs again under a name of its own; and a run that fails ends
+    /// as it failed.
     #[test]
     fn a_sweep_runs_each_subject_in_turn_sized_by_its_last_run() {
         let sweep = Sweep {
