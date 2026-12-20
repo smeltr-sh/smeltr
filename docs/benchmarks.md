@@ -4,8 +4,8 @@
 source or one destination of smeltr alone, through the shipped worker, and says what that connector sustains and what
 held it there. An engine row (`just engine-speed`) times smeltr beside Logstash, Vector and Apache NiFi doing the same
 work in containers with the same cores and memory, and checks what each makes before it is timed. Every row runs on the
-same clock, in the same sweep of thread counts and rounds, into the same table and the same results file, and a smeltr
-row that does not scale fails the run.
+same clock, in the same sweep of thread counts and rounds. Each kind prints a table with the same columns and writes a
+results file of the same form, and a smeltr row that does not scale fails the run.
 
 ```mermaid
 flowchart LR
@@ -52,18 +52,18 @@ flowchart LR
 - **Leftovers.** A run stopped by a signal removes what it started. A run killed outright leaves it, so each run starts
   by stopping what a run no longer alive left: its smeltrs, and the containers it started, on the harness's host and on
   the engine host.
-- **Results.** Every row goes into one table, and into `target/benchmarks/results.json`, which holds what a reader needs
-  to check each number: the commit and settings, the hosts, each engine's image, the harness's ceilings, and each row's
-  check and every round it was timed.
+- **Results.** Each run prints its rows in one table, and writes them to `target/benchmarks/results.json`, in place of
+  the last run's file. The file holds what a reader needs to check each number: the commit and settings, the hosts, each
+  engine's image, the harness's ceilings, and each row's check and every round it was timed.
 
 ## Connector rows
 
 `CONNECTOR` picks the rows whose name holds it. A row is one connector, and every other part of its path is a harness
 end that takes whatever the worker gives it.
 
-- **The worker** is the `smeltr` binary built with the `dist` profile, a leader with its worker inside, deployed through
-  its repository as an administrator deploys. Its one pipeline is the `json_app` reference pipeline when each record
-  holds a line of the corpus in `_raw`, and passes records through unchanged otherwise (a table's rows, a syslog
+- **The worker** is the `smeltr` binary built with the `optimized` profile, a leader with its worker inside, deployed
+  through its repository as an administrator deploys. Its one pipeline is the `json_app` reference pipeline when each
+  record holds a line of the corpus in `_raw`, and passes records through unchanged otherwise (a table's rows, a syslog
   message, an OTLP log, a metric sample). A row counts the records it reads, including the ones `json_app` drops. The
   worker runs as on a c8i ([an AWS instance type](https://aws.amazon.com/ec2/instance-types/c8i/) with 2 GiB of memory
   for each vCPU): one transform thread for each hardware thread it is given (`SMELTR_WORKER_THREAD_LIMIT`), and 2 GiB of
