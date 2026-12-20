@@ -4,13 +4,13 @@
 //! Every worker of a group runs the same bundle, so each lists the same single-worker sources, and the tables it has
 //! open, on its heartbeat. On each beat the leader settles that worker's share: a hold it already has stays with it,
 //! a hold another live worker has stays with that one, and a free hold goes to whichever worker listing it holds
-//! fewest. Who holds what is kept in `leader.db` (`holds`), so a restart keeps every hold where it was. Who is live and what each
-//! lists is only in memory, rebuilt by the next round of beats.
+//! fewest. Who holds what is kept in `leader.db` (`holds`), so a restart keeps every hold where it was. Who is live
+//! and what each lists is only in memory, rebuilt by the next round of beats.
 //!
-//! A holder is live while it has beaten, and listed the source or table, within the hold time, so a redeploy that briefly
-//! runs nothing keeps its holds. Past that the source is free, and the next worker to beat that lists it takes it
-//! from the last progress stored. A holder that was only slow reads on until its next answer leaves the source out,
-//! which is duplicates, never lost rows. A beat that says the worker is stopping has its progress kept, then frees
+//! A holder is live while it has beaten, and listed the source or table, within the hold time, so a redeploy that
+//! briefly runs nothing keeps its holds. Past that the hold is free, and the next worker to beat that lists it takes it,
+//! a source from the last progress stored. A holder that was only slow reads on until its next answer leaves the
+//! source out, which is duplicates, never lost rows; a table it maintains meanwhile is maintained twice, which is safe. A beat that says the worker is stopping has its progress kept, then frees
 //! every hold it had.
 //!
 //! ```mermaid
@@ -134,8 +134,7 @@ impl Workers {
 impl Holds {
     /// Records the progress `beat` reports for every source the store names its worker the holder of, settles
     /// which of the sources it runs and the tables it writes it holds, and answers those, each source with where it
-    /// resumes. Progress for a source it
-    /// does not hold is a former holder's late report and is dropped.
+    /// resumes. Progress for a source it does not hold is a former holder's late report and is dropped.
     ///
     /// An error is a beat whose progress may not all be recorded: the worker sends it again on its next beat.
     ///

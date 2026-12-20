@@ -368,8 +368,8 @@ async fn record(
     Ok(())
 }
 
-/// Settles which single-worker sources and tables this worker holds, and lands its progress on the sources. Refused when the progress
-/// may not have landed, so the worker sends it again rather than count it as recorded.
+/// Settles which single-worker sources and tables this worker holds, and lands its progress on the sources. Refused
+/// when the progress may not have landed, so the worker sends it again rather than count it as recorded.
 async fn settle_holds(state: &AppState, req: &mut HeartbeatRequest) -> Result<holds::Answered, Refused> {
     let registry = state.registry.clone();
     let (worker, group, stopping) = (req.worker_id.clone(), req.group_id.clone(), req.stopping);
