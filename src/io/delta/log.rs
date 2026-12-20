@@ -81,6 +81,10 @@ impl Log {
     }
 
     /// A grant of nothing yet on the destination's account, for what reading or writing the log holds.
+    pub(crate) fn objects(&self) -> &Objects {
+        &self.objects
+    }
+
     pub(crate) fn grant(&self) -> MemoryGrant {
         self.objects.memory.grant()
     }

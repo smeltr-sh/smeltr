@@ -1001,7 +1001,7 @@ impl IcebergCommitter {
             self.location.key_of(&self.data.uri(""))?,
             self.location.key_of(&self.meta.uri(""))?,
         ];
-        sweep(&self.objects, &places, &reachable, before)
+        sweep(&self.objects, &places, |p| reachable.contains(p), before)
     }
 
     /// The keys of the files the table's metadata reaches, whose memory `held` counts: its metadata log, statistics,
