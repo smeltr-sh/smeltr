@@ -90,7 +90,7 @@
           },
           {
             "text": "Iceberg and Delta destinations have a new `maintainTable` setting, under Advanced. Turn it off when another tool maintains the table: the destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
-            "prs": []
+            "prs": [1621]
           }
         ]
       },
