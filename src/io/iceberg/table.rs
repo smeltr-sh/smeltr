@@ -411,7 +411,11 @@ impl WriteSettings {
                     .unwrap_or(BLOOM_FILTER_FPP);
                 let ndv = positive(&format!("write.parquet.bloom-filter-ndv.column.{column}"));
                 let path = column.split('.').map(str::to_string).collect();
-                (path, fpp, bloom_ndv(ndv, fpp, max_bytes))
+                parquet::BloomFilter {
+                    path,
+                    fpp,
+                    ndv: bloom_ndv(ndv, fpp, max_bytes),
+                }
             })
             .collect();
         WriteSettings {
@@ -1595,12 +1599,16 @@ mod tests {
                     codec: Compression::Snappy,
                     level: Some(3),
                     bloom_filters: vec![
-                        (vec!["http".into(), "host".into()], 0.05, 100),
-                        (
-                            vec!["id".into()],
-                            BLOOM_FILTER_FPP,
-                            bloom_ndv(None, BLOOM_FILTER_FPP, 4096)
-                        ),
+                        parquet::BloomFilter {
+                            path: vec!["http".into(), "host".into()],
+                            fpp: 0.05,
+                            ndv: 100
+                        },
+                        parquet::BloomFilter {
+                            path: vec!["id".into()],
+                            fpp: BLOOM_FILTER_FPP,
+                            ndv: bloom_ndv(None, BLOOM_FILTER_FPP, 4096),
+                        },
                     ],
                     statistics_length: Some(64),
                 },
