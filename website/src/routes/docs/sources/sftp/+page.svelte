@@ -7,14 +7,14 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'when-it-reads', title: 'When it reads a file' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the account and directory' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'how-it-works', title: 'Directory polling and delivery' },
+    { id: 'when-it-reads', title: 'When it reads a file' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -22,40 +22,32 @@
 
 <GuideLayout
   title="SFTP source"
-  description="Read the files in a directory on an SFTP server: an example, every setting, the fields it gives, and what to have ready."
+  description="Smeltr polls an SFTP directory and its subdirectories for files under a prefix. Configure the source and verify delivery."
   {sections}
 >
   <h1>SFTP</h1>
   <p class="lede">
-    Reads each file under a prefix of one directory on an SFTP server, its subdirectories included,
-    and splits it into records.
+    Smeltr polls an SFTP directory and its subdirectories for files under a prefix. The account
+    needs write access if you want Smeltr to move or delete delivered files.
   </p>
   <p>
-    The source finds files by listing the directory every poll interval. It reads a file once two
-    listings in a row find it the same, since an upload to it may still be under way. Only one
-    worker of each group reads this source at a time.
+    One worker per group lists the directory. By default, a file must remain unchanged across two
+    consecutive listings. Check <a href="#when-it-reads">when to read a file</a> if uploads can pause.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Prepare the account and directory</h2>
   <p>
-    Reads each file under <code>/srv/export/incoming</code> one line per record, signing in with a
-    private key, and renames each under <code>done/</code> once Smeltr delivers every record.
+    <strong>The example moves files after delivery.</strong> To leave the originals in place, set
+    <code>afterCommit</code>
+    to <code>keep</code>. If you use <code>move</code>, choose a <code>movePrefix</code> outside the input
+    prefix.
   </p>
-  <pre><code>{@html highlight(json(examples.sftpSource))}</code></pre>
-  <ProductScreenshot
-    source="sftp-source-form"
-    height={3000}
-    crop={{ x: 608, y: 392, width: 1664, height: 2216 }}
-    alt="The SFTP form in the add source dialog: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
-    caption="The same source in the add source dialog, before you pick its private key."
-  />
-
-  <h2 id="before-you-start">Before you start</h2>
   <ul>
     <li>
-      Have a user on the server that can list and read the directory and its subdirectories. With
-      <code>afterCommit</code> <code>delete</code> or <code>move</code>, the user also needs write
-      access to the directory, to remove or rename files there.
+      Grant the SFTP user list and read access to the directory and its subdirectories. For <code
+        >delete</code
+      >
+      or <code>move</code>, also grant directory write access so Smeltr can remove or rename files.
     </li>
     <li>
       Put the user's password, or its private key, in a <a href="/docs/secrets">credential</a>. The
@@ -72,18 +64,93 @@
     </li>
   </ul>
 
+  <h2 id="example">Configure the source</h2>
+  <p>
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>. Set
+    the server, username, base directory and input prefix. Verify the host key independently and pin
+    it in <code>hostKey</code>. Choose a password or private key for the account.
+  </p>
+  <p>
+    This example signs in with a private key, reads one record per line from <code
+      >/srv/export/incoming</code
+    >
+    and renames delivered files into <code>done/</code>.
+  </p>
+  <pre><code>{@html highlight(json(examples.sftpSource))}</code></pre>
+  <ProductScreenshot
+    source="sftp-source-form"
+    height={3000}
+    crop={{ x: 608, y: 392, width: 1664, height: 2216 }}
+    alt="The SFTP form in the add source dialog: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
+    caption="The same source in the add source dialog, before you pick its private key."
+  />
+
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Upload a test file containing a unique line under the input prefix. Allow two poll intervals
+      for discovery.
+    </li>
+    <li>
+      Find the line at the destination. Check the worker column on Routes for the assigned worker.
+    </li>
+    <li>
+      Check the file after delivery. With <code>keep</code>, it stays in place and the worker column
+      shows the ledger count. With <code>move</code>, look under <code>movePrefix</code>. With
+      <code>delete</code>, confirm the original is gone.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>the server's host key is not the one configured</strong></dt>
+    <dd>
+      <code>hostKey</code> is not the key this server offers. Copy it again from the server's
+      <code>/etc/ssh/ssh_host_&lt;kind&gt;_key.pub</code>, of the kind you pin. A server whose key
+      was replaced needs the new one.
+    </dd>
+    <dt><strong>the server refused the password given for user …</strong></dt>
+    <dd>
+      The server does not accept that password, or, for a private key, that key, for
+      <code>username</code>. Check the credential's value, and for a key, that the user's
+      <code>authorized_keys</code> on the server holds its public half.
+    </dd>
+    <dt><strong>no connection within 30s</strong></dt>
+    <dd>
+      Connecting and signing in did not finish. Check that the worker host can reach <code
+        >host</code
+      >
+      on <code>port</code>, and that the port is the server's SSH port.
+    </dd>
+    <dt><strong>Nothing arrives</strong></dt>
+    <dd>
+      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
+      file, so allow two poll intervals. Check that the file's path under <code>directory</code>
+      starts with
+      <code>prefix</code>, and the worker log for the reason a listing failed. With
+      <code>keep</code>, a subdirectory under the prefix that the user may not read fails the whole
+      listing; with <code>delete</code> or
+      <code>move</code> the source skips it with a warning.
+    </dd>
+    <dt><strong>The worker column is empty</strong></dt>
+    <dd>
+      No worker of the group holds the source: check that a worker of the group is running and
+      reaches the leader.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="sftp" />
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
   <p>
     <code>__source.bucket</code> holds the directory, and <code>__source.key</code> the file's path under
     it.
   </p>
   <FieldsTable names={kind(SOURCES, 'sftp').fields ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Directory polling and delivery</h2>
   <p>
     Every <code>pollIntervalSecs</code> the source lists <code>directory</code> and each
     subdirectory that may hold a path starting with <code>prefix</code>. It reads regular files
@@ -214,57 +281,6 @@
     file for a poll interval or more looks finished. Set <code>pollIntervalSecs</code> above the longest
     pause. Every read then waits longer.
   </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Upload a file with a line you can recognize to the directory, under the prefix, then find that
-    line at the destination once the source has read it, within two poll intervals. With <code
-      >delete</code
-    >
-    the file then leaves the directory; with <code>move</code> it is under <code>movePrefix</code>.
-  </p>
-  <p>
-    On the Routes page, the <strong>worker</strong> column names the worker holding the source, and
-    with <code>keep</code> how many files its ledger holds.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>the server's host key is not the one configured</strong></dt>
-    <dd>
-      <code>hostKey</code> is not the key this server offers. Copy it again from the server's
-      <code>/etc/ssh/ssh_host_&lt;kind&gt;_key.pub</code>, of the kind you pin. A server whose key
-      was replaced needs the new one.
-    </dd>
-    <dt><strong>the server refused the password given for user …</strong></dt>
-    <dd>
-      The server does not accept that password, or, for a private key, that key, for
-      <code>username</code>. Check the credential's value, and for a key, that the user's
-      <code>authorized_keys</code> on the server holds its public half.
-    </dd>
-    <dt><strong>no connection within 30s</strong></dt>
-    <dd>
-      Connecting and signing in did not finish. Check that the worker host can reach <code
-        >host</code
-      >
-      on <code>port</code>, and that the port is the server's SSH port.
-    </dd>
-    <dt><strong>Nothing arrives</strong></dt>
-    <dd>
-      Unless <code>readWhen</code> is <code>immediately</code>, the source waits before it reads a
-      file, so allow two poll intervals. Check that the file's path under <code>directory</code>
-      starts with
-      <code>prefix</code>, and the worker log for the reason a listing failed. With
-      <code>keep</code>, a subdirectory under the prefix that the user may not read fails the whole
-      listing; with <code>delete</code> or
-      <code>move</code> the source skips it with a warning.
-    </dd>
-    <dt><strong>The worker column is empty</strong></dt>
-    <dd>
-      No worker of the group holds the source: check that a worker of the group is running and
-      reaches the leader.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

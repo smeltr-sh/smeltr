@@ -7,19 +7,19 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'paths', title: 'Paths it serves' },
-    { id: 'records', title: 'Records it gives' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'senders', title: 'Tokens and certificates' },
-    { id: 'answers', title: 'What it answers' },
-    { id: 'health', title: 'Health check' },
-    { id: 'clients', title: 'Senders it takes' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the remote write sender' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'paths', title: 'Supported endpoints' },
+    { id: 'records', title: 'Incoming records' },
+    { id: 'senders', title: 'Authenticate senders' },
+    { id: 'answers', title: 'Responses and errors' },
+    { id: 'health', title: 'Health check' },
+    { id: 'clients', title: 'Supported clients' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -44,26 +44,59 @@ job = attributes["job"] as str;`;
 
 <GuideLayout
   title="Prometheus receiver source"
-  description="Take the samples Prometheus and its agents send over remote_write to a port every worker listens on: an example, every setting, the records it gives, what it answers, and which senders work."
+  description="Smeltr accepts Prometheus remote write samples. Configure the source and verify delivery."
   {sections}
 >
   <h1>Prometheus receiver</h1>
   <p class="lede">
-    Takes the samples Prometheus sends over remote_write to its port. By default it answers each
-    request as soon as it is received. With <code>answerAfterDelivery</code> on, it answers only once
-    every destination has the request's samples.
+    Smeltr accepts Prometheus remote write samples. Configure Prometheus to push samples to the
+    workers or to a load balancer in front of them. By default, Smeltr responds as soon as it
+    receives the request. Enable <code>answerAfterDelivery</code> to wait for every destination to receive
+    the records before responding.
   </p>
   <p>
-    Prometheus and any agent that speaks remote_write 1.0 or 2.0 send to it. Every worker in the
-    group listens on its port, and the sender, or a balancer in front of the workers, picks a worker
-    for each request. Add workers to take more.
+    Prometheus and compatible agents can send remote write 1.0 or 2.0 requests. Every worker in the
+    group listens on the configured port. Distribute traffic across workers using the sender or a
+    load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Prepare the remote write sender</h2>
+  <ul>
+    <li>Reserve an unused port in the worker group.</li>
+    <li>
+      For native histograms, set <code>send_native_histograms: true</code> in the sender's
+      <a
+        href="https://prometheus.io/docs/prometheus/latest/configuration/configuration/#remote_write"
+        >remote_write</a
+      > settings.
+    </li>
+    <li>
+      Require a token, a client certificate or both. See
+      <a href="#senders">Authenticate senders</a>.
+    </li>
+    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
+    <li>
+      For exemplars, set <code>send_exemplars: true</code> in the sender's
+      <a
+        href="https://prometheus.io/docs/prometheus/latest/configuration/configuration/#remote_write"
+        >remote_write</a
+      > settings.
+    </li>
+    <li>
+      Open the port on every worker, and give senders one address that reaches them all. See
+      <a href="#port">Open the listener port</a>.
+    </li>
+  </ul>
+
+  <h2 id="example">Configure the source</h2>
   <p>
-    Takes remote_write on port 9090, over TLS with the
-    <a href="/docs/certificates#connectors">certificate</a> <code>receiver-tls</code>. Senders
-    present the token held in the worker-host variable <code>PROM_TOKEN</code>.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Choose a port, configure authentication and use the receiver’s write path in the sender’s
+    <code>remote_write</code> URL.
+  </p>
+  <p>
+    This example uses <a href="/docs/certificates#connectors"><code>receiver-tls</code></a> on port
+    9090. Set <code>PROM_TOKEN</code> on each worker and use the matching token in Prometheus.
   </p>
   <pre><code>{@html highlight(json(examples.prometheusReceiverSource))}</code></pre>
   <ProductScreenshot
@@ -76,39 +109,56 @@ job = attributes["job"] as str;`;
   <p>Prometheus sends to it with a <code>remote_write</code> block like this:</p>
   <pre><code>{prometheus}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
-  <ul>
-    <li>Pick a port no other receiver in the worker group uses.</li>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
     <li>
-      For native histograms, set <code>send_native_histograms: true</code> in the sender's
-      <a
-        href="https://prometheus.io/docs/prometheus/latest/configuration/configuration/#remote_write"
-        >remote_write</a
-      > settings.
+      Check the sender’s logs or remote write metrics for successful requests. Pick a recent sample
+      with a known metric name and labels.
     </li>
-    <li>
-      Decide how senders prove who they are: a token, a client certificate, or both. See
-      <a href="#senders">Tokens and certificates</a>.
-    </li>
-    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
-    <li>
-      For exemplars, set <code>send_exemplars: true</code> in the sender's
-      <a
-        href="https://prometheus.io/docs/prometheus/latest/configuration/configuration/#remote_write"
-        >remote_write</a
-      > settings.
-    </li>
-    <li>
-      Open the port on every worker, and give senders one address that reaches them all. See
-      <a href="#port">Open its port</a>.
-    </li>
-  </ul>
+    <li>Find that series at the destination and compare the sample timestamp and value.</li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>The sender cannot connect</strong></dt>
+    <dd>
+      Check that the port is open on every worker and that the sender's address reaches them. A
+      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
+      to one of them.
+    </dd>
+    <dt><strong>Every request gets 401</strong></dt>
+    <dd>
+      Check that the sender presents <code>Authorization: Bearer &lt;token&gt;</code>, with a token
+      one of the receiver's credentials holds.
+    </dd>
+    <dt><strong>Every request gets 415</strong></dt>
+    <dd>
+      The sender does not speak remote_write 1.0 or 2.0. The answer's body names what is wrong.
+    </dd>
+    <dt><strong>Every request gets 503</strong></dt>
+    <dd>
+      Check the source's status. A blocked receiver takes nothing until its destinations take
+      records again. A full one takes more with more workers.
+    </dd>
+    <dt><strong>The same samples arrive twice</strong></dt>
+    <dd>
+      A sender that hears no answer may send the request again. Give it a
+      <code>remote_timeout</code> longer than its destinations take to deliver.
+    </dd>
+  </dl>
 
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="prometheusReceiver" />
 
-  <h2 id="paths">Paths it serves</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    <code>__source.remote</code> holds the IP address the request came from: the balancer's, when one
+    is in front of the workers.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'prometheusReceiver').fields ?? []} />
+
+  <h2 id="paths">Supported endpoints</h2>
   <dl>
     <dt><strong>POST</strong> <code>/api/v1/write</code></dt>
     <dd>A remote_write 1.0 or 2.0 request, as the sender sends it.</dd>
@@ -116,7 +166,7 @@ job = attributes["job"] as str;`;
     <dd>Says whether the receiver takes requests. See <a href="#health">Health check</a>.</dd>
   </dl>
 
-  <h2 id="records">Records it gives</h2>
+  <h2 id="records">Incoming records</h2>
   <p>
     Each sample of a request becomes one record: a float sample, or a native histogram. A series of
     three samples is three records, each with the series' labels. Each field has the name and type
@@ -204,14 +254,7 @@ job = attributes["job"] as str;`;
   <p>This pipeline keeps one metric and reads its job as text:</p>
   <pre><code>{pipeline}</code></pre>
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    <code>__source.remote</code> holds the IP address the request came from: the balancer's, when one
-    is in front of the workers.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'prometheusReceiver').fields ?? []} />
-
-  <h2 id="senders">Tokens and certificates</h2>
+  <h2 id="senders">Authenticate senders</h2>
   <p>
     Anyone a receiver admits can put records into the worker group's pipelines, so a receiver needs
     <code>tokens</code>, an <code>certificate</code> and <code>trustedAuthorities</code>, or both.
@@ -235,7 +278,7 @@ job = attributes["job"] as str;`;
   </ul>
   <p>With both, a sender presents a certificate and a token.</p>
 
-  <h2 id="answers">What it answers</h2>
+  <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as a request is received, so the sender never waits on a
     destination. If the worker crashes before its samples are delivered, they are lost. With
@@ -285,7 +328,7 @@ job = attributes["job"] as str;`;
     with authorities it needs a client certificate like any other request.
   </p>
 
-  <h2 id="clients">Senders it takes</h2>
+  <h2 id="clients">Supported clients</h2>
   <p>Any sender of remote_write 1.0 or 2.0 works.</p>
   <ul>
     <li>
@@ -309,7 +352,7 @@ job = attributes["job"] as str;`;
   </p>
   <pre><code>{alloy}</code></pre>
 
-  <h2 id="port">Open its port</h2>
+  <h2 id="port">Open the listener port</h2>
   <p>
     Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
     on each worker, and give senders one address that reaches them all, such as a balancer's. On a
@@ -326,41 +369,6 @@ job = attributes["job"] as str;`;
       <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
     </li>
   </ul>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Point a sender at the receiver and check in its own logs or metrics that its requests succeed.
-    Then find its samples at the destination.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>The sender cannot connect</strong></dt>
-    <dd>
-      Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
-    </dd>
-    <dt><strong>Every request gets 401</strong></dt>
-    <dd>
-      Check that the sender presents <code>Authorization: Bearer &lt;token&gt;</code>, with a token
-      one of the receiver's credentials holds.
-    </dd>
-    <dt><strong>Every request gets 415</strong></dt>
-    <dd>
-      The sender does not speak remote_write 1.0 or 2.0. The answer's body names what is wrong.
-    </dd>
-    <dt><strong>Every request gets 503</strong></dt>
-    <dd>
-      Check the source's status. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
-    </dd>
-    <dt><strong>The same samples arrive twice</strong></dt>
-    <dd>
-      A sender that hears no answer may send the request again. Give it a
-      <code>remote_timeout</code> longer than its destinations take to deliver.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

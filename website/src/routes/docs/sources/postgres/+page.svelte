@@ -14,7 +14,7 @@ LIMIT 5000`;
   type="postgres"
   name="PostgreSQL"
   title="PostgreSQL source"
-  description="Read the rows a query returns from a PostgreSQL database every poll: what to set up, every setting, how it finds new rows, and the errors it reports."
+  description="Configure read access to PostgreSQL, choose how to detect new or changed rows and verify delivery from a polling query."
   example={examples.postgresSource}
   {statement}
   clock="now()"
@@ -22,24 +22,20 @@ LIMIT 5000`;
   {#snippet lede()}
     <h1>PostgreSQL</h1>
     <p class="lede">
-      Runs a query you write against a PostgreSQL database every poll, and reads each row of its
-      result as one record.
-    </p>
-    <p>
-      Use it for what an application keeps in its own tables, such as an audit table or a sign-in
-      history. The source reads only what your query returns, and its mode decides which of those
-      rows are new.
+      Smeltr runs your query against PostgreSQL on a schedule. Each result row becomes a record.
+      Choose a polling mode based on whether you need new rows, updates or the full result each
+      time.
     </p>
   {/snippet}
 
-  {#snippet exampleNote()}
-    <p>
-      Reads the table <code>auth.events</code> in the database <code>auth</code> on
-      <code>db.internal</code>, as the user <code>smeltr_reader</code>, whose password is in the
-      worker-host variable <code>PG_PASSWORD</code>. It begins with the rows added after its first
-      poll, and each poll reads the rows whose <code>event_id</code> is past the last one sent.
+  {#snippet exampleNote()}<p>
+      This example connects to the <code>auth</code> database on <code>db.internal</code> as
+      <code>smeltr_reader</code>. Set <code>PG_PASSWORD</code> on each worker to the account password.
     </p>
-  {/snippet}
+    <p>
+      The first poll records the largest <code>event_id</code> in <code>auth.events</code>. Existing
+      rows are skipped. Later polls return rows with a higher ID.
+    </p>{/snippet}
 
   {#snippet screenshot()}
     <ProductScreenshot
