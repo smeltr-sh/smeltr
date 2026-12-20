@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import { Busy } from './busy.svelte';
-  import Button, { BUSY, SAVE_FIRST, UNCHANGED } from './Button.svelte';
+  import Button, { BUSY, INCOMPLETE, SAVE_FIRST, UNCHANGED } from './Button.svelte';
   import { ask } from './Confirm.svelte';
   import { Baseline } from './baseline.svelte';
   import InlineError from './InlineError.svelte';
@@ -30,6 +30,7 @@
   const busy = new Busy();
 
   let url = $state('');
+  let urlProblem = $state('');
   let user = $state('');
   let token = $state('');
   let replacingToken = $state(false);
@@ -66,6 +67,8 @@
       ? `Fetch every ${minMinutes} to ${settings.maxPollSeconds / 60} minutes.`
       : '',
   );
+  /** Why the form cannot be saved as it stands, or `''`. */
+  const held = $derived(urlProblem ? INCOMPLETE : pollProblem);
   /** The form as a save sends it: an empty token keeps the stored one. */
   const sent = () => ({
     url: url.trim(),
@@ -77,7 +80,7 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (busy.on || pollProblem) return;
+    if (busy.on || held) return;
     await busy.run(async () => {
       answer(await putRemoteSettings(sent()));
     });
@@ -123,6 +126,7 @@
       required
       label="URL"
       bind:value={url}
+      bind:problem={urlProblem}
       sends={token !== '' || tokenKept}
       instead="Put the user and password in the user and token fields instead of the URL."
       mono
@@ -211,7 +215,7 @@
       <Button
         class="primary"
         type="submit"
-        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : pollProblem}>Save</Button
+        disabled={busy.on ? BUSY : !form.isDirty ? UNCHANGED : held}>Save</Button
       >
     </div>
   </Panel>

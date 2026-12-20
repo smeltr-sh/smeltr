@@ -649,7 +649,7 @@ mod tests {
                         output,
                         is_error,
                     } => Some((call_id.clone(), output.clone(), *is_error)),
-                    Said::Text(_) => None,
+                    Said::Text(_) | Said::Page(_) => None,
                 })
                 .collect(),
             Turn::Answered(_) | Turn::Fresh(_) => Vec::new(),

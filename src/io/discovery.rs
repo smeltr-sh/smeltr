@@ -28,6 +28,12 @@ pub(crate) fn check_url(url: &str, query_allowed: bool) -> Result<&'static str, 
             "{url:?} is not a URL: it is empty or holds spaces or backslashes"
         ));
     }
+    if !["http://", "https://"]
+        .iter()
+        .any(|s| url.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
+    {
+        return Err(format!("{url:?} needs to start with http:// or https://"));
+    }
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url:?} is not a URL: {e}"))?;
     // A URL parser forgives `https:///host`; the provider's own comparison would not.
     let authority = url
@@ -49,11 +55,10 @@ pub(crate) fn check_url(url: &str, query_allowed: bool) -> Result<&'static str, 
     }
     match parsed.scheme() {
         "https" => Ok("https"),
-        "http" if !crate::config_file::plain_off_this_host(url) => Ok("http"),
-        "http" => Err(format!(
+        _ if !crate::config_file::plain_off_this_host(url) => Ok("http"),
+        _ => Err(format!(
             "{url:?} is plain HTTP, which only this host may be reached over. Use https://"
         )),
-        _ => Err(format!("{url:?} is not an https:// URL")),
     }
 }
 

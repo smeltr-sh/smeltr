@@ -559,10 +559,9 @@ test('the git remote form takes an http or https URL, and warns about a credenti
   const save = admin.getByRole('button', { name: 'Save' });
 
   await url.fill('git@git.example.com:team/config.git');
-  await save.click();
-  await expect(admin.getByRole('alert')).toHaveText(
-    '"git@git.example.com:team/config.git" is not a whole http:// or https:// URL. SSH is not supported',
-  );
+  await url.blur();
+  await expect(admin.getByRole('alert')).toHaveText('URL needs to start with http:// or https://');
+  await expect(save).toBeDisabled();
 
   await url.fill('http://bot:pw@git.example.com/team/config.git');
   await expect(admin.getByRole('status').filter({ hasText: 'unencrypted' })).toHaveText(
@@ -634,7 +633,12 @@ test('a webhook added under System → Alerts takes a test, the issues ticked fo
     await admin.getByRole('button', { name: '+ Webhook' }).click();
     const dialog = admin.getByRole('dialog', { name: 'Add a webhook' });
     await dialog.getByRole('textbox', { name: /^Name\b/ }).fill('Paging');
-    await dialog.getByRole('textbox', { name: /^URL\b/ }).fill(hook.url);
+    const url = dialog.getByRole('textbox', { name: /^URL\b/ });
+    await url.fill('localhost:8000');
+    await url.blur();
+    await expect(dialog.getByText('URL needs to start with http:// or https://')).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Add' })).toBeDisabled();
+    await url.fill(hook.url);
     await dialog.getByRole('textbox', { name: 'Header name' }).fill('X-Hook-Secret');
     await dialog.getByRole('textbox', { name: 'header value' }).fill('s3cr3t');
     await dialog.getByRole('button', { name: 'Send test' }).click();
@@ -741,6 +745,22 @@ test('a field a person tabs to stops above the Save bar riding on the agent pane
   expect(field.y + field.height).toBeLessThan(bar.y + 1);
 });
 
+test("Single sign-on's Issuer URL says what is wrong once it is left", async ({
+  admin,
+  leader,
+}) => {
+  await goto(admin, leader, '#/admin/accounts/oidc');
+  const issuer = admin.getByRole('textbox', { name: /^Issuer URL\b/ });
+  const noScheme = admin.getByText('Issuer URL needs to start with http:// or https://');
+  await issuer.fill('idp.example.com');
+  // Still being written in, the field says nothing.
+  await expect(noScheme).toBeHidden();
+  await issuer.blur();
+  await expect(noScheme).toBeVisible();
+  await issuer.fill('https://idp.example.com');
+  await expect(noScheme).toBeHidden();
+});
+
 test('AI agents turned on under System offer the agent screens', async ({ admin }) => {
   // S12
   const model = await FakeModel.start();
@@ -754,7 +774,15 @@ test('AI agents turned on under System offer the agent screens', async ({ admin 
     await admin.getByRole('link', { name: 'AI agents', exact: true }).click();
     await admin.getByRole('switch', { name: 'AI agents enabled' }).check();
     await expect(admin.getByRole('alert')).toHaveText('Turning AI agents on needs: API key.');
-    await admin.getByRole('textbox', { name: /^Endpoint URL\b/ }).fill(model.base);
+    const endpoint = admin.getByRole('textbox', { name: /^Endpoint URL\b/ });
+    const noScheme = admin.getByText('Endpoint URL needs to start with http:// or https://');
+    await endpoint.fill('localhost:8000');
+    // Still being written in, the field says nothing.
+    await expect(noScheme).toBeHidden();
+    await endpoint.blur();
+    await expect(noScheme).toBeVisible();
+    await endpoint.fill(model.base);
+    await expect(noScheme).toBeHidden();
     await admin.getByRole('textbox', { name: 'API key', exact: true }).fill('sk-wrong');
     await expect(admin.getByText('Saving asks the endpoint for a short answer')).toBeVisible();
     await admin.getByRole('button', { name: 'Save', exact: true }).click();
@@ -1000,6 +1028,37 @@ test('a read that a newer one overtook does not hide the turn the person just st
   }
 });
 
+test('the agent is told the page a person asks from, and the conversation shows it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('Nothing is failing.')]);
+    await goto(admin, leader, '#/build/destinations');
+    await admin.reload();
+    await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+    const panel = admin.getByRole('complementary', { name: 'Agent' });
+    const box = panel.getByRole('textbox', { name: 'Message' });
+    await box.fill('Why is this failing?');
+    await box.press('Enter');
+    await expect(panel.getByText('Nothing is failing.')).toBeVisible();
+    const said = JSON.stringify(model.asked.at(-1)?.messages[0].content);
+    expect(said).toContain(
+      'I am on this page of Smeltr: Build › Destinations (`#/build/destinations`)',
+    );
+    expect(said).toContain('Why is this failing?');
+
+    await panel.getByRole('link', { name: 'Open on the Agent page' }).click();
+    await expect(admin.getByRole('heading', { name: 'Agent', exact: true })).toBeVisible();
+    await expect(admin.getByText('Build › Destinations', { exact: true })).toBeVisible();
+  } finally {
+    await model.stop();
+  }
+});
+
 test('a person asks their agent, sees what it asked the leader, and deletes the conversation', async ({
   admin,
   api,
@@ -1029,6 +1088,8 @@ test('a person asks their agent, sees what it asked the leader, and deletes the 
     await expect(admin.getByRole('heading', { name: 'Answered' })).toBeVisible();
     // The leader's answer went back to the model as the call's result.
     expect(JSON.stringify(model.asked.at(-1)?.messages.at(-1))).toContain('tool_result');
+    // Asked from the Agent page, the message carries no page.
+    expect(JSON.stringify(model.asked.at(-1)?.messages[0])).not.toContain('I am on this page');
 
     await admin.getByRole('button', { name: 'Delete conversation' }).click();
     await admin

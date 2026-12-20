@@ -75,6 +75,7 @@
   import Help from './Help.svelte';
   import Panel from './Panel.svelte';
   import Field from './Field.svelte';
+  import UrlField from './UrlField.svelte';
   import UnitInput from './UnitInput.svelte';
   import LeaderSecretField from './LeaderSecretField.svelte';
   import Toggle from './Toggle.svelte';
@@ -118,7 +119,10 @@
   const missing = $derived(
     enabled ? missingForAgents({ endpoint, model, keyHeld: apiKey !== '' || keyKept }) : [],
   );
-  const savable = $derived(form.isDirty && !busy.on && missing.length === 0);
+  let endpointError = $state('');
+  const savable = $derived(
+    form.isDirty && !busy.on && endpointError === '' && missing.length === 0,
+  );
 
   /** The form as a save sends it: an empty key keeps the stored one. */
   const sent = () => ({
@@ -180,13 +184,16 @@
             {#each PROVIDERS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
           </select>
         </Field>
-        <Field required label="Endpoint URL">
-          <input
-            bind:value={endpoint}
-            placeholder={provider === 'openai-compatible' ? 'https://models.example.com' : ''}
-            class="mono"
-          />
-        </Field>
+        <UrlField
+          required
+          label="Endpoint URL"
+          bind:value={endpoint}
+          rule="issuer"
+          bind:problem={endpointError}
+          sends
+          mono
+          placeholder={provider === 'openai-compatible' ? 'https://models.example.com' : ''}
+        />
         <Field required label="Model">
           {#snippet help()}
             The model's name as the provider gives it.

@@ -28,7 +28,7 @@ use crate::leader::agent::{self, Answer, ApiCall, Ended, Host};
 use crate::leader::blocking;
 use crate::leader::docs::snippet;
 use crate::leader::envelope::Envelope;
-use crate::leader::model::{self, Effort, Fresh, Said, Settings, Turn};
+use crate::leader::model::{self, Effort, Fresh, Page, Said, Settings, Turn};
 use crate::leader::store::{Actor, ConversationRecord, StoreError};
 
 use crate::leader::api::accounts::store_call;
@@ -118,6 +118,9 @@ pub(crate) struct Message {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<Effort>,
+    /// Where the person was when they said it.
+    #[serde(default)]
+    pub page: Option<Page>,
 }
 
 /// `POST /api/agent/conversations/:id/context`: whether the model's reading begins again from a summary of the
@@ -130,8 +133,8 @@ pub(crate) struct Restart {
 
 /// What a run does.
 enum Job {
-    /// Answer the person's message.
-    Message(String),
+    /// Answer what the person said.
+    Message(Vec<Said>),
     /// Begin the model's reading of the conversation again, from a summary of it or from nothing.
     Fresh { summarize: bool },
 }
@@ -144,6 +147,16 @@ struct Picked {
 }
 
 impl Message {
+    /// Returns `message` as the person's turn says it: the page they were on, then what they said.
+    fn asked(&self, message: String) -> Vec<Said> {
+        self.page
+            .iter()
+            .cloned()
+            .map(Said::Page)
+            .chain([Said::Text(message)])
+            .collect()
+    }
+
     fn picked(&self) -> Picked {
         Picked {
             model: self
@@ -268,7 +281,7 @@ pub(crate) async fn start(
     if let Err(response) = store_call(move || store.create_conversation(&kept)).await {
         return *response;
     }
-    let job = Job::Message(message);
+    let job = Job::Message(request.asked(message));
     if let Err(refused) = begin(&auth, &actor, &headers, &conversation.id, job, request.picked(), any).await {
         return *refused;
     }
@@ -294,7 +307,7 @@ pub(crate) async fn add_message(
     if let Err(refused) = owned(&auth, &actor, &id).await {
         return *refused;
     }
-    let job = Job::Message(message);
+    let job = Job::Message(request.asked(message));
     if let Err(refused) = begin(&auth, &actor, &headers, &id, job, request.picked(), any).await {
         return *refused;
     }
@@ -429,19 +442,10 @@ async fn end(slot: &Slot, turn: impl Future<Output = Result<Ended, String>>) {
     }
 }
 
-async fn turn(host: &Turned, turns: Vec<Turn>, message: String) -> Result<Ended, String> {
+async fn turn(host: &Turned, turns: Vec<Turn>, said: Vec<Said>) -> Result<Ended, String> {
     let (model, asking) = client(host, &turns).await?;
     let system = agent::system_prompt(CATALOG);
-    agent::run(
-        model.as_ref(),
-        host,
-        CATALOG,
-        &system,
-        turns,
-        vec![Said::Text(message)],
-        &asking,
-    )
-    .await
+    agent::run(model.as_ref(), host, CATALOG, &system, turns, said, &asking).await
 }
 
 /// A fresh start kept after `turns`: a summary of them the model writes, or nothing.
@@ -845,6 +849,7 @@ fn items(stored: &str) -> Vec<Value> {
             .into_iter()
             .map(|s| match s {
                 Said::Text(text) => json!({"kind": "message", "text": text}),
+                Said::Page(page) => json!({"kind": "page", "trail": page.trail}),
                 Said::Result {
                     call_id,
                     output,
@@ -997,6 +1002,29 @@ mod tests {
         let run = hold(&slot);
         assert_eq!(run.as_ref().unwrap().error.as_deref(), Some("the endpoint failed"));
         assert!(!run.as_ref().unwrap().running);
+    }
+
+    #[test]
+    fn a_message_says_the_page_it_was_sent_from_first_and_the_page_is_shown_by_its_trail() {
+        let message: Message = serde_json::from_value(json!({
+            "message": "Why is this failing?",
+            "page": {"trail": ["Build", "Destinations"], "hash": "#/build/destinations", "area": "g1", "branch": "fix"},
+        }))
+        .unwrap();
+        let said = message.asked("Why is this failing?".to_string());
+        assert!(
+            matches!(&said[..], [Said::Page(page), Said::Text(text)] if page.area == "g1" && text == "Why is this failing?")
+        );
+        let stored = serde_json::to_string(&Turn::Asked(said)).unwrap();
+        assert_eq!(
+            items(&stored),
+            [
+                json!({"kind": "page", "trail": ["Build", "Destinations"]}),
+                json!({"kind": "message", "text": "Why is this failing?"}),
+            ]
+        );
+        let unplaced: Message = serde_json::from_value(json!({"message": "Hi"})).unwrap();
+        assert_eq!(unplaced.asked("Hi".to_string()), [Said::Text("Hi".to_string())]);
     }
 
     /// A search answers with its newest hits and how many there are, and `skip` reads the ones before them.

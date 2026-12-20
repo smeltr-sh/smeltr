@@ -2230,6 +2230,21 @@ fn check(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[
     publish(engine, w, run, transport, made, want);
 }
 
+/// Runs `each` for every file of `files`, on one thread for each hardware thread, since making a file's records is most
+/// of the work of putting it.
+pub(crate) fn every_file(files: std::ops::Range<u64>, each: impl Fn(u64) + Sync) {
+    let cpus = every_cpu();
+    std::thread::scope(|scope| {
+        for writer in 0..cpus.len() {
+            let (cpus, each, files) = (&cpus, &each, files.clone());
+            scope.spawn(move || {
+                set_affinity(0, cpus);
+                files.skip(writer).step_by(cpus.len()).for_each(each);
+            });
+        }
+    });
+}
+
 /// How many documents the pipeline of `w` makes of records `from..from + n`, counted on one thread for each hardware
 /// thread, since making each record is most of the work.
 pub(crate) fn kept(w: &Workload, from: u64, n: u64) -> u64 {
@@ -3343,27 +3358,15 @@ mod announced {
         fn fill(&self, rows: u64) {
             let mut filled = self.filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let (from, files) = (*filled, rows.div_ceil(FILE_ROWS));
-            // On one thread for each hardware thread, since making and compressing the records is most of the work.
-            let cpus = every_cpu();
-            let writers = cpus.len() as u64;
-            std::thread::scope(|scope| {
-                for writer in 0..writers {
-                    let cpus = &cpus;
-                    scope.spawn(move || {
-                        set_affinity(0, cpus);
-                        let every = usize::try_from(writers).expect("a count of threads fits");
-                        for f in (from + writer..files).step_by(every) {
-                            crate::enough_disk("filling bench-in");
-                            let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
-                                .map(|i| (self.records.line)(i) + "\n")
-                                .collect();
-                            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                            std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-                            let url = format!("{}/{BUCKET}/{}", self.url, key(f));
-                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("SeaweedFS takes the corpus");
-                        }
-                    });
-                }
+            every_file(from..files, |f| {
+                crate::enough_disk("filling bench-in");
+                let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
+                    .map(|i| (self.records.line)(i) + "\n")
+                    .collect();
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
+                let url = format!("{}/{BUCKET}/{}", self.url, key(f));
+                stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("SeaweedFS takes the corpus");
             });
             *filled = files.max(from);
         }
@@ -3782,6 +3785,16 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file of a range is put once, whichever thread takes it.
+    #[test]
+    fn every_file_puts_each_file_once() {
+        let put = std::sync::Mutex::new(Vec::new());
+        every_file(3..103, |f| put.lock().unwrap().push(f));
+        let mut put = put.into_inner().unwrap();
+        put.sort_unstable();
+        assert_eq!(put, (3..103).collect::<Vec<_>>(), "a file was not put once");
+    }
 
     /// Logstash's heap is half its container's memory, and no more than the 8 GB Elastic advises; NiFi's is half its
     /// container's memory.
