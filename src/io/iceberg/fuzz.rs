@@ -142,6 +142,8 @@ const COVERED: &[&str] = &[
     "table row group size",
     "table target file size",
     "table bloom filter",
+    "table bloom filter ndv",
+    "table bloom filter max bytes",
     "table metrics none",
     "table metrics counts",
     "table metrics truncate",
@@ -1495,12 +1497,14 @@ fn metrics_as_asked(
 
 /// The table the fake holds, read back from it and from `store`, against the rows taken.
 /// Err when the data file `bytes` is not written as the table's `write.*` properties ask: its codec, where this writer
-/// has it, and a bloom filter on each column that asks for one.
+/// has it, and a bloom filter on each column that asks for one, no larger than its sizing properties allow.
 fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Result<(), String> {
     use ::parquet::basic::Compression as Codec;
+    use ::parquet::bloom_filter::Sbbf;
     use ::parquet::file::metadata::ParquetMetaDataReader;
+    let file = tokio_util::bytes::Bytes::copy_from_slice(bytes);
     let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(&tokio_util::bytes::Bytes::copy_from_slice(bytes))
+        .parse_and_finish(&file)
         .map_err(|e| format!("its footer does not read: {e}"))?;
     let codec = properties.get("write.parquet.compression-codec").map(String::as_str);
     for group in metadata.row_groups() {
@@ -1523,6 +1527,22 @@ fn written_as_asked(bytes: &[u8], properties: &BTreeMap<String, String>) -> Resu
             let bloom = format!("write.parquet.bloom-filter-enabled.column.{path}");
             if properties.get(&bloom).is_some_and(|v| v == "true") && column.bloom_filter_offset().is_none() {
                 return Err(format!("{path} has no bloom filter, and the table asks one"));
+            }
+            let filter = Sbbf::read_from_column_chunk(column, &file).map_err(|e| format!("{path}'s filter: {e}"))?;
+            if let Some(filter) = filter {
+                let property = |key: &str| properties.get(&format!("write.parquet.{key}"));
+                let fpp = property(&format!("bloom-filter-fpp.column.{path}")).map_or(0.01, |v| v.parse().unwrap());
+                let max_bytes: usize = property("bloom-filter-max-bytes").map_or(1 << 20, |v| v.parse().unwrap());
+                let ndv_bytes = property(&format!("bloom-filter-ndv.column.{path}"))
+                    .map(|v| Sbbf::new_with_ndv_fpp(v.parse().unwrap(), fpp).unwrap().num_blocks() * 32);
+                // Parquet writes no filter under 32 bytes, so a smaller limit still allows 32.
+                let most = ndv_bytes.unwrap_or(usize::MAX).min(max_bytes).max(32);
+                let bytes = filter.num_blocks() * 32;
+                if bytes > most {
+                    return Err(format!(
+                        "{path}'s filter is {bytes} bytes, and the table asks at most {most}"
+                    ));
+                }
             }
         }
     }
@@ -2278,6 +2298,14 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 set(&format!("parquet.bloom-filter-enabled.column.{column}"), "true");
                 if rng.chance(2) {
                     set(&format!("parquet.bloom-filter-fpp.column.{column}"), "0.05");
+                }
+                if rng.chance(2) {
+                    set(&format!("parquet.bloom-filter-ndv.column.{column}"), "10");
+                    reached.push("table bloom filter ndv".into());
+                }
+                if rng.chance(2) {
+                    set("parquet.bloom-filter-max-bytes", rng.pick(&["64", "100", "4096"]));
+                    reached.push("table bloom filter max bytes".into());
                 }
                 reached.push("table bloom filter".into());
             }
