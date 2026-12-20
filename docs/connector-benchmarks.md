@@ -30,7 +30,7 @@ flowchart LR
   runs as on a c8i of one core (c8i, an AWS instance type with 2 GiB of memory for each vCPU): all of its threads on
   both hardware threads of the first core, one transform thread for each (`SMELTR_WORKER_THREAD_LIMIT`), and 2 GiB of
   memory for each (`SMELTR_WORKER_MEMORY`). The harness and every container share the remaining cores.
-  `CONNECTOR_THREADS=2,4,8` gives the worker that many hardware threads, and each count must be a multiple of the
+  `BENCH_THREADS=2,4,8` gives the worker that many hardware threads, and each count must be a multiple of the
   hardware threads in a core.
 - **A source row** seeds its service before the worker starts, then reads it into a sink on this host. Object
   sources read files of 5,000 lines. The Kafka source reads the end of one topic that all its rows share; the topic
@@ -56,9 +56,10 @@ flowchart LR
   source's input is sized from the speed of the row before it, and a row whose input runs out before its clock stops
   runs again on a larger input. A destination that writes files is timed from one commit to a later commit, not in
   slices, so each timed span covers whole file intervals.
-- **Order.** Each row runs at each thread count, then again in the opposite order. A host that slows as it warms
-  costs each thread count the same. `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs
-  each row on each link in every round.
+- **Order.** Each of `BENCH_ROUNDS` rounds, two by default, runs each row at each thread count, and every other round
+  runs the thread counts in the opposite order. A host that slows as it warms costs each thread count the same.
+  `CONNECTOR_LINK` picks the link: `bare` (unset), `shaped`, or `both`, which runs each row on each link at each thread
+  count, each round starting from the other link.
 
 ## The link
 
@@ -78,7 +79,7 @@ rather than measuring a perfect network.
 - **rows/s and MB/s** are what the row moved between the end of its warm-up and its last record. MB counts the
   records' bytes as the harness sent or received them.
 - **records/thread-s** is the records moved for each second of each hardware thread the worker runs on; time the
-  worker spends waiting lowers it. **vs fewest threads** is that as a share of the mean, over both rounds, at the
+  worker spends waiting lowers it. **vs fewest threads** is that as a share of the mean, over every round, at the
   same connector's fewest threads on the same link.
 - **Service cores** is the CPU seconds the service's containers used for each second of the row, so 2.0 means two
   cores busy. It counts every process they ran, including those that ended during the row.
@@ -96,7 +97,7 @@ rather than measuring a perfect network.
 
 ## Scaling
 
-With more than one count in `CONNECTOR_THREADS`, a row fails when its **vs fewest threads** is more than 20% from 100%.
+With more than one count in `BENCH_THREADS`, a row fails when its **vs fewest threads** is more than 20% from 100%.
 A worker that scales moves the same number of records for each second of each hardware thread, within 20%, at any thread
 count. The check stops at the first count at which the peer or the harness's cores saturate, because from there the
 service or the harness sets the speed. `just connector-scaling` runs 2, 4, 8 and 16 threads, one to eight cores.

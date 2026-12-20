@@ -175,7 +175,9 @@ pub fn collect<'a>(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs(),
-        settings: std::env::vars().filter(|(k, _)| k.starts_with("ENGINE")).collect(),
+        settings: (std::env::vars())
+            .filter(|(k, _)| k.starts_with("ENGINE") || k.starts_with("BENCH"))
+            .collect(),
         threads_per_core: threads_per_core(),
         engine_host: engine_host.clone(),
         harness_host: harness_host.clone(),
@@ -188,7 +190,7 @@ pub fn collect<'a>(
             .collect(),
         ceilings: by_pipeline(cases, ceilings),
         pipelines: pipelines(cases),
-        rows: rows(engines, cases, timed, refused, threads_per_core(), |w, t, e| {
+        rows: rows(engines, cases, timed, refused, |w, t, e| {
             published(&published_dir(w, t, e))
         }),
     }
@@ -227,7 +229,6 @@ fn rows<'a>(
     cases: &[Case],
     timed: &'a [(Case, Engine, usize, Result<Measured, String>)],
     refused: &'a [(Case, Engine, String)],
-    threads_per_core: usize,
     published: impl Fn(&Workload, Transport, Engine) -> BTreeMap<String, String>,
 ) -> Vec<Row<'a>> {
     let mut out = Vec::new();
@@ -242,7 +243,7 @@ fn rows<'a>(
                     (mine.iter().filter(move |r| r.2 == n))
                         .enumerate()
                         .map(move |(round, r)| Run {
-                            threads: n * threads_per_core,
+                            threads: n,
                             round,
                             timed: r.3.as_ref().ok().map(Timed::from),
                             failed: r.3.as_ref().err().map(String::as_str),
@@ -368,14 +369,14 @@ mod tests {
         let w = &WORKLOADS[0];
         let t = TRANSPORTS[0];
         let e = Engine::Smeltr;
-        // Two rounds over 1 and 2 cores, the second round running the counts the other way.
+        // Two rounds over 2 and 4 threads, the second round running the counts the other way.
         let ran = vec![
-            ((w, t), e, 1, Ok(timed(10.0))),
-            ((w, t), e, 2, Ok(timed(20.0))),
-            ((w, t), e, 2, Err("the broker died".to_string())),
-            ((w, t), e, 1, Ok(timed(11.0))),
+            ((w, t), e, 2, Ok(timed(10.0))),
+            ((w, t), e, 4, Ok(timed(20.0))),
+            ((w, t), e, 4, Err("the broker died".to_string())),
+            ((w, t), e, 2, Ok(timed(11.0))),
         ];
-        let rows = rows(&[e], &[(w, t)], &ran, &[], 2, |_, _, _| BTreeMap::new());
+        let rows = rows(&[e], &[(w, t)], &ran, &[], |_, _, _| BTreeMap::new());
         let runs: Vec<_> = (rows[0].runs.iter())
             .map(|r| {
                 (
@@ -404,7 +405,7 @@ mod tests {
         let t = TRANSPORTS[0];
         let refused = vec![((w, t), Engine::Vector, "3 documents, want 4".to_string())];
         let stale = |_: &Workload, _, _| BTreeMap::from([("vector.json".to_string(), "{}".to_string())]);
-        let rows = rows(&[Engine::Vector], &[(w, t)], &[], &refused, 1, stale);
+        let rows = rows(&[Engine::Vector], &[(w, t)], &[], &refused, stale);
         assert_eq!(rows[0].check_failed, Some("3 documents, want 4"));
         assert!(rows[0].runs.is_empty());
         assert!(
