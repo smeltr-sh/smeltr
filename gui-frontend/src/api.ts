@@ -828,11 +828,12 @@ export type DestinationSettings =
       } & OtherKeys &
       TableChanges);
 
-/** Whether a table destination creates its missing table, and adds the record's new fields to it as columns. Absent
- * is on: the config names one only to turn it off. */
+/** Whether a table destination creates its missing table, adds the record's new fields to it as columns, and
+ * maintains it after each commit. Absent is on: the config names one only to turn it off. */
 export interface TableChanges {
   autoCreate?: boolean;
   evolveSchema?: boolean;
+  maintainTable?: boolean;
 }
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open

@@ -14,9 +14,10 @@ use crate::fuzz::{Coverage, Rng};
 pub(crate) type Pool = &'static [(&'static str, bool)];
 
 /// A table destination's switches (`TableChangesDto`), each of which takes either value.
-pub(crate) const TABLE_CHANGES: [(&str, Pool); 2] = [
+pub(crate) const TABLE_CHANGES: [(&str, Pool); 3] = [
     ("autoCreate", &[("true", false), ("false", false)]),
     ("evolveSchema", &[("true", false), ("false", false)]),
+    ("maintainTable", &[("true", false), ("false", false)]),
 ];
 
 pub(crate) fn parse(json: &str) -> Value {

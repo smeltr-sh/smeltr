@@ -616,7 +616,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 25] = [
+const OPTIONS: [&str; 26] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -642,6 +642,7 @@ const OPTIONS: [&str; 25] = [
     "fileIntervalSecs",
     "autoCreate",
     "evolveSchema",
+    "maintainTable",
 ];
 
 /// The options `case` sets.
@@ -684,7 +685,12 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
 fn known_delta_configs_get_the_verdict_their_check_gives() {
     // Every field the rules refuse at, which is every option but those no value of the right type breaks.
     let refusals = (OPTIONS.iter())
-        .filter(|o| !matches!(**o, "unityCatalog" | "compression" | "autoCreate" | "evolveSchema"))
+        .filter(|o| {
+            !matches!(
+                **o,
+                "unityCatalog" | "compression" | "autoCreate" | "evolveSchema" | "maintainTable"
+            )
+        })
         .map(|o| format!("refused at {o}"));
     let verdicts = [
         "accepted with location",

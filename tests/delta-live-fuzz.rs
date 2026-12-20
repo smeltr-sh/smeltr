@@ -291,6 +291,8 @@ struct Case {
     in_commit_timestamps: bool,
     /// Whether the writers may add columns. The table they create needs none.
     evolve_schema: bool,
+    /// Whether the writers may clean the table's log.
+    maintain_table: bool,
     writers: Vec<Vec<Batch>>,
     /// Each row's partition values by its id, in `partition_by`'s order.
     rows: BTreeMap<i64, Vec<Option<String>>>,
@@ -482,6 +484,12 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     } else {
         "evolve schema off"
     });
+    let maintain_table = rng.chance(2);
+    coverage.reach(if maintain_table {
+        "table maintenance on"
+    } else {
+        "table maintenance off"
+    });
     Case {
         fields,
         partition_by,
@@ -493,6 +501,7 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         identity,
         in_commit_timestamps,
         evolve_schema,
+        maintain_table,
         writers,
         rows,
     }
@@ -548,6 +557,8 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
                 "no in-commit timestamps",
                 "evolve schema on",
                 "evolve schema off",
+                "table maintenance on",
+                "table maintenance off",
                 "writers 1",
                 "writers 2",
                 "then Nothing",
@@ -642,6 +653,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
             // Opened first with auto-create off, which the missing table refuses.
             auto_create: false,
             evolve_schema: case.evolve_schema,
+            maintain_table: case.maintain_table,
         },
     };
     let mut secrets = HeldSecrets::default();

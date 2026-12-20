@@ -144,6 +144,7 @@ const COVERED: &[&str] = &[
     "table bloom filter",
     "table gc off",
     "snapshots expired",
+    "table maintenance off",
     "table bloom filter ndv",
     "table bloom filter max bytes",
     "table metrics none",
@@ -1995,6 +1996,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         changes: TableChanges {
             auto_create: seed % 7 != 3,
             evolve_schema: seed % 6 != 2 && !(each && seed.is_multiple_of(3)),
+            // The seed turns it off for some tables that set a short retention below; such a table must keep every
+            // snapshot.
+            maintain_table: seed % 10 != 6,
         },
     };
     let mut d = DestinationConfig {
@@ -2593,6 +2597,15 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    if !config.changes.maintain_table {
+        let fake = fake.lock();
+        let table = fake.table.as_ref().ok_or("no table was made")?;
+        // Each snapshot added took the next sequence number.
+        if table.snapshots.len() != usize::try_from(table.last_sequence_number).map_err(|e| e.to_string())? {
+            return Err("snapshots were expired, and the destination may not maintain the table".into());
+        }
+        reached.push("table maintenance off".into());
+    }
     let last = fake.lock().table.as_ref().map(|t| t.last_column_id);
     if mapped_at.is_some_and(|at| last > Some(at)) {
         reached.push("name mapping took a column".into());

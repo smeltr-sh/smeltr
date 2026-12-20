@@ -237,6 +237,7 @@ const COVERED: &[&str] = &[
     "restart",
     "checkpoint checked",
     "log cleaned",
+    "table maintenance off",
 ];
 
 thread_local! {
@@ -1567,6 +1568,7 @@ fn run(seed: u64) -> Result<(), String> {
     let changes = TableChanges {
         auto_create: !apart.chance(5),
         evolve_schema: !apart.chance(5),
+        maintain_table: !apart.chance(5),
     };
     if !changes.auto_create {
         reach("auto-create off");
@@ -2456,8 +2458,10 @@ impl Run {
     fn other_checkpoint(&mut self) -> Result<(), String> {
         let snapshot = self.load()?;
         // A checkpoint the table's properties keep from being written is no concern here: the log reads without it.
+        // That checkpoint cleans no log, so a log cleaned is this writer's doing, and `finish` can tell whether it may
+        // have been.
         reach("other checkpoint");
-        let _ = checkpoint::write(&self.log, &snapshot);
+        let _ = checkpoint::write(&self.log, &snapshot, false);
         Ok(())
     }
 
@@ -2843,8 +2847,11 @@ impl Run {
             held += matches!(Name::of(&e.name), Name::Commit(_)) as i64;
             true
         })?;
-        if held <= latest {
-            reach("log cleaned");
+        match (held <= latest, self.changes.maintain_table) {
+            (true, false) => return Err("the log was cleaned, and the destination may not maintain the table".into()),
+            (true, true) => reach("log cleaned"),
+            (false, false) => reach("table maintenance off"),
+            (false, true) => {}
         }
         let snapshot = self.load()?;
         if snapshot.version != latest {

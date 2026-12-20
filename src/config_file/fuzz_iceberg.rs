@@ -724,7 +724,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Iceberg destination, by its name in the file.
-const OPTIONS: [&str; 29] = [
+const OPTIONS: [&str; 30] = [
     "catalog",
     "warehouse",
     "namespace",
@@ -754,6 +754,7 @@ const OPTIONS: [&str; 29] = [
     "fileIntervalSecs",
     "autoCreate",
     "evolveSchema",
+    "maintainTable",
 ];
 
 /// How the accepted or refused destination signs in to its catalog, by the fields it names.
@@ -797,7 +798,7 @@ fn run(seeds: std::ops::Range<u64>, generate: fn(&mut Rng) -> Case, expected: Ve
 fn known_iceberg_configs_get_the_verdict_their_check_gives() {
     // Every field the rules refuse at, which is every option but those every value of the right type is one of.
     let refusals = (OPTIONS.iter())
-        .filter(|o| !matches!(**o, "compression" | "autoCreate" | "evolveSchema"))
+        .filter(|o| !matches!(**o, "compression" | "autoCreate" | "evolveSchema" | "maintainTable"))
         .map(|o| format!("refused at {o}"));
     let verdicts = ["none", "bearer", "client credentials", "aws"]
         .into_iter()
