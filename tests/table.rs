@@ -53,8 +53,8 @@ pub(crate) fn of_fewest(runs: &[Run], subject: &Subject, m: &Measured) -> f64 {
 }
 
 /// Returns smeltr's rows that have more threads than the same subject's fewest and whose records per thread-second
-/// differ by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless the peer or the harness's
-/// cores saturated at the row's thread count or at a lower one. Another engine's rows show their scaling in the table
+/// differ by more than `SCALING_WITHIN` from the subject's at its fewest threads, unless, at the row's thread count or a
+/// lower one, the peer or the harness's cores saturated or the row was harness-bound. Another engine's rows show their scaling in the table
 /// and fail nothing: this project can change smeltr, not them.
 pub(crate) fn unscaled(runs: &[Run]) -> Vec<String> {
     (runs.iter())
@@ -65,7 +65,12 @@ pub(crate) fn unscaled(runs: &[Run]) -> Vec<String> {
             }
             let share = of_fewest(runs, &r.subject, m);
             let above = measured(runs, &r.subject).any(|o| o.threads < m.threads);
-            let outside = measured(runs, &r.subject).any(|o| o.threads <= m.threads && o.outside());
+            let harness = |o: &Measured| {
+                r.subject
+                    .ceiling
+                    .is_some_and(|c| o.rows_per_sec() / c > engines::HEADROOM)
+            };
+            let outside = measured(runs, &r.subject).any(|o| o.threads <= m.threads && (o.outside() || harness(o)));
             (above && (share - 1.0).abs() > SCALING_WITHIN && !outside).then(|| {
                 format!(
                     "{} {}: {} threads give {:.0}% of the records per thread-second of its fewest threads",
@@ -217,6 +222,21 @@ mod tests {
             run("b shaped", Ended::Skipped),
             run("c", Ended::Measured(at(1, 1_000_000, 0.0))),
             run("c", Ended::Measured(at(1, 2_000_000, 0.0))),
+            // A row past `HEADROOM` of the harness's ceiling is harness-bound, and fails nothing.
+            Run {
+                subject: Subject {
+                    ceiling: Some(100_000.0),
+                    ..subject("e")
+                },
+                ..run("e", Ended::Measured(at(1, 500_000, 0.0)))
+            },
+            Run {
+                subject: Subject {
+                    ceiling: Some(100_000.0),
+                    ..subject("e")
+                },
+                ..run("e", Ended::Measured(at(4, 900_000, 0.0)))
+            },
             // Another engine that does not scale fails nothing.
             Run {
                 subject: Subject {
