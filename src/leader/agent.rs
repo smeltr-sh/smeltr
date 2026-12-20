@@ -901,6 +901,7 @@ mod tests {
         assert!(system_prompt(CATALOG).contains("You cannot upload a file."));
         assert!(!allowed(CATALOG, "POST", "/api/areas/west/lookups/upload"));
         assert!(!allowed(CATALOG, "POST", "/api/areas/west/imports"));
+        assert!(!allowed(CATALOG, "POST", "/api/areas/west/preview/imports"));
     }
 
     #[tokio::test]
