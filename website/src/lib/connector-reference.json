@@ -7487,7 +7487,7 @@
             "type": "bool",
             "default": true,
             "examples": [false],
-            "what": "Whether the destination deletes the log entries older than `delta.logRetentionDuration` when it writes a checkpoint. It writes checkpoints either way. Turn it off when another tool maintains the table."
+            "what": "Whether the destination deletes the log entries older than `delta.logRetentionDuration` when it writes a checkpoint, and removes the table's orphan files once a day. It writes checkpoints either way. Turn it off when another tool maintains the table."
           },
           {
             "name": "accessKeyId",

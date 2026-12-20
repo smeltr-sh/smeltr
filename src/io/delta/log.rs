@@ -80,6 +80,10 @@ impl Log {
         self.objects.stall_after
     }
 
+    pub(crate) fn objects(&self) -> &Objects {
+        &self.objects
+    }
+
     /// A grant of nothing yet on the destination's account, for what reading or writing the log holds.
     pub(crate) fn grant(&self) -> MemoryGrant {
         self.objects.memory.grant()

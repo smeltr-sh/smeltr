@@ -42,7 +42,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, TableChanges, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, NOT_CREATED, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, not_evolved, read,
-    url_encode,
+    sweep_due, url_encode,
 };
 use crate::io::vended::vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -670,6 +670,13 @@ impl DeltaCommitter {
             return Ok(());
         }
         let written = checkpoint::write(&self.log, &self.snapshot, self.changes.maintain_table)?;
+        // The checkpoint holds every file the table keeps, so orphan-file removal reads it, once a day.
+        if self.changes.maintain_table
+            && sweep_due(&self.root.uri(""))
+            && let Err(why) = checkpoint::sweep(&self.log, &self.root, &written, &self.snapshot.metadata)
+        {
+            tracing::warn!(name: "orphan_files_left", target: "destinations", destination = self.log.subject(), error = %why, "the table's orphan files could not all be removed: the next checkpoint after a day has passed tries again");
+        }
         self.snapshot.checkpointed(written);
         Ok(())
     }
@@ -3042,6 +3049,53 @@ mod tests {
             .filter(|n| n.contains(".checkpoint."))
             .collect();
         assert_eq!(written, ["00000000000000000003.checkpoint.parquet"]);
+    }
+
+    #[test]
+    fn a_maintained_checkpoint_removes_orphan_files_once_a_day_and_an_unmaintained_one_none() {
+        let record = st(&[("a", DataType::Str)]);
+        let orphans = |maintain_table: bool| {
+            let table = Table::new();
+            let mut meta = table.open(&record, &[]).unwrap().snapshot.metadata.clone();
+            meta.configuration.insert("delta.checkpointInterval".into(), "2".into());
+            // No retention, so a file put before the checkpoint is old enough to go.
+            (meta.configuration).insert("delta.deletedFileRetentionDuration".into(), "interval 0 seconds".into());
+            table.put(1, &[json!({"metaData": meta})]);
+            let changes = TableChanges {
+                maintain_table,
+                ..TableChanges::ALL
+            };
+            let mut committer = table
+                .open_changing(&record, &[], &OtherKeys::default(), changes)
+                .unwrap();
+            let put = |key: &str| {
+                let path = Path::from(key);
+                table
+                    .runtime
+                    .block_on(table.store.inner.put(&path, vec![0].into()))
+                    .unwrap();
+            };
+            let left = |key: &str| table.runtime.block_on(table.store.inner.head(&Path::from(key))).is_ok();
+            put("tbl/first.parquet");
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            put("tbl/second.parquet");
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            committer.commit(&[file(&committer, &[], &[], None)]).unwrap();
+            let checkpoints = [
+                "00000000000000000002.checkpoint.parquet",
+                "00000000000000000004.checkpoint.parquet",
+            ];
+            assert!(checkpoints.iter().all(|c| table.names().contains(&c.to_string())));
+            (left("tbl/first.parquet"), left("tbl/second.parquet"))
+        };
+
+        // The unmaintained table goes first: the maintained one's sweep marks the location swept for the day.
+        assert_eq!(orphans(false), (true, true));
+        assert_eq!(
+            orphans(true),
+            (false, true),
+            "the second checkpoint comes within the day"
+        );
     }
 
     #[test]

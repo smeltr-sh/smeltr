@@ -692,8 +692,8 @@ pub struct TableChanges {
     pub auto_create: bool,
     /// Whether the destination adds a column for each field of the record that the table lacks.
     pub evolve_schema: bool,
-    /// Whether the destination expires what the table no longer needs after a commit: an Iceberg table's old
-    /// snapshots, a Delta table's old log entries.
+    /// Whether the destination removes what the table no longer needs: an Iceberg table's old snapshots, a Delta
+    /// table's old log entries, and either table's orphan files.
     pub maintain_table: bool,
 }
 

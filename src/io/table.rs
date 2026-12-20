@@ -12,7 +12,7 @@ use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -123,19 +123,19 @@ pub(crate) fn sweep_due(location: &str) -> bool {
     due
 }
 
-/// Deletes every object under `places` that `reachable` does not hold and that was last written before `before`, and
+/// Deletes every object under `places` for which `keep` is false and that was last written before `before`, and
 /// returns how many it deleted. A newer file may belong to a commit still being made.
 pub(crate) fn sweep(
     objects: &Objects,
     places: &[Path],
-    reachable: &HashSet<Path>,
+    keep: impl Fn(&Path) -> bool,
     before: SystemTime,
 ) -> Result<usize, String> {
     let mut deleted = 0;
     let mut failed = None;
     for place in places {
         objects.list(place, None, |meta| {
-            if SystemTime::from(meta.last_modified) >= before || reachable.contains(&meta.location) {
+            if SystemTime::from(meta.last_modified) >= before || keep(&meta.location) {
                 return true;
             }
             match objects.delete(&meta.location) {
@@ -568,14 +568,14 @@ mod tests {
         for key in &keys {
             runtime.block_on(objects.store.put(key, vec![0].into())).unwrap();
         }
-        let reachable = HashSet::from([keys[0].clone()]);
+        let reachable = std::collections::HashSet::from([keys[0].clone()]);
         // `t/database` is under `t`, not `t/data`, and a place under another is listed again harmlessly.
         let places = ["t/data", "t"].map(Path::from);
         assert_eq!(
             sweep(
                 &objects,
                 &places,
-                &reachable,
+                |p| reachable.contains(p),
                 SystemTime::now() - Duration::from_secs(60)
             ),
             Ok(0)
@@ -584,7 +584,7 @@ mod tests {
             sweep(
                 &objects,
                 &places,
-                &reachable,
+                |p| reachable.contains(p),
                 SystemTime::now() + Duration::from_secs(1)
             ),
             Ok(3)
