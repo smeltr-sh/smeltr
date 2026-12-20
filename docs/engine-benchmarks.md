@@ -126,7 +126,7 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
 
 ## What a run runs
 
-- **Threads.** A row is measured in hardware threads, set by `ENGINE_THREADS`. The engine's container gets them as
+- **Threads.** A row is measured in hardware threads, set by `BENCH_THREADS`. The engine's container gets them as
   whole physical cores, the first ones, so the count is a multiple of a core's threads. The harness runs on the other
   cores, so it never shares a core with the engine. Published runs give the engine a host of its own, named by
   `ENGINE_DOCKER_HOST`, so the harness has every core of the other.
@@ -161,8 +161,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   or the whole run's if that is faster. A run that runs out again is invalid. A case whose last run ran out starts its
   next round sized that way. The S3 bucket starts with `ENGINE_ROWS` records, and a run that needs more fills the bucket
   to that number first.
-- **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
-  and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
+- **Order.** Each of `BENCH_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
+  and runs the thread counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.
 
 ## Differences that remain
