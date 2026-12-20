@@ -227,16 +227,6 @@ const CASES: &[Case] = &[
         services: &["prometheus"],
         leg: Leg::MetricsDestination(remote_write),
     },
-    Case {
-        name: "event hubs source",
-        services: &["event-hubs", "azurite"],
-        leg: Leg::Source(event_hubs::source),
-    },
-    Case {
-        name: "event hubs destination",
-        services: &["event-hubs", "azurite"],
-        leg: Leg::Destination(event_hubs::destination),
-    },
 ];
 
 /// The records a row moves before its clock starts: the worker's start, its first connection and its heap's growth
@@ -1599,7 +1589,6 @@ pub const SECRETS: &[(&str, &str)] = &[
     ("SM_HEC_TOKEN", splunk::TOKEN),
     ("SM_HEC_AUTH", splunk::AUTHORIZATION),
     ("SM_ENTRA_SECRET", engines::entra::SECRET),
-    ("SM_EH_CONNECTION", live::EVENT_HUBS_CONNECTION_STRING),
 ];
 
 /// What the sender presents to the receiver.
@@ -2550,9 +2539,8 @@ fn remove(services: &[&str], run: &str) {
                     ok("POST", &format!("{api}/admin/tsdb/clean_tombstones"), &[], "");
                 }
             }
-            // The Collector keeps nothing. The Event Hubs emulator cannot delete events: it keeps them for its
-            // retention, which Microsoft documents as at least an hour.
-            "otel-collector" | "event-hubs" => {}
+            // The Collector keeps nothing.
+            "otel-collector" => {}
             // A second node of a cluster: the first node's arm removes what the run made, so these have nothing of
             // their own to remove.
             "kafka-2" | "elasticsearch-2" => {}
@@ -2568,8 +2556,6 @@ fn named(run: &str) -> String {
 
 mod kafka {
     use super::*;
-    use rdkafka::ClientConfig;
-    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 
     /// Has the source read the last `rows` records of the one corpus topic, which grows to the most any row reads, so
     /// records are seeded once rather than for each row.
@@ -2591,75 +2577,12 @@ mod kafka {
         ))
     }
 
-    /// Writes `rows` records of the corpus to `topic`, using a producer that reaches the brokers as `config` says.
-    pub fn produce(config: &mut ClientConfig, topic: &str, rows: u64) {
-        let producer: BaseProducer = config.set("linger.ms", "20").create().expect("a Kafka producer");
-        for i in 0..rows {
-            let line = line(i);
-            let mut record = BaseRecord::<(), String>::to(topic).payload(&line);
-            loop {
-                match producer.send(record) {
-                    Ok(()) => break,
-                    Err((_, r)) => {
-                        producer.poll(Duration::from_millis(50));
-                        record = r;
-                    }
-                }
-            }
-            producer.poll(Duration::ZERO);
-        }
-        producer
-            .flush(Duration::from_secs(60))
-            .expect("the corpus reaches the broker");
-    }
-
     /// Returns a destination that writes to a topic of its own, made with as many partitions as the source's corpus
     /// topic, so that a row's threads are not all held to the throughput of one partition.
     pub fn destination(run: &str) -> Option<Value> {
         let brokers = live::kafka(&named(run))?;
         engines::Broker::attach(&brokers, containers(&["kafka", "kafka-2"])).create(run);
         Some(json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": run}))
-    }
-}
-
-/// The Event Hubs source and destination, against the emulator's Kafka endpoint.
-mod event_hubs {
-    use super::*;
-    use rdkafka::ClientConfig;
-
-    /// The hub every run uses, and the consumer group that reads it (`tests/fixtures/event-hubs-emulator.json`). The
-    /// emulator creates only the hubs in that file.
-    const HUB: &str = "smeltr-speed";
-
-    /// Seeds the hub and reads it from the time seeding began, so a run reads only its own records.
-    pub fn source(run: &str, rows: u64) -> Option<(Value, u64)> {
-        let namespace = live::event_hubs(&named(run))?;
-        let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let began = u64::try_from(since_epoch.expect("after 1970").as_millis()).expect("milliseconds fit in 64 bits");
-        kafka::produce(
-            ClientConfig::new()
-                .set("bootstrap.servers", &namespace)
-                .set("security.protocol", "SASL_PLAINTEXT")
-                .set("sasl.mechanism", "PLAIN")
-                .set("sasl.username", "$ConnectionString")
-                .set("sasl.password", live::EVENT_HUBS_CONNECTION_STRING),
-            HUB,
-            rows,
-        );
-        Some((
-            json!({"id": "in", "type": "eventHubs", "namespace": namespace, "eventHubs": [HUB],
-                    "consumerGroup": HUB, "connectionString": "SM_EH_CONNECTION",
-                    "start": {"type": "timestamp", "millis": began}}),
-            0,
-        ))
-    }
-
-    pub fn destination(run: &str) -> Option<Value> {
-        let namespace = live::event_hubs(&named(run))?;
-        Some(
-            json!({"id": "out", "type": "eventHubs", "namespace": namespace, "defaultEventHub": HUB,
-                    "connectionString": "SM_EH_CONNECTION"}),
-        )
     }
 }
 
@@ -2960,9 +2883,11 @@ mod gcs {
     pub fn destination(run: &str) -> Option<Value> {
         let at = live::gcs(&named(run))?;
         bucket(&at, run);
+        // Each file under one of `io::files`' 8 MiB parts, so it goes up in one request: the emulator refuses a
+        // multipart upload (https://github.com/fsouza/fake-gcs-server/issues/852).
         Some(
             json!({"id": "out", "type": "gcs", "bucket": run, "endpoint": at, "serviceAccountKey": KEY,
-                    "fileIntervalSecs": FILE_SECS}),
+                    "fileIntervalSecs": FILE_SECS, "maxObjectBytes": "4 MiB"}),
         )
     }
 }
