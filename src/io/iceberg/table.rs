@@ -35,7 +35,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
 use super::catalog::{Auth, Catalog, CommitFailure, Loaded, Requirement, Signer, StorageCredential, Update};
 use super::expiry::{Expiry, gc_enabled};
-use super::manifest::{self, Content, DataFileEntry, ManifestFile, Metrics, Status};
+use super::manifest::{self, DataFileEntry, ManifestFile, Metrics, Status};
 use super::metadata::{
     FIRST_PARTITION_ID, FORMAT_VERSION, MAIN, NestedField, PartitionField, PartitionSpec, Primitive,
     ROW_LINEAGE_VERSION, Schema, Snapshot, SnapshotRef, TableMetadata, Transform, Type,
@@ -923,7 +923,7 @@ impl Committer for IcebergCommitter {
                 self.lost.clear();
                 if self.maintain_table {
                     if let Err(why) = self.expire() {
-                        tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired, or their files deleted: the next commit tries the expiry again, and files left behind are for orphan-file removal");
+                        tracing::warn!(name: "snapshots_not_expired", target: "destinations", destination = %self.subject, table = %self.table, error = %why, "the table's snapshots could not all be expired: the next commit tries again");
                     }
                     if gc_enabled(&self.metadata)
                         && self.swept.due()
@@ -958,9 +958,8 @@ impl Committer for IcebergCommitter {
 }
 
 impl IcebergCommitter {
-    /// Removes the snapshots and refs the table's retention policy lets go, then, when the table's snapshots are all
-    /// on `main`'s line, deletes the files only they used. A table that has another ref keeps those files for orphan
-    /// removal. This is upkeep: when another writer commits first, it is left to the next commit.
+    /// Removes the snapshots and refs the table's retention policy lets go; the files only they used are left to
+    /// orphan-file removal. This is upkeep: when another writer commits first, it is left to the next commit.
     fn expire(&mut self) -> Result<(), String> {
         let now = now_millis();
         // Expire only when something was already past its age an hour ago, so snapshots that age out go in batches,
@@ -989,8 +988,8 @@ impl IcebergCommitter {
             Err(CommitFailure::Conflict) => return Ok(()),
             Err(CommitFailure::Unknown(why) | CommitFailure::Failed(why)) => return Err(why),
         };
-        let before = std::mem::replace(&mut self.metadata, committed.metadata);
-        (expiry.one_line).map_or(Ok(()), |oldest| self.delete_expired(&before, &expiry.snapshots, oldest))
+        self.metadata = committed.metadata;
+        Ok(())
     }
 
     /// Deletes the files under the table's places that were last written before `before` and that its metadata does
@@ -1047,46 +1046,6 @@ impl IcebergCommitter {
             }
         }
         Ok(reachable)
-    }
-
-    /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
-    /// all on one line (Deleting Files): each expired snapshot's manifest list, the files it removed, and the manifests
-    /// it listed that `oldest`, the oldest snapshot kept, does not list. `expired` is oldest first
-    /// (`Expiry::snapshots`).
-    fn delete_expired(&self, before: &TableMetadata, expired: &[i64], oldest: i64) -> Result<(), String> {
-        let list = |id: i64| -> Result<(String, Vec<ManifestFile>), String> {
-            let snapshot = (before.snapshots.iter().find(|s| s.snapshot_id == id))
-                .ok_or_else(|| format!("the table had no snapshot {id}"))?;
-            let mut held = self.objects.memory.grant();
-            let manifests = manifest::read_manifest_list(&self.get(&snapshot.manifest_list, &mut held)?)?;
-            Ok((snapshot.manifest_list.clone(), manifests))
-        };
-        let delete = |uri: &str| -> Result<(), String> {
-            (self.objects.delete(&self.location.key_of(uri)?)).map_err(|e| format!("deleting {uri}: {e}"))
-        };
-        let kept: HashSet<String> = list(oldest)?.1.into_iter().map(|m| m.manifest_path).collect();
-        // Each file goes as its entry is read, so memory holds one manifest's entries at a time, plus the paths of the
-        // manifests already deleted. A manifest that more than one expired snapshot lists is deleted once.
-        let mut deleted = HashSet::new();
-        for &id in expired {
-            let (manifest_list, manifests) = list(id)?;
-            for m in manifests {
-                // A file is removed by an entry of the manifest its snapshot wrote. A delete file is left to orphan
-                // removal: a Puffin file stays live while any of its deletion vectors is.
-                if m.added_snapshot_id == id && m.content == Content::Data && m.deleted_files_count != Some(0) {
-                    let mut held = self.objects.memory.grant();
-                    let entries = manifest::read_manifest(&self.get(&m.manifest_path, &mut held)?, &m)?;
-                    for e in entries.iter().filter(|e| e.status == Status::Deleted) {
-                        delete(&e.file_path)?;
-                    }
-                }
-                if !kept.contains(&m.manifest_path) && deleted.insert(m.manifest_path.clone()) {
-                    delete(&m.manifest_path)?;
-                }
-            }
-            delete(&manifest_list)?;
-        }
-        Ok(())
     }
 
     /// The committer of the table `metadata` describes, whose files are written with `schema`. Err when the table's
@@ -2384,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_expires_old_snapshots_and_deletes_what_only_they_used() {
+    fn a_commit_expires_old_snapshots_and_orphan_file_removal_deletes_what_only_they_used() {
         let fake = Arc::new(Mutex::new(Fake::default()));
         let url = serve(fake.clone());
         let store = Arc::new(InMemory::new());
@@ -2451,6 +2410,8 @@ mod tests {
         }
         committer.reload().unwrap();
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
+        // Orphan-file removal deletes what only the expired snapshots used.
+        committer.sweep(SystemTime::now() + Duration::from_secs(1)).unwrap();
 
         let table = fake.lock().table.clone().unwrap();
         let ids: Vec<i64> = table.snapshots.iter().map(|s| s.snapshot_id).collect();

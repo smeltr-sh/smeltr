@@ -22,11 +22,8 @@ pub(crate) fn gc_enabled(metadata: &TableMetadata) -> bool {
 pub(crate) struct Expiry {
     /// Branches and tags whose snapshot is older than their `max-ref-age-ms`; never `main`.
     pub(crate) refs: Vec<String>,
-    /// Snapshots no remaining ref keeps; oldest first when `one_line` is `Some`.
+    /// Snapshots no remaining ref keeps.
     pub(crate) snapshots: Vec<i64>,
-    /// The oldest snapshot `main` keeps, when `main` is the table's only ref and every snapshot is on its line: the case
-    /// in which the spec lets a file go when the snapshot that removed it expires. `None` otherwise.
-    pub(crate) one_line: Option<i64>,
 }
 
 impl Expiry {
@@ -39,7 +36,7 @@ impl Expiry {
         if !gc_enabled(metadata) {
             return None;
         }
-        let main = metadata.refs.get(MAIN)?.snapshot_id;
+        metadata.refs.get(MAIN)?;
         let by_id: HashMap<i64, &Snapshot> = metadata.snapshots.iter().map(|s| (s.snapshot_id, s)).collect();
         let older = |id: i64, age_ms: i64| {
             by_id
@@ -54,8 +51,7 @@ impl Expiry {
         let max_age = property("history.expire.max-snapshot-age-ms", MAX_SNAPSHOT_AGE_MS);
         let min_kept = property("history.expire.min-snapshots-to-keep", 1);
         let mut kept = HashSet::new();
-        let mut oldest = main;
-        for (name, r) in kept_refs {
+        for r in kept_refs.into_values() {
             kept.insert(r.snapshot_id);
             if r.kind != "branch" {
                 continue;
@@ -69,27 +65,17 @@ impl Expiry {
                     break;
                 }
                 kept.insert(s.snapshot_id);
-                if name == MAIN {
-                    oldest = s.snapshot_id;
-                }
             }
         }
-        let line: Vec<i64> = ancestors(&by_id, main).map(|s| s.snapshot_id).collect();
-        let one_line = metadata.refs.len() == 1 && line.len() == by_id.len();
-        // On one line, snapshots are put oldest first by following their parents: neither the table's list nor the
-        // sequence numbers (0 for the snapshots written under v1) give that order.
-        let order: Vec<i64> = match one_line {
-            true => line.into_iter().rev().collect(),
-            false => metadata.snapshots.iter().map(|s| s.snapshot_id).collect(),
-        };
-        let snapshots: Vec<i64> = order.into_iter().filter(|id| !kept.contains(id)).collect();
+        let snapshots: Vec<i64> = (metadata.snapshots.iter().map(|s| s.snapshot_id))
+            .filter(|id| !kept.contains(id))
+            .collect();
         if snapshots.is_empty() && refs.is_empty() {
             return None;
         }
         Some(Expiry {
             refs: refs.into_keys().cloned().collect(),
             snapshots,
-            one_line: one_line.then_some(oldest),
         })
     }
 }
@@ -149,7 +135,6 @@ mod tests {
             Some(Expiry {
                 refs: vec![],
                 snapshots: vec![1, 2],
-                one_line: Some(3)
             })
         );
         let three = [("history.expire.min-snapshots-to-keep", "3")];
@@ -158,17 +143,7 @@ mod tests {
             [1]
         );
         let day = [("history.expire.max-snapshot-age-ms", "86400000")];
-        assert_eq!(
-            Expiry::of(&table(&LINE, main.clone(), &day), NOW).unwrap().snapshots,
-            [1, 2, 3]
-        );
-        // Listed newest first, with every sequence number 0 as in a table upgraded from v1, they still come out oldest
-        // first.
-        let newest_first: Vec<_> = LINE.into_iter().rev().collect();
-        assert_eq!(
-            Expiry::of(&table(&newest_first, main, &day), NOW).unwrap().snapshots,
-            [1, 2, 3]
-        );
+        assert_eq!(Expiry::of(&table(&LINE, main, &day), NOW).unwrap().snapshots, [1, 2, 3]);
     }
 
     #[test]
@@ -183,24 +158,21 @@ mod tests {
     fn a_tag_keeps_its_snapshot_until_it_is_past_its_age() {
         let refs = json!({"main": {"snapshot-id": 4, "type": "branch"}, "old": {"snapshot-id": 1, "type": "tag"}});
         let kept = Expiry::of(&table(&LINE, refs.clone(), &[]), NOW).unwrap();
-        assert_eq!((kept.refs.len(), kept.snapshots, kept.one_line), (0, vec![2], None));
+        assert_eq!((kept.refs.len(), kept.snapshots), (0, vec![2]));
         let week = [("history.expire.max-ref-age-ms", "604800000")];
         let gone = Expiry::of(&table(&LINE, refs, &week), NOW).unwrap();
-        assert_eq!(
-            (gone.refs, gone.snapshots, gone.one_line),
-            (vec!["old".to_string()], vec![1, 2], None)
-        );
+        assert_eq!((gone.refs, gone.snapshots), (vec!["old".to_string()], vec![1, 2]));
     }
 
     #[test]
-    fn main_never_expires_and_a_snapshot_off_its_line_is_not_one_line() {
+    fn main_never_expires_and_a_snapshot_off_its_line_goes() {
         let main = json!({"main": {"snapshot-id": 1, "type": "branch", "max-ref-age-ms": 1}});
         assert_eq!(Expiry::of(&table(&LINE[..1], main, &[]), NOW), None);
         // 5 was left behind when `main` was set back to 4.
         let rolled_back = [LINE[0], LINE[1], LINE[2], LINE[3], (5, Some(4), 8)];
         let main = json!({"main": {"snapshot-id": 4, "type": "branch"}});
         let expiry = Expiry::of(&table(&rolled_back, main, &[]), NOW).unwrap();
-        assert_eq!((expiry.snapshots, expiry.one_line), (vec![1, 2, 5], None));
+        assert_eq!(expiry.snapshots, [1, 2, 5]);
     }
 
     #[test]
