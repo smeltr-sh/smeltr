@@ -108,8 +108,8 @@ pub enum Literal {
 /// How often a worker removes a table's orphan files, after a commit.
 const SWEEP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// When this process last removed each table's orphan files, by the table's location. It outlives a committer, which
-/// closes when its table goes idle. A poisoned lock hands on the times it holds.
+/// When this process last removed each table's orphan files, keyed by the table's location. It outlives a committer,
+/// which closes when its table goes idle. If a thread panics holding the lock, the times it holds are still used.
 static SWEPT: crate::sync::Mutex<BTreeMap<String, Instant>> = crate::sync::Mutex::new(BTreeMap::new());
 
 /// Returns whether orphan-file removal is due for the table at `location`, at most once each [`SWEEP_EVERY`]. A `true`
