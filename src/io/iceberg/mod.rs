@@ -15,6 +15,7 @@
 //! followed (`transform`). Tables of format versions 2 and 3 are written, and a missing table is created at version 2.
 
 pub mod catalog;
+pub(crate) mod expiry;
 pub mod manifest;
 pub mod metadata;
 pub(crate) mod schema;

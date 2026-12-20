@@ -243,14 +243,7 @@ impl Log {
     }
 
     pub(crate) fn delete(&self, name: &str) -> Result<(), String> {
-        let path = self.path(name)?;
-        wait(&self.objects.runtime, self.objects.stall_after, async {
-            match self.objects.store.delete(&path).await {
-                Err(object_store::Error::NotFound { .. }) => Ok(()),
-                other => other,
-            }
-        })
-        .map_err(|e| format!("deleting _delta_log/{name}: {e}"))
+        (self.objects.delete(&self.path(name)?)).map_err(|e| format!("deleting _delta_log/{name}: {e}"))
     }
 
     /// The log's entries whose names sort after `after`, in name order, until `more` says to stop.

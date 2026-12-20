@@ -37,6 +37,7 @@ use object_store::gcp::{GcpCredentialProvider, GoogleCloudStorageBuilder};
 use object_store::path::Path;
 use object_store::{
     Attribute, AttributeValue, Attributes, ClientConfigKey, ClientOptions, CredentialProvider, ObjectStore,
+    ObjectStoreExt,
 };
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +70,18 @@ pub(crate) struct Objects {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) stall_after: Duration,
     pub(crate) memory: Arc<crate::memory_bank::MemoryAccount>,
+}
+
+impl Objects {
+    /// Deletes the object at `path`; an object already gone is not an error.
+    pub(crate) fn delete(&self, path: &Path) -> Result<(), String> {
+        super::files::wait(&self.runtime, self.stall_after, async {
+            match self.store.delete(path).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(()),
+                other => other,
+            }
+        })
+    }
 }
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
