@@ -977,7 +977,8 @@ impl IcebergCommitter {
 
     /// Deletes what only the `expired` snapshots of `before` used, by the spec's rule for a table whose snapshots are
     /// all on one line (Deleting Files): each expired snapshot's manifest list, the files it removed, and the manifests
-    /// it listed that `oldest`, the oldest snapshot kept, does not list.
+    /// it listed that `oldest`, the oldest snapshot kept, does not list. `expired` is oldest first
+    /// (`Expiry::snapshots`).
     fn delete_expired(&self, before: &TableMetadata, expired: &[i64], oldest: i64) -> Result<(), String> {
         let list = |id: i64| -> Result<(String, Vec<ManifestFile>), String> {
             let snapshot = (before.snapshots.iter().find(|s| s.snapshot_id == id))
