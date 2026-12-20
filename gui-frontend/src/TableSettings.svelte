@@ -66,10 +66,13 @@
 </Field>
 <Field optional field="maintainTable" label="maintain table">
   {#snippet help()}
-    For an Iceberg table, expires old snapshots as the table's retention settings say. For a Delta
-    table, deletes old log entries when it writes a checkpoint. For both, removes orphan files once
-    a day. One worker of the group does this for each table. Turn it off when another tool maintains
-    the table.
+    Turn this off if another tool maintains the table. Smeltr assigns one worker in the group to
+    maintain each table.
+    <ul>
+      <li>Iceberg: expires old snapshots according to the table's retention settings.</li>
+      <li>Delta: deletes old log entries when the assigned worker writes a checkpoint.</li>
+      <li>Both: removes files the table no longer uses, up to once a day.</li>
+    </ul>
   {/snippet}
   <Toggle
     bind:checked={

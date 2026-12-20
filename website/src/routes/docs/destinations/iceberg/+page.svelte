@@ -194,28 +194,40 @@
   <h2 id="maintenance">Manage retention and cleanup</h2>
 
   <p>
-    If another service manages retention, set <code>maintainTable</code> to <code>false</code>.
-    Smeltr also skips snapshot expiry and orphan removal when the table property
-    <code>gc.enabled</code>
-    is <code>false</code>.
+    Set <code>maintainTable</code> to <code>false</code> if another service manages retention.
+  </p>
+  <p>
+    Otherwise, Smeltr assigns one worker in the group to maintain each table. The assigned worker
+    expires old snapshots and removes orphan files. All workers can continue writing to the table.
+  </p>
+  <p>
+    Smeltr skips both tasks if the table’s <code>gc.enabled</code> property is <code>false</code>.
+    It also skips both tasks for
     <a
       href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-maintenance-overview.html"
-      >S3 Tables handles its own maintenance</a
-    >, so Smeltr always skips both tasks there. One worker of the group maintains each table.
+      >Amazon S3 Tables, which manages its own maintenance</a
+    >.
   </p>
   <h3>When files are deleted</h3>
   <ul>
     <li>
-      <strong>Snapshot expiry.</strong> After each of its commits, that worker checks the table’s
+      <strong>Snapshot expiry.</strong> After each successful commit, the assigned worker checks the
+      table’s
       <a href="https://iceberg.apache.org/spec/#snapshot-retention-policy">retention policy</a>. The
-      default age limit is five days. Once a snapshot is an hour past the limit, Smeltr expires all
-      eligible snapshots together.
+      default retention period is five days. Once a snapshot has been eligible for expiry for an
+      hour, the assigned worker expires all eligible snapshots together.
     </li>
     <li>
-      <strong>Orphan removal.</strong> After a commit, at most once a day, that worker deletes files older
-      than three days under the data and metadata paths if the table no longer references them. These
-      can include files left by failed writes, expired snapshots and old metadata. The three days refer
-      to file age, not time since snapshot expiry.
+      <strong>Orphan removal.</strong> After committing to the table, the assigned worker checks for
+      orphan files up to once a day. It deletes files under the table’s data and metadata paths when
+      both conditions are met:
+      <ul>
+        <li>The table no longer references the file.</li>
+        <li>The file was last modified more than three days ago.</li>
+      </ul>
+      These files can include failed uploads, data files used only by expired snapshots, and old metadata
+      files. Smeltr measures the three days from the file’s last modification, regardless of when the
+      snapshot expired.
     </li>
     <li>
       <strong>Metadata history.</strong> Each commit leaves a previous metadata file. Use the

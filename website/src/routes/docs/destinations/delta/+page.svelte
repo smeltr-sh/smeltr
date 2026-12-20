@@ -355,24 +355,40 @@
     that commit, so the table's history stays in order when clocks differ.
   </p>
   <p>
-    Every <code>delta.checkpointInterval</code> commits, 10 when the table does not set it, the
-    destination writes a checkpoint. One worker of the group maintains each table. When that worker
-    writes a checkpoint, it deletes log entries older than
-    <code>delta.logRetentionDuration</code>, 30 days when the table does not set it, unless
-    <code>delta.enableExpiredLogCleanup</code> is <code>false</code> or <code>maintainTable</code>
-    is off.
+    Turn off <code>maintainTable</code> if another tool maintains the table. Smeltr then stops deleting
+    old log entries and orphan files.
   </p>
   <p>
-    Once a day, after a checkpoint, that worker also removes the table's orphan files. Those are the
-    files under the table's location that the table no longer uses and that are older than
-    <code>delta.deletedFileRetentionDuration</code>, 7 days when the table does not set it. They
-    include files the table removed longer ago than that, and files left by failed writes. A file
-    stays when its name, or the name of a folder it is in, starts with <code>_</code> or
-    <code>.</code>, as the files in <code>_delta_log/</code> do. Give each table a location of its
-    own. Orphan-file removal deletes another table's files there, because this table does not use
-    them. Turn
-    <code>maintainTable</code> off when another tool maintains the table. The destination then deletes
-    no log entries and removes no orphan files.
+    Give each table its own storage location. If two tables share a location, orphan removal for one
+    table can delete the other table's files.
+  </p>
+  <p>
+    Smeltr writes a checkpoint every 10 commits by default. Set
+    <code>delta.checkpointInterval</code> on the table to change this interval. Smeltr writes
+    checkpoints even when <code>maintainTable</code> is off.
+  </p>
+  <p>
+    Smeltr assigns one worker in the group to maintain each table. When the assigned worker writes a
+    checkpoint, it deletes log entries older than <code>delta.logRetentionDuration</code>. The
+    default retention period is 30 days. The assigned worker keeps the checkpoint needed to read the
+    retained history. Set <code>delta.enableExpiredLogCleanup</code> to <code>false</code> to keep every
+    log entry.
+  </p>
+  <p>
+    Up to once a day, after writing a checkpoint, the assigned worker deletes orphan files under the
+    table's location. A file is an orphan file when both conditions are met:
+  </p>
+  <ul>
+    <li>The table no longer uses the file.</li>
+    <li>
+      The file was last modified longer ago than <code>delta.deletedFileRetentionDuration</code>.
+      The default retention period is seven days.
+    </li>
+  </ul>
+  <p>
+    Orphan files include files removed from the table and files left behind by failed writes. The
+    assigned worker never deletes a file whose name, or the name of a folder it is in, starts with
+    <code>_</code> or <code>.</code>, such as the files in <code>_delta_log/</code>.
   </p>
   <p>
     The destination only appends. Compact small files with the table's own maintenance. Large files

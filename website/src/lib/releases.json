@@ -19,7 +19,7 @@
             "prs": [1592]
           },
           {
-            "text": "Iceberg tables you query at snapshots older than 5 days: after the upgrade, the destination expires a table's old snapshots as it commits. It can also delete the data files only those snapshots used. Queries can then no longer read the table as it was at an expired snapshot. Before you upgrade, set `history.expire.max-snapshot-age-ms` on the table to keep more history, or set `gc.enabled` to `false` to keep every snapshot.",
+            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now expires old snapshots automatically after commits. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, increase `history.expire.max-snapshot-age-ms` on the table, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
             "prs": [1618]
           },
           {
@@ -27,7 +27,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Rolling a leader back to 1.5.0: once 1.5.1 has opened the leader's `leader.db`, a 1.5.0 leader refuses to start with it. Before you upgrade, stop the leader and copy `leader.db` from its data directory. To roll back, put that copy back. What the leader recorded since the upgrade is lost, enrolled workers and changed accounts included.",
+            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader, wait for it to shut down cleanly, and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader, replace `leader.db` in its data directory with your backup, delete `leader.db-wal` and `leader.db-shm` from that directory if they exist, and start the 1.5.0 leader. After an unclean shutdown, SQLite can otherwise replay changes from the upgraded database onto your backup. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
             "prs": [1640]
           }
         ]
@@ -93,11 +93,11 @@
             "prs": [1606]
           },
           {
-            "text": "An Iceberg destination now expires a table's old snapshots as it commits, as the table's `history.expire.*` properties ask. A table that sets none keeps 5 days of snapshots, and always its newest. Before, snapshots stayed until another engine expired them.",
+            "text": "Smeltr now expires old Iceberg snapshots automatically after commits. It follows the table's `history.expire.*` settings. By default, it keeps five days of snapshot history, and always the newest snapshot. Before, snapshots stayed until another engine expired them.",
             "prs": [1618]
           },
           {
-            "text": "Iceberg and Delta destinations have a new maintain table switch, under Advanced. One worker of the group maintains each table. Turn it off when another tool maintains the table. The destination then no longer expires an Iceberg table's snapshots or deletes a Delta table's old log entries.",
+            "text": "Iceberg and Delta destinations now have a maintain table switch under Advanced. It's on by default. Smeltr assigns one worker in the group to maintain each table. Turn it off if another tool maintains the table. Smeltr then stops expiring Iceberg snapshots, deleting old Delta log entries and removing orphan files from either kind of table.",
             "prs": [1621, 1640]
           },
           {
