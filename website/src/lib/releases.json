@@ -19,7 +19,7 @@
             "prs": [1592]
           },
           {
-            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now expires old snapshots automatically after commits. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, increase `history.expire.max-snapshot-age-ms` on the table, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
+            "text": "If you query Iceberg snapshots older than five days, review your retention settings before upgrading. Smeltr now expires old snapshots automatically after commits. Once a snapshot expires, you can no longer query the table as it was at that snapshot. Smeltr can also delete data files that only expired snapshots used. To keep more than five days, set `history.expire.max-snapshot-age-ms` on the table to a longer time, in milliseconds. To keep every snapshot, set `gc.enabled` to `false` on the table.",
             "prs": [1618]
           },
           {
@@ -27,7 +27,7 @@
             "prs": [1627, 1633]
           },
           {
-            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader, wait for it to shut down cleanly, and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader, replace `leader.db` in its data directory with your backup, delete `leader.db-wal` and `leader.db-shm` from that directory if they exist, and start the 1.5.0 leader. After an unclean shutdown, SQLite can otherwise replay changes from the upgraded database onto your backup. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
+            "text": "Back up `leader.db` before upgrading if you may need to roll back to 1.5.0. The first time a 1.5.1 leader opens it, the leader upgrades it to a format that 1.5.0 cannot open. Before upgrading, stop the leader and copy `leader.db` from its data directory to a safe place. To roll back, stop the leader, replace `leader.db` in its data directory with your backup, delete `leader.db-wal` and `leader.db-shm` from that directory if they exist, and start the 1.5.0 leader. Rolling back loses every change the leader recorded after the backup, including newly enrolled workers and account changes.",
             "prs": [1640]
           }
         ]
