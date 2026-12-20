@@ -759,8 +759,8 @@ bench-log:
 
 # Each source and each destination timed alone through the shipped worker: rows/s, MB/s and what saturated. The
 # services' containers are kept off the worker's cores. `CONNECTOR` picks the rows whose name holds it, and
-# `CONNECTOR_THREADS=2,4,8` runs each row once for each count of hardware threads, in whole cores (one core's when
-# unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
+# `BENCH_THREADS=2,4,8` runs each row at each count of hardware threads, in whole cores (one core's when unset), and
+# `BENCH_ROUNDS` sets how many rounds run (2 when unset). `CONNECTOR_LINK` sets the network link: unset is `bare`
 # (none), `shaped` is the link bench/network describes (it needs a kernel with sch_netem), and `both` runs each row
 # once over each.
 [doc("Each source and destination timed alone through the worker.")]
@@ -796,13 +796,13 @@ connector-speed: live-up
 [doc("Each source and destination checked to keep its records per thread-second as its threads grow.")]
 [group("dev")]
 connector-scaling:
-    CONNECTOR_THREADS=2,4,8,16 {{just_executable()}} connector-speed
+    BENCH_THREADS=2,4,8,16 {{just_executable()}} connector-speed
 
 # Smeltr beside Logstash, Vector and NiFi: each engine in a container on the same cores and memory, fed the same
 # records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and
 # `ENGINE_TRANSPORTS` (http, kafka) pick by name,
-# `ENGINE_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (4,000,000) is how
-# many records the harness's Kafka ceiling and the S3 bucket each start with (a run reads a quarter more than its engine's last run delivered over its warm-up and 35 seconds), `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
+# `BENCH_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (4,000,000) is how
+# many records the harness's Kafka ceiling and the S3 bucket each start with (a run reads a quarter more than its engine's last run delivered over its warm-up and 35 seconds), `BENCH_ROUNDS` sets how many rounds run (3 when unset), and `ENGINE_MEMORY_GB` (4) the container's
 # memory.
 [doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
 [group("dev")]

@@ -310,9 +310,169 @@ fn commit(
     }
 }
 
+/// What a timed run gives the next run of its subject, to size that run's input by; `None` when it gives nothing.
+pub(crate) trait Paced {
+    fn speed(&self) -> Option<Speed>;
+}
+
+/// How a benchmark runs its rows: each subject at each count of hardware threads, once a round.
+pub(crate) struct Sweep {
+    pub threads: Vec<usize>,
+    pub rounds: usize,
+}
+
+impl Sweep {
+    /// Returns the sweep `BENCH_THREADS` and `BENCH_ROUNDS` set, or `threads` and `rounds` when one is unset. Each
+    /// thread count is whole cores of `per_core` hardware threads.
+    pub fn from_env(per_core: usize, threads: Vec<usize>, rounds: usize) -> Sweep {
+        let threads = std::env::var("BENCH_THREADS").map_or(threads, |t| {
+            (t.split(','))
+                .map(|n| n.trim().parse().expect("BENCH_THREADS is a list of numbers"))
+                .collect()
+        });
+        for n in &threads {
+            assert!(
+                *n > 0 && n.is_multiple_of(per_core),
+                "BENCH_THREADS: {n} is not whole cores of {per_core} threads"
+            );
+        }
+        let rounds = std::env::var("BENCH_ROUNDS").map_or(rounds, |r| r.parse().expect("BENCH_ROUNDS is a number"));
+        Sweep { threads, rounds }
+    }
+
+    /// Runs every subject of `cases` at each thread count, each round, and gives `done` each run's result as it ends.
+    /// A case's subjects run one after another at each thread count. An odd round runs the thread counts the other
+    /// way, and round `r` starts each case at its subject `r`, counting around, so a host that slows as it warms costs each subject and
+    /// thread count alike. `name` names a subject's run at a thread count in a round, `time` runs one on so many
+    /// records, and `sized` makes a finite input's size one the subject can hold.
+    pub fn run<S: Copy, T: Paced>(
+        &self,
+        cases: &[Vec<S>],
+        name: impl Fn(S, usize, usize) -> String,
+        sized: impl Fn(S, u64) -> u64,
+        mut time: impl FnMut(S, &str, u64, usize) -> Result<Ran<T>, String>,
+        mut done: impl FnMut(S, usize, Result<T, String>),
+    ) {
+        // Each subject, by its case and its place in it, at a thread count, and the speed it gave.
+        let mut speeds: Vec<((usize, usize), usize, Speed)> = Vec::new();
+        for round in 0..self.rounds {
+            let mut threads = self.threads.clone();
+            if round % 2 == 1 {
+                threads.reverse();
+            }
+            for (c, case) in cases.iter().enumerate() {
+                for &n in &threads {
+                    for i in (0..case.len()).map(|i| (i + round) % case.len()) {
+                        let s = case[i];
+                        let last = speeds.iter().rev().find(|p| p.0 == (c, i)).map(|p| (p.2, p.1));
+                        let mut records = sized(s, foretold(last, n));
+                        let named = name(s, n, round);
+                        let mut tries = 0;
+                        let result = loop {
+                            // A rerun is a run of its own, with its own topic, table or bucket and its own group:
+                            // the last run's engine was stopped without leaving its group, and Kafka refuses a commit
+                            // to a group that still has members.
+                            let run = match tries {
+                                0 => named.clone(),
+                                _ => format!("{named}-{tries}"),
+                            };
+                            tries += 1;
+                            let reached = match time(s, &run, records, n) {
+                                Ok(Ran::Timed(t)) => {
+                                    speeds.extend(t.speed().map(|speed| ((c, i), n, speed)));
+                                    break Ok(t);
+                                }
+                                Ok(Ran::RanOut { reached }) => reached,
+                                Err(why) => break Err(why),
+                            };
+                            speeds.push(((c, i), n, Speed::RanOut { reached }));
+                            match again(&run, tries, reached, records, |more| sized(s, more)) {
+                                Ok(more) => {
+                                    println!("{run}: ran out of {records} records, again on {more}");
+                                    records = more;
+                                }
+                                Err(why) => break Err(why),
+                            }
+                        };
+                        done(s, n, result);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Paced for f64 {
+        fn speed(&self) -> Option<Speed> {
+            Some(Speed::Timed {
+                rate: *self,
+                warm: Duration::ZERO,
+            })
+        }
+    }
+
+    /// A sweep runs a case's subjects one after another at each thread count, and its next round runs the thread
+    /// counts the other way from the case's next subject. Each run's input is sized by what the subject's last run gave, scaled
+    /// to its threads; a run whose input ran out runs again under a name of its own; and a run that fails ends as it failed.
+    #[test]
+    fn a_sweep_runs_each_subject_in_turn_sized_by_its_last_run() {
+        let sweep = Sweep {
+            threads: vec![2, 4],
+            rounds: 2,
+        };
+        let (mut ran, mut done) = (Vec::new(), Vec::new());
+        sweep.run(
+            &[vec!['a', 'b']],
+            |s, n, round| format!("{s}{n}r{round}"),
+            |_, records| records,
+            |s, run, records, n| {
+                ran.push((run.to_string(), records));
+                match (s, n, run) {
+                    (_, _, "a2r0") => Ok(Ran::RanOut { reached: 1_000.0 }),
+                    ('b', 4, _) => Err(format!("{run} failed")),
+                    _ => Ok(Ran::Timed(100.0 * n as f64)),
+                }
+            },
+            |s, n, result| done.push((s, n, result)),
+        );
+        let reran = seeded(1_000.0, MOST_WARM);
+        let sized = |rate: f64| seeded(rate, Duration::ZERO);
+        let ran: Vec<(&str, u64)> = ran.iter().map(|(run, records)| (run.as_str(), *records)).collect();
+        assert_eq!(
+            ran,
+            [
+                ("a2r0", FIRST_ROWS),
+                ("a2r0-1", reran),
+                ("b2r0", FIRST_ROWS),
+                ("a4r0", sized(400.0)),
+                ("b4r0", sized(400.0)),
+                ("b4r1", sized(400.0)),
+                ("a4r1", sized(400.0)),
+                ("b2r1", sized(200.0)),
+                ("a2r1", sized(200.0)),
+            ],
+            "the sweep ran its subjects in another order or on other records"
+        );
+        let ended: Vec<_> = (done.iter()).map(|(s, n, r)| (*s, *n, r.clone())).collect();
+        assert_eq!(
+            ended,
+            [
+                ('a', 2, Ok(200.0)),
+                ('b', 2, Ok(200.0)),
+                ('a', 4, Ok(400.0)),
+                ('b', 4, Err("b4r0 failed".to_string())),
+                ('b', 4, Err("b4r1 failed".to_string())),
+                ('a', 4, Ok(400.0)),
+                ('b', 2, Ok(200.0)),
+                ('a', 2, Ok(200.0)),
+            ],
+            "a run that failed did not end as it failed"
+        );
+    }
 
     /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
     /// jumped; such a run is invalid.

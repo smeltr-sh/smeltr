@@ -16,7 +16,7 @@
 //! must make: a row is only a row when every engine does the same work.
 
 use super::*;
-use crate::clock::{self, FIRST_ROWS, Gauge, MOST_WARM, Ran, Speed, foretold, ran_out_at, seeded, swung};
+use crate::clock::{FIRST_ROWS, Gauge, MOST_WARM, Ran, Sweep, ran_out_at, seeded, swung};
 
 /// What `just engine-speed` compares. Each runs the image named here, pinned so a rerun runs the same.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -708,22 +708,10 @@ fn canonical(value: &Value) -> String {
     sorted(value).to_string()
 }
 
-/// The physical cores each row gives an engine, from the hardware threads `ENGINE_THREADS` names: whole cores, so
-/// each count is a multiple of a core's threads.
-fn core_counts() -> Vec<usize> {
+/// The sweep `BENCH_THREADS` and `BENCH_ROUNDS` set: by default one core's threads, then two's, in three rounds.
+fn sweep() -> Sweep {
     let per_core = threads_per_core();
-    std::env::var("ENGINE_THREADS").map_or(vec![1, 2], |t| {
-        t.split(',')
-            .map(|n| {
-                let n: usize = n.trim().parse().expect("ENGINE_THREADS is a list of numbers");
-                assert!(
-                    n > 0 && n.is_multiple_of(per_core),
-                    "ENGINE_THREADS: {n} is not whole cores of {per_core} threads"
-                );
-                n / per_core
-            })
-            .collect()
-    })
+    Sweep::from_env(per_core, vec![per_core, 2 * per_core], 3)
 }
 
 /// How many hardware threads each physical core of the engine host has.
@@ -806,16 +794,6 @@ fn rows() -> u64 {
     env_or("ENGINE_ROWS", 4_000_000)
 }
 
-/// The records a finite input holds for a run on `cores`: what [`foretold`] gives from the engine's last run of the
-/// case, timed or out of input.
-fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
-    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine);
-    sized(case, foretold(last.map(|s| (s.3, s.2)), cores))
-}
-
-/// A case's run of an engine on a given number of cores, and its [`Speed`].
-type Paced<'a> = (Case<'a>, Engine, usize, Speed);
-
 /// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 a whole number of objects.
 fn sized(case: Case, rows: u64) -> u64 {
     let rows = rows.max(CHECK_ROWS);
@@ -824,11 +802,6 @@ fn sized(case: Case, rows: u64) -> u64 {
     } else {
         rows
     }
-}
-
-/// The records the rerun of `run` holds, as [`clock::again`] gives them.
-fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
-    clock::again(run, tries, reached, rows, |n| sized(case, n))
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -1137,7 +1110,10 @@ pub(crate) struct Broker {
 /// Partitions in every topic: `ENGINE_PARTITIONS`, or at least as many as the hyperthreads the most cores a row gives
 /// an engine have, so each consumer thread can have its own, and never fewer than 16.
 fn partitions() -> i32 {
-    let (cores, most) = (engine_cores(), *core_counts().iter().max().unwrap());
+    let (cores, most) = (
+        engine_cores(),
+        *sweep().threads.iter().max().unwrap() / threads_per_core(),
+    );
     env_or(
         "ENGINE_PARTITIONS",
         cores[..most.min(cores.len())].concat().len().max(16) as i32,
@@ -2548,9 +2524,9 @@ fn speed() {
     remove_dead_harnesses();
     let me = std::process::id().to_string();
     let _removing = on_stop(move || remove_harnesses(|harness| harness == me));
-    let counts = core_counts();
+    let sweep = sweep();
     let cores = engine_cores();
-    let most = *counts.iter().max().unwrap();
+    let most = *sweep.threads.iter().max().unwrap() / threads_per_core();
     // An engine on a host of its own may have all of it; on this one, the harness keeps what it does not have.
     let remote = engine_host().is_some();
     assert!(
@@ -2558,7 +2534,8 @@ fn speed() {
         "{} threads for the engine leave none for the harness",
         most * threads_per_core()
     );
-    let on = |n: usize| cores[..n].concat();
+    // A row of `n` hardware threads gives the engine whole cores.
+    let on = |n: usize| cores[..n / threads_per_core()].concat();
     let rest = if remote {
         cores_by_cpu().concat()
     } else {
@@ -2595,7 +2572,6 @@ fn speed() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let rounds = env_or("ENGINE_ROUNDS", 3usize);
     let id = std::process::id();
     let broker = cases.iter().any(|c| c.1.kafka()).then(|| {
         let broker = Broker::start(&format!("es-broker-{id}"), &rest);
@@ -2668,7 +2644,7 @@ fn speed() {
     // The bytes of output each case makes for each byte of its records, so a Kafka run knows what its output takes of
     // the brokers before it starts.
     let mut grows: Vec<(Case, f64)> = Vec::new();
-    let fewest = on(*counts.iter().min().unwrap());
+    let fewest = on(*sweep.threads.iter().min().unwrap());
     let check_run =
         |w: &Workload, t: Transport, e: Engine| format!("es-check-{}-{}-{}-{id}", w.name, t.label(), e.label());
     for &(w, t) in &cases {
@@ -2710,112 +2686,69 @@ fn speed() {
 
     let hosts = results::hosts(&engines);
     let mut timed: Vec<(Case, Engine, usize, Result<Measured, String>)> = Vec::new();
-    let mut speeds: Vec<Paced> = Vec::new();
-    for round in 0..rounds {
-        // Each round starts with another engine and runs the core counts the other way, so a host that slows as it
-        // warms costs every engine alike.
-        let mut order = engines.clone();
-        order.rotate_left(round % engines.len().max(1));
-        let mut cores = counts.clone();
-        if round % 2 == 1 {
-            cores.reverse();
-        }
-        for &(w, t) in &cases {
-            for &n in &cores {
-                for &e in order.iter().filter(|e| e.runs(w, t)) {
-                    if refused.iter().any(|r| same(r.0, (w, t)) && r.1 == e) {
-                        continue;
-                    }
-                    let named = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
-                    let mut rows = rows_for(&speeds, (w, t), e, n);
-                    let mut tries = 0;
-                    let result = loop {
-                        // Each run has a group of its own, a rerun included: the last run's engine was stopped
-                        // without leaving its group, and Kafka refuses a commit to a group that still has members.
-                        let run = if tries == 0 {
-                            named.clone()
-                        } else {
-                            format!("{named}-{tries}")
-                        };
-                        tries += 1;
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let (Some(broker), true) = (&services.broker, t.kafka()) {
-                                let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
-                                let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
-                                // A pushed input is never Kafka, so a larger count scales only the run's output.
-                                let ceiling = ceiling_of(w, t).filter(|_| t.from.push(e).is_some());
-                                broker.fits(&run, w.records, grows_to(rows, ceiling), adds(t, rows, holds, grown));
-                            }
-                            time(e, (w, t), &run, &on(n), &rest, &services, rows)
-                        }))
-                        .map_err(|p| panic_message(&p));
-                        let reached = match result {
-                            Ok(Ran::RanOut { reached }) => reached,
-                            Ok(Ran::Timed(m)) => break Ok(m),
-                            Err(why) => break Err(why),
-                        };
-                        speeds.push(((w, t), e, n, Speed::RanOut { reached }));
-                        let more = match again(&run, tries, reached, (w, t), rows) {
-                            Ok(more) => more,
-                            Err(why) => break Err(why),
-                        };
-                        println!(
-                            "{:<12} {:<6} {:<9} {:>2} threads ran out of {rows} records, again on {more}",
-                            w.name,
-                            t.label(),
-                            e.label(),
-                            n * threads_per_core(),
-                        );
-                        rows = more;
-                    };
-                    match &result {
-                        Ok(r) => println!(
-                            "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
-                             service {:>5.2}  harness {:>3.0}%{}{}",
-                            w.name,
-                            t.label(),
-                            e.label(),
-                            n * threads_per_core(),
-                            r.rows_per_sec(),
-                            r.mb_per_sec(),
-                            r.cpu_cores(),
-                            r.peak as f64 / 1e6,
-                            r.service_cores(),
-                            r.rest * 100.0,
-                            ceiling_of(w, t).map_or(String::new(), |c| format!(
-                                "  of ceiling {:>3.0}%",
-                                r.rows_per_sec() / c * 100.0
-                            )),
-                            r.compression.map_or(String::new(), |c| format!("  gzip {c:.1}x"))
-                        ),
-                        Err(why) => println!(
-                            "{:<12} {:<6} {:<9} {:>2} threads failed: {why}",
-                            w.name,
-                            t.label(),
-                            e.label(),
-                            n * threads_per_core()
-                        ),
-                    }
-                    if let Ok(r) = &result {
-                        speeds.push((
-                            (w, t),
-                            e,
-                            n,
-                            Speed::Timed {
-                                rate: r.rows_per_sec(),
-                                warm: r.warm,
-                            },
-                        ));
-                    }
-                    timed.push(((w, t), e, n, result));
-                    results::write(&results::collect(
-                        false, &hosts, &engines, &cases, &timed, &refused, &ceilings,
-                    ));
+    // Each case's engines whose check passed, one after another at each thread count.
+    let checked: Vec<Vec<(Case, Engine)>> = (cases.iter())
+        .map(|&(w, t)| {
+            (engines.iter())
+                .filter(|e| e.runs(w, t) && !refused.iter().any(|r| same(r.0, (w, t)) && r.1 == **e))
+                .map(|&e| ((w, t), e))
+                .collect()
+        })
+        .collect();
+    sweep.run(
+        &checked,
+        |((w, t), e), n, round| format!("es-{}-{}-{}-{n}t-{round}-{id}", w.name, t.label(), e.label()),
+        |(case, _), records| sized(case, records),
+        |((w, t), e), run, records, n| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let (Some(broker), true) = (&services.broker, t.kafka()) {
+                    let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
+                    let holds = broker.holds(&Corpus::Input(records).topic(w.records));
+                    // A pushed input is never Kafka, so a larger count scales only the run's output.
+                    let ceiling = ceiling_of(w, t).filter(|_| t.from.push(e).is_some());
+                    broker.fits(run, w.records, grows_to(records, ceiling), adds(t, records, holds, grown));
                 }
+                time(e, (w, t), run, &on(n), &rest, &services, records)
+            }))
+            .map_err(|p| panic_message(&p))
+        },
+        |((w, t), e), n, result| {
+            match &result {
+                Ok(r) => println!(
+                    "{:<12} {:<6} {:<9} {n:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
+                     service {:>5.2}  harness {:>3.0}%{}{}",
+                    w.name,
+                    t.label(),
+                    e.label(),
+                    r.rows_per_sec(),
+                    r.mb_per_sec(),
+                    r.cpu_cores(),
+                    r.peak as f64 / 1e6,
+                    r.service_cores(),
+                    r.rest * 100.0,
+                    ceiling_of(w, t).map_or(String::new(), |c| format!(
+                        "  of ceiling {:>3.0}%",
+                        r.rows_per_sec() / c * 100.0
+                    )),
+                    r.compression.map_or(String::new(), |c| format!("  gzip {c:.1}x"))
+                ),
+                Err(why) => println!(
+                    "{:<12} {:<6} {:<9} {n:>2} threads failed: {why}",
+                    w.name,
+                    t.label(),
+                    e.label()
+                ),
             }
-        }
-    }
-    println!("\n{}", table(&cases, &engines, &counts, &timed, &refused, &ceilings));
+            timed.push(((w, t), e, n, result));
+            results::write(&results::collect(
+                false, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+            ));
+        },
+    );
+    println!(
+        "\n{}",
+        table(&cases, &engines, &sweep.threads, &timed, &refused, &ceilings)
+    );
     results::write(&results::collect(
         true, &hosts, &engines, &cases, &timed, &refused, &ceilings,
     ));
@@ -2831,7 +2764,7 @@ fn same(a: Case, b: Case) -> bool {
     a.0.name == b.0.name && a.1 == b.1
 }
 
-/// One row for each pipeline, transport, engine and core count: the median of its rounds, and their spread.
+/// One row for each pipeline, transport, engine and thread count: the median of its rounds, and their spread.
 fn table(
     cases: &[Case],
     engines: &[Engine],
@@ -2849,13 +2782,7 @@ fn table(
         let (w, t) = case;
         for &n in counts {
             for &e in engines {
-                let head = format!(
-                    "| {} | {} | {} | {} |",
-                    w.name,
-                    t.label(),
-                    e.label(),
-                    n * threads_per_core()
-                );
+                let head = format!("| {} | {} | {} | {} |", w.name, t.label(), e.label(), n);
                 if let Some((_, _, why)) = refused.iter().find(|r| same(r.0, case) && r.1 == e) {
                     out.push_str(&format!("{head} check failed: {} | | | | | | | | |\n", one_line(why)));
                     continue;
@@ -3920,45 +3847,15 @@ mod tests {
         assert_eq!(sink.compression(), Some(ratio));
     }
 
-    /// A finite input holds what the engine's last run of its case gives, scaled to its cores: a timed run's speed
-    /// times its warm-up plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds
-    /// `FIRST_ROWS`. A run from S3 is sized the same way, past what the bucket was first filled with.
+    /// A finite input holds at least the records the check sends; from S3 it holds whole objects, since a queue
+    /// announces whole objects.
     #[test]
-    fn a_finite_input_holds_what_its_engines_last_run_gives() {
-        let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
-        let at = |rate: f64| Speed::Timed {
-            rate,
-            warm: Duration::from_secs(60),
-        };
-        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), FIRST_ROWS);
-        let slow = 1_000.0;
-        let speeds = vec![
-            (one, Engine::Logstash, 2, at(slow)),
-            (other, Engine::Logstash, 2, at(slow * 10.0)),
-            (one, Engine::Smeltr, 4, Speed::RanOut { reached: 10_000.0 }),
-        ];
-        assert_eq!(rows_for(&speeds, one, Engine::Logstash, 4), 237_500);
-        assert_eq!(rows_for(&speeds, one, Engine::Smeltr, 2), seeded(5_000.0, MOST_WARM));
-        assert_eq!(rows_for(&speeds, one, Engine::Vector, 2), FIRST_ROWS);
-        // The latest run counts, whether it was timed or ran out.
-        let fast = rows() as f64;
-        let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
-        let speeds = [
-            speeds.as_slice(),
-            &[
-                (one, Engine::Smeltr, 2, at(fast)),
-                ((one.0, s3), Engine::Smeltr, 2, at(fast)),
-            ],
-        ]
-        .concat();
-        assert_eq!(
-            rows_for(&speeds, one, Engine::Smeltr, 2),
-            seeded(fast, Duration::from_secs(60))
-        );
-        assert_eq!(
-            rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2),
-            seeded(fast, Duration::from_secs(60)).next_multiple_of(FILE_ROWS)
-        );
+    fn a_finite_input_holds_the_checks_records_and_from_s3_whole_objects() {
+        let one = (&WORKLOADS[0], TRANSPORTS[0]);
+        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
+        assert_eq!(sized(one, 1), CHECK_ROWS);
+        assert_eq!(sized(one, FIRST_ROWS + 1), FIRST_ROWS + 1);
+        assert_eq!(sized(s3, FIRST_ROWS + 1), (FIRST_ROWS + 1).next_multiple_of(FILE_ROWS));
     }
 
     /// A run from a pushed input is checked for what its sender's ceiling gives for the longest warm-up; any other, for
@@ -3977,36 +3874,6 @@ mod tests {
         assert!(
             why.contains("r is invalid: its timed slice 2 ran at 30 records/s"),
             "{why}"
-        );
-    }
-
-    /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
-    /// fastest speed it reached; it fails when that many records are no more than it had, or when it ran out on its
-    /// rerun.
-    #[test]
-    fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
-        let one = (&WORKLOADS[0], TRANSPORTS[0]);
-        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        // A rerun from S3 is sized in whole objects, because a queue announces whole objects.
-        assert_eq!(again("r", 1, 10_000.0, s3, FIRST_ROWS), Ok(1_940_000));
-        assert_eq!(again("r", 1, 10_000.0, one, FIRST_ROWS), Ok(1_937_500));
-        let why = again("r", 1, 10_000.0, one, 1_937_500).unwrap_err();
-        assert!(
-            why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
-            "{why}"
-        );
-        let why = again("r", 2, 10_000.0, one, FIRST_ROWS).unwrap_err();
-        assert_eq!(
-            why,
-            "r's input of 100000 records ran out again before its clock stopped"
-        );
-        // An input that ran out before its first window still reruns, on its speed over the whole run.
-        let ten = Duration::from_secs(10);
-        assert_eq!(ran_out_at(0.0, 100_000.0, ten), 10_000.0);
-        assert_eq!(ran_out_at(50_000.0, 100_000.0, ten), 50_000.0);
-        assert_eq!(
-            again("r", 1, ran_out_at(0.0, 100_000.0, ten), one, FIRST_ROWS),
-            Ok(1_937_500)
         );
     }
 

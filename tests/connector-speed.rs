@@ -19,7 +19,7 @@
 //! administrator deploys. It runs as on a cloud host of one core: the whole worker on both hardware threads of the
 //! first core, as on a c8i of 2 vCPUs (c8i, an AWS instance type with 2 GiB of memory for each vCPU), with one
 //! transform thread for each hardware thread and the c8i's memory for each. The harness and the services share the
-//! cores that remain. `CONNECTOR_THREADS=2,4,8` runs each row on each count of hardware threads, in whole cores, so a
+//! cores that remain. `BENCH_THREADS=2,4,8` runs each row on each count of hardware threads, in whole cores, so a
 //! row that stops gaining names, under Bound by, what keeps the worker from its cores; the cores left to everything
 //! else are those the largest count leaves. With more than one thread count, each row's records per thread-second must
 //! stay within `SCALING_WITHIN` of the same connector's at its fewest threads, until something outside the worker
@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use clock::{Gauge, Ran, Speed, foretold, ran_out_at};
+use clock::{Gauge, Paced, Ran, Speed, Sweep, ran_out_at};
 
 /// One source or destination, as a row of the table.
 struct Case {
@@ -305,8 +305,10 @@ fn speed() {
     stop_harnesses(|harness| !std::path::Path::new("/proc").join(harness).exists());
     let me = std::process::id().to_string();
     let _stopping = on_stop(move || stop_harnesses(|harness| harness == me));
-    let counts = thread_counts();
-    let cores = Cores::of(engines::cores_by_cpu(), *counts.iter().max().unwrap());
+    let per_core = engines::cores_by_cpu()[0].len();
+    // Unset, a sweep runs one core's threads, each order of the thread counts once.
+    let sweep = Sweep::from_env(per_core, vec![per_core], 2);
+    let cores = Cores::of(engines::cores_by_cpu(), *sweep.threads.iter().max().unwrap());
     cores.confine(0);
     let only = std::env::var("CONNECTOR").ok();
     let cases: Vec<&Case> = CASES
@@ -324,84 +326,56 @@ fn speed() {
     let used: Vec<&str> = cases.iter().flat_map(|c| c.services).copied().collect();
     let _pinned = Pinned::off(&cores, &used);
     let mut table: Vec<(&str, Link, Row)> = Vec::new();
-    // Each row's input is sized from the speed of the last row of its connector and link.
-    let mut speeds: Vec<(&str, Link, usize, Speed)> = Vec::new();
-    // Each order once, so a host that slows as it warms costs each link and thread count alike.
-    let forward: Vec<Link> = passes.to_vec();
-    let backward: Vec<Link> = passes.iter().rev().copied().collect();
-    for (round, order) in [forward, backward].into_iter().enumerate() {
-        let threads: Vec<usize> = match round {
-            0 => counts.clone(),
-            _ => counts.iter().rev().copied().collect(),
-        };
-        for case in &cases {
-            for &link in &order {
-                link.apply();
-                for &n in &threads {
-                    let named = format!(
-                        "cs-{}-{}-{n}t-{round}-{}",
-                        case.name.replace(' ', "-"),
-                        link.label(),
-                        std::process::id()
-                    );
-                    let last = (speeds.iter().rev())
-                        .find(|s| s.0 == case.name && s.1 == link)
-                        .map(|s| (s.3, s.2));
-                    let mut rows = foretold(last, n);
-                    let mut tries = 0;
-                    let row = loop {
-                        // A rerun is a run of its own, with its own topic, table or bucket and its own group.
-                        let run = match tries {
-                            0 => named.clone(),
-                            _ => format!("{named}-{tries}"),
-                        };
-                        tries += 1;
-                        let removing = on_stop({
-                            let (services, run) = (case.services, run.clone());
-                            move || remove(services, &run)
-                        });
-                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            time_row(case, &run, rows, link, &cores.with(n))
-                        }));
-                        drop(removing);
-                        if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, &run)) {
-                            println!("{run}: could not remove what the row made: {}", panic_message(&panic));
-                        }
-                        // A row that fails is a row of the table, and the rows after it still run.
-                        let reached = match ran {
-                            Ok(Some(Ran::Timed(m))) => {
-                                let (rate, warm) = (m.rows_per_sec(), m.warm);
-                                speeds.push((case.name, link, n, Speed::Timed { rate, warm }));
-                                break Row::Measured(m);
-                            }
-                            Ok(Some(Ran::RanOut { reached })) => reached,
-                            Ok(None) => break Row::Skipped,
-                            Err(panic) => break Row::Failed(n, panic_message(&panic)),
-                        };
-                        speeds.push((case.name, link, n, Speed::RanOut { reached }));
-                        match clock::again(&run, tries, reached, rows, |more| more) {
-                            Ok(more) => {
-                                println!("{run}: ran out of {rows} records, again on {more}");
-                                rows = more;
-                            }
-                            Err(why) => break Row::Failed(n, why),
-                        }
-                    };
-                    table.push((case.name, link, row));
-                    if let Some((_, _, Row::Measured(m))) = table.last() {
-                        let share = of_fewest(&table, case.name, link, m);
-                        println!(
-                            "{:<24} {:<6} {n}t {:>4.0}% {}",
-                            case.name,
-                            link.label(),
-                            share * 100.0,
-                            m.row()
-                        );
-                    }
-                }
+    let linked: Vec<Vec<(&Case, Link)>> = (cases.iter())
+        .map(|&c| passes.iter().map(|&l| (c, l)).collect())
+        .collect();
+    sweep.run(
+        &linked,
+        |(case, link), n, round| {
+            let name = case.name.replace(' ', "-");
+            format!("cs-{name}-{}-{n}t-{round}-{}", link.label(), std::process::id())
+        },
+        |_, records| records,
+        |(case, link), run, records, n| {
+            link.apply();
+            let removing = on_stop({
+                let (services, run) = (case.services, run.to_string());
+                move || remove(services, &run)
+            });
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                time_row(case, run, records, link, &cores.with(n))
+            }));
+            drop(removing);
+            if let Err(panic) = std::panic::catch_unwind(|| remove(case.services, run)) {
+                println!("{run}: could not remove what the row made: {}", panic_message(&panic));
             }
-        }
-    }
+            // A row whose service is not running has no speed.
+            match ran.map_err(|panic| panic_message(&panic))? {
+                Some(Ran::Timed(m)) => Ok(Ran::Timed(Some(m))),
+                Some(Ran::RanOut { reached }) => Ok(Ran::RanOut { reached }),
+                None => Ok(Ran::Timed(None)),
+            }
+        },
+        // A row that fails is a row of the table, and the rows after it still run.
+        |(case, link), n, result| {
+            let row = match result {
+                Ok(Some(m)) => Row::Measured(m),
+                Ok(None) => Row::Skipped,
+                Err(why) => Row::Failed(n, why),
+            };
+            table.push((case.name, link, row));
+            if let Some((_, _, Row::Measured(m))) = table.last() {
+                let share = of_fewest(&table, case.name, link, m);
+                println!(
+                    "{:<24} {:<6} {n}t {:>4.0}% {}",
+                    case.name,
+                    link.label(),
+                    share * 100.0,
+                    m.row()
+                );
+            }
+        },
+    );
     println!("\n{}", markdown(&table));
     let failed = table.iter().filter(|(_, _, r)| matches!(r, Row::Failed(..))).count();
     assert_eq!(failed, 0, "{failed} rows failed; the table says which and why");
@@ -612,6 +586,22 @@ struct Measured {
     delivered: u64,
     /// How many times smaller the engine's gzip made what it delivered; `None` when it does not gzip it.
     compression: Option<f64>,
+}
+
+impl Paced for Measured {
+    fn speed(&self) -> Option<Speed> {
+        Some(Speed::Timed {
+            rate: self.rows_per_sec(),
+            warm: self.warm,
+        })
+    }
+}
+
+/// A row whose service is not running gives no speed.
+impl Paced for Option<Measured> {
+    fn speed(&self) -> Option<Speed> {
+        self.as_ref().and_then(Paced::speed)
+    }
 }
 
 impl Measured {
@@ -847,23 +837,6 @@ fn busiest_since(before: &[(i32, &'static str, f64)], now: &[(i32, &'static str,
     (now.iter())
         .map(|&(tid, service, cpu)| (service, cpu - before.iter().find(|t| t.0 == tid).map_or(0.0, |t| t.2)))
         .fold(("", 0.0), |most, t| if t.1 > most.1 { t } else { most })
-}
-
-/// The hardware threads each row gives the worker, from `CONNECTOR_THREADS`: whole cores, so each count is a multiple
-/// of a core's threads, and one core's when unset.
-fn thread_counts() -> Vec<usize> {
-    let per_core = engines::cores_by_cpu()[0].len();
-    std::env::var("CONNECTOR_THREADS").map_or(vec![per_core], |t| {
-        (t.split(','))
-            .map(|n| n.trim().parse().expect("CONNECTOR_THREADS is a list of numbers"))
-            .inspect(|n: &usize| {
-                assert!(
-                    *n > 0 && n.is_multiple_of(per_core),
-                    "CONNECTOR_THREADS: {n} is not whole cores of {per_core} threads"
-                )
-            })
-            .collect()
-    })
 }
 
 /// The worker's cores, and the cores the harness and the services share.
