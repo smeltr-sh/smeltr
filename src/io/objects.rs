@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::memory_bank::MemoryGrant;
 use futures_util::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredential, AwsCredentialProvider};
 use object_store::azure::{AzureAuthorizer, AzureConfigKey, AzureCredentialProvider, MicrosoftAzureBuilder};
@@ -108,6 +109,23 @@ impl Objects {
             }
         }
         Ok(())
+    }
+
+    /// Byte ranges of the object at `path`, fetched together, their bytes taken of `held`; Err when the account has no
+    /// room for them.
+    pub(crate) fn ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+        held: &mut MemoryGrant,
+    ) -> Result<Vec<Bytes>, String> {
+        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        let reading = |e: String| format!("reading {path}: {e}");
+        // What does not fit `usize` is more than any account holds.
+        held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
+            .map_err(reading)?;
+        super::files::wait(&self.runtime, self.stall_after, self.store.get_ranges(path, ranges))
+            .map_err(|e| reading(e.to_string()))
     }
 
     /// Deletes the object at `path`; an object already gone is not an error.

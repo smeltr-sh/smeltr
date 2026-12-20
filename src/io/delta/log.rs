@@ -89,7 +89,7 @@ impl Log {
         self.objects.memory.grant()
     }
 
-    fn path(&self, name: &str) -> Result<Path, String> {
+    pub(crate) fn path(&self, name: &str) -> Result<Path, String> {
         Path::parse(format!("{}/{name}", self.dir)).map_err(|e| format!("_delta_log/{name} is no path: {e}"))
     }
 
@@ -176,27 +176,6 @@ impl Log {
         }
         take(&mut line)?;
         Ok(true)
-    }
-
-    /// Byte ranges of `name`, fetched together, their bytes taken of `held`; Err when the account has no room for them.
-    pub(crate) fn ranges(
-        &self,
-        name: &str,
-        ranges: &[std::ops::Range<u64>],
-        held: &mut MemoryGrant,
-    ) -> Result<Vec<Bytes>, String> {
-        let path = self.path(name)?;
-        let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let reading = |e: String| format!("reading _delta_log/{name}: {e}");
-        // What does not fit `usize` is more than any account holds.
-        held.resize(usize::try_from(bytes).unwrap_or(usize::MAX))
-            .map_err(reading)?;
-        wait(
-            &self.objects.runtime,
-            self.objects.stall_after,
-            self.objects.store.get_ranges(&path, ranges),
-        )
-        .map_err(|e| reading(e.to_string()))
     }
 
     /// Writes `name` only where there is none. Ok(false) when there is one; Err when the answer is lost and it may or

@@ -35,15 +35,10 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use object_store::path::Path;
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::Compression;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{ChunkReader, Length};
 use serde_json::{Map, Value, json};
-use tokio_util::bytes::{Buf, Bytes};
 
 use super::log::{
     Action, Checkpoint, DeletionVector, Entry, FileAction, Log, Metadata, Name, Snapshot, each_since, file_key,
@@ -56,14 +51,8 @@ const SIDECARS: &str = "_sidecars";
 /// The columns of a checkpoint, one action to a row.
 const COLUMNS: [&str; 6] = ["txn", "add", "remove", "metaData", "protocol", "domainMetadata"];
 
-/// Rows converted from the log's JSON at a time.
-const ROWS_PER_BATCH: usize = 8192;
-
 /// A checkpoint's row group is written, and uploaded, once it is this large.
 const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
-
-/// Bytes read from a Parquet file's end in the hope of its whole footer.
-const FOOTER_GUESS: u64 = 64 * 1024;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -131,7 +120,7 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
                         && keep.keeps(&f.key, f.deleted, None)
                     {
                         rows.push_file(&f)?;
-                        if rows.len() == ROWS_PER_BATCH {
+                        if rows.len() == table::ROWS_PER_BATCH {
                             out.write(&rows.take()?)?;
                         }
                     }
@@ -139,16 +128,24 @@ pub(crate) fn write(log: &Log, snapshot: &Snapshot, clean_log: bool) -> Result<C
                 })?;
                 out.write(&rows.take()?)?;
             } else {
-                for_each_batch(log, &file.name, file.size, &["add", "remove"], |batch| {
-                    out.write_files(filtered(batch, &keep)?)
-                })?;
+                table::for_each_batch(
+                    log.objects(),
+                    &log.path(&file.name)?,
+                    file.size,
+                    &["add", "remove"],
+                    |batch| out.write_files(filtered(batch, &keep)?),
+                )?;
             }
         }
         for sidecar in &last.sidecars {
             let name = format!("{SIDECARS}/{}", sidecar_name(&sidecar.path));
-            for_each_batch(log, &name, sidecar.size_in_bytes as u64, &["add", "remove"], |batch| {
-                out.write_files(filtered(batch, &keep)?)
-            })?;
+            table::for_each_batch(
+                log.objects(),
+                &log.path(&name)?,
+                sidecar.size_in_bytes as u64,
+                &["add", "remove"],
+                |batch| out.write_files(filtered(batch, &keep)?),
+            )?;
         }
     }
     write_since(log, snapshot, &keep, &mut out)?;
@@ -183,24 +180,30 @@ pub(crate) fn sweep(log: &Log, root: &Location, checkpoint: &Checkpoint, metadat
     let retention = retention_ms(metadata, "delta.deletedFileRetentionDuration")?.unwrap_or(7 * DAY_MS);
     let (mut reachable, mut held) = (HashSet::new(), log.grant());
     for file in &checkpoint.files {
-        for_each_batch(log, &file.name, file.size, &["add", "remove"], |batch| {
-            for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
-                for names in actions(column.as_struct())?.into_iter().flatten() {
-                    let dv = names
-                        .deletion_vector
-                        .map(|dv| dv_file(root, &dv))
-                        .transpose()?
-                        .flatten();
-                    for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
-                        let len = key.as_ref().len();
-                        if reachable.insert(key) {
-                            held.add(len)?;
+        table::for_each_batch(
+            log.objects(),
+            &log.path(&file.name)?,
+            file.size,
+            &["add", "remove"],
+            |batch| {
+                for column in ["add", "remove"].iter().filter_map(|c| batch.column_by_name(c)) {
+                    for names in actions(column.as_struct())?.into_iter().flatten() {
+                        let dv = names
+                            .deletion_vector
+                            .map(|dv| dv_file(root, &dv))
+                            .transpose()?
+                            .flatten();
+                        for key in [Some(object(root, &names.path)?), dv].into_iter().flatten() {
+                            let len = key.as_ref().len();
+                            if reachable.insert(key) {
+                                held.add(len)?;
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
     let place = Path::parse(root.key("")).map_err(|e| e.to_string())?;
     let depth = place.parts().count();
@@ -511,7 +514,7 @@ fn write_since(log: &Log, snapshot: &Snapshot, keep: &Keep, out: &mut Out) -> Re
     each_since(log, snapshot, |f, _| {
         if keep.keeps(&f.key, f.deleted, Some(at)) {
             rows.push_file(f)?;
-            if rows.len() == ROWS_PER_BATCH {
+            if rows.len() == table::ROWS_PER_BATCH {
                 out.write(&rows.take()?)?;
             }
         }
@@ -776,7 +779,7 @@ pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>,
         "checkpointMetadata",
     ];
     let mut actions = Vec::new();
-    for_each_batch(log, name, size, &ROOTS, |batch| {
+    table::for_each_batch(log.objects(), &log.path(name)?, size, &ROOTS, |batch| {
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             for row in (0..batch.num_rows()).filter(|&row| column.is_valid(row)) {
                 let mut object = Map::new();
@@ -787,130 +790,6 @@ pub(crate) fn top_level(log: &Log, name: &str, size: u64) -> Result<Vec<Action>,
         Ok(())
     })?;
     Ok(actions)
-}
-
-/// Calls `each` with every row group of the Parquet file `name`, `size` bytes long, as one batch of its root columns
-/// named in `roots`. Only the footer and those columns are fetched, a row group at a time.
-fn for_each_batch(
-    log: &Log,
-    name: &str,
-    size: u64,
-    roots: &[&str],
-    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
-) -> Result<(), String> {
-    let bad = |e: ParquetError| format!("_delta_log/{name} is no Parquet file this writer reads: {e}");
-    let mut held = log.grant();
-    let metadata = Arc::new(footer(log, name, size, &mut held)?);
-    let options = ArrowReaderOptions::new();
-    let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
-    let descr = metadata.file_metadata().schema_descr();
-    let fields = descr.root_schema().get_fields();
-    let picked: Vec<usize> = (0..fields.len())
-        .filter(|&i| roots.contains(&fields[i].name()))
-        .collect();
-    if picked.is_empty() {
-        return Ok(());
-    }
-    for (i, group) in metadata.row_groups().iter().enumerate() {
-        if group.num_rows() == 0 {
-            continue;
-        }
-        let ranges: Vec<std::ops::Range<u64>> = (0..group.num_columns())
-            .filter(|&c| picked.contains(&descr.get_column_root_idx(c)))
-            .map(|c| {
-                let (start, length) = group.column(c).byte_range();
-                start..start + length
-            })
-            .collect();
-        let mut fetched_held = log.grant();
-        let pieces = log.ranges(name, &ranges, &mut fetched_held)?;
-        let fetched = Fetched {
-            len: size,
-            pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
-        };
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
-            .with_row_groups(vec![i])
-            .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
-            .with_batch_size(ROWS_PER_BATCH)
-            .build()
-            .map_err(bad)?;
-        let mut batch_held = log.grant();
-        for batch in reader {
-            let batch = batch.map_err(|e| format!("reading _delta_log/{name}: {e}"))?;
-            batch_held.resize(batch.get_array_memory_size())?;
-            each(batch)?;
-        }
-    }
-    Ok(())
-}
-
-/// The footer of the Parquet file `name`, `size` bytes long; `held` counts its bytes.
-fn footer(log: &Log, name: &str, size: u64, held: &mut MemoryGrant) -> Result<ParquetMetaData, String> {
-    let bad = |e: ParquetError| format!("_delta_log/{name} is no Parquet file this writer reads: {e}");
-    let mut tail = FOOTER_GUESS.min(size);
-    loop {
-        let start = size - tail;
-        let fetched = Fetched {
-            len: size,
-            pieces: (log
-                .ranges(name, std::slice::from_ref(&(start..size)), held)?
-                .into_iter())
-            .map(|bytes| (start, bytes))
-            .collect(),
-        };
-        match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
-            Ok(metadata) => {
-                held.resize(metadata.memory_size())?;
-                return Ok(metadata);
-            }
-            Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
-                tail = needed as u64;
-            }
-            Err(e) => return Err(bad(e)),
-        }
-    }
-}
-
-/// Parts of a file fetched from the store, read as the whole file is.
-struct Fetched {
-    len: u64,
-    /// Each part's offset in the file, and its bytes.
-    pieces: Vec<(u64, Bytes)>,
-}
-
-impl Fetched {
-    fn slice(&self, start: u64, length: Option<usize>) -> parquet::errors::Result<Bytes> {
-        for (offset, bytes) in &self.pieces {
-            let end = offset + bytes.len() as u64;
-            if (*offset..end).contains(&start) {
-                let from = (start - offset) as usize;
-                let to = length.map_or(bytes.len(), |l| from + l);
-                if to <= bytes.len() {
-                    return Ok(bytes.slice(from..to));
-                }
-            }
-        }
-        // The footer reader asks for more than was fetched to learn how much it needs.
-        Err(ParquetError::NeedMoreData((self.len - start) as usize))
-    }
-}
-
-impl Length for Fetched {
-    fn len(&self) -> u64 {
-        self.len
-    }
-}
-
-impl ChunkReader for Fetched {
-    type T = tokio_util::bytes::buf::Reader<Bytes>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        Ok(self.slice(start, None)?.reader())
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        self.slice(start, Some(length))
-    }
 }
 
 /// The table property `key`, a duration such as `interval 7 days 12 hours`, in milliseconds. None when it is not set;
@@ -1025,6 +904,8 @@ mod tests {
     use super::*;
     use crate::io::delta::log::commit_name;
     use crate::io::objects::{Objects, runtime};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use tokio_util::bytes::Bytes;
 
     const ME: &str = "me";
 
@@ -1373,26 +1254,34 @@ mod tests {
     #[test]
     fn a_row_group_of_a_checkpoint_is_read_a_batch_at_a_time() {
         let (_, log) = table();
-        let paths: Vec<String> = (0..ROWS_PER_BATCH * 2 + 1).map(|i| format!("p{i}")).collect();
+        let paths: Vec<String> = (0..table::ROWS_PER_BATCH * 2 + 1).map(|i| format!("p{i}")).collect();
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         create(&log, &[], &refs);
         let checkpoint = write(&log, &load(&log), true).unwrap();
         let file = &checkpoint.files[0];
         let mut held = log.grant();
         assert_eq!(
-            footer(&log, &file.name, file.size, &mut held).unwrap().num_row_groups(),
+            table::footer(log.objects(), &log.path(&file.name).unwrap(), file.size, &mut held)
+                .unwrap()
+                .num_row_groups(),
             1
         );
 
         let mut batches = Vec::new();
-        for_each_batch(&log, &file.name, file.size, &["add"], |batch| {
-            batches.push(batch.num_rows());
-            Ok(())
-        })
+        table::for_each_batch(
+            log.objects(),
+            &log.path(&file.name).unwrap(),
+            file.size,
+            &["add"],
+            |batch| {
+                batches.push(batch.num_rows());
+                Ok(())
+            },
+        )
         .unwrap();
 
         // The protocol, metaData and txn rows are in the group too.
-        assert_eq!(batches, [ROWS_PER_BATCH, ROWS_PER_BATCH, 4]);
+        assert_eq!(batches, [table::ROWS_PER_BATCH, table::ROWS_PER_BATCH, 4]);
     }
 
     #[test]

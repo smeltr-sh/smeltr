@@ -5,24 +5,37 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
 };
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType as Arrow, TimeUnit};
 use object_store::path::Path;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::{LogicalType, TimeUnit as ParquetTimeUnit};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use tokio_util::bytes::{Buf, Bytes};
 
 use crate::core::column::DataType;
 use crate::format::bytes_text::BytesForm;
 use crate::heartbeat::TableKey;
 use crate::io::objects::Objects;
 use crate::io::parquet::OTHER_KEYS;
+use crate::memory_bank::MemoryGrant;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
 use crate::plan::config::OtherKeys;
+
+/// Rows read or converted at a time.
+pub(crate) const ROWS_PER_BATCH: usize = 8192;
+
+/// Bytes read from a Parquet file's end in the hope of its whole footer.
+const FOOTER_GUESS: u64 = 64 * 1024;
 
 /// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
 pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
@@ -222,6 +235,135 @@ pub(crate) fn sweep(
         }
     }
     Ok(deleted)
+}
+
+/// Calls `each` with every row group of the Parquet file at `path`, `size` bytes long, as one batch of its root columns
+/// named in `roots`. Only the footer and those columns are fetched, a row group at a time.
+pub(crate) fn for_each_batch(
+    objects: &Objects,
+    path: &Path,
+    size: u64,
+    roots: &[&str],
+    mut each: impl FnMut(RecordBatch) -> Result<(), String>,
+) -> Result<(), String> {
+    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let mut held = objects.memory.grant();
+    let metadata = Arc::new(footer(objects, path, size, &mut held)?);
+    let options = ArrowReaderOptions::new();
+    let reader_metadata = ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(bad)?;
+    let descr = metadata.file_metadata().schema_descr();
+    let fields = descr.root_schema().get_fields();
+    let picked: Vec<usize> = (0..fields.len())
+        .filter(|&i| roots.contains(&fields[i].name()))
+        .collect();
+    if picked.is_empty() {
+        return Ok(());
+    }
+    for (i, group) in metadata.row_groups().iter().enumerate() {
+        if group.num_rows() == 0 {
+            continue;
+        }
+        let ranges: Vec<std::ops::Range<u64>> = (0..group.num_columns())
+            .filter(|&c| picked.contains(&descr.get_column_root_idx(c)))
+            .map(|c| {
+                let (start, length) = group.column(c).byte_range();
+                start..start + length
+            })
+            .collect();
+        let mut fetched_held = objects.memory.grant();
+        let pieces = objects.ranges(path, &ranges, &mut fetched_held)?;
+        let fetched = Fetched {
+            len: size,
+            pieces: ranges.iter().map(|r| r.start).zip(pieces).collect(),
+        };
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(fetched, reader_metadata.clone())
+            .with_row_groups(vec![i])
+            .with_projection(ProjectionMask::roots(descr, picked.iter().copied()))
+            .with_batch_size(ROWS_PER_BATCH)
+            .build()
+            .map_err(bad)?;
+        let mut batch_held = objects.memory.grant();
+        for batch in reader {
+            let batch = batch.map_err(|e| format!("reading {path}: {e}"))?;
+            batch_held.resize(batch.get_array_memory_size())?;
+            each(batch)?;
+        }
+    }
+    Ok(())
+}
+
+/// The footer of the Parquet file at `path`, `size` bytes long; `held` counts its bytes.
+pub(crate) fn footer(
+    objects: &Objects,
+    path: &Path,
+    size: u64,
+    held: &mut MemoryGrant,
+) -> Result<ParquetMetaData, String> {
+    let bad = |e: ParquetError| format!("{path} is no Parquet file this writer reads: {e}");
+    let mut tail = FOOTER_GUESS.min(size);
+    loop {
+        let start = size - tail;
+        let fetched = Fetched {
+            len: size,
+            pieces: (objects
+                .ranges(path, std::slice::from_ref(&(start..size)), held)?
+                .into_iter())
+            .map(|bytes| (start, bytes))
+            .collect(),
+        };
+        match ParquetMetaDataReader::new().parse_and_finish(&fetched) {
+            Ok(metadata) => {
+                held.resize(metadata.memory_size())?;
+                return Ok(metadata);
+            }
+            Err(ParquetError::NeedMoreData(needed)) if (needed as u64) > tail && (needed as u64) <= size => {
+                tail = needed as u64;
+            }
+            Err(e) => return Err(bad(e)),
+        }
+    }
+}
+
+/// Parts of a file fetched from the store, read as the whole file is.
+struct Fetched {
+    len: u64,
+    /// Each part's offset in the file, and its bytes.
+    pieces: Vec<(u64, Bytes)>,
+}
+
+impl Fetched {
+    fn slice(&self, start: u64, length: Option<usize>) -> parquet::errors::Result<Bytes> {
+        for (offset, bytes) in &self.pieces {
+            let end = offset + bytes.len() as u64;
+            if (*offset..end).contains(&start) {
+                let from = (start - offset) as usize;
+                let to = length.map_or(bytes.len(), |l| from + l);
+                if to <= bytes.len() {
+                    return Ok(bytes.slice(from..to));
+                }
+            }
+        }
+        // The footer reader asks for more than was fetched to learn how much it needs.
+        Err(ParquetError::NeedMoreData((self.len - start) as usize))
+    }
+}
+
+impl Length for Fetched {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl ChunkReader for Fetched {
+    type T = tokio_util::bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(self.slice(start, None)?.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.slice(start, Some(length))
+    }
 }
 
 /// Why a missing table is not written: its destination may not create it (`TableChanges::auto_create`).
