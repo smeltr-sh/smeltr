@@ -1009,8 +1009,8 @@ impl IcebergCommitter {
     /// snapshots' manifest lists, their manifests, and the files those list as not deleted.
     fn reachable(&self, held: &mut MemoryGrant) -> Result<HashSet<Path>, String> {
         let mut reachable = HashSet::new();
-        // Whether `uri` was newly reached. A file the table names in another store ends the sweep, as Iceberg's own
-        // removal does: the store may be this one written another way, and its files would look unreached.
+        // Whether `uri` was newly reached. A file the table names in another store ends the sweep with an error: the
+        // store may be this one written another way, and this store's files would then look unreached.
         let mut reach = |uri: &str, held: &mut MemoryGrant| {
             let key = self.location.key_of(uri)?;
             held.add(uri.len())?;
