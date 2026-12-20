@@ -6,13 +6,13 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the index and API key' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'how-it-works', title: 'Document IDs and bulk writes' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -20,23 +20,16 @@
 
 <GuideLayout
   title="Elasticsearch destination"
-  description="Index documents through the Elasticsearch Bulk API: an example, every setting, the fields it reads, and what to have ready."
+  description="Smeltr writes one JSON document per record. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Elasticsearch</h1>
   <p class="lede">
-    Writes each record as a JSON document through Elasticsearch's Bulk API, many documents to a
-    request.
+    Smeltr writes one JSON document per record. It groups documents into Elasticsearch Bulk API
+    requests, so check individual results when a batch succeeds but documents are missing.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Authorizes with the worker-host variable <code>ELASTIC_AUTH</code>, which holds the API key.
-    Replace the URL and index.
-  </p>
-  <pre><code>{@html highlight(json(examples.elasticDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the index and API key</h2>
   <ul>
     <li>
       Prepare the target index or data stream and its mappings, or let the account create them.
@@ -52,16 +45,48 @@
     </li>
   </ul>
 
+  <h2 id="example">Configure the destination</h2>
+  <p>
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Set <code>url</code> to your cluster and
+    <code>defaultIndex</code> to the target index or data stream. Check that the fields your route produces
+    match its mappings.
+  </p>
+  <p>Set <code>ELASTIC_AUTH</code> on each worker to the API key used by this example.</p>
+  <pre><code>{@html highlight(json(examples.elasticDestination))}</code></pre>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>Send a record with a unique value in a searchable field. Wait for the index to refresh.</li>
+    <li>
+      Search the target index for the value and inspect the document fields. If the document is
+      missing, check the worker log for individual indexing errors.
+    </li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>401 or 403</strong></dt>
+    <dd>
+      Check the API key, that each worker has the secret, and permissions on the target index.
+    </dd>
+    <dt><strong>Documents are refused</strong></dt>
+    <dd>
+      Read the per-record error. Check mappings, field types, document ids and the refused-record
+      answer before retrying.
+    </dd>
+  </dl>
+
   <h2 id="settings">Settings</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
   </p>
   <KindSettings group={DESTINATIONS} type="elasticsearch" />
 
-  <h2 id="fields-it-reads">Fields it reads</h2>
+  <h2 id="fields-it-reads">Per-record overrides</h2>
   <FieldsTable names={kind(DESTINATIONS, 'elasticsearch').reads ?? []} />
 
-  <h2 id="how-it-works">How it works</h2>
+  <h2 id="how-it-works">Document IDs and bulk writes</h2>
   <h3 id="duplicate-documents">Duplicate documents</h3>
   <div class="table-scroll">
     <table>
@@ -91,25 +116,6 @@
       >time series data stream</a
     > takes no ID of its own, so a record sent to one needs a null ID.
   </p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a record with a unique marker through the source, then search the index for it after a
-    refresh. Check the document's fields and the worker's delivery errors.
-  </p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>401 or 403</strong></dt>
-    <dd>
-      Check the API key, that each worker has the secret, and permissions on the target index.
-    </dd>
-    <dt><strong>Documents are refused</strong></dt>
-    <dd>
-      Read the per-record error. Check mappings, field types, document ids and the refused-record
-      answer before retrying.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

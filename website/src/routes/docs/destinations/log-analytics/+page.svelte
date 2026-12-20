@@ -6,12 +6,12 @@
   import { DESTINATIONS } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the workspace and rule' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'how-it-works', title: 'Ingestion and retries' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -19,20 +19,16 @@
 
 <GuideLayout
   title="Log Analytics workspace destination"
-  description="Send records to a Log Analytics workspace through a data collection rule: an example, every setting, and what to have ready."
+  description="Smeltr sends records to Azure Monitor’s Logs Ingestion API. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Log Analytics workspace</h1>
-  <p class="lede">Sends each record to a Log Analytics table, through a data collection rule.</p>
-
-  <h2 id="example">Example</h2>
-  <p>
-    Sends to the stream <code>Custom-Events_CL</code> of a data collection rule, signed in as the host's
-    managed identity.
+  <p class="lede">
+    Smeltr sends records to Azure Monitor’s Logs Ingestion API. A data collection rule maps the
+    incoming stream to a table in your Log Analytics workspace.
   </p>
-  <pre><code>{@html highlight(json(examples.logAnalyticsDestination))}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
+  <h2 id="before-you-start">Prepare the workspace and rule</h2>
   <ul>
     <li>
       Create the table and a data collection rule with a stream that sends to it. See Microsoft's
@@ -50,21 +46,28 @@
     <li>Allow workers to reach the endpoint on port 443.</li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="example">Configure the destination</h2>
   <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. Copy the ingestion endpoint and rule ID into
+    <code>endpoint</code>
+    and <code>ruleId</code>. Set <code>stream</code> to the input stream declared by the rule. Check that
+    its columns match the records you send.
   </p>
-  <KindSettings group={DESTINATIONS} type="logAnalytics" />
-
-  <h2 id="how-it-works">How it works</h2>
   <p>
-    The destination sends each batch as one gzipped JSON array to the rule's stream, signed in
-    through Entra ID. It reads no <code>__destination</code> field. It handles each answer as the
-    <a href="/docs/destinations/http#answers">HTTP destination</a> does.
+    This example uses the worker’s managed identity and the <code>Custom-Events_CL</code> stream. Grant
+    that identity access to the rule.
   </p>
+  <pre><code>{@html highlight(json(examples.logAnalyticsDestination))}</code></pre>
 
-  <h2 id="verify">Verify</h2>
-  <p>Send a record you can recognize through the source, then query its table in the workspace.</p>
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>Send a record with a unique field value and allow time for ingestion.</li>
+    <li>
+      Query the destination table in the workspace for that value. If the row is missing, check the
+      rule’s stream mapping and any transformation that filters rows.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
@@ -73,6 +76,19 @@
     <dt><strong>Records are refused with a 404</strong></dt>
     <dd>Check the rule id, the stream, and that the endpoint is the rule's.</dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
+  </p>
+  <KindSettings group={DESTINATIONS} type="logAnalytics" />
+
+  <h2 id="how-it-works">Ingestion and retries</h2>
+  <p>
+    The destination sends each batch as one gzipped JSON array to the rule's stream, signed in
+    through Entra ID. It reads no <code>__destination</code> field. It handles each answer as the
+    <a href="/docs/destinations/http#answers">HTTP destination</a> does.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

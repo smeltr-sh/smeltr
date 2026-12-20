@@ -7,16 +7,17 @@
   import { DESTINATIONS, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-reads', title: 'Fields it reads' },
+    { id: 'before-you-start', title: 'Check table compatibility' },
     { id: 'permissions', title: 'Storage permissions' },
-    { id: 'unity-catalog', title: 'Unity Catalog' },
-    { id: 'columns', title: 'Columns' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'example', title: 'Configure the destination' },
+    { id: 'verify', title: 'Verify the first write' },
+    { id: 'maintenance', title: 'Manage retention and cleanup' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-reads', title: 'Per-record overrides' },
+    { id: 'unity-catalog', title: 'Unity Catalog' },
+    { id: 'columns', title: 'Schema and partitions' },
+    { id: 'how-it-works', title: 'Files and commits' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -51,57 +52,37 @@
 
 <GuideLayout
   title="Delta Lake destination"
-  description="Commit records as Parquet files to a Delta table in S3, Google Cloud Storage or Azure Blob Storage through its _delta_log: an example, every setting, the storage permissions it needs, and the columns it writes."
+  description="Smeltr writes Parquet files to object storage and commits each new table version in _delta_log. Configure the destination and verify the first write."
   {sections}
 >
   <h1>Delta Lake</h1>
   <p class="lede">
-    Writes records as Parquet files to a Delta table in S3 (or a store that speaks its API), Google
-    Cloud Storage or Azure Blob Storage, and commits them as the next entry of the table's <code
+    Smeltr writes Parquet files to object storage and commits each new table version in <code
       >_delta_log</code
-    >. The table is reached by its location, or by its name in Databricks Unity Catalog. Each commit
-    is a version of the table.
+    >. Choose a storage path or an external table registered in Databricks Unity Catalog.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Check table compatibility</h2>
   <p>
-    Writes the table at <code>s3://lake/tables/access_log</code> with the worker host's AWS
-    credentials, and partitions it by <code>host</code> when it creates it.
+    <strong>Use a dedicated path for each table.</strong> Cleanup can delete unrelated files under
+    the table root. If another tool manages retention, disable <code>maintainTable</code>.
+    <a href="#maintenance">Review the cleanup schedule</a> before writing.
   </p>
-  <pre><code>{@html highlight(json(examples.deltaDestination))}</code></pre>
-  <ProductScreenshot
-    source="delta-destination-form"
-    width={832}
-    height={512}
-    alt="The Delta form on the Destinations page: id lake-access, table named by a location, location s3://lake/tables/access_log, each worker's credentials."
-    caption="A Delta destination on the Destinations page. Partition by, region, endpoint and role sit under Advanced."
-  />
-  <p>
-    Writes the same table in a MinIO bucket, signed with the access key in the worker-host variables <code
-      >MINIO_ACCESS_KEY</code
-    >
-    and <code>MINIO_SECRET_KEY</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.deltaMinioDestination))}</code></pre>
-
-  <h2 id="before-you-start">Before you start</h2>
   <ul>
     <li>
-      Have a bucket in S3 or a store that speaks its API, including conditional writes: a write with
-      <code>If-None-Match: *</code> must succeed only when no object is at its key. You can also use
-      a bucket in Google Cloud Storage, or a container in Azure Blob Storage. The table's location
-      names it:
-      <code>s3://bucket/path</code>, <code>gs://bucket/path</code> or
-      <code>abfss://container@account.dfs.core.windows.net/path</code>.
+      Use Amazon S3 (<code>s3://bucket/path</code>), Google Cloud Storage (<code
+        >gs://bucket/path</code
+      >) or Azure Blob Storage (<code>abfss://container@account.dfs.core.windows.net/path</code>).
+      S3-compatible stores must support conditional writes. A request with
+      <code>If-None-Match: *</code> must succeed only if the key is unused.
     </li>
     <li>
-      The table is the one at <code>location</code>, and the destination creates a missing one there
-      unless <code>autoCreate</code> is off. Or it is the external table <code>unityCatalog</code>
-      names, which must exist: see
-      <a href="#unity-catalog">Unity Catalog</a>. A table that Unity Catalog manages is not written.
+      For a direct path, Smeltr creates a missing table unless <code>autoCreate</code> is off. If
+      you disable it, create the table first. For <a href="#unity-catalog">Unity Catalog</a>, use an
+      existing external table. Managed tables are unsupported.
     </li>
     <li>
-      A table that exists is one this writer can append to:
+      Check existing tables against these requirements before starting the destination.
       <ul>
         <li>
           its protocol needs reader version 3 or lower and writer version 7 or lower, and each
@@ -146,28 +127,19 @@
       The destination refuses to start on any other, and says why.
     </li>
     <li>
-      Give the credentials that sign for storage the permissions listed under
-      <a href="#permissions">Storage permissions</a>: the access key or role the destination names
-      (S3 only), else the worker host's own. Through Unity Catalog, the credentials it vends must
-      carry them.
+      Grant <a href="#permissions">storage permissions</a> to the configured S3 key or role, or to the
+      worker identity if you use its credentials. For Unity Catalog, check the permissions of the credentials
+      it issues.
     </li>
     <li>
-      Send this destination records of one type: the routes writing to it write the same record,
-      which is the table's schema. See <a href="#columns">Columns</a>.
+      All routes writing to this destination must produce the same record type. See <a
+        href="#columns">Schema and partitions</a
+      >.
     </li>
   </ul>
 
-  <h2 id="settings">Settings</h2>
-  <p>
-    It also takes the settings <a href="/docs/destinations#settings">every destination</a> takes.
-  </p>
-  <KindSettings group={DESTINATIONS} type="delta" />
-
-  <h2 id="fields-it-reads">Fields it reads</h2>
-  <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
-
   <h2 id="permissions">Storage permissions</h2>
-  <p>Whatever signs for storage needs, under the table's location:</p>
+  <p>For S3, grant the following permissions for the table path.</p>
   <ul>
     <li><code>s3:ListBucket</code> on the table's location;</li>
     <li><code>s3:GetObject</code>, <code>s3:PutObject</code> and <code>s3:DeleteObject</code>;</li>
@@ -184,176 +156,47 @@
     starts from may assume it.
   </p>
 
-  <h2 id="unity-catalog">Unity Catalog</h2>
+  <h2 id="example">Configure the destination</h2>
   <p>
-    A Delta table registered in Databricks Unity Catalog is named by <code>unityCatalog</code>, in
-    place of <code>location</code>. The destination signs in to the workspace as a service
-    principal, takes the table's location and storage credentials from Unity Catalog, and renews the
-    credentials before they expire, so it holds no storage credentials of its own. The table is an
-    external Delta table in S3, Google Cloud Storage or Azure Blob Storage, and it must exist.
-    Everything after that is as for a table named by
-    <code>location</code>.
+    In <a href="/docs/destinations#create">Build → Destinations</a>, choose
+    <strong>+ Add destination</strong>. For direct access, set <code>location</code> to the table
+    root. For catalog access, use <code>unityCatalog</code> and select an existing external table.
   </p>
   <p>
-    Writes the external table <code>main.logs.web</code>, signed in to its workspace as the service
-    principal whose OAuth secret is in the worker-host variable
-    <code>DATABRICKS_CLIENT_SECRET</code>. The table's S3 bucket is in <code>us-west-2</code>.
+    This example uses the worker’s AWS credentials to write to <code
+      >s3://lake/tables/access_log</code
+    >. The <code>host</code> partition applies only when Smeltr creates the table.
   </p>
-  <pre><code>{@html highlight(json(examples.deltaUnityCatalogDestination))}</code></pre>
-
-  <h3 id="unity-catalog-databricks">Set up Databricks</h3>
+  <pre><code>{@html highlight(json(examples.deltaDestination))}</code></pre>
+  <ProductScreenshot
+    source="delta-destination-form"
+    width={832}
+    height={512}
+    alt="The Delta form on the Destinations page: id lake-access, table named by a location, location s3://lake/tables/access_log, each worker's credentials."
+    caption="A Delta destination on the Destinations page. Partition by, region, endpoint and role sit under Advanced."
+  />
   <p>
-    Create the service principal and its OAuth secret as Databricks'
-    <a href="https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m"
-      >OAuth machine-to-machine authentication</a
+    Writes the same table in a MinIO bucket, signed with the access key in the worker-host variables <code
+      >MINIO_ACCESS_KEY</code
     >
-    describes, and give it access to the table as
-    <a href="https://docs.databricks.com/aws/en/external-access/credential-vending"
-      >credential vending for external system access</a
-    >
-    describes. Then:
+    and <code>MINIO_SECRET_KEY</code>.
   </p>
-  <ul>
-    <li><code>workspace</code> is the workspace's URL;</li>
-    <li><code>table</code> is the table's name, <code>catalog.schema.table</code>;</li>
-    <li><code>clientId</code> is the service principal's client id;</li>
+  <pre><code>{@html highlight(json(examples.deltaMinioDestination))}</code></pre>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
     <li>
-      <code>clientSecret</code> is the <a href="/docs/secrets">credential</a> holding its OAuth secret;
+      Send a record with a unique value in an existing column. Allow one commit interval (<code
+        >fileIntervalSecs</code
+      >).
     </li>
     <li>
-      <code>region</code>, beside <code>unityCatalog</code>, is the region of the table's S3 bucket.
+      Check the table history or <code>_delta_log/</code> for a new version. Query that version with a
+      Delta reader and confirm the value appears.
     </li>
-  </ul>
+  </ol>
 
-  <h3 id="unity-catalog-refused">What is refused</h3>
-  <p>The configuration is refused when a Delta destination:</p>
-  <ul>
-    <li>names both <code>location</code> and <code>unityCatalog</code>, or neither;</li>
-    <li>
-      gives a <code>workspace</code> that is not an <code>https://</code> address with nothing after
-      its host, or an <code>http://</code> one off this host;
-    </li>
-    <li>names a <code>table</code> that is not three parts, <code>catalog.schema.table</code>;</li>
-    <li>names no <code>clientId</code>;</li>
-    <li>
-      names <code>accessKeyId</code>, <code>secretAccessKey</code>, <code>roleArn</code> or
-      <code>authEndpoint</code> beside <code>unityCatalog</code>: the destination takes its storage
-      credentials from Unity Catalog.
-    </li>
-  </ul>
-  <p>
-    The destination refuses to start on a table that is not Delta or not external, and on one
-    reached through a multi-region access point.
-  </p>
-
-  <h2 id="columns">Columns</h2>
-  <p>
-    The table's schema is the record the routes write here, its fields the table's columns, nested
-    fields as structs and arrays as arrays. A missing table is created with that schema, as a plain
-    Delta table, with <code>partitionBy</code> as its partition columns. A table that exists keeps
-    its columns and its partitioning: a field it lacks, at any depth, is added as a nullable column
-    before any file is written, and a column the record lacks reads as null in the rows written. A
-    field that can hold no value,
-    <code>null</code> or a list or closed struct of nothing else, has no column. With
-    <code>autoCreate</code> off, the destination refuses to start until the table exists. With
-    <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
-    the record has a field the table lacks, and under <code>otherKeys</code> <code>each</code> it
-    refuses a row whose key the table has no column for. Each field is written as the Delta type of
-    its
-    <a href="/docs/code-reference#types">record type</a>:
-  </p>
-  <div class="table-scroll">
-    <table>
-      <thead><tr><th scope="col">Record type</th><th scope="col">Delta type</th></tr></thead>
-      <tbody>
-        <tr><th scope="row"><code>bool</code></th><td><code>boolean</code></td></tr>
-        <tr><th scope="row"><code>i64</code></th><td><code>long</code></td></tr>
-        <tr
-          ><th scope="row"><code>duration</code></th><td
-            ><code>long</code>, its count of microseconds</td
-          ></tr
-        >
-        <tr><th scope="row"><code>f64</code></th><td><code>double</code></td></tr>
-        <tr><th scope="row"><code>str</code></th><td><code>string</code></td></tr>
-        <tr
-          ><th scope="row"><code>variant</code></th><td
-            >JSON <code>string</code>, or native <code>variant</code> in a table with the
-            <code>variantType</code> feature</td
-          ></tr
-        >
-        <tr><th scope="row"><code>datetime</code></th><td><code>timestamp</code>, in UTC</td></tr>
-        <tr><th scope="row"><code>bytes</code></th><td><code>binary</code></td></tr>
-        <tr><th scope="row"><code>array&lt;T&gt;</code></th><td><code>array</code></td></tr>
-        <tr
-          ><th scope="row"><code>{'{name: T, ...}'}</code></th><td
-            ><code>struct</code>; an open object's other keys go in a column named
-            <code>rest</code>, a map of strings in a new table</td
-          ></tr
-        >
-      </tbody>
-    </table>
-  </div>
-  <p>
-    It refuses to start when the table holds a field as another type, or has two columns of one
-    struct whose names differ only in case. A partition column is a top-level column of a primitive
-    type other than <code>bytes</code>.
-  </p>
-  <p>
-    In a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, each new
-    array's element also takes an id in <code>delta.columnMapping.nested.ids</code>, and the files
-    carry it, as an Iceberg reader of the table needs.
-  </p>
-
-  <h3 id="identity-columns">Identity columns</h3>
-  <p>
-    The destination generates the values of each top-level identity column the record does not
-    write. Each row takes the next value in the column's sequence, which starts at
-    <code>delta.identity.start</code>, moves by <code>delta.identity.step</code> and lies past
-    <code>delta.identity.highWaterMark</code>. No value is given twice, by this writer or another.
-    It reserves values a block at a time, in commits that raise the high-water mark, so the mark can
-    stand past the largest value in the table. A row that would take a value past a
-    <code>long</code>'s range is <a href="/docs/delivery#refused">refused</a>. The record may write
-    an identity column only if the column sets <code>delta.identity.allowExplicitInsert</code>; its
-    values are then written as they are.
-  </p>
-
-  <h3 id="column-defaults">Column defaults</h3>
-  <p>
-    A top-level column the record does not write takes its default in every row, partition columns
-    too. The default must be a literal of the column's type, such as <code>42</code>,
-    <code>'n/a'</code>, <code>DATE '2024-01-01'</code> or
-    <code>TIMESTAMP '2024-01-01 00:00:00Z'</code>. A <code>timestamp</code> default names its zone;
-    a
-    <code>timestamp_ntz</code> default does not. A default that is not such a literal, or is on a column
-    below the top level, refuses the table.
-  </p>
-
-  <h2 id="how-it-works">How it works</h2>
-  <p>
-    When it starts, the destination reads the table, or creates it, and adds the record's new
-    columns, as <code>autoCreate</code> and <code>evolveSchema</code> let it. It writes records as Parquet
-    files under the table's root, in a directory per partition value:
-  </p>
-  <pre><code>{layout}</code></pre>
-  <p>
-    A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
-    path. Each file also holds the partition columns, which a table that names
-    <code>materializePartitionColumns</code> requires. Where a partition value is empty, the file
-    holds null for that column. A row whose partition values would make a file's key longer than
-    1024 bytes is
-    <a href="/docs/delivery#refused">refused</a>.
-  </p>
-  <p>
-    The destination commits its files as the table's next version when
-    <code>fileIntervalSecs</code> passes, or sooner when the records it holds near its share of the
-    worker's memory. A batch is acknowledged once the commit holding its records succeeds. Other
-    writers may write the same table. A failed write is tried again until
-    <code>stallAfterSecs</code>, and then the batches are written again. When storage's answer to a
-    commit is lost past that point, its rows may be in the table twice. Where the table sets
-    <code>delta.enableInCommitTimestamps</code> to <code>true</code>, each commit records the time
-    it was made, or, when the commit before it is dated at that time or later, one millisecond after
-    that commit, so the table's history stays in order when clocks differ.
-  </p>
+  <h2 id="maintenance">Manage retention and cleanup</h2>
   <p>
     Turn off <code>maintainTable</code> if another tool maintains the table. Smeltr then stops deleting
     old log entries and orphan files.
@@ -400,13 +243,6 @@
     > after a day.
   </p>
 
-  <h2 id="verify">Verify</h2>
-  <p>
-    Send a record with a unique marker through the source. After <code>fileIntervalSecs</code>, look
-    for a new commit under <code>_delta_log/</code>, or a new version in the table's history, and
-    query the table for the marker with any engine that reads Delta.
-  </p>
-
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
     <dt>
@@ -439,7 +275,7 @@
     </dt>
     <dd>
       The table's protocol asks for more than this writer does. Write to a table whose protocol
-      <a href="#before-you-start">Before you start</a> lists.
+      <a href="#before-you-start">Check table compatibility</a> lists.
     </dd>
     <dt><strong>the table maps columns by …, which this writer does not</strong></dt>
     <dd>Write to a table that maps columns by name or by id, or not at all.</dd>
@@ -598,6 +434,186 @@
       SAS token or a Google Cloud token.
     </dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    See also the settings <a href="/docs/destinations#settings">common to all destinations</a>.
+  </p>
+  <KindSettings group={DESTINATIONS} type="delta" />
+
+  <h2 id="fields-it-reads">Per-record overrides</h2>
+  <FieldsTable names={kind(DESTINATIONS, 'delta').reads ?? []} />
+
+  <h2 id="unity-catalog">Unity Catalog</h2>
+  <p>
+    A Delta table registered in Databricks Unity Catalog is named by <code>unityCatalog</code>, in
+    place of <code>location</code>. The destination signs in to the workspace as a service
+    principal, takes the table's location and storage credentials from Unity Catalog, and renews the
+    credentials before they expire, so it holds no storage credentials of its own. The table is an
+    external Delta table in S3, Google Cloud Storage or Azure Blob Storage, and it must exist.
+    Everything after that is as for a table named by
+    <code>location</code>.
+  </p>
+  <p>
+    Writes the external table <code>main.logs.web</code>, signed in to its workspace as the service
+    principal whose OAuth secret is in the worker-host variable
+    <code>DATABRICKS_CLIENT_SECRET</code>. The table's S3 bucket is in <code>us-west-2</code>.
+  </p>
+  <pre><code>{@html highlight(json(examples.deltaUnityCatalogDestination))}</code></pre>
+
+  <h3 id="unity-catalog-databricks">Set up Databricks</h3>
+  <p>
+    Create the service principal and its OAuth secret as Databricks'
+    <a href="https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m"
+      >OAuth machine-to-machine authentication</a
+    >
+    describes, and give it access to the table as
+    <a href="https://docs.databricks.com/aws/en/external-access/credential-vending"
+      >credential vending for external system access</a
+    >
+    describes. Then:
+  </p>
+  <ul>
+    <li><code>workspace</code> is the workspace's URL;</li>
+    <li><code>table</code> is the table's name, <code>catalog.schema.table</code>;</li>
+    <li><code>clientId</code> is the service principal's client id;</li>
+    <li>
+      <code>clientSecret</code> is the <a href="/docs/secrets">credential</a> holding its OAuth secret;
+    </li>
+    <li>
+      <code>region</code>, beside <code>unityCatalog</code>, is the region of the table's S3 bucket.
+    </li>
+  </ul>
+
+  <h3 id="unity-catalog-refused">What is refused</h3>
+  <p>The configuration is refused when a Delta destination:</p>
+  <ul>
+    <li>names both <code>location</code> and <code>unityCatalog</code>, or neither;</li>
+    <li>
+      gives a <code>workspace</code> that is not an <code>https://</code> address with nothing after
+      its host, or an <code>http://</code> one off this host;
+    </li>
+    <li>names a <code>table</code> that is not three parts, <code>catalog.schema.table</code>;</li>
+    <li>names no <code>clientId</code>;</li>
+    <li>
+      names <code>accessKeyId</code>, <code>secretAccessKey</code>, <code>roleArn</code> or
+      <code>authEndpoint</code> beside <code>unityCatalog</code>: the destination takes its storage
+      credentials from Unity Catalog.
+    </li>
+  </ul>
+  <p>
+    The destination refuses to start on a table that is not Delta or not external, and on one
+    reached through a multi-region access point.
+  </p>
+
+  <h2 id="columns">Schema and partitions</h2>
+  <p>
+    The table's schema is the record the routes write here, its fields the table's columns, nested
+    fields as structs and arrays as arrays. A missing table is created with that schema, as a plain
+    Delta table, with <code>partitionBy</code> as its partition columns. A table that exists keeps
+    its columns and its partitioning: a field it lacks, at any depth, is added as a nullable column
+    before any file is written, and a column the record lacks reads as null in the rows written. A
+    field that can hold no value,
+    <code>null</code> or a list or closed struct of nothing else, has no column. With
+    <code>autoCreate</code> off, the destination refuses to start until the table exists. With
+    <code>evolveSchema</code> off, it never changes the table's columns: it refuses to start while
+    the record has a field the table lacks, and under <code>otherKeys</code> <code>each</code> it
+    refuses a row whose key the table has no column for. Each field is written as the Delta type of
+    its
+    <a href="/docs/code-reference#types">record type</a>:
+  </p>
+  <div class="table-scroll">
+    <table>
+      <thead><tr><th scope="col">Record type</th><th scope="col">Delta type</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>bool</code></th><td><code>boolean</code></td></tr>
+        <tr><th scope="row"><code>i64</code></th><td><code>long</code></td></tr>
+        <tr
+          ><th scope="row"><code>duration</code></th><td
+            ><code>long</code>, its count of microseconds</td
+          ></tr
+        >
+        <tr><th scope="row"><code>f64</code></th><td><code>double</code></td></tr>
+        <tr><th scope="row"><code>str</code></th><td><code>string</code></td></tr>
+        <tr
+          ><th scope="row"><code>variant</code></th><td
+            >JSON <code>string</code>, or native <code>variant</code> in a table with the
+            <code>variantType</code> feature</td
+          ></tr
+        >
+        <tr><th scope="row"><code>datetime</code></th><td><code>timestamp</code>, in UTC</td></tr>
+        <tr><th scope="row"><code>bytes</code></th><td><code>binary</code></td></tr>
+        <tr><th scope="row"><code>array&lt;T&gt;</code></th><td><code>array</code></td></tr>
+        <tr
+          ><th scope="row"><code>{'{name: T, ...}'}</code></th><td
+            ><code>struct</code>; an open object's other keys go in a column named
+            <code>rest</code>, a map of strings in a new table</td
+          ></tr
+        >
+      </tbody>
+    </table>
+  </div>
+  <p>
+    It refuses to start when the table holds a field as another type, or has two columns of one
+    struct whose names differ only in case. A partition column is a top-level column of a primitive
+    type other than <code>bytes</code>.
+  </p>
+  <p>
+    In a table that sets <code>delta.enableIcebergCompatV2</code> to <code>true</code>, each new
+    array's element also takes an id in <code>delta.columnMapping.nested.ids</code>, and the files
+    carry it, as an Iceberg reader of the table needs.
+  </p>
+
+  <h3 id="identity-columns">Identity columns</h3>
+  <p>
+    The destination generates the values of each top-level identity column the record does not
+    write. Each row takes the next value in the column's sequence, which starts at
+    <code>delta.identity.start</code>, moves by <code>delta.identity.step</code> and lies past
+    <code>delta.identity.highWaterMark</code>. No value is given twice, by this writer or another.
+    It reserves values a block at a time, in commits that raise the high-water mark, so the mark can
+    stand past the largest value in the table. A row that would take a value past a
+    <code>long</code>'s range is <a href="/docs/delivery#refused">refused</a>. The record may write
+    an identity column only if the column sets <code>delta.identity.allowExplicitInsert</code>; its
+    values are then written as they are.
+  </p>
+
+  <h3 id="column-defaults">Column defaults</h3>
+  <p>
+    A top-level column the record does not write takes its default in every row, partition columns
+    too. The default must be a literal of the column's type, such as <code>42</code>,
+    <code>'n/a'</code>, <code>DATE '2024-01-01'</code> or
+    <code>TIMESTAMP '2024-01-01 00:00:00Z'</code>. A <code>timestamp</code> default names its zone;
+    a
+    <code>timestamp_ntz</code> default does not. A default that is not such a literal, or is on a column
+    below the top level, refuses the table.
+  </p>
+
+  <h2 id="how-it-works">Files and commits</h2>
+  <p>
+    When it starts, the destination reads the table, or creates it, and adds the record's new
+    columns, as <code>autoCreate</code> and <code>evolveSchema</code> let it. It writes records as Parquet
+    files under the table's root, in a directory per partition value:
+  </p>
+  <pre><code>{layout}</code></pre>
+  <p>
+    A null or empty partition value is written as <code>__HIVE_DEFAULT_PARTITION__</code> in the
+    path. Each file also holds the partition columns, which a table that names
+    <code>materializePartitionColumns</code> requires. Where a partition value is empty, the file
+    holds null for that column. A row whose partition values would make a file's key longer than
+    1024 bytes is
+    <a href="/docs/delivery#refused">refused</a>.
+  </p>
+  <p>
+    The destination commits its files as the table's next version when
+    <code>fileIntervalSecs</code> passes, or sooner when the records it holds near its share of the
+    worker's memory. A batch is acknowledged once the commit holding its records succeeds. Other
+    writers may write the same table. A failed write is tried again until
+    <code>stallAfterSecs</code>, and then the batches are written again. When storage's answer to a
+    commit is lost past that point, its rows may be in the table twice. Where the table sets
+    <code>delta.enableInCommitTimestamps</code> to <code>true</code>, each commit records the time
+    it was made, or, when the commit before it is dated at that time or later, one millisecond after
+    that commit, so the table's history stays in order when clocks differ.
+  </p>
 
   <h2 id="see-also">See also</h2>
   <ul>

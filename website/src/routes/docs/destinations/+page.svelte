@@ -9,14 +9,14 @@
   // Every __destination field some kind reads, once each, in the order the kinds list them.
   const reads = [...new Set(DESTINATIONS.kinds.flatMap((k) => k.reads ?? []))];
   const sections = [
-    { id: 'kinds', title: 'Kinds' },
-    { id: 'flow', title: 'How it works' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'formats', title: 'Formats' },
-    { id: 'fields', title: 'Fields' },
+    { id: 'kinds', title: 'Choose a destination' },
     { id: 'create', title: 'Add a destination' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'verify', title: 'Verify the first write' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'flow', title: 'Record flow' },
+    { id: 'settings', title: 'Common settings' },
+    { id: 'formats', title: 'Formats' },
+    { id: 'fields', title: 'Common fields' },
     { id: 'see-also', title: 'See also' },
   ];
 </script>
@@ -28,11 +28,11 @@
 >
   <h1>Destinations</h1>
   <p class="lede">
-    A destination writes the records a route sends it to a system. Each kind of destination has a
-    page of its own.
+    A destination sends records from a route to an external system. Choose where the records should
+    go, grant workers access and use the connector guide to verify the first write.
   </p>
 
-  <h2 id="kinds">Kinds</h2>
+  <h2 id="kinds">Choose a destination</h2>
   <ConnectorIndex entries={destinations} />
   {#if upcomingDestinations.length}
     <p>
@@ -41,10 +41,49 @@
     </p>
   {/if}
 
-  <h2 id="flow">How it works</h2>
+  <h2 id="create">Add a destination</h2>
+  <ol>
+    <li>Select the worker group and work on a branch.</li>
+    <li>Open Build → Destinations and choose <strong>+ Add destination</strong>.</li>
+    <li>
+      Choose its type, give it a unique id and fill in its settings, then choose <strong>Add</strong
+      >. Save the page.
+    </li>
+    <li>
+      Add the destination to a route’s delivery path. Check that the path condition matches the
+      records you want to send from the <a href="/docs/sources">source</a>. See the
+      <a href="/docs/first-pipeline#route">routing example</a>.
+    </li>
+    <li><a href="/docs/review">Review and deploy</a>, then <a href="#verify">verify it</a>.</li>
+  </ol>
+
+  <h2 id="verify">Verify the first write</h2>
+  <ol>
+    <li>Check that the intended workers are online and run the deployed commit.</li>
+    <li>Send a record you can recognize through a source and a route to the destination.</li>
+    <li>Check Status and Logs for source, routing or destination errors.</li>
+    <li>Find the record at the destination and check its fields.</li>
+  </ol>
+  <p>A preview of a saved sample checks the pipeline, not the live connection.</p>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>No records arrive</strong></dt>
+    <dd>
+      Follow <a href="/docs/troubleshooting#no-output">No records arriving</a> to check input, worker
+      configuration, routing, filtering and delivery in order.
+    </dd>
+    <dt><strong>TLS verification fails</strong></dt>
+    <dd>
+      Check the server name and the connector's <code>trustedAuthorities</code>. If the server uses
+      a private CA, the connector must trust it.
+    </dd>
+  </dl>
+
+  <h2 id="flow">Record flow</h2>
   <DataPath />
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="settings">Common settings</h2>
   <p>
     A destination is one entry of the bundle's Destinations array. Every kind takes these settings:
   </p>
@@ -111,51 +150,12 @@
     </table>
   </div>
 
-  <h2 id="fields">Fields</h2>
+  <h2 id="fields">Common fields</h2>
   <p>
     Smeltr never sends a record field whose name starts with <code>__</code>. A pipeline sets
     <code>__destination</code> fields to steer a record, and each kind reads only its own:
   </p>
   <FieldsTable names={reads} />
-
-  <h2 id="create">Add a destination</h2>
-  <ol>
-    <li>Select the worker group and work on a branch.</li>
-    <li>Open Build → Destinations and choose <strong>+ Add destination</strong>.</li>
-    <li>
-      Choose its type, give it a unique id and fill in its settings, then choose <strong>Add</strong
-      >. Save the page.
-    </li>
-    <li>
-      Connect it to a route's delivery path, whose condition selects the records it receives from a
-      <a href="/docs/sources">source</a>.
-      <a href="/docs/first-pipeline#route">Follow the routing example</a>.
-    </li>
-    <li><a href="/docs/review">Review and deploy</a>, then <a href="#verify">verify it</a>.</li>
-  </ol>
-
-  <h2 id="verify">Verify</h2>
-  <ol>
-    <li>Check that the intended workers are online and run the deployed commit.</li>
-    <li>Send a record you can recognize through a source and a route to the destination.</li>
-    <li>Check Status and Logs for source, routing or destination errors.</li>
-    <li>Find the record at the destination and check its fields.</li>
-  </ol>
-  <p>A preview of a saved sample checks the pipeline, not the live connection.</p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>No records arrive</strong></dt>
-    <dd>
-      Follow <a href="/docs/troubleshooting#no-output">No records arriving</a> to check input, worker
-      configuration, routing, filtering and delivery in order.
-    </dd>
-    <dt><strong>TLS verification fails</strong></dt>
-    <dd>
-      Check the server name and the connector's <code>trustedAuthorities</code>. If the server uses
-      a private CA, the connector must trust it.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>

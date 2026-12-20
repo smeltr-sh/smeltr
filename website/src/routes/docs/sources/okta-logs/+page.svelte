@@ -7,16 +7,16 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'sign-in', title: 'How it signs in' },
+    { id: 'sign-in', title: 'Choose an Okta identity' },
     { id: 'service-app', title: 'Set up a service app' },
     { id: 'api-token', title: 'Set up an API token' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'start-and-stop', title: 'Where it starts' },
-    { id: 'how-it-works', title: 'How it works' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'start-and-stop', title: 'Choose the read range' },
+    { id: 'how-it-works', title: 'Polling and rate limits' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -24,34 +24,20 @@
 
 <GuideLayout
   title="Okta System Log source"
-  description="Read an Okta org's System Log, signed in as a service app or with an API token: how to set up each, every setting, and the errors Okta gives."
+  description="Smeltr polls the Okta System Log in the order Okta stores events. Configure the source and verify delivery."
   {sections}
 >
   <h1>Okta System Log</h1>
-  <p class="lede">Reads an Okta org's System Log, every event once, in the order Okta stored it.</p>
+  <p class="lede">
+    Smeltr polls the Okta System Log in the order Okta stores events. Use a service app for ongoing
+    collection so access survives changes to administrator accounts.
+  </p>
   <p>
     The source polls Okta's
     <a href="https://developer.okta.com/docs/reference/api/system-log/">System Log API</a>.
   </p>
 
-  <h2 id="example">Example</h2>
-  <p>
-    Reads the System Log of <code>acme.okta.com</code>. The source signs in as the service app
-    <code>0oa1b2c3d4e5f6g7h8i9</code> and reads its private key from the worker-host variable
-    <code>OKTA_PRIVATE_KEY</code>.
-  </p>
-  <pre><code>{@html highlight(json(examples.oktaLogsSource))}</code></pre>
-  <ProductScreenshot
-    source="okta-logs-source-form"
-    height={2100}
-    crop={{ x: 608, y: 538, width: 1664, height: 1024 }}
-    alt="The Okta System Log form in the add source dialog: id okta-audit, org https://acme.okta.com, sign in as a service app, client id 0oa1b2c3d4e5f6g7h8i9."
-    caption="The same source in the add source dialog, before you pick its private key."
-  />
-  <p>The same source, signing in with an API token instead:</p>
-  <pre><code>{@html highlight(json(examples.oktaTokenSource))}</code></pre>
-
-  <h2 id="sign-in">How it signs in</h2>
+  <h2 id="sign-in">Choose an Okta identity</h2>
   <p>
     The source signs in to Okta as a service app or with an API token. For a service app, set
     <code>clientId</code> and <code>privateKey</code>; for an API token, set <code>token</code>.
@@ -113,52 +99,38 @@
     it in a <a href="/docs/secrets">credential</a> and name it in <code>token</code>.
   </p>
 
-  <h2 id="settings">Settings</h2>
+  <h2 id="example">Configure the source</h2>
   <p>
-    Set <code>org</code> to the address your users sign in at, such as
-    <code>https://acme.okta.com</code>, or to the org's custom domain. The source also takes the
-    settings
-    <a href="/docs/sources#settings">every source</a> takes.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Enter your org URL and select the sign-in method you prepared. For a service app, use the client
+    ID and a credential containing the matching private key.
   </p>
-  <KindSettings group={SOURCES} type="oktaLogs" />
+  <p>
+    This example uses service app <code>0oa1b2c3d4e5f6g7h8i9</code> in <code>acme.okta.com</code>.
+    Set <code>OKTA_PRIVATE_KEY</code> on each worker.
+  </p>
+  <pre><code>{@html highlight(json(examples.oktaLogsSource))}</code></pre>
+  <ProductScreenshot
+    source="okta-logs-source-form"
+    height={2100}
+    crop={{ x: 608, y: 538, width: 1664, height: 1024 }}
+    alt="The Okta System Log form in the add source dialog: id okta-audit, org https://acme.okta.com, sign in as a service app, client id 0oa1b2c3d4e5f6g7h8i9."
+    caption="The same source in the add source dialog, before you pick its private key."
+  />
+  <p>The same source, signing in with an API token instead:</p>
+  <pre><code>{@html highlight(json(examples.oktaTokenSource))}</code></pre>
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    Each record is one event, exactly as Okta sends it. <code>__source.url</code> holds the address of
-    the page the source read it from.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'oktaLogs').fields ?? []} />
-
-  <h2 id="start-and-stop">Where it starts</h2>
-  <p>
-    The first poll asks for the last seven days of events. With <code>start</code> set to
-    <code>new</code>, it asks only for events from the first poll onward. After that, the source
-    resumes at the last page every destination took, so a restarted worker neither skips nor repeats
-    events, and changing <code>start</code> does not replay anything. The source keeps reading until you
-    remove it.
-  </p>
-
-  <h2 id="how-it-works">How it works</h2>
-  <p>
-    One worker of the group holds the source. Each poll asks the System Log API for events in
-    ascending order and follows Okta's next links until a page holds nothing new, then waits
-    <code>pollIntervalSecs</code> from the poll's start. When the source reaches Okta's rate limit, it
-    waits until the reset time Okta names.
-  </p>
-  <p>
-    As a service app, the source signs a key assertion with <code>privateKey</code> and asks the
-    org's token endpoint, <code>/oauth2/v1/token</code>, for a token for the
-    <code>okta.logs.read</code> scope. The source makes its own DPoP key when it starts, and proves each
-    request with it when the app requires DPoP. The source renews the token shortly before it expires,
-    and signs in again when Okta refuses a token it has already used.
-  </p>
-  <p>The source follows no redirects, because it sends its credentials with every request.</p>
-
-  <h2 id="verify">Verify</h2>
-  <p>
-    Sign in to the org, then look at the destination for an event with <code>eventType</code>
-    <code>user.session.start</code>. It arrives within a poll interval after Okta lists it.
-  </p>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
+    <li>
+      Sign in to the monitored org. Confirm that Okta lists a <code>user.session.start</code> event in
+      the System Log.
+    </li>
+    <li>
+      Allow one poll interval after the event appears in Okta. Search the destination for the same
+      event type, user and time.
+    </li>
+  </ol>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <p>The worker log shows Okta's answer, followed by what to check.</p>
@@ -188,6 +160,47 @@
     <dt><strong>Refused the credentials (401) with an API token</strong></dt>
     <dd>Okta no longer accepts the token. Create a new token, or switch to a service app.</dd>
   </dl>
+
+  <h2 id="settings">Settings</h2>
+  <p>
+    Set <code>org</code> to the address your users sign in at, such as
+    <code>https://acme.okta.com</code>, or to the org's custom domain. The source also takes the
+    settings
+    <a href="/docs/sources#settings">common to all sources</a>.
+  </p>
+  <KindSettings group={SOURCES} type="oktaLogs" />
+
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    Each record is one event, exactly as Okta sends it. <code>__source.url</code> holds the address of
+    the page the source read it from.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'oktaLogs').fields ?? []} />
+
+  <h2 id="start-and-stop">Choose the read range</h2>
+  <p>
+    The first poll asks for the last seven days of events. With <code>start</code> set to
+    <code>new</code>, it asks only for events from the first poll onward. After that, the source
+    resumes at the last page every destination took, so a restarted worker neither skips nor repeats
+    events, and changing <code>start</code> does not replay anything. The source keeps reading until you
+    remove it.
+  </p>
+
+  <h2 id="how-it-works">Polling and rate limits</h2>
+  <p>
+    One worker of the group holds the source. Each poll asks the System Log API for events in
+    ascending order and follows Okta's next links until a page holds nothing new, then waits
+    <code>pollIntervalSecs</code> from the poll's start. When the source reaches Okta's rate limit, it
+    waits until the reset time Okta names.
+  </p>
+  <p>
+    As a service app, the source signs a key assertion with <code>privateKey</code> and asks the
+    org's token endpoint, <code>/oauth2/v1/token</code>, for a token for the
+    <code>okta.logs.read</code> scope. The source makes its own DPoP key when it starts, and proves each
+    request with it when the app requires DPoP. The source renews the token shortly before it expires,
+    and signs in again when Okta refuses a token it has already used.
+  </p>
+  <p>The source follows no redirects, because it sends its credentials with every request.</p>
 
   <h2 id="see-also">See also</h2>
   <ul>

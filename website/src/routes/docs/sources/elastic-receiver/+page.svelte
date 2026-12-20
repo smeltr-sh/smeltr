@@ -7,19 +7,19 @@
   import { SOURCES, kind } from '#lib/connector-reference.ts';
   import examples from '#lib/connector-examples.json';
   const sections = [
-    { id: 'example', title: 'Example' },
-    { id: 'before-you-start', title: 'Before you start' },
-    { id: 'settings', title: 'Settings' },
-    { id: 'paths', title: 'Paths it serves' },
-    { id: 'records', title: 'Records it gives' },
-    { id: 'fields-it-gives', title: 'Fields it gives' },
-    { id: 'senders', title: 'Tokens and certificates' },
-    { id: 'answers', title: 'What it answers' },
-    { id: 'health', title: 'Health check' },
-    { id: 'clients', title: 'Senders it takes' },
-    { id: 'port', title: 'Open its port' },
-    { id: 'verify', title: 'Verify' },
+    { id: 'before-you-start', title: 'Prepare the Bulk API client' },
+    { id: 'example', title: 'Configure the source' },
+    { id: 'verify', title: 'Verify delivery' },
     { id: 'troubleshooting', title: 'Troubleshooting' },
+    { id: 'settings', title: 'Settings' },
+    { id: 'fields-it-gives', title: 'Source fields' },
+    { id: 'paths', title: 'Supported endpoints' },
+    { id: 'records', title: 'Incoming records' },
+    { id: 'senders', title: 'Authenticate senders' },
+    { id: 'answers', title: 'Responses and errors' },
+    { id: 'health', title: 'Health check' },
+    { id: 'clients', title: 'Supported clients' },
+    { id: 'port', title: 'Open the listener port' },
     { id: 'see-also', title: 'See also' },
   ];
   const json = (value: unknown) => JSON.stringify(value, null, 2);
@@ -82,26 +82,54 @@ setup.ilm.enabled: false`;
 
 <GuideLayout
   title="Elasticsearch receiver source"
-  description="Take what Beats, Fluent Bit and other Elasticsearch clients send to the Bulk API at a port every worker listens on: an example, every setting, the records it gives, what it answers, and which senders work."
+  description="Smeltr accepts Elasticsearch Bulk API requests from clients such as Filebeat. Configure the source and verify delivery."
   {sections}
 >
   <h1>Elasticsearch receiver</h1>
   <p class="lede">
-    Takes what Elasticsearch clients send to Elasticsearch's Bulk API at its port. By default it
-    answers each request as soon as it is received. With <code>answerAfterDelivery</code> on, it answers
-    only once every destination has the request's records.
+    Smeltr accepts Elasticsearch Bulk API requests from clients such as Filebeat. Send indexing
+    requests to the workers and disable client features that require a full Elasticsearch cluster.
+    By default, Smeltr responds as soon as it receives the request. Enable <code
+      >answerAfterDelivery</code
+    > to wait for every destination to receive the records before responding.
   </p>
   <p>
-    Filebeat and the other Beats, Fluent Bit and other clients of the Bulk API send to it. Every
-    worker in the group listens on its port, and the sender, or a balancer in front of the workers,
-    picks a worker for each request. Add workers to take more.
+    Filebeat, other Beats and Fluent Bit can send bulk requests to this receiver. Every worker in
+    the group listens on the configured port. Distribute traffic across workers using the sender or
+    a load balancer.
   </p>
 
-  <h2 id="example">Example</h2>
+  <h2 id="before-you-start">Prepare the Bulk API client</h2>
+  <ul>
+    <li>Reserve an unused port in the worker group, such as 9200.</li>
+    <li>
+      Turn off the sender's setup of index templates and lifecycle policies. The receiver holds
+      neither, and answers <code>404</code> to a request for one. On a Beat, set
+      <code>setup.template.enabled: false</code> and <code>setup.ilm.enabled: false</code>.
+    </li>
+    <li>
+      Require a token, a client certificate or both. See
+      <a href="#senders">Authenticate senders</a>.
+    </li>
+    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
+    <li>
+      Open the port on every worker, and give senders one address that reaches them all. See
+      <a href="#port">Open the listener port</a>.
+    </li>
+  </ul>
+
+  <h2 id="example">Configure the source</h2>
   <p>
-    Takes bulk requests on port 9200, over TLS with the
-    <a href="/docs/certificates#connectors">certificate</a> <code>receiver-tls</code>. Senders
-    present the token held in the worker-host variable <code>ES_TOKEN</code>.
+    In <a href="/docs/sources#create">Build → Routes</a>, choose <strong>+ Add source</strong>.
+    Choose a listener port and configure sender authentication. Point the client’s Elasticsearch
+    output at the worker address or load balancer.
+  </p>
+  <p>
+    This example listens on port 9200 with the <a href="/docs/certificates#connectors"
+      ><code>receiver-tls</code></a
+    >
+    certificate. Configure
+    <code>ES_TOKEN</code> on each worker and supply matching credentials on the sender.
   </p>
   <pre><code>{@html highlight(json(examples.elasticReceiverSource))}</code></pre>
   <ProductScreenshot
@@ -118,30 +146,65 @@ setup.ilm.enabled: false`;
   </p>
   <pre><code>{filebeat}</code></pre>
 
-  <h2 id="before-you-start">Before you start</h2>
-  <ul>
-    <li>Pick a port no other receiver in the worker group uses, such as 9200.</li>
+  <h2 id="verify">Verify delivery</h2>
+  <ol>
     <li>
-      Turn off the sender's setup of index templates and lifecycle policies. The receiver holds
-      neither, and answers <code>404</code> to a request for one. On a Beat, set
+      Send one document in a bulk request.
+      <pre><code>{curl}</code></pre>
+    </li>
+    <li>
+      Check for <code>"errors":false</code> in the response. If any items failed, inspect their individual
+      status codes.
+    </li>
+    <li>Find the document at the route’s destination.</li>
+  </ol>
+
+  <h2 id="troubleshooting">Troubleshooting</h2>
+  <dl>
+    <dt><strong>The sender cannot connect</strong></dt>
+    <dd>
+      Check that the port is open on every worker and that the sender's address reaches them. A
+      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
+      to one of them.
+    </dd>
+    <dt><strong>Every request gets 401</strong></dt>
+    <dd>
+      Check that the sender presents a token one of the receiver's credentials holds, as a bearer
+      token, an API key or a password.
+    </dd>
+    <dt><strong>A Beat stops at startup with a 404</strong></dt>
+    <dd>
+      Set
       <code>setup.template.enabled: false</code> and <code>setup.ilm.enabled: false</code>.
-    </li>
-    <li>
-      Decide how senders prove who they are: a token, a client certificate, or both. See
-      <a href="#senders">Tokens and certificates</a>.
-    </li>
-    <li>Put each token in a <a href="/docs/secrets">credential</a>.</li>
-    <li>
-      Open the port on every worker, and give senders one address that reaches them all. See
-      <a href="#port">Open its port</a>.
-    </li>
-  </ul>
+    </dd>
+    <dt><strong>Items come back 400 for <code>update</code> or <code>delete</code></strong></dt>
+    <dd>The receiver takes <code>index</code> and <code>create</code> actions only.</dd>
+    <dt><strong>Every request gets 429</strong></dt>
+    <dd>
+      Check the source's status. A blocked receiver takes nothing until its destinations take
+      records again. A full one takes more with more workers.
+    </dd>
+    <dt><strong>The same records arrive twice</strong></dt>
+    <dd>
+      A sender that hears no answer may send the request again. With <code>answerAfterDelivery</code
+      > on, give the sender a timeout longer than its destinations take to deliver.
+    </dd>
+  </dl>
 
   <h2 id="settings">Settings</h2>
-  <p>It also takes the settings <a href="/docs/sources#settings">every source</a> takes.</p>
+  <p>See also the settings <a href="/docs/sources#settings">common to all sources</a>.</p>
   <KindSettings group={SOURCES} type="elasticReceiver" />
 
-  <h2 id="paths">Paths it serves</h2>
+  <h2 id="fields-it-gives">Source fields</h2>
+  <p>
+    The index, <code>_id</code> and <code>pipeline</code> an action names for its document, or the
+    path and query name for it, ride with the record. A field the sender did not set is null.
+    <code>__source.remote</code> holds the IP address the request came from: the balancer's, when one
+    is in front of the workers.
+  </p>
+  <FieldsTable names={kind(SOURCES, 'elasticReceiver').fields ?? []} />
+
+  <h2 id="paths">Supported endpoints</h2>
   <dl>
     <dt>
       <strong>POST</strong> or <strong>PUT</strong> <code>/_bulk</code>,
@@ -158,7 +221,7 @@ setup.ilm.enabled: false`;
     <dd>Says whether the receiver takes requests. See <a href="#health">Health check</a>.</dd>
   </dl>
 
-  <h2 id="records">Records it gives</h2>
+  <h2 id="records">Incoming records</h2>
   <p>
     Each <code>index</code> or <code>create</code> action's document becomes one record: the document
     as it was sent. This request gives two records:
@@ -169,16 +232,7 @@ setup.ilm.enabled: false`;
     <code>400</code> in its own item, and the request's other actions are taken all the same.
   </p>
 
-  <h2 id="fields-it-gives">Fields it gives</h2>
-  <p>
-    The index, <code>_id</code> and <code>pipeline</code> an action names for its document, or the
-    path and query name for it, ride with the record. A field the sender did not set is null.
-    <code>__source.remote</code> holds the IP address the request came from: the balancer's, when one
-    is in front of the workers.
-  </p>
-  <FieldsTable names={kind(SOURCES, 'elasticReceiver').fields ?? []} />
-
-  <h2 id="senders">Tokens and certificates</h2>
+  <h2 id="senders">Authenticate senders</h2>
   <p>
     Anyone a receiver admits can put records into the worker group's pipelines, so a receiver needs
     <code>tokens</code>, an <code>certificate</code> and <code>trustedAuthorities</code>, or both.
@@ -212,7 +266,7 @@ setup.ilm.enabled: false`;
   </ul>
   <p>With both, a sender presents a certificate and a token.</p>
 
-  <h2 id="answers">What it answers</h2>
+  <h2 id="answers">Responses and errors</h2>
   <p>
     The receiver answers success as soon as a request is received, so the sender never waits on a
     destination. If the worker crashes before its records are delivered, they are lost. With
@@ -240,7 +294,7 @@ setup.ilm.enabled: false`;
     <dt><strong>401</strong></dt>
     <dd>
       The request has no token, or gives one the receiver does not hold. See
-      <a href="#senders">Tokens and certificates</a>.
+      <a href="#senders">Authenticate senders</a>.
     </dd>
     <dt><strong>400</strong></dt>
     <dd>
@@ -269,7 +323,7 @@ setup.ilm.enabled: false`;
     with authorities it needs a client certificate like any other request.
   </p>
 
-  <h2 id="clients">Senders it takes</h2>
+  <h2 id="clients">Supported clients</h2>
   <p>These senders are tested against it:</p>
   <ul>
     <li>
@@ -284,7 +338,7 @@ setup.ilm.enabled: false`;
   </p>
   <pre><code>{fluentBit}</code></pre>
 
-  <h2 id="port">Open its port</h2>
+  <h2 id="port">Open the listener port</h2>
   <p>
     Every worker in the group listens on the receiver's <code>port</code>. Open that port to senders
     on each worker, and give senders one address that reaches them all, such as a balancer's. On a
@@ -301,43 +355,6 @@ setup.ilm.enabled: false`;
       <a href="/docs/enroll-worker/host">Enroll a worker on a host</a>.
     </li>
   </ul>
-
-  <h2 id="verify">Verify</h2>
-  <p>Send one document, and look for <code>"errors":false</code> in the answer:</p>
-  <pre><code>{curl}</code></pre>
-  <p>Then find the document at the destination.</p>
-
-  <h2 id="troubleshooting">Troubleshooting</h2>
-  <dl>
-    <dt><strong>The sender cannot connect</strong></dt>
-    <dd>
-      Check that the port is open on every worker and that the sender's address reaches them. A
-      receiver with <code>trustedAuthorities</code> refuses a connection without a certificate that chains
-      to one of them.
-    </dd>
-    <dt><strong>Every request gets 401</strong></dt>
-    <dd>
-      Check that the sender presents a token one of the receiver's credentials holds, as a bearer
-      token, an API key or a password.
-    </dd>
-    <dt><strong>A Beat stops at startup with a 404</strong></dt>
-    <dd>
-      Set
-      <code>setup.template.enabled: false</code> and <code>setup.ilm.enabled: false</code>.
-    </dd>
-    <dt><strong>Items come back 400 for <code>update</code> or <code>delete</code></strong></dt>
-    <dd>The receiver takes <code>index</code> and <code>create</code> actions only.</dd>
-    <dt><strong>Every request gets 429</strong></dt>
-    <dd>
-      Check the source's status. A blocked receiver takes nothing until its destinations take
-      records again. A full one takes more with more workers.
-    </dd>
-    <dt><strong>The same records arrive twice</strong></dt>
-    <dd>
-      A sender that hears no answer may send the request again. With <code>answerAfterDelivery</code
-      > on, give the sender a timeout longer than its destinations take to deliver.
-    </dd>
-  </dl>
 
   <h2 id="see-also">See also</h2>
   <ul>
