@@ -191,12 +191,39 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Said {
     Text(String),
+    /// Where the person was when they said the text after it.
+    Page(Page),
     /// What a tool call came back with.
     Result {
         call_id: String,
         output: String,
         is_error: bool,
     },
+}
+
+/// The GUI page a person was on: what they mean by "this".
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    /// The page's breadcrumb, outermost first.
+    pub trail: Vec<String>,
+    /// The page's address in the GUI, whose query names what is open on it.
+    pub hash: String,
+    pub area: String,
+    pub branch: String,
+}
+
+impl Page {
+    /// The page as the model reads it, in the terms of the API it calls.
+    fn said(&self) -> String {
+        format!(
+            "I am on this page of Smeltr: {} (`{}`), in area `{}` on branch `{}`.",
+            self.trail.join(" › "),
+            self.hash,
+            self.area,
+            self.branch
+        )
+    }
 }
 
 /// One turn of a conversation.
@@ -1032,6 +1059,7 @@ fn anthropic_body(model: &str, request: Request<'_>, compact_at: u64) -> Value {
                 "role": "user",
                 "content": said.iter().map(|s| match s {
                     Said::Text(text) => json!({"type": "text", "text": text}),
+                    Said::Page(page) => json!({"type": "text", "text": page.said()}),
                     Said::Result { call_id, output, is_error } => json!({
                         "type": "tool_result", "tool_use_id": call_id, "content": output, "is_error": is_error,
                     }),
@@ -1159,6 +1187,7 @@ fn openai_body(model: &str, request: Request<'_>, compact_at: u64) -> Value {
                 for s in said {
                     input.push(match s {
                         Said::Text(text) => json!({"role": "user", "content": text}),
+                        Said::Page(page) => json!({"role": "user", "content": page.said()}),
                         Said::Result { call_id, output, .. } => {
                             json!({"type": "function_call_output", "call_id": call_id, "output": output})
                         }
@@ -1268,10 +1297,11 @@ fn compatible_body(model: &str, request: Request<'_>) -> Value {
                         messages.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
                     }
                 }
-                let text: Vec<&str> = said
+                let text: Vec<String> = said
                     .iter()
                     .filter_map(|s| match s {
-                        Said::Text(text) => Some(text.as_str()),
+                        Said::Text(text) => Some(text.clone()),
+                        Said::Page(page) => Some(page.said()),
                         Said::Result { .. } => None,
                     })
                     .collect();
@@ -2059,6 +2089,52 @@ mod tests {
         let openai = openai_body("m", unpicked, compact_at(DEFAULT_CONTEXT));
         assert!(openai.get("reasoning").is_none() && openai.get("prompt_cache_key").is_none());
         assert!(compatible_body("m", unpicked).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn each_provider_reads_the_page_a_person_was_on_as_what_they_said_before_their_message() {
+        let page = Page {
+            trail: vec!["Build".to_string(), "Destinations".to_string()],
+            hash: "#/build/destinations?focus=s3".to_string(),
+            area: "g1".to_string(),
+            branch: "fix".to_string(),
+        };
+        let turns = [Turn::Asked(vec![
+            Said::Page(page),
+            Said::Text("Why is this failing?".to_string()),
+        ])];
+        let request = Request {
+            system: "",
+            turns: &turns,
+            tools: &[],
+            max_tokens: 100,
+            think: false,
+            compact: false,
+            effort: None,
+            cache_key: None,
+            person: None,
+            heard: None,
+        };
+        let on = "I am on this page of Smeltr: Build › Destinations (`#/build/destinations?focus=s3`), in area `g1` on \
+                  branch `fix`.";
+        assert_eq!(
+            anthropic_body("m", request, compact_at(DEFAULT_CONTEXT))["messages"],
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": on},
+                {"type": "text", "text": "Why is this failing?"},
+            ]}])
+        );
+        assert_eq!(
+            openai_body("m", request, compact_at(DEFAULT_CONTEXT))["input"],
+            json!([
+                {"role": "user", "content": on},
+                {"role": "user", "content": "Why is this failing?"},
+            ])
+        );
+        assert_eq!(
+            compatible_body("m", request)["messages"],
+            json!([{"role": "user", "content": format!("{on}\n\nWhy is this failing?")}])
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

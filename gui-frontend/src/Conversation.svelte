@@ -30,6 +30,8 @@
   import { reported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import {
+    currentBranch,
+    currentScope,
     deleteConversation,
     getConversation,
     refused,
@@ -38,9 +40,11 @@
     startConversation,
     stopConversation,
     type ConversationDto,
+    type AgentPage,
     type ConversationItem,
     type Effort,
   } from './api';
+  import { parseRoute, trail } from './nav';
   import { session } from './session';
   import { Polled } from './poll.svelte';
   import { untrack } from 'svelte';
@@ -135,7 +139,7 @@
     e.preventDefault();
     const text = message.trim();
     if (busy.on || !text) return;
-    const asked = { model: model || undefined, effort: effort || undefined };
+    const asked = { model: model || undefined, effort: effort || undefined, page: here() };
     await busy.run(async () => {
       if (open) {
         const sent = await sendToConversation(open, text, asked);
@@ -150,6 +154,17 @@
       }
       onchanged?.();
     });
+  }
+
+  /** The page the person is on, which tells the agent what they mean by "this". */
+  function here(): AgentPage {
+    const crumbs = trail(parseRoute(location.hash));
+    return {
+      trail: crumbs.map((c) => c.label),
+      hash: location.hash,
+      area: currentScope(),
+      branch: currentBranch(),
+    };
   }
 
   async function stop() {
@@ -193,7 +208,8 @@
 
   /** Each call with the result it came back with, beside what was said. */
   type Shown =
-    | { kind: 'message' | 'answer'; text: string }
+    | { kind: 'message'; text: string; page?: string[] }
+    | { kind: 'answer'; text: string }
     | { kind: 'call'; label: string; input: unknown; result?: { output: string; isError: boolean } }
     | { kind: 'unreadable'; error: string }
     | { kind: 'fresh'; summary: string | null }
@@ -203,11 +219,20 @@
     const results = new Map(
       items.flatMap((i) => (i.kind === 'result' ? [[i.callId, i] as const] : [])),
     );
+    // A page is said just ahead of the message it was the page of.
+    let page: string[] | undefined;
     return items.flatMap((i): Shown[] => {
       switch (i.kind) {
-        case 'message':
+        case 'page':
+          page = i.trail;
+          return [];
+        case 'message': {
+          const said: Shown = { kind: 'message', text: i.text, page };
+          page = undefined;
+          return [said];
+        }
         case 'answer':
-          return [{ kind: i.kind, text: i.text }];
+          return [{ kind: 'answer', text: i.text }];
         case 'call': {
           const query = new URLSearchParams(i.input.query ?? {}).toString();
           const label = `${i.input.method ?? '?'} ${i.input.path ?? '?'}${query ? `?${query}` : ''}`;
@@ -262,7 +287,10 @@
       {:else if item.kind === 'message' || item.kind === 'answer'}
         {@const who = item.kind === 'message' ? me : 'Agent'}
         <ConversationEntry author={who}>
-          {#snippet head()}<span class="who">{who}</span>{/snippet}
+          {#snippet head()}<span class="who">{who}</span
+            >{#if item.kind === 'message' && item.page}<span class="dim"
+                >{item.page.join(' › ')}</span
+              >{/if}{/snippet}
           <Markdown
             text={item.text}
             charts={item.kind === 'answer' && item.text !== shown.writing}

@@ -1000,6 +1000,37 @@ test('a read that a newer one overtook does not hide the turn the person just st
   }
 });
 
+test('the agent is told the page a person asks from, and the conversation shows it', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([say('Nothing is failing.')]);
+    await goto(admin, leader, '#/build/destinations');
+    await admin.reload();
+    await admin.getByRole('button', { name: 'Agent panel', exact: true }).click();
+    const panel = admin.getByRole('complementary', { name: 'Agent' });
+    const box = panel.getByRole('textbox', { name: 'Message' });
+    await box.fill('Why is this failing?');
+    await box.press('Enter');
+    await expect(panel.getByText('Nothing is failing.')).toBeVisible();
+    const said = JSON.stringify(model.asked.at(-1)?.messages[0].content);
+    expect(said).toContain(
+      'I am on this page of Smeltr: Build › Destinations (`#/build/destinations`)',
+    );
+    expect(said).toContain('Why is this failing?');
+
+    await panel.getByRole('link', { name: 'Open on the Agent page' }).click();
+    await expect(admin.getByRole('heading', { name: 'Agent', exact: true })).toBeVisible();
+    await expect(admin.getByText('Build › Destinations', { exact: true })).toBeVisible();
+  } finally {
+    await model.stop();
+  }
+});
+
 test('a person asks their agent, sees what it asked the leader, and deletes the conversation', async ({
   admin,
   api,
