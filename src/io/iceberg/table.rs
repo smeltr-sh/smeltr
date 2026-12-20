@@ -993,7 +993,11 @@ impl IcebergCommitter {
         // Each file goes as its entry is read, so memory holds one manifest's entries at a time, plus the paths of the
         // manifests already deleted. A manifest that more than one expired snapshot lists is deleted once.
         let mut deleted = HashSet::new();
-        for &id in expired {
+        // Oldest first: a manifest goes at the first expired snapshot that lists it, which must be the one that wrote
+        // it, so the files it removed are read before it goes. The table's list of snapshots has no order.
+        let mut expired = expired.to_vec();
+        expired.sort_by_key(|&id| (before.snapshots.iter().find(|s| s.snapshot_id == id)).map(|s| s.sequence_number));
+        for &id in &expired {
             let (manifest_list, manifests) = list(id)?;
             for m in manifests {
                 // A file is removed by an entry of the manifest its snapshot wrote. A delete file is left to orphan
@@ -2299,35 +2303,49 @@ mod tests {
             .manifest_path
             .clone();
 
-        // Another engine removes the first file, in a snapshot of its own.
+        // Another engine removes the first file, in a snapshot of its own; a second snapshot of its lists that manifest
+        // again, and a third drops it, as rewriting the table's manifests would.
         let removed = 77;
         let mut entry = live_files(&committer).remove(0);
         let first_uri = entry.file_path.clone();
         assert!(exists(&first_uri));
         (entry.status, entry.snapshot_id) = (Status::Deleted, Some(removed));
         let removing = committer.put_manifest(&committer.spec, removed, &[entry]).unwrap();
-        let list = manifest::write_manifest_list(2, removed, Some(s1.snapshot_id), 2, &[removing]).unwrap();
-        committer.put(&committer.meta.key("snap-77.avro"), list).unwrap();
-        {
+        let mut parent = s1.snapshot_id;
+        for (id, sequence, manifests) in [
+            (removed, 2, vec![removing.clone()]),
+            (78, 3, vec![removing]),
+            (79, 4, vec![]),
+        ] {
+            let name = format!("snap-{id}.avro");
+            let list = manifest::write_manifest_list(2, id, Some(parent), sequence, &manifests).unwrap();
+            committer.put(&committer.meta.key(&name), list).unwrap();
             let mut fake = fake.lock();
             let table = fake.table.as_mut().unwrap();
-            table.last_sequence_number = 2;
+            table.last_sequence_number = sequence;
             table.snapshots.push(Snapshot {
-                snapshot_id: removed,
-                parent_snapshot_id: Some(s1.snapshot_id),
-                sequence_number: 2,
-                manifest_list: committer.meta.uri("snap-77.avro"),
+                snapshot_id: id,
+                parent_snapshot_id: Some(parent),
+                sequence_number: sequence,
+                manifest_list: committer.meta.uri(&name),
                 ..s1.clone()
             });
-            table.refs.get_mut(MAIN).unwrap().snapshot_id = removed;
+            table.refs.get_mut(MAIN).unwrap().snapshot_id = id;
+            parent = id;
         }
         committer.reload().unwrap();
         committer.commit(&[file(&committer, &[], 4)]).unwrap();
         let s3 = committer.metadata.current_snapshot().unwrap().clone();
 
-        // The first two are past the five days a table keeps by default; the third is kept, as `main`'s second.
-        for s in &mut fake.lock().table.as_mut().unwrap().snapshots[..2] {
-            s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+        // The first four are past the five days a table keeps by default; the fifth is kept, as `main`'s second. The
+        // table lists its snapshots newest first, which the spec allows: the expiry must not depend on that order.
+        {
+            let mut fake = fake.lock();
+            let snapshots = &mut fake.table.as_mut().unwrap().snapshots;
+            for s in &mut snapshots[..4] {
+                s.timestamp_ms -= 6 * 24 * 60 * 60 * 1000;
+            }
+            snapshots.reverse();
         }
         committer.reload().unwrap();
         committer.commit(&[file(&committer, &[], 5)]).unwrap();
@@ -2336,7 +2354,10 @@ mod tests {
         let ids: Vec<i64> = table.snapshots.iter().map(|s| s.snapshot_id).collect();
         assert_eq!(ids, [s3.snapshot_id, table.refs[MAIN].snapshot_id]);
         assert!(!exists(&first_uri), "the file the expired snapshot removed");
-        assert!(!exists(&s1.manifest_list) && !exists(&committer.meta.uri("snap-77.avro")));
+        assert!(!exists(&s1.manifest_list));
+        for id in [removed, 78, 79] {
+            assert!(!exists(&committer.meta.uri(&format!("snap-{id}.avro"))));
+        }
         assert!(!exists(&first_manifest), "a manifest no kept snapshot lists");
         assert!(exists(&s3.manifest_list));
         assert_eq!(live_files(&committer).len(), 2);
