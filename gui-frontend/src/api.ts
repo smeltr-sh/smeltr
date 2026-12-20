@@ -6086,6 +6086,8 @@ export interface ConversationSummaryDto {
 /** What was said, asked and answered in a conversation, in order. */
 export type ConversationItem =
   | { kind: 'message'; text: string }
+  /** Where the person was when they said the message after it. */
+  | { kind: 'page'; trail: string[] }
   | { kind: 'answer'; text: string }
   | {
       kind: 'call';
@@ -6138,6 +6140,18 @@ export function listAgentModels(): Promise<
 export interface Asked {
   model?: string;
   effort?: Effort;
+  page?: AgentPage;
+}
+
+/** The page a person was on when they said something, which tells what "this" means. */
+export interface AgentPage {
+  /** The page's breadcrumb labels, outermost first. */
+  trail: string[];
+  hash: string;
+  /** The area the GUI was set to. */
+  area: string;
+  /** The branch the GUI was set to. */
+  branch: string;
 }
 
 /** Where one conversation, or what is under it, is read and changed. */

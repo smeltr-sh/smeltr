@@ -83,6 +83,15 @@
         ]
       },
       {
+        "title": "Agent",
+        "items": [
+          {
+            "text": "The agent now knows which page you ask from. A question about \"this\" means what you have open. On the Agent page, each of your messages shows the page you sent it from.",
+            "prs": [1607]
+          }
+        ]
+      },
+      {
         "title": "Logs",
         "items": [
           {
