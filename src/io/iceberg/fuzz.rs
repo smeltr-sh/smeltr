@@ -203,6 +203,8 @@ const COVERED: &[&str] = &[
     "fault Refused",
     "manifests merged",
     "manifest merging off",
+    "name mapping",
+    "name mapping took a column",
 ];
 
 /// The types of a column the earlier table has and the record lacks.
@@ -1557,6 +1559,31 @@ fn merged_as_asked(
     }
 }
 
+/// Returns a name mapping of `columns` and of every column they hold, at any depth, each under its name.
+fn mapping_of(columns: Vec<(i32, String, Type)>) -> serde_json::Value {
+    (columns.into_iter())
+        .map(|(id, name, ty)| serde_json::json!({"field-id": id, "names": [name], "fields": mapping_of(ty.held())}))
+        .collect()
+}
+
+/// Returns `Err` naming a column of `columns`, or one they hold at any depth, that `mapping` does not map to its id by
+/// its name, or whose name it maps to more than one id. `Ok` otherwise.
+fn mapped<F: std::borrow::Borrow<iceberg::spec::MappedField>>(
+    mapping: &[F],
+    columns: Vec<(i32, String, Type)>,
+) -> Result<(), String> {
+    for (id, name, ty) in columns {
+        let named: Vec<_> = (mapping.iter().map(F::borrow))
+            .filter(|e| e.names().contains(&name))
+            .collect();
+        match named[..] {
+            [entry] if entry.field_id() == Some(id) => mapped(entry.fields(), ty.held())?,
+            _ => return Err(format!("the name mapping maps {name}, column {id}, as {named:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn check_table(
     fake: &Arc<Mutex<Fake>>,
     store: &Arc<InMemory>,
@@ -1578,6 +1605,11 @@ fn check_table(
     let schema = table.schema().ok_or("the table has no current schema")?;
     let objects = objects_in(store, runtime, &root)?;
     merged_as_asked(&table, &objects, reached)?;
+    if let Some(mapping) = table.properties.get(NAME_MAPPING) {
+        let mapping: iceberg::spec::NameMapping = mapping.parse().map_err(|e| format!("the name mapping: {e}"))?;
+        mapped(mapping.fields(), schema.held())?;
+        reached.push("name mapping".into());
+    }
     let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
     let read = read_back::read(&metadata, objects)?;
     for gap in &read.gaps {
@@ -1930,6 +1962,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let existing = rng.chance(3) || (each && rng.chance(2));
     // Whether each batch gets a commit of its own, so the table has the manifests a merge takes.
     let mut commit_each = false;
+    // The table's last column id at the time a name mapping was set on it; `None` while it has none.
+    let mut mapped_at = None;
     if existing {
         reached.push("existing table".into());
         let mut earlier: Vec<(&str, &str)> = columns.iter().copied().filter(|_| rng.chance(2)).collect();
@@ -2286,6 +2320,16 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             }
             commit_each = true;
         }
+        // The mapping an engine that imported files without field ids would set: one entry for each column, by its
+        // name. The seed decides it; it is not drawn.
+        if seed.is_multiple_of(3) {
+            let mut fake = fake.lock();
+            let table = fake.table.as_mut().ok_or("the earlier table was not made")?;
+            let schema = table.schema().ok_or("the earlier table has no schema")?;
+            let mapping = mapping_of(schema.held());
+            table.properties.insert(NAME_MAPPING.into(), mapping.to_string());
+            mapped_at = Some(table.last_column_id);
+        }
     } else {
         reached.push("new table".into());
     }
@@ -2469,6 +2513,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         .map(|(leaf, kind)| (leaf.clone(), narrow.get(leaf).copied().unwrap_or(kind)))
         .collect();
     check_table(&fake, &store, &runtime, &read, &lacked, &taken, reached)?;
+    let last = fake.lock().table.as_ref().map(|t| t.last_column_id);
+    if mapped_at.is_some_and(|at| last > Some(at)) {
+        reached.push("name mapping took a column".into());
+    }
     if each && open_record {
         // Its commits meet no fault, so the faults the rows met are counted as before.
         let faults = std::mem::take(&mut fake.lock().faults);

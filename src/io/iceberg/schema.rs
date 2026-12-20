@@ -11,8 +11,9 @@
 //! variant or the other keys, each member an entry (`table::fills_map`). An `unknown` column takes the field's type; a
 //! field it holds as another type is refused, and the user renames the field in the pipeline or the column in the
 //! table. A column the table has and the record lacks is written with its write default, or null
-//! (`with_field_ids`).
+//! (`with_field_ids`). The table's name mapping, when it has one, takes each column added (`name_mapping`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -25,6 +26,7 @@ use arrow_schema::extension::Uuid;
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::basic::LogicalType;
+use serde::{Deserialize, Serialize};
 
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
@@ -700,6 +702,64 @@ fn written(t: &DataType) -> String {
     }
 }
 
+/// The table property that gives files written without field ids their columns' ids, by name
+/// (https://iceberg.apache.org/spec/#column-projection).
+pub(crate) const NAME_MAPPING: &str = "schema.name-mapping.default";
+
+/// One entry of a name mapping (https://iceberg.apache.org/spec/#name-mapping-serialization).
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MappedField {
+    names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<MappedField>,
+}
+
+/// Returns the table's name mapping in `properties` with an entry added for each column `evolution` adds, those whose
+/// ids are above `last`, the table's last column id before it, as Iceberg's `SchemaUpdate.applyChangesToMetadata`
+/// does. `None` when `evolution` adds no column or the table has no mapping. A mapping that does not parse is left as
+/// it is, with a warning naming `table`, and gives `None`, as Iceberg leaves it.
+pub(crate) fn name_mapping(
+    properties: &BTreeMap<String, String>,
+    evolution: &Evolution,
+    last: i32,
+    table: &str,
+) -> Option<String> {
+    if evolution.last_column_id <= last {
+        return None;
+    }
+    let mut mapping: Vec<MappedField> = serde_json::from_str(properties.get(NAME_MAPPING)?)
+        .inspect_err(|why| {
+            tracing::warn!(name: "write", target: "destinations", table, %why,
+                "the table's name mapping does not parse, so the columns added are left out of it");
+        })
+        .ok()?;
+    map_added(&mut mapping, evolution.schema.held(), last);
+    Some(serde_json::to_string(&mapping).expect("a name mapping serializes"))
+}
+
+/// Adds to `mapping` an entry for each of `columns` whose id is above `last`, with the columns that entry holds. For a
+/// column `mapping` already maps, adds the entries for what it holds the same way. A new entry's name is removed from
+/// every other entry of `mapping`, so a name maps to one id.
+fn map_added(mapping: &mut Vec<MappedField>, columns: Vec<(i32, String, Type)>, last: i32) {
+    for (id, name, ty) in columns {
+        if id > last {
+            mapping.iter_mut().for_each(|entry| entry.names.retain(|n| *n != name));
+            let mut entry = MappedField {
+                names: vec![name],
+                field_id: Some(id),
+                fields: Vec::new(),
+            };
+            map_added(&mut entry.fields, ty.held(), last);
+            mapping.push(entry);
+        } else if let Some(entry) = mapping.iter_mut().find(|e| e.field_id == Some(id)) {
+            map_added(&mut entry.fields, ty.held(), last);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +804,68 @@ mod tests {
             table_schema(&named, &OtherKeys::Column("extra".into()), None, 0, 2)
                 .unwrap_err()
                 .contains("whose other keys the column extra holds")
+        );
+    }
+
+    #[test]
+    fn a_name_mapping_takes_each_column_added_under_its_name() {
+        let map = Type::Map(serde_json::json!({
+            "type": "map", "key-id": 16, "key": "string", "value-id": 17, "value-required": false, "value": "string",
+        }));
+        let s = Type::Struct(StructType {
+            fields: vec![
+                field(2, "a", prim(Primitive::Long)),
+                field(12, "b", prim(Primitive::Long)),
+            ],
+        });
+        let unmapped = Type::Struct(StructType {
+            fields: vec![
+                field(5, "c", prim(Primitive::Long)),
+                field(13, "d", prim(Primitive::Long)),
+            ],
+        });
+        let evolution = Evolution {
+            schema: Schema {
+                kind: StructTag,
+                schema_id: 1,
+                identifier_field_ids: Vec::new(),
+                fields: vec![field(1, "s", s), field(4, "u", unmapped), field(14, "x", list(15, map))],
+            },
+            last_column_id: 17,
+            changed: Vec::new(),
+            typed: Vec::new(),
+        };
+        // Column 3, since dropped, was once named `x`; `u` is in the table but not in the mapping.
+        let mapping = r#"[{"field-id": 1, "names": ["s"], "fields": [{"field-id": 2, "names": ["a"]}]},
+            {"field-id": 3, "names": ["x", "old"]}, {"names": ["imported"]}]"#;
+        let properties = BTreeMap::from([(NAME_MAPPING.to_string(), mapping.to_string())]);
+        let updated = name_mapping(&properties, &evolution, 11, "t").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated).unwrap(),
+            serde_json::json!([
+                {"field-id": 1, "names": ["s"], "fields": [{"field-id": 2, "names": ["a"]}, {"field-id": 12, "names": ["b"]}]},
+                {"field-id": 3, "names": ["old"]},
+                {"names": ["imported"]},
+                {"field-id": 14, "names": ["x"], "fields": [{"field-id": 15, "names": ["element"], "fields": [
+                    {"field-id": 16, "names": ["key"]}, {"field-id": 17, "names": ["value"]},
+                ]}]},
+            ])
+        );
+        assert_eq!(
+            name_mapping(&properties, &evolution, 17, "t"),
+            None,
+            "a schema that adds no column changes none"
+        );
+        assert_eq!(
+            name_mapping(&BTreeMap::new(), &evolution, 11, "t"),
+            None,
+            "a table with no mapping gets none"
+        );
+        let broken = BTreeMap::from([(NAME_MAPPING.to_string(), "{".to_string())]);
+        assert_eq!(
+            name_mapping(&broken, &evolution, 11, "t"),
+            None,
+            "a mapping that does not parse is left as it is"
         );
     }
 

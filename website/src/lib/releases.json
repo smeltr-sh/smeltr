@@ -71,6 +71,10 @@
           {
             "text": "Iceberg and Delta destinations now write to a table's map columns that have string keys. Such a column takes a struct or a variant, with one entry for each of its fields that holds a value. A map of strings holds each value as its JSON text, with a string's own quotes left off. A map of any other type reads each value as a field of that type does. A row whose value is not an object, or holds a value the map can't hold, is refused. Before, the destination refused to start when the record wrote such a column.",
             "prs": [1592]
+          },
+          {
+            "text": "When an Iceberg destination adds a column to a table that has a name mapping (`schema.name-mapping.default`), it now adds the column to the mapping too. Files added to the table later without field ids then read that column by its name. Before, the mapping did not name the new column.",
+            "prs": [1599]
           }
         ]
       },

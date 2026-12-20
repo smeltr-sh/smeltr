@@ -160,6 +160,8 @@ pub(crate) enum Update {
     /// The schema to make current; -1 is the one last added in this commit.
     SetCurrentSchema(i32),
     AddSnapshot(Snapshot),
+    /// Sets each of these table properties, leaving the others.
+    SetProperties(BTreeMap<String, String>),
     /// Sets the ref `name` to `reference`, replacing it whole.
     SetSnapshotRef {
         name: String,
@@ -175,6 +177,7 @@ impl Serialize for Update {
             }
             Update::SetCurrentSchema(id) => json!({"action": "set-current-schema", "schema-id": id}),
             Update::AddSnapshot(snapshot) => json!({"action": "add-snapshot", "snapshot": snapshot}),
+            Update::SetProperties(updates) => json!({"action": "set-properties", "updates": updates}),
             Update::SetSnapshotRef { name, reference } => {
                 #[derive(Serialize)]
                 #[serde(rename_all = "kebab-case")]
