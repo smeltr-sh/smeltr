@@ -1440,8 +1440,9 @@ pub struct WriteOptions {
     /// The level the table asks of the codec, which wins over the codec's own; ignored when outside the codec's range.
     pub(crate) level: Option<i32>,
     /// Leaf columns, by their names in the written file, that carry a bloom filter, each with its false-positive
-    /// probability.
-    pub(crate) bloom_filters: Vec<(Vec<String>, f64)>,
+    /// probability and the most distinct values its filter is sized for, before it shrinks to fit the values written
+    /// (`Sbbf::fold_to_target_fpp`).
+    pub(crate) bloom_filters: Vec<(Vec<String>, f64, u64)>,
     /// The bytes a string or a binary min and max keep in a row group's statistics; `None` keeps them whole.
     pub(crate) statistics_length: Option<usize>,
 }
@@ -1480,11 +1481,12 @@ impl WriteOptions {
             .set_max_row_group_row_count(None)
             .set_max_row_group_bytes(None)
             .set_statistics_truncate_length(self.statistics_length);
-        for (path, fpp) in &self.bloom_filters {
+        for (path, fpp, ndv) in &self.bloom_filters {
             let column = ColumnPath::new(path.clone());
             props = props
                 .set_column_bloom_filter_enabled(column.clone(), true)
-                .set_column_bloom_filter_fpp(column, *fpp);
+                .set_column_bloom_filter_fpp(column.clone(), *fpp)
+                .set_column_bloom_filter_max_ndv(column, *ndv);
         }
         props.build()
     }
@@ -2425,7 +2427,7 @@ mod tests {
         let options = WriteOptions {
             codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
             level: Some(9),
-            bloom_filters: vec![(vec!["_raw".into()], 0.05), (vec!["nowhere".into()], 0.05)],
+            bloom_filters: vec![(vec!["_raw".into()], 0.05, 1000), (vec!["nowhere".into()], 0.05, 1000)],
             statistics_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,
         };
         let mut w = FileWriter::open(&schema, &options);
@@ -2440,6 +2442,26 @@ mod tests {
         );
         plain.write(&rows(&schema, &["a", "b"]));
         assert_eq!(plain.finish().1.row_group(0).column(0).bloom_filter_offset(), None);
+    }
+
+    #[test]
+    fn a_bloom_filter_is_sized_for_the_values_asked() {
+        let schema = raw_schema();
+        let texts: Vec<String> = (0..10_000).map(|n| n.to_string()).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let filter_bytes = |ndv| {
+            let mut options: WriteOptions = Compression::None.into();
+            options.bloom_filters = vec![(vec!["_raw".into()], 0.01, ndv)];
+            let mut w = FileWriter::open(&schema, &options);
+            w.write(&rows(&schema, &texts));
+            let (bytes, metadata) = w.finish();
+            let file = tokio_util::bytes::Bytes::from(bytes);
+            let filter = parquet::bloom_filter::Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &file);
+            filter.unwrap().expect("a bloom filter for _raw").num_blocks() * 32
+        };
+        // Parquet's smallest filter; one sized for all 10,000 values takes at least 8 KiB.
+        assert_eq!(filter_bytes(10), 32);
+        assert!(filter_bytes(1_000_000) >= 8192);
     }
 
     #[test]

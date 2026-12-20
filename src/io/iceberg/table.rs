@@ -380,13 +380,16 @@ struct WriteSettings {
 /// Iceberg's `write.parquet.bloom-filter-fpp.column.*` where a table sets none.
 const BLOOM_FILTER_FPP: f64 = 0.01;
 
+/// Iceberg's `write.parquet.bloom-filter-max-bytes` where a table sets none.
+const BLOOM_FILTER_MAX_BYTES: usize = 1 << 20;
+
 const CODEC: &str = "write.parquet.compression-codec";
 const BLOOM_FILTER: &str = "write.parquet.bloom-filter-enabled.column.";
 
 impl WriteSettings {
     fn of(properties: &BTreeMap<String, String>, config: &IcebergDestinationConfig) -> WriteSettings {
         let property = |key: &str| properties.get(key).map(String::as_str);
-        let bytes = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+        let positive = |key: &str| property(key).and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
         let codec = match property(CODEC).map(str::to_ascii_lowercase).as_deref() {
             None => config.compression,
             Some(name) => codec(name, config.compression).unwrap_or_else(|| {
@@ -395,6 +398,7 @@ impl WriteSettings {
                 config.compression
             }),
         };
+        let max_bytes = positive("write.parquet.bloom-filter-max-bytes").unwrap_or(BLOOM_FILTER_MAX_BYTES);
         let bloom_filters = (properties.iter())
             .filter_map(|(key, value)| Some((key.strip_prefix(BLOOM_FILTER)?, value)))
             .filter(|(_, enabled)| enabled.eq_ignore_ascii_case("true"))
@@ -403,7 +407,9 @@ impl WriteSettings {
                     .and_then(|v| v.parse::<f64>().ok())
                     .filter(|p| *p > 0.0 && *p < 1.0)
                     .unwrap_or(BLOOM_FILTER_FPP);
-                (column.split('.').map(str::to_string).collect(), fpp)
+                let ndv = positive(&format!("write.parquet.bloom-filter-ndv.column.{column}"));
+                let path = column.split('.').map(str::to_string).collect();
+                (path, fpp, bloom_ndv(ndv, fpp, max_bytes))
             })
             .collect();
         WriteSettings {
@@ -413,10 +419,22 @@ impl WriteSettings {
                 bloom_filters,
                 statistics_length: manifest::statistics_length(properties),
             },
-            row_group_bytes: bytes("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES),
-            file_bytes: bytes("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
+            row_group_bytes: positive("write.parquet.row-group-size-bytes").unwrap_or(ROW_GROUP_BYTES),
+            file_bytes: positive("write.target-file-size-bytes").unwrap_or(config.max_object_bytes),
         }
     }
+}
+
+/// The distinct values a bloom filter at `fpp` is sized for: `asked`, or as many as fit in `max_bytes`, whichever is
+/// fewer, as Iceberg caps a filter at `write.parquet.bloom-filter-max-bytes`. Parquet gives a filter for `ndv` values
+/// -ndv / ln(1 - fpp^(1/8)) bytes, rounded up to a power of two (`Sbbf::new_with_ndv_fpp`); so the cap is the largest
+/// power of two within `max_bytes`, and the values are those that fill it.
+fn bloom_ndv(asked: Option<usize>, fpp: f64, max_bytes: usize) -> u64 {
+    let cap = 1usize << max_bytes.ilog2();
+    // `fpp` is in (0, 1), so the product is finite and positive; `as` takes its floor, and a cap of up to 2^63 bytes
+    // is exact as a float.
+    let fits = (cap as f64 * -(1.0 - fpp.powf(1.0 / 8.0)).ln()) as u64;
+    asked.map_or(fits, |n| (n as u64).min(fits))
 }
 
 /// The name Iceberg gives `codec`: librdkafka's, but for none.
@@ -1560,6 +1578,8 @@ mod tests {
                 ("write.target-file-size-bytes", "268435456"),
                 ("write.parquet.bloom-filter-enabled.column.http.host", "true"),
                 ("write.parquet.bloom-filter-fpp.column.http.host", "0.05"),
+                ("write.parquet.bloom-filter-ndv.column.http.host", "100"),
+                ("write.parquet.bloom-filter-max-bytes", "4096"),
                 ("write.parquet.bloom-filter-enabled.column.id", "true"),
                 ("write.parquet.bloom-filter-enabled.column.off", "false"),
             ]
@@ -1572,8 +1592,12 @@ mod tests {
                     codec: Compression::Snappy,
                     level: Some(3),
                     bloom_filters: vec![
-                        (vec!["http".into(), "host".into()], 0.05),
-                        (vec!["id".into()], BLOOM_FILTER_FPP),
+                        (vec!["http".into(), "host".into()], 0.05, 100),
+                        (
+                            vec!["id".into()],
+                            BLOOM_FILTER_FPP,
+                            bloom_ndv(None, BLOOM_FILTER_FPP, 4096)
+                        ),
                     ],
                     statistics_length: Some(64),
                 },
