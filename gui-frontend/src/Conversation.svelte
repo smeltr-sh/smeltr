@@ -156,7 +156,7 @@
     });
   }
 
-  /** The page the person is on, which tells the agent what they mean by "this". */
+  /** The page the person is on, which tells the agent what "this" means. */
   function here(): AgentPage {
     const crumbs = trail(parseRoute(location.hash));
     return {
@@ -219,7 +219,7 @@
     const results = new Map(
       items.flatMap((i) => (i.kind === 'result' ? [[i.callId, i] as const] : [])),
     );
-    // A page is said just ahead of the message it was the page of.
+    // A page item comes just before the message it was sent from, so it is held to show beside that message.
     let page: string[] | undefined;
     return items.flatMap((i): Shown[] => {
       switch (i.kind) {

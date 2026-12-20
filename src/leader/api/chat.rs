@@ -147,7 +147,7 @@ struct Picked {
 }
 
 impl Message {
-    /// `message` as the person's turn says it: where they were, then what they said.
+    /// Returns `message` as the person's turn says it: the page they were on, then what they said.
     fn asked(&self, message: String) -> Vec<Said> {
         self.page
             .iter()

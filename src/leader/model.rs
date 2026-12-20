@@ -201,20 +201,22 @@ pub enum Said {
     },
 }
 
-/// The GUI page a person was on: what they mean by "this".
+/// The page a person was on when they said something, which tells what "this" means.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
-    /// The page's breadcrumb, outermost first.
+    /// The page's breadcrumb labels, outermost first.
     pub trail: Vec<String>,
     /// The page's address in the GUI, whose query names what is open on it.
     pub hash: String,
+    /// The area the GUI was set to.
     pub area: String,
+    /// The branch the GUI was set to.
     pub branch: String,
 }
 
 impl Page {
-    /// The page as the model reads it, in the terms of the API it calls.
+    /// Returns the page as the model reads it: its breadcrumb, its address, and the area and branch it is in.
     fn said(&self) -> String {
         format!(
             "I am on this page of Smeltr: {} (`{}`), in area `{}` on branch `{}`.",

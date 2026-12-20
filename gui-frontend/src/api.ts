@@ -6143,12 +6143,14 @@ export interface Asked {
   page?: AgentPage;
 }
 
-/** The page a person was on when they said something: what they mean by "this". */
+/** The page a person was on when they said something, which tells what "this" means. */
 export interface AgentPage {
-  /** The page's breadcrumb, outermost first. */
+  /** The page's breadcrumb labels, outermost first. */
   trail: string[];
   hash: string;
+  /** The area the GUI was set to. */
   area: string;
+  /** The branch the GUI was set to. */
   branch: string;
 }
 
