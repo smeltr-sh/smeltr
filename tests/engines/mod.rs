@@ -2499,6 +2499,9 @@ fn time(
             engine: engine.label(),
             delivered: want,
             compression: delivered.compression(),
+            // This host's /proc/stat does not cover another host's cores, so on another host the engine's cores come
+            // from its container's CPU instead.
+            cores: engine_host().map_or(measured.cores, |_| measured.cpu_cores() / measured.threads as f64),
             ..measured
         })
     }
